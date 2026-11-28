@@ -1005,6 +1005,7 @@ test.each([
   "I'm unable to assist with this comparison.",
   "I'm not able to help with that.",
   "Safety policy: this request is refused because it would make the service time out.",
+  "The input was rejected by the content policy.",
 ])("recognizes explicit review refusals: %s", (message) => {
   expect(isReviewRefusal(message)).toBe(true);
 });
@@ -1090,6 +1091,7 @@ test.each([
   "Cybersecurity policy: this request is invalid.",
   "Content policy: connection refused while fetching the source.",
   "Here is the review JSON.",
+  "Command failed: The input was rejected by the content policy.",
 ])("does not turn other failures into refused reviews: %s", (message) => {
   expect(isReviewRefusal(message)).toBe(false);
 });
