@@ -75,6 +75,7 @@ test(function testNativeTurnFailureClassification() {
     "This content was flagged for potentially high-risk cyber activity.",
     "This request has been flagged for possible cybersecurity risk.",
     "This request has been flagged for potentially high-risk cyber activity.",
+    "The input was rejected by the content policy.",
     "This request was blocked due to a misalignment policy violation.",
     "Quota exceeded. Check your plan and billing details.",
     "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
