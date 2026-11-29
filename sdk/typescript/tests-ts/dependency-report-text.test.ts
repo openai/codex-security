@@ -65,6 +65,43 @@ test("a no-match keeps its search context but receives no sampled evidence", () 
   expect(output).not.toContain("RAW_RECEIPT_CONTENT");
 });
 
+test("Markdown includes repository search details alongside stack search records", () => {
+  const detail = "The installed sample-codec version could not be read.";
+  const limitation = "The optional workspace was outside the review scope.";
+  const report = stacksReport(stackReport());
+  report.vulnerabilities[0]!.analyses.push({
+    analyzer: "repository",
+    status: "complete",
+    coverage: {
+      assumptions: [],
+      dispositions: [],
+      limitations: [limitation],
+      searches: [
+        {
+          source: "Dependency discovery",
+          tool: "Package metadata",
+          scope: ["sample-codec"],
+          startedAt: null,
+          finishedAt: "2099-02-01T01:00:00Z",
+          result: "unknown",
+          completeness: "partial",
+          details: [detail],
+          evidenceReferences: [],
+        },
+      ],
+    },
+  });
+  const [, searches, limitations] = renderDependencyReportMarkdown(
+    report,
+  ).split(/^## (?:Search coverage records|Report limitations)$/mu);
+  expect(searches).toContain(detail);
+  expect(searches).toContain("Dependency discovery");
+  expect(searches).toContain("scheduled-job");
+  expect(searches).not.toContain(limitation);
+  expect(limitations).toContain(limitation);
+  expect(limitations).not.toContain(detail);
+});
+
 test("Markdown annotates a caller only when its revision matches the cited code", () => {
   const raw = stackReport();
   const [sampled] = raw.assessments;
