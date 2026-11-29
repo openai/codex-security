@@ -159,6 +159,9 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
     ]);
   }
   expect(affected("1.0.0", ["1.0"])).toBe(true);
+  expect(affected("1.0.0+cu121", ["1.0"])).toBe(true);
+  expect(affected("2.1.0+cpu", ["2.1.0"])).toBe(true);
+  expect(affected("1.0rc1", ["1.0"])).toBeUndefined();
   expect(affected("1.0.1", ["1.0"])).toBe(false);
   expect(affected("1.0a1", ["1.0a1"])).toBe(true);
   expect(affected("1.0a1", ["1.0-alpha1"])).toBeUndefined();
