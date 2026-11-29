@@ -155,7 +155,15 @@ test("Python pins and module aliases require scoped source evidence", async () =
   try {
     for (const [project, requirement] of [
       ["worker", "sample_image==2.3.4"],
+      ["empty", "sample-image[]==2.7.0"],
+      ["exact-extra", "sample-image[jpeg]==2.6.0"],
+      ["image", "sample-image [ jpeg, png ] == 2.6.0"],
+      ["leading-extra", "sample-image[.jpeg]==2.6.0"],
+      ["punctuation-extra", "sample-image[-]==2.6.0"],
       ["preview", 'sample-image==2.5.0; python_version < "3.12"'],
+      ["preview-extras", 'sample-image[jpeg]==2.5.0; python_version < "3.12"'],
+      ["range", "sample-image[jpeg]>=2.0.0"],
+      ["trailing-extra", "sample-image[jpeg-]==2.6.0"],
     ] as const) {
       await mkdir(join(repo, project));
       await writeFile(
@@ -191,10 +199,49 @@ test("Python pins and module aliases require scoped source evidence", async () =
     expect(
       evidence.callers.map(({ path, version }) => [path, version]),
     ).toEqual([
+      ["empty/main.py", "2.7.0"],
+      ["exact-extra/main.py", "2.6.0"],
+      ["image/main.py", "2.6.0"],
+      ["leading-extra/main.py", undefined],
+      ["preview-extras/main.py", undefined],
       ["preview/main.py", undefined],
+      ["punctuation-extra/main.py", undefined],
+      ["range/main.py", undefined],
+      ["trailing-extra/main.py", undefined],
       ["worker/main.py", "2.3.4"],
     ]);
-    expect(evidence.manifests[1]!.selection).toEqual({
+    const manifests = Object.fromEntries(
+      evidence.manifests.map((manifest) => [manifest.path, manifest]),
+    );
+    for (const [project, requested, version] of [
+      ["empty", "[]==2.7.0", "2.7.0"],
+      ["exact-extra", "[jpeg]==2.6.0", "2.6.0"],
+      ["image", "[ jpeg, png ] == 2.6.0", "2.6.0"],
+    ] as const) {
+      expect(manifests[`${project}/requirements.txt`]).toMatchObject({
+        requested,
+        selection: {
+          kind: "requirements-pin",
+          version,
+          lockfile: `${project}/requirements.txt`,
+          packagePath: "sample-image",
+          line: 1,
+        },
+      });
+    }
+    for (const project of [
+      "leading-extra",
+      "preview-extras",
+      "preview",
+      "punctuation-extra",
+      "range",
+      "trailing-extra",
+    ]) {
+      expect(
+        manifests[`${project}/requirements.txt`]!.selection,
+      ).toBeUndefined();
+    }
+    expect(manifests["worker/requirements.txt"]!.selection).toEqual({
       kind: "requirements-pin",
       version: "2.3.4",
       lockfile: "worker/requirements.txt",
