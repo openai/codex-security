@@ -122,11 +122,19 @@ export function retryableAssessment(
   );
 }
 
+/**
+ * Providers that save each accepted submission, so a repeated request polls
+ * the same external work instead of starting it again.
+ */
+export function resumableValidationProvider(name: string | undefined): boolean {
+  return name === "continuum" || name === "tenzai";
+}
+
 export function supplementalValidationStatus(
   provider: ValidationProvider | undefined,
   assessments: readonly ValidationProviderAssessment[] | undefined,
 ): "complete" | "incomplete" {
-  return provider?.name === "continuum" &&
+  return resumableValidationProvider(provider?.name) &&
     assessments?.some((item) => item.disposition === "deferred")
     ? "incomplete"
     : "complete";

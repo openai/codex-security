@@ -224,6 +224,15 @@ def validation_selection(snapshot: dict[str, Any]) -> dict[str, str]:
     validation = snapshot.get("validation")
     if not validation:
         return {}
+    if validation["provider"] == "tenzai":
+        target = (validation.get("tenzai") or {}).get("target_url")
+        return {
+            "validationProvider": validation["provider"],
+            "validationNotice": (
+                f"After sealing, test reported findings in Tenzai against {target}."
+                " Tenzai receives each finding's description and file locations, not source text."
+            ),
+        }
     config = validation.get("continuum") or {}
     details = "include" if config.get("include_local_validation") else "omit"
     destination = config.get("environment_id")

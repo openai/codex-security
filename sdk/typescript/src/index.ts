@@ -436,6 +436,11 @@ export {
   type SemgrepImportOptions,
 } from "./semgrep-findings.js";
 export { collectSemgrepPlatformFindings } from "./semgrep-platform-collector.js";
+export { collectTenzaiFindings } from "./tenzai-collector.js";
+export type {
+  TenzaiCollectionOptions,
+  TenzaiCollectionReport,
+} from "./tenzai-collector.js";
 export { collectSelectedSemgrepGuardianFindings } from "./semgrep-guardian-findings.js";
 export type {
   SemgrepPlatformOptions,

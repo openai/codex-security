@@ -132,6 +132,21 @@
               },
               "required": ["environment_id"],
               "additionalProperties": false
+            },
+            "tenzai": {
+              "type": "object",
+              "properties": {
+                "target_url": { "type": "string", "minLength": 1 },
+                "application_id": { "type": "string", "minLength": 1 },
+                "wait_minutes": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 240
+                },
+                "console_base_url": { "type": "string", "minLength": 1 }
+              },
+              "required": ["target_url"],
+              "additionalProperties": false
             }
           },
           "required": ["provider"],

@@ -89,6 +89,14 @@ export const ValidationProviderSettingsSchema = z.strictObject({
       console_base_url: z.string().min(1).optional(),
     })
     .optional(),
+  tenzai: z
+    .strictObject({
+      target_url: z.string().min(1),
+      application_id: z.string().min(1).optional(),
+      wait_minutes: z.number().positive().max(240).optional(),
+      console_base_url: z.string().min(1).optional(),
+    })
+    .optional(),
 });
 
 export type ValidationProviderSettings = z.infer<

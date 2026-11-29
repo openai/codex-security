@@ -12,6 +12,7 @@ import {
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
   supplementalValidationStatus,
+  resumableValidationProvider,
   retryableAssessment,
   unavailableAssessment,
   type ValidationItemRecord,
@@ -335,7 +336,8 @@ export async function assessPluginFindings(
   // Continuum persists requests and receipts before polling. It is safe to
   // retry transport failures while reusing each definitive provider result.
   const retry =
-    provider.name === "continuum" && assessments.some(retryableAssessment)
+    resumableValidationProvider(provider.name) &&
+    assessments.some(retryableAssessment)
       ? assessments
       : null;
   const status = supplementalValidationStatus(provider, assessments);
