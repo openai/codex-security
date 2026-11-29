@@ -157,6 +157,9 @@ test.each([false, true])(
       false,
       "invalid",
       [],
+      null,
+      { config: null },
+      { config: [null] },
       { config: false },
       { config: "invalid" },
       { config: {} },
@@ -168,6 +171,70 @@ test.each([false, true])(
       expect(await scanSkillConfig(config, plugin, home)).toBe(config);
       expect(config).toEqual(before);
     }
+  },
+);
+
+test("replaces skill entries spelled with redundant segments or a linked install path", async () => {
+  const { root, home, plugin, blocked } = await fixture();
+  await mkdir(plugin.installedRoot, { recursive: true });
+  const alias = join(root, "linked install");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  await symlink(plugin.installedRoot, alias, linkType);
+  const config: JsonObject = {
+    skills: {
+      config: [
+        {
+          path: `${plugin.installedRoot}//skills/./deep-security-scan//SKILL.md`,
+          enabled: true,
+        },
+        {
+          path: join(alias, "skills", "security-scan", "SKILL.md"),
+          enabled: true,
+        },
+        { path: "skills/security-scan/SKILL.md", enabled: true },
+      ],
+    },
+  };
+  const actual = await scanSkillConfig(config, plugin, home);
+  expect(selection(resolveCodexProfile(actual))).toEqual(
+    selection({
+      skills: {
+        config: [
+          { path: "skills/security-scan/SKILL.md", enabled: true },
+          ...blocked,
+        ],
+      },
+    }),
+  );
+});
+
+test.skipIf(process.platform !== "win32")(
+  "replaces Windows-spelled skill entries",
+  async () => {
+    const { home, plugin, blocked } = await fixture();
+    const [first, second] = blocked;
+    const config: JsonObject = {
+      skills: {
+        config: [
+          {
+            path: first!.path.replaceAll("\\", "/"),
+            enabled: true,
+          },
+          {
+            path: toNamespacedPath(second!.path),
+            enabled: true,
+          },
+          {
+            path: second!.path.toLowerCase(),
+            enabled: true,
+          },
+        ],
+      },
+    };
+    const actual = await scanSkillConfig(config, plugin, home);
+    expect(selection(resolveCodexProfile(actual))).toEqual(
+      selection({ skills: { config: blocked } }),
+    );
   },
 );
 
