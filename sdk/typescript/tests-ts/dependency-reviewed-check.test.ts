@@ -2154,7 +2154,7 @@ test("linked resources remain on the host and the complete preview has a fixed b
 test("a premise carries its cited command into the finding without unrelated commands", async () => {
   await using f = await fixture({ "reference.json": '{"version":"1.0.0"}\n' });
   const capture = createDependencyEvidenceCapture({});
-  const observe = (command: string, output: string) =>
+  const observe = (command: string, output: string | null) =>
     capture({
       method: "item/completed",
       params: {
@@ -2169,7 +2169,7 @@ test("a premise carries its cited command into the finding without unrelated com
       },
     })!;
   const command = `git diff --exit-code ${f.revision}:package-lock.json ${f.revision}:reference.json`;
-  const comparison = observe(command, "");
+  const comparison = observe(command, null);
   const unused = observe("git rev-parse HEAD", f.revision);
   const checked = await runReviewedDependencyCheck(
     {
