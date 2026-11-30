@@ -878,6 +878,14 @@ An inconclusive assessment can return `incomplete` with exit code 0. JSON
 also includes the AWS finding ID and ARN after acceptance and the issue ID
 and ARN when found.
 
+Tenzai is a second built-in adapter. It starts one single-issue test per
+submitted finding against `scan.validation.tenzai.target_url` and reads each
+test's verdict back. Tests usually take 60 to 90 minutes. Codex waits up to
+120 minutes by default; repeat `validate --scan` with the same scan ID to
+collect any still pending. The token comes from
+`TENZAI_SERVICE_ACCOUNT_TOKEN`. Tenzai assessments are not saved for patch
+and verify. See [Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).
+
 To resume, use the original scan ID, pending occurrence IDs, configuration
 and private host state. New uploads and retries without receipts require
 the original checkout and scan snapshot. With a receipt, the host can poll
@@ -1804,13 +1812,13 @@ Supply the validation prompt again when rerunning.
 
 Choose the command by what you want to keep. [Scanner guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md) list the accepted vendor formats.
 
-| Input and goal                                               | Command                                                                                            | Service contacted                 | Where to find the result                                                                                       |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Save vendor evidence for a checkout                          | `publish findings FILE --to local`                                                                 | None                              | `findings imported PATH` lists unassessed local findings.                                                      |
-| Publish a supported vendor report                            | [`publish findings FILE --to cloud`](#publish-findings-to-cloud)                                   | Codex Security Cloud              | The receipt identifies the private inbox job or repository records.                                            |
-| Collect upstream records to a file                           | `import continuum`, `import github`, `import github-advisories`, `import semgrep` or `import snyk` | Selected vendor                   | Redirect the complete `--format json` output to a private file, then preview it with `publish findings`.       |
-| Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                         | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
-| Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                  | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
+| Input and goal                                               | Command                                                                                                             | Service contacted                 | Where to find the result                                                                                       |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Save vendor evidence for a checkout                          | `publish findings FILE --to local`                                                                                  | None                              | `findings imported PATH` lists unassessed local findings.                                                      |
+| Publish a supported vendor report                            | [`publish findings FILE --to cloud`](#publish-findings-to-cloud)                                                    | Codex Security Cloud              | The receipt identifies the private inbox job or repository records.                                            |
+| Collect upstream records to a file                           | `import continuum`, `import github`, `import github-advisories`, `import semgrep`, `import snyk` or `import tenzai` | Selected vendor                   | Redirect the complete `--format json` output to a private file, then preview it with `publish findings`.       |
+| Collect live Sonar issues                                    | [`import sonar --dry-run`](#import-sonarqube-cloud-issues)                                                          | SonarQube Cloud during collection | The `capture` field gives a private file path. Replay it to save locally or save locally and publish to Cloud. |
+| Save Codex Security findings CSV or JSON as a completed scan | [`scan import`](#import-findings-as-a-saved-scan)                                                                   | None                              | `scans list --scan-root DIR --json` shows imports under the artifact root.                                     |
 
 For `publish findings`, `--to` is required. With `--to local`, `--repository`
 takes a checkout path. Select the reader with `--provider` and give the source a stable `--source-key`.
@@ -1892,6 +1900,22 @@ validation artifact has no per-finding breakdown, the CLI uses `GetCodeIssue` to
 check that the issue covers just the selected finding. This mode accepts the same AWS profile and
 Region overrides and writes the finding-based JSON format for `publish findings`.
 [Continuum import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/continuum.md)
+
+## Collect Tenzai findings
+
+`import tenzai TEST_ID --format json` collects the findings of one Tenzai Test
+into a report that `publish findings --provider tenzai` reads. Pass the Test's
+UUID. Repeat `--finding-id` with a finding UUID or a display ID such as
+`FIND-123` to collect a selection.
+
+```bash
+codex-security import tenzai TEST_ID --format json > tenzai.json
+codex-security import tenzai TEST_ID --finding-id FIND-123 --format json > tenzai.json
+```
+
+The command reads the token from `TENZAI_SERVICE_ACCOUNT_TOKEN` and reads an
+existing Test; it does not start one. See
+[Import Tenzai Test findings](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
 
 ## Import SonarQube Cloud issues
 

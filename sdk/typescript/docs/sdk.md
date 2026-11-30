@@ -246,6 +246,12 @@ The CLI and plugin completion workflows save those files automatically. See
 [validation providers](../../../docs/validation-providers.md) for selection,
 outputs, and requirements. Omit the provider to keep source-only validation.
 
+To test findings against a running application, pass
+`{ provider: "tenzai", tenzai: { target_url: "https://staging.example.com/" } }`
+with `TENZAI_SERVICE_ACCOUNT_TOKEN` set. A call can wait up to `wait_minutes`
+for the test to finish. See
+[Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).
+
 Public types are `ValidationProviderSettings`, `ValidationProvider`,
 `ValidationProviderContext`, `ValidationProviderAssessment`,
 `ValidationProvenance`, `ValidationItemRecord`, `ValidationBasis`,

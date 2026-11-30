@@ -8,8 +8,24 @@ for a native per-Test finding UUID (containing `testId`).
 Incomplete pages are rejected; export all pages before selecting findings.
 Application-level finding summaries, PDF reports and DOCX reports are not inputs
 to this reader.
+To have Tenzai test Codex's own findings, see
+[Tenzai validation](../tenzai-validation.md).
 
 ## Export and preview
+
+Collect the findings with the CLI, or export them with the Tenzai CLI as
+described below. To collect, set `TENZAI_SERVICE_ACCOUNT_TOKEN` to a Tenzai
+access token that can read the application, then save the report in a private
+directory outside the checkout:
+
+```sh
+report_dir=$(mktemp -d "${TMPDIR:-/tmp}/tenzai.XXXXXX")
+codex-security import tenzai "$TENZAI_TEST_ID" --format json \
+  > "$report_dir/tenzai-findings.json"
+```
+
+Add `--finding-id FIND-123` to collect one finding. The saved file takes the
+place of the export in the preview step.
 
 Install the Tenzai CLI from your Tenzai workspace and sign in with
 `tenzai auth login`. Select the application's Test in Tenzai and set
