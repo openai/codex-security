@@ -14,7 +14,10 @@ import {
   premiseKey,
   type PremiseRef,
 } from "../src/exploitability/analyzers/repository/review-queue";
-import { evidencePreviews } from "../src/exploitability/investigation-session";
+import {
+  dependencyAgentPrompt,
+  evidencePreviews,
+} from "../src/exploitability/investigation-session";
 import { renderDependencyReport } from "../src/exploitability/report/renderer";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
 import {
@@ -275,6 +278,26 @@ test("a large coverage review keeps every approved caller and can page the origi
     },
   );
   expect(reviewed).toBe(true);
+});
+
+test("paged coverage reviews distinguish dismissed and unresolved dispositions", () => {
+  const excerpt = "x".repeat(530_000);
+  const approvedClaims = ["dismissed", "unresolved"].map((kind) => ({
+    payload: {
+      kind: "disposition",
+      disposition: {
+        kind,
+        reason: "Reviewed the caller.",
+        evidence: [{ path: "app.js", startLine: 1, endLine: 1, excerpt }],
+      },
+    },
+  }));
+  const { prompt, packet } = dependencyAgentPrompt([], { approvedClaims });
+  expect(packet).toBeDefined();
+  expect(agentInput(prompt).approvedClaims).toMatchObject([
+    { kind: "disposition", dispositionKind: "dismissed" },
+    { kind: "disposition", dispositionKind: "unresolved" },
+  ]);
 });
 
 test("reviewed trace, service and input citations keep their revision through publication and rendering", async () => {
