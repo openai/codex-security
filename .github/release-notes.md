@@ -30,6 +30,7 @@
 - honor scan automation options and output contracts ([#1186](https://github.com/openai/codex-security/pull/1186))
 - select workflow instructions at runtime ([#2296](https://github.com/openai/codex-security/pull/2296))
 - document experimental dependency exploitability ([#2853](https://github.com/openai/codex-security/pull/2853))
+- compare Python versions with release labels ([#2818](https://github.com/openai/codex-security/pull/2818))
 
 </details>
 
