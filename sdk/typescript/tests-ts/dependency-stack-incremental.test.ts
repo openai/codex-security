@@ -224,6 +224,10 @@ test("interactive package questions survive resume and use the standard report f
     sinks: [selected],
     workItem: { id: "captures/0", status: "no_coverage" },
   });
+  // The effective ecosystem must not rewrite the caller's registered sink.
+  const { sinks } = (await run("next")) as { sinks: unknown[] };
+  expect(sinks).toEqual([selected]);
+  expect(await resume({ sinks })).toMatchObject({ sinks: [selected] });
   await run("record-assessments", {
     items: [
       {

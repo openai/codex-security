@@ -25,6 +25,7 @@ import {
   prepareStackPacket,
   readStackPacket,
 } from "../src/exploitability/analyzers/stacks/packet.js";
+import { resolveSink } from "../src/exploitability/analyzers/stacks/sinks.js";
 import type { StackInvestigationReport } from "../src/exploitability/analyzers/stacks/assessment.js";
 import {
   dependencyClaimHash,
@@ -412,11 +413,13 @@ test("only known PyPI sinks normalize package names when matching frames", () =>
     ],
   };
   const matches = (extra: { ecosystem?: string }) =>
-    captureWorkItems(capture, 0, [{ ...sink, ...extra }])[0]!.sinkMatches;
+    captureWorkItems(capture, 0, [resolveSink({ ...sink, ...extra })])[0]!
+      .sinkMatches;
   expect(matches({ ecosystem: "PyPI" })).toEqual([
     { sinkId: "decode", rawIndex: 0 },
   ]);
   expect(matches({ ecosystem: "npm" })).toEqual([]);
+  expect(matches({ ecosystem: " PyPI " })).toEqual([]);
   expect(matches({})).toEqual([]);
 });
 

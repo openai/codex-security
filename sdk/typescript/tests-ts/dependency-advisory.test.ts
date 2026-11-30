@@ -7,6 +7,7 @@ import {
 import {
   affectedSinkVersion,
   effectiveSinks,
+  resolveSink,
 } from "../src/exploitability/analyzers/stacks/sinks.js";
 import {
   matchesPackage,
@@ -107,15 +108,15 @@ test("an advisory binds each affected operation and version range to its own pac
   const sinks = effectiveSinks(catalog);
   expect(
     sinks.map((s) => [
-      s.package,
-      s.function,
+      s.definition.package,
+      s.definition.function,
       affectedSinkVersion(s, "1.0.0", catalog),
     ]),
   ).toEqual([
     ["one", "decode", true],
     ["two", "decode", false],
   ]);
-  expect(new Set(sinks.map((s) => s.id)).size).toBe(2);
+  expect(new Set(sinks.map((s) => s.definition.id)).size).toBe(2);
 });
 
 test("package matching uses a known ecosystem from either side and preserves unqualified spelling", () => {
@@ -154,7 +155,7 @@ test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem
     });
   expect(sinks("npm")).toEqual([]);
   expect(sinks("PyPI")).toMatchObject([
-    { package: "Sample_Codec", function: "decode" },
+    { definition: { package: "Sample_Codec", function: "decode" } },
   ]);
 });
 
@@ -253,7 +254,7 @@ test("Python sink ranges respect release boundaries and local build labels", () 
       affectedVersions: [range],
       preconditions: [],
     };
-    return affectedSinkVersion(sink, version, {
+    return affectedSinkVersion(resolveSink(sink), version, {
       format: "codex-security.sinks/v2",
       cve,
       sinks: [sink],

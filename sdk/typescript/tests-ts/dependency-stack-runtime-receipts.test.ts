@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
 import { prepareStackAssessment } from "../src/exploitability/analyzers/stacks/assessment.js";
 import type { DependencyClaimRecord } from "../src/exploitability/analyzers/stacks/claims.js";
-import type {
-  StackPacket,
-  StackWorkItem,
+import {
+  indexStackPacket,
+  type StackPacket,
 } from "../src/exploitability/analyzers/stacks/packet.js";
 import {
   isRuntimeReceipt,
@@ -156,17 +156,8 @@ test("only a frame citation from the relevant capture can exclude a fixed copy",
     labels: { service: "decoder" },
     frames: [{ name: "decode", package: pkg, sourceRevision: sha }],
   };
-  const work: StackWorkItem = {
-    id: "captures/0/stacks/0",
-    captureIndex: 0,
-    stackIndex: 0,
-    status: "observed",
-    stack,
-    scopeConflicts: [],
-    sinkMatches: [{ sinkId: "sink", rawIndex: 0 }],
-    leads: [],
-  };
   const packet = {
+    stacks: { captures: [{ stacks: [stack] }] },
     manifest: {
       inputDigest,
       target: { sha },
@@ -185,11 +176,8 @@ test("only a frame citation from the relevant capture can exclude a fixed copy",
       ],
     },
   } as unknown as StackPacket;
-  const inputs = {
-    packet,
-    items: [work],
-    sinks: new Map(packet.sinks.sinks!.map((sink) => [sink.id, sink])),
-  };
+  const inputs = indexStackPacket(packet);
+  const work = inputs.items[0]!;
   const store = new DependencyAttemptStore(":memory:");
   try {
     const prepared = await prepareRuntimeEvidence(
