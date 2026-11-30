@@ -220,7 +220,9 @@ service_tier = "ultrafast"
   const server = startServer(serverBundlePath, environment);
 
   try {
-    const initialized = await server.initialize("deep-scan-stdio-lifecycle");
+    const initialized = await server.initialize("deep-scan-stdio-lifecycle", {
+      elicitation: { form: {} },
+    });
     assert.deepEqual(
       initialized.result.capabilities.experimental["codex/sandbox-state-meta"],
       {},
@@ -340,6 +342,95 @@ service_tier = "ultrafast"
       server,
       excludedScanIds: [expiredScanId],
     });
+    const competing = await server.request(
+      9,
+      "tools/call",
+      toolCall(
+        "start_codex_security_deep_scan",
+        { targetPath },
+        "competing-thread",
+      ),
+    );
+    assertNoError(competing);
+    assert.equal(competing.result.structuredContent.confirmationRequired, true);
+    assert.deepEqual(
+      competing.result.structuredContent.otherRunningDeepScans.map(
+        (scan: { scanId: string }) => scan.scanId,
+      ),
+      [scanId],
+    );
+    const competingWorkspace = randomUUID();
+    const appThread = "competing-app-thread";
+    await runWorkbench(environment, [
+      "create-workspace",
+      "--workspace-id",
+      competingWorkspace,
+      "--thread-id",
+      appThread,
+    ]);
+    const saveCompetingWorkspace = (mode = "deep") =>
+      runWorkbench(environment, [
+        "save-workspace",
+        "--workspace-id",
+        competingWorkspace,
+        "--target-path",
+        targetPath,
+        "--scope",
+        ".",
+        "--mode",
+        mode,
+      ]);
+    await saveCompetingWorkspace();
+    const formIds = new Set<string>();
+    for (const [requestId, choice, changeSetup] of [
+      [6, "dismissed"],
+      [7, "Cancel (Recommended)"],
+      [108, "Continue", true],
+      [8, "Continue"],
+    ] as const) {
+      server.sendRequest(
+        requestId,
+        "tools/call",
+        toolCall(
+          "start_codex_security_scan",
+          { sessionId: competingWorkspace },
+          appThread,
+        ),
+      );
+      const form = await server.waitForMessage(
+        (message) =>
+          message.method === "elicitation/create" && !formIds.has(message.id),
+      );
+      formIds.add(form.id);
+      assert.ok(form.params.message.includes(targetPath));
+      if (changeSetup) await saveCompetingWorkspace("standard");
+      server.sendResponse(
+        form.id,
+        choice === "dismissed"
+          ? { action: "cancel" }
+          : { action: "accept", content: { concurrent_deep_scan: choice } },
+      );
+      const answer = await server.waitForResponse(requestId);
+      if (changeSetup) {
+        assert.match(toolError(answer), /current workspace setup/);
+        await saveCompetingWorkspace();
+        continue;
+      }
+      assertNoError(answer);
+      const result = answer.result.structuredContent;
+      if (choice === "Continue") {
+        await runWorkbench(environment, [
+          "cancel-scan",
+          "--scan-id",
+          result.workspace.results.scanId,
+        ]);
+      } else if (choice === "dismissed") {
+        assert.equal(result.confirmationRequired, true);
+        assert.equal(typeof result.workspaceVersion, "string");
+      } else {
+        assert.equal(result.status, "cancelled");
+      }
+    }
     await waitForDeepScanWorker({ environment, scanId, threadId });
     const [startedWorker] = await waitForJsonLines(startLogPath, 1);
     assert.equal(startedWorker.hasExpectedApiKey, true);
@@ -1004,7 +1095,7 @@ service_tier = "ultrafast"
       const completedScan = resumed.structuredContent;
       const sealedManifest = await readJson(completedScan.manifestPath);
       assert.equal(sealedManifest.scan.status, "completed");
-      assert.ok(sealedManifest.scan.sealedAt);
+      assert.ok(sealedManifest.scan.artifacts.length);
       const report = await readFile(
         path.join(completedScan.scanDir, "report.md"),
         "utf8",
@@ -1416,7 +1507,7 @@ async function testCliDeepScanEngine({
   const unsealed = await readJson(
     path.join(completed.scanDir, "scan-manifest.json"),
   );
-  assert.equal(unsealed.scan.sealedAt, undefined);
+  assert.equal(unsealed.scan.artifacts, undefined);
   await assert.rejects(readFile(path.join(completed.scanDir, "report.md")), {
     code: "ENOENT",
   });
@@ -1463,7 +1554,7 @@ async function testCliDeepScanEngine({
     path.join(completed.scanDir, "scan-manifest.json"),
   );
   assert.equal(manifest.scan.status, "completed");
-  assert.ok(manifest.scan.sealedAt);
+  assert.ok(manifest.scan.artifacts.length);
   assert.deepEqual(manifest.scan.scope.includePaths, paths);
   assert.ok(
     (await readFile(path.join(completed.scanDir, "report.md"), "utf8")).length >
