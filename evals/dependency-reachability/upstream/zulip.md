@@ -23,7 +23,8 @@ runner=evals/dependency-reachability/upstream.mjs
 python3 evals/dependency-reachability/upstream/assets.py fetch "$cache"
 node "$runner" --cache "$cache" --suite zulip --prepare-only
 trial() {
-  node "$runner" --cache "$cache" --suite zulip --jobs 1 --out "$out/$1-$n" --skill-baseline -- "$2"
+  node "$runner" --cache "$cache" --suite zulip --jobs 1 --out "$out/$1-$n" --skill-baseline -- "$2" ||
+    printf 'Trial %s-%s failed, see its results.json\n' "$1" "$n" >&2
 }
 for n in 1 2 3 4; do
   if [ $((n % 2)) -eq 1 ]; then
@@ -37,7 +38,7 @@ done
 node evals/dependency-reachability/upstream/compare-times.mjs "$out"/base-* -- "$out"/candidate-*
 ```
 
-Use `--case zulip-avatar` in place of `--suite zulip` for a single question. For two installed dependency CLI builds, replace `--skill-baseline -- "$BASE"` and its counterpart with `--cli "$CLI"` for each build. Runs exit nonzero on a failed grade or execution error. Keep those result directories in the comparison.
+Use `--case zulip-avatar` in place of `--suite zulip` for a single question. For two installed dependency CLI builds, set `BASE` and `CANDIDATE` to the CLI binaries and replace `--skill-baseline -- "$2"` with `--cli "$2"`. Runs exit nonzero on a failed grade or execution error. Keep those result directories in the comparison.
 
 The timer starts after materializing, committing and verifying the source. It covers starting the investigator, its tools and returning the answer. It stops before the eval reads and grades citations. The comparison requires the same source and question hashes for each case. It reports baseline time divided by candidate time (above 1 means faster), per-case medians, sample counts and failures. One median requires the full evidence grade. The other requires the right caller, verdict and version. An execution failure earns neither. Alternate run order across trials when collecting performance numbers and check for shared model or index caches.
 
@@ -46,8 +47,10 @@ The timer starts after materializing, committing and verifying the source. It co
 Keep a single source tree when measuring time to first query and subsequent queries on a retained index. This command uses the same verified assets and overlays as the runner and prints the path to the checkout. It requires neither a model nor a running Zulip instance.
 
 ```sh
-node --input-type=module -e 'import {zulipCases} from "./evals/dependency-reachability/upstream/zulip-cases.mjs"; console.log(JSON.stringify(zulipCases[0]))' |
-  python3 evals/dependency-reachability/upstream/assets.py materialize "$cache" "$out/tree"
+repo=$(node --input-type=module -e 'import {zulipCases} from "./evals/dependency-reachability/upstream/zulip-cases.mjs"; console.log(JSON.stringify(zulipCases[0]))' |
+  python3 evals/dependency-reachability/upstream/assets.py materialize "$cache" "$out/tree")
+node --input-type=module -e 'import {commitFixture} from "./evals/dependency-reachability/fixtures.mjs"; console.log(commitFixture(process.argv[1]))' "$repo"
+printf '%s\n' "$repo"
 ```
 
 Point the tool at the printed directory. For example, start at `zerver.lib.upload.base.resize_avatar` and find the callers back to the avatar endpoint. Check that the ordinary attachment endpoint is excluded. Record time to first answer with an empty tool index, then repeat the same query in the same process and record the warm median. Report the tool version, files indexed, cache state and whether it found the path. Keep these times separate from the full agent invocation above.

@@ -27,6 +27,7 @@ import {
   gradeEvidenceSource,
   gradeMixed as gradeMixedReport,
 } from "./grade.mjs";
+import "./upstream/test-compare-times.mjs";
 
 function repositoryFixture(report, packageCheck = false) {
   const id = report.cve;
