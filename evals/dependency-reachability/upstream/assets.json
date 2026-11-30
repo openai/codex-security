@@ -1,4 +1,12 @@
 {
+  "thumbor/thumbor@94c4f8d871a29619b1d23b9313c95a9e75b1d6cd": {
+    "url": "https://codeload.github.com/thumbor/thumbor/tar.gz/94c4f8d871a29619b1d23b9313c95a9e75b1d6cd",
+    "sha256": "75238a5a37eea100e8ffb96be3fa42b54f903650599d1e07c8b2731828613ae3"
+  },
+  "webmproject/libwebp@fd7bb21c0cb56e8a82e9bfa376164b842f433f3b": {
+    "url": "https://codeload.github.com/webmproject/libwebp/tar.gz/fd7bb21c0cb56e8a82e9bfa376164b842f433f3b",
+    "sha256": "624c2ae89e3a752b146965bbae8d6413f8367291c73286311203c225d2f4dafb"
+  },
   "python-pillow/Pillow@6e28ed1f36d0eb74053af54e1eddc9c29db698cd": {
     "url": "https://codeload.github.com/python-pillow/Pillow/tar.gz/6e28ed1f36d0eb74053af54e1eddc9c29db698cd",
     "sha256": "30258586b272d999e07e9169d09d0b0ef2546346a93d79877fd498be169ed799"

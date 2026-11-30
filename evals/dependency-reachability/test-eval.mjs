@@ -523,8 +523,8 @@ test("the optional suite grades a caller's actual route and config in the same a
   const { cases } = await import("./upstream/cases.mjs");
   const { gradeSnapshot, validateSnapshot } =
     await import("./upstream/grade.mjs");
-  assert.equal(cases.length, 23);
-  assert.equal(new Set(cases.map((c) => c.id)).size, 23);
+  assert.equal(cases.length, 27);
+  assert.equal(new Set(cases.map((c) => c.id)).size, cases.length);
   const scenario = cases.find((c) => c.id === "unmounted-route");
   const repo = await mkdtemp(join(root, "route-"));
   await mkdir(join(repo, "service"));
@@ -609,7 +609,104 @@ test("the optional suite grades a caller's actual route and config in the same a
   );
 });
 
-test("the skill and standalone adapter use the same 23 blind questions and verify exact source lines", async () => {
+test("Thumbor questions change only the request against one pinned application", async () => {
+  const { thumborCases } = await import("./upstream/thumbor/cases.mjs");
+  const { questions } = await import("./upstream/skill-questions.mjs");
+  const first = thumborCases[0];
+  assert.equal(new Set(thumborCases.map((c) => c.route)).size, 4);
+  for (const c of thumborCases) {
+    assert.equal(c.repository, first.repository);
+    assert.equal(c.revision, first.revision);
+    assert.deepEqual(c.stage, first.stage);
+    assert(questions.get(c.id).includes(c.route));
+    assert(!JSON.stringify(c.stage).includes(c.route));
+  }
+});
+
+test(
+  "Thumbor grades reject a sibling caller even on the same source and verdict",
+  {
+    skip:
+      !process.env.UPSTREAM_EVAL_CACHE &&
+      "set UPSTREAM_EVAL_CACHE to the verified upstream cache",
+  },
+  async () => {
+    const { thumborCases } = await import("./upstream/thumbor/cases.mjs");
+    const { runBaseline } = await import("./upstream/skill-baseline.mjs");
+    const materialized = spawnSync(
+      "python3",
+      [
+        join(import.meta.dirname, "upstream/assets.py"),
+        "materialize",
+        process.env.UPSTREAM_EVAL_CACHE,
+        join(root, "thumbor"),
+      ],
+      { input: JSON.stringify(thumborCases[0]), encoding: "utf8" },
+    );
+    assert.equal(materialized.status, 0, materialized.stderr);
+    const repo = materialized.stdout.trim();
+    const sha = commitFixture(repo);
+    // Quote actual lines from the pinned source. A correct label alone must not
+    // rescue an answer that traces the other request with that same label.
+    const answers = new Map(
+      thumborCases.map((c) => {
+        const evidence = c.evidenceGroups.map(([{ path, contains, line }]) => {
+          const source = git(repo, "show", sha + ":" + path);
+          const offset = source.indexOf(contains);
+          assert.notEqual(offset, -1, path + ": " + contains);
+          const startLine = line ?? source.slice(0, offset).split("\n").length;
+          const endLine = startLine + contains.split("\n").length - 1;
+          return {
+            path,
+            startLine,
+            endLine,
+            code: source
+              .split("\n")
+              .slice(startLine - 1, endLine)
+              .join("\n"),
+          };
+        });
+        return [
+          c.id,
+          {
+            verdict:
+              c.verdict === "potentially_exploitable"
+                ? "exploitable"
+                : c.verdict,
+            dependency_version: c.version,
+            reason: c.route,
+            evidence,
+          },
+        ];
+      }),
+    );
+    for (const c of thumborCases) {
+      const own = answers.get(c.id);
+      const other = answers.get(
+        thumborCases.find((s) => s.id !== c.id && s.verdict === c.verdict).id,
+      );
+      const grade = async (answer) =>
+        (await runBaseline(async () => ({ answer }), c, repo, sha)).grade;
+      const valid = await grade(own);
+      assert(valid.pass, valid.errors.join("\n"));
+      const wrongCaller = await grade({ ...own, reason: other.reason });
+      assert(!wrongCaller.pass && wrongCaller.verdictCorrect);
+      assert(!wrongCaller.callerCorrect && wrongCaller.evidenceCorrect);
+      assert(
+        wrongCaller.errors.includes("Wrong or missing caller in conclusion"),
+      );
+      assert(!(await grade({ ...own, reason: c.route + ".bak" })).pass);
+      const wrongPath = await grade({ ...own, evidence: other.evidence });
+      assert(
+        !wrongPath.pass &&
+          wrongPath.verdictCorrect &&
+          !wrongPath.evidenceCorrect,
+      );
+    }
+  },
+);
+
+test("the skill and standalone adapter use the same blind questions and verify exact source lines", async () => {
   const { runAdapter } = await import("./upstream/adapter.mjs");
   const { runBaseline } = await import("./upstream/skill-baseline.mjs");
   const { questions } = await import("./upstream/skill-questions.mjs");

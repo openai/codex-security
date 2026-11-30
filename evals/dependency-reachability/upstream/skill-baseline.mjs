@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { sourceReader } from "../grade.mjs";
-import { supported } from "./grade.mjs";
+import { namesCaller, supported } from "./grade.mjs";
 import { questions } from "./skill-questions.mjs";
 
 const text = { type: "string" };
@@ -71,6 +71,8 @@ export async function runBaseline(runSkill, scenario, repo, sha) {
       );
   }
   const evidenceCorrect = errors.length === 0;
+  const callerCorrect = namesCaller(scenario, answer?.reason);
+  if (!callerCorrect) errors.push("Wrong or missing caller in conclusion");
   // The historical skill questions explicitly supply caller/deployment assumptions.
   const expected =
     scenario.verdict === "potentially_exploitable"
@@ -88,6 +90,7 @@ export async function runBaseline(runSkill, scenario, repo, sha) {
     promptSha256: createHash("sha256").update(prompt).digest("hex"),
     grade: {
       pass: errors.length === 0,
+      ...(scenario.route && { callerCorrect }),
       verdictCorrect,
       versionCorrect,
       evidenceCorrect,

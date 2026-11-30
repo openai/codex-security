@@ -16,7 +16,7 @@ import { commitFixture, jsonFile } from "./fixtures.mjs";
 import { cases } from "./upstream/cases.mjs";
 import { gradeSnapshot, validateSnapshot } from "./upstream/grade.mjs";
 
-const usage = `Usage: node upstream.mjs --cache DIR [--suite mailparser|pillow|backstage] [--case ID]
+const usage = `Usage: node upstream.mjs --cache DIR [--suite mailparser|pillow|backstage|thumbor] [--case ID]
        (--prepare-only | --cli PATH | --skill-baseline | --grade-existing RESULTS_DIR) [--jobs N] [--model MODEL] [--out NEW_DIR]
        For --skill-baseline, append -- COMMAND [ARG...] to evaluate a local adapter.
 Fetch verified public inputs using: python3 upstream/assets.py fetch CACHE`;
