@@ -3,6 +3,9 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { main } from "../src/cli.js";
+import { manualStackExploitabilityReport } from "../src/exploitability/check-output.js";
+import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
+import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
 import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
 import {
   executeStackRun,
@@ -121,7 +124,7 @@ test("the gated CLI can attach a CVE to an existing capture without a packet", a
   expect(observed.workItemIds).toEqual(["captures/0/stacks/0"]);
   expect(await invoke(["next", "--state", state])).toMatchObject({
     workItem: null,
-    openQuestions: ["Supply the CVE identifier."],
+    openQuestions: ["Supply a CVE identifier or a package hypothesis."],
   });
   expect(
     await invoke(["init", "--repo", repo, "--state", state, "--json-stdin"], {
@@ -136,6 +139,126 @@ test("the gated CLI can attach a CVE to an existing capture without a packet", a
       sinkMatches: [{ sinkId: sink.id, rawIndex: 0 }],
     },
   });
+});
+
+test("interactive package questions survive resume and use the standard report format", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-hypothesis-");
+  const { repo, state, run } = await fixture(dir.path);
+  const hypothesis = {
+    package: "PyPI:example-decoder",
+    description: "Did decode run in an affected version? <sample>",
+  };
+  const selected = {
+    ...sink,
+    versionScheme: "pep440",
+    affectedVersions: ["==1.0.0", ">=2.0, <3.0"],
+    preconditions: [],
+  };
+  const callerScope = "Decoder service";
+  async function init(flags: string[], metadata: unknown = {}) {
+    const io = createCliTest(main);
+    const deps = dependencies({ currentDirectory: repo });
+    deps.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
+    deps.recordsInput = Readable.from([JSON.stringify(metadata)]);
+    const code = await io.runCli(
+      [
+        "exploitability",
+        "run",
+        "init",
+        ...flags,
+        "--repo",
+        repo,
+        "--state",
+        state,
+        "--json-stdin",
+      ],
+      deps,
+    );
+    return { code, error: io.stderr.text() };
+  }
+  const flags = [
+    hypothesis.package,
+    "--vuln-description",
+    hypothesis.description,
+  ];
+  for (const args of [
+    [hypothesis.package],
+    flags.slice(1),
+    ["example-decoder", ...flags.slice(1)],
+    [...flags, "--inputs", dir.path],
+  ])
+    expect((await init(args)).code).not.toBe(0);
+  expect((await init(flags, { hypothesis })).code).not.toBe(0);
+  const initialized = await init(flags, { callerScope });
+  expect(initialized.code, initialized.error).toBe(0);
+  const resume = (input?: unknown) =>
+    executeStackRun("init", { repo, state, input });
+  await run("record-observations", {
+    format: "codex-security.stacks/v2",
+    captures: [
+      {
+        query: { selectors: { function: "decode" }, coverage: "partial" },
+        stacks: [],
+      },
+    ],
+  });
+  expect(await run("next")).toMatchObject({
+    workItem: null,
+    openQuestions: ["Supply at least one sink for the package hypothesis."],
+  });
+  await expect(resume({ cve })).rejects.toThrow(/cannot be combined/);
+  await expect(
+    resume({ hypothesis: { ...hypothesis, description: "Changed" } }),
+  ).rejects.toThrow(/already recorded differently/);
+  await expect(
+    resume({ sinks: [{ ...selected, package: "other" }] }),
+  ).rejects.toThrow(/must belong/);
+  expect(await resume({ sinks: [selected] })).toMatchObject({
+    hypothesis,
+    callerScope,
+    sinks: [selected],
+  });
+  expect(await run("next")).toMatchObject({
+    hypothesis,
+    callerScope,
+    sinks: [selected],
+    workItem: { id: "captures/0", status: "no_coverage" },
+  });
+  // The effective ecosystem must not rewrite the caller's registered sink.
+  const { sinks } = (await run("next")) as { sinks: unknown[] };
+  expect(sinks).toEqual([selected]);
+  expect(await resume({ sinks })).toMatchObject({ sinks: [selected] });
+  await run("record-assessments", {
+    items: [
+      {
+        workItemId: "captures/0",
+        verdict: "unknown",
+        reason: "No runtime evidence.",
+        remainingQuestions: ["Was decode captured?"],
+      },
+    ],
+  });
+  const saved = await run("finalize");
+  expect(saved).toEqual(await readFinalStackReport(state));
+  const output = manualStackExploitabilityReport(saved);
+  expect(output).toMatchObject({
+    subject: { kind: "package", ecosystem: "PyPI", name: "example-decoder" },
+    vulnerabilities: [
+      {
+        kind: "hypothesis",
+        description: hypothesis.description,
+        findings: [],
+        analyses: [{ audit: { callerScope, sinks: [selected] } }],
+      },
+    ],
+  });
+  const html = renderDependencyReport(output);
+  expect(html).toContain(hypothesis.package);
+  expect(html).toContain("&lt;sample&gt;");
+  expect(html).toContain("==1.0.0 OR &gt;=2.0, &lt;3.0");
+  expect(renderDependencyReportMarkdown(output)).toContain(
+    "==1.0.0 OR >=2.0, <3.0",
+  );
 });
 
 function capture(origin: string) {
@@ -324,6 +447,193 @@ test("interactive runs import runtime evidence, append work, and resume a finali
       receiptId: secondRuntime.receiptId,
     }),
   ).rejects.toThrow(/finalized/i);
+});
+
+test.each(["hypothesis", "cve"])(
+  "adding a matching sink reopens only the affected %s assessment",
+  async (subject) => {
+    await using dir = await scopedTemporaryDirectory(
+      "incremental-stack-sinks-",
+    );
+    const { repo, state, run, assessUnknown } = await fixture(dir.path);
+    const init = (input: unknown) =>
+      executeStackRun("init", { repo, state, input });
+    await init({
+      ...(subject === "cve"
+        ? { cve }
+        : {
+            hypothesis: {
+              package: "npm:example-decoder",
+              description: "Is the decoder called?",
+            },
+          }),
+      sinks: [sink],
+    });
+    const pending = async (
+      workItemId: string,
+      supportingClaims: DependencyClaimReference[] = [],
+    ) =>
+      run("record-assessments", {
+        items: [
+          {
+            workItemId,
+            verdict: "unknown",
+            reason: "No registered sink matched.",
+            remainingQuestions: ["Which function decodes the input?"],
+            supportingClaims,
+          },
+        ],
+      });
+    for (const name of ["other", "decodeAsync"]) {
+      const observed = capture(name);
+      observed.captures[0]!.stacks[0]!.frames[0]!.name = name;
+      await run("record-observations", observed);
+    }
+    await pending("captures/0/stacks/0");
+    const { workItem, receiptId } = (await run("next")) as {
+      workItem: { id: string };
+      receiptId: string;
+    };
+    const cite = async () => {
+      const { claims } = (await run("record-claims", {
+        claims: [
+          {
+            id: "observed-frame",
+            scope: "decoder",
+            payload: "The captured frame is decodeAsync.",
+            receiptSelections: [
+              {
+                receiptId,
+                textBlock: null,
+                record: ["stack", "frames", 0],
+              },
+            ],
+          },
+        ],
+      })) as { claims: DependencyClaimReference[] };
+      return claims;
+    };
+    // Exercise both an existing supporting claim and a claimless assessment.
+    const claims = subject === "cve" ? await cite() : [];
+    if (claims.length) await assessUnknown(workItem.id, claims);
+    else await pending(workItem.id);
+    expect(await run("next")).toMatchObject({ workItem: null });
+
+    const added = { ...sink, id: "async", function: "decodeAsync" };
+    await init({ sinks: [added] });
+    expect(await run("next")).toMatchObject({
+      workItem: {
+        id: workItem.id,
+        sinkMatches: [{ sinkId: added.id, rawIndex: 0 }],
+      },
+    });
+    // A retry from before the new match must be checked against the new work.
+    // The claimless assessment now needs a question check, while an unchanged
+    // answer with a valid frame citation can still be recorded.
+    if (!claims.length)
+      await expect(pending(workItem.id)).rejects.toThrow(/attempted check/);
+    await assessUnknown(workItem.id, claims.length ? claims : await cite());
+    await init({ sinks: [added] });
+    expect(await run("next")).toMatchObject({ workItem: null });
+    expect(await run("finalize")).toMatchObject({
+      verdict: "unknown",
+      coverage: { total: 2, assessed: 2 },
+    });
+  },
+);
+
+test("reopening an older investigation surfaces callers missed by exact PyPI matching", async () => {
+  await using dir = await scopedTemporaryDirectory("resume-pypi-");
+  const { repo, state, run } = await fixture(dir.path);
+  const init = () =>
+    executeStackRun("init", {
+      repo,
+      state,
+      input: {
+        hypothesis: {
+          package: "PyPI:example_decoder",
+          description: "Is decode called?",
+        },
+        sinks: [
+          { ...sink, package: "example_decoder", versionScheme: "pep440" },
+        ],
+      },
+    });
+  await init();
+  await run("record-observations", capture("debugger"));
+  const id = "captures/0/stacks/0";
+  // The old matcher missed example-decoder and accepted this claimless answer.
+  const store = new DependencyAttemptStore(state, { create: false });
+  try {
+    store.delete("live-run", "normalized-sink-matches");
+    store.set("stack-assessment", id, {
+      workItemId: id,
+      verdict: "unknown",
+      reason: "No match",
+      supportingClaims: [],
+      remainingQuestions: ["Does decode run?"],
+      frameIndices: [0, 1],
+    });
+  } finally {
+    store.close();
+  }
+  await init();
+  expect(await run("next")).toMatchObject({
+    workItem: { id, sinkMatches: [{ sinkId: sink.id, rawIndex: 0 }] },
+  });
+});
+
+test("new matches stale whole-work-item citations and their dependent claims", async () => {
+  await using dir = await scopedTemporaryDirectory("incremental-stack-claims-");
+  const { repo, state, run, assessUnknown } = await fixture(dir.path);
+  const init = (input: unknown) =>
+    executeStackRun("init", { repo, state, input });
+  await init({ cve });
+  await run("record-observations", capture("debugger"));
+  const { workItem, receiptId } = (await run("next")) as {
+    workItem: { id: string };
+    receiptId: string;
+  };
+  const record = (claim: unknown) =>
+    run("record-claims", { claims: [claim] }) as Promise<{
+      claims: DependencyClaimReference[];
+    }>;
+  const whole = {
+    id: "capture",
+    scope: "decoder",
+    payload: "No registered sink matched.",
+    receiptIds: [receiptId],
+  };
+  const original = await record(whole);
+  const dependent = await record({
+    id: "dependent",
+    scope: "decoder",
+    payload: "The sink remains unidentified.",
+    dependencies: original.claims,
+  });
+  await assessUnknown(workItem.id, dependent.claims);
+  await init({ sinks: [sink] });
+  expect(
+    await run("query-claims", { ids: ["capture", "dependent"] }),
+  ).toMatchObject({
+    claims: [
+      { id: "capture", state: "stale" },
+      { id: "dependent", state: "stale" },
+    ],
+  });
+  await expect(assessUnknown(workItem.id, dependent.claims)).rejects.toThrow(
+    /stale/,
+  );
+  await expect(record({ ...whole, expectedRevision: 1 })).rejects.toThrow(
+    /revise/i,
+  );
+  const revised = await record({
+    ...whole,
+    expectedRevision: 1,
+    payload: "The captured decoder now matches the registered sink.",
+  });
+  await assessUnknown(workItem.id, revised.claims);
+  expect(await run("finalize")).toMatchObject({ verdict: "unknown" });
 });
 
 test("packet-bound verification rejects added work while direct finalize retains it", async () => {
