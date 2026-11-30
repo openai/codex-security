@@ -443,6 +443,93 @@ test("interactive runs import runtime evidence, append work, and resume a finali
   ).rejects.toThrow(/finalized/i);
 });
 
+test.each(["hypothesis", "cve"])(
+  "adding a matching sink reopens only the affected %s assessment",
+  async (subject) => {
+    await using dir = await scopedTemporaryDirectory(
+      "incremental-stack-sinks-",
+    );
+    const { repo, state, run, assessUnknown } = await fixture(dir.path);
+    const init = (input: unknown) =>
+      executeStackRun("init", { repo, state, input });
+    await init({
+      ...(subject === "cve"
+        ? { cve }
+        : {
+            hypothesis: {
+              package: "npm:example-decoder",
+              description: "Is the decoder called?",
+            },
+          }),
+      sinks: [sink],
+    });
+    const pending = async (
+      workItemId: string,
+      supportingClaims: DependencyClaimReference[] = [],
+    ) =>
+      run("record-assessments", {
+        items: [
+          {
+            workItemId,
+            verdict: "unknown",
+            reason: "No registered sink matched.",
+            remainingQuestions: ["Which function decodes the input?"],
+            supportingClaims,
+          },
+        ],
+      });
+    for (const name of ["other", "decodeAsync"]) {
+      const observed = capture(name);
+      observed.captures[0]!.stacks[0]!.frames[0]!.name = name;
+      await run("record-observations", observed);
+    }
+    await pending("captures/0/stacks/0");
+    const { workItem, receiptId } = (await run("next")) as {
+      workItem: { id: string };
+      receiptId: string;
+    };
+    const cite = async () => {
+      const { claims } = (await run("record-claims", {
+        claims: [
+          {
+            id: "observed-frame",
+            scope: "decoder",
+            payload: "The captured frame is decodeAsync.",
+            receiptSelections: [
+              {
+                receiptId,
+                textBlock: null,
+                record: ["stack", "frames", 0],
+              },
+            ],
+          },
+        ],
+      })) as { claims: DependencyClaimReference[] };
+      return claims;
+    };
+    // Exercise both an existing supporting claim and a claimless assessment.
+    const claims = subject === "cve" ? await cite() : [];
+    await pending(workItem.id, claims);
+    expect(await run("next")).toMatchObject({ workItem: null });
+
+    const added = { ...sink, id: "async", function: "decodeAsync" };
+    await init({ sinks: [added] });
+    expect(await run("next")).toMatchObject({
+      workItem: {
+        id: workItem.id,
+        sinkMatches: [{ sinkId: added.id, rawIndex: 0 }],
+      },
+    });
+    await assessUnknown(workItem.id, claims.length ? claims : await cite());
+    await init({ sinks: [added] });
+    expect(await run("next")).toMatchObject({ workItem: null });
+    expect(await run("finalize")).toMatchObject({
+      verdict: "unknown",
+      coverage: { total: 2, assessed: 2 },
+    });
+  },
+);
+
 test("packet-bound verification rejects added work while direct finalize retains it", async () => {
   await using dir = await scopedTemporaryDirectory("incremental-stack-bound-");
   const { repo, state, run, recordQuery, assessUnknown } = await fixture(
