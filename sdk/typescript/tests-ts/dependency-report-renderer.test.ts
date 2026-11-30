@@ -101,6 +101,44 @@ test("marks only unambiguous expressions on the cited line and escapes syntax in
 });
 
 describe("call site report", () => {
+  test("the header distinguishes incomplete searches from searches with no matching stack", () => {
+    const html = renderDependencyReport(stacksReport(stackReport()));
+    const header = elements(html, ".advisory-head")[0]!.text;
+    expect(header).toContain("No matching stack: 1");
+    expect(header).toContain("Partial or unknown search coverage: 1");
+  });
+  test("two catalog entries for one frame share a sink label and jump destination", () => {
+    const raw = stackReport();
+    const [a, empty] = raw.assessments;
+    const report = stacksReport({
+      ...raw,
+      assessments: [
+        {
+          ...a,
+          use: undefined,
+          sinkMatches: [
+            { sinkId: "codec", rawIndex: 1 },
+            { sinkId: "other", rawIndex: 1 },
+          ],
+          frameIndices: [0, 1],
+          stack: {
+            ...a.stack,
+            frames: [
+              { rawIndex: 0, frame: { name: "unrelated_leaf" } },
+              { rawIndex: 1, frame: a.stack.frames[0]!.frame },
+            ],
+          },
+        },
+        empty,
+      ],
+    });
+    const html = panel(renderDependencyReport(report), "stack-1-1");
+    const [jump] = attributes(html, "[data-jump]", "data-jump");
+    expect(
+      attributes(html, "details.frame > summary", "id")[Number(jump)],
+    ).toBe("stack-1-1-raw-1");
+    expect(renderDependencyReportMarkdown(report)).toMatch(/^#+ decode —/mu);
+  });
   test("walks retained frames, opens the exact caller line, and does not pass caller code off as dependency code", () => {
     const raw = stackReport(),
       [assessment, empty] = raw.assessments;
