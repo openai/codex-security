@@ -11159,12 +11159,11 @@ async function executeDependencyAgent(
     process.platform === "win32"
       ? request.directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
       : request.directory;
-  const command = "exploitability check";
   const settings: JsonObject = {
     ...overrides,
     responses_api_metadata: codexSecurityRequestContext(overrides, {
       surface: "cli",
-      command,
+      command: "exploitability",
       providerResolved: false,
     }).metadata,
     model: model.model,
@@ -11229,7 +11228,7 @@ async function executeDependencyAgent(
         : ["--skip-git-repo-check", "--cd", request.directory, "-"]),
     ],
     {
-      command,
+      command: "exploitability check",
       directory: request.directory,
       signal: request.signal,
       auth: "auto",

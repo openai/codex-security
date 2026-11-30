@@ -880,7 +880,7 @@ async function reviewedStackCheck(
       expect(argv[0]).toBe("exec");
       expect(requestMetadata(argv)).toMatchObject({
         codex_security_surface: "cli",
-        codex_security_command: "exploitability check",
+        codex_security_command: "exploitability",
       });
       expect(argv).toContain("--ignore-user-config");
       expect(argv).toContain("mcp_servers={}");
