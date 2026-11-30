@@ -185,6 +185,11 @@ test("only a frame citation from the relevant capture can exclude a fixed copy",
       ],
     },
   } as unknown as StackPacket;
+  const inputs = {
+    packet,
+    items: [work],
+    sinks: new Map(packet.sinks.sinks!.map((sink) => [sink.id, sink])),
+  };
   const store = new DependencyAttemptStore(":memory:");
   try {
     const prepared = await prepareRuntimeEvidence(
@@ -219,7 +224,7 @@ test("only a frame citation from the relevant capture can exclude a fixed copy",
       supportingClaims: [ref],
       remainingQuestions: [],
     };
-    expect(() => prepareStackAssessment(input, work, packet, reader)).toThrow(
+    expect(() => prepareStackAssessment(input, work, inputs, reader)).toThrow(
       "Supply an evidence-backed use",
     );
     claim.receipts = [
@@ -234,11 +239,11 @@ test("only a frame citation from the relevant capture can exclude a fixed copy",
         },
       },
     ];
-    expect(prepareStackAssessment(input, work, packet, reader).verdict).toBe(
+    expect(prepareStackAssessment(input, work, inputs, reader).verdict).toBe(
       "ruled_out",
     );
     claim.receipts[0]!.origin.arguments["workItemId"] = "another-work-item";
-    expect(() => prepareStackAssessment(input, work, packet, reader)).toThrow(
+    expect(() => prepareStackAssessment(input, work, inputs, reader)).toThrow(
       "outside work item",
     );
     claim.receipts[0]!.origin.arguments["workItemId"] = work.id;
@@ -256,7 +261,7 @@ test("only a frame citation from the relevant capture can exclude a fixed copy",
       ),
     );
     claim.receipts.push(selectRuntimeReceipt(store, other.receiptId));
-    expect(() => prepareStackAssessment(input, work, packet, reader)).toThrow(
+    expect(() => prepareStackAssessment(input, work, inputs, reader)).toThrow(
       /service|scope|label/i,
     );
   } finally {

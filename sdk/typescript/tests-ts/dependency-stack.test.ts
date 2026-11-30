@@ -20,10 +20,10 @@ import {
 } from "../src/exploitability/advisory.js";
 import {
   captureWorkItems,
+  indexStackPacket,
   prepareStackInput,
   prepareStackPacket,
   readStackPacket,
-  stackPacketWorkItems,
 } from "../src/exploitability/analyzers/stacks/packet.js";
 import type { StackInvestigationReport } from "../src/exploitability/analyzers/stacks/assessment.js";
 import {
@@ -358,6 +358,32 @@ test("a PyPI exclusion accounts for every spelling of the captured package", asy
   expect(
     inspectPath(finding, section.stack?.target).destination?.rawIndex,
   ).toBe(1);
+});
+
+test("a standalone CVE report resolves a PyPI alias without its original catalog", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-cve-pypi-");
+  const files = await sample(dir.path, true);
+  const catalog = JSON.parse(await readFile(files.sinksPath, "utf8"));
+  const sink = {
+    ...catalog.sinks[0],
+    ecosystem: "PyPI",
+    package: "Sample_Codec",
+  };
+  catalog.sinks = [sink, { ...sink, id: "also-decode" }];
+  await writeFile(files.sinksPath, JSON.stringify(catalog));
+  const { call, row } = await startProof(dir.path, files);
+  await call("record-assessments", {
+    items: [{ ...row, use: { ...row.use, component: "sample.codec" } }],
+  });
+  const report = await call("finalize");
+  expect(report).not.toHaveProperty("sinks");
+  const section = prepareDependencyReport(
+    manualStackExploitabilityReport(report),
+  ).sections[0]!;
+  const finding = section.prepared!.findings[0]!;
+  expect(
+    inspectPath(finding, section.stack?.target).destination?.rawIndex,
+  ).toBe(0);
 });
 
 test("only known PyPI sinks normalize package names when matching frames", () => {
@@ -1424,7 +1450,7 @@ test("an explicitly dated observation outside the requested window stays an unre
   original.captures[0].stacks[0].observedAt = "2026-01-02T00:00:00.000001Z";
   await writeFile(files.stacksPath, JSON.stringify(original));
   const { packet, call } = await startPacket(dir.path, files);
-  const [work] = stackPacketWorkItems(packet);
+  const [work] = indexStackPacket(packet).items;
   expect(work!.scopeConflicts.join(" ")).toContain("outside the query window");
   await expect(
     call("record-assessments", {
@@ -1475,7 +1501,7 @@ test("two searches and a raw stack keep their own coverage and positions", async
   };
   await writeFile(files.stacksPath, JSON.stringify(doc));
   const { packet, call } = await startPacket(dir.path, files);
-  const items = stackPacketWorkItems(packet);
+  const items = indexStackPacket(packet).items;
   expect(items.map(({ id, status }) => [id, status])).toEqual([
     ["captures/0/stacks/0", "observed"],
     ["captures/1", "no_match"],
@@ -1584,7 +1610,7 @@ test("without a catalog, frozen OSV ranges can exclude an attributed copy, but a
     "crates.io",
     "npm",
   ]);
-  for (const item of stackPacketWorkItems(ambiguous))
+  for (const item of indexStackPacket(ambiguous).items)
     expect(item).toMatchObject({ sinkMatches: [], leads: [] });
   const frozen = join(dir.path, "frozen");
   const original = await freeze(frozen, ["crates.io"], requested);
