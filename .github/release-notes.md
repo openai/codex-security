@@ -42,5 +42,6 @@
 <!-- Replace each candidate with the affected users and the action they need to take. -->
 
 - compose repository and stack analyzers and simplify dependency checks ([#2850](https://github.com/openai/codex-security/pull/2850))
+- remove sealedAt from scan manifests ([#2733](https://github.com/openai/codex-security/pull/2733))
 
 <!-- release-section: upgrades:end -->
