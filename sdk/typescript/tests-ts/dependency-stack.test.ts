@@ -19,6 +19,7 @@ import {
   lookupDependencyAdvisory,
 } from "../src/exploitability/advisory.js";
 import {
+  captureWorkItems,
   prepareStackInput,
   prepareStackPacket,
   readStackPacket,
@@ -33,6 +34,9 @@ import {
   executeStackRun,
   readFinalStackReport,
 } from "../src/exploitability/analyzers/stacks/run.js";
+import { manualStackExploitabilityReport } from "../src/exploitability/check-output.js";
+import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+import { inspectPath } from "../src/exploitability/report/path.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -279,6 +283,115 @@ test("a matching function and version alone do not establish a vulnerability", a
     verdict: "unknown",
     assessments: [{ sinkMatches: [{ sinkId: sinks[0].id, rawIndex: 0 }] }],
   });
+});
+
+test("a PyPI exclusion accounts for every spelling of the captured package", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-pypi-copies-");
+  const files = await sample(dir.path, true);
+  const state = join(dir.path, "live.sqlite");
+  const { sinks } = JSON.parse(await readFile(files.sinksPath, "utf8"));
+  const hypothesis = {
+    package: "PyPI:sample_codec",
+    description: "Does caller input reach the affected decoder?",
+  };
+  await executeStackRun("init", {
+    state,
+    repo: files.repo,
+    input: {
+      hypothesis,
+      sinks: [
+        { ...sinks[0], versionScheme: "pep440", affectedVersions: ["==1.0.0"] },
+      ],
+    },
+  });
+  const raw = JSON.parse(await readFile(files.stacksPath, "utf8"));
+  const frames = raw.captures[0].stacks[0].frames;
+  frames[0].package.version = "2.0.0";
+  const affected = structuredClone(frames[0]);
+  affected.package.name = "sample_codec";
+  affected.package.version = "1.0.0+cpu";
+  frames.splice(1, 0, affected);
+  await executeStackRun("record-observations", { state, input: raw });
+  const { call, capture, row } = await capturedProof(state);
+  expect(capture).toMatchObject({
+    sinkMatches: [
+      { sinkId: "decode", rawIndex: 0 },
+      { sinkId: "decode", rawIndex: 1 },
+    ],
+  });
+  await expect(
+    call("record-assessments", {
+      items: [
+        {
+          workItemId: row.workItemId,
+          verdict: "ruled_out",
+          reason: "Only the fixed copy ran.",
+          supportingClaims: row.supportingClaims,
+          frameIndices: [0],
+        },
+      ],
+    }),
+  ).rejects.toThrow();
+  const use = { ...row.use, component: "Sample..Codec", version: "1.0.0+cpu" };
+  await call("record-assessments", {
+    items: [{ ...row, use, frameIndices: [0] }],
+  });
+  const report = await call("finalize");
+  expect(report).toMatchObject({
+    verdict: "exploitable",
+    sinks: [{ package: "sample-codec" }],
+    assessments: [
+      {
+        stack: {
+          frames: [
+            { rawIndex: 0, frame: { package: { name: "sample-codec" } } },
+            { rawIndex: 1, frame: { package: { name: "sample_codec" } } },
+          ],
+        },
+      },
+    ],
+  });
+  const section = prepareDependencyReport(
+    manualStackExploitabilityReport(report),
+  ).sections[0]!;
+  const finding = section.prepared!.findings[0]!;
+  expect(
+    inspectPath(finding, section.stack?.target).destination?.rawIndex,
+  ).toBe(1);
+});
+
+test("only known PyPI sinks normalize package names when matching frames", () => {
+  const sink = {
+    id: "decode",
+    function: "decode",
+    package: "sample-codec",
+    versionScheme: "pep440",
+    affectedVersions: ["==1.0.0"],
+    preconditions: [],
+  };
+  const capture = {
+    stacks: [
+      {
+        frames: [
+          {
+            name: "decode",
+            package: {
+              name: "Sample._Codec",
+              version: "1.0.0",
+              provenance: "loaded module",
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const matches = (extra: { ecosystem?: string }) =>
+    captureWorkItems(capture, 0, [{ ...sink, ...extra }])[0]!.sinkMatches;
+  expect(matches({ ecosystem: "PyPI" })).toEqual([
+    { sinkId: "decode", rawIndex: 0 },
+  ]);
+  expect(matches({ ecosystem: "npm" })).toEqual([]);
+  expect(matches({})).toEqual([]);
 });
 
 test("trigger analysis checks quotations and addresses each supplied sink", async () => {

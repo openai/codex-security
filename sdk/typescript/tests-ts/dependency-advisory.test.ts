@@ -113,6 +113,34 @@ test("an advisory binds each affected operation and version range to its own pac
   expect(new Set(sinks.map((s) => s.id)).size).toBe(2);
 });
 
+test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem", () => {
+  const sinks = (otherEcosystem: string) =>
+    effectiveSinks({
+      format: "codex-security.sinks/v2",
+      cve,
+      advisoryDetails: [
+        {
+          id,
+          url: "https://example.invalid/advisory",
+          sha256: "a".repeat(64),
+          affected: [
+            { package: { ecosystem: otherEcosystem, name: "Sample_Codec" } },
+          ],
+          vulnerabilities: [
+            {
+              package: { ecosystem: "PyPI", name: "sample-codec" },
+              vulnerable_functions: ["decode"],
+            },
+          ],
+        },
+      ],
+    });
+  expect(sinks("npm")).toEqual([]);
+  expect(sinks("PyPI")).toMatchObject([
+    { package: "Sample_Codec", function: "decode" },
+  ]);
+});
+
 test("package lookup keeps distinct advisories and unifies aliases across pages", async () => {
   const pkg = parseDependencyPackage("npm:sample-codec");
   const pages: (string | undefined)[] = [];
