@@ -1080,3 +1080,26 @@ def test_projection_normalizes_invalid_legacy_code_evidence_bounds(
         ],
     )
     assert rendered_location in markdown
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", ""),
+        ("Plain finding title with numbers 123 and /path/to/file.py", "Plain finding title with numbers 123 and /path/to/file.py"),
+        ("https://example.com/a/b?x=1", "https://example.com/a/b?x=1"),
+        ("www.example.com/path", "www.example.com/path"),
+        ("a * b &amp; `code` [link]", r"a \* b \&amp; `code` \[link\]"),
+        ("https://example.com/?a=1&amp=2", "https://example.com/?a=1&amp=2"),
+    ],
+)
+def test_escape_markdown_preserves_output_with_fast_path(raw: str, expected: str) -> None:
+    assert PROJECTION._escape_markdown(raw) == expected
+
+
+def test_escape_markdown_skips_regex_substitution_when_unneeded(monkeypatch) -> None:
+    def fail_sub(*_args, **_kwargs):
+        raise AssertionError("re.sub should not run when no escapable characters are present")
+
+    monkeypatch.setattr(PROJECTION.re, "sub", fail_sub)
+    assert PROJECTION._escape_markdown("Plain summary without special chars.") == "Plain summary without special chars."

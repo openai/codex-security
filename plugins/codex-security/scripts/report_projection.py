@@ -32,6 +32,7 @@ WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
 ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
 WWW_LINK_RE = r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+MARKDOWN_ESCAPE_RE = re.compile(r"[\\`*_\[\]<>&]")
 
 
 class ReportProjectionError(ValueError):
@@ -47,6 +48,8 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
 
 
 def _escape_markdown(value: str) -> str:
+    if MARKDOWN_ESCAPE_RE.search(value) is None:
+        return value
     # Locate whole URLs before matching code spans: a URL can contain backticks.
     urls = [match.span() for match in re.finditer(WWW_LINK_RE, value)]
     # Preserve protocol-relative and fuzzy links without a domain/TLD table.
