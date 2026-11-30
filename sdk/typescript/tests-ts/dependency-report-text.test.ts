@@ -54,6 +54,48 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
     expect(render(model)).toContain("1 unresolved coverage item");
 });
 
+test.each([false, true])(
+  "the terminal summary prints each partial repository search reason once (matching limitation: %s)",
+  (withLimitation) => {
+    const reason = "The installed sample-codec version could not be read.";
+    const otherReason = "The optional dependency manifest was unavailable.";
+    const limitation = "The optional workspace was outside the review scope.";
+    const completeDetail = "The primary workspace search completed.";
+    const output = repositoryReport({
+      ...report([]),
+      limitations: withLimitation ? [reason, limitation] : [],
+    });
+    const repo = output.vulnerabilities[0]!.analyses.find(
+      (analysis) => analysis.analyzer === "repository",
+    )!;
+    const search = {
+      source: "Dependency discovery",
+      tool: "Package metadata",
+      scope: ["sample-codec"],
+      startedAt: null,
+      finishedAt: "2099-02-01T01:00:00Z",
+      result: "unknown" as const,
+      evidenceReferences: [],
+    };
+    repo.coverage!.searches.push(
+      { ...search, completeness: "partial", details: [reason, otherReason] },
+      { ...search, completeness: "partial", details: [reason] },
+      { ...search, completeness: "complete", details: [completeDetail] },
+    );
+
+    const summary = summarizeDependencyReport(prepareDependencyReport(output));
+    const lines = summary.split("\n");
+    expect(lines.filter((line) => line.includes(reason))).toEqual([
+      withLimitation
+        ? `  Gap: ${reason}`
+        : `  Partial repository search · ${reason}`,
+    ]);
+    expect(lines).toContain(`  Partial repository search · ${otherReason}`);
+    expect(summary).not.toContain(completeDetail);
+    if (withLimitation) expect(lines).toContain(`  Gap: ${limitation}`);
+  },
+);
+
 test("a no-match keeps its search context but receives no sampled evidence", () => {
   const output = renderDependencyReportMarkdown(stacksReport(stackReport()));
   const [sampled, missing] = output.split("Search coverage records");
