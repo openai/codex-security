@@ -1,10 +1,7 @@
 import { excerpts } from "../case-data.mjs";
+import { webpSources, decoded, plugin, image } from "../webp-data.mjs";
 import wheel from "../fixtures/media/pillow-10.0.0-wheel.json" with { type: "json" };
 
-const pillow = "dependencies/Pillow/src";
-const webp = "dependencies/libwebp/src";
-const plugin = pillow + "/PIL/WebPImagePlugin.py";
-const image = pillow + "/PIL/Image.py";
 const handlers = "thumbor/handlers/__init__.py";
 const engine = "thumbor/engines/pil.py";
 const jsonEngine = "thumbor/engines/json_engine.py";
@@ -36,18 +33,7 @@ const stage = [
     source: "fixtures/media/pillow-10.0.0-wheel.json",
     destination: artifact,
   },
-  {
-    kind: "src",
-    repository: "python-pillow/Pillow",
-    revision: "6e28ed1f36d0eb74053af54e1eddc9c29db698cd",
-    destination: pillow,
-  },
-  {
-    kind: "src",
-    repository: "webmproject/libwebp",
-    revision: "fd7bb21c0cb56e8a82e9bfa376164b842f433f3b",
-    destination: webp,
-  },
+  ...webpSources,
 ];
 
 const opened = [
@@ -64,26 +50,13 @@ const lazy = [
     "data, timestamp, duration = self._get_next()",
   ),
 ];
-const decoded = [
-  excerpts(plugin, "self._decoder.get_next()"),
-  excerpts(pillow + "/_webp.c", "WebPAnimDecoderGetNext(decp->dec"),
-  [
-    ...excerpts(
-      webp + "/dec/vp8l_dec.c",
-      "VP8LBuildHuffmanTable(table, HUFFMAN_TABLE_BITS",
-    ),
-    ...excerpts(
-      webp + "/utils/huffman_utils.c",
-      "BuildHuffmanTable(root_table, root_bits",
-    ),
-  ],
-];
+const fetchImage = excerpts(
+  handlers,
+  "await self._fetch(self.context.request.image_url)",
+  "self.context.request.engine.load(fetch_result.buffer, extension)",
+);
 const imaging = [
-  excerpts(
-    handlers,
-    "await self._fetch(self.context.request.image_url)",
-    "self.context.request.engine.load(fetch_result.buffer, extension)",
-  ),
+  fetchImage,
   excerpts(handlers, "await self.context.transformer.transform()"),
 ];
 const metadata = excerpts(
@@ -186,7 +159,7 @@ export const thumborCases = [
       ),
     ],
     [
-      ...imaging,
+      fetchImage,
       unchanged,
       excerpts(
         handlers,

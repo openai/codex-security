@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { sourceReader } from "../grade.mjs";
 import { namesCaller, supported } from "./grade.mjs";
 import { questions } from "./skill-questions.mjs";
@@ -87,7 +86,6 @@ export async function runBaseline(runSkill, scenario, repo, sha) {
   return {
     answer,
     usage,
-    promptSha256: createHash("sha256").update(prompt).digest("hex"),
     grade: {
       pass: errors.length === 0,
       ...(scenario.route && { callerCorrect }),

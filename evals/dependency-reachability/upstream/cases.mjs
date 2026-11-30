@@ -9,6 +9,7 @@ import { sanitizerCases } from "./sanitizer-cases.mjs";
 import { serviceCases } from "./service-cases.mjs";
 import { rolloutCases } from "./rollout-cases.mjs";
 import { thumborCases } from "./thumbor/cases.mjs";
+import { zulipCases } from "./zulip-cases.mjs";
 import { zipCases } from "./zip-cases.mjs";
 import { mimeReceiverSources } from "./receiver-data.mjs";
 
@@ -582,4 +583,5 @@ export const cases = [
   },
   ...challengeCases,
   ...thumborCases,
+  ...zulipCases,
 ];

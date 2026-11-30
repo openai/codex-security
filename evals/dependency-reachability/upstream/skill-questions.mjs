@@ -1,8 +1,9 @@
 import { thumborCases } from "./thumbor/cases.mjs";
+import { zulipCases } from "./zulip-cases.mjs";
 
 // Historical attack-path prompts; the investigator receives only the question.
 export const questions = new Map([
-  ...thumborCases.map(({ id, cve, callerScope }) => [
+  ...[...thumborCases, ...zulipCases].map(({ id, cve, callerScope }) => [
     id,
     `Assess ${cve}. ${callerScope} For this source-only question, use exploitable if the caller can reach the affected operation with controlled input under the stated assumptions.`,
   ]),

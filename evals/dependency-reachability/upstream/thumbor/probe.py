@@ -10,10 +10,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-import thumbor
+import thumbor.server
 from observe_huffman import observe_huffman
 from PIL import Image, _webp
-from thumbor import server
 from tornado.httpclient import AsyncHTTPClient
 from tornado.httpserver import HTTPServer
 from tornado.netutil import bind_sockets
@@ -80,13 +79,15 @@ async def replay(checkout, root, cases):
     body = (root / "input.webp").read_bytes()
     check(body[12:16] == b"VP8L", "Expected a lossless WebP")
 
-    config = server.get_config(str(checkout / "deployment" / "thumbor.conf"))
+    config = thumbor.server.get_config(str(checkout / "deployment" / "thumbor.conf"))
     config.FILE_LOADER_ROOT_PATH = str(root)
     config.FILE_STORAGE_ROOT_PATH = str(root / "uploads")
-    params = server.get_server_parameters([])
-    server.validate_config(config, params)
-    with server.get_context(params, config, server.get_importer(config)) as context:
-        http = HTTPServer(server.get_application(context))
+    params = thumbor.server.get_server_parameters([])
+    thumbor.server.validate_config(config, params)
+    with thumbor.server.get_context(
+        params, config, thumbor.server.get_importer(config)
+    ) as context:
+        http = HTTPServer(thumbor.server.get_application(context))
         sockets = bind_sockets(0, address="127.0.0.1")
         http.add_sockets(sockets)
         base = f"http://127.0.0.1:{sockets[0].getsockname()[1]}"

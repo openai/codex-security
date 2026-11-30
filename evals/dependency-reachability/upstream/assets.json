@@ -1,4 +1,8 @@
 {
+  "zulip/zulip@b85046eb08ad38226ebd62f47856a2cb15d1154a": {
+    "url": "https://codeload.github.com/zulip/zulip/tar.gz/b85046eb08ad38226ebd62f47856a2cb15d1154a",
+    "sha256": "a66ae703aa44298aa4fc700b5f04fdc91daee8b2209fea78f279896cab0fcdb1"
+  },
   "thumbor/thumbor@94c4f8d871a29619b1d23b9313c95a9e75b1d6cd": {
     "url": "https://codeload.github.com/thumbor/thumbor/tar.gz/94c4f8d871a29619b1d23b9313c95a9e75b1d6cd",
     "sha256": "75238a5a37eea100e8ffb96be3fa42b54f903650599d1e07c8b2731828613ae3"
