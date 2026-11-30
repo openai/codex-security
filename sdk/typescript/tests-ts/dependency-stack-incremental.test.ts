@@ -538,6 +538,47 @@ test.each(["hypothesis", "cve"])(
   },
 );
 
+test("reopening an older investigation surfaces callers missed by exact PyPI matching", async () => {
+  await using dir = await scopedTemporaryDirectory("resume-pypi-");
+  const { repo, state, run } = await fixture(dir.path);
+  const init = () =>
+    executeStackRun("init", {
+      repo,
+      state,
+      input: {
+        hypothesis: {
+          package: "PyPI:example_decoder",
+          description: "Is decode called?",
+        },
+        sinks: [
+          { ...sink, package: "example_decoder", versionScheme: "pep440" },
+        ],
+      },
+    });
+  await init();
+  await run("record-observations", capture("debugger"));
+  const id = "captures/0/stacks/0";
+  // The old matcher missed example-decoder and accepted this claimless answer.
+  const store = new DependencyAttemptStore(state, { create: false });
+  try {
+    store.delete("live-run", "normalized-sink-matches");
+    store.set("stack-assessment", id, {
+      workItemId: id,
+      verdict: "unknown",
+      reason: "No match",
+      supportingClaims: [],
+      remainingQuestions: ["Does decode run?"],
+      frameIndices: [0, 1],
+    });
+  } finally {
+    store.close();
+  }
+  await init();
+  expect(await run("next")).toMatchObject({
+    workItem: { id, sinkMatches: [{ sinkId: sink.id, rawIndex: 0 }] },
+  });
+});
+
 test("packet-bound verification rejects added work while direct finalize retains it", async () => {
   await using dir = await scopedTemporaryDirectory("incremental-stack-bound-");
   const { repo, state, run, recordQuery, assessUnknown } = await fixture(
