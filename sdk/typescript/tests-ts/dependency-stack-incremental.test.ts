@@ -579,6 +579,59 @@ test("reopening an older investigation surfaces callers missed by exact PyPI mat
   });
 });
 
+test("new matches stale whole-work-item citations and their dependent claims", async () => {
+  await using dir = await scopedTemporaryDirectory("incremental-stack-claims-");
+  const { repo, state, run, assessUnknown } = await fixture(dir.path);
+  const init = (input: unknown) =>
+    executeStackRun("init", { repo, state, input });
+  await init({ cve });
+  await run("record-observations", capture("debugger"));
+  const { workItem, receiptId } = (await run("next")) as {
+    workItem: { id: string };
+    receiptId: string;
+  };
+  const record = (claim: unknown) =>
+    run("record-claims", { claims: [claim] }) as Promise<{
+      claims: DependencyClaimReference[];
+    }>;
+  const whole = {
+    id: "capture",
+    scope: "decoder",
+    payload: "No registered sink matched.",
+    receiptIds: [receiptId],
+  };
+  const original = await record(whole);
+  const dependent = await record({
+    id: "dependent",
+    scope: "decoder",
+    payload: "The sink remains unidentified.",
+    dependencies: original.claims,
+  });
+  await assessUnknown(workItem.id, dependent.claims);
+  await init({ sinks: [sink] });
+  expect(
+    await run("query-claims", { ids: ["capture", "dependent"] }),
+  ).toMatchObject({
+    claims: [
+      { id: "capture", state: "stale" },
+      { id: "dependent", state: "stale" },
+    ],
+  });
+  await expect(assessUnknown(workItem.id, dependent.claims)).rejects.toThrow(
+    /stale/,
+  );
+  await expect(record({ ...whole, expectedRevision: 1 })).rejects.toThrow(
+    /revise/i,
+  );
+  const revised = await record({
+    ...whole,
+    expectedRevision: 1,
+    payload: "The captured decoder now matches the registered sink.",
+  });
+  await assessUnknown(workItem.id, revised.claims);
+  expect(await run("finalize")).toMatchObject({ verdict: "unknown" });
+});
+
 test("packet-bound verification rejects added work while direct finalize retains it", async () => {
   await using dir = await scopedTemporaryDirectory("incremental-stack-bound-");
   const { repo, state, run, recordQuery, assessUnknown } = await fixture(
