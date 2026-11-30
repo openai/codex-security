@@ -32,6 +32,7 @@
 - document experimental dependency exploitability ([#2853](https://github.com/openai/codex-security/pull/2853))
 - compare Python versions with release labels ([#2818](https://github.com/openai/codex-security/pull/2818))
 - let reviewed dependency claims cite command results ([#2778](https://github.com/openai/codex-security/pull/2778))
+- page oversized dependency investigation inputs ([#2783](https://github.com/openai/codex-security/pull/2783))
 
 </details>
 
