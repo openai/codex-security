@@ -53,4 +53,20 @@ node --input-type=module -e 'import {commitFixture} from "./evals/dependency-rea
 printf '%s\n' "$repo"
 ```
 
-Point the tool at the printed directory. For example, start at `zerver.lib.upload.base.resize_avatar` and find the callers back to the avatar endpoint. Check that the ordinary attachment endpoint is excluded. Record time to first answer with an empty tool index, then repeat the same query in the same process and record the warm median. Report the tool version, files indexed, cache state and whether it found the path. Keep these times separate from the full agent invocation above.
+For a query with a known answer, ask for the direct callers of `resize_avatar` at `zerver/lib/upload/base.py:62`. Try the full checkout first. For a fixed application scope, this command writes a list of the 629 Python files under `zerver/` outside tests and migrations. Supply it as an explicit file list if the tool supports one. The checkout stays unchanged.
+
+```sh
+git -C "$repo" ls-files -- 'zerver/*.py' ':!zerver/tests/**' ':!zerver/migrations/**' > "$out/zerver-files.txt"
+```
+
+There are **ten direct call sites in six methods** in that scope. Line numbers are for the pinned revision.
+
+| Caller method             | `zerver/lib/upload/local.py` | `zerver/lib/upload/s3.py` |
+| ------------------------- | ---------------------------- | ------------------------- |
+| `write_avatar_images`     | 124, 127                     | 277, 286                  |
+| `ensure_avatar_image`     | 167, 169                     | 340, 342                  |
+| `upload_realm_icon_image` | 187                          | 375                       |
+
+Searching all 1,501 tracked Python files adds eight calls in tests and one in `tools/setup/generate_integration_bots_avatars.py:51`. Definitions and imports do not count as calls. For the HTTP avatar case only the two calls in the local `write_avatar_images` run. The ordinary attachment request reaches none of them.
+
+Record time to first answer with an empty tool index, then repeat the query in the same process and record the warm median. Try a different symbol as well to distinguish a cached answer from reusing the index. Report the tool version, files selected and indexed, and how many expected call sites it returned. If discovery stops at a limit, record that separately. Keep query timings separate from the full agent invocation above.
