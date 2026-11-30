@@ -146,12 +146,12 @@ test("interactive package questions survive resume and use the standard report f
   const { repo, state, run } = await fixture(dir.path);
   const hypothesis = {
     package: "PyPI:example-decoder",
-    description: "Did decode run in 1.0.0? <sample>",
+    description: "Did decode run in an affected version? <sample>",
   };
   const selected = {
     ...sink,
     versionScheme: "pep440",
-    affectedVersions: ["==1.0.0"],
+    affectedVersions: ["==1.0.0", ">=2.0, <3.0"],
     preconditions: [],
   };
   const callerScope = "Decoder service";
@@ -251,8 +251,10 @@ test("interactive package questions survive resume and use the standard report f
   const html = renderDependencyReport(output);
   expect(html).toContain(hypothesis.package);
   expect(html).toContain("&lt;sample&gt;");
-  expect(html).toContain("==1.0.0");
-  expect(renderDependencyReportMarkdown(output)).toContain("==1.0.0");
+  expect(html).toContain("==1.0.0 OR &gt;=2.0, &lt;3.0");
+  expect(renderDependencyReportMarkdown(output)).toContain(
+    "==1.0.0 OR >=2.0, <3.0",
+  );
 });
 
 function capture(origin: string) {
