@@ -714,7 +714,7 @@ test("the stack process gets a private Codex home and can write only its workspa
   const status = await runCodexSkillCommand(
     ["-e", script, "--"],
     {
-      command: "exploitability check",
+      command: "exploitability",
       auth: "auto",
       stackTarget: target,
       directory: work,

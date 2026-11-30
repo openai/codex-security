@@ -284,7 +284,7 @@ async function checkReviewed(source: "inline" | "native") {
         expect(args).toContain('model_provider="openrouter"');
         expect(args).toContain('model="fixture-model"');
         expect(args[0]).toBe(output?.appServer ? "app-server" : "exec");
-        expect(output?.command).toBe("exploitability check");
+        expect(output?.command).toBe("exploitability");
         expect(requestMetadata(args)).toMatchObject({
           codex_security_surface: "cli",
           codex_security_command: "exploitability",

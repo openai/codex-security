@@ -1343,8 +1343,7 @@ that command. Model, effort, and provider choices carry into patch-risk assessme
 Model requests include Codex Security attribution in `responses_api_metadata`:
 `codex_security_surface` (`cli` or `sdk`), `codex_security_command`,
 `codex_security_package_version`, and `codex_security_plugin_version` when the
-selected plugin declares a version. For `exploitability check`, the request
-uses the top-level command `exploitability`. The shared context adds
+selected plugin declares a version. The shared context adds
 `codex_security_provider` for the configured provider family when the wrapper
 selects a provider, and
 `codex_security_scan_mode` for scans. Custom provider names use `custom`.
