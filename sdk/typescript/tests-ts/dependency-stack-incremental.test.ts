@@ -511,7 +511,8 @@ test.each(["hypothesis", "cve"])(
     };
     // Exercise both an existing supporting claim and a claimless assessment.
     const claims = subject === "cve" ? await cite() : [];
-    await pending(workItem.id, claims);
+    if (claims.length) await assessUnknown(workItem.id, claims);
+    else await pending(workItem.id);
     expect(await run("next")).toMatchObject({ workItem: null });
 
     const added = { ...sink, id: "async", function: "decodeAsync" };
@@ -522,6 +523,11 @@ test.each(["hypothesis", "cve"])(
         sinkMatches: [{ sinkId: added.id, rawIndex: 0 }],
       },
     });
+    // A retry from before the new match must be checked against the new work.
+    // The claimless assessment now needs a question check, while an unchanged
+    // answer with a valid frame citation can still be recorded.
+    if (!claims.length)
+      await expect(pending(workItem.id)).rejects.toThrow(/attempted check/);
     await assessUnknown(workItem.id, claims.length ? claims : await cite());
     await init({ sinks: [added] });
     expect(await run("next")).toMatchObject({ workItem: null });
