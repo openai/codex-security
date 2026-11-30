@@ -96,6 +96,41 @@ test.each([false, true])(
   },
 );
 
+test("the terminal summary omits checkout trace match counts and keeps coverage gaps", () => {
+  const gap = "time budget";
+  const matchCount = "2 structural trace entries and 1 text match groups.";
+  const render = (limitations: string[]) => {
+    const output = repositoryReport({ ...report([]), limitations });
+    const repo = output.vulnerabilities[0]!.analyses.find(
+      (analysis) => analysis.analyzer === "repository",
+    )!;
+    repo.coverage!.searches.push({
+      source: "Checkout trace graph",
+      tool: "trace_codex_security_code",
+      scope: ["Checkout search scope"],
+      startedAt: null,
+      finishedAt: "2099-02-01T01:00:00Z",
+      result: "matches",
+      completeness: "partial",
+      details: [gap, matchCount],
+      evidenceReferences: [],
+    });
+    return summarizeDependencyReport(prepareDependencyReport(output));
+  };
+
+  const summary = render([]);
+  expect(summary.split("\n").filter((line) => line.includes(gap))).toEqual([
+    `  Partial repository search · ${gap}`,
+  ]);
+  expect(summary).not.toContain(matchCount);
+
+  const withLimitation = render([gap]);
+  expect(
+    withLimitation.split("\n").filter((line) => line.includes(gap)),
+  ).toEqual([`  Gap: ${gap}`]);
+  expect(withLimitation).not.toContain(matchCount);
+});
+
 test("a no-match keeps its search context but receives no sampled evidence", () => {
   const output = renderDependencyReportMarkdown(stacksReport(stackReport()));
   const [sampled, missing] = output.split("Search coverage records");
