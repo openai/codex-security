@@ -1,0 +1,125 @@
+name: Reproduce Windows PowerShell launch denial
+
+on:
+  push:
+    branches:
+      - test/windows-powershell-launch-denial
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: windows-2025
+    if: github.repository == 'openai/codex-security'
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install released CLI and create a synthetic fixture
+        shell: cmd
+        run: |
+          mkdir "%RUNNER_TEMP%\cli-repro\fixture" || exit /b 1
+          cd /d "%RUNNER_TEMP%\cli-repro" || exit /b 1
+          call npm install --no-audit --no-fund @openai/codex-security@0.10.1 || exit /b 1
+          git -C fixture init -q || exit /b 1
+          echo Synthetic scan fixture>fixture\README.md
+          git -C fixture add README.md || exit /b 1
+          git -C fixture -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture || exit /b 1
+      - name: Exercise the standalone CLI with Windows PowerShell denied
+        if: runner.environment == 'github-hosted'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location (Join-Path $env:RUNNER_TEMP 'cli-repro')
+          Import-Module AppLocker
+          $log = 'Microsoft-Windows-AppLocker/EXE and DLL'
+          $policyBefore = Join-Path (Get-Location) 'applocker-before.xml'
+          Get-AppLockerPolicy -Local -Xml | Set-Content -Encoding UTF8 $policyBefore
+          [xml]$effective = Get-AppLockerPolicy -Effective -Xml
+          $exeRules = @($effective.SelectNodes('/AppLockerPolicy/RuleCollection[@Type="Exe"]/*'))
+          if ($exeRules.Count -gt 0) {
+            throw 'The hosted runner already has executable rules. Use a fresh runner.'
+          }
+          & wevtutil.exe sl $log /e:true
+          if ($LASTEXITCODE -ne 0) { throw 'Could not enable the AppLocker event log.' }
+          Start-Service AppIDSvc
+          $env:CODEX_SECURITY_STATE_DIR = Join-Path (Get-Location) 'isolated-state'
+          # No real API credential is expected on the runner. This target rejects model requests.
+          $env:OPENAI_BASE_URL = 'http://127.0.0.1:1/v1'
+          Remove-Item Env:OPENAI_API_KEY, Env:CODEX_API_KEY -ErrorAction SilentlyContinue
+          $trace = Join-Path (Get-Location) 'trace-launch.cjs'
+          @'
+          const { ChildProcess } = require('node:child_process');
+          const { basename } = require('node:path').win32;
+          const prototype = ChildProcess.prototype;
+          const spawn = prototype.spawn;
+          const emit = prototype.emit;
+          function record(file, error) {
+            if (file) {
+              console.error('CLI launch failure: ' + JSON.stringify({
+                executable: basename(file),
+                code: error?.code,
+              }));
+            }
+          }
+          prototype.spawn = function (options) {
+            try {
+              return spawn.call(this, options);
+            } catch (error) {
+              record(options.file, error);
+              throw error;
+            }
+          };
+          prototype.emit = function (event, ...args) {
+            if (event === 'error') record(this.spawnfile, args[0]);
+            return emit.call(this, event, ...args);
+          };
+          '@ | Set-Content -Encoding ASCII $trace
+          $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $denyPolicy = Join-Path (Get-Location) 'applocker-test.xml'
+          @"
+          <AppLockerPolicy Version="1">
+            <RuleCollection Type="Exe" EnforcementMode="Enabled">
+              <FilePathRule Id="e0b3b31a-16e2-49da-936f-8b1a684248ea" Name="Allow other executables on the clean test runner" Description="" UserOrGroupSid="S-1-1-0" Action="Allow">
+                <Conditions><FilePathCondition Path="*" /></Conditions>
+              </FilePathRule>
+              <FilePathRule Id="026ef8c6-b072-4727-86ad-cb0e9960995c" Name="Deny Windows PowerShell for the test account" Description="" UserOrGroupSid="$user" Action="Deny">
+                <Conditions><FilePathCondition Path="$powershell" /></Conditions>
+              </FilePathRule>
+            </RuleCollection>
+          </AppLockerPolicy>
+          "@ | Set-Content -Encoding UTF8 $denyPolicy
+          try {
+            Set-AppLockerPolicy -XmlPolicy $denyPolicy -Merge
+            $installedPolicy = Get-AppLockerPolicy -Effective
+            $decision = Test-AppLockerPolicy -PolicyObject $installedPolicy -Path $powershell -User "$env:USERDOMAIN\$env:USERNAME"
+            if ($decision.PolicyDecision -ne 'Denied') { throw 'PowerShell deny rule is not effective.' }
+            $latest = Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction SilentlyContinue
+            $afterRecord = if ($null -eq $latest) { 0 } else { $latest.RecordId }
+            $started = Get-Date
+            & $env:ComSpec /d /c 'node --require .\trace-launch.cjs .\node_modules\@openai\codex-security\bin\codex-security.mjs scan fixture > cli.log 2>&1'
+            $scanExit = $LASTEXITCODE
+            $cliOutput = Get-Content cli.log -Raw
+            Write-Host "Standalone CLI exit code: $scanExit"
+            Write-Host $cliOutput
+            $event = $null
+            for ($attempt = 0; $attempt -lt 10 -and $null -eq $event; $attempt++) {
+              $event = Get-WinEvent -FilterHashtable @{LogName = $log; Id = 8004; StartTime = $started} -ErrorAction SilentlyContinue |
+                Where-Object { $_.RecordId -gt $afterRecord -and $_.ToXml() -match '(?i)\\powershell\.exe' } |
+                Select-Object -First 1
+              if ($null -eq $event) { Start-Sleep -Seconds 1 }
+            }
+            if ($event) { Write-Host ($event.ToXml()) }
+            $launchDenied = $cliOutput -match '(?i)CLI launch failure: \{"executable":"powershell\.exe","code":"[^"]+"\}'
+            if ($scanExit -eq 0 -or $cliOutput -notmatch '(?i)private Windows credential home' -or -not $launchDenied -or $null -eq $event) {
+              throw 'Inconclusive. Required evidence is a credential-home failure, the CLI launch error, and a matching PowerShell block event.'
+            }
+            Write-Host 'Confirmed on this runner: Windows blocked powershell.exe during standalone CLI credential setup.'
+          } finally {
+            Set-AppLockerPolicy -XmlPolicy $policyBefore
+          }
+          exit 0
