@@ -30,7 +30,6 @@ use windows_sys::Win32::{
         ERROR_INVALID_ACL, ERROR_PATH_NOT_FOUND, GENERIC_ALL, GENERIC_WRITE, OBJ_CASE_INSENSITIVE,
         OBJ_DONT_REPARSE, UNICODE_STRING,
     },
-    Globalization::lstrlenW,
     Security::{
         Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -294,12 +293,20 @@ impl Task for ReadWindowsCredentialDescriptor {
             return Ok(result);
         }
         if converted != 0 {
-            // Windows returns a null-terminated string and may allocate extra space.
-            let value = unsafe { std::slice::from_raw_parts(text, lstrlenW(text) as usize) };
-            let sddl = String::from_utf16(value);
+            // The buffer size may include space after the string's terminator.
+            let end =
+                (0..buffer_length as usize).find(|offset| unsafe { text.add(*offset).read() == 0 });
+            let sddl = end.map(|length| {
+                String::from_utf16(unsafe { std::slice::from_raw_parts(text, length) })
+            });
             unsafe { LocalFree(text.cast()) };
-            result.descriptor =
-                Some(sddl.map_err(|error| napi::Error::from_reason(error.to_string()))?);
+            match sddl {
+                Some(value) => {
+                    result.descriptor =
+                        Some(value.map_err(|error| napi::Error::from_reason(error.to_string()))?);
+                }
+                None => result.error = ERROR_INVALID_ACL,
+            }
         }
         Ok(result)
     }
@@ -325,12 +332,13 @@ pub fn resolve_windows_credential_alias(alias: String) -> napi::Result<String> {
         .chain([0])
         .collect();
     let mut descriptor = null_mut();
+    let mut descriptor_size = 0;
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
             1,
             &mut descriptor,
-            null_mut(),
+            &mut descriptor_size,
         )
     } == 0
     {
@@ -340,8 +348,13 @@ pub fn resolve_windows_credential_alias(alias: String) -> napi::Result<String> {
         )));
     }
     let mut owner = null_mut();
-    let sid = if unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, null_mut()) } == 0 {
+    let mut owner_defaulted = 0;
+    let sid = if unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut owner_defaulted) }
+        == 0
+    {
         Err(unsafe { GetLastError() })
+    } else if owner.is_null() {
+        Err(ERROR_INVALID_ACL)
     } else {
         unsafe { sid_string(owner) }
     };
