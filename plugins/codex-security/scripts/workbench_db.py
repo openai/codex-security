@@ -1422,12 +1422,22 @@ def complete_scan_locked(
     }
     manifest_digest = published_manifest_digest(scan_dir, manifest)
     reported_count = progress.reported_scope_file_count(_WORKBENCH_DB_CONTEXT, scan)
+    finalized_review_json = None
+    if not prepared.was_sealed and "coverageRef" not in manifest["scan"]:
+        finalized_review_json = json.dumps(
+            {"manifestDigest": manifest_digest, "deferred": prepared.coverage["deferred"]},
+            allow_nan=False,
+        )
     if prepare_only:
         connection.execute("BEGIN IMMEDIATE")
         with connection:
             updated = connection.execute(
-                "UPDATE scans SET completion_warnings_json = ? WHERE id = ? AND status = 'running'",
-                (json.dumps(warnings), scan["id"]),
+                """
+                UPDATE scans SET completion_warnings_json = ?,
+                    finalized_review_json = COALESCE(?, finalized_review_json)
+                WHERE id = ? AND status = 'running'
+                """,
+                (json.dumps(warnings), finalized_review_json, scan["id"]),
             )
             if updated.rowcount != 1:
                 raise SystemExit("Only a running scan can be prepared for completion.")
@@ -1523,7 +1533,9 @@ def complete_scan_locked(
             UPDATE scans
             SET status = 'complete', phase = 'reporting', completed_at = ?, updated_at = ?,
                 log_completed_at = ?, seal_manifest_digest = ?, cost_json = ?,
-                completion_warnings_json = ?
+                completion_warnings_json = ?,
+                finalized_review_json = COALESCE(?, finalized_review_json),
+                completed_scope_file_count = ?
             WHERE id = ? AND status = 'running'
             """,
             (
@@ -1533,6 +1545,8 @@ def complete_scan_locked(
                 manifest_digest,
                 cost_json,
                 json.dumps(warnings),
+                finalized_review_json,
+                reported_count,
                 scan["id"],
             ),
         )
@@ -1834,9 +1848,14 @@ def set_scan_cost_limit(connection: sqlite3.Connection, args: argparse.Namespace
     return {"scanId": scan["id"], "maxCostUsd": limit}
 
 
-def coverage_summary_for_history(scan: sqlite3.Row) -> dict[str, Any]:
+def coverage_summary_for_history(
+    scan: sqlite3.Row, *, include_deferred: bool = False
+) -> dict[str, Any]:
     return scan_history.coverage_summary_for_history(
-        _WORKBENCH_DB_CONTEXT, scan, require_canonical_scan_directory
+        _WORKBENCH_DB_CONTEXT,
+        scan,
+        require_canonical_scan_directory,
+        include_deferred=include_deferred,
     )
 
 
@@ -2756,8 +2775,21 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
     )
     if result["scan"]["progress"]["status"] != "running":
         scan = require_scan(connection, args.scan_id)
+        include_coverage_details = args.include_coverage_details and scan["status"] == "complete"
+        if include_coverage_details:
+            files_total = result["scan"]["progress"]["coverage"]["filesTotal"]
+            if files_total is not None:
+                result["scan"]["sourceFileCountEstimated"] = (
+                    scan["completed_scope_file_count"] != files_total
+                )
         try:
-            result["scan"] = dict(result["scan"], coverage=coverage_summary_for_history(scan))
+            result["scan"] = dict(
+                result["scan"],
+                coverage=coverage_summary_for_history(
+                    scan,
+                    include_deferred=include_coverage_details,
+                ),
+            )
         except (OSError, RuntimeError, SystemExit):
             pass  # Historical artifacts may no longer be available or verifiable.
     return result

@@ -306,7 +306,11 @@ export function renderScanHistory(
     } else if (typeof result["updatedAt"] === "string") {
       lines.push(`  ${strong("UPDATED")}  ${clean(result["updatedAt"])}`);
     }
-    const canonicalCoverage = result["coverage"] as CoverageSummary | undefined;
+    const canonicalCoverage = result["coverage"] as
+      | (CoverageSummary & {
+          deferredReview?: { reason: string; paths: string[] }[];
+        })
+      | undefined;
     if (canonicalCoverage) {
       wrap(
         formatCoverageScopeParts(canonicalCoverage),
@@ -375,7 +379,38 @@ export function renderScanHistory(
     }
     const coverage = (result["progress"] as JsonObject)["coverage"] as
       JsonObject | undefined;
-    if (coverage) {
+    if (status === "complete") {
+      if (coverage?.["filesTotal"] != null) {
+        const estimate =
+          result["sourceFileCountEstimated"] === true ? " (estimated)" : "";
+        lines.push(
+          `  ${strong("SOURCE FILES")}  ${clean(coverage["filesTotal"])} in scope${estimate}`,
+        );
+      }
+      if (
+        coverage?.["closedRows"] != null &&
+        coverage["worklistRows"] != null
+      ) {
+        lines.push(
+          `  ${strong("REVIEW TASKS")}  ${clean(coverage["closedRows"])} of ${clean(coverage["worklistRows"])} closed`,
+        );
+      }
+      const deferred = canonicalCoverage?.deferredReview;
+      lines.push(`  ${strong("DEFERRED REVIEW")}`);
+      if (!deferred?.length) {
+        wrap(
+          deferred
+            ? "None recorded in saved review state"
+            : "Saved review state unavailable or unverifiable",
+          4,
+        );
+      } else {
+        for (const { reason, paths } of deferred) {
+          wrap(reason, 6, "    • ");
+          for (const path of paths) wrap([path], 6);
+        }
+      }
+    } else if (coverage) {
       const parts = [
         ...(coverage["worklistRows"] == null
           ? []
