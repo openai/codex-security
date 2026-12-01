@@ -92,7 +92,13 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
                         },
                     }
                 ],
-                "reviews": [{"workerId": worker_id, "attempt": attempt, "completeness": "partial"}],
+                "reviews": [
+                    {
+                        "workerId": worker_id,
+                        "attempt": provenance_attempt,
+                        "completeness": "partial" if owns_candidate else "complete",
+                    }
+                ],
             }
         )
     )
@@ -102,6 +108,13 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     scan.recover()
     coverage = read_review_state(workbench_db, scan.scan_dir)
     pending = [row for row in coverage["deferred"] if row.get("reason") == task["reason"]]
+    assert [
+        row["completeness"]
+        for row in coverage["reviews"]
+        if row.get("workerId") == worker_id
+        and type(row.get("attempt")) is int
+        and row["attempt"] == attempt
+    ] == ["partial"]
     needs_follow_up = not (newer_parent and owns_candidate)
     assert len(pending) == int(needs_follow_up)
     assert (
