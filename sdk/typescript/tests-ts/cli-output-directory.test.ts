@@ -145,6 +145,7 @@ describe("CLI output directory permissions", () => {
         error: 5,
         ...(hasRejectedPath && {
           rejectedPath: Buffer.from(rejected, "utf16le"),
+          reason: "Untrusted directory owner",
         }),
       }));
       using _loader = await mockWindowsOutputBinding(() => ({
@@ -172,7 +173,9 @@ describe("CLI output directory permissions", () => {
         status: "failed",
         code: "SCAN_FAILED",
         message: hasRejectedPath
-          ? generic + ". Rejected directory: " + rejected
+          ? generic +
+            ". Untrusted directory owner. Rejected directory: " +
+            rejected
           : generic,
       });
       expect(details).toHaveBeenCalledTimes(hasDetails ? 1 : 0);

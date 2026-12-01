@@ -2682,7 +2682,7 @@ async function windowsOutputBinding() {
       path: Buffer,
       writableLeaf?: boolean,
       retainedDirectory?: string,
-    ): { error: number; rejectedPath?: Buffer };
+    ): { error: number; rejectedPath?: Buffer; reason?: string };
   };
 }
 
@@ -2706,11 +2706,12 @@ export async function requireWindowsOutputPath(
       retainedDirectory,
     );
   if (error === 0) return;
+  const reason = details?.reason ? `. ${details.reason}` : "";
   const rejected = details?.rejectedPath?.toString("utf16le");
   const suffix =
     rejected === undefined ? "" : `. Rejected directory: ${rejected}`;
   throw new OutputDirectoryError(
-    `Scan output directory or its parent could not be trusted (Windows error ${error}): ${path}${suffix}`,
+    `Scan output directory or its parent could not be trusted (Windows error ${error}): ${path}${reason}${suffix}`,
   );
 }
 

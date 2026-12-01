@@ -169,12 +169,19 @@ fn inspect_dacl(acl: *const ACL, user: &str) -> Result<u32, u32> {
     })
 }
 
-fn output_rights(file: &File, user: &str) -> Result<u32, u32> {
-    let attributes = file.metadata().map_err(io_error)?.file_attributes();
+fn output_rights(file: &File, user: &str, path: &Path) -> Result<u32, OutputPathError> {
+    let at_path = |code| OutputPathError::at(code, path);
+    let attributes = file
+        .metadata()
+        .map_err(|e| at_path(io_error(e)))?
+        .file_attributes();
     if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
         != FILE_ATTRIBUTE_DIRECTORY
     {
-        return Err(ERROR_ACCESS_DENIED);
+        return Err(OutputPathError::denied(
+            path,
+            "Expected a directory without a reparse point",
+        ));
     }
     let mut owner = null_mut();
     let mut acl = null_mut();
@@ -192,15 +199,17 @@ fn output_rights(file: &File, user: &str) -> Result<u32, u32> {
         )
     };
     if error != 0 {
-        return Err(error);
+        return Err(at_path(error));
     }
-    let rights = unsafe { sid_string(owner) }.and_then(|sid| {
-        if trusted(&sid, user) {
-            inspect_dacl(acl, user)
-        } else {
-            Err(ERROR_ACCESS_DENIED)
-        }
-    });
+    let rights = unsafe { sid_string(owner) }
+        .map_err(at_path)
+        .and_then(|sid| {
+            if trusted(&sid, user) {
+                inspect_dacl(acl, user).map_err(at_path)
+            } else {
+                Err(OutputPathError::denied(path, "Untrusted directory owner"))
+            }
+        });
     unsafe { LocalFree(descriptor) };
     rights
 }
@@ -257,6 +266,7 @@ fn relative_directory(
 pub(crate) struct OutputPathError {
     pub(crate) code: u32,
     path: PathBuf,
+    reason: Option<&'static str>,
 }
 
 impl OutputPathError {
@@ -264,6 +274,14 @@ impl OutputPathError {
         Self {
             code,
             path: path.to_path_buf(),
+            reason: None,
+        }
+    }
+
+    fn denied(path: &Path, reason: &'static str) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::at(ERROR_ACCESS_DENIED, path)
         }
     }
 }
@@ -303,12 +321,7 @@ pub(crate) fn inspect_output_path(
         let file = match opened {
             Ok(file) => file,
             Err(error @ (ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) => {
-                if replaceable(parent, 0) {
-                    return Err(OutputPathError::at(
-                        ERROR_ACCESS_DENIED,
-                        entry.parent().unwrap_or(entry),
-                    ));
-                }
+                check_replacement(entry, parent, 0)?;
                 if create.is_none() {
                     return if writable_leaf.is_some() {
                         Err(at_entry(error))
@@ -333,26 +346,30 @@ pub(crate) fn inspect_output_path(
             }
             Err(error) => return Err(at_entry(error)),
         };
-        let rights = output_rights(&file, user).map_err(at_entry)?;
-        if replaceable(parent, rights) {
-            return Err(at_entry(ERROR_ACCESS_DENIED));
-        }
+        let rights = output_rights(&file, user, entry)?;
+        check_replacement(entry, parent, rights)?;
         if entry == path && writable_leaf == Some(true) && rights & SET_REPARSE_POINT != 0 {
             // Windows can retag only an empty directory. A known child that
             // another user cannot remove keeps a resumed output nonempty.
             let name = retained_directory
                 .filter(|name| Path::new(name).file_name() == Some(*name))
-                .ok_or_else(|| at_entry(ERROR_ACCESS_DENIED))?;
+                .ok_or_else(|| {
+                    OutputPathError::denied(entry, "Directory can become a reparse point")
+                })?;
             if rights & FILE_DELETE_CHILD != 0 {
-                return Err(at_entry(ERROR_ACCESS_DENIED));
+                return Err(OutputPathError::denied(
+                    entry,
+                    "Directory allows deleting retained children",
+                ));
             }
-            let at_child = |code| OutputPathError {
-                code,
-                path: entry.join(name),
-            };
-            let child = relative_directory(&file, name, None).map_err(at_child)?;
-            if output_rights(&child, user).map_err(at_child)? & DELETE != 0 {
-                return Err(at_child(ERROR_ACCESS_DENIED));
+            let stored = entry.join(name);
+            let child = relative_directory(&file, name, None)
+                .map_err(|code| OutputPathError::at(code, &stored))?;
+            if output_rights(&child, user, &stored)? & DELETE != 0 {
+                return Err(OutputPathError::denied(
+                    &stored,
+                    "Retained directory can be deleted",
+                ));
             }
         }
         ancestors.push(file);
@@ -365,9 +382,24 @@ pub(crate) fn inspect_output_path(
     }
 }
 
-fn replaceable(parent: u32, child: u32) -> bool {
-    parent & (FILE_ADD_SUBDIRECTORY | SET_REPARSE_POINT) != 0
-        && (parent & FILE_DELETE_CHILD != 0 || child & DELETE != 0)
+fn check_replacement(entry: &Path, parent: u32, child: u32) -> Result<(), OutputPathError> {
+    if parent & (FILE_ADD_SUBDIRECTORY | SET_REPARSE_POINT) == 0 {
+        return Ok(());
+    }
+    // A delete-child grant lets the parent override even a private child's ACL.
+    if parent & FILE_DELETE_CHILD != 0 {
+        return Err(OutputPathError::denied(
+            entry.parent().unwrap_or(entry),
+            "Directory allows replacing its children",
+        ));
+    }
+    if child & DELETE != 0 {
+        return Err(OutputPathError::denied(
+            entry,
+            "Directory can be replaced through its parent",
+        ));
+    }
+    Ok(())
 }
 
 #[napi]
@@ -380,9 +412,11 @@ pub fn validate_windows_output_path(
 }
 
 #[napi(object)]
+#[derive(Default)]
 pub struct WindowsOutputPathDetails {
     pub error: u32,
     pub rejected_path: Option<Buffer>,
+    pub reason: Option<String>,
 }
 
 #[napi]
@@ -397,7 +431,7 @@ pub fn validate_windows_output_path_details(
         Err(error) => {
             return Ok(WindowsOutputPathDetails {
                 error,
-                rejected_path: None,
+                ..Default::default()
             })
         }
     };
@@ -411,11 +445,9 @@ pub fn validate_windows_output_path_details(
     .map_or_else(
         |failure| WindowsOutputPathDetails {
             error: failure.code,
+            reason: failure.reason.map(str::to_owned),
             rejected_path: Some(wide_bytes(failure.path.as_os_str().encode_wide())),
         },
-        |()| WindowsOutputPathDetails {
-            error: 0,
-            rejected_path: None,
-        },
+        |()| WindowsOutputPathDetails::default(),
     ))
 }
