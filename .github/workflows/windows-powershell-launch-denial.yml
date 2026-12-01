@@ -28,132 +28,111 @@ jobs:
           echo Synthetic scan fixture>fixture\README.md
           git -C fixture add README.md || exit /b 1
           git -C fixture -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture || exit /b 1
-      - name: Exercise the standalone CLI with Windows PowerShell denied
+      - name: Reproduce native execute denial on an isolated PowerShell copy
         if: runner.environment == 'github-hosted'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           Set-Location (Join-Path $env:RUNNER_TEMP 'cli-repro')
-          Import-Module AppLocker
-          $log = 'Microsoft-Windows-AppLocker/EXE and DLL'
-          $policyBefore = Join-Path (Get-Location) 'applocker-before.xml'
-          Get-AppLockerPolicy -Local -Xml | Set-Content -Encoding UTF8 $policyBefore
-          [xml]$effective = Get-AppLockerPolicy -Effective -Xml
-          $exeRules = @($effective.SelectNodes('/AppLockerPolicy/RuleCollection[@Type="Exe"]/*'))
-          if ($exeRules.Count -gt 0) {
-            throw 'The hosted runner already has executable rules. Use a fresh runner.'
-          }
-          & wevtutil.exe sl $log /e:true
-          if ($LASTEXITCODE -ne 0) { throw 'Could not enable the AppLocker event log.' }
-          Start-Service AppIDSvc
           $privateRoot = Join-Path $env:USERPROFILE '.codex-security-ci-temp'
           New-Item -ItemType Directory -Path $privateRoot -Force | Out-Null
           $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-          & icacls.exe $privateRoot /inheritance:r /grant:r "*${sid}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+          & icacls.exe $privateRoot /inheritance:r /grant:r ('*' + $sid + ':(OI)(CI)F') '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'Could not secure the Windows test root.' }
-          $env:TEMP = $env:TMP = $env:TMPDIR = $privateRoot
-          $env:CODEX_SECURITY_STATE_DIR = Join-Path $privateRoot 'isolated-state'
-          # No real API credential is expected on the runner. This target rejects model requests.
-          $env:OPENAI_BASE_URL = 'http://127.0.0.1:1/v1'
-          Remove-Item Env:CODEX_API_KEY -ErrorAction SilentlyContinue
-          $env:OPENAI_API_KEY = 'synthetic-repro-key'
+
+          $realSystem = Join-Path $env:SystemRoot 'System32'
+          $fakeWindows = Join-Path $privateRoot 'test-windows'
+          $fakeSystem = Join-Path $fakeWindows 'System32'
+          $fakePowerShell = Join-Path $fakeSystem 'WindowsPowerShell\v1.0'
+          New-Item -ItemType Directory -Path $fakePowerShell -Force | Out-Null
+          Copy-Item (Join-Path $realSystem 'WindowsPowerShell\v1.0\*') $fakePowerShell -Recurse
+          Copy-Item (Join-Path $realSystem 'whoami.exe') $fakeSystem
+          Copy-Item (Join-Path $realSystem 'icacls.exe') $fakeSystem
+          $blockedExe = Join-Path $fakePowerShell 'powershell.exe'
           $trace = Join-Path (Get-Location) 'trace-launch.cjs'
           @'
           const { ChildProcess } = require('node:child_process');
           const { basename } = require('node:path').win32;
           const prototype = ChildProcess.prototype;
-          const spawn = prototype.spawn;
-          const emit = prototype.emit;
-          function record(file, error) {
-            if (file) {
-              console.error('CLI launch failure: ' + JSON.stringify({
-                executable: basename(file),
-                code: error?.code,
-              }));
+          const originalSpawn = prototype.spawn;
+          const originalEmit = prototype.emit;
+          function report(file, outcome, error) {
+            const executable = file && basename(file).toLowerCase();
+            if (executable === 'powershell.exe' || executable === 'whoami.exe' || executable === 'icacls.exe') {
+              console.error('CLI subprocess: ' + JSON.stringify({ executable, outcome, code: error?.code }));
             }
           }
           prototype.spawn = function (options) {
             try {
-              return spawn.call(this, options);
+              const result = originalSpawn.call(this, options);
+              if (this.pid) report(options.file, 'started');
+              return result;
             } catch (error) {
-              record(options.file, error);
+              report(options.file, 'launch failed', error);
               throw error;
             }
           };
           prototype.emit = function (event, ...args) {
-            if (event === 'error') record(this.spawnfile, args[0]);
-            return emit.call(this, event, ...args);
+            if (event === 'error') report(this.spawnfile, 'launch failed', args[0]);
+            return originalEmit.call(this, event, ...args);
           };
           '@ | Set-Content -Encoding ASCII $trace
-          $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-          $denyPolicy = Join-Path (Get-Location) 'applocker-test.xml'
-          @"
-          <AppLockerPolicy Version="1">
-            <RuleCollection Type="Exe" EnforcementMode="Enabled">
-              <FilePathRule Id="e0b3b31a-16e2-49da-936f-8b1a684248ea" Name="Allow other executables on the clean test runner" Description="" UserOrGroupSid="S-1-1-0" Action="Allow">
-                <Conditions><FilePathCondition Path="*" /></Conditions>
-              </FilePathRule>
-              <FilePathRule Id="026ef8c6-b072-4727-86ad-cb0e9960995c" Name="Deny Windows PowerShell for the test account" Description="" UserOrGroupSid="S-1-1-0" Action="Deny">
-                <Conditions><FilePathCondition Path="$powershell" /></Conditions>
-              </FilePathRule>
-            </RuleCollection>
-          </AppLockerPolicy>
-          "@ | Set-Content -Encoding UTF8 $denyPolicy
+
+          function New-ProcessStartInfo($executable, $arguments) {
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = $executable
+            $info.Arguments = $arguments
+            $info.WorkingDirectory = (Get-Location).Path
+            $info.UseShellExecute = $false
+            $info
+          }
+          $probe = New-ProcessStartInfo $blockedExe '-NoProfile -NonInteractive -Command "exit 0"'
+          $before = [System.Diagnostics.Process]::Start($probe)
+          if (-not $before.WaitForExit(15000)) { $before.Kill(); throw 'Baseline PowerShell launch timed out.' }
+          if ($before.ExitCode -ne 0) { throw "Baseline PowerShell returned $($before.ExitCode)." }
+          Write-Host 'Baseline: the disposable PowerShell copy launched and exited 0.'
+
+          $icacls = Join-Path $realSystem 'icacls.exe'
           try {
-            [xml]$local = Get-Content $policyBefore -Raw
-            [xml]$test = Get-Content $denyPolicy -Raw
-            $priorExe = $local.SelectSingleNode('/AppLockerPolicy/RuleCollection[@Type="Exe"]')
-            if ($priorExe) { [void]$priorExe.ParentNode.RemoveChild($priorExe) }
-            [void]$local.DocumentElement.AppendChild($local.ImportNode($test.DocumentElement.FirstChild, $true))
-            $local.Save($denyPolicy)
-            Set-AppLockerPolicy -XmlPolicy $denyPolicy
-            Write-Host 'Applied local AppLocker policy. Refreshing computer policy.'
-            & gpupdate.exe /target:computer /force /wait:25
-            [xml]$effectiveAfter = Get-AppLockerPolicy -Effective -Xml
-            $effectiveExe = $effectiveAfter.SelectSingleNode('/AppLockerPolicy/RuleCollection[@Type="Exe"]')
-            if ($effectiveExe) { Write-Host $effectiveExe.OuterXml }
-            $blocked = $false
-            for ($attempt = 0; $attempt -lt 12 -and -not $blocked; $attempt++) {
-              try {
-                $probe = Start-Process -FilePath $powershell -ArgumentList '-NoProfile -NonInteractive -Command "exit 0"' -NoNewWindow -Wait -PassThru
-                if ($attempt -eq 0) { Write-Host "First probe launched Windows PowerShell (exit $($probe.ExitCode))." }
-                Start-Sleep -Seconds 2
-              } catch {
-                $failure = $_.Exception
-                while ($failure.InnerException) { $failure = $failure.InnerException }
-                Write-Host "Windows PowerShell probe failed to launch (Win32 $($failure.NativeErrorCode)): $($failure.Message)"
-                $blocked = $true
-              }
+            & $icacls $blockedExe /deny ('*' + $sid + ':(X)')
+            if ($LASTEXITCODE -ne 0) { throw 'Could not apply the execute deny to the disposable copy.' }
+
+            $probeError = $null
+            try {
+              $after = [System.Diagnostics.Process]::Start($probe)
+              if (-not $after.WaitForExit(15000)) { $after.Kill() }
+            } catch {
+              $probeError = $_.Exception
+              while ($probeError.InnerException) { $probeError = $probeError.InnerException }
             }
-            Write-Host "PowerShell probe denied: $blocked. Starting standalone CLI."
-            $latest = Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction SilentlyContinue
-            $afterRecord = if ($null -eq $latest) { 0 } else { $latest.RecordId }
-            $started = Get-Date
-            $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d /c node --require .\trace-launch.cjs .\node_modules\@openai\codex-security\bin\codex-security.mjs scan fixture > cli.log 2>&1' -NoNewWindow -PassThru
-            if (-not $process.WaitForExit(90000)) {
-              & taskkill.exe /F /T /PID $process.Id
-              if (Test-Path cli.log) { Write-Host (Get-Content cli.log -Raw) }
-              throw 'Standalone CLI exceeded 90 seconds.'
+            if ($null -eq $probeError -or $probeError.NativeErrorCode -ne 5) {
+              throw "Expected the denied executable probe to return Win32 error 5. Got: $probeError"
             }
-            $process.Refresh()
-            $scanExit = $process.ExitCode
-            $cliOutput = Get-Content cli.log -Raw
-            Write-Host "Standalone CLI exit code: $scanExit"
+            Write-Host 'Native launch probe: powershell.exe denied with Win32 error 5 (Access is denied).'
+            $cli = New-ProcessStartInfo (Get-Command node.exe).Source '--require .\trace-launch.cjs .\node_modules\@openai\codex-security\bin\codex-security.mjs scan fixture'
+            $cli.EnvironmentVariables['SystemRoot'] = $fakeWindows
+            $cli.EnvironmentVariables['CODEX_SECURITY_STATE_DIR'] = Join-Path $privateRoot 'isolated-state'
+            $cli.EnvironmentVariables['TEMP'] = $privateRoot
+            $cli.EnvironmentVariables['TMP'] = $privateRoot
+            $cli.EnvironmentVariables['TMPDIR'] = $privateRoot
+            $cli.EnvironmentVariables['OPENAI_API_KEY'] = 'synthetic-repro-key'
+            $cli.RedirectStandardOutput = $true
+            $cli.RedirectStandardError = $true
+            $scan = [System.Diagnostics.Process]::Start($cli)
+            $stdout = $scan.StandardOutput.ReadToEndAsync()
+            $stderr = $scan.StandardError.ReadToEndAsync()
+            if (-not $scan.WaitForExit(45000)) { $scan.Kill(); throw 'Standalone CLI exceeded 45 seconds.' }
+            $cliOutput = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
+            Write-Host "Standalone CLI exit code: $($scan.ExitCode)"
             Write-Host $cliOutput
-            $event = $null
-            for ($attempt = 0; $attempt -lt 10 -and $null -eq $event; $attempt++) {
-              $event = Get-WinEvent -FilterHashtable @{LogName = $log; Id = 8004; StartTime = $started} -ErrorAction SilentlyContinue |
-                Where-Object { $_.RecordId -gt $afterRecord -and $_.ToXml() -match '(?i)\\powershell\.exe' } |
-                Select-Object -First 1
-              if ($null -eq $event) { Start-Sleep -Seconds 1 }
+            if ($scan.ExitCode -eq 0 -or
+                $cliOutput -notmatch 'private Windows credential home' -or
+                $cliOutput -notmatch 'CLI subprocess: \{"executable":"whoami\.exe","outcome":"started"\}' -or
+                $cliOutput -notmatch 'CLI subprocess: \{"executable":"powershell\.exe","outcome":"launch failed","code":"[^"]+"\}') {
+              throw 'Inconclusive. Expected the credential-home error and a PowerShell launch failure after whoami started.'
             }
-            if ($event) { Write-Host ($event.ToXml()) }
-            $launchDenied = $cliOutput -match '(?i)CLI launch failure: \{"executable":"powershell\.exe","code":"[^"]+"\}'
-            if ($scanExit -eq 0 -or $cliOutput -notmatch '(?i)private Windows credential home' -or -not $launchDenied -or $null -eq $event) {
-              throw 'Inconclusive. Required evidence is a credential-home failure, the CLI launch error, and a matching PowerShell block event.'
-            }
-            Write-Host 'Confirmed on this runner: Windows blocked powershell.exe during standalone CLI credential setup.'
+            Write-Host 'Confirmed: PowerShell was the executable the standalone CLI could not launch.'
           } finally {
-            Set-AppLockerPolicy -XmlPolicy $policyBefore
+            & $icacls $blockedExe /remove:d ('*' + $sid) | Out-Null
           }
           exit 0
