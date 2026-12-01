@@ -1030,7 +1030,7 @@ export function parseWindowsTokenGroupSids(output: string): Set<string> {
   const groups = new Set<string>();
   for (const row of output.trim().split(/\r?\n/u)) {
     const sid =
-      /^"(?:[^"]|"")*","(?:[^"]|"")*","(S-1-(?:\d+-)*\d+)","(?:[^"]|"")*"$/u.exec(
+      /^".*","(?:[^"]|"")*","(S-1-(?:\d+-)*\d+)","(?:[^"]|"")*"$/su.exec(
         row,
       )?.[1];
     if (!sid) throw new Error("Unable to identify Windows token group SIDs");
