@@ -30,6 +30,7 @@ use windows_sys::Win32::{
         ERROR_INVALID_ACL, ERROR_PATH_NOT_FOUND, GENERIC_ALL, GENERIC_WRITE, OBJ_CASE_INSENSITIVE,
         OBJ_DONT_REPARSE, UNICODE_STRING,
     },
+    Globalization::lstrlenW,
     Security::{
         Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -271,14 +272,13 @@ impl Task for ReadWindowsCredentialDescriptor {
             return Ok(result);
         }
         let mut text = null_mut();
-        let mut length = 0;
         let converted = unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 descriptor,
                 1,
                 flags,
                 &mut text,
-                &mut length,
+                null_mut(),
             )
         };
         if converted == 0 {
@@ -286,8 +286,9 @@ impl Task for ReadWindowsCredentialDescriptor {
         }
         unsafe { LocalFree(descriptor.cast()) };
         if converted != 0 {
-            let value = unsafe { std::slice::from_raw_parts(text, length as usize) };
-            let sddl = String::from_utf16(value.strip_suffix(&[0]).unwrap_or(value));
+            // Windows returns a null-terminated string and may allocate extra space.
+            let value = unsafe { std::slice::from_raw_parts(text, lstrlenW(text) as usize) };
+            let sddl = String::from_utf16(value);
             unsafe { LocalFree(text.cast()) };
             result.descriptor =
                 Some(sddl.map_err(|error| napi::Error::from_reason(error.to_string()))?);
