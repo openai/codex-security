@@ -8837,6 +8837,10 @@ export async function main(
         ...cliOptions.mcp,
         version: VERSION,
       });
+    } else if (process.env["COMPLETE"]) {
+      return reportError(
+        "Unsupported shell in COMPLETE. Unset it to run commands.",
+      );
     } else if (
       !(await serveIntegration(
         frameworkArgv,
