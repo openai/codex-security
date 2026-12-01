@@ -42,19 +42,24 @@ test("the terminal reports each missed MCP source until a lookup returns", () =>
     completeness: "skipped",
     details: ["No lookup."],
   });
+  const lookup = { ...failed, tool: "lookup", details: [] };
+  coverage.searches.push({
+    ...lookup,
+    result: "unknown",
+    completeness: "error",
+  });
   const render = () => summarizeDependencyReport(prepareDependencyReport(raw));
   const first = render();
   expect(first).toContain(gap);
-  expect(first.split("builds · unavailable · Startup failed.")).toHaveLength(2);
+  expect(first.split("builds · unavailable at startup")).toHaveLength(2);
+  expect(first).toContain("Startup failed.");
   expect(first).toContain("deployments · skipped · No lookup.");
 
   coverage.limitations = [];
   coverage.searches.push({
-    ...failed,
-    tool: "lookup",
+    ...lookup,
     result: "returned",
     completeness: "unknown",
-    details: [],
   });
   raw.status = issue.status = "blocked";
   raw.reason = "Synthesis unavailable";
