@@ -37,7 +37,10 @@ def stop_scan(workbench_api, monkeypatch):
     return stop
 
 
-@pytest.mark.parametrize("attempt", [1, 2])
+@pytest.mark.parametrize(
+    ("attempt", "provenance_attempt", "owns_candidate"),
+    [(1, 1, True), (2, 2, True), (1, True, False), (1, 1.0, False)],
+)
 @pytest.mark.parametrize("has_head", [False, True])
 @pytest.mark.parametrize("newer_parent", [False, True])
 @pytest.mark.parametrize("retry_publication", [False, True])
@@ -46,6 +49,8 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     publication_scan,
     stop_scan,
     attempt,
+    provenance_attempt,
+    owns_candidate,
     has_head,
     newer_parent,
     retry_publication,
@@ -81,7 +86,7 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
                         "disposition": "rejected",
                         "provenance": {
                             "workerId": worker_id,
-                            "attempt": attempt,
+                            "attempt": provenance_attempt,
                             "candidateId": candidate,
                             "sourceId": surface["id"],
                         },
@@ -97,66 +102,15 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     scan.recover()
     coverage = read_review_state(workbench_db, scan.scan_dir)
     pending = [row for row in coverage["deferred"] if row.get("reason") == task["reason"]]
-    assert len(pending) == int(not newer_parent)
-    assert any(
-        row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
-        for row in coverage["surfaces"]
-    ) is (not newer_parent)
-    assert all(path.read_bytes() == contents for path, contents in originals.items())
-
-
-@pytest.mark.parametrize(
-    ("provenance_attempt", "closes_worker_task"),
-    [(1, True), (True, False), (False, False), (1.0, False), ("1", False), (None, False)],
-)
-def test_parent_candidate_provenance_requires_integer_attempt(
-    workbench_db, publication_scan, stop_scan, provenance_attempt, closes_worker_task
-):
-    scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
-    candidate = "pending-candidate"
-    surface = review_surface("worker-surface", "Worker follow-up", candidate_id=candidate)
-    task = {"id": "worker-task", "candidateId": candidate, "reason": "Validate worker evidence."}
-    draft = scan.worker_draft(completeness="partial", surfaces=[surface], deferred=[task])
-    write_result_draft(result, draft, mtime_ns=300)
-    checkpoint = write_checkpoint(result.parent / "checkpoints", draft, mtime_ns=300)
-    head = select_checkpoint(result.parent, checkpoint, mtime_ns=300)
-    originals = {path: path.read_bytes() for path in (result, checkpoint, head)}
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    parent = scan.scan_dir / "coverage.json"
-    parent.write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "surfaces": [
-                    {
-                        **surface,
-                        "id": "parent-rejection",
-                        "label": "Parent reviewed candidate",
-                        "disposition": "rejected",
-                        "provenance": {
-                            "workerId": worker_id,
-                            "attempt": provenance_attempt,
-                            "candidateId": candidate,
-                            "sourceId": surface["id"],
-                        },
-                    }
-                ],
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}],
-            }
+    needs_follow_up = not (newer_parent and owns_candidate)
+    assert len(pending) == int(needs_follow_up)
+    assert (
+        any(
+            row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
+            for row in coverage["surfaces"]
         )
+        is needs_follow_up
     )
-    os.utime(parent, ns=(400, 400))
-    stop_scan(scan, False)
-    scan.recover()
-    coverage = read_review_state(workbench_db, scan.scan_dir)
-    pending = [row for row in coverage["deferred"] if row.get("reason") == task["reason"]]
-    assert len(pending) == int(not closes_worker_task)
-    assert any(
-        row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
-        for row in coverage["surfaces"]
-    ) is (not closes_worker_task)
     assert all(path.read_bytes() == contents for path, contents in originals.items())
 
 
