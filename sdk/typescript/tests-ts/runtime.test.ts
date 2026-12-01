@@ -32,6 +32,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import * as fsPromises from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import {
   basename,
@@ -147,6 +148,20 @@ async function credentialHome(managed: boolean) {
   return { root, home };
 }
 
+async function windowsCredentialBinding() {
+  return createRequire(import.meta.url)(
+    join(
+      await bundledPluginRoot(),
+      "mcp",
+      "native",
+      `win32-${process.arch}`,
+      "windows.node",
+    ),
+  ) as {
+    readWindowsCredentialDescriptor(path: Buffer): Promise<{ error: number }>;
+  };
+}
+
 function credentialAncestors(home: string, directory: string): string[] {
   const ancestors: string[] = [];
   for (let ancestor = dirname(home); ; ancestor = dirname(ancestor)) {
@@ -154,34 +169,6 @@ function credentialAncestors(home: string, directory: string): string[] {
     if (ancestor === dirname(ancestor)) break;
   }
   return ancestors;
-}
-
-const credentialAclFunction = "function Write-CredentialAcl($path) {";
-
-function instrumentCredentialAcl(
-  home: string,
-  transform: (script: string) => string,
-) {
-  const originalSpawn = childProcess.spawn;
-  mock.module("node:child_process", () => ({
-    ...childProcess,
-    spawn: (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
-      const [command, args, options] = spawnArgs;
-      if (
-        options?.env?.["CODEX_SECURITY_CREDENTIAL_ACL_PATH"] !== home ||
-        !Array.isArray(args)
-      )
-        return originalSpawn(...spawnArgs);
-      const index = args.indexOf("-Command") + 1;
-      const script = args[index];
-      if (typeof script !== "string" || !script.includes(credentialAclFunction))
-        return originalSpawn(...spawnArgs);
-      const instrumented = [...args];
-      instrumented[index] = transform(script);
-      return originalSpawn(command, instrumented, options);
-    },
-  }));
-  return () => restoreSpawn(originalSpawn);
 }
 
 function windowsTestCommand(
@@ -4147,122 +4134,97 @@ describe("runtime directories and plugin Python boundary", () => {
     });
   });
 
-  test
-    .skipIf(process.platform !== "win32")
-    .each([
-      "transient missing descendant",
-      "persistent missing descendant",
-      "access denied",
-      "batch access denied",
-      "unexpected error",
-      "missing home",
-      "transient path-not-found descendant",
-      "persistent path-not-found descendant",
-      "path-not-found home",
-    ] as const)("replays Windows credential ACL %s", async (kind) => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        `replays Windows credential ACL ${kind}`,
-      )
-    ) {
-      return;
-    }
-    const { home } = await credentialHome(false);
-    await requireSecureCredentialHome(home);
-    const descendant = join(home, ".auth-replay.tmp");
-    await writeFile(descendant, "synthetic credential\n", { mode: 0o600 });
-    const batchOnly = kind === "batch access denied";
-    if (batchOnly) await writeFile(join(home, "sibling.tmp"), "fixture\n");
-    const accessDenied = kind.endsWith("access denied");
-    const pathNotFound = kind.includes("path-not-found");
-    const missing = pathNotFound || kind.includes("missing");
-    const transient = kind.startsWith("transient ");
-    const persistent = kind.startsWith("persistent ");
-    const [exception, category] = pathNotFound
-      ? ["System.Management.Automation.ItemNotFoundException", "ObjectNotFound"]
-      : missing
-        ? ["System.IO.FileNotFoundException", "NotSpecified"]
-        : accessDenied
-          ? ["System.UnauthorizedAccessException", "PermissionDenied"]
-          : ["System.InvalidOperationException", "ObjectNotFound"];
-    const errorName = pathNotFound
-      ? "GetAcl_PathNotFound_Exception"
-      : exception;
-    const errorId =
-      missing || accessDenied
-        ? `${errorName},Microsoft.PowerShell.Commands.GetAclCommand`
-        : "SyntheticCredentialAclFailure";
-    const failurePath = kind.endsWith("home")
-      ? home
-      : win32.toNamespacedPath(descendant);
-    // Replay the native error without relying on racing a filesystem deletion.
-    const injection = `if (@($path) -contains '${failurePath.replaceAll("'", "''")}'${batchOnly ? " -and @($path).Count -gt 1" : ""}) { throw [System.Management.Automation.ErrorRecord]::new([${exception}]::new('synthetic credential ACL error'), '${errorId}', [System.Management.Automation.ErrorCategory]::${category}, $path) };`;
-    let attempts = 0;
-    const restore = instrumentCredentialAcl(home, (script) => {
-      attempts += 1;
-      if (transient && attempts > 1) return script;
-      return script.replace(
-        credentialAclFunction,
-        `${credentialAclFunction} ${injection}`,
-      );
-    });
-    try {
-      if (transient) {
-        await requireSecureCredentialHome(home);
-        expect(attempts).toBe(2);
-      } else {
-        await expect(requireSecureCredentialHome(home)).rejects.toThrow(
-          persistent
-            ? "Windows credential descendants could not be verified"
-            : "synthetic credential ACL error",
-        );
-        expect(attempts).toBe(persistent ? 3 : 1);
-      }
-    } finally {
-      restore();
-    }
-  });
-
-  for (const language of ["FullLanguage", "ConstrainedLanguage"] as const) {
-    const name = `batches Windows credential ACL queries without dropping files in ${language}`;
-    test.skipIf(process.platform !== "win32")(name, async () => {
+  test.skipIf(process.platform !== "win32")(
+    "prepares and rechecks Windows credentials without launching PowerShell",
+    async () => {
+      const name =
+        "prepares and rechecks Windows credentials without launching PowerShell";
       if (runTestInSubprocess(import.meta.path, name)) return;
-      const { root, home } = await credentialHome(false);
-      await requireSecureCredentialHome(home);
-      const cache = join(home, "cache");
-      await mkdir(cache);
-      for (let index = 0; index < 8; index++)
-        await writeFile(join(cache, `entry-${index}.txt`), "fixture\n");
-      const trace = join(root, "acl-queries.txt");
-      const append = `Microsoft.PowerShell.Management\\Add-Content -LiteralPath '${trace.replaceAll("'", "''")}' -Value`;
-      const restore = instrumentCredentialAcl(home, (script) =>
-        [
-          language === "ConstrainedLanguage"
-            ? "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'"
-            : "",
-          script.replace(
-            credentialAclFunction,
-            `${credentialAclFunction} ${append} (@($path).Count);`,
-          ),
-          `${append} ('complete:' + $script:descriptorCount)`,
-        ].join("\n"),
-      );
+      const originalSpawn = childProcess.spawn;
+      mock.module("node:child_process", () => ({
+        ...childProcess,
+        spawn: (...args: Parameters<typeof childProcess.spawn>) => {
+          if (win32.basename(args[0]).toLowerCase() === "powershell.exe") {
+            throw new Error("PowerShell must not launch");
+          }
+          return originalSpawn(...args);
+        },
+      }));
+      try {
+        const { root } = await credentialHome(false);
+        const home = await prepareCodexSecurityCredentialHome({
+          CODEX_SECURITY_STATE_DIR: join(root, "native-state"),
+        });
+        await writeFile(join(home, "auth.json"), "synthetic credential\n");
+        await requireSecureCredentialHome(home);
+      } finally {
+        restoreSpawn(originalSpawn);
+      }
+    },
+  );
+
+  test.skipIf(process.platform !== "win32").each([
+    ["file", 2],
+    ["parent directory", 3],
+  ] as const)(
+    "retries native Windows credential ACL inspection after a missing %s",
+    async (missing, expectedError) => {
+      const { home } = await credentialHome(true);
+      const directory = join(home, "sessions");
+      const credential = join(directory, "auth.json");
+      await mkdir(directory);
+      await writeFile(credential, "synthetic credential\n");
+      const binding = await windowsCredentialBinding();
+      const readDescriptor = binding.readWindowsCredentialDescriptor;
+      let homeReads = 0;
+      const observedErrors: number[] = [];
+      const reader = spyOn(binding, "readWindowsCredentialDescriptor");
+      reader.mockImplementation(async (path) => {
+        const candidate = path.toString("utf16le");
+        if (candidate === win32.toNamespacedPath(home)) homeReads += 1;
+        if (candidate !== win32.toNamespacedPath(credential)) {
+          return readDescriptor(path);
+        }
+        await rm(missing === "file" ? credential : directory, {
+          recursive: missing !== "file",
+        });
+        const result = await readDescriptor(path);
+        observedErrors.push(result.error);
+        return result;
+      });
       try {
         await requireSecureCredentialHome(home);
-        const rows = (await readFile(trace, "utf8")).trim().split(/\r?\n/u);
-        const expected = credentialAncestors(home, "").length + 10;
-        expect(rows.pop()).toBe(`complete:${expected}`);
-        const queries = rows.map(Number);
-        expect(queries).toContain(8);
-        expect(queries.reduce((total, count) => total + count, 0)).toBe(
-          expected,
+        expect(observedErrors).toEqual([expectedError]);
+        expect(homeReads).toBe(2);
+      } finally {
+        reader.mockRestore();
+      }
+    },
+  );
+
+  test.skipIf(process.platform !== "win32")(
+    "fails native Windows credential ACL inspection on access denied",
+    async () => {
+      const { home } = await credentialHome(true);
+      const credential = join(home, "denied.txt");
+      await writeFile(credential, "synthetic credential\n");
+      // Deny READ_CONTROL to everyone and suppress the owner's implicit grant.
+      const deny = windowsTestCommand("icacls.exe", [
+        credential,
+        "/deny",
+        "*S-1-3-4:(RC)",
+        "*S-1-1-0:(RC)",
+      ]);
+      expect(deny.status, deny.stderr).toBe(0);
+      try {
+        await expect(requireSecureCredentialHome(home)).rejects.toThrow(
+          "Windows error 5",
         );
       } finally {
-        restore();
+        await rm(credential);
       }
-    });
-  }
+    },
+  );
 
   test("retries interrupted Windows credential ACL enumeration", async () => {
     const root = await temporaryDirectory();
