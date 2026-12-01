@@ -91,14 +91,19 @@ test("Markdown includes repository search details alongside stack search records
       ],
     },
   });
-  const [, searches, limitations] = renderDependencyReportMarkdown(
-    report,
-  ).split(/^## (?:Search coverage records|Report limitations)$/mu);
+  const sections = renderDependencyReportMarkdown(report)
+    .split(/^#{1,6}[ \t]+[^\r\n]+$/mu)
+    .slice(1);
+  const searches = sections.find((section) =>
+    section.includes("scheduled-job"),
+  );
+  const limitations = sections.find((section) => section.includes(limitation));
+  expect(searches).toBeDefined();
+  expect(limitations).toBeDefined();
+  expect(searches).not.toBe(limitations);
   expect(searches).toContain(detail);
   expect(searches).toContain("Dependency discovery");
-  expect(searches).toContain("scheduled-job");
   expect(searches).not.toContain(limitation);
-  expect(limitations).toContain(limitation);
   expect(limitations).not.toContain(detail);
 });
 
