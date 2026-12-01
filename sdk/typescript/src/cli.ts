@@ -69,7 +69,7 @@ import {
   promisify,
   stripVTControlCharacters,
 } from "node:util";
-import { Cli, Formatter, z } from "incur";
+import { Cli, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
   completeCli,
@@ -8826,7 +8826,18 @@ export async function main(
         frameworkExit = code;
       },
     };
+    // Incur's CLI dispatcher treats any nonempty COMPLETE as a shell request.
+    // Supported shell callbacks have already returned above.
     if (
+      frameworkArgv.length === 1 &&
+      frameworkArgv[0] === "--mcp" &&
+      cliOptions.mcp
+    ) {
+      await Mcp.serve("codex-security", VERSION, commands, {
+        ...cliOptions.mcp,
+        version: VERSION,
+      });
+    } else if (
       !(await serveIntegration(
         frameworkArgv,
         cli,

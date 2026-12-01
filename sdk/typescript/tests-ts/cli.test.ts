@@ -1958,6 +1958,7 @@ describe("CLI", () => {
       process.execPath,
       [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
       {
+        env: { ...process.env, COMPLETE: "0" },
         input: [
           '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
           '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
