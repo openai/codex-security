@@ -1791,19 +1791,13 @@ export class CodexSecurity {
         ? basename(inputs.repository)
         : undefined,
     );
-    return await this.#preflightInputs(
-      inputs,
-      options,
-      this.#dependencies.hostedScan === undefined
-        ? notifyObserver(options, "onWarning")
-        : undefined,
-    );
+    return await this.#preflightInputs(inputs, options, "scan");
   }
 
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
-    onApprovalPolicyWarning?: (warning: string) => void,
+    command: "scan" | "policy",
   ): Promise<ScanPreflight> {
     requireOutputOutsideRepositories(
       inputs.protectedRoots,
@@ -1835,8 +1829,8 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
-    if (onApprovalPolicyWarning) {
-      scanApprovalPolicy(configuration, onApprovalPolicyWarning);
+    if (command === "scan" && this.#dependencies.hostedScan === undefined) {
+      scanApprovalPolicy(configuration, notifyObserver(options, "onWarning"));
     }
     const model = scanModelConfiguration(configuration);
     const modelProvider = scanModelProvider(configuration);
@@ -1911,7 +1905,7 @@ export class CodexSecurity {
       options.signal,
       inputs.gitMetadataPaths,
     );
-    const preflight = await this.#preflightInputs(inputs, options);
+    const preflight = await this.#preflightInputs(inputs, options, "policy");
     return {
       ...target,
       outputDir: preflight.outputDir,
@@ -2461,14 +2455,11 @@ export class CodexSecurity {
       checkOpen();
 
       const session = await this.#prepareSession(
-        {
-          protectedRoot,
-          onApprovalPolicyWarning: notifyObserver(options, "onWarning"),
-        },
+        { protectedRoot },
         options,
         signal,
         temporaryRoot,
-        mode === "deep",
+        mode,
       );
       const {
         runtime,
@@ -5161,11 +5152,9 @@ export class CodexSecurity {
     {
       protectedRoot,
       protectedRoots = [protectedRoot],
-      onApprovalPolicyWarning,
     }: {
       protectedRoot: string;
       protectedRoots?: readonly string[];
-      onApprovalPolicyWarning?: (warning: string) => void;
     },
     options: Pick<
       ScanOptions,
@@ -5179,7 +5168,7 @@ export class CodexSecurity {
     >,
     signal: AbortSignal,
     temporaryRoot?: string,
-    deepScan = false,
+    mode?: ScanMode,
   ): Promise<PreparedSession> {
     if (this.#operationTelemetryStart !== null)
       await this.#operationTelemetryStart;
@@ -5312,7 +5301,7 @@ export class CodexSecurity {
         );
       }
       const runtime = this.#runtime;
-      if (deepScan) await requireCurrentDeepScanPlugin(runtime);
+      if (mode === "deep") await requireCurrentDeepScanPlugin(runtime);
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
@@ -5320,7 +5309,7 @@ export class CodexSecurity {
       );
       const approvalPolicy = scanApprovalPolicy(
         effectiveConfig,
-        onApprovalPolicyWarning,
+        mode === undefined ? undefined : notifyObserver(options, "onWarning"),
       );
       const preflightConfig = scanPreflightCodexConfig(effectiveConfig);
       const resolvedConfig = resolveCodexProfile(effectiveConfig);

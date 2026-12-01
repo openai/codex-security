@@ -328,25 +328,25 @@ export function scanApprovalPolicy(
 ): "never" | "on-request" {
   const profilePolicy = selectedScanProfile(config)?.["approval_policy"];
   const configured = profilePolicy ?? config["approval_policy"];
-  const policy = configured === "never" ? "never" : "on-request";
+  if (configured === "never") return "never";
   if (
     onWarning &&
     configured != null &&
-    !(
-      typeof configured === "string" &&
-      Object.hasOwn(CODEX_APPROVAL_MODES, configured)
-    ) &&
-    !(isObject(configured) && isObject(configured["granular"]))
+    (typeof configured !== "string" ||
+      !Object.hasOwn(CODEX_APPROVAL_MODES, configured))
   ) {
     const location =
       profilePolicy == null
         ? "the effective configuration"
         : "the selected profile";
+    const reason = isObject(configured)
+      ? "Unsupported structured"
+      : "Unrecognized";
     onWarning(
-      `Unrecognized Codex approval_policy in ${location}. Scans use ${policy}.`,
+      `${reason} Codex approval_policy in ${location}. Scans use on-request.`,
     );
   }
-  return policy;
+  return "on-request";
 }
 
 /** @internal */

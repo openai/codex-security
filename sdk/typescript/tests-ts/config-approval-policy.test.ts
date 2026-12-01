@@ -1,31 +1,29 @@
 import { describe, expect, mock, test } from "bun:test";
-import { scanApprovalPolicy, type JsonValue } from "../src/config.js";
+import { scanApprovalPolicy } from "../src/config.js";
 
 describe("scan approval policy", () => {
-  test.each([
-    ["never", "never"],
-    ["on-request", "on-request"],
-    ["on-failure", "on-request"],
-    ["untrusted", "on-request"],
-    [{ granular: { sandbox_approval: true } }, "on-request"],
-    [null, "on-request"],
-  ] satisfies [JsonValue, "never" | "on-request"][])(
-    "keeps the effective policy for %p without a warning",
-    (configured, expected) => {
-      const onWarning = mock<(warning: string) => void>();
-      expect(
-        scanApprovalPolicy({ approval_policy: configured }, onWarning),
-      ).toBe(expected);
-      expect(onWarning).not.toHaveBeenCalled();
+  test.each(["on-request", "on-failure", "untrusted", null])(
+    "uses the default for %p without a warning",
+    (approval_policy) => {
+      const warn = mock();
+      expect(scanApprovalPolicy({ approval_policy }, warn)).toBe("on-request");
+      expect(warn).not.toHaveBeenCalled();
     },
   );
 
-  test("warns without changing the fallback for an unrecognized policy", () => {
-    const config = { approval_policy: "synthetic-invalid" };
-    const onWarning = mock<(warning: string) => void>();
-    expect(scanApprovalPolicy(config)).toBe("on-request");
-    expect(scanApprovalPolicy(config, onWarning)).toBe("on-request");
-    expect(onWarning).toHaveBeenCalledTimes(1);
+  test("warns even for a valid granular policy because scans ignore its restrictions", () => {
+    const granular = {
+      sandbox_approval: false,
+      rules: false,
+      skill_approval: false,
+      request_permissions: false,
+      mcp_elicitations: false,
+    };
+    const warn = mock();
+    expect(scanApprovalPolicy({ approval_policy: { granular } }, warn)).toBe(
+      "on-request",
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
   test("lets the selected profile override the root approval policy", () => {
@@ -65,31 +63,19 @@ describe("scan approval policy", () => {
     },
   );
 
-  test("ignores unselected profiles and preserves the default policy", () => {
-    const onWarning = mock<(warning: string) => void>();
+  test("ignores unselected profiles and shadowed root policies without a warning", () => {
+    const warn = mock();
+    const profiles = {
+      unattended: { approval_policy: "synthetic-invalid" },
+      review: { approval_policy: "never" },
+    };
+    expect(scanApprovalPolicy({ profiles }, warn)).toBe("on-request");
     expect(
       scanApprovalPolicy(
-        {
-          profiles: { unattended: { approval_policy: "synthetic-invalid" } },
-        },
-        onWarning,
-      ),
-    ).toBe("on-request");
-    expect(onWarning).not.toHaveBeenCalled();
-  });
-
-  test("does not warn about a root policy shadowed by the selected profile", () => {
-    const onWarning = mock<(warning: string) => void>();
-    expect(
-      scanApprovalPolicy(
-        {
-          approval_policy: "synthetic-invalid",
-          profile: "review",
-          profiles: { review: { approval_policy: "never" } },
-        },
-        onWarning,
+        { profiles, profile: "review", approval_policy: "synthetic-invalid" },
+        warn,
       ),
     ).toBe("never");
-    expect(onWarning).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
   });
 });
