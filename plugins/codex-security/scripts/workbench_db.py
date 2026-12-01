@@ -2775,8 +2775,10 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
     )
     if result["scan"]["progress"]["status"] != "running":
         scan = require_scan(connection, args.scan_id)
-        include_coverage_details = args.include_coverage_details and scan["status"] == "complete"
-        if include_coverage_details:
+        include_details = (
+            getattr(args, "include_coverage_details", False) and scan["status"] == "complete"
+        )
+        if include_details:
             files_total = result["scan"]["progress"]["coverage"]["filesTotal"]
             if files_total is not None:
                 result["scan"]["sourceFileCountEstimated"] = (
@@ -2787,7 +2789,7 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
                 result["scan"],
                 coverage=coverage_summary_for_history(
                     scan,
-                    include_deferred=include_coverage_details,
+                    include_deferred=include_details,
                 ),
             )
         except (OSError, RuntimeError, SystemExit):
