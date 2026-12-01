@@ -1086,7 +1086,10 @@ def test_projection_normalizes_invalid_legacy_code_evidence_bounds(
     ("raw", "expected"),
     [
         ("", ""),
-        ("Plain finding title with numbers 123 and /path/to/file.py", "Plain finding title with numbers 123 and /path/to/file.py"),
+        (
+            "Plain finding title with numbers 123 and /path/to/file.py",
+            "Plain finding title with numbers 123 and /path/to/file.py",
+        ),
         ("https://example.com/a/b?x=1", "https://example.com/a/b?x=1"),
         ("www.example.com/path", "www.example.com/path"),
         ("a * b &amp; `code` [link]", r"a \* b \&amp; `code` \[link\]"),
@@ -1101,5 +1104,7 @@ def test_escape_markdown_skips_regex_substitution_when_unneeded(monkeypatch) -> 
     def fail_sub(*_args, **_kwargs):
         raise AssertionError("re.sub should not run when no escapable characters are present")
 
-    monkeypatch.setattr(PROJECTION.re, "sub", fail_sub)
-    assert PROJECTION._escape_markdown("Plain summary without special chars.") == "Plain summary without special chars."
+    with monkeypatch.context() as scoped:
+        scoped.setattr(PROJECTION.re, "sub", fail_sub)
+        result = PROJECTION._escape_markdown("Plain summary without special chars.")
+    assert result == "Plain summary without special chars."
