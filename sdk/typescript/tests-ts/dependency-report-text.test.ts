@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { traceSearchDetails } from "../src/exploitability/reachability.js";
 import {
   renderDependencyReportMarkdown,
   renderPreparedDependencyReportMarkdown,
@@ -57,7 +58,7 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
 test("the terminal summarizes distinct partial searches even if synthesis blocks", () => {
   const gap = "Time budget reached.";
   const detail = "The installed version is unreadable.";
-  const count = "2 structural trace entries and 1 text match groups.";
+  const count = traceSearchDetails.counts(2, 1);
   const raw = repositoryReport({ ...report([]), limitations: [gap] });
   const issue = raw.vulnerabilities[0]!;
   const repo = issue.analyses.find((a) => a.analyzer === "repository")!;
