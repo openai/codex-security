@@ -1,0 +1,56 @@
+name: Windows filesystem ACL semantics
+on:
+  push:
+    branches: [test/windows-powershell-launch-denial]
+    paths: ['.github/workflows/windows-filesystem-acl-semantics.yml']
+permissions: {}
+jobs:
+  acl-semantics:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Compare ACL resets on synthetic files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+          $fixtureRoot = Join-Path $env:RUNNER_TEMP ('acl-fixture-' + [guid]::NewGuid())
+          $null = New-Item -ItemType Directory -Path $fixtureRoot
+          function Invoke-Icacls {
+            param([string[]]$Arguments)
+            & $icacls @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "icacls exited $LASTEXITCODE" }
+          }
+          foreach ($variant in @('regular', 'symlink', 'symlink-l')) {
+            $caseRoot = Join-Path $fixtureRoot $variant
+            $directory = Join-Path $caseRoot 'tree'
+            $outside = Join-Path $caseRoot 'outside'
+            $null = New-Item -ItemType Directory -Path $directory, $outside
+            $leaf = Join-Path $directory 'entry.txt'
+            $target = Join-Path $outside 'target.txt'
+            Set-Content -LiteralPath $leaf -Value 'fixture entry'
+            Set-Content -LiteralPath $target -Value 'fixture target'
+            Invoke-Icacls -Arguments @($leaf, '/deny', '*S-1-1-0:(X)')
+            Invoke-Icacls -Arguments @($target, '/deny', '*S-1-1-0:(X)')
+            $before = (Get-Acl -LiteralPath $target).Sddl
+            $entryBefore = (Get-Acl -LiteralPath $leaf).Sddl
+            if ($variant -ne 'regular') {
+              Remove-Item -LiteralPath $leaf
+              $link = New-Item -ItemType SymbolicLink -Path $leaf -Target $target
+              if ($link.LinkType -ne 'SymbolicLink' -or $link.PSIsContainer) {
+                throw 'Expected a file symbolic link'
+              }
+            }
+            $arguments = @((Join-Path $directory '*'), '/reset', '/t', '/q')
+            if ($variant -eq 'symlink-l') { $arguments += '/l' }
+            Invoke-Icacls -Arguments $arguments
+            $after = (Get-Acl -LiteralPath $target).Sddl
+            Write-Host "fixture=$variant targetAclChanged=$($before -ne $after)"
+            Write-Host "targetBefore=$before"
+            Write-Host "targetAfter=$after"
+            if ($variant -eq 'regular') {
+              $entryChanged = $entryBefore -ne (Get-Acl -LiteralPath $leaf).Sddl
+              Write-Host "regularEntryAclChanged=$entryChanged"
+              if (-not $entryChanged -or $before -ne $after) { throw 'Regular-file control failed' }
+            }
+          }
