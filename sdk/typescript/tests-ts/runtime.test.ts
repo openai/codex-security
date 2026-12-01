@@ -4208,11 +4208,12 @@ describe("runtime directories and plugin Python boundary", () => {
       const { home } = await credentialHome(true);
       const credential = join(home, "denied.txt");
       await writeFile(credential, "synthetic credential\n");
-      const user = `*${windowsUserSid()}`;
+      // Deny READ_CONTROL to everyone and suppress the owner's implicit grant.
       const deny = windowsTestCommand("icacls.exe", [
         credential,
         "/deny",
-        `${user}:(RA)`,
+        "*S-1-3-4:(RC)",
+        "*S-1-1-0:(RC)",
       ]);
       expect(deny.status, deny.stderr).toBe(0);
       try {
@@ -4220,12 +4221,7 @@ describe("runtime directories and plugin Python boundary", () => {
           "Windows error 5",
         );
       } finally {
-        const restore = windowsTestCommand("icacls.exe", [
-          credential,
-          "/remove:d",
-          user,
-        ]);
-        expect(restore.status, restore.stderr).toBe(0);
+        await rm(credential);
       }
     },
   );
