@@ -32,7 +32,9 @@ WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
 ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
 WWW_LINK_RE = r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
-MARKDOWN_ESCAPE_RE = re.compile(r"[\\`*_\[\]<>&]")
+PUNCTUATION = r"[\\`*_\[\]<>]"
+MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
+MARKDOWN_SPAN_RE = re.compile(f"(?P<code>{INLINE_CODE_RE})|{MARKDOWN_ESCAPE_RE.pattern}")
 
 
 class ReportProjectionError(ValueError):
@@ -58,8 +60,6 @@ def _escape_markdown(value: str) -> str:
         dot = token.split("/", 1)[0].find(".")
         if "//" in token or (dot >= 0 and re.search(r"[/?#]", token[dot + 1 :])):
             urls.append(match.span())
-    punctuation = r"[\\`*_\[\]<>]|" + ENTITY_AMP_RE
-    pattern = f"(?P<code>{INLINE_CODE_RE})|{punctuation}"
 
     def escape(match: re.Match[str]) -> str:
         if match.lastgroup == "code":
@@ -69,7 +69,7 @@ def _escape_markdown(value: str) -> str:
             return "&"
         return "\\" + match[0]
 
-    return re.sub(pattern, escape, value)
+    return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
 def _text(value: Any, fallback: str) -> str:
@@ -104,7 +104,7 @@ def _path_text(value: str, *, ensure_ascii: bool = False) -> str:
         marker = _code_fence(label, minimum=1)
         padding = " " if label.startswith("`") or label.endswith("`") else ""
         return f"{marker}{padding}{label}{padding}{marker}"
-    return re.sub(r"([\\`*_\[\]<>])", r"\\\1", value)
+    return re.sub(PUNCTUATION, r"\\\g<0>", value)
 
 
 def _cell(value: Any) -> str:
