@@ -46,7 +46,13 @@ jobs:
           & wevtutil.exe sl $log /e:true
           if ($LASTEXITCODE -ne 0) { throw 'Could not enable the AppLocker event log.' }
           Start-Service AppIDSvc
-          $env:CODEX_SECURITY_STATE_DIR = Join-Path (Get-Location) 'isolated-state'
+          $privateRoot = Join-Path $env:USERPROFILE '.codex-security-ci-temp'
+          New-Item -ItemType Directory -Path $privateRoot -Force | Out-Null
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          & icacls.exe $privateRoot /inheritance:r /grant:r "*${sid}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not secure the Windows test root.' }
+          $env:TEMP = $env:TMP = $env:TMPDIR = $privateRoot
+          $env:CODEX_SECURITY_STATE_DIR = Join-Path $privateRoot 'isolated-state'
           # No real API credential is expected on the runner. This target rejects model requests.
           $env:OPENAI_BASE_URL = 'http://127.0.0.1:1/v1'
           Remove-Item Env:CODEX_API_KEY -ErrorAction SilentlyContinue
@@ -88,7 +94,7 @@ jobs:
                 <Conditions><FilePathCondition Path="*" /></Conditions>
               </FilePathRule>
               <FilePathRule Id="026ef8c6-b072-4727-86ad-cb0e9960995c" Name="Deny Windows PowerShell for the test account" Description="" UserOrGroupSid="S-1-1-0" Action="Deny">
-                <Conditions><FilePathCondition Path="%WINDIR%\System32\WindowsPowerShell\v1.0\powershell.exe" /></Conditions>
+                <Conditions><FilePathCondition Path="$powershell" /></Conditions>
               </FilePathRule>
             </RuleCollection>
           </AppLockerPolicy>
@@ -101,7 +107,25 @@ jobs:
             [void]$local.DocumentElement.AppendChild($local.ImportNode($test.DocumentElement.FirstChild, $true))
             $local.Save($denyPolicy)
             Set-AppLockerPolicy -XmlPolicy $denyPolicy
-            Write-Host 'Applied local AppLocker policy. Starting standalone CLI.'
+            Write-Host 'Applied local AppLocker policy. Refreshing computer policy.'
+            & gpupdate.exe /target:computer /force /wait:25
+            [xml]$effectiveAfter = Get-AppLockerPolicy -Effective -Xml
+            $effectiveExe = $effectiveAfter.SelectSingleNode('/AppLockerPolicy/RuleCollection[@Type="Exe"]')
+            if ($effectiveExe) { Write-Host $effectiveExe.OuterXml }
+            $blocked = $false
+            for ($attempt = 0; $attempt -lt 12 -and -not $blocked; $attempt++) {
+              try {
+                $probe = Start-Process -FilePath $powershell -ArgumentList '-NoProfile -NonInteractive -Command "exit 0"' -NoNewWindow -Wait -PassThru
+                if ($attempt -eq 0) { Write-Host "First probe launched Windows PowerShell (exit $($probe.ExitCode))." }
+                Start-Sleep -Seconds 2
+              } catch {
+                $failure = $_.Exception
+                while ($failure.InnerException) { $failure = $failure.InnerException }
+                Write-Host "Windows PowerShell probe failed to launch (Win32 $($failure.NativeErrorCode)): $($failure.Message)"
+                $blocked = $true
+              }
+            }
+            Write-Host "PowerShell probe denied: $blocked. Starting standalone CLI."
             $latest = Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction SilentlyContinue
             $afterRecord = if ($null -eq $latest) { 0 } else { $latest.RecordId }
             $started = Get-Date
@@ -111,6 +135,7 @@ jobs:
               if (Test-Path cli.log) { Write-Host (Get-Content cli.log -Raw) }
               throw 'Standalone CLI exceeded 90 seconds.'
             }
+            $process.Refresh()
             $scanExit = $process.ExitCode
             $cliOutput = Get-Content cli.log -Raw
             Write-Host "Standalone CLI exit code: $scanExit"
