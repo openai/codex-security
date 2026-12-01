@@ -94,7 +94,7 @@ test("Markdown annotates a caller only when its revision matches the cited code"
 
 test("Markdown keeps underscores in saved report text literal", () => {
   const links =
-    "https://example.org/_next/ ftp://example.org/_a_ www.example.org/a_b_";
+    'URL=https://example.org/_next/ "ftp://example.org/_a_" www.example.org/a_b_';
   const reason =
     "__proto__ _only_ merge_deep `__len__` src/www._lookup_.ts " + links;
   const markdown = renderDependencyReportMarkdown(
