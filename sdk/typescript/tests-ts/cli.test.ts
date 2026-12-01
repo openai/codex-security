@@ -6011,6 +6011,7 @@ describe("CLI", () => {
     expect(stdout.text()).toContain("mode: standard");
     expect(stderr.text()).toContain("Validating scan inputs");
     expect(stderr.text()).toContain("Preflight complete");
+    expect(stderr.text()).not.toContain("Deep Scan worker sandbox unverified");
     expect(stderr.text()).not.toContain("Running scan");
   });
 

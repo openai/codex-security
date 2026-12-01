@@ -1477,7 +1477,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     codex_home: ambient,
     CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
   };
-  const { stdout, runCli } = createCliTest(main);
+  const { stdout, stderr, runCli } = createCliTest(main);
 
   const createCodex = mock(throwing("No inference in dry-run"));
   const prepareRuntime = mock(rejecting("No runtime in dry-run"));
@@ -1505,6 +1505,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
   ).toBe(0);
   expect(createCodex).not.toHaveBeenCalled();
   expect(prepareRuntime).not.toHaveBeenCalled();
+  expect(stderr.text()).toContain("Deep Scan worker sandbox unverified");
   expect(JSON.parse(stdout.text())).toMatchObject({
     dryRun: true,
     repository: input.repository,
