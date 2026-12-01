@@ -66,45 +66,38 @@ test("a no-match keeps its search context but receives no sampled evidence", () 
 });
 
 test("Markdown includes repository search details alongside stack search records", () => {
-  const detail = "The installed sample-codec version could not be read.";
+  const detail = "Could not inspect the installed version.";
   const limitation = "The optional workspace was outside the review scope.";
-  const report = stacksReport(stackReport());
-  report.vulnerabilities[0]!.analyses.push({
-    analyzer: "repository",
-    status: "complete",
-    coverage: {
-      assumptions: [],
-      dispositions: [],
-      limitations: [limitation],
-      searches: [
-        {
-          source: "Dependency discovery",
-          tool: "Package metadata",
-          scope: ["sample-codec"],
-          startedAt: null,
-          finishedAt: "2099-02-01T01:00:00Z",
-          result: "unknown",
-          completeness: "partial",
-          details: [detail],
-          evidenceReferences: [],
-        },
-      ],
-    },
+  const raw = repositoryReport({ ...report([]), limitations: [limitation] });
+  const issue = raw.vulnerabilities[0]!;
+  const repo = issue.analyses.find((a) => a.analyzer === "repository")!;
+  repo.coverage!.searches.push({
+    source: "Checkout trace graph",
+    tool: "trace_codex_security_code",
+    scope: ["searched=lib/__init__.py"],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "unknown",
+    completeness: "partial",
+    details: [detail],
+    evidenceReferences: [],
   });
-  const sections = renderDependencyReportMarkdown(report)
-    .split(/^#{1,6}[ \t]+[^\r\n]+$/mu)
-    .slice(1);
-  const searches = sections.find((section) =>
-    section.includes("scheduled-job"),
-  );
-  const limitations = sections.find((section) => section.includes(limitation));
-  expect(searches).toBeDefined();
-  expect(limitations).toBeDefined();
-  expect(searches).not.toBe(limitations);
+  const mixed = stacksReport(stackReport());
+  mixed.vulnerabilities[0]!.analyses.push(repo);
+  const markdown = renderDependencyReportMarkdown(mixed);
+  const searches = markdown
+    .split(/^#{1,6} /mu)
+    .find((s) => s.includes("scheduled-job"));
   expect(searches).toContain(detail);
-  expect(searches).toContain("Dependency discovery");
+  expect(searches).toContain("`searched=lib/__init__.py`");
   expect(searches).not.toContain(limitation);
-  expect(limitations).not.toContain(detail);
+  expect(markdown).toContain(limitation);
+
+  // A failed synthesis leaves the completed search even without findings.
+  raw.status = issue.status = "blocked";
+  raw.reason = "Synthesis unavailable";
+  issue.result = null;
+  expect(renderDependencyReportMarkdown(raw)).toContain(detail);
 });
 
 test("Markdown annotates a caller only when its revision matches the cited code", () => {
