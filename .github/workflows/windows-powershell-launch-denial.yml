@@ -46,13 +46,13 @@ jobs:
           $fakePowerShell = Join-Path $fakeSystem 'WindowsPowerShell\v1.0'
           New-Item -ItemType Directory -Path $fakePowerShell -Force | Out-Null
           Copy-Item (Join-Path $realSystem 'WindowsPowerShell\v1.0\*') $fakePowerShell -Recurse
-          Copy-Item (Join-Path $realSystem 'whoami.exe') $fakeSystem
-          Copy-Item (Join-Path $realSystem 'icacls.exe') $fakeSystem
           $blockedExe = Join-Path $fakePowerShell 'powershell.exe'
           $trace = Join-Path (Get-Location) 'trace-launch.cjs'
           @'
           const { ChildProcess } = require('node:child_process');
-          const { basename } = require('node:path').win32;
+          const { basename, normalize } = require('node:path').win32;
+          const originalPowerShell = normalize(process.env.REPRO_ORIGINAL_POWERSHELL).toLowerCase();
+          const deniedCopy = process.env.REPRO_BLOCKED_POWERSHELL;
           const prototype = ChildProcess.prototype;
           const originalSpawn = prototype.spawn;
           const originalEmit = prototype.emit;
@@ -63,6 +63,10 @@ jobs:
             }
           }
           prototype.spawn = function (options) {
+            if (normalize(options.file).toLowerCase() === originalPowerShell) {
+              console.error('CLI attempted to launch Windows PowerShell. Probing the NTFS-denied copy.');
+              options = { ...options, file: deniedCopy, args: [deniedCopy, ...options.args.slice(1)] };
+            }
             try {
               const result = originalSpawn.call(this, options);
               if (this.pid) report(options.file, 'started');
@@ -110,7 +114,8 @@ jobs:
             }
             Write-Host 'Native launch probe: powershell.exe denied with Win32 error 5 (Access is denied).'
             $cli = New-ProcessStartInfo (Get-Command node.exe).Source '--require .\trace-launch.cjs .\node_modules\@openai\codex-security\bin\codex-security.mjs scan fixture'
-            $cli.EnvironmentVariables['SystemRoot'] = $fakeWindows
+            $cli.EnvironmentVariables['REPRO_ORIGINAL_POWERSHELL'] = Join-Path $realSystem 'WindowsPowerShell\v1.0\powershell.exe'
+            $cli.EnvironmentVariables['REPRO_BLOCKED_POWERSHELL'] = $blockedExe
             $cli.EnvironmentVariables['CODEX_SECURITY_STATE_DIR'] = Join-Path $privateRoot 'isolated-state'
             $cli.EnvironmentVariables['TEMP'] = $privateRoot
             $cli.EnvironmentVariables['TMP'] = $privateRoot
