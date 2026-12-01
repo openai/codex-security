@@ -156,12 +156,14 @@ for that scan. The SDK also returns them when resuming older saved workflows.
 Dedupe saves the group associations separately from the original findings and
 scan artifacts before returning success.
 
-If a model refuses a review, the result uses `completed_with_refusals` and adds
-`refusals`. Each entry contains `decision: "NO_DECISION"`, `stage`, `model`,
-`findingIds`, and `reason`. Screening entries list the anchor first, then its
-candidates. Refused pairs stay separate, including through indirect groups;
-their findings are not confirmed unique. The CLI logs refusals to stderr and
-exits successfully after saving the other accepted groups.
+When a review is refused, the result uses `completed_with_refusals` and adds
+`refusals`. Dedupe treats the Codex error
+`The input was rejected by the content policy.` as a review refusal.
+Each entry contains `decision: "NO_DECISION"`, `stage`, `model`, `findingIds`,
+and `reason`. Screening entries list the anchor first, then its candidates.
+Refused pairs stay separate, including through indirect groups. Their findings
+are not confirmed unique. The CLI logs refusals to stderr and exits successfully
+after saving the other accepted groups.
 
 ### Reviews, concurrency, and failures
 
