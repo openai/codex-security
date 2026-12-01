@@ -32,6 +32,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import * as fsPromises from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import {
   basename,
@@ -145,6 +146,20 @@ async function credentialHome(managed: boolean) {
     : join(root, "home");
   if (!managed) await mkdir(home);
   return { root, home };
+}
+
+async function windowsCredentialBinding() {
+  return createRequire(import.meta.url)(
+    join(
+      await bundledPluginRoot(),
+      "mcp",
+      "native",
+      `win32-${process.arch}`,
+      "windows.node",
+    ),
+  ) as {
+    readWindowsCredentialDescriptor(path: Buffer): Promise<{ error: number }>;
+  };
 }
 
 function credentialAncestors(home: string, directory: string): string[] {
@@ -4144,6 +4159,73 @@ describe("runtime directories and plugin Python boundary", () => {
         await requireSecureCredentialHome(home);
       } finally {
         restoreSpawn(originalSpawn);
+      }
+    },
+  );
+
+  test.skipIf(process.platform !== "win32").each([
+    ["file", 2],
+    ["parent directory", 3],
+  ] as const)(
+    "retries native Windows credential ACL inspection after a missing %s",
+    async (missing, expectedError) => {
+      const { home } = await credentialHome(true);
+      const directory = join(home, "sessions");
+      const credential = join(directory, "auth.json");
+      await mkdir(directory);
+      await writeFile(credential, "synthetic credential\n");
+      const binding = await windowsCredentialBinding();
+      const readDescriptor = binding.readWindowsCredentialDescriptor;
+      let homeReads = 0;
+      const observedErrors: number[] = [];
+      const reader = spyOn(binding, "readWindowsCredentialDescriptor");
+      reader.mockImplementation(async (path) => {
+        const candidate = path.toString("utf16le");
+        if (candidate === win32.toNamespacedPath(home)) homeReads += 1;
+        if (candidate !== win32.toNamespacedPath(credential)) {
+          return readDescriptor(path);
+        }
+        await rm(missing === "file" ? credential : directory, {
+          recursive: missing !== "file",
+        });
+        const result = await readDescriptor(path);
+        observedErrors.push(result.error);
+        return result;
+      });
+      try {
+        await requireSecureCredentialHome(home);
+        expect(observedErrors).toEqual([expectedError]);
+        expect(homeReads).toBe(2);
+      } finally {
+        reader.mockRestore();
+      }
+    },
+  );
+
+  test.skipIf(process.platform !== "win32")(
+    "fails native Windows credential ACL inspection on access denied",
+    async () => {
+      const { home } = await credentialHome(true);
+      const credential = join(home, "denied.txt");
+      await writeFile(credential, "synthetic credential\n");
+      const user = `*${windowsUserSid()}`;
+      const deny = windowsTestCommand("icacls.exe", [
+        credential,
+        "/deny",
+        `${user}:(RA)`,
+      ]);
+      expect(deny.status, deny.stderr).toBe(0);
+      try {
+        await expect(requireSecureCredentialHome(home)).rejects.toThrow(
+          "Windows error 5",
+        );
+      } finally {
+        const restore = windowsTestCommand("icacls.exe", [
+          credential,
+          "/remove:d",
+          user,
+        ]);
+        expect(restore.status, restore.stderr).toBe(0);
       }
     },
   );

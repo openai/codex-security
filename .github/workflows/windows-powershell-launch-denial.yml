@@ -182,3 +182,17 @@ jobs:
           Set-Location sdk/typescript
           bun test --timeout 30000 --test-name-pattern 'runtime directories and plugin Python boundary.*(Windows|windows)' tests-ts/runtime.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify a non-redirecting Windows reparse point
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CODEX_SECURITY_STATE_DIR = Join-Path $env:USERPROFILE '.codex-security-ci-temp\reparse-state'
+          node --input-type=module -e 'import { prepareCodexSecurityCredentialHome } from "./sdk/typescript/dist/runtime.js"; import { writeFile } from "node:fs/promises"; import { join } from "node:path"; const home = await prepareCodexSecurityCredentialHome(); await writeFile(join(home, "fixture.txt"), "synthetic fixture\n".repeat(32768));'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $file = Join-Path $env:CODEX_SECURITY_STATE_DIR 'codex-home\fixture.txt'
+          compact.exe /c /exe:xpress4k $file
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tag = fsutil.exe reparsepoint query $file
+          if ($LASTEXITCODE -ne 0 -or "$tag" -notmatch '0x80000017') { throw "Expected a WOF reparse point: $tag" }
+          node --input-type=module -e 'import { prepareCodexSecurityCredentialHome } from "./sdk/typescript/dist/runtime.js"; await prepareCodexSecurityCredentialHome(); console.log("Credential ACL inspection accepted the WOF reparse point.");'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

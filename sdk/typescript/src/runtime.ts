@@ -2594,7 +2594,7 @@ async function windowsOutputBinding() {
       error: number;
       descriptor?: string;
       directory: boolean;
-      reparsePoint: boolean;
+      nameSurrogate: boolean;
     }>;
     resolveWindowsCredentialAlias(alias: string): string;
     windowsCredentialDriveType(driveRoot: string): number;
@@ -2623,9 +2623,9 @@ async function readWindowsCredentialDescriptors(
         "Windows credential descendants changed during ACL inspection",
       );
     }
-    if (result.reparsePoint) {
+    if (result.nameSurrogate) {
       throw new Error(
-        `Windows credential home contains a symbolic link or junction, or another reparse point: ${path}`,
+        `Windows credential home contains a symbolic link or junction, or another path redirect: ${path}`,
       );
     }
     if (!result.descriptor || result.error !== 0) {

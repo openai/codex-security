@@ -40,8 +40,9 @@ use windows_sys::Win32::{
         PSECURITY_DESCRIPTOR, PSID,
     },
     Storage::FileSystem::{
-        GetDriveTypeW, DELETE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+        FileAttributeTagInfo, GetDriveTypeW, GetFileInformationByHandleEx, DELETE,
+        FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
         FILE_WRITE_DATA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
@@ -56,6 +57,8 @@ const OUTPUT_RIGHTS: u32 =
     FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | DELETE | CHANGE_ACL | SET_REPARSE_POINT;
 const EVERYONE: &str = "S-1-1-0";
 const AUTHENTICATED_USERS: &str = "S-1-5-11";
+// IsReparseTagNameSurrogate also covers redirects beyond symlinks and junctions.
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
 fn trusted(sid: &str, user: &str) -> bool {
     sid == user
@@ -217,7 +220,7 @@ pub struct WindowsCredentialDescriptor {
     pub error: u32,
     pub descriptor: Option<String>,
     pub directory: bool,
-    pub reparse_point: bool,
+    pub name_surrogate: bool,
 }
 
 pub struct ReadWindowsCredentialDescriptor(OsString);
@@ -231,7 +234,7 @@ impl Task for ReadWindowsCredentialDescriptor {
             error: 0,
             descriptor: None,
             directory: false,
-            reparse_point: false,
+            name_surrogate: false,
         };
         let file = OpenOptions::new()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
@@ -247,9 +250,24 @@ impl Task for ReadWindowsCredentialDescriptor {
             }
         };
         result.directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        result.reparse_point = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-        if result.reparse_point {
-            return Ok(result);
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileAttributeTagInfo,
+                    (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                    size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                )
+            } == 0
+            {
+                result.error = unsafe { GetLastError() };
+                return Ok(result);
+            }
+            result.name_surrogate = info.ReparseTag & REPARSE_TAG_NAME_SURROGATE != 0;
+            if result.name_surrogate {
+                return Ok(result);
+            }
         }
 
         let flags =
