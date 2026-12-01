@@ -5410,9 +5410,6 @@ export async function main(
         findingId: repeatedValue("--finding-id").describe(
           "Finding UUID or display ID such as FIND-123; repeat to select a subset.",
         ),
-        tenzaiApiOrigin: optionalValue("--tenzai-api-origin").describe(
-          "Tenzai API origin (default: TENZAI_API_URL, then https://api.tenzai.io).",
-        ),
       }),
       output: z
         .object({
@@ -5434,7 +5431,6 @@ export async function main(
             {
               testId: args.testId,
               findingIds: options.findingId,
-              apiOrigin: options.tenzaiApiOrigin,
               signal,
             },
             hostedScannerDependencies,
@@ -14436,9 +14432,13 @@ function announceValidationDestination(
   count: number,
 ) {
   const tenzai = configuration?.tenzai;
-  if (tenzai && count && configuration?.provider === "tenzai") {
+  if (
+    tenzai &&
+    count &&
+    configuration?.provider.trim().toLowerCase() === "tenzai"
+  ) {
     stderr.write(
-      `Tenzai target ${diagnosticValue(tenzai.target_url)}. Starting or polling tests for ${count} selected findings. Each new test runs against that target.\n`,
+      `Tenzai target ${diagnosticValue(tenzai.target_url)}. Application ${diagnosticValue(tenzai.application_id)}. Starting or polling tests for ${count} selected findings. Each new test consumes allowance and sends finding details, which may include code or secrets.\n`,
     );
     return;
   }
@@ -14459,18 +14459,25 @@ function showValidationRetry(
   results: readonly ValidationProviderAssessment[],
 ) {
   const pending = results.flatMap((item) =>
-    resumableValidationProvider(item.record?.provider) &&
+    item.record &&
+    resumableValidationProvider(item.record.provider) &&
     retryableAssessment(item)
-      ? [item.record!.itemId]
+      ? [item.record]
       : [],
   );
-  if (!pending.length) return;
-  const provider = results.find((item) => item.record)!.record!.provider;
+  const provider = pending[0]?.provider;
+  if (!provider) return;
+  const warning =
+    provider === "tenzai"
+      ? "A retry after a terminal failure or a changed payload or destination can start another paid test."
+      : "Changing the payload or destination can create a new finding.";
   const config =
     file && escapeTerminalText(file) === file ? quoteCliPath(file) : "FILE";
-  const ids = pending.map((id) => quoteCliPath(diagnosticValue(id))).join(" ");
+  const ids = pending
+    .map(({ itemId }) => quoteCliPath(diagnosticValue(itemId)))
+    .join(" ");
   stderr.write(
-    `To retry pending findings, make sure the file sets scan.validation.provider to ${provider}. Keep the other settings and host state, then run${cliShellLabel(config)} codex-security validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} ${ids}\nChanging the payload or destination can create a new finding.\n`,
+    `To retry pending findings, make sure the file sets scan.validation.provider to ${provider}. Keep the other settings and host state, then run${cliShellLabel(config)} codex-security validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} ${ids}\n${warning}\n`,
   );
 }
 

@@ -224,13 +224,15 @@ def validation_selection(snapshot: dict[str, Any]) -> dict[str, str]:
     validation = snapshot.get("validation")
     if not validation:
         return {}
-    if validation["provider"] == "tenzai":
-        target = (validation.get("tenzai") or {}).get("target_url")
+    if validation["provider"].strip().lower() == "tenzai":
+        settings = validation["tenzai"]
         return {
-            "validationProvider": validation["provider"],
+            "validationProvider": "tenzai",
             "validationNotice": (
-                f"After sealing, test reported findings in Tenzai against {target}."
-                " Tenzai receives each finding's description and file locations, not source text."
+                f"After sealing, test reported findings against {settings['target_url']}"
+                f" using Tenzai application {settings['application_id']}."
+                " Each new test consumes allowance and sends finding details,"
+                " which may include code or secrets."
             ),
         }
     config = validation.get("continuum") or {}

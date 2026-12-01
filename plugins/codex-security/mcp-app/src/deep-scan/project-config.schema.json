@@ -145,7 +145,7 @@
                 },
                 "console_base_url": { "type": "string", "minLength": 1 }
               },
-              "required": ["target_url"],
+              "required": ["target_url", "application_id"],
               "additionalProperties": false
             }
           },

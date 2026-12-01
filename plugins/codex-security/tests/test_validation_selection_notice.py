@@ -14,15 +14,19 @@ def test_tenzai_notice_names_the_target_and_what_is_sent():
     selection = validation_selection(
         {
             "validation": {
-                "provider": "tenzai",
-                "tenzai": {"target_url": "https://staging.example.test/"},
+                "provider": "Tenzai",
+                "tenzai": {
+                    "target_url": "https://staging.example.test/",
+                    "application_id": "synthetic",
+                },
             }
         }
     )
 
     assert selection["validationProvider"] == "tenzai"
     assert "https://staging.example.test/" in selection["validationNotice"]
-    assert "not source text" in selection["validationNotice"]
+    assert "synthetic" in selection["validationNotice"]
+    assert "secrets" in selection["validationNotice"]
     assert "Continuum" not in selection["validationNotice"]
 
 

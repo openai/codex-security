@@ -1,7 +1,6 @@
 import { CodexSecurityError } from "./errors.js";
 import {
   hostedScannerHttp,
-  hostedScannerToken,
   scannerEnvironmentValue,
   stringifyHostedEvidence,
   type HostedScannerHttpOptions,
@@ -12,7 +11,8 @@ import { array, requiredText, text } from "./scanner-import.js";
 export const TENZAI_API_ORIGIN = "https://api.tenzai.io";
 export const tenzaiCollectionFormat = "tenzai-test-findings-collection/v1";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+export const tenzaiUUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const PAGE_SIZE = 100;
 
 export interface TenzaiCollectionOptions {
@@ -20,8 +20,6 @@ export interface TenzaiCollectionOptions {
   testId: string;
   /** Collect only these findings, by native UUID or display ID such as FIND-123. */
   findingIds?: readonly string[];
-  /** Tenzai API origin; defaults to TENZAI_API_URL, then the hosted service. */
-  apiOrigin?: string;
   token?: string;
   signal?: AbortSignal;
 }
@@ -42,13 +40,7 @@ export interface TenzaiCollectionReport {
   pages: 1;
 }
 
-function apiOrigin(
-  environment: NodeJS.ProcessEnv,
-  selected: string | undefined,
-): string {
-  const configured =
-    selected ?? scannerEnvironmentValue(environment, "TENZAI_API_URL");
-  if (!configured) return TENZAI_API_ORIGIN;
+export function tenzaiOrigin(configured: string, label: string): string {
   const url = URL.parse(configured);
   if (
     url === null ||
@@ -60,9 +52,46 @@ function apiOrigin(
     (url.pathname !== "/" && url.pathname !== "")
   )
     throw new CodexSecurityError(
-      "Tenzai API origin must be an https origin without a path, such as https://api.tenzai.io.",
+      `${label} must be an https origin without a path.`,
     );
   return url.origin;
+}
+
+export function tenzaiConnection(
+  environment: NodeJS.ProcessEnv,
+  suppliedToken?: string,
+) {
+  const origin = tenzaiOrigin(
+    scannerEnvironmentValue(environment, "TENZAI_API_URL") ?? TENZAI_API_ORIGIN,
+    "Tenzai API origin",
+  );
+  const token = requiredText(
+    suppliedToken ??
+      scannerEnvironmentValue(environment, "TENZAI_SERVICE_ACCOUNT_TOKEN"),
+    "Tenzai access token (TENZAI_SERVICE_ACCOUNT_TOKEN)",
+  );
+  if (/[\0\r\n]/u.test(token))
+    throw new Error(
+      "TENZAI_SERVICE_ACCOUNT_TOKEN cannot contain a NUL or line break.",
+    );
+  return { origin, authorization: `Bearer ${token}` };
+}
+
+export function tenzaiTest(
+  test: unknown,
+  testId: string,
+  applicationId?: string,
+) {
+  if (
+    !isRecord(test) ||
+    text(test["id"])?.toLowerCase() !== testId ||
+    (applicationId &&
+      text(test["applicationId"])?.toLowerCase() !== applicationId)
+  )
+    throw new CodexSecurityError(
+      "Tenzai returned a different Test or application than requested.",
+    );
+  return test;
 }
 
 /** Collect one Tenzai Test's findings through the Tenzai API without changing Tenzai. */
@@ -71,20 +100,12 @@ export async function collectTenzaiFindings(
   dependencies: HostedScannerHttpOptions = {},
 ): Promise<TenzaiCollectionReport> {
   const environment = dependencies.environment ?? process.env;
-  const origin = apiOrigin(environment, options.apiOrigin);
-  const token = requiredText(
-    // The token is used only with the origin its environment names, if any.
-    hostedScannerToken(
-      environment,
-      "TENZAI_SERVICE_ACCOUNT_TOKEN",
-      options.token,
-      origin,
-      "TENZAI_API_URL",
-    ),
-    "Tenzai access token (TENZAI_SERVICE_ACCOUNT_TOKEN)",
+  const { origin, authorization } = tenzaiConnection(
+    environment,
+    options.token,
   );
-  const testId = requiredText(options.testId, "Tenzai Test ID");
-  if (!UUID.test(testId))
+  const testId = requiredText(options.testId, "Tenzai Test ID").toLowerCase();
+  if (!tenzaiUUID.test(testId))
     throw new CodexSecurityError(
       "Tenzai Test ID must be the Test's UUID, as shown by tenzai test list.",
     );
@@ -94,15 +115,11 @@ export async function collectTenzaiFindings(
   // only small scores and line numbers, so plain JSON is what the reader takes.
   const get = async (url: URL) =>
     JSON.parse(
-      stringifyHostedEvidence(await getJson(url, `Bearer ${token}`)),
+      stringifyHostedEvidence(await getJson(url, authorization)),
     ) as unknown;
 
-  const test = await get(new URL(base));
-  if (!isRecord(test) || test["id"] !== testId)
-    throw new CodexSecurityError(
-      "Tenzai returned a different Test than requested.",
-    );
-  const appId = text(test["applicationId"]);
+  const test = tenzaiTest(await get(new URL(base)), testId);
+  const appId = text(test["applicationId"])?.toLowerCase();
 
   const collected: Record<string, unknown>[] = [];
   const seen = new Set<string>();
@@ -130,14 +147,19 @@ export async function collectTenzaiFindings(
     for (const row of rows) {
       if (!isRecord(row))
         throw new CodexSecurityError("Tenzai returned an invalid finding.");
-      const id = requiredText(row["id"], "Tenzai finding ID");
+      const id = requiredText(row["id"], "Tenzai finding ID").toLowerCase();
       if (seen.has(id))
         throw new CodexSecurityError(
           "Tenzai repeated findings across pages; retry the collection.",
         );
-      if (row["testId"] !== testId)
+      if (
+        text(row["testId"])?.toLowerCase() !== testId ||
+        (appId &&
+          row["appId"] != null &&
+          text(row["appId"])?.toLowerCase() !== appId)
+      )
         throw new CodexSecurityError(
-          "Tenzai returned a finding from a different Test than requested.",
+          "Tenzai returned a finding from a different Test or application than requested.",
         );
       seen.add(id);
       collected.push(row);
@@ -155,7 +177,9 @@ export async function collectTenzaiFindings(
     const wanted = [...new Set(options.findingIds)];
     items = wanted.map((selected) => {
       const matches = collected.filter(
-        (row) => row["id"] === selected || row["displayId"] === selected,
+        (row) =>
+          text(row["id"])?.toLowerCase() === selected.toLowerCase() ||
+          row["displayId"] === selected,
       );
       if (matches.length !== 1)
         throw new CodexSecurityError(

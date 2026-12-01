@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { assessPluginFindings } from "../src/plugin-validation.js";
 import { ValidationProviderSettingsSchema } from "../src/scan-settings.js";
 import {
   findingToTenzaiLead,
@@ -57,6 +58,7 @@ function finding(index = 1) {
 interface TestState {
   status: string;
   message?: string;
+  metadata?: Record<string, unknown>;
   lead?: Record<string, unknown>;
   finding?: Record<string, unknown>;
 }
@@ -64,14 +66,11 @@ interface TestState {
 /** A synthetic Tenzai API holding applications and the tests started in them. */
 function tenzai(
   options: {
-    applications?: { id: string; name: string }[];
     outcome?: (lead: Record<string, unknown>) => TestState;
-    createConflict?: boolean;
     /** HTTP statuses returned, in order, before a Test can be read. */
     readFailures?: number[];
   } = {},
 ) {
-  const applications = [...(options.applications ?? [])];
   const tests = new Map<
     string,
     TestState & { lead: Record<string, unknown> }
@@ -88,7 +87,6 @@ function tenzai(
         applicationFindingId: "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee",
       },
     }));
-  let conflict = options.createConflict ?? false;
   const readFailures = [...(options.readFailures ?? [])];
   const fetch = async (url: URL, init: RequestInit) => {
     const method = init.method ?? "GET";
@@ -96,21 +94,6 @@ function tenzai(
     calls.push({ method, path: url.pathname + url.search, body });
     if (new Headers(init.headers).get("authorization") !== "Bearer synthetic")
       return new Response("{}", { status: 401 });
-    if (method === "GET" && url.pathname === "/v1/applications")
-      return Response.json({
-        items: applications.filter((app) =>
-          app.name.includes(url.searchParams.get("name") ?? ""),
-        ),
-      });
-    if (method === "POST" && url.pathname === "/v1/applications") {
-      if (conflict) {
-        conflict = false;
-        applications.push({ id: appId, name: body.name });
-        return new Response('{"detail":"already exists"}', { status: 422 });
-      }
-      applications.push({ id: appId, name: body.name });
-      return Response.json({ id: appId, name: body.name }, { status: 201 });
-    }
     const started = /^\/v1\/applications\/([^/]+)\/tests$/u.exec(url.pathname);
     if (method === "POST" && started) {
       const id = `00000000-0000-4000-8000-${String(tests.size + 1).padStart(12, "0")}`;
@@ -125,16 +108,37 @@ function tenzai(
     if (!state) return new Response("{}", { status: 404 });
     if (!read![2] && readFailures.length)
       return new Response("{}", { status: readFailures.shift()! });
-    if (read![2] === "/leads") return Response.json({ items: [state.lead] });
+    const testId = read![1]!;
+    const leadId = "40000000-0000-4000-8000-000000000001";
+    if (read![2] === "/leads")
+      return Response.json({
+        total: 1,
+        items: [{ id: leadId, testId, ...state.lead }],
+      });
     if (read![2] === "/findings")
-      return Response.json({ items: state.finding ? [state.finding] : [] });
+      return Response.json({
+        total: state.finding ? 1 : 0,
+        items: state.finding
+          ? [
+              {
+                id: "10000000-0000-4000-8000-000000000001",
+                appId,
+                testId,
+                leadId,
+                ...state.finding,
+              },
+            ]
+          : [],
+      });
     return Response.json({
-      id: read![1],
+      id: testId,
+      applicationId: appId,
       status: { type: state.status, message: state.message ?? null },
       completedAt: "2026-01-02T03:04:05Z",
+      ...state.metadata,
     });
   };
-  return { fetch, calls, tests, applications };
+  return { fetch, calls, tests };
 }
 
 async function provider(
@@ -150,6 +154,7 @@ async function provider(
     context: { repositoryPath: await directory("repository-") },
     provider: new TenzaiValidationProvider({
       targetUrl: target,
+      applicationId: appId,
       environment: { TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic" },
       fetch: service.fetch,
       stateDirectory,
@@ -169,10 +174,12 @@ const started = (service: ReturnType<typeof tenzai>) =>
   );
 
 test("a confirmed test is reportable and keeps the Codex severity", async () => {
-  const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
-  });
-  const { provider: tenzaiProvider, context } = await provider(service);
+  const service = tenzai();
+  const {
+    provider: tenzaiProvider,
+    context,
+    stateDirectory,
+  } = await provider(service, { applicationId: appId.toUpperCase() });
 
   const [assessment] = await tenzaiProvider.validateBatch([finding()], context);
 
@@ -190,22 +197,22 @@ test("a confirmed test is reportable and keeps the Codex severity", async () => 
       providerSeverity: "medium",
       issueId: "FIND-1",
       resultScope: "finding",
-      reachableFromAttacker: true,
       claimMatch: "unknown",
     },
   });
+  expect(assessment!.record!.reachableFromAttacker).toBeUndefined();
   // The link opens the confirmed finding in the Tenzai console, beside the API.
   expect(assessment!.record!.issueUrl).toMatch(
     /^https:\/\/app\.tenzai\.io\/apps\/[0-9A-Za-z]{22}\/findings\/[0-9A-Za-z]{22}$/u,
   );
   expect(assessment!.unavailable).toBeUndefined();
   expect(started(service)[0]!.path).toBe(`/v1/applications/${appId}/tests`);
-  expect(service.calls.some(({ path }) => path === "/v1/applications")).toBe(
-    false,
-  );
+  const other = await provider(service, { stateDirectory });
+  await other.provider.validate(finding(), context);
+  expect(started(service)).toHaveLength(1);
 });
 
-test("the request names where the flaw lives without sending source", () => {
+test("the request sends locations and omits codeEvidence", () => {
   const lead = findingToTenzaiLead(finding(), target);
 
   expect(lead).toMatchObject({
@@ -232,47 +239,6 @@ test("long finding text is truncated to Tenzai's field limits", () => {
   expect(lead.description).toHaveLength(4000);
 });
 
-test("an application is created for the target host on first use", async () => {
-  const service = tenzai();
-  const { provider: tenzaiProvider, context } = await provider(service);
-
-  await tenzaiProvider.validateBatch([finding(1), finding(2)], context);
-
-  const created = service.calls.filter(
-    ({ method, path }) => method === "POST" && path === "/v1/applications",
-  );
-  expect(created).toHaveLength(1);
-  expect(created[0]!.body).toMatchObject({
-    name: "staging.example.test",
-    targets: [{ url: target }],
-  });
-  expect(started(service)).toHaveLength(2);
-});
-
-test("a concurrently created application is reused", async () => {
-  const service = tenzai({ createConflict: true });
-  const { provider: tenzaiProvider, context } = await provider(service);
-
-  const [assessment] = await tenzaiProvider.validateBatch([finding()], context);
-
-  expect(assessment!.disposition).toBe("reportable");
-  expect(service.applications).toHaveLength(1);
-});
-
-test("a configured application is used without a lookup", async () => {
-  const service = tenzai();
-  const selected = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-  const { provider: tenzaiProvider, context } = await provider(service, {
-    applicationId: selected,
-  });
-
-  await tenzaiProvider.validateBatch([finding()], context);
-
-  expect(service.calls.map(({ method, path }) => `${method} ${path}`)[0]).toBe(
-    `POST /v1/applications/${selected}/tests`,
-  );
-});
-
 test.each([
   ["INVALIDATED", "suppressed", "REFUTED"],
   ["UNCONFIRMED", "not_applicable", "NOT_EXPLOITED"],
@@ -280,7 +246,6 @@ test.each([
   "a lead closed as %s is %s with Tenzai's reason",
   async (status, disposition, verdict) => {
     const service = tenzai({
-      applications: [{ id: appId, name: "staging.example.test" }],
       outcome: () => ({
         status: "SUCCESS",
         lead: { status, closedReason: "Forged tokens were rejected with 401." },
@@ -311,46 +276,41 @@ test.each([
   },
 );
 
-test("the console link follows a configured origin and is omitted when unknown", async () => {
-  const applications = [{ id: appId, name: "staging.example.test" }];
-  const configured = await provider(tenzai({ applications }), {
-    apiUrl: "https://tenzai.example.test",
-    consoleBaseUrl: "https://console.example.test",
-  });
-  const [linked] = await configured.provider.validateBatch(
-    [finding()],
-    configured.context,
-  );
-  expect(linked!.record!.issueUrl).toStartWith(
-    "https://console.example.test/apps/",
-  );
-
-  const underivable = await provider(tenzai({ applications }), {
-    apiUrl: "https://tenzai.example.test",
-  });
-  const [unlinked] = await underivable.provider.validateBatch(
-    [finding()],
-    underivable.context,
-  );
-  expect(unlinked!.disposition).toBe("reportable");
-  expect(unlinked!.record!.issueUrl).toBeUndefined();
-
-  const regional = await provider(tenzai({ applications }), {
-    apiUrl: "https://eu.api.tenzai.example.test",
-  });
-  const [derived] = await regional.provider.validateBatch(
-    [finding()],
-    regional.context,
-  );
-  expect(derived!.record!.issueUrl).toStartWith(
-    "https://eu.tenzai.example.test/apps/",
-  );
-});
+test.each([
+  [
+    "https://tenzai.example.test",
+    "https://console.example.test",
+    "https://console.example.test",
+  ],
+  ["https://tenzai.example.test", undefined, undefined],
+  [
+    "https://eu.api.tenzai.example.test",
+    undefined,
+    "https://eu.tenzai.example.test",
+  ],
+] as const)(
+  "derives or overrides the console for %s",
+  async (api, consoleBaseUrl, expected) => {
+    const service = tenzai();
+    const { provider: adapter, context } = await provider(service, {
+      consoleBaseUrl,
+      environment: {
+        TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
+        TENZAI_API_URL: api,
+      },
+      fetch: (url, init) => {
+        expect(url.origin).toBe(api);
+        return service.fetch(url, init);
+      },
+    });
+    const { record } = await adapter.validate(finding(), context);
+    expect(record?.verdict).toBe("CONFIRMED");
+    expect(record?.issueUrl && new URL(record.issueUrl).origin).toBe(expected);
+  },
+);
 
 test("a test still running at the deadline is deferred and polled again later", async () => {
-  let running = true;
   const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
     outcome: () => ({ status: "INPROGRESS", lead: { status: "IN_PROGRESS" } }),
   });
   const first = await provider(service, { waitMinutes: 5 });
@@ -375,7 +335,6 @@ test("a test still running at the deadline is deferred and polled again later", 
     state.status = "SUCCESS";
     state.lead = { status: "MATERIALIZED" };
     state.finding = { displayId: "FIND-7", severity: "HIGH" };
-    running = false;
   }
   const second = await provider(service, {
     stateDirectory: first.stateDirectory,
@@ -384,7 +343,6 @@ test("a test still running at the deadline is deferred and polled again later", 
     repositoryPath: first.context.repositoryPath,
   });
 
-  expect(running).toBe(false);
   expect(resumed).toMatchObject({
     disposition: "reportable",
     record: { issueId: "FIND-7", findingId: pending!.record!.findingId },
@@ -392,97 +350,30 @@ test("a test still running at the deadline is deferred and polled again later", 
   expect(started(service)).toHaveLength(1);
 });
 
-test("a server error while reading a test does not end the wait", async () => {
-  const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
-    readFailures: [503, 502],
-  });
-  const { provider: tenzaiProvider, context } = await provider(service);
-
-  const [assessment] = await tenzaiProvider.validateBatch([finding()], context);
-
-  expect(assessment).toMatchObject({
-    disposition: "reportable",
-    record: { verdict: "CONFIRMED" },
-  });
-  expect(assessment!.unavailable).toBeUndefined();
-});
-
-test("a test that stays unreadable until the deadline can be collected later", async () => {
-  const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
-    readFailures: Array.from({ length: 50 }, () => 503),
-  });
-  const { provider: tenzaiProvider, context } = await provider(service, {
-    waitMinutes: 3,
-  });
-
-  const [assessment] = await tenzaiProvider.validateBatch([finding()], context);
-
-  expect(assessment!.disposition).toBe("deferred");
-  expect(assessment!.unavailable).toContain("HTTP 503");
-  expect(assessment!.record!.findingId).toEqual(expect.any(String));
-  expect(retryableAssessment(assessment!)).toBe(true);
-});
-
-test("a rejected read ends the wait for that finding at once", async () => {
-  const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
-    readFailures: [403],
-  });
-  const { provider: tenzaiProvider, context } = await provider(service);
-
-  const [assessment] = await tenzaiProvider.validateBatch([finding()], context);
-
-  expect(assessment!.disposition).toBe("deferred");
-  expect(assessment!.unavailable).toContain("HTTP 403");
-  expect(
-    service.calls.filter(({ path }) => /^\/v1\/tests\/[^/]+$/u.test(path)),
-  ).toHaveLength(1);
-});
-
-test("a test that ended without a conclusion is restarted on the next run", async () => {
-  const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
-    outcome: () => ({
-      status: "ERROR",
-      message: "Primary target is unreachable.",
-      lead: { status: "OPEN" },
-    }),
-  });
-  const first = await provider(service);
-
-  const [assessment] = await first.provider.validateBatch(
-    [finding()],
-    first.context,
-  );
-
-  expect(assessment).toMatchObject({
-    disposition: "deferred",
-    record: {
-      verdict: "INCONCLUSIVE",
-      terminalStatus: "ERROR",
-      statusMessage: "Primary target is unreachable.",
-    },
-  });
-  expect(assessment!.unavailable).toContain("repeat validation");
-  expect(assessment!.record!.reasons[0]!.reason).toBe(
-    "Primary target is unreachable.",
-  );
-
-  const second = await provider(service, {
-    stateDirectory: first.stateDirectory,
-  });
-  await second.provider.validateBatch([finding()], {
-    repositoryPath: first.context.repositoryPath,
-  });
-  expect(started(service)).toHaveLength(2);
-});
+test.each([
+  [[503, 502], "reportable", 3],
+  [[503, 503, 503], "deferred", 3],
+  [[403], "deferred", 1],
+] as const)(
+  "retries transient reads %j until the deadline",
+  async (failures, disposition, reads) => {
+    const service = tenzai({ readFailures: [...failures] });
+    const { provider: adapter, context } = await provider(service, {
+      waitMinutes: 3,
+    });
+    const assessment = await adapter.validate(finding(), context);
+    expect(assessment.disposition).toBe(disposition);
+    expect(assessment.record?.findingId).toBeDefined();
+    if (disposition === "deferred")
+      expect(assessment.unavailable).toContain(`HTTP ${failures[0]}`);
+    expect(
+      service.calls.filter(({ path }) => /^\/v1\/tests\/[^/]+$/u.test(path)),
+    ).toHaveLength(reads);
+  },
+);
 
 test("a rejected test start is reported per finding with Tenzai's answer", async () => {
-  const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
-  });
+  const service = tenzai();
   const { provider: tenzaiProvider, context } = await provider(service, {
     environment: { TENZAI_SERVICE_ACCOUNT_TOKEN: "revoked" },
   });
@@ -500,13 +391,11 @@ test("a rejected test start is reported per finding with Tenzai's answer", async
     expect(item.record!.unavailable).toContain("HTTP 401");
     expect(retryableAssessment(item)).toBe(true);
   }
-  expect(started(service)).toHaveLength(0);
+  expect(service.tests.size).toBe(0);
 });
 
 test("a finding without an identity starts no test", async () => {
-  const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
-  });
+  const service = tenzai();
   const { provider: tenzaiProvider, context } = await provider(service);
 
   const [text, valid] = await tenzaiProvider.validateBatch(
@@ -524,9 +413,7 @@ test("a finding without an identity starts no test", async () => {
 });
 
 test("the saved scan is checked once before the first new test", async () => {
-  const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
-  });
+  const service = tenzai();
   const { provider: tenzaiProvider, context } = await provider(service);
   let checks = 0;
 
@@ -557,32 +444,9 @@ test("a missing token or target is reported before any request", async () => {
     unavailable: expect.stringContaining("TENZAI_SERVICE_ACCOUNT_TOKEN"),
   });
   expect(service.calls).toEqual([]);
-  expect(() => new TenzaiValidationProvider({ targetUrl: "" })).toThrow(
-    "target_url",
-  );
-});
-
-test("the token is sent to the origin named beside it in the environment", async () => {
-  const service = tenzai({
-    applications: [{ id: appId, name: "staging.example.test" }],
-  });
-  const origins: string[] = [];
-  const { provider: tenzaiProvider, context } = await provider(service, {
-    environment: {
-      TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
-      TENZAI_API_URL: "https://eu.api.tenzai.example.test",
-    },
-    fetch: (url, init) => {
-      origins.push(url.origin);
-      return service.fetch(url, init);
-    },
-  });
-
-  await tenzaiProvider.validateBatch([finding()], context);
-
-  expect(new Set(origins)).toEqual(
-    new Set(["https://eu.api.tenzai.example.test"]),
-  );
+  expect(
+    () => new TenzaiValidationProvider({ targetUrl: "", applicationId: appId }),
+  ).toThrow("target_url");
 });
 
 test("project settings select the Tenzai provider", () => {
@@ -590,6 +454,7 @@ test("project settings select the Tenzai provider", () => {
     provider: "tenzai",
     tenzai: {
       target_url: target,
+      application_id: appId,
       wait_minutes: 90,
       console_base_url: "https://console.example.test",
     },
@@ -604,7 +469,135 @@ test("project settings select the Tenzai provider", () => {
     expect(() =>
       ValidationProviderSettingsSchema.parse({
         provider: "tenzai",
-        tenzai: { target_url: target, ...setting },
+        tenzai: { application_id: appId, target_url: target, ...setting },
       }),
+    ).toThrow();
+});
+
+test.each([
+  { metadata: { id: appId } },
+  { metadata: { applicationId: "other" } },
+  { metadata: { status: null } },
+  { metadata: { completedAt: null } },
+  { lead: { status: "MATERIALIZED", alertId: "other" } },
+  { metadata: { completedAt: "2020-01-01T00:00:00Z" } },
+  { finding: { testId: appId } },
+  { finding: { leadId: appId } },
+  { finding: { appId: "other" } },
+  { finding: undefined },
+  { lead: { status: "INVALIDATED" } },
+  { lead: { status: "INVALIDATED", testId: undefined }, finding: undefined },
+])("uncertain evidence retains the accepted test %j", async (change) => {
+  const service = tenzai({
+    outcome: () => ({
+      status: "SUCCESS",
+      lead: { status: "MATERIALIZED" },
+      finding: {},
+      ...change,
+    }),
+  });
+  const { provider: adapter, context } = await provider(service);
+  for (let i = 0; i < 2; i++) {
+    const result = await adapter.validate(finding(), context);
+    expect(result.disposition).toBe("deferred");
+    if ("metadata" in change && change.metadata?.completedAt)
+      expect(result.record!.freshness.stale).toBe(true);
+  }
+  expect(started(service)).toHaveLength(1);
+});
+
+test("a new occurrence needs a checked submission", async () => {
+  const service = tenzai();
+  const { provider: adapter, context } = await provider(service);
+  await adapter.validate(finding(), context);
+  const item = { ...finding(), occurrenceId: "new" };
+  const result = await adapter.validate(item, {
+    ...context,
+    checkSubmissionTarget: async () => {
+      throw Error("changed");
+    },
+  });
+  expect(result.unavailable).toContain("changed");
+  expect(started(service)).toHaveLength(1);
+  await adapter.validate(item, context);
+  expect(started(service)).toHaveLength(2);
+});
+
+test("a lost POST response blocks another paid submission", async () => {
+  const service = tenzai();
+  const { provider: adapter, context } = await provider(service, {
+    fetch: async (url, init) => {
+      await service.fetch(url, init);
+      throw new TypeError("connection lost");
+    },
+  });
+  await adapter.validate(finding(), context);
+  const result = await adapter.validate(finding(), context);
+  expect(result.unavailable).toContain("may have accepted");
+  expect(started(service)).toHaveLength(1);
+});
+
+test("an old reader cannot delete a replacement receipt", async () => {
+  let blocked = true;
+  const service = tenzai({
+    outcome: () =>
+      blocked
+        ? { status: "ERROR", lead: { status: "BLOCKED" } }
+        : { status: "SUCCESS", lead: { status: "MATERIALIZED" }, finding: {} },
+  });
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const { provider: adapter, context } = await provider(service, {
+    fetch: async (url, init) => {
+      if (blocked && url.pathname.endsWith("/findings")) {
+        blocked = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return service.fetch(url, init);
+    },
+  });
+  const run = () => adapter.validate(finding(), context);
+  const reader = run();
+  await Promise.race([
+    entered.promise,
+    reader.then((r) => {
+      throw Error(r.report);
+    }),
+  ]);
+  try {
+    const plugin = await assessPluginFindings(
+      { provider: "tenzai" },
+      [finding()],
+      context,
+      () => adapter,
+    );
+    expect(plugin.retry).toHaveLength(1);
+    expect(plugin.records.items[0]).toMatchObject({
+      restartRequired: true,
+      terminalStatus: "ERROR",
+      unavailable: expect.stringContaining("paid"),
+    });
+    expect((await run()).disposition).toBe("reportable");
+  } finally {
+    release.resolve();
+    await reader;
+  }
+  expect((await run()).disposition).toBe("reportable");
+  expect(started(service)).toHaveLength(2);
+});
+
+test("rejects an invalid console origin or application before submission", () => {
+  for (const settings of [
+    { consoleBaseUrl: target + "path" },
+    { applicationId: "" },
+  ])
+    expect(
+      () =>
+        new TenzaiValidationProvider({
+          applicationId: appId,
+          targetUrl: target,
+          ...settings,
+        }),
     ).toThrow();
 });

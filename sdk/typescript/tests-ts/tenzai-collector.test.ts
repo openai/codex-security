@@ -143,14 +143,6 @@ test("requires an access token and a Test UUID before any request", async () => 
 });
 
 test("uses a selected API origin and rejects one with a path", async () => {
-  const service = tenzai([finding(1)]);
-  const report = await collectTenzaiFindings(
-    { testId, apiOrigin: "https://tenzai.example.test" },
-    service,
-  );
-  expect(report.apiOrigin).toBe("https://tenzai.example.test");
-  expect(service.requests[0]!.url.origin).toBe("https://tenzai.example.test");
-
   const fromEnvironment = tenzai([finding(1)]);
   await collectTenzaiFindings(
     { testId },
@@ -166,28 +158,18 @@ test("uses a selected API origin and rejects one with a path", async () => {
     "https://eu.tenzai.example.test",
   );
 
-  // A selected origin that disagrees with the environment's is refused before the token is used.
-  const conflicting = tenzai([finding(1)]);
-  await expect(
-    collectTenzaiFindings(
-      { testId, apiOrigin: "https://tenzai.example.test" },
-      {
-        ...conflicting,
-        environment: {
-          ...environment,
-          TENZAI_API_URL: "https://eu.tenzai.example.test",
-        },
-      },
-    ),
-  ).rejects.toThrow("TENZAI_API_URL does not match");
-  expect(conflicting.requests).toEqual([]);
-
   for (const apiOrigin of [
     "https://tenzai.example.test/v1",
     "http://tenzai.example.test",
   ])
     await expect(
-      collectTenzaiFindings({ testId, apiOrigin }, tenzai([finding(1)])),
+      collectTenzaiFindings(
+        { testId },
+        {
+          ...tenzai([finding(1)]),
+          environment: { ...environment, TENZAI_API_URL: apiOrigin },
+        },
+      ),
     ).rejects.toThrow("must be an https origin");
 });
 

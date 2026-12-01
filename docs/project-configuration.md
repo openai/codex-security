@@ -240,32 +240,16 @@ them. Pass the selected occurrence IDs to `validate --scan`. Omitting the
 IDs selects all open findings. Plugin scans send automatically if a provider
 is configured.
 
-For Tenzai, set `provider: tenzai`. All keys below belong to
-`scan.validation.tenzai`. The access token is read only from
-`TENZAI_SERVICE_ACCOUNT_TOKEN`.
-
-```yaml
-scan:
-  validation:
-    provider: tenzai
-    tenzai:
-      target_url: https://staging.example.com/
-```
-
-| Key                | Meaning                                                | Default                                                           |
-| ------------------ | ------------------------------------------------------ | ----------------------------------------------------------------- |
-| `target_url`       | Base URL of the running application to test            | Required                                                          |
-| `application_id`   | Existing Tenzai application to test under              | The application named after the target's host, created if missing |
-| `wait_minutes`     | Shared polling deadline; positive, at most 240 minutes | 120                                                               |
-| `console_base_url` | Tenzai web console root used to construct result links | `https://app.tenzai.io`                                           |
-
-See [Tenzai validation](tenzai-validation.md) for requirements and outputs.
-
 Changing this setting can create a new AWS finding. Unacknowledged requests
 retain the submitted text in private host state until a receipt is saved.
 The adapter rejects descriptions over 65,536 characters or documents over 256 KiB
 before saving the request. [AWS document limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_CreateCodeFinding.html)
 and [field limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_FindingVulnerability.html).
+
+For `provider: tenzai`, set `scan.validation.tenzai.application_id` to an
+existing application UUID and `scan.validation.tenzai.target_url` to its
+authorized target. Each new test sends finding details and consumes allowance.
+See [Tenzai validation](tenzai-validation.md) for optional settings and retries.
 
 `--validate=NAME` overrides the provider name, not its settings. Without a
 configured provider, bare `--validate` keeps the existing Codex validation.

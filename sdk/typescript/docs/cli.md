@@ -875,13 +875,10 @@ An inconclusive assessment can return `incomplete` with exit code 0. JSON
 also includes the AWS finding ID and ARN after acceptance and the issue ID
 and ARN when found.
 
-Tenzai is a second built-in adapter. It starts one single-issue test per
-submitted finding against `scan.validation.tenzai.target_url` and reads each
-test's verdict back. Tests usually take 60 to 90 minutes. Codex waits up to
-120 minutes by default; repeat `validate --scan` with the same scan ID to
-collect any still pending. The token comes from
-`TENZAI_SERVICE_ACCOUNT_TOKEN`. Tenzai assessments are not saved for patch
-and verify. See [Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).
+Tenzai starts a paid test per selected finding on the authorized
+`scan.validation.tenzai.target_url` in the existing `application_id`.
+Set `TENZAI_SERVICE_ACCOUNT_TOKEN` in the host environment.
+See [Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).
 
 To resume, use the original scan ID, pending occurrence IDs, configuration
 and private host state. New uploads and retries without receipts require

@@ -31,6 +31,8 @@ export interface ValidationItemRecord {
   scoringArtifactId?: string;
   /** True when a completed validation is still waiting for a linked issue score. */
   scoringPending?: boolean;
+  /** Explicit retry will start a replacement test after a terminal failure. */
+  restartRequired?: true;
   /** The local serializer rejected the input before any upload. */
   invalidInput?: boolean;
   disposition?: ValidationProviderAssessment["disposition"];
@@ -111,12 +113,13 @@ export type ValidationProviderConfiguration = {
   [provider: string]: unknown;
 };
 
-/** Failed validation runs are terminal. A missing score or transport failure can resume. */
+/** A terminal run is final unless the provider explicitly allows replacement. */
 export function retryableAssessment(
   item: ValidationProviderAssessment,
 ): boolean {
   if (item.record?.invalidInput) return false;
   return Boolean(
+    item.record?.restartRequired ||
     item.record?.scoringPending ||
     (item.unavailable && !item.record?.terminalStatus),
   );
