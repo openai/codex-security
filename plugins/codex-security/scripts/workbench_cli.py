@@ -209,6 +209,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     detail.add_argument("--occurrence-id")
     detail.add_argument("--progress-only", action="store_true")
     get_scan.add_argument("--check-target", action="store_true")
+    get_scan.add_argument("--include-coverage-details", action="store_true")
 
     add_command("rename-scan", "--scan-id", "--name")
 
