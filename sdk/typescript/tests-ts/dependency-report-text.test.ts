@@ -54,81 +54,43 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
     expect(render(model)).toContain("1 unresolved coverage item");
 });
 
-test.each([false, true])(
-  "the terminal summary prints each partial repository search reason once (matching limitation: %s)",
-  (withLimitation) => {
-    const reason = "The installed sample-codec version could not be read.";
-    const otherReason = "The optional dependency manifest was unavailable.";
-    const limitation = "The optional workspace was outside the review scope.";
-    const completeDetail = "The primary workspace search completed.";
-    const output = repositoryReport({
-      ...report([]),
-      limitations: withLimitation ? [reason, limitation] : [],
-    });
-    const repo = output.vulnerabilities[0]!.analyses.find(
-      (analysis) => analysis.analyzer === "repository",
-    )!;
-    const search = {
-      source: "Dependency discovery",
-      tool: "Package metadata",
-      scope: ["sample-codec"],
-      startedAt: null,
-      finishedAt: "2099-02-01T01:00:00Z",
-      result: "unknown" as const,
-      evidenceReferences: [],
-    };
-    repo.coverage!.searches.push(
-      { ...search, completeness: "partial", details: [reason, otherReason] },
-      { ...search, completeness: "partial", details: [reason] },
-      { ...search, completeness: "complete", details: [completeDetail] },
-    );
-
-    const summary = summarizeDependencyReport(prepareDependencyReport(output));
-    const lines = summary.split("\n");
-    expect(lines.filter((line) => line.includes(reason))).toEqual([
-      withLimitation
-        ? `  Gap: ${reason}`
-        : `  Partial repository search · ${reason}`,
-    ]);
-    expect(lines).toContain(`  Partial repository search · ${otherReason}`);
-    expect(summary).not.toContain(completeDetail);
-    if (withLimitation) expect(lines).toContain(`  Gap: ${limitation}`);
-  },
-);
-
-test("the terminal summary omits checkout trace match counts and keeps coverage gaps", () => {
-  const gap = "time budget";
-  const matchCount = "2 structural trace entries and 1 text match groups.";
-  const render = (limitations: string[]) => {
-    const output = repositoryReport({ ...report([]), limitations });
-    const repo = output.vulnerabilities[0]!.analyses.find(
-      (analysis) => analysis.analyzer === "repository",
-    )!;
-    repo.coverage!.searches.push({
-      source: "Checkout trace graph",
-      tool: "trace_codex_security_code",
-      scope: ["Checkout search scope"],
-      startedAt: null,
-      finishedAt: "2099-02-01T01:00:00Z",
-      result: "matches",
-      completeness: "partial",
-      details: [gap, matchCount],
-      evidenceReferences: [],
-    });
-    return summarizeDependencyReport(prepareDependencyReport(output));
+test("the terminal summarizes distinct partial searches even if synthesis blocks", () => {
+  const gap = "Time budget reached.";
+  const detail = "The installed version is unreadable.";
+  const count = "2 structural trace entries and 1 text match groups.";
+  const raw = repositoryReport({ ...report([]), limitations: [gap] });
+  const issue = raw.vulnerabilities[0]!;
+  const repo = issue.analyses.find((a) => a.analyzer === "repository")!;
+  const search = {
+    source: "repository",
+    tool: "dependency_discovery",
+    scope: [],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "unknown" as const,
+    completeness: "partial" as const,
+    evidenceReferences: [],
   };
-
-  const summary = render([]);
-  expect(summary.split("\n").filter((line) => line.includes(gap))).toEqual([
-    `  Partial repository search · ${gap}`,
-  ]);
-  expect(summary).not.toContain(matchCount);
-
-  const withLimitation = render([gap]);
-  expect(
-    withLimitation.split("\n").filter((line) => line.includes(gap)),
-  ).toEqual([`  Gap: ${gap}`]);
-  expect(withLimitation).not.toContain(matchCount);
+  repo.coverage!.searches.push(
+    { ...search, details: [gap, detail] },
+    { ...search, completeness: "complete", details: ["Finished."] },
+    { ...search, tool: "resolve_codex_security_services", details: [] },
+    {
+      ...search,
+      tool: "trace_codex_security_code",
+      details: [detail, "Not visited: path=a", "Not visited: path=b", count],
+    },
+  );
+  raw.status = issue.status = "blocked";
+  raw.reason = "Synthesis unavailable";
+  issue.result = null;
+  const text = summarizeDependencyReport(prepareDependencyReport(raw));
+  expect(text.split(gap)).toHaveLength(2);
+  expect(text.split(detail)).toHaveLength(2);
+  expect(text).toContain("resolve_codex_security_services");
+  expect(text).toContain("2 unvisited trace scopes");
+  expect(text).not.toContain("Finished.");
+  expect(text).not.toContain(count);
 });
 
 test("a no-match keeps its search context but receives no sampled evidence", () => {
