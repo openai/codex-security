@@ -93,27 +93,15 @@ test("Markdown annotates a caller only when its revision matches the cited code"
 });
 
 test("Markdown keeps underscores in saved report text literal", () => {
-  const render = (reason: string) =>
-    renderDependencyReportMarkdown(
-      JSON.parse(
-        JSON.stringify(repositoryReport(variantReport()), (key, value) =>
-          key === "reason" && typeof value === "string" ? reason : value,
-        ),
-      ),
-    );
-  expect(
-    render(
-      "A __proto__ key reaches merge_deep; _only_ the admin route is guarded.",
-    ),
-  ).toContain(
-    "A \\_\\_proto\\_\\_ key reaches merge_deep; \\_only\\_ the admin route is guarded.",
+  const links =
+    "https://example.org/_next/ ftp://example.org/_a_ www.example.org/a_b_";
+  const reason =
+    "__proto__ _only_ merge_deep `__len__` src/www._lookup_.ts " + links;
+  const markdown = renderDependencyReportMarkdown(
+    repositoryReport(report([], [unresolved(1, { reason })])),
   );
-  // GitHub keeps a backslash inside a bare link.
-  expect(
-    render(
-      "See https://example.com/_next/__debug__/, ftp://example.com/_a_ and www.example.com/a_b_.",
-    ),
-  ).toContain(
-    "See https://example.com/_next/__debug__/, ftp://example.com/_a_ and www.example.com/a_b_.",
+  expect(markdown).toContain(
+    "\\_\\_proto\\_\\_ \\_only\\_ merge_deep `__len__` src/www.\\_lookup\\_.ts " +
+      links,
   );
 });
