@@ -5039,6 +5039,17 @@ describe("runtime directories and plugin Python boundary", () => {
     }
   });
 
+  test("reads token group SIDs when whoami leaves quotes in a group name unescaped", () => {
+    expect(
+      parseWindowsTokenGroupSids(
+        [
+          String.raw`"NT AUTHORITY\Local account and member of "Administrators"","Well-known group","S-1-5-114","Group used for deny only"`,
+          String.raw`"BUILTIN\Users","Alias","S-1-5-32-545","Mandatory group, Enabled by default, Enabled group"`,
+        ].join("\r\n"),
+      ),
+    ).toEqual(new Set(["S-1-5-114", "S-1-5-32-545"]));
+  });
+
   test("requires effective, inheritable Windows credential access", () => {
     const user = "S-1-5-21-111-222-333-1001";
     for (const [flags, rights] of [
