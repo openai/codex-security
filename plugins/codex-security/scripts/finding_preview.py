@@ -346,6 +346,8 @@ def bounded_json_value(
 
 def bounded_json_text(value: str, maximum_bytes: int) -> str:
     """Find the longest prefix that fits, counting quotes and JSON escapes. Default to empty."""
+    if len(value) + 2 <= maximum_bytes and json_size(value) <= maximum_bytes:
+        return value
     length = bisect_right(
         range(min(len(value), maximum_bytes) + 1), maximum_bytes, key=lambda n: json_size(value[:n])
     )

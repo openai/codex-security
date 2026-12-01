@@ -455,3 +455,21 @@ def test_bounded_json_text_matches_exhaustive_prefix_oracle(value: str) -> None:
         assert preview.bounded_json_text(value, budget) == expected, (repr(value), budget)
         if budget <= 0:
             assert preview.bounded_json_value(value, budget) is None
+
+
+def test_bounded_json_text_skips_binary_search_when_value_already_fits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_size = preview.json_size
+    calls: list[str] = []
+
+    def observed_size(value: object) -> int:
+        if isinstance(value, str):
+            calls.append(value)
+        return original_size(value)
+
+    monkeypatch.setattr(preview, "json_size", observed_size)
+
+    text = "Short summary that already fits."
+    assert preview.bounded_json_text(text, 256) == text
+    assert calls == [text]
