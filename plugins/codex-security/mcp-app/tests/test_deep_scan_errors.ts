@@ -93,6 +93,7 @@ test(function testNativeTurnFailureClassification() {
   }
   for (const message of [
     "Command failed: Request blocked by cyberPolicy.",
+    "Command failed: The input was rejected by the content policy.",
     "Error running remote compact task: Request blocked by cyberPolicy.",
     "Request blocked by cyberPolicy. See the fixture.",
     " Request blocked by cyberPolicy.",
