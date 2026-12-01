@@ -392,7 +392,7 @@ export function renderScanHistory(
         coverage["worklistRows"] != null
       ) {
         lines.push(
-          `  ${strong("REVIEW TASKS")}  ${clean(coverage["closedRows"])} of ${clean(coverage["worklistRows"])} closed`,
+          `  ${strong("SOURCE REVIEW TASKS")}  ${clean(coverage["closedRows"])} of ${clean(coverage["worklistRows"])} closed`,
         );
       }
       const deferred = canonicalCoverage?.deferredReview;

@@ -2468,8 +2468,8 @@ codex-security scans logs SCAN_ID
 ```
 
 For a completed local scan, `scans show` labels the source file inventory as
-`SOURCE FILES` and the closed worklist items as `REVIEW TASKS` when those counts
-were saved. The file count is labeled `(estimated)` unless scan completion
+`SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
+counts were saved. The file count is labeled `(estimated)` unless scan completion
 recorded it from the scoped inventory. `DEFERRED REVIEW` lists paths and reasons
 from verified finalized review evidence. If that evidence is unavailable, the
 command still shows the scan status and saved findings.

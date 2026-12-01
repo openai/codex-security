@@ -497,7 +497,7 @@ describe("scan history renderer", () => {
       'features={"goals":true,"multi_agent_v2":{"enabled":true}}',
       'trusted_paths=["src","packages/core"]',
       "SOURCE FILES  9 in scope (estimated)",
-      "REVIEW TASKS  12 of 15 closed",
+      "SOURCE REVIEW TASKS  12 of 15 closed",
       "DEFERRED REVIEW",
       "Review incomplete",
       "src/extract.py",
