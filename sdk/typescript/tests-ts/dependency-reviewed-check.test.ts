@@ -14,7 +14,10 @@ import {
   premiseKey,
   type PremiseRef,
 } from "../src/exploitability/analyzers/repository/review-queue";
-import { evidencePreviews } from "../src/exploitability/investigation-session";
+import {
+  dependencyAgentPrompt,
+  evidencePreviews,
+} from "../src/exploitability/investigation-session";
 import { renderDependencyReport } from "../src/exploitability/report/renderer";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
 import {
@@ -37,6 +40,7 @@ import {
   type ReviewedCheckOptions,
 } from "../src/exploitability/analyzers/repository/check";
 import {
+  commandEvidenceTool,
   createDependencyEvidenceCapture,
   investigationServer,
   type DependencyEvidenceRecord,
@@ -187,6 +191,114 @@ async function fixture(extraFiles: Record<string, string> = {}) {
     },
   };
 }
+
+test("a large coverage review keeps every approved caller and can page the original source", async () => {
+  const app =
+    'import parse from "fixture-parser";\nparse(request.body); // ' +
+    "x".repeat(360_000) +
+    " end\n";
+  await using f = await fixture({ "app.js": app });
+  const locations = ["reader", "dispatch", "indexer"];
+  let reviewed = false;
+  await runReviewedDependencyCheck(
+    {
+      directory: f.path,
+      subject: "npm:fixture-parser",
+      vulnDescription: "Parser issue",
+      signal,
+    },
+    {
+      discover: async () => f.discovery,
+      async runAgent(req) {
+        expect(req.prompt.length).toBeLessThanOrEqual(1_048_576);
+        const { call } = await req.investigationTools!();
+        if (req.coordinator) {
+          for (const location of locations) {
+            await call("submit_dependency_assessments", {
+              assessments: [
+                {
+                  id: location,
+                  expectedRevision: 0,
+                  use: { ...f.use, location },
+                },
+              ],
+            });
+            await call("query_dependency_claims", {
+              ids: ["assessment:" + location],
+              wait: true,
+            });
+          }
+          return JSON.stringify({ uses: [], limitations: [] });
+        }
+        const { claims, approvedClaims } = JSON.parse(
+          req.prompt.split("\n\n").at(-1)!,
+        );
+        if (claims[0].payload.kind === "coverage") {
+          reviewed = true;
+          expect(
+            approvedClaims
+              .map((claim: { location: string }) => claim.location)
+              .sort(),
+          ).toEqual([...locations].sort());
+          expect(approvedClaims.at(-1)).toMatchObject({
+            verdict: f.use.verdict,
+            conclusion: f.use.reason,
+            sources: [
+              { path: "app.js", startLine: 1, endLine: 2 },
+              { path: "package-lock.json", startLine: 1, endLine: 1 },
+            ],
+          });
+          const id = /read_dependency_evidence with id ([0-9a-f]{64})/u.exec(
+            req.prompt,
+          )![1];
+          const offset = 360_000;
+          const page = await call("read_dependency_evidence", {
+            id,
+            path: [
+              "approvedClaims",
+              2,
+              "payload",
+              "use",
+              "evidence",
+              0,
+              "excerpt",
+            ],
+            offset,
+          });
+          expect(page).toMatchObject({
+            text: JSON.stringify(app).slice(offset),
+            next: null,
+          });
+          expect(
+            await call("read_dependency_evidence", { tool: "agent_input" }),
+          ).toEqual({ receipts: [], next: null });
+        }
+        return approvedReview(claims);
+      },
+    },
+  );
+  expect(reviewed).toBe(true);
+});
+
+test("paged coverage reviews distinguish dismissed and unresolved dispositions", () => {
+  const excerpt = "x".repeat(530_000);
+  const approvedClaims = ["dismissed", "unresolved"].map((kind) => ({
+    payload: {
+      kind: "disposition",
+      disposition: {
+        kind,
+        reason: "Reviewed the caller.",
+        evidence: [{ path: "app.js", startLine: 1, endLine: 1, excerpt }],
+      },
+    },
+  }));
+  const { prompt, packet } = dependencyAgentPrompt([], { approvedClaims });
+  expect(packet).toBeDefined();
+  expect(agentInput(prompt).approvedClaims).toMatchObject([
+    { kind: "disposition", dispositionKind: "dismissed" },
+    { kind: "disposition", dispositionKind: "unresolved" },
+  ]);
+});
 
 test("reviewed trace, service and input citations keep their revision through publication and rendering", async () => {
   await using f = await fixture();
@@ -2148,6 +2260,94 @@ test("linked resources remain on the host and the complete preview has a fixed b
   expect(JSON.stringify(preview)).not.toContain("fixture://original");
   expect(preview.length).toBeLessThan(originals.length);
   expect(Buffer.byteLength(JSON.stringify(preview))).toBeLessThan(24_001);
+});
+
+test("a premise carries its cited command into the finding without unrelated commands", async () => {
+  await using f = await fixture({ "reference.json": '{"version":"1.0.0"}\n' });
+  const capture = createDependencyEvidenceCapture({});
+  const observe = (command: string, output: string | null) =>
+    capture({
+      method: "item/completed",
+      params: {
+        item: {
+          type: "commandExecution",
+          status: "completed",
+          cwd: f.path,
+          command,
+          aggregatedOutput: output,
+          exitCode: 0,
+        },
+      },
+    })!;
+  const command = `git diff --exit-code ${f.revision}:package-lock.json ${f.revision}:reference.json`;
+  const comparison = observe(command, null);
+  const unused = observe("git rev-parse HEAD", f.revision);
+  const checked = await runReviewedDependencyCheck(
+    {
+      directory: f.path,
+      subject: "npm:fixture-parser",
+      vulnDescription: "Parser behavior",
+      signal,
+    },
+    {
+      discover: async () => f.discovery,
+      async runAgent(req) {
+        const { call } = await req.investigationTools!();
+        if (!req.coordinator) {
+          const input = JSON.parse(req.prompt.split("\n\n").at(-1)!);
+          if (input.claims[0].id === "premise:selection")
+            expect(input.evidence).toContainEqual(comparison);
+          return approvedReview(input.claims);
+        }
+        req.onEvidence!(comparison);
+        req.onEvidence!(unused);
+        const listing = await call("read_dependency_evidence", {});
+        expect(listing).toMatchObject({ receipts: [] });
+        const selected = await call("read_dependency_evidence", {
+          tool: commandEvidenceTool,
+        });
+        expect(selected).toMatchObject({
+          receipts: expect.arrayContaining([
+            expect.objectContaining({
+              id: comparison.sha256,
+              commandPreview: command,
+            }),
+          ]),
+        });
+        await call("submit_dependency_claims", {
+          claims: [
+            {
+              id: "selection",
+              scope: f.use.scope,
+              expectedRevision: 0,
+              statement: "The lockfile matches the reference copy.",
+              sources: [{ path: "reference.json", startLine: 1, endLine: 1 }],
+              receiptIds: [comparison.sha256],
+              dependencies: [],
+            },
+          ],
+        });
+        const [premise] = (await call("query_dependency_claims", {
+          ids: ["premise:selection"],
+          wait: true,
+        })) as PremiseRef[];
+        return JSON.stringify({
+          uses: [{ ...f.use, premises: [reference(premise!)] }],
+          limitations: [],
+        });
+      },
+    },
+  );
+  const report = firstIssue(checked);
+  expect<unknown>(report.evidence.receipts[comparison.sha256]).toEqual(
+    comparison,
+  );
+  expect(report.evidence.receipts[unused.sha256]).toBeUndefined();
+  expect(report.findings[0]!.decidingEvidence).toContainEqual({
+    kind: "receipt",
+    receiptId: comparison.sha256,
+    originalPayloadSha256: dependencyRecordHash(comparison.result),
+  });
 });
 
 test("native investigators share asynchronous reviews, immutable premises and paged original receipts", async () => {
