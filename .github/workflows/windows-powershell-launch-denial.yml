@@ -161,10 +161,10 @@ jobs:
             $cliOutput = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
             Write-Host "Standalone CLI exit code: $($scan.ExitCode)"
             Write-Host $cliOutput
-            $home = Join-Path $cli.EnvironmentVariables['CODEX_SECURITY_STATE_DIR'] 'codex-home'
+            $credentialHome = Join-Path $cli.EnvironmentVariables['CODEX_SECURITY_STATE_DIR'] 'codex-home'
             if ($cliOutput -match 'CLI attempted to launch Windows PowerShell|private Windows credential home' -or
                 $cliOutput -notmatch 'Scan phase: building threat model' -or
-                -not (Test-Path -LiteralPath $home -PathType Container)) {
+                -not (Test-Path -LiteralPath $credentialHome -PathType Container)) {
               throw 'Expected verified credential setup and scan startup with no PowerShell launch.'
             }
             Write-Host 'Verified: the standalone CLI passed credential setup and reached threat modeling without launching PowerShell.'

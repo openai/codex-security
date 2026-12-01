@@ -272,19 +272,27 @@ impl Task for ReadWindowsCredentialDescriptor {
             return Ok(result);
         }
         let mut text = null_mut();
+        let mut buffer_length = 0;
         let converted = unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 descriptor,
                 1,
                 flags,
                 &mut text,
-                null_mut(),
+                &mut buffer_length,
             )
         };
         if converted == 0 {
             result.error = unsafe { GetLastError() };
         }
         unsafe { LocalFree(descriptor.cast()) };
+        if converted != 0 && (text.is_null() || buffer_length == 0) {
+            result.error = ERROR_INVALID_ACL;
+            if !text.is_null() {
+                unsafe { LocalFree(text.cast()) };
+            }
+            return Ok(result);
+        }
         if converted != 0 {
             // Windows returns a null-terminated string and may allocate extra space.
             let value = unsafe { std::slice::from_raw_parts(text, lstrlenW(text) as usize) };
