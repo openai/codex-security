@@ -187,12 +187,38 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $env:CODEX_SECURITY_STATE_DIR = Join-Path $env:USERPROFILE '.codex-security-ci-temp\reparse-state'
-          node --input-type=module -e 'import { prepareCodexSecurityCredentialHome } from "./sdk/typescript/dist/runtime.js"; import { writeFile } from "node:fs/promises"; import { join } from "node:path"; const home = await prepareCodexSecurityCredentialHome(); await writeFile(join(home, "fixture.txt"), "synthetic fixture\n".repeat(32768));'
+          node --input-type=module -e 'import { prepareCodexSecurityCredentialHome } from "./sdk/typescript/dist/runtime.js"; import { writeFile } from "node:fs/promises"; import { join } from "node:path"; const home = await prepareCodexSecurityCredentialHome(); await writeFile(join(home, "fixture.txt"), "synthetic fixture");'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $file = Join-Path $env:CODEX_SECURITY_STATE_DIR 'codex-home\fixture.txt'
-          compact.exe /c /exe:xpress4k $file
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          using Microsoft.Win32.SafeHandles;
+          public static class FixtureReparsePoint {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            private static extern SafeFileHandle CreateFile(
+              string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool DeviceIoControl(
+              SafeFileHandle handle, uint code, byte[] input, int length,
+              IntPtr output, int outputSize, out int returned, IntPtr overlapped);
+            public static void Set(string path) {
+              using (var handle = CreateFile(path, 0x40000000, 7, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var data = new byte[28];
+                Buffer.BlockCopy(BitConverter.GetBytes(0x0000f00dU), 0, data, 0, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes((ushort)4), 0, data, 4, 2);
+                Buffer.BlockCopy(new Guid("7de7c3ca-6182-42ae-a7bc-ef942768bce5").ToByteArray(), 0, data, 8, 16);
+                if (!DeviceIoControl(handle, 0x000900a4, data, data.Length, IntPtr.Zero, 0, out _, IntPtr.Zero))
+                  throw new Win32Exception(Marshal.GetLastWin32Error());
+              }
+            }
+          }
+          '@
+          [FixtureReparsePoint]::Set($file)
           $tag = fsutil.exe reparsepoint query $file
-          if ($LASTEXITCODE -ne 0 -or "$tag" -notmatch '0x80000017') { throw "Expected a WOF reparse point: $tag" }
-          node --input-type=module -e 'import { prepareCodexSecurityCredentialHome } from "./sdk/typescript/dist/runtime.js"; await prepareCodexSecurityCredentialHome(); console.log("Credential ACL inspection accepted the WOF reparse point.");'
+          if ($LASTEXITCODE -ne 0 -or "$tag" -notmatch '0x0*f00d') { throw "Expected the synthetic non-redirecting reparse tag: $tag" }
+          Write-Host ($tag | Select-Object -First 1)
+          node --input-type=module -e 'import { prepareCodexSecurityCredentialHome } from "./sdk/typescript/dist/runtime.js"; await prepareCodexSecurityCredentialHome(); console.log("Credential ACL inspection accepted the non-redirecting reparse point.");'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
