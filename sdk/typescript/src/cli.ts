@@ -3272,8 +3272,11 @@ export async function main(
           throw error;
         }
         if (scanId === undefined) return;
+        const getScan = ["get-scan", "--scan-id", scanId];
+        if (useInteractiveHistory(format))
+          getScan.push("--include-coverage-details");
         return presentHistory(
-          await history(["get-scan", "--scan-id", scanId], async (value) => {
+          await history(getScan, async (value) => {
             const { scan, recipe, parentScanId } = value;
             await showHistoryNavigation(
               scan as ScanLogSource,
