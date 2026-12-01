@@ -17,6 +17,7 @@ import {
   tenzaiConnection,
   tenzaiOrigin,
   tenzaiTest,
+  tenzaiId,
   tenzaiUUID,
 } from "./tenzai-collector.js";
 import {
@@ -295,14 +296,10 @@ export class TenzaiValidationProvider implements ValidationProvider {
       throw new Error(
         "Tenzai target_url must be an HTTP(S) URL without embedded credentials.",
       );
-    if (!tenzaiUUID.test(options.applicationId))
-      throw new Error(
-        "Tenzai validation requires the application_id UUID registered for the target.",
-      );
     this.#target = url.href;
     this.#options = {
       ...options,
-      applicationId: options.applicationId.toLowerCase(),
+      applicationId: tenzaiId(options.applicationId, "Tenzai application_id"),
     };
     if (options.consoleBaseUrl !== undefined)
       this.#console = tenzaiOrigin(

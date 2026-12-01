@@ -138,8 +138,20 @@ test("requires an access token and a Test UUID before any request", async () => 
   ).rejects.toThrow("TENZAI_SERVICE_ACCOUNT_TOKEN");
   await expect(
     collectTenzaiFindings({ testId: "TEST-1" }, service),
-  ).rejects.toThrow("must be the Test's UUID");
+  ).rejects.toThrow("must be a UUID or the 22-character ID");
   expect(service.requests).toEqual([]);
+});
+
+test("accepts the Test ID a console link carries", async () => {
+  const service = tenzai([finding(1)]);
+
+  const report = await collectTenzaiFindings(
+    { testId: "0WCfTonfsFCDyJRADVk41d" },
+    service,
+  );
+
+  expect(report.testId).toBe(testId);
+  expect(service.requests[0]!.url.pathname).toBe(`/v1/tests/${testId}`);
 });
 
 test("uses a selected API origin and rejects one with a path", async () => {

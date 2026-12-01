@@ -13,10 +13,37 @@ export const tenzaiCollectionFormat = "tenzai-test-findings-collection/v1";
 
 export const tenzaiUUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const PAGE_SIZE = 100;
 
+/**
+ * The lowercase UUID an identifier names. Tenzai console links carry a UUID
+ * as 22 base62 characters; the API takes the UUID itself.
+ */
+export function tenzaiId(value: string, label: string): string {
+  if (tenzaiUUID.test(value)) return value.toLowerCase();
+  if (/^[0-9A-Za-z]{22}$/u.test(value)) {
+    let number = 0n;
+    for (const character of value)
+      number = number * 62n + BigInt(BASE62.indexOf(character));
+    if (number >> 128n === 0n) {
+      const hex = number.toString(16).padStart(32, "0");
+      return [
+        hex.slice(0, 8),
+        hex.slice(8, 12),
+        hex.slice(12, 16),
+        hex.slice(16, 20),
+        hex.slice(20),
+      ].join("-");
+    }
+  }
+  throw new CodexSecurityError(
+    `${label} must be a UUID or the 22-character ID in the Tenzai console link.`,
+  );
+}
+
 export interface TenzaiCollectionOptions {
-  /** Tenzai Test UUID whose findings are collected. */
+  /** Tenzai Test whose findings are collected, by UUID or console link ID. */
   testId: string;
   /** Collect only these findings, by native UUID or display ID such as FIND-123. */
   findingIds?: readonly string[];
@@ -104,11 +131,10 @@ export async function collectTenzaiFindings(
     environment,
     options.token,
   );
-  const testId = requiredText(options.testId, "Tenzai Test ID").toLowerCase();
-  if (!tenzaiUUID.test(testId))
-    throw new CodexSecurityError(
-      "Tenzai Test ID must be the Test's UUID, as shown by tenzai test list.",
-    );
+  const testId = tenzaiId(
+    requiredText(options.testId, "Tenzai Test ID"),
+    "Tenzai Test ID",
+  );
   const { getJson, signal } = hostedScannerHttp(dependencies, options.signal);
   const base = `${origin}/v1/tests/${encodeURIComponent(testId)}`;
   // Collectors keep vendor numbers exact on the wire; Tenzai findings carry

@@ -247,7 +247,7 @@ before saving the request. [AWS document limits](https://docs.aws.amazon.com/con
 and [field limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_FindingVulnerability.html).
 
 For `provider: tenzai`, set `scan.validation.tenzai.application_id` to an
-existing application UUID and `scan.validation.tenzai.target_url` to its
+existing application UUID or console link ID and `scan.validation.tenzai.target_url` to its
 authorized target. Each new test sends finding details and consumes allowance.
 See [Tenzai validation](tenzai-validation.md) for optional settings and retries.
 

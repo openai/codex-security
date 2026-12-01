@@ -449,6 +449,29 @@ test("a missing token or target is reported before any request", async () => {
   ).toThrow("target_url");
 });
 
+test("an application ID copied from a console link names the same application", async () => {
+  const service = tenzai();
+  const { provider: tenzaiProvider, context } = await provider(service, {
+    applicationId: "5C2goB0vVRsXMguFbVunOA",
+  });
+
+  await tenzaiProvider.validateBatch([finding()], context);
+
+  expect(
+    service.calls.some(
+      ({ method, path }) =>
+        method === "POST" && path === `/v1/applications/${appId}/tests`,
+    ),
+  ).toBe(true);
+  expect(
+    () =>
+      new TenzaiValidationProvider({
+        targetUrl: target,
+        applicationId: "TEST-MTFA",
+      }),
+  ).toThrow("application_id must be a UUID or the 22-character ID");
+});
+
 test("project settings select the Tenzai provider", () => {
   const settings = ValidationProviderSettingsSchema.parse({
     provider: "tenzai",

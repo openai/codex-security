@@ -5404,7 +5404,10 @@ export async function main(
       hint: "Requires TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application. Save the complete --format json output for publish findings --provider tenzai. This command reads an existing Test; it does not start one.",
       destructive: false,
       args: z.object({
-        testId: z.string().min(1).describe("Tenzai Test UUID."),
+        testId: z
+          .string()
+          .min(1)
+          .describe("Tenzai Test UUID or console link ID."),
       }),
       options: z.object({
         findingId: repeatedValue("--finding-id").describe(

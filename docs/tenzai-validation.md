@@ -14,7 +14,9 @@ with `app:read` and `scan:trigger` permissions. The default API origin is
 `https://api.tenzai.io`. For another deployment, set `TENZAI_API_URL`
 in the same trusted environment. Project files cannot set either value.
 
-Replace the example ID and URL in a trusted project file.
+Replace the example ID and URL in a trusted project file. `application_id`
+is the application's UUID, or the 22-character ID in its Tenzai console link
+(`/apps/APPLICATION_ID`).
 
 ```yaml
 scan:

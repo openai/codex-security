@@ -1903,7 +1903,8 @@ Region overrides and writes the finding-based JSON format for `publish findings`
 
 `import tenzai TEST_ID --format json` collects the findings of one Tenzai Test
 into a report that `publish findings --provider tenzai` reads. Pass the Test's
-UUID. Repeat `--finding-id` with a finding UUID or a display ID such as
+UUID, or the 22-character ID in its Tenzai console link (`/tests/TEST_ID`).
+Repeat `--finding-id` with a finding UUID or a display ID such as
 `FIND-123` to collect a selection.
 
 ```bash
