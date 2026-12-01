@@ -35,6 +35,8 @@
 - page oversized dependency investigation inputs ([#2783](https://github.com/openai/codex-security/pull/2783))
 - jump to the assessed sink and show omitted stack frames ([#2796](https://github.com/openai/codex-security/pull/2796))
 - assess package and sink hypotheses in interactive runs ([#2851](https://github.com/openai/codex-security/pull/2851))
+- attribute exploitability requests to the top-level command ([#2887](https://github.com/openai/codex-security/pull/2887))
+- clarify completed scan coverage in history ([#2904](https://github.com/openai/codex-security/pull/2904))
 
 </details>
 

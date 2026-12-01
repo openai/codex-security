@@ -714,7 +714,7 @@ test("the stack process gets a private Codex home and can write only its workspa
   const status = await runCodexSkillCommand(
     ["-e", script, "--"],
     {
-      command: "exploitability check",
+      command: "exploitability",
       auth: "auto",
       stackTarget: target,
       directory: work,
@@ -880,7 +880,7 @@ async function reviewedStackCheck(
       expect(argv[0]).toBe("exec");
       expect(requestMetadata(argv)).toMatchObject({
         codex_security_surface: "cli",
-        codex_security_command: "exploitability check",
+        codex_security_command: "exploitability",
       });
       expect(argv).toContain("--ignore-user-config");
       expect(argv).toContain("mcp_servers={}");
