@@ -32,10 +32,13 @@
   },
   "overrides": {
     "archiver-utils@5": {
-      "glob": "14.0.3"
+      "glob": {
+        ".": "14.0.6",
+        "minimatch": "11.0.8"
+      }
     },
     "readdir-glob@1": {
-      "minimatch": "11.0.2"
+      "minimatch": "11.0.8"
     }
   }
 }
