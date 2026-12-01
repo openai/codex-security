@@ -1227,7 +1227,7 @@ async function secureWindowsCredentialHome(path: string): Promise<void> {
     throw new Error("Windows credential ACL grants access to another identity");
   }
   if (!descendantsArePrivate) {
-    await icacls(join(treePath, "*"), "/reset", "/t", "/q");
+    await icacls(join(treePath, "*"), "/reset", "/t", "/q", "/l");
     await readAcl();
     if (!descendantsArePrivate) {
       throw new Error("Windows credential descendants remain accessible");
