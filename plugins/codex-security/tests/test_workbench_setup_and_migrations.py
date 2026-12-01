@@ -123,6 +123,7 @@ EXPECTED_MIGRATIONS = [
     (71, "retain rejected workspace checkout boundaries"),
     (72, "retain external finding import selections and provenance"),
     (81, "retain native investigation time allowances"),
+    (82, "retain completed scan history evidence"),
 ]
 
 
@@ -1453,6 +1454,8 @@ def test_log_completion_migration_preserves_unknown_legacy_boundaries() -> None:
         {
             **row,
             "investigation_policy": None,
+            "finalized_review_json": None,
+            "completed_scope_file_count": None,
             "target_id": target_id,
             "log_completed_at": None,
             "windows_resume_output_identity": None,
@@ -1782,6 +1785,8 @@ def test_workbench_creates_single_final_schema(tmp_path: Path) -> None:
             "parent_scan_id",
             "cost_json",
             "completion_warnings_json",
+            "finalized_review_json",
+            "completed_scope_file_count",
             "model",
             "reasoning_effort",
         }
