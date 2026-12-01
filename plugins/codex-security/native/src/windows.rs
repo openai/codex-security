@@ -79,7 +79,7 @@ fn wide_path(bytes: Buffer) -> napi::Result<Vec<u16>> {
     Ok(path)
 }
 
-fn wide_bytes(units: impl IntoIterator<Item = u16>) -> Buffer {
+pub(crate) fn wide_bytes(units: impl IntoIterator<Item = u16>) -> Buffer {
     units
         .into_iter()
         .flat_map(u16::to_le_bytes)
@@ -731,7 +731,7 @@ pub fn create_private_windows_directory(
             None,
             None,
         )
-        .map_or_else(|error| error, |()| 0)
+        .map_or_else(|error| error.code, |()| 0)
     } else {
         status(unsafe { CreateDirectoryW(path.as_ptr(), &attributes) })
     };

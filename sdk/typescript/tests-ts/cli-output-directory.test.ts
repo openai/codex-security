@@ -1,12 +1,13 @@
 import { chmod, mkdir, stat, symlink, writeFile } from "node:fs/promises";
 import * as fsPromises from "node:fs/promises";
 import * as moduleApi from "node:module";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { main } from "../src/cli.js";
 import {
   bundledPluginRoot,
   createWindowsOutputDirectory,
+  requireWindowsOutputPath,
   validateOutputDir,
 } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
@@ -125,6 +126,58 @@ describe("CLI output directory permissions", () => {
       await expect(validateOutputDir(output)).rejects.toThrow(
         "could not be trusted (Windows error 5)",
       );
+    },
+  );
+
+  test.each([
+    ["older addon", false, false],
+    ["unknown rejected directory", true, false],
+    ["known rejected directory", true, true],
+  ] as const)(
+    "reports Windows dry-run rejection with the expected path (%s)",
+    async (_label, hasDetails, hasRejectedPath) => {
+      const { started, deps } = await scanFixture();
+      const ancestor = "C:\\synthetic data\\出力";
+      const output = win32.join(ancestor, "results");
+      const rejected = win32.toNamespacedPath(ancestor);
+      const legacy = mock(() => 5);
+      const details = mock(() => ({
+        error: 5,
+        ...(hasRejectedPath && {
+          rejectedPath: Buffer.from(rejected, "utf16le"),
+        }),
+      }));
+      using _loader = await mockWindowsOutputBinding(() => ({
+        validateWindowsOutputPath: legacy,
+        ...(hasDetails && { validateWindowsOutputPathDetails: details }),
+      }));
+      const createSecurity = deps.createSecurity;
+      deps.createSecurity = (config) => {
+        const security = createSecurity(config);
+        return {
+          ...security,
+          preflight: async (target, options) => {
+            await requireWindowsOutputPath(output);
+            return security.preflight(target, options);
+          },
+        };
+      };
+
+      const { runCli, stdout } = createCliTest(main);
+      expect(await runCli(["scan", ".", "--dry-run", "--json"], deps)).toBe(2);
+      const generic =
+        "Scan output directory or its parent could not be trusted (Windows error 5): " +
+        output;
+      expect(JSON.parse(stdout.text())).toEqual({
+        status: "failed",
+        code: "SCAN_FAILED",
+        message: hasRejectedPath
+          ? generic + ". Rejected directory: " + rejected
+          : generic,
+      });
+      expect(details).toHaveBeenCalledTimes(hasDetails ? 1 : 0);
+      expect(legacy).toHaveBeenCalledTimes(hasDetails ? 0 : 1);
+      expect(started).not.toHaveBeenCalled();
     },
   );
 
