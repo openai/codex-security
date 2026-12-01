@@ -5010,7 +5010,14 @@ describe("runtime directories and plugin Python boundary", () => {
     const group = "S-1-5-21-111-222-333-512";
     const other = "S-1-5-21-0-0-0-424242";
     const currentGroupSids = parseWindowsTokenGroupSids(
-      `"Domain, Group "${other}"","Group","${group}","Group used for deny only"\r\n`,
+      [
+        `"Domain, Group "${other}"","Group","${group}","Group used for deny only"`,
+        String.raw`"NT AUTHORITY\Локальная учетная запись и член группы "Администраторы"","Well-known group","S-1-5-114","Group used for deny only"`,
+        String.raw`"BUILTIN\Users","Alias","S-1-5-32-545","Mandatory group, Enabled by default, Enabled group"`,
+      ].join("\r\n"),
+    );
+    expect(currentGroupSids).toEqual(
+      new Set([group, "S-1-5-114", "S-1-5-32-545"]),
     );
     const descriptor = `O:${user}D:P(D;OICI;FR;;;${other})(A;OICI;FA;;;${user})`;
     expect(
@@ -5022,7 +5029,7 @@ describe("runtime directories and plugin Python boundary", () => {
       grantsCurrentUserAccess: true,
       deniedPrincipals: [],
     });
-    for (const principal of [user, "DA", "WD", "OW"]) {
+    for (const principal of [user, ...currentGroupSids, "DA", "WD", "OW"]) {
       expect(
         inspectWindowsCredentialAcl(
           descriptor.replace(other, principal),
@@ -5037,17 +5044,6 @@ describe("runtime directories and plugin Python boundary", () => {
     for (const invalid of ["", `"a","b","${group}","c"\r\ninvalid`]) {
       expect(() => parseWindowsTokenGroupSids(invalid)).toThrow();
     }
-  });
-
-  test("reads token group SIDs when whoami leaves quotes in a group name unescaped", () => {
-    expect(
-      parseWindowsTokenGroupSids(
-        [
-          String.raw`"NT AUTHORITY\Локальная учетная запись и член группы "Администраторы"","Well-known group","S-1-5-114","Group used for deny only"`,
-          String.raw`"BUILTIN\Users","Alias","S-1-5-32-545","Mandatory group, Enabled by default, Enabled group"`,
-        ].join("\r\n"),
-      ),
-    ).toEqual(new Set(["S-1-5-114", "S-1-5-32-545"]));
   });
 
   test("requires effective, inheritable Windows credential access", () => {
