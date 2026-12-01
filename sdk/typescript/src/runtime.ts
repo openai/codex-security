@@ -159,6 +159,7 @@ const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
   "FIREWORKS_API_KEY",
+  // Existing installations may still export the retired provider's key.
   "CHEAPER_INFERENCE_API_KEY",
   "HF_TOKEN",
 ]);
