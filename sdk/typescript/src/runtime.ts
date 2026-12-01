@@ -1028,6 +1028,8 @@ export async function isLocalWindowsCredentialVolume(
 /** Keep every token group, including groups used only for deny ACEs. */
 export function parseWindowsTokenGroupSids(output: string): Set<string> {
   const groups = new Set<string>();
+  // Localized whoami output can contain bare quotes in group names. Match
+  // the type, SID and attributes at the end so names cannot supply the SID.
   for (const row of output.trim().split(/\r?\n/u)) {
     const sid =
       /^".*","(?:[^"]|"")*","(S-1-(?:\d+-)*\d+)","(?:[^"]|"")*"$/su.exec(

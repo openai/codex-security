@@ -5010,7 +5010,7 @@ describe("runtime directories and plugin Python boundary", () => {
     const group = "S-1-5-21-111-222-333-512";
     const other = "S-1-5-21-0-0-0-424242";
     const currentGroupSids = parseWindowsTokenGroupSids(
-      `"Domain, Group","Group","${group}","Group used for deny only"\r\n`,
+      `"Domain, Group "${other}"","Group","${group}","Group used for deny only"\r\n`,
     );
     const descriptor = `O:${user}D:P(D;OICI;FR;;;${other})(A;OICI;FA;;;${user})`;
     expect(
@@ -5043,7 +5043,7 @@ describe("runtime directories and plugin Python boundary", () => {
     expect(
       parseWindowsTokenGroupSids(
         [
-          String.raw`"NT AUTHORITY\Local account and member of "Administrators"","Well-known group","S-1-5-114","Group used for deny only"`,
+          String.raw`"NT AUTHORITY\Локальная учетная запись и член группы "Администраторы"","Well-known group","S-1-5-114","Group used for deny only"`,
           String.raw`"BUILTIN\Users","Alias","S-1-5-32-545","Mandatory group, Enabled by default, Enabled group"`,
         ].join("\r\n"),
       ),
