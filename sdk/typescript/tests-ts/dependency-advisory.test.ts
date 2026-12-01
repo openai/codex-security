@@ -239,6 +239,9 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
   expect(affected("1.0a1", ["1.0-alpha1"])).toBe(true);
   expect(affected("2.1.0+cpu", ["2.1.0"])).toBe(true);
   expect(affected("2.1.0+cpu", ["2.1.0+cu121"])).toBe(false);
+  const builds = ["2.1.0+cpu", "2.1.0+cu121"];
+  expect(affected("2.1.0", builds)).toBe(false);
+  expect(affected("2.1+cu121", builds)).toBe(true);
   expect(affected("2.1.0+CUDA_012", ["2.1.0+cuda.12"])).toBe(true);
   expect(affected("1.0+", ["1.0"])).toBeUndefined();
   expect(affected("1.0+k", ["1.0+K"])).toBeUndefined();
