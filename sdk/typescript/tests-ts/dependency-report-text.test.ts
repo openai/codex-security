@@ -75,11 +75,18 @@ test("the terminal summarizes distinct partial searches even if synthesis blocks
   repo.coverage!.searches.push(
     { ...search, details: [gap, detail] },
     { ...search, completeness: "complete", details: ["Finished."] },
-    { ...search, tool: "resolve_codex_security_services", details: [] },
+    { ...search, tool: "resolve_codex_security_services", details: [" "] },
     {
       ...search,
       tool: "trace_codex_security_code",
-      details: [detail, "Not visited: path=a", "Not visited: path=b", count],
+      details: [
+        detail,
+        "Not visited: path=a",
+        "Not visited: path=b",
+        "Broad discovery omission: path=c",
+        "Broad discovery omission: path=d",
+        count,
+      ],
     },
   );
   raw.status = issue.status = "blocked";
@@ -90,6 +97,7 @@ test("the terminal summarizes distinct partial searches even if synthesis blocks
   expect(text.split(detail)).toHaveLength(2);
   expect(text).toContain("resolve_codex_security_services");
   expect(text).toContain("2 unvisited trace scopes");
+  expect(text).toContain("2 broad discovery omissions");
   expect(text).not.toContain("Finished.");
   expect(text).not.toContain(count);
 });
