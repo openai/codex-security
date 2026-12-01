@@ -590,13 +590,7 @@ const POST_SCAN_PROMPT_OPTION = optionalValue(
 ).describe("Run FILE after each scan, including failures.");
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
-  .enum([
-    "openai",
-    "openrouter",
-    "fireworks",
-    "cheaperinference",
-    "amazon-bedrock",
-  ])
+  .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
   .optional()
   .describe("Inference provider for scans.");
 const positiveInteger = z.number().int().positive();
