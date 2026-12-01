@@ -12,12 +12,36 @@ jobs:
   reproduce:
     runs-on: windows-2025
     if: github.repository == 'openai/codex-security'
-    timeout-minutes: 8
+    timeout-minutes: 25
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-tools
         with:
           node-version: "24"
-          package-manager-cache: false
+          compile: true
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Build the candidate CLI and Windows native addon
+        shell: pwsh
+        run: |
+          pnpm --dir sdk/typescript install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir sdk/typescript run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location plugins/codex-security/native
+          try {
+            cargo fmt --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo clippy --locked --target x86_64-pc-windows-msvc --lib -- -D warnings
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node build.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
       - name: Install released CLI and create a synthetic fixture
         shell: cmd
         run: |
@@ -28,7 +52,14 @@ jobs:
           echo Synthetic scan fixture>fixture\README.md
           git -C fixture add README.md || exit /b 1
           git -C fixture -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture || exit /b 1
-      - name: Reproduce native execute denial on an isolated PowerShell copy
+      - name: Install the candidate into the standalone fixture
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'cli-repro\node_modules\@openai\codex-security'
+          Copy-Item "$env:GITHUB_WORKSPACE\sdk\typescript\dist\*" "$package\dist" -Recurse -Force
+          Copy-Item "$env:GITHUB_WORKSPACE\plugins\codex-security\native\dist\win32-x64\windows.node" "$package\_bundled_plugin\mcp\native\win32-x64\windows.node" -Force
+          Copy-Item "$package\_bundled_plugin" "$env:GITHUB_WORKSPACE\sdk\typescript\_bundled_plugin" -Recurse
+      - name: Verify the standalone CLI gets past credential setup with PowerShell blocked
         if: runner.environment == 'github-hosted'
         shell: powershell
         run: |
@@ -130,14 +161,24 @@ jobs:
             $cliOutput = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
             Write-Host "Standalone CLI exit code: $($scan.ExitCode)"
             Write-Host $cliOutput
-            if ($scan.ExitCode -eq 0 -or
-                $cliOutput -notmatch 'private Windows credential home' -or
-                $cliOutput -notmatch 'CLI subprocess: \{"executable":"whoami\.exe","outcome":"started"\}' -or
-                $cliOutput -notmatch 'CLI subprocess: \{"executable":"powershell\.exe","outcome":"launch failed","code":"[^"]+"\}') {
-              throw 'Inconclusive. Expected the credential-home error and a PowerShell launch failure after whoami started.'
+            $home = Join-Path $cli.EnvironmentVariables['CODEX_SECURITY_STATE_DIR'] 'codex-home'
+            if ($cliOutput -match 'CLI attempted to launch Windows PowerShell|private Windows credential home' -or
+                $cliOutput -notmatch 'Scan phase: building threat model' -or
+                -not (Test-Path -LiteralPath $home -PathType Container)) {
+              throw 'Expected verified credential setup and scan startup with no PowerShell launch.'
             }
-            Write-Host 'Confirmed: PowerShell was the executable the standalone CLI could not launch.'
+            Write-Host 'Verified: the standalone CLI passed credential setup and reached threat modeling without launching PowerShell.'
           } finally {
             & $icacls $blockedExe /remove:d ('*' + $sid) | Out-Null
           }
           exit 0
+      - name: Run the Windows credential regression tests
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:USERPROFILE '.codex-security-ci-temp'
+          if (-not (Test-Path -LiteralPath $root)) { throw 'The private test root is unavailable.' }
+          $env:TEMP = $env:TMP = $env:TMPDIR = $root
+          Set-Location sdk/typescript
+          bun test --timeout 30000 --test-name-pattern 'runtime directories and plugin Python boundary.*(Windows|windows)' tests-ts/runtime.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

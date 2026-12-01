@@ -872,10 +872,19 @@ export function windowsCredentialAncestorAclScript(path: string): string {
 export async function inspectWindowsCredentialAclSnapshot(
   path: string,
   currentUserSid: string,
-  options: {
-    command: string;
-    args: readonly string[];
-    environment?: NodeJS.ProcessEnv;
+  options: (
+    | {
+        command: string;
+        args: readonly string[];
+        environment?: NodeJS.ProcessEnv;
+      }
+    | {
+        readDescriptors: (
+          ancestors: readonly string[],
+          visit: (descriptor: string) => Promise<void>,
+        ) => Promise<void>;
+      }
+  ) & {
     resolvedAliases?: Readonly<Record<string, string>>;
     resolveDescriptorAliases?: (descriptor: string) => Promise<void>;
     currentGroupSids?: ReadonlySet<string>;
@@ -901,99 +910,105 @@ export async function inspectWindowsCredentialAclSnapshot(
     let inspected = 0;
     let completed = false;
     try {
-      await streamWindowsCredentialAclDescriptors(
-        options.command,
-        options.args,
-        async (descriptor) => {
-          if (completed) {
+      const visit = async (descriptor: string) => {
+        if (completed) {
+          throw new Error(
+            "Windows credential ACL inspection continued after completion",
+          );
+        }
+        if (descriptor.startsWith(WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX)) {
+          if (
+            descriptor !==
+            `${WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX}${inspected}`
+          ) {
             throw new Error(
-              "Windows credential ACL inspection continued after completion",
+              "Windows credential descendants could not be verified",
             );
           }
-          if (descriptor.startsWith(WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX)) {
-            if (
-              descriptor !==
-              `${WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX}${inspected}`
-            ) {
-              throw new Error(
-                "Windows credential descendants could not be verified",
-              );
-            }
-            completed = true;
-            return;
-          }
-          const index = inspected;
-          inspected += 1;
-          await options.resolveDescriptorAliases?.(descriptor);
+          completed = true;
+          return;
+        }
+        const index = inspected;
+        inspected += 1;
+        await options.resolveDescriptorAliases?.(descriptor);
 
-          if (index < ancestors.length) {
-            const ancestorPath = ancestors[index]!;
-            try {
-              const ancestor = inspectWindowsCredentialAcl(
-                descriptor,
-                currentUserSid,
-                {
-                  currentGroupSids: options.currentGroupSids,
-                  resolvedAliases: options.resolvedAliases,
-                  scope: "ancestor",
-                },
-              );
-              if (ancestor.untrustedPrincipals.length !== 0) {
-                throw new Error(
-                  "Windows credential-home ancestor allows another identity to replace the directory",
-                );
-              }
-            } catch (error) {
-              let guidance =
-                "Choose a location outside this ancestor with trusted ownership and permissions.";
-              if (index === 0) {
-                guidance = WINDOWS_CREDENTIAL_UNC_ROOT.test(
-                  win32.toNamespacedPath(ancestorPath),
-                )
-                  ? "This share root is unsupported. Choose a location outside this share with trusted ownership and permissions."
-                  : "This volume root is unsupported. Choose a location on a volume with trusted ancestry; another directory on the same volume will not resolve this.";
-              }
-              throw new Error(
-                `Windows private-directory ancestor could not be trusted: ${ancestorPath}. ${errorMessage(error)}. ${guidance}`,
-                { cause: error },
-              );
-            }
-            return;
-          }
-
-          if (index === ancestors.length) {
-            try {
-              home = inspectWindowsCredentialAcl(descriptor, currentUserSid, {
+        if (index < ancestors.length) {
+          const ancestorPath = ancestors[index]!;
+          try {
+            const ancestor = inspectWindowsCredentialAcl(
+              descriptor,
+              currentUserSid,
+              {
                 currentGroupSids: options.currentGroupSids,
                 resolvedAliases: options.resolvedAliases,
-              });
-            } catch (error) {
-              if (error instanceof UntrustedWindowsCredentialOwnerError) {
-                throw new RepairableWindowsCredentialOwnerError(error);
-              }
-              throw new RepairableWindowsCredentialAclError(error);
+                scope: "ancestor",
+              },
+            );
+            if (ancestor.untrustedPrincipals.length !== 0) {
+              throw new Error(
+                "Windows credential-home ancestor allows another identity to replace the directory",
+              );
             }
-            return;
+          } catch (error) {
+            let guidance =
+              "Choose a location outside this ancestor with trusted ownership and permissions.";
+            if (index === 0) {
+              guidance = WINDOWS_CREDENTIAL_UNC_ROOT.test(
+                win32.toNamespacedPath(ancestorPath),
+              )
+                ? "This share root is unsupported. Choose a location outside this share with trusted ownership and permissions."
+                : "This volume root is unsupported. Choose a location on a volume with trusted ancestry; another directory on the same volume will not resolve this.";
+            }
+            throw new Error(
+              `Windows private-directory ancestor could not be trusted: ${ancestorPath}. ${errorMessage(error)}. ${guidance}`,
+              { cause: error },
+            );
           }
+          return;
+        }
 
-          const descendant = inspectWindowsCredentialAcl(
-            descriptor,
-            currentUserSid,
-            {
+        if (index === ancestors.length) {
+          try {
+            home = inspectWindowsCredentialAcl(descriptor, currentUserSid, {
               currentGroupSids: options.currentGroupSids,
               resolvedAliases: options.resolvedAliases,
-              scope: "file",
-            },
-          );
-          if (
-            !descendant.grantsCurrentUserAccess ||
-            descendant.untrustedPrincipals.length !== 0
-          ) {
-            descendantsArePrivate = false;
+            });
+          } catch (error) {
+            if (error instanceof UntrustedWindowsCredentialOwnerError) {
+              throw new RepairableWindowsCredentialOwnerError(error);
+            }
+            throw new RepairableWindowsCredentialAclError(error);
           }
-        },
-        { environment: options.environment },
-      );
+          return;
+        }
+
+        const descendant = inspectWindowsCredentialAcl(
+          descriptor,
+          currentUserSid,
+          {
+            currentGroupSids: options.currentGroupSids,
+            resolvedAliases: options.resolvedAliases,
+            scope: "file",
+          },
+        );
+        if (
+          !descendant.grantsCurrentUserAccess ||
+          descendant.untrustedPrincipals.length !== 0
+        ) {
+          descendantsArePrivate = false;
+        }
+      };
+      if ("readDescriptors" in options)
+        await options.readDescriptors(ancestors, visit);
+      else
+        await streamWindowsCredentialAclDescriptors(
+          options.command,
+          options.args,
+          visit,
+          {
+            environment: options.environment,
+          },
+        );
     } catch (error) {
       if (error instanceof WindowsCredentialDescendantsChangedError) continue;
       throw error;
@@ -1040,34 +1055,13 @@ export function parseWindowsTokenGroupSids(output: string): Set<string> {
 }
 
 async function secureWindowsCredentialHome(path: string): Promise<void> {
-  const ancestorAclScript = windowsCredentialAncestorAclScript(path);
+  const native = await windowsOutputBinding();
   const treePath = win32.toNamespacedPath(path);
-  const systemRoot = process.env["SystemRoot"] ?? "C:\\Windows";
-  const systemDirectory = join(systemRoot, "System32");
-  const powershellDirectory = join(
-    systemDirectory,
-    "WindowsPowerShell",
-    "v1.0",
-  );
-  const powershell = join(powershellDirectory, "powershell.exe");
-  const powershellArgs = [
-    "-NoLogo",
-    "-NoProfile",
-    "-NonInteractive",
-    "-Command",
-  ];
-  const inheritedEnvironment = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([name]) => name.toUpperCase() !== "PSMODULEPATH",
-    ),
+  const systemDirectory = join(
+    process.env["SystemRoot"] ?? "C:\\Windows",
+    "System32",
   );
   const processOptions = {
-    env: {
-      ...inheritedEnvironment,
-      CODEX_SECURITY_CREDENTIAL_ACL_PATH: path,
-      CODEX_SECURITY_CREDENTIAL_TREE_PATH: treePath,
-      PSModulePath: join(powershellDirectory, "Modules"),
-    },
     encoding: "utf8" as const,
     windowsHide: true,
     maxBuffer: 1024 * 1024,
@@ -1084,61 +1078,6 @@ async function secureWindowsCredentialHome(path: string): Promise<void> {
     throw new Error("Unable to identify the current Windows user SID");
   }
 
-  // Signed built-in cmdlets remain available under ConstrainedLanguage;
-  // arbitrary .NET constructors, static methods, and SID translation do not.
-  // Enumerate and count ACLs in the same process: parallel startup can create
-  // or remove private cache and lock files while this traversal is running.
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    "$script:descriptorCount = 0",
-    "function Write-CredentialAcl($path) {",
-    "  $descriptors = @(Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $path | Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty Sddl)",
-    "  if ($descriptors.Count -ne @($path).Count) { throw 'Windows credential ACL could not be verified' }",
-    "  foreach ($descriptor in $descriptors) { if (-not $descriptor) { throw 'Windows credential ACL could not be verified' }; $script:descriptorCount += 1; $descriptor }",
-    "}",
-    "function Read-CredentialDescendants($path) {",
-    "  try { $entries = @(Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath $path -Force) } catch {",
-    // A child can disappear while an existing directory is being enumerated.
-    // Retry that incomplete listing before accepting a vanished descendant.
-    `    if ($_.FullyQualifiedErrorId -eq 'System.IO.FileNotFoundException,Microsoft.PowerShell.Commands.GetChildItemCommand') { exit ${WINDOWS_CREDENTIAL_DESCENDANTS_CHANGED_EXIT_CODE} }`,
-    "    if ($path -ne $env:CODEX_SECURITY_CREDENTIAL_TREE_PATH -and $_.CategoryInfo.Category -eq 'ObjectNotFound') { return }",
-    "    throw",
-    "  }",
-    "  $children = @(foreach ($entry in $entries) {",
-    "    if (($entry.Attributes -band 1024) -and ($entry.LinkType -in @('SymbolicLink', 'Junction'))) { throw 'Windows credential home contains a symbolic link or junction' }",
-    "    if ($entry.PSObject.TypeNames -notcontains 'System.IO.DirectoryInfo' -and $entry.PSObject.TypeNames -notcontains 'System.IO.FileInfo') { throw 'Windows credential home contains an unsafe entry' }",
-    // Keep the extended-length path when Windows PowerShell returns child names.
-    '    "$path\\$($entry.Name)"',
-    "  })",
-    "  if ($children.Count -eq 0) { return }",
-    "  try { Write-CredentialAcl $children } catch {",
-    // A vanished path is the only reason to retry the batch one child at a time.
-    "    if ($_.FullyQualifiedErrorId -notlike 'GetAcl_PathNotFound,*') { throw }",
-    "    for ($i = 0; $i -lt $children.Count; $i++) {",
-    "      try { Write-CredentialAcl $children[$i] } catch {",
-    "        if ($_.FullyQualifiedErrorId -notlike 'GetAcl_PathNotFound,*') { throw }",
-    "        $children[$i] = $null",
-    "      }",
-    "    }",
-    "  }",
-    "  for ($i = 0; $i -lt $children.Count; $i++) {",
-    "    if ($children[$i] -and $entries[$i].PSIsContainer) { Read-CredentialDescendants $children[$i] }",
-    "  }",
-    "}",
-    ancestorAclScript,
-    "Write-CredentialAcl $env:CODEX_SECURITY_CREDENTIAL_ACL_PATH",
-    "try { Read-CredentialDescendants $env:CODEX_SECURITY_CREDENTIAL_TREE_PATH } catch {",
-    // Either a batch or a single-child Get-Acl may report an incomplete listing.
-    `  if ($_.FullyQualifiedErrorId -in @('System.IO.FileNotFoundException,Microsoft.PowerShell.Commands.GetAclCommand', 'GetAcl_PathNotFound_Exception,Microsoft.PowerShell.Commands.GetAclCommand')) { exit ${WINDOWS_CREDENTIAL_DESCENDANTS_CHANGED_EXIT_CODE} }`,
-    "  throw",
-    "}",
-    `"${WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX}$script:descriptorCount"`,
-  ].join("\n");
-  const resolvePrincipalScript = [
-    "$ErrorActionPreference = 'Stop'",
-    "$descriptor = 'O:' + $env:CODEX_SECURITY_CREDENTIAL_PRINCIPAL + 'G:SYD:(A;;GA;;;SY)'",
-    "Microsoft.PowerShell.Utility\\ConvertFrom-SddlString -Sddl $descriptor | Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty RawDescriptor | Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty Owner | Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty Value",
-  ].join("; ");
   const resolvedAliases: Record<string, string> = {};
   function requireNumericSid(value: string): string {
     if (!WINDOWS_SID.test(value))
@@ -1155,33 +1094,13 @@ async function secureWindowsCredentialHome(path: string): Promise<void> {
     ) {
       return;
     }
-    const resolved = await execFile(
-      powershell,
-      [...powershellArgs, resolvePrincipalScript],
-      {
-        ...processOptions,
-        env: {
-          ...processOptions.env,
-          CODEX_SECURITY_CREDENTIAL_PRINCIPAL: principal,
-        },
-      },
+    resolvedAliases[principal] = requireNumericSid(
+      native.resolveWindowsCredentialAlias(principal),
     );
-    resolvedAliases[principal] = requireNumericSid(resolved.stdout.trim());
   };
   const loadLocalGroupSids = async (): Promise<Set<string> | null> => {
-    const local = await isLocalWindowsCredentialVolume(
-      treePath,
-      async (drive) => {
-        const volume = await execFile(
-          powershell,
-          [
-            ...powershellArgs,
-            `$ErrorActionPreference = 'Stop'; (CimCmdlets\\Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID = '${drive}'").DriveType`,
-          ],
-          processOptions,
-        );
-        return volume.stdout;
-      },
+    const local = await isLocalWindowsCredentialVolume(path, async (drive) =>
+      String(native.windowsCredentialDriveType(drive + "\\")),
     );
     if (!local) return null;
     const groups = await execFile(
@@ -1221,9 +1140,8 @@ async function secureWindowsCredentialHome(path: string): Promise<void> {
   let descendantsArePrivate = true;
   const readAcl = async (): Promise<WindowsCredentialAcl> => {
     const snapshot = await inspectWindowsCredentialAclSnapshot(path, sid, {
-      command: powershell,
-      args: [...powershellArgs, script],
-      environment: processOptions.env,
+      readDescriptors: (ancestors, visit) =>
+        readWindowsCredentialDescriptors(path, ancestors, native, visit),
       get currentGroupSids() {
         return currentGroupSids ?? undefined;
       },
@@ -2672,6 +2590,14 @@ async function windowsOutputBinding() {
       "windows.node",
     ),
   ) as {
+    readWindowsCredentialDescriptor(path: Buffer): Promise<{
+      error: number;
+      descriptor?: string;
+      directory: boolean;
+      reparsePoint: boolean;
+    }>;
+    resolveWindowsCredentialAlias(alias: string): string;
+    windowsCredentialDriveType(driveRoot: string): number;
     createPrivateWindowsDirectory(path: Buffer, checkOutput: boolean): number;
     validateWindowsOutputPath(
       path: Buffer,
@@ -2679,6 +2605,60 @@ async function windowsOutputBinding() {
       retainedDirectory?: string,
     ): number;
   };
+}
+
+async function readWindowsCredentialDescriptors(
+  home: string,
+  ancestors: readonly string[],
+  native: Awaited<ReturnType<typeof windowsOutputBinding>>,
+  visit: (descriptor: string) => Promise<void>,
+): Promise<void> {
+  let count = 0;
+  const inspect = async (path: string, descendant: boolean) => {
+    const result = await native.readWindowsCredentialDescriptor(
+      Buffer.from(win32.toNamespacedPath(path), "utf16le"),
+    );
+    if (descendant && (result.error === 2 || result.error === 3)) {
+      throw new WindowsCredentialDescendantsChangedError(
+        "Windows credential descendants changed during ACL inspection",
+      );
+    }
+    if (result.reparsePoint) {
+      throw new Error(
+        `Windows credential home contains a symbolic link or junction, or another reparse point: ${path}`,
+      );
+    }
+    if (!result.descriptor || result.error !== 0) {
+      throw new Error(
+        `Windows credential ACL could not be read: ${path} (Windows error ${result.error})`,
+      );
+    }
+    if (!descendant && !result.directory) {
+      throw new Error(`Windows credential path is not a directory: ${path}`);
+    }
+    await visit(result.descriptor);
+    count += 1;
+    return result.directory;
+  };
+  for (const path of [...ancestors, home]) await inspect(path, false);
+  const root = win32.toNamespacedPath(home);
+  const directories = [root];
+  while (directories.length > 0) {
+    const directory = directories.pop()!;
+    const entries = await readdir(directory).catch((error: unknown) => {
+      if (directory !== root && nodeErrorCode(error) === "ENOENT") {
+        throw new WindowsCredentialDescendantsChangedError(
+          "Windows credential descendants changed during ACL inspection",
+        );
+      }
+      throw error;
+    });
+    for (const entry of entries) {
+      const path = win32.join(directory, entry);
+      if (await inspect(path, true)) directories.push(path);
+    }
+  }
+  await visit(`${WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX}${count}`);
 }
 
 export async function requireWindowsOutputPath(

@@ -1,9 +1,12 @@
 use crate::windows::{current_user_sid, io_error, os_string, sid_string};
-use napi::bindgen_prelude::Buffer;
+use napi::{
+    bindgen_prelude::{AsyncTask, Buffer},
+    Env, Task,
+};
 use napi_derive::napi;
 use std::{
     collections::HashMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     mem::size_of,
     os::windows::{
@@ -28,16 +31,20 @@ use windows_sys::Win32::{
         OBJ_DONT_REPARSE, UNICODE_STRING,
     },
     Security::{
-        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-        LookupAccountSidW, SidTypeUser, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
+        },
+        GetSecurityDescriptorOwner, LookupAccountSidW, SidTypeUser, ACL, DACL_SECURITY_INFORMATION,
+        GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
     },
     Storage::FileSystem::{
-        DELETE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, READ_CONTROL, WRITE_DAC,
-        WRITE_OWNER,
+        GetDriveTypeW, DELETE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+        FILE_WRITE_DATA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     },
 };
 
@@ -203,6 +210,144 @@ fn output_rights(file: &File, user: &str) -> Result<u32, u32> {
     });
     unsafe { LocalFree(descriptor) };
     rights
+}
+
+#[napi(object)]
+pub struct WindowsCredentialDescriptor {
+    pub error: u32,
+    pub descriptor: Option<String>,
+    pub directory: bool,
+    pub reparse_point: bool,
+}
+
+pub struct ReadWindowsCredentialDescriptor(OsString);
+
+impl Task for ReadWindowsCredentialDescriptor {
+    type Output = WindowsCredentialDescriptor;
+    type JsValue = WindowsCredentialDescriptor;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        let mut result = WindowsCredentialDescriptor {
+            error: 0,
+            descriptor: None,
+            directory: false,
+            reparse_point: false,
+        };
+        let file = OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.0)
+            .and_then(|file| Ok((file.metadata()?.file_attributes(), file)));
+        let (attributes, file) = match file {
+            Ok(value) => value,
+            Err(error) => {
+                result.error = io_error(error);
+                return Ok(result);
+            }
+        };
+        result.directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        result.reparse_point = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        if result.reparse_point {
+            return Ok(result);
+        }
+
+        let flags =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut descriptor = null_mut();
+        result.error = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                flags,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if result.error != 0 {
+            return Ok(result);
+        }
+        let mut text = null_mut();
+        let mut length = 0;
+        let converted = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                1,
+                flags,
+                &mut text,
+                &mut length,
+            )
+        };
+        if converted == 0 {
+            result.error = unsafe { GetLastError() };
+        }
+        unsafe { LocalFree(descriptor.cast()) };
+        if converted != 0 {
+            let value = unsafe { std::slice::from_raw_parts(text, length as usize) };
+            let sddl = String::from_utf16(value.strip_suffix(&[0]).unwrap_or(value));
+            unsafe { LocalFree(text.cast()) };
+            result.descriptor =
+                Some(sddl.map_err(|error| napi::Error::from_reason(error.to_string()))?);
+        }
+        Ok(result)
+    }
+
+    fn resolve(&mut self, _env: Env, descriptor: Self::Output) -> napi::Result<Self::JsValue> {
+        Ok(descriptor)
+    }
+}
+
+#[napi]
+pub fn read_windows_credential_descriptor(
+    path: Buffer,
+) -> napi::Result<AsyncTask<ReadWindowsCredentialDescriptor>> {
+    Ok(AsyncTask::new(ReadWindowsCredentialDescriptor(os_string(
+        path,
+    )?)))
+}
+
+#[napi]
+pub fn resolve_windows_credential_alias(alias: String) -> napi::Result<String> {
+    let sddl: Vec<u16> = format!("O:{alias}G:SYD:(A;;GA;;;SY)")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(napi::Error::from_reason(format!(
+            "Could not resolve Windows ACL identity (Windows error {})",
+            unsafe { GetLastError() }
+        )));
+    }
+    let mut owner = null_mut();
+    let sid = if unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, null_mut()) } == 0 {
+        Err(unsafe { GetLastError() })
+    } else {
+        unsafe { sid_string(owner) }
+    };
+    unsafe { LocalFree(descriptor.cast()) };
+    sid.map_err(|error| {
+        napi::Error::from_reason(format!(
+            "Could not resolve Windows ACL identity (Windows error {error})"
+        ))
+    })
+}
+
+#[napi]
+pub fn windows_credential_drive_type(drive_root: String) -> u32 {
+    let root: Vec<u16> = drive_root.encode_utf16().chain([0]).collect();
+    unsafe { GetDriveTypeW(root.as_ptr()) }
 }
 
 const PIN_ACCESS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL;
