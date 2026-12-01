@@ -376,54 +376,72 @@ await test("explicit completion retries pending assessments and preserves termin
 await test("a conflicting rejoin blocks automatic upload by the original caller", async (t) => {
   const { root, cleanup } = await validationRoot("plugin-consent-");
   t.after(cleanup);
-  const enabled = {
+  const continuum = {
     ...configuration,
     continuum: { ...configuration.continuum, include_local_validation: true },
   };
+  const app = {
+    application_id: "aaaaaaaa-1111-4222-8333-444444444444",
+    target_url: "https://staging.example.test/",
+  };
+  const tenzai = { provider: "tenzai", tenzai: app };
+  const selected = (change: Partial<typeof app>) => ({
+    provider: "Tenzai",
+    tenzai: { ...app, ...change, wait_minutes: 3 },
+  });
+  const cases = [
+    [continuum, configuration],
+    [tenzai, undefined],
+    [tenzai, selected({ target_url: "https://other.example.test/" })],
+    [
+      tenzai,
+      selected({ application_id: "bbbbbbbb-1111-4222-8333-444444444444" }),
+    ],
+  ] as const;
   const resolveProvider = t.mock.fn(() => {
     throw new Error("unexpected upload");
   });
   for (const mode of ["standard", "deep"] as const) {
-    const { scan } = await sealedScan(root, root, mode);
     const file = join(root, "project.json");
     const selection = { file, target: root, mode };
-    await bindValidationProviderConfiguration(scan.scanId, enabled, true);
-    await writeFile(
-      file,
-      JSON.stringify({ scan: { mode, validation: enabled } }),
-    );
-    assert.equal(
-      await bindValidationProviderConfiguration(
-        scan.scanId,
-        enabled,
-        false,
-        selection,
-      ),
-      undefined,
-    );
-    // A scan-ID-only recovery keeps the original grant without reading the file.
-    await rm(file);
-    assert.equal(
-      await bindValidationProviderConfiguration(scan.scanId, enabled, false),
-      undefined,
-    );
-    await writeFile(
-      file,
-      JSON.stringify({ scan: { mode, validation: configuration } }),
-    );
-    const notice = await bindValidationProviderConfiguration(
-      scan.scanId,
-      enabled,
-      false,
-      selection,
-    );
-    assert.match(String(notice), /Automatic Continuum validation is disabled/);
-    // Neither a detached original caller nor later recovery can reuse the old grant.
-    await bindValidationProviderConfiguration(scan.scanId, enabled, true);
-    const result = await validateCompletedScan(scan, resolveProvider);
-    assert.equal(result?.status, "failed");
-    assert.equal(result?.message, notice);
-    assert.deepEqual(await readCompletedValidation(scan), result);
+    const select = (validation: unknown) =>
+      writeFile(file, JSON.stringify({ scan: { mode, validation } }));
+    for (const [i, [enabled, withdrawn]] of cases.entries()) {
+      const { scan } = await sealedScan(root, root, `${mode}-${i}`);
+      const rejoin = () =>
+        bindValidationProviderConfiguration(
+          scan.scanId,
+          enabled,
+          false,
+          selection,
+        );
+      await bindValidationProviderConfiguration(scan.scanId, enabled, true);
+      await select(
+        enabled === tenzai
+          ? selected({ application_id: app.application_id.toUpperCase() })
+          : enabled,
+      );
+      assert.equal(await rejoin(), undefined);
+      // A scan-ID-only recovery keeps the original grant without reading the file.
+      await rm(file);
+      assert.equal(
+        await bindValidationProviderConfiguration(scan.scanId, enabled, false),
+        undefined,
+      );
+      await select(withdrawn);
+      const notice = await rejoin();
+      assert.match(
+        String(notice),
+        /Automatic (Continuum|Tenzai) validation is disabled/,
+      );
+      // Neither a detached original caller nor later recovery can reuse the old grant.
+      await bindValidationProviderConfiguration(scan.scanId, enabled, true);
+      const result = await validateCompletedScan(scan, resolveProvider);
+      assert.equal(result?.provider, enabled.provider);
+      assert.equal(result?.status, "failed");
+      assert.equal(result?.message, notice);
+      assert.deepEqual(await readCompletedValidation(scan), result);
+    }
   }
   assert.equal(resolveProvider.mock.callCount(), 0);
 });

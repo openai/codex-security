@@ -44,8 +44,10 @@ codex-security validate --scan SCAN_ID -c codex-security.yaml OCCURRENCE_ID --fo
 
 **Omitting IDs selects all open findings.** To validate automatically after
 sealing, run `codex-security scan . --validate -c codex-security.yaml`.
-Plugin scans with this project file also submit automatically. Scan cost
-limits cannot be combined with `scan --validate`. Tenzai charges separately.
+Plugin scans with this project file also submit automatically. If you rejoin
+with a project file that no longer confirms this application and target,
+automatic validation is disabled for the scan. Earlier submissions cannot be
+recalled. Scan cost limits cannot be combined with `scan --validate`.
 
 ## Results and retries
 
