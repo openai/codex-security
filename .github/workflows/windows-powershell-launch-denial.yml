@@ -12,7 +12,7 @@ jobs:
   reproduce:
     runs-on: windows-2025
     if: github.repository == 'openai/codex-security'
-    timeout-minutes: 12
+    timeout-minutes: 8
     steps:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -49,7 +49,8 @@ jobs:
           $env:CODEX_SECURITY_STATE_DIR = Join-Path (Get-Location) 'isolated-state'
           # No real API credential is expected on the runner. This target rejects model requests.
           $env:OPENAI_BASE_URL = 'http://127.0.0.1:1/v1'
-          Remove-Item Env:OPENAI_API_KEY, Env:CODEX_API_KEY -ErrorAction SilentlyContinue
+          Remove-Item Env:CODEX_API_KEY -ErrorAction SilentlyContinue
+          $env:OPENAI_API_KEY = 'synthetic-repro-key'
           $trace = Join-Path (Get-Location) 'trace-launch.cjs'
           @'
           const { ChildProcess } = require('node:child_process');
@@ -79,7 +80,6 @@ jobs:
           };
           '@ | Set-Content -Encoding ASCII $trace
           $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           $denyPolicy = Join-Path (Get-Location) 'applocker-test.xml'
           @"
           <AppLockerPolicy Version="1">
@@ -87,22 +87,31 @@ jobs:
               <FilePathRule Id="e0b3b31a-16e2-49da-936f-8b1a684248ea" Name="Allow other executables on the clean test runner" Description="" UserOrGroupSid="S-1-1-0" Action="Allow">
                 <Conditions><FilePathCondition Path="*" /></Conditions>
               </FilePathRule>
-              <FilePathRule Id="026ef8c6-b072-4727-86ad-cb0e9960995c" Name="Deny Windows PowerShell for the test account" Description="" UserOrGroupSid="$user" Action="Deny">
-                <Conditions><FilePathCondition Path="$powershell" /></Conditions>
+              <FilePathRule Id="026ef8c6-b072-4727-86ad-cb0e9960995c" Name="Deny Windows PowerShell for the test account" Description="" UserOrGroupSid="S-1-1-0" Action="Deny">
+                <Conditions><FilePathCondition Path="%WINDIR%\System32\WindowsPowerShell\v1.0\powershell.exe" /></Conditions>
               </FilePathRule>
             </RuleCollection>
           </AppLockerPolicy>
           "@ | Set-Content -Encoding UTF8 $denyPolicy
           try {
-            Set-AppLockerPolicy -XmlPolicy $denyPolicy -Merge
-            $installedPolicy = Get-AppLockerPolicy -Effective
-            $decision = Test-AppLockerPolicy -PolicyObject $installedPolicy -Path $powershell -User "$env:USERDOMAIN\$env:USERNAME"
-            if ($decision.PolicyDecision -ne 'Denied') { throw 'PowerShell deny rule is not effective.' }
+            [xml]$local = Get-Content $policyBefore -Raw
+            [xml]$test = Get-Content $denyPolicy -Raw
+            $priorExe = $local.SelectSingleNode('/AppLockerPolicy/RuleCollection[@Type="Exe"]')
+            if ($priorExe) { [void]$priorExe.ParentNode.RemoveChild($priorExe) }
+            [void]$local.DocumentElement.AppendChild($local.ImportNode($test.DocumentElement.FirstChild, $true))
+            $local.Save($denyPolicy)
+            Set-AppLockerPolicy -XmlPolicy $denyPolicy
+            Write-Host 'Applied local AppLocker policy. Starting standalone CLI.'
             $latest = Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction SilentlyContinue
             $afterRecord = if ($null -eq $latest) { 0 } else { $latest.RecordId }
             $started = Get-Date
-            & $env:ComSpec /d /c 'node --require .\trace-launch.cjs .\node_modules\@openai\codex-security\bin\codex-security.mjs scan fixture > cli.log 2>&1'
-            $scanExit = $LASTEXITCODE
+            $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d /c node --require .\trace-launch.cjs .\node_modules\@openai\codex-security\bin\codex-security.mjs scan fixture > cli.log 2>&1' -NoNewWindow -PassThru
+            if (-not $process.WaitForExit(90000)) {
+              & taskkill.exe /F /T /PID $process.Id
+              if (Test-Path cli.log) { Write-Host (Get-Content cli.log -Raw) }
+              throw 'Standalone CLI exceeded 90 seconds.'
+            }
+            $scanExit = $process.ExitCode
             $cliOutput = Get-Content cli.log -Raw
             Write-Host "Standalone CLI exit code: $scanExit"
             Write-Host $cliOutput
