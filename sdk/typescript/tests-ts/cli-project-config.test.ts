@@ -1505,7 +1505,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
   ).toBe(0);
   expect(createCodex).not.toHaveBeenCalled();
   expect(prepareRuntime).not.toHaveBeenCalled();
-  expect(stderr.text()).toContain("Deep Scan worker sandbox unverified");
+  expect(stderr.text()).toContain("do not test the Deep Scan worker sandbox");
   expect(JSON.parse(stdout.text())).toMatchObject({
     dryRun: true,
     repository: input.repository,
