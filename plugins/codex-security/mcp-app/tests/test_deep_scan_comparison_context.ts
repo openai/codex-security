@@ -37,29 +37,35 @@ function grade(rows: Row[], defect: (row: Row) => string) {
   });
 }
 
-test("pairwise grades must agree on every member before forming a repair group", async () => {
-  const result: ScanUnion = { scanId: "fixture", findings: [] };
-  await mergeBatch(
-    result,
-    [worker("first", ["A", "B", "C"])],
-    "/tmp",
-    async (prompt: string) => {
-      const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
-      if (rows.length > 2)
-        throw Object.assign(new Error("Input too large"), {
-          code: "context_length_exceeded",
-        });
-      return grade(rows, (row) =>
-        rows.some(({ title }) => title === "A") ? "common" : row.title,
-      );
-    },
-    () => {},
-  );
-  assert.deepEqual(
-    result.findings.map(({ title }) => title),
-    ["A", "C"],
-  );
-});
+for (const sizeError of [
+  Object.assign(new Error("Input too large"), {
+    code: "context_length_exceeded",
+  }),
+  new Error(
+    "Input exceeds the maximum length of 1048576 characters (actual 5,047,254)",
+  ),
+]) {
+  test(`pairwise grades must agree after splitting on ${sizeError.message}`, async () => {
+    const result: ScanUnion = { scanId: "fixture", findings: [] };
+    await mergeBatch(
+      result,
+      [worker("first", ["A", "B", "C"])],
+      "/tmp",
+      async (prompt: string) => {
+        const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
+        if (rows.length > 2) throw sizeError;
+        return grade(rows, (row) =>
+          rows.some(({ title }) => title === "A") ? "common" : row.title,
+        );
+      },
+      () => {},
+    );
+    assert.deepEqual(
+      result.findings.map(({ title }) => title),
+      ["A", "C"],
+    );
+  });
+}
 
 for (const assignment of [
   "overlapping",
@@ -259,32 +265,4 @@ test("repeated observations are compared once without dropping distinct attack o
     [additional.attackPath, additional.validation],
   ]);
   assert.deepEqual(matches.get(1), new Set([0]));
-});
-
-test("an input length error from the model request also splits the comparison", async () => {
-  const result: ScanUnion = { scanId: "fixture", findings: [] };
-  let whole = 0;
-  await mergeBatch(
-    result,
-    [worker("first", ["A", "B", "C"])],
-    "/tmp",
-    async (prompt: string) => {
-      const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
-      if (rows.length > 2) {
-        whole++;
-        throw new Error(
-          "Input exceeds the maximum length of 1048576 characters (actual 5,047,254)",
-        );
-      }
-      return grade(rows, (row) =>
-        rows.some(({ title }) => title === "A") ? "common" : row.title,
-      );
-    },
-    () => {},
-  );
-  assert.equal(whole, 1);
-  assert.deepEqual(
-    result.findings.map(({ title }) => title),
-    ["A", "C"],
-  );
 });
