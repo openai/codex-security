@@ -18,6 +18,7 @@ import {
   repositoryBatch,
   reviewed,
   report,
+  unresolved,
   withExcerpts,
 } from "./support/dependency-report-fixtures.js";
 import {
@@ -182,6 +183,119 @@ test("synthesis combines complementary findings only for the same advisory and c
     expect(text).toContain("Handler 1");
     expect(text).toContain("Which decoder mode ran?");
   }
+});
+
+test("synthesis and independent review can page through oversized coverage", async () => {
+  const coverage = Array.from({ length: 4000 }, (_, i) => unresolved(i + 1));
+  const native = report([reviewed(1)], coverage);
+  native.limitations = [
+    ...coverage.map((item) => item.reason),
+    "Independent coverage gap.",
+  ];
+  const proposal = {
+    verdict: "unknown",
+    reason: "The final parser handoff is unresolved.",
+    questions: ["Does the parser reach the affected decoder?"],
+    findingRefs: [0],
+  };
+  const review = { status: "approved", reason: "The handoff is unverified." };
+  const responses = [proposal, review];
+  const lengths: number[] = [];
+  const pages: unknown[] = [];
+  const output = await runPreparedAnalyzers(
+    [{ name: "repository", run: async () => repositoryBatch(native) }],
+    native.cve,
+    () => {},
+    signal,
+    {
+      synthesize: (entry) =>
+        synthesizeVulnerabilityResult(entry, {
+          directory: ".",
+          signal,
+          async runAgent({ prompt, investigationTools }) {
+            lengths.push(prompt.length);
+            const index = JSON.parse(
+              prompt
+                .split("Original findings and coverage:\n")[1]!
+                .split("\n")[0]!,
+            );
+            expect(index.analyses[0].coverage).toMatchObject({
+              dispositions: {
+                paged: true,
+                length: coverage.length,
+                unresolved: coverage.length,
+              },
+              limitations: ["Independent coverage gap."],
+            });
+            const id = /read_dependency_evidence with id ([0-9a-f]{64})/u.exec(
+              prompt,
+            )![1];
+            const { call } = await investigationTools!();
+            const page = (await call("read_dependency_evidence", {
+              id,
+              path: [
+                "analyses",
+                0,
+                "coverage",
+                "dispositions",
+                coverage.length - 1,
+              ],
+            })) as { text: string };
+            pages.push(JSON.parse(page.text));
+            return JSON.stringify(responses.shift());
+          },
+        }),
+    },
+  );
+  for (const length of lengths) expect(length).toBeLessThanOrEqual(1_048_576);
+  expect(pages).toEqual([coverage.at(-1), coverage.at(-1)]);
+  expect(output.status).toBe("complete");
+  const issue = output.vulnerabilities[0]!;
+  expect(issue.result).toMatchObject({ ...proposal, review });
+  expect(issue.analyses[0]!.coverage).toMatchObject({
+    dispositions: coverage,
+    limitations: native.limitations,
+  });
+});
+
+test("an oversized proposal is pageable even when the original findings fit", async () => {
+  const entry = repositoryBatch(report([reviewed(1)])).vulnerabilities[0]!;
+  const reason = "Unresolved handoff. ".repeat(53_000);
+  let calls = 0;
+  const result = await synthesizeVulnerabilityResult(entry, {
+    directory: ".",
+    signal,
+    async runAgent({ prompt, investigationTools }) {
+      expect(prompt.length).toBeLessThanOrEqual(1_048_576);
+      if (++calls === 1) {
+        expect(investigationTools).toBeUndefined();
+        return JSON.stringify({
+          verdict: "unknown",
+          reason,
+          questions: [],
+          findingRefs: [0],
+        });
+      }
+      const id = /read_dependency_evidence with id ([0-9a-f]{64})/u.exec(
+        prompt,
+      )![1];
+      const { call } = await investigationTools!();
+      const value = JSON.stringify(reason.trim());
+      const offset = value.length - 100;
+      expect(
+        await call("read_dependency_evidence", {
+          id,
+          path: ["proposal", "reason"],
+          offset,
+        }),
+      ).toMatchObject({
+        text: value.slice(offset),
+        next: null,
+      });
+      return JSON.stringify({ status: "approved", reason: "Verified." });
+    },
+  });
+  expect(result.review.status).toBe("approved");
 });
 
 test("synthesis cannot discard an exploitable finding or publish a rejected result", async () => {
