@@ -97,7 +97,14 @@ test("Markdown includes repository search details alongside stack search records
   raw.status = issue.status = "blocked";
   raw.reason = "Synthesis unavailable";
   issue.result = null;
-  expect(renderDependencyReportMarkdown(raw)).toContain(detail);
+  issue.analyses.push({
+    analyzer: "stacks",
+    status: "skipped",
+    reason: "No input",
+  });
+  const blocked = renderDependencyReportMarkdown(raw);
+  expect(blocked).toContain(detail);
+  expect(blocked).toContain(raw.reason);
 });
 
 test("Markdown annotates a caller only when its revision matches the cited code", () => {
