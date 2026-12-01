@@ -608,7 +608,7 @@ describe("CodexSecurity orchestration", () => {
   );
 
   test.each([
-    ["root configuration", { approval_policy: "never" }, "never"],
+    ["root configuration", { approval_policy: "never" }, "never", undefined],
     [
       "selected never profile",
       {
@@ -619,6 +619,7 @@ describe("CodexSecurity orchestration", () => {
         },
       },
       "never",
+      undefined,
     ],
     [
       "selected on-request profile",
@@ -630,10 +631,29 @@ describe("CodexSecurity orchestration", () => {
         },
       },
       "on-request",
+      undefined,
+    ],
+    [
+      "invalid root configuration",
+      { approval_policy: "synthetic-invalid" },
+      "on-request",
+      "the effective configuration",
+    ],
+    [
+      "invalid selected profile",
+      {
+        approval_policy: "never",
+        profile: "review",
+        profiles: {
+          review: { approval_policy: "synthetic-invalid" },
+        },
+      },
+      "on-request",
+      "the selected profile",
     ],
   ] as const)(
     "preserves approvals from %s in scan threads and saved recipes",
-    async (_source, codexOverrides, approvalPolicy) => {
+    async (_source, codexOverrides, approvalPolicy, warningLocation) => {
       const { root, repository, codexHome } = await runtimeDirectories();
       let threadOptions: Record<string, unknown> | undefined;
       let recipe: Record<string, unknown> | undefined;
@@ -664,13 +684,26 @@ describe("CodexSecurity orchestration", () => {
         },
       );
 
+      const warnings: string[] = [];
       await expect(
-        client.run(repository, { outputDir: join(root, "scan") }),
+        client.run(repository, {
+          outputDir: join(root, "scan"),
+          onWarning: (warning) => warnings.push(warning),
+        }),
       ).rejects.toThrow("scan approval policy captured");
       expect(threadOptions).toMatchObject({ approvalPolicy });
       expect(recipe).toMatchObject({
         config: { approval_policy: approvalPolicy },
       });
+      expect(
+        warnings.filter((warning) => warning.includes("Codex approval_policy")),
+      ).toEqual(
+        warningLocation === undefined
+          ? []
+          : [
+              `Unrecognized Codex approval_policy in ${warningLocation}. Scans use on-request.`,
+            ],
+      );
       await client.close();
     },
   );

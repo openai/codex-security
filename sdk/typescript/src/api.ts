@@ -1791,12 +1791,19 @@ export class CodexSecurity {
         ? basename(inputs.repository)
         : undefined,
     );
-    return await this.#preflightInputs(inputs, options);
+    return await this.#preflightInputs(
+      inputs,
+      options,
+      this.#dependencies.hostedScan === undefined
+        ? notifyObserver(options, "onWarning")
+        : undefined,
+    );
   }
 
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
+    onApprovalPolicyWarning?: (warning: string) => void,
   ): Promise<ScanPreflight> {
     requireOutputOutsideRepositories(
       inputs.protectedRoots,
@@ -1828,6 +1835,9 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
+    if (onApprovalPolicyWarning) {
+      scanApprovalPolicy(configuration, onApprovalPolicyWarning);
+    }
     const model = scanModelConfiguration(configuration);
     const modelProvider = scanModelProvider(configuration);
     validateScanCostLimit(
@@ -2451,7 +2461,10 @@ export class CodexSecurity {
       checkOpen();
 
       const session = await this.#prepareSession(
-        { protectedRoot },
+        {
+          protectedRoot,
+          onApprovalPolicyWarning: notifyObserver(options, "onWarning"),
+        },
         options,
         signal,
         temporaryRoot,
@@ -5148,9 +5161,11 @@ export class CodexSecurity {
     {
       protectedRoot,
       protectedRoots = [protectedRoot],
+      onApprovalPolicyWarning,
     }: {
       protectedRoot: string;
       protectedRoots?: readonly string[];
+      onApprovalPolicyWarning?: (warning: string) => void;
     },
     options: Pick<
       ScanOptions,
@@ -5303,7 +5318,10 @@ export class CodexSecurity {
         runtime.plugin,
         runtime.codexHome,
       );
-      const approvalPolicy = scanApprovalPolicy(effectiveConfig);
+      const approvalPolicy = scanApprovalPolicy(
+        effectiveConfig,
+        onApprovalPolicyWarning,
+      );
       const preflightConfig = scanPreflightCodexConfig(effectiveConfig);
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
       const providers = resolvedConfig["model_providers"];

@@ -184,6 +184,66 @@ test.each(["yaml", "json"])(
   },
 );
 
+const invalidApprovalPolicyCases: { location: string; codex: JsonObject }[] = [
+  {
+    location: "the effective configuration",
+    codex: { approval_policy: "synthetic-invalid" },
+  },
+  {
+    location: "the selected profile",
+    codex: {
+      approval_policy: "never",
+      profile: "review",
+      profiles: { review: { approval_policy: "synthetic-invalid" } },
+    },
+  },
+];
+
+test.each(
+  invalidApprovalPolicyCases.flatMap((fixture) =>
+    ["info", "scan"].map((command) => ({ ...fixture, command })),
+  ),
+)(
+  "$command diagnoses an invalid approval policy in $location",
+  async ({ location, codex, command }) => {
+    const input = await fixture({ codex });
+    const environment = {
+      CODEX_HOME: join(input.root, "home"),
+      CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
+    };
+    await mkdir(environment.CODEX_HOME);
+    const createCodex = mock(
+      throwing("No inference for a configuration check"),
+    );
+    const prepareRuntime = mock(
+      rejecting("No runtime for a configuration check"),
+    );
+    const deps = input.dependencies({ environment });
+    deps.createSecurity = cliClientFactory({
+      environment,
+      createCodex,
+      prepareRuntime,
+    });
+
+    const args = command === "info" ? ["info"] : ["scan", "--dry-run"];
+    const { runCli, stdout, stderr } = createCliTest(main);
+    expect(await runCli([...args, "-c", input.config, "--json"], deps)).toBe(0);
+    expect(JSON.parse(stdout.text()).model).toBe(
+      scanModel(DEFAULT_CODEX_CONFIG),
+    );
+    expect(stdout.text()).not.toContain("Unrecognized Codex approval_policy");
+    const warnings = stderr
+      .text()
+      .split("\n")
+      .filter((line) => line.includes("Unrecognized Codex approval_policy"));
+    expect(warnings).toEqual([
+      `codex-security: warning: Unrecognized Codex approval_policy in ${location}. Scans use on-request.`,
+    ]);
+    expect(prepareRuntime).not.toHaveBeenCalled();
+    expect(createCodex).not.toHaveBeenCalled();
+  },
+);
+
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {
   const input = await fixture({
     scan: {

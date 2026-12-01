@@ -240,6 +240,7 @@ import {
   mergedCodexConfig,
   readCodexAuthConfig,
   readCodexFileProfile,
+  scanApprovalPolicy,
   scanPricingContext,
   scanModel,
   scanModelConfiguration,
@@ -8304,6 +8305,11 @@ export async function main(
           "info",
         );
         const codex = await mergedCodexConfig(resolved.config, home);
+        scanApprovalPolicy(codex, (warning) => {
+          notify(() =>
+            errorOutput.write(`codex-security: warning: ${warning}\n`),
+          );
+        });
         const deep =
           resolved.options.mode === "deep"
             ? await resolveDeepScanConfig(
