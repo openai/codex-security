@@ -212,10 +212,14 @@ Codex session, including an explicit Standard selection. Discovery workers retai
 persisted turn context, workers use their runner configuration; CLI and SDK scans
 use the explicit scan settings above.
 
-Daybreak requires the built-in OpenAI provider and compatible account or API
+The Daybreak toggle requires the built-in OpenAI provider and compatible account or API
 project access. Codex selects the available program; this setting does not
 grant access. An explicit [Cyber access program](#select-a-cyber-access-program)
 takes precedence over the toggle for that turn.
+
+On Amazon Bedrock, select a provisioned Daybreak model with
+`--provider amazon-bedrock --model <mantle-model-id>` and its AWS region.
+[Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red)
 
 ### Daybreak Blue with an API key
 

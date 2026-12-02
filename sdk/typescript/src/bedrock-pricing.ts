@@ -72,7 +72,19 @@ function offer(
 function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
   return {
     source: `https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-${slug}.html`,
+    asOf: "2026-11-05",
     offers,
+  };
+}
+
+// The GPT-6 Daybreak cards list cross-region prices. For Mantle, use the
+// regional price list's Standard SKUs for each model, excluding Global SKUs.
+function mantleDaybreak6(short: Prices, long: Prices) {
+  return {
+    source:
+      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261201164130/us-east-1/index.json",
+    asOf: "2026-12-01",
+    offers: [offer({ regional: ["us-east-1"] }, short, long)],
   };
 }
 
@@ -117,6 +129,18 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
     "56-cyber",
     offer({ regional: ["us-east-2"] }, [13.75, 1.375, 17.1875, 82.5]),
     offer({ regional: ["us-gov-east-1"] }, [16.875, 1.6875, 21.09375, 101.25]),
+  ),
+  "openai.gpt-daybreak-blue-6-sol": mantleDaybreak6(
+    [2.2, 0.22, 2.75, 11],
+    [4.4, 0.44, 5.5, 16.5],
+  ),
+  "openai.gpt-daybreak-blue-6-luna": mantleDaybreak6(
+    [0.11, 0.011, 0.1375, 0.55],
+    [0.22, 0.022, 0.275, 0.825],
+  ),
+  "openai.gpt-6-cyber": mantleDaybreak6(
+    [22, 2.2, 27.5, 110],
+    [44, 4.4, 55, 165],
   ),
   "openai.gpt-5.6-luna": card(
     "56-luna",
@@ -231,6 +255,7 @@ function frontierPricing(model: string, region?: string | null) {
     short: rate.short,
     long: rate.long,
     source: rate.source ?? modelCard.source,
+    asOf: modelCard.asOf,
   };
 }
 
@@ -251,6 +276,6 @@ export function bedrockModelPricing(model: string, region?: string | null) {
     long: rate.long && perToken(rate.long, scale),
     unitsPerUsd: scale * 1_000_000,
     source: rate.source,
-    asOf: "2026-11-05",
+    asOf: rate.asOf,
   };
 }
