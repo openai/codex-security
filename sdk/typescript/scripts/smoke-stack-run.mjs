@@ -3,7 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-/** An installed shell client can parse every investigation operation on stdout. */
+/** Exercise the packaged CLI with a frozen advisory and one captured caller. */
 export async function smokeStackRun({
   installedRoot,
   launcher,
@@ -28,34 +28,52 @@ export async function smokeStackRun({
       { cwd: repository, capture: true },
     ).trim();
   git("init", "--quiet");
-  await writeFile(join(repository, "app.js"), "export const value = 1;\n");
+  await writeFile(
+    join(repository, "app.js"),
+    'import {decode} from "sample-codec";\nexport const handler = req => decode(req.body);\n',
+  );
   git("add", "app.js");
   git("commit", "--quiet", "-m", "Add application");
   const cve = "CVE-2099-0001";
   const sha = git("rev-parse", "HEAD");
-  const capture = {
-    format: "codex-security.stacks/v2",
-    captures: [
+  const frames = [
+    { name: "decode" },
+    { name: "handler", location: "app.js", line: 2, sourceRevision: sha },
+  ];
+  const stacksPath = join(root, "stacks.json");
+  await writeFile(
+    stacksPath,
+    JSON.stringify({
+      format: "codex-security.stacks/v2",
+      captures: [{ stacks: [{ frames }] }],
+    }),
+  );
+  const sdk = (file) =>
+    import(
+      pathToFileURL(join(installedRoot, "dist/exploitability", file)).href
+    );
+  const { prepareStackPacket } = await sdk("analyzers/stacks/packet.js");
+  const { lookupDependencyAdvisory } = await sdk("advisory.js");
+  const advisory = {
+    id: cve,
+    details: "Caller-controlled bytes may overflow decode.",
+    affected: [
       {
-        query: { selectors: { function: "decode" }, coverage: "complete" },
-        stacks: [],
+        package: { ecosystem: "npm", name: "sample-codec" },
+        versions: ["1.0.0"],
       },
     ],
   };
-  await writeFile(join(root, "stacks.json"), JSON.stringify(capture));
-  const { prepareStackPacket } = await import(
-    pathToFileURL(
-      join(installedRoot, "dist", "exploitability/analyzers/stacks/packet.js"),
-    ).href
-  );
   const inputsDir = join(root, "packet");
-  await prepareStackPacket({
-    cve,
-    repository,
-    inputsDir,
-    toolRevision: "fixture",
-    stacksPath: join(root, "stacks.json"),
-  });
+  await prepareStackPacket(
+    { cve, repository, inputsDir, toolRevision: "fixture", stacksPath },
+    {
+      lookupCve: () =>
+        lookupDependencyAdvisory(cve, undefined, async () =>
+          Response.json(advisory),
+        ),
+    },
+  );
   const state = join(root, "attempt.sqlite");
   const env = {
     ...process.env,
@@ -84,69 +102,65 @@ export async function smokeStackRun({
       .target.sha,
     sha,
   );
-  assert.equal(command("tools").commands.length, 10);
-  const { workItem, rootFirstRawIndices } = command("next");
-  assert.deepEqual(rootFirstRawIndices, []);
-  const evidence = [{ path: "app.js", startLine: 1, endLine: 1 }];
   assert.ok(
-    command("record-evidence", {
-      scope: "sample",
-      question: "What exists?",
-      claim: "The application defines a constant.",
-      evidence,
-    }).id,
+    command("tools").commands.some((tool) => tool.name === "query-graph"),
   );
+  const { observations, scopes, advisoryDetails } = command("next");
+  assert.equal(advisoryDetails[0].body, advisory.details);
+  const { id: observationId, receiptId } = observations[0];
+  command("query-graph", { sourceWork: {} });
+  const reason = "The handler passes request bytes to decode.";
+  const source = { path: "app.js", startLine: 1, endLine: 2 };
   const { claims } = command("record-claims", {
     claims: [
-      { id: "sample", scope: "app", payload: "Source inspected.", evidence },
-    ],
-  });
-  assert.equal(
-    command("query-claims", { ids: ["sample"] }).claims[0].hash,
-    claims[0].hash,
-  );
-  const { verdict } = command("record-assessments", {
-    items: [
       {
-        workItemId: workItem.id,
-        verdict: "unknown",
-        reason: "No observation.",
-        remainingQuestions: ["Which caller ran?"],
-        supportingClaims: claims,
+        id: "handler",
+        expectedRevision: 0,
+        scope: "app",
+        statement: reason,
+        sources: [source],
+        receiptIds: [],
+        dependencies: [],
       },
     ],
   });
-  assert.equal(verdict, "unknown");
-  const { receiptId } = command("record-evidence", {
-    kind: "runtime",
-    server: "example",
-    tool: "sample",
-    result: {
-      ...capture,
-      captures: [{ ...capture.captures[0], origin: "follow-up" }],
-    },
-  });
-  const { workItemIds } = command("record-observations", { receiptId });
-  const followUp = command("next").workItem;
-  assert.deepEqual(workItemIds, [followUp.id]);
+  const verdict = "potentially_exploitable";
   command("record-assessments", {
     items: [
       {
-        workItemId: followUp.id,
-        verdict: "unknown",
-        reason: "The follow-up found no matches.",
-        remainingQuestions: ["Which caller ran?"],
+        id: "request",
+        observationId,
+        use: {
+          scope: scopes[0].id,
+          verdict,
+          reason,
+          version: null,
+          location: "handler",
+          premises: claims,
+          evidence: [{ ...source, supports: ["affected_use"] }],
+          receiptSelections: [
+            { receiptId, textBlock: null, record: ["stack", "frames", 0] },
+          ],
+          observations: [],
+          proof: {
+            sink: { function: "decode", callSite: { path: "app.js", line: 2 } },
+            conditions: [],
+          },
+          remainingQuestions: ["Which version ran?"],
+        },
       },
     ],
   });
-  assert.equal(command("summarize-coverage").assessed, 2);
-  const [vulnerability] = command("finalize").vulnerabilities;
-  assert.equal(vulnerability.result.verdict, "unknown");
-  assert.equal(vulnerability.result.review.status, "not_reviewed");
-  assert.equal(vulnerability.findings.length, 0);
-  assert.equal(vulnerability.analyses[0].coverage.items.length, 2);
+  assert.deepEqual(command("summarize-coverage").remainingObservations, []);
   assert.match(
     invoke("summarize-coverage", ["--format", "yaml"]),
-    /assessed: 2/u,
+    /remainingObservations:/u,
   );
+  const { report, attributions } = command("finalize", undefined, ["--json"]);
+  const [issue] = report.vulnerabilities;
+  assert.equal(issue.result.review.status, "not_reviewed");
+  assert.equal(issue.findings[0].verdict, verdict);
+  assert.deepEqual(attributions, [
+    { observationId, assessmentId: issue.findings[0].conclusionClaim.id },
+  ]);
 }

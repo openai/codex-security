@@ -208,6 +208,13 @@ test("hosted assessments cite their own observations even when submitted in reve
     ]),
   ).rejects.toThrow(/frame|caller/i);
   await submit([worker]);
+  expect((await run(["next"])).assessments).toMatchObject([
+    {
+      id: worker.id,
+      verdict: "unknown",
+      remainingQuestions: job.remainingQuestions,
+    },
+  ]);
   await expect(submit([{ ...worker, id: "duplicate" }])).rejects.toThrow(
     /duplicate/i,
   );
