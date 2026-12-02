@@ -943,36 +943,11 @@ export async function git(repo: string, args: string[]) {
 }
 
 export function decodeGitPath(data: Buffer): string {
-  if (!windows) return decodePosixBytes(data);
-  // Git index paths can contain UTF-8-encoded lone UTF-16 code units on Windows.
-  return data
-    .toString("latin1")
-    .split(/(\xed[\xa0-\xbf][\x80-\xbf])/u)
-    .map((part) =>
-      /^\xed[\xa0-\xbf][\x80-\xbf]$/u.test(part)
-        ? String.fromCharCode(
-            0xd000 |
-              ((part.charCodeAt(1) & 0x3f) << 6) |
-              (part.charCodeAt(2) & 0x3f),
-          )
-        : decodeUtf8(Buffer.from(part, "latin1")),
-    )
-    .join("");
+  return windows ? data.toString() : decodePosixBytes(data);
 }
 
 export function encodeGitPath(value: string): Buffer {
-  if (!windows) return encodePosixPath(value);
-  return Buffer.concat(
-    value.split(/([\ud800-\udfff])/u).map((part) => {
-      if (!/^[\ud800-\udfff]$/u.test(part)) return Buffer.from(part);
-      const unit = part.charCodeAt(0);
-      return Buffer.from([
-        0xe0 | (unit >> 12),
-        0x80 | ((unit >> 6) & 0x3f),
-        0x80 | (unit & 0x3f),
-      ]);
-    }),
-  );
+  return windows ? Buffer.from(value) : encodePosixPath(value);
 }
 
 function gitLine(data: Buffer): string {

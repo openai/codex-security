@@ -208,14 +208,12 @@ describe("bundled plugin build", () => {
       "plugin-files.json",
       await readFile(join(plugin, "plugin-files.json"), "utf8"),
     );
-    {
-      const name = "platform";
-      const path = join(source, "native", name + ".mts");
-      await writeFile(
-        path,
-        `Object.defineProperty(globalThis, "${name}-marker", { value: "${name}-source-marker" });\n${await readFile(path, "utf8")}`,
-      );
-    }
+    const platform = join(source, "native", "platform.mts");
+    await writeFile(
+      platform,
+      'Object.defineProperty(globalThis, "platform-marker", { value: "platform-source-marker" });\n' +
+        (await readFile(platform, "utf8")),
+    );
     await writeFixture(
       source,
       "native/platform.mjs",

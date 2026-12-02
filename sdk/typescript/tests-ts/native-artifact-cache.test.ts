@@ -140,12 +140,15 @@ test("only exact hits replace fresh native builds and cache failures fall back t
   expect(upload.with?.["name"]).toBe(
     "native-universal-${{ inputs.ref || github.sha }}",
   );
-  for (const platform of ["unix", "windows", "musl"]) {
+  for (const platform of ["unix", "musl"]) {
     expect(native.jobs[platform]).toMatchObject({
       needs: "prepare",
       if: "needs.prepare.outputs.cache-hit != 'true'",
     });
   }
+  expect(native.jobs["windows"]?.if).toBe(
+    "needs.prepare.outputs.cache-hit != 'true' && needs.prepare.outputs.legacy-windows == 'true'",
+  );
 });
 
 test("only a successful fresh matrix can save a main-branch cache", () => {
@@ -164,13 +167,15 @@ test("only a successful fresh matrix can save a main-branch cache", () => {
 });
 
 test.each([
-  ["success", "success", "success", "success", true],
-  ["failure", "skipped", "skipped", "skipped", false],
-  ["success", "success", "failure", "success", false],
-  ["success", "success", "success", "skipped", false],
+  ["success", "success", "skipped", "success", false, true],
+  ["success", "success", "success", "success", true, true],
+  ["success", "success", "skipped", "success", true, false],
+  ["failure", "skipped", "skipped", "skipped", false, false],
+  ["success", "success", "failure", "success", true, false],
+  ["success", "success", "skipped", "skipped", false, false],
 ] as const)(
-  "fresh native payload requires successful preparation and proofs (%s, %s, %s, %s)",
-  (prepare, unix, windows, musl, passes) => {
+  "fresh native payload requires successful preparation and proofs (%s, %s, %s, %s, legacy %s)",
+  (prepare, unix, windows, musl, legacy, passes) => {
     const guard = native.jobs["bundle"]!.steps![0]!.run!;
     const checked = spawnSync(bashCommand(), ["-c", guard], {
       encoding: "utf8",
@@ -178,6 +183,7 @@ test.each([
         ...process.env,
         PREPARE_RESULT: prepare,
         UNIX_RESULT: unix,
+        EXPECTED_WINDOWS: legacy ? "success" : "skipped",
         WINDOWS_RESULT: windows,
         MUSL_RESULT: musl,
       },

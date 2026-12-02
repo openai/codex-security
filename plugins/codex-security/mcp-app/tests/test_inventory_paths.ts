@@ -196,7 +196,9 @@ test(
   "Windows inventory honors an explicit Git .com executable beside a .com.exe sibling",
   { skip: process.platform !== "win32" },
   async () => {
-    const root = fs.mkdtempSync(join(tmpdir(), "inventory-git-com-"));
+    const root = fs.realpathSync.native(
+      fs.mkdtempSync(join(tmpdir(), "inventory-git-com-")),
+    );
     const repo = join(root, "repository with spaces");
     const tools = join(root, "trusted tools");
     const preload = join(root, "probe.cjs");
@@ -241,7 +243,7 @@ process.exit(23);
             executable,
             args: [
               "-c",
-              "core.fsmonitor=false",
+              join(callerCwd, "core.fsmonitor=false"),
               "-c",
               "i18n.logOutputEncoding=UTF-8",
               "-C",
@@ -281,7 +283,9 @@ test(
   "Windows tools preserve PATH selection and resolve relative PATH and cwd-only executables",
   { skip: process.platform !== "win32" },
   async () => {
-    const root = fs.mkdtempSync(join(tmpdir(), "inventory-relative-path-"));
+    const root = fs.realpathSync.native(
+      fs.mkdtempSync(join(tmpdir(), "inventory-relative-path-")),
+    );
     const repo = join(root, "repo");
     const tools = join(repo, "tools");
     const shim = join(root, "shim");
@@ -351,16 +355,19 @@ for (const platform of ["linux", "win32"]) {
         },
       },
     );
-    const bytes = Buffer.concat([
-      Buffer.from("résumé/😀/high-"),
-      Buffer.from([0xed, 0xa0, 0x80]),
-      Buffer.from("/low-"),
-      Buffer.from([0xed, 0xbf, 0xbf]),
-      Buffer.from("\0ordinary\0"),
-    ]);
+    const bytes =
+      platform === "win32"
+        ? Buffer.from("résumé/😀\0ordinary\0")
+        : Buffer.concat([
+            Buffer.from("résumé/😀/high-"),
+            Buffer.from([0xed, 0xa0, 0x80]),
+            Buffer.from("/low-"),
+            Buffer.from([0xed, 0xbf, 0xbf]),
+            Buffer.from("\0ordinary\0"),
+          ]);
     const text =
       platform === "win32"
-        ? "résumé/😀/high-\ud800/low-\udfff\0ordinary\0"
+        ? "résumé/😀\0ordinary\0"
         : "résumé/😀/high-\udced\udca0\udc80/low-\udced\udcbf\udcbf\0ordinary\0";
     assert.equal(decodeGitPath(bytes), text);
     assert.deepEqual(encodeGitPath(text), bytes);

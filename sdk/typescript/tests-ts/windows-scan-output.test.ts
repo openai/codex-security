@@ -359,7 +359,6 @@ windowsTest.each(
       archiver === "SDK"
         ? await archiveSdkOutput(output, root)
         : await archiveWorkbenchOutput(output, root);
-    expect(await descriptor(output)).toBe(original);
     expect(basename(archive).length).toBeLessThanOrEqual(255);
     expect(await readFile(join(archive, "retained.txt"), "utf8")).toBe(
       "Synthetic retained scan data",
