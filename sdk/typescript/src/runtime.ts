@@ -2678,6 +2678,11 @@ async function windowsOutputBinding() {
       writableLeaf?: boolean,
       retainedDirectory?: string,
     ): number;
+    validateWindowsOutputPathDetails?(
+      path: Buffer,
+      writableLeaf?: boolean,
+      retainedDirectory?: string,
+    ): { error: number; rejectedPath?: Buffer; reason?: string };
   };
 }
 
@@ -2687,15 +2692,27 @@ export async function requireWindowsOutputPath(
   retainedDirectory?: string,
 ): Promise<void> {
   const native = await windowsOutputBinding();
-  const error = native.validateWindowsOutputPath(
-    Buffer.from(win32.toNamespacedPath(path), "utf16le"),
+  const nativePath = Buffer.from(win32.toNamespacedPath(path), "utf16le");
+  const details = native.validateWindowsOutputPathDetails?.(
+    nativePath,
     writableLeaf,
     retainedDirectory,
   );
-  if (error !== 0)
-    throw new OutputDirectoryError(
-      `Scan output directory or its parent could not be trusted (Windows error ${error}): ${path}`,
+  const error =
+    details?.error ??
+    native.validateWindowsOutputPath(
+      nativePath,
+      writableLeaf,
+      retainedDirectory,
     );
+  if (error === 0) return;
+  const reason = details?.reason ? `. ${details.reason}` : "";
+  const rejected = details?.rejectedPath?.toString("utf16le");
+  const suffix =
+    rejected === undefined ? "" : `. Rejected directory: ${rejected}`;
+  throw new OutputDirectoryError(
+    `Scan output directory or its parent could not be trusted (Windows error ${error}): ${path}${reason}${suffix}`,
+  );
 }
 
 export async function createWindowsOutputDirectory(

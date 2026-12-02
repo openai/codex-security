@@ -9,7 +9,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, win32 } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "bun:test";
 import { runComponentScans } from "../src/component-scan.js";
@@ -485,8 +485,11 @@ windowsTest(
       failed: 0,
     });
     expect(await descriptor(paths.output)).toBe(before);
-    await icacls(join(paths.output, "artifacts"), "/grant", "*S-1-1-0:(DE)");
-    await expect(runMultiscan(configured)).rejects.toThrow();
+    const retained = join(await realpath(paths.output), "artifacts");
+    await icacls(retained, "/grant", "*S-1-1-0:(DE)");
+    await expect(runMultiscan(configured)).rejects.toThrow(
+      `Retained directory can be deleted. Rejected directory: ${win32.toNamespacedPath(retained)}`,
+    );
   },
 );
 
@@ -512,9 +515,16 @@ windowsTest(
     expect(await descriptor(output)).toContain("D:P");
 
     await icacls(root, "/grant", "*S-1-1-0:(DC)");
-    await expect(runtime.prepareOutputDir(output, "fixture")).rejects.toThrow();
+    const parent = win32.toNamespacedPath(await realpath(root));
+    const rejected = new RegExp(
+      `replacing its children.*Rejected directory: ${RegExp.escape(parent)}$`,
+    );
     const fresh = join(root, "fresh");
-    await expect(runtime.prepareOutputDir(fresh, "fixture")).rejects.toThrow();
+    for (const path of [output, fresh]) {
+      await expect(runtime.prepareOutputDir(path, "fixture")).rejects.toThrow(
+        rejected,
+      );
+    }
     await expect(lstat(fresh)).rejects.toMatchObject({ code: "ENOENT" });
   },
 );
