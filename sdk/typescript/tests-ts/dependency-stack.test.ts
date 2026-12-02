@@ -4,6 +4,7 @@ import {
   cp,
   mkdir,
   readFile,
+  realpath,
   rename,
   symlink,
   writeFile,
@@ -680,12 +681,27 @@ for (const [version, affected] of [
   );
 }
 
-test("the stack process gets a private Codex home and can write only its workspace", async () => {
+test.each(["nested", "sibling", "symlink"] as const)(
+  "the stack process protects credential homes with a %s state directory",
+  checkStackProcess,
+);
+
+async function checkStackProcess(layout: "nested" | "sibling" | "symlink") {
   await using dir = await scopedTemporaryDirectory("stack-process-");
   const home = join(dir.path, "user");
   const work = join(dir.path, "work");
   const target = join(dir.path, "target");
-  await Promise.all([home, work, target].map((path) => mkdir(path)));
+  const state = join(dir.path, "state");
+  await Promise.all([home, work, target, state].map((path) => mkdir(path)));
+  let stateDirectory = layout === "nested" ? undefined : state;
+  if (layout === "symlink") {
+    stateDirectory = join(home, "linked-state");
+    await symlink(
+      state,
+      stateDirectory,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+  }
   git(target, "init", "--quiet");
   await writeFile(
     join(home, "config.toml"),
@@ -705,7 +721,7 @@ test("the stack process gets a private Codex home and can write only its workspa
     const fs = require("node:fs"), path = require("node:path");
     const home = process.env.CODEX_HOME, cfg = path.join(home, "config.toml");
     const result = {
-      home, inherited: fs.existsSync(cfg) && fs.readFileSync(cfg, "utf8").includes("mcp_servers.ambient"),
+      home, realHome: fs.realpathSync(home), inherited: fs.existsSync(cfg) && fs.readFileSync(cfg, "utf8").includes("mcp_servers.ambient"),
       policy: process.argv.find(a => a.startsWith("permissions.dependency_investigation=")),
     };
     console.log(JSON.stringify({type:"item.completed",item:{id:"r",type:"agent_message",text:JSON.stringify(result)}}));
@@ -725,6 +741,7 @@ test("the stack process gets a private Codex home and can write only its workspa
     {
       PATH: process.env["PATH"],
       CODEX_HOME: home,
+      ...(stateDirectory && { CODEX_SECURITY_STATE_DIR: stateDirectory }),
       SAMPLE_PROVIDER_TOKEN: "test",
     },
   );
@@ -732,20 +749,23 @@ test("the stack process gets a private Codex home and can write only its workspa
   const observed = JSON.parse(stdout.text());
   expect(observed.home).not.toBe(home);
   expect(observed.inherited).toBe(false);
-  expect(parseToml(observed.policy)).toMatchObject({
+  expect(parseToml(observed.policy)).toEqual({
     permissions: {
       dependency_investigation: {
         network: { enabled: false },
         filesystem: {
           ":root": "read",
           [work]: { ".": "write" },
-          [home]: { ".": "deny" },
-          [observed.home]: { ".": "deny" },
+          [await realpath(home)]: { ".": "deny" },
+          ...(layout !== "nested" && {
+            [join(await realpath(state), "codex-home")]: { ".": "deny" },
+          }),
+          [observed.realHome]: { ".": "deny" },
         },
       },
     },
   });
-});
+}
 
 test("the gated check preserves configured caller scope through review and two corrections of the challenged path", () =>
   reviewedStackCheck(
