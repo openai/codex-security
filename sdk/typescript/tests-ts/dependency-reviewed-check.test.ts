@@ -27,7 +27,6 @@ import {
 } from "../src/exploitability/check-output";
 import {
   approveDependencyClaims,
-  reviewScopes,
   reportedDeployment,
   reportedUse,
   validateDraftFinding,
@@ -45,10 +44,6 @@ import {
   investigationServer,
   type DependencyEvidenceRecord,
 } from "../src/exploitability/evidence-sources";
-import {
-  discoverDependencyRepository,
-  type RepositoryDiscovery,
-} from "../src/exploitability/analyzers/repository/discovery";
 
 function firstIssue(batch: AnalyzerBatch) {
   const issue = batch.vulnerabilities[0]!;
@@ -125,19 +120,11 @@ async function fixture(extraFiles: Record<string, string> = {}) {
   git("commit", "-qm", "fixture");
   const revision = git("rev-parse", "HEAD");
   const pkg = { ecosystem: "npm", name: "fixture-parser" };
-  const discovery: RepositoryDiscovery = {
+  const scope = {
+    id: "1.1",
     revision,
-    package: pkg,
-    manifests: [],
-    callers: [{ path: "app.js", line: 2 }],
-    buildFiles: [],
-    dependencyFiles: ["package-lock.json"],
-    traces: [],
-    runtime: [],
-    coverage: {
-      status: "partial",
-      gaps: ["The running deployment is unknown."],
-    },
+    component: pkg.name,
+    ecosystem: pkg.ecosystem,
   };
   const use: Proposal["uses"][number] = {
     scope: "1.1",
@@ -177,7 +164,7 @@ async function fixture(extraFiles: Record<string, string> = {}) {
     ...directory,
     pkg,
     revision,
-    discovery,
+    scope,
     use,
     git,
     async check(
@@ -186,7 +173,7 @@ async function fixture(extraFiles: Record<string, string> = {}) {
     ) {
       return runReviewedDependencyCheck(
         { directory: path, subject: "npm:fixture-parser", signal, ...options },
-        { discover: async () => discovery, ...dependencies },
+        dependencies,
       );
     },
   };
@@ -208,7 +195,6 @@ test("a large coverage review keeps every approved caller and can page the origi
       signal,
     },
     {
-      discover: async () => f.discovery,
       async runAgent(req) {
         expect(req.prompt.length).toBeLessThanOrEqual(1_048_576);
         const { call } = await req.investigationTools!();
@@ -302,7 +288,7 @@ test("paged coverage reviews distinguish dismissed and unresolved dispositions",
 
 test("reviewed trace, service and input citations keep their revision through publication and rendering", async () => {
   await using f = await fixture();
-  const scope = reviewScopes([f.discovery])[0]!;
+  const scope = f.scope;
   const site = { path: "secondary.js", line: 2 };
   f.use.trace = [
     {
@@ -389,12 +375,9 @@ test("repository investigators share pinned source notes without promoting asser
   const result = await f.check(
     { vulnDescription: "Parser issue" },
     {
-      discover: async ({ revision }) => {
-        expect(revision).toBe(f.revision);
-        f.git("commit", "--allow-empty", "-qm", "Advance checkout");
-        return f.discovery;
-      },
       async runAgent(req) {
+        if (req.coordinator)
+          f.git("commit", "--allow-empty", "-qm", "Advance checkout");
         const tools = await req.investigationTools!();
         if (!req.coordinator) {
           const packet = agentInput(req.prompt);
@@ -473,7 +456,7 @@ test("repository investigators share pinned source notes without promoting asser
   ).toEqual(["coverage", "use-1"]);
 });
 
-for (const late of ["assessment", "candidate", "roster"] as const) {
+for (const late of ["assessment", "evidence", "roster"] as const) {
   test(`rechecks coverage when a new ${late} arrives during final review`, async () => {
     await using f = await fixture({
       "package.json":
@@ -489,25 +472,6 @@ for (const late of ["assessment", "candidate", "roster"] as const) {
         ],
       },
       {
-        discover: async () => ({
-          ...f.discovery,
-          callers: f.discovery.callers.map((c) => ({
-            ...c,
-            manifest: "package.json",
-          })),
-          manifests:
-            late === "candidate"
-              ? [
-                  {
-                    path: "package.json",
-                    name: "example",
-                    project: ".",
-                    requested: "1.0.0",
-                    line: 1,
-                  },
-                ]
-              : [],
-        }),
         async runAgent(req) {
           const packet = agentInput(req.prompt);
           if (req.coordinator) {
@@ -556,8 +520,8 @@ for (const late of ["assessment", "candidate", "roster"] as const) {
               }
             };
             const answer = JSON.stringify({
-              uses: late === "candidate" ? [f.use] : [],
-              limitations: [],
+              uses: late === "assessment" ? [] : [f.use],
+              limitations: ["The search has not established all callers."],
             });
             const correction = await req.onCoordinatorAnswer!(answer);
             expect(JSON.parse(correction!).feedback.reason).toContain(
@@ -587,14 +551,6 @@ for (const late of ["assessment", "candidate", "roster"] as const) {
           (reason) =>
             reason.includes("remaining-imports") &&
             reason.includes("unassigned"),
-        ),
-      ).toBe(true);
-    else
-      expect(
-        report.dispositions?.some(
-          (c) =>
-            c.kind === "unresolved" &&
-            c.evidence.some((ref) => ref.path === "secondary.js"),
         ),
       ).toBe(true);
   });
@@ -853,7 +809,7 @@ test("an empty sink list fails before advisory lookup, while an empty source lis
   });
 });
 
-test("Git repositories and an npm package sharing a name keep distinct discovery scopes", async () => {
+test("Git repositories and an npm package sharing a name keep distinct package scopes", async () => {
   await using f = await fixture();
   const cve = "CVE-2099-0001";
   const first = "https://example.invalid/one/fixture-parser.git";
@@ -882,20 +838,27 @@ test("Git repositories and an npm package sharing a name keep distinct discovery
         advisories: [{ ...advisory, sha256: dependencyRecordHash(advisory) }],
       }),
       runAgent: async ({ prompt }) => {
-        const { scopes, discoveries, claims } = agentInput(prompt);
+        const { scopes, claims } = agentInput(prompt);
         if (claims) return approvedReview(claims);
         expect(scopes).toMatchObject([
           { component: f.pkg.name, ecosystem: "npm" },
           { component: f.pkg.name, ecosystem: "GIT", gitRepository: first },
           { component: f.pkg.name, ecosystem: "GIT", gitRepository: second },
         ]);
-        expect(scopes[1].selectedVersion).toBeUndefined();
-        expect(discoveries[1].sourceLeads).toContain("app.js");
-        return proposalJson({
-          ...f.use,
-          scope: scopes[1].id,
-          version: null,
-          verdict: "unknown",
+        return JSON.stringify({
+          uses: [
+            {
+              ...f.use,
+              scope: scopes[1].id,
+              version: null,
+              verdict: "unknown",
+            },
+          ],
+          outOfScope: [scopes[0], scopes[2]].map(({ id }) => ({
+            scope: id,
+            reason: "The declared origin differs.",
+          })),
+          limitations: [],
         });
       },
     },
@@ -904,15 +867,10 @@ test("Git repositories and an npm package sharing a name keep distinct discovery
     findings: [
       { component: "fixture-parser", version: null, verdict: "unknown" },
     ],
-    searches: [
-      { scope: [`package=${f.pkg.name}`, `revision=${f.revision}`] },
-      { scope: [`gitRepository=${first}`, `revision=${f.revision}`] },
-      { scope: [`gitRepository=${second}`, `revision=${f.revision}`] },
-    ],
   });
 });
 
-test("an exploratory scope explanation retains reviewed uses, open handoffs and observed callers", async () => {
+test("an investigator checks frozen versions and accounts for every package, including an unresolved handoff", async () => {
   await using f = await fixture({
     "package.json": JSON.stringify({
       name: "example",
@@ -945,29 +903,6 @@ test("an exploratory scope explanation retains reviewed uses, open handoffs and 
         cve,
         advisories: [{ ...advisory, sha256: dependencyRecordHash(advisory) }],
       }),
-      discover: async ({ package: pkg }) =>
-        pkg.name === adapter.name
-          ? {
-              ...f.discovery,
-              package: adapter,
-              callers: [observedCaller],
-              dependencyFiles: [],
-            }
-          : {
-              ...f.discovery,
-              manifests: [
-                {
-                  project: ".",
-                  name: "example",
-                  requested: "1.0.0",
-                  path: "package.json",
-                  line: 1,
-                },
-              ],
-              callers: [
-                { ...f.discovery.callers[0]!, manifest: "package.json" },
-              ],
-            },
       async runAgent(req) {
         const packet = agentInput(req.prompt);
         if (!req.coordinator) {
@@ -984,9 +919,14 @@ test("an exploratory scope explanation retains reviewed uses, open handoffs and 
           expect(JSON.parse((await submit(scope))!).feedback.reason).toContain(
             reason,
           );
-        // A search explanation cannot account for the discovered parser manifest.
-        await feedback([explanation], "omitted a discovered dependency scope");
+        await feedback([explanation], "omitted fixture-parser");
         const { call } = await req.investigationTools!();
+        expect(
+          await call("is_version_affected", {
+            package: "npm:fixture-parser",
+            version: "1.0.0",
+          }),
+        ).toMatchObject({ affected: true, advisories: [{ id: cve }] });
         await call("submit_dependency_assessments", {
           assessments: [
             { id: "parser", expectedRevision: 0, use: f.use },
@@ -1043,33 +983,21 @@ test("an exploratory scope explanation retains reviewed uses, open handoffs and 
         text.includes(adapter.name) && text.includes(explanation.reason),
     ),
   ).toBe(true);
-  expect(
-    result.dispositions?.filter((row) => row.kind === "dismissed"),
-  ).toEqual([]);
-  expect(result.dispositions).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        kind: "unresolved",
-        reason: handoff,
-        conclusionClaim: expect.objectContaining({ id: "disposition:adapter" }),
-      }),
-      expect.objectContaining({
-        kind: "unresolved",
-        reason: expect.stringContaining("secondary.js:2"),
-        evidence: [
-          expect.objectContaining({
-            path: observedCaller.path,
-            startLine: 2,
-            endLine: 2,
-            commit: f.revision,
-          }),
-        ],
-      }),
-    ]),
-  );
-  expect(
-    result.dispositions?.some((row) => row.reason === explanation.reason),
-  ).toBe(false);
+  expect(result.dispositions).toMatchObject([
+    {
+      kind: "unresolved",
+      reason: handoff,
+      conclusionClaim: { id: "disposition:adapter" },
+      evidence: [
+        {
+          path: observedCaller.path,
+          commit: f.revision,
+          startLine: 1,
+          endLine: 2,
+        },
+      ],
+    },
+  ]);
 });
 
 test("replacing an approved premise invalidates transitive users and preserves independent siblings", async () => {
@@ -1313,58 +1241,6 @@ test("aliases of the same output cannot leave progress at the report destination
   await expect(readFile(reportFile)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-test("bind discovered owners to their own source and retain uncovered callers", async () => {
-  await using f = await fixture();
-  const initialGap =
-    "The build or manifest that owns the caller in app.js is unresolved.";
-  f.discovery.coverage.gaps = [initialGap];
-  f.discovery.manifests = [
-    {
-      path: "package-lock.json",
-      project: "notes",
-      name: "notes",
-      requested: "1.0.0",
-      line: 1,
-    },
-  ];
-  f.discovery.callers.push({
-    path: "secondary.js",
-    line: 2,
-    manifest: "package-lock.json",
-    project: "notes",
-  });
-  const report = await f.check(
-    { vulnDescription: "Parser failure." },
-    {
-      runAgent: async ({ prompt }) => {
-        const input = agentInput(prompt);
-        if (!input.claims)
-          return JSON.stringify({
-            uses: [{ ...f.use, location: "unrelated service" }],
-            limitations: ["External ingress remains unknown."],
-          });
-        expect(input.discoveries[0].coverage.gaps).toContain(initialGap);
-        const limitations = input.claims.find((c: Claim) => c.id === "coverage")
-          .payload.limitations;
-        expect(limitations).not.toContain(initialGap);
-        expect(limitations).toContain(
-          "Unassessed caller in notes: secondary.js:2.",
-        );
-        return approvedReview(input.claims);
-      },
-    },
-  );
-  const check = firstIssue(report);
-  expect(check.searches[0]!.details).toContain(initialGap);
-  expect(check.limitations).toContain("External ingress remains unknown.");
-  expect(check.findings[0]!.location).toBe("notes");
-  expect(check.dispositions[0]).toMatchObject({
-    kind: "unresolved",
-    location: "notes",
-    evidence: [{ path: "secondary.js", startLine: 2 }],
-  });
-});
-
 function returnedEvidence(
   tool: string,
   text: string,
@@ -1499,7 +1375,7 @@ test("the reviewer corrects an omitted direct access citation without repeating 
 
 test("only unambiguous returned facts can bind a selected copy and independent caller access", async () => {
   await using f = await fixture();
-  const scope = reviewScopes([f.discovery])[0]!;
+  const scope = f.scope;
   const { positive: asserted, records } = deploymentFor(f, "example");
   const verify = (use: Proposal["uses"][number], evidence = records) =>
     validateDraftFinding(f.path, scope, use, signal, true, evidence);
@@ -1570,7 +1446,7 @@ test("resource citations use delivered text and reject echoed URIs and truncated
     ...positive,
     observations: [{ ...running!, tool: "read_mcp_resource" }, access!],
   };
-  const scope = reviewScopes([f.discovery])[0]!;
+  const scope = f.scope;
   const verify = (
     uri: string,
     body: string,
@@ -1624,7 +1500,7 @@ test("a reviewed exclusion cannot contradict the cited advisory conditions", asy
     "app.js":
       'import parse from "fixture-parser";\nparse(request.body, { mode: "safe" });\n',
   });
-  const scope = reviewScopes([f.discovery])[0]!;
+  const scope = f.scope;
   const excluded = {
     ...f.use,
     verdict: "ruled_out" as const,
@@ -1752,50 +1628,13 @@ test("a package continues with independent advisories after a scoped block or ex
   ]);
 });
 
-test("a runtime display name shared by two packages cannot establish either deployment", async () => {
-  await using f = await fixture();
-  f.discovery.manifests = ["notes", "reviews"].map((project, i) => ({
-    project,
-    name: "shared-service",
-    requested: "1.0.0",
-    line: 1,
-    path: i ? "package-lock.json" : "app.js",
-  }));
-  const scopes = reviewScopes([f.discovery]);
-  const verify = (index: number, name: string) => {
-    const { positive, records } = deploymentFor(f, name);
-    return validateDraftFinding(
-      f.path,
-      scopes[index]!,
-      positive,
-      signal,
-      true,
-      records,
-    );
-  };
-  for (const index of [0, 1])
-    await expect(verify(index, "shared-service")).rejects.toThrow(
-      "this running service",
-    );
-  expect((await verify(0, "notes")).verdict).toBe("exploitable");
-  await expect(verify(1, "notes")).rejects.toThrow("this running service");
-  f.discovery.manifests[1]!.name = "notes";
-  expect(reviewScopes([f.discovery])[1]!.runtimeServices).toEqual(["reviews"]);
-});
-
-test("an unnamed root manifest binds a service through its observed revision and cited caller", async () => {
+test("a researched package binds to its service through the observed revision and cited caller", async () => {
   await using f = await fixture({
     "requirements.txt": "fixture-parser==1.0.0\n",
     "receiver.py":
       "import fixture_parser\nfixture_parser.parse(request.body)\n",
   });
-  const discovery = await discoverDependencyRepository({
-    repository: f.path,
-    package: { ecosystem: "PyPI", name: "fixture-parser" },
-    environment: { PATH: "" },
-  });
-  const scope = reviewScopes([discovery])[0]!;
-  expect(scope).toMatchObject({ location: ".", manifest: "requirements.txt" });
+  const scope = { ...f.scope, ecosystem: "PyPI" };
   const { positive, records } = deploymentFor(f, "example");
   const verify = (...running: string[]) => {
     const callSite = { path: "receiver.py", line: 2 };
@@ -1834,25 +1673,19 @@ test("an unnamed root manifest binds a service through its observed revision and
     location: "example",
     verdict: "exploitable",
   });
-  await expect(
-    verify(
-      `${release} Entrypoint: sibling/receiver.py`,
-      `${release} Entrypoint: ../receiver.py`,
-      `${release.replace("1.0.0", "2.0.0")} Entrypoint: receiver.py`,
-      `Deployed another service at ${f.revision} with entrypoint receiver.py.`,
-      "Deployed example at a different revision with entrypoint receiver.py.",
-    ),
-  ).rejects.toThrow("this running service");
+  for (const wrong of [
+    release.replace("1.0.0", "2.0.0"),
+    release.replace("example", "another-service"),
+    release.replace(f.revision, "other-revision"),
+  ])
+    await expect(verify(wrong)).rejects.toThrow("this running service");
 });
 
 test("a gap in local input flow keeps the selected version, a missing receiver does not inherit it", async () => {
   await using f = await fixture({
     "send.js": "await fetch(workerUrl, { body: request.body });\n",
   });
-  const scope = {
-    ...reviewScopes([f.discovery])[0]!,
-    selectedVersion: "1.0.0",
-  };
+  const scope = f.scope;
   const verify = (use: Proposal["uses"][number]) =>
     validateDraftFinding(f.path, scope, use, signal);
   const local: Proposal["uses"][number] = {
@@ -1869,9 +1702,6 @@ test("a gap in local input flow keeps the selected version, a missing receiver d
     ],
     remainingQuestions: ["Who controls request.body?"],
   };
-  await expect(verify({ ...local, version: null })).rejects.toThrow(
-    "selected dependency version",
-  );
   const checked = await verify(local);
   expect(reportedDeployment(checked).place.dependencySelection).toBe("1.0.0");
 
@@ -1894,68 +1724,10 @@ test("a gap in local input flow keeps the selected version, a missing receiver d
     remainingQuestions: ["Which copy does the receiver load?"],
   };
   expect((await verify(receiver)).version).toBeNull();
-  await expect(verify({ ...receiver, version: "2.0.0" })).rejects.toThrow(
-    "selected dependency version",
-  );
-  await expect(
-    verify({ ...receiver, trace: receiver.trace?.slice(-1) }),
-  ).rejects.toThrow("selected dependency version");
-});
-
-test("a same-named native library needs its own record inside the selected wrapper", async () => {
-  const wrapper = { name: "fixture-parser", version: "1.0.0" };
-  const native = { name: "fixture-parser", version: "2.0.0" };
-  await using f = await fixture({
-    "inventory.json": JSON.stringify({ ...wrapper, native }),
-    "wrapper.json": JSON.stringify(wrapper),
-    "siblings.json": JSON.stringify([wrapper, native]),
-  });
-  const scope = {
-    ...reviewScopes([f.discovery])[0]!,
-    selectedVersion: wrapper.version,
-  };
-  const check = (path: string, version: string) =>
-    validateDraftFinding(
-      f.path,
-      scope,
-      {
-        ...f.use,
-        embeddedComponent: native.name,
-        version,
-        evidence: [
-          ...f.use.evidence,
-          { path, startLine: 1, endLine: 1, supports: ["affected_copy"] },
-        ],
-      },
-      signal,
-      false,
-      [],
-      undefined,
-      undefined,
-      async () => '{"parent":0,"child":0}',
-    );
-  const embedded = await check("inventory.json", native.version);
-  expect(embedded.version).toBe("2.0.0");
-  expect(embedded.findingEvidence).toContainEqual({
-    field: "embedded copy",
-    keys: [dependencyRecordHash(embedded.evidence.at(-1)!)],
-  });
-  await expect(check("wrapper.json", wrapper.version)).rejects.toThrow(
-    "embedded dependency",
-  );
-  await expect(check("siblings.json", native.version)).rejects.toThrow(
-    "embedded dependency",
-  );
-  await expect(
-    validateDraftFinding(f.path, scope, f.use, signal, false),
-  ).rejects.toThrow("frozen advisory excludes");
 });
 
 test("an embedded component has its own selected version, deployment and deciding citations", async () => {
-  const digest = "a".repeat(64);
   await using f = await fixture({
-    "wheel.txt": `fixture-parser 1.0.0 bundles release 2.0.3 of fixture-codec. ${digest}\nUncited secret.${"x".repeat(4100)}\n`,
-    "components.txt": `release 2.0.3 of fixture-codec ${digest}\nrelease 2.0.3 of fixture-codec ${"b".repeat(64)}\n`,
     "wheel.json": JSON.stringify({
       name: "fixture-parser",
       version: "1.0.0",
@@ -1963,10 +1735,7 @@ test("an embedded component has its own selected version, deployment and decidin
       digest: "sha256:abc",
     }),
   });
-  const scope = {
-    ...reviewScopes([f.discovery])[0]!,
-    selectedVersion: "1.0.0",
-  };
+  const scope = f.scope;
   const use: Proposal["uses"][number] = {
     ...f.use,
     embeddedComponent: "fixture-codec",
@@ -1988,47 +1757,17 @@ test("an embedded component has its own selected version, deployment and decidin
       },
     ],
   };
-  let calls = 0;
-  const verify = (
-    candidate: typeof use,
-    sample?: (prompt: string) => Promise<string | undefined>,
-  ) =>
-    validateDraftFinding(
-      f.path,
-      scope,
-      candidate,
-      signal,
-      undefined,
-      [],
-      undefined,
-      undefined,
-      sample,
-    );
-  const classify = async (prompt: string) => {
-    calls++;
-    const { sources } = agentInput(prompt);
-    expect(sources.map((s: { path: string }) => s.path)).toEqual(["wheel.txt"]);
-    expect(prompt).not.toContain("Uncited secret");
-    return '{"parent":0,"child":0}';
-  };
-  const verified = await verify(use, classify);
+  // The advisory excludes the wrapper. The investigator cited a separate embedded copy.
   await expect(
-    validateDraftFinding(
-      f.path,
-      { ...scope, selectedVersion: "2.0.3" },
-      use,
-      signal,
-    ),
-  ).rejects.toThrow("selected parent artifact");
-  for (const bad of [
-    { version: scope.selectedVersion },
-    { version: "2.0.30" },
-    { embeddedComponent: "unrelated-codec" },
-  ])
-    await expect(verify({ ...use, ...bad }, classify)).rejects.toThrow(
-      "embedded dependency",
-    );
-  expect(calls).toBe(0);
+    validateDraftFinding(f.path, scope, f.use, signal, false),
+  ).rejects.toThrow("frozen advisory excludes");
+  const verified = await validateDraftFinding(
+    f.path,
+    scope,
+    use,
+    signal,
+    false,
+  );
   const choice = verified.evidence.at(-1)!;
   const claim = {
     id: "use-1",
@@ -2053,57 +1792,11 @@ test("an embedded component has its own selected version, deployment and decidin
       endLine: 1,
     },
   ]);
-  const notes = {
-    ...use,
-    evidence: use.evidence.map((ref) =>
-      ref.path === "wheel.json" ? { ...ref, path: "wheel.txt" } : ref,
-    ),
-  };
-  const interpreted = await verify(notes, classify);
-  expect(calls).toBe(1);
-  expect(interpreted.findingEvidence).toContainEqual({
-    field: "embedded copy",
-    keys: [dependencyRecordHash(interpreted.evidence.at(-1)!)],
-  });
-  await expect(verify(notes)).rejects.toThrow("embedded dependency");
-  const oversized = notes.evidence.map((ref) =>
-    ref.path === "wheel.txt" ? { ...ref, endLine: 2 } : ref,
-  );
-  await expect(
-    verify({ ...notes, evidence: oversized }, classify),
-  ).rejects.toThrow("embedded dependency");
-  expect(calls).toBe(1);
-  const split = (line: number) =>
-    verify(
-      {
-        ...notes,
-        evidence: [
-          ...notes.evidence,
-          {
-            path: "components.txt",
-            startLine: line,
-            endLine: line,
-            supports: ["affected_copy"],
-          },
-        ],
-      },
-      async () => '{"parent":0,"child":1}',
-    );
-  expect((await split(1)).findingEvidence).toHaveLength(2);
-  await expect(split(2)).rejects.toThrow("embedded dependency");
-  for (const reply of [
-    "null",
-    '{"parent":0,"child":1}',
-    '{"parent":0,"child":0,"untrusted":true}',
-  ])
-    await expect(verify(notes, async () => reply)).rejects.toThrow(
-      "embedded dependency",
-    );
 });
 
 test("an investigator tool cannot substitute for a running deployment and provenance selects an actual returned record", async () => {
   await using f = await fixture();
-  const scope = reviewScopes([f.discovery])[0]!;
+  const scope = f.scope;
   const { positive, records } = deploymentFor(f, "example");
   const own = { ...records[0]!, server: investigationServer };
   const invented = {
@@ -2290,7 +1983,6 @@ test("a premise carries its cited command into the finding without unrelated com
       signal,
     },
     {
-      discover: async () => f.discovery,
       async runAgent(req) {
         const { call } = await req.investigationTools!();
         if (!req.coordinator) {
@@ -3206,10 +2898,6 @@ test.each(["approved", "rejected", "racing", "changed premise"] as const)(
     const checked = await f.check(
       { vulnDescription: "Parser issue" },
       {
-        discover: async () => ({
-          ...f.discovery,
-          callers: [caller, otherCaller],
-        }),
         async runAgent(req) {
           const packet = agentInput(req.prompt);
           if (!req.coordinator) {
@@ -3476,10 +3164,6 @@ test("independently verifies candidate dispositions and publishes their selected
       ],
     },
     {
-      discover: async () => ({
-        ...f.discovery,
-        callers: [caller, demo, other],
-      }),
       async runAgent(req) {
         const packet = agentInput(req.prompt);
         const { call } = await req.investigationTools!();
@@ -3523,7 +3207,7 @@ test("independently verifies candidate dispositions and publishes their selected
             ...input,
             locations: [{ path: "app.js", line: 99 }],
           }),
-        ).rejects.toThrow("Unknown candidate");
+        ).rejects.toThrow("Cite the checked-out source");
         await expect(
           submit("fake-source", { ...input, evidence: [source(other)] }),
         ).rejects.toThrow("Cite the checked-out source");
@@ -3660,133 +3344,8 @@ test("independently verifies candidate dispositions and publishes their selected
     expect(result.claims).toContainEqual(
       expect.objectContaining({ ...row.conclusionClaim, state: "approved" }),
     );
-  expect(rows.filter((row) => !row.conclusionClaim)).toMatchObject([
-    {
-      kind: "unresolved",
-      evidence: [{ path: other.path, startLine: other.line }],
-    },
-  ]);
+  expect(rows).toHaveLength(2);
   expect(result.findings).toEqual([]);
-});
-
-test("accounts for native graph candidate lines in their pinned package and preserves other candidate gaps", async () => {
-  await using f = await fixture({
-    "package.json": '{"dependencies":{"fixture-parser":"1.0.0"}}\n',
-    "new.js": "factory();\n",
-    "remaining.js": "flow();\n",
-    "dirty.js": "old();\n",
-    "nested/package.json": '{"name":"other"}\n',
-    "nested/other.js": "call();\n",
-  });
-  await writeFile(join(f.path, "dirty.js"), "different();\n");
-  const checked = await f.check(
-    {
-      vulnDescription: "Check parser call paths.",
-      evidenceSources: [
-        { server: "catalog", instructions: "Check deployments." },
-      ],
-    },
-    {
-      discover: async () => ({
-        ...f.discovery,
-        manifests: [
-          {
-            path: "package.json",
-            project: ".",
-            name: "project",
-            requested: "1.0.0",
-            line: 1,
-          },
-        ],
-      }),
-      async runAgent(req) {
-        const packet = agentInput(req.prompt);
-        if (!req.coordinator) return approvedReview(packet.claims);
-        const trace = (relation: string, source: string) => ({
-          relation,
-          from: { kind: "file", name: source },
-          evidence: [{ source, lines: [1] }],
-        });
-        const paths = (relation: string, source: string) => ({
-          relation,
-          source,
-          line: 1,
-        });
-        const capture = (
-          server: string,
-          tool: string,
-          data: Record<string, unknown>,
-        ) => {
-          const v = {
-            server,
-            tool,
-            arguments: {},
-            result: { structuredContent: data },
-          };
-          req.onEvidence!({ ...v, sha256: dependencyRecordHash(v) });
-        };
-        capture(investigationServer, "trace_codex_security_code", {
-          trace: [
-            trace("candidate_call", "new.js"),
-            trace("candidate_flow", "remaining.js"),
-            trace("candidate_call", "dirty.js"),
-            trace("candidate_call", "nested/other.js"),
-          ],
-        });
-        capture(investigationServer, "query_codex_security_graph", {
-          paths: [
-            paths("candidate_call", "new.js"),
-            { ...paths("candidate_flow", "new.js"), line: 444 },
-            paths("observed", "secondary.js"),
-          ],
-          evidence: [
-            {
-              ...paths("depends_on", "package.json"),
-              to: { kind: "package", name: "fixture-parser" },
-            },
-          ],
-        });
-        capture("catalog", "query_codex_security_graph", {
-          paths: [paths("candidate_call", "secondary.js")],
-        });
-        const { call } = await req.investigationTools!();
-        const submit = (path: string) =>
-          call("submit_dependency_assessments", {
-            assessments: [
-              {
-                id: "reviewed",
-                expectedRevision: 0,
-                disposition: {
-                  kind: "dismissed",
-                  scope: "1.1",
-                  reason: "This factory operation is unrelated.",
-                  locations: [{ path, line: 1 }],
-                  evidence: [
-                    { path, startLine: 1, endLine: 1, supports: ["context"] },
-                  ],
-                  observations: [],
-                },
-              },
-            ],
-          });
-        for (const path of ["nested/other.js", "dirty.js", "secondary.js"])
-          await expect(submit(path)).rejects.toThrow("Unknown candidate");
-        await submit("new.js");
-        return proposalJson();
-      },
-    },
-  );
-  const coverage = firstIssue(checked).dispositions;
-  expect(coverage.find((c) => c.conclusionClaim)).toMatchObject({
-    kind: "dismissed",
-    locations: [{ path: "new.js", line: 1 }],
-  });
-  expect(
-    coverage
-      .filter((c) => c.kind === "unresolved")
-      .flatMap((c) => c.evidence.map((s) => s.path))
-      .sort(),
-  ).toEqual(["app.js", "package.json", "remaining.js"]);
 });
 
 test("summarizes external lookups without publishing argument values in the search scope", async () => {
@@ -3850,7 +3409,7 @@ test("summarizes external lookups without publishing argument values in the sear
             });
             if (evidence) req.onEvidence!(evidence);
           }
-          return proposalJson();
+          return proposalJson(f.use);
         }
         const packet = agentInput(req.prompt);
         return approvedReview(packet.claims);

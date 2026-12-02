@@ -133,6 +133,28 @@ test("the gated CLI can attach a CVE to an existing capture without a packet", a
       sinks: [sink],
     }),
   ).toMatchObject({ cve });
+  const versionTool = (name: string, args: unknown) =>
+    invoke([name, "--state", state, "--json-stdin"], args);
+  expect(
+    await versionTool("is-version-affected", {
+      sinkId: sink.id,
+      version: "2.0.0",
+    }),
+  ).toMatchObject({ affected: false, ranges: ["<2.0.0"] });
+  expect(
+    await versionTool("compare-versions", {
+      scheme: "pep440",
+      left: "1.0+cpu.9",
+      right: "1.0+cpu.11",
+    }),
+  ).toEqual({ order: -1 });
+  expect(
+    await versionTool("version-in-range", {
+      scheme: "semver",
+      version: "2.0.0-rc.1",
+      range: "<2.0.0",
+    }),
+  ).toEqual({ inRange: true });
   expect(await invoke(["next", "--state", state])).toMatchObject({
     workItem: {
       id: observed.workItemIds[0],
