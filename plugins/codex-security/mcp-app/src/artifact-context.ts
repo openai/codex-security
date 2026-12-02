@@ -13,7 +13,7 @@ export type RunArtifactWorkbench = (
 
 export interface ScanArtifactContextOptions {
   requireRunning?: boolean;
-  bindHostedDraftThread?: boolean;
+  command?: "get-scan" | "prepare-scan-draft";
   requireClaim?: boolean;
   modelThreadId?: string;
   handoffClaimToken?: string;
@@ -36,10 +36,9 @@ export async function createScanArtifactContext(
   }
 
   const result = await runWorkbench(
-    workbenchArgs("get-scan", {
+    workbenchArgs(options.command ?? "get-scan", {
       scanId,
       modelThreadId: options.modelThreadId,
-      bindHostedDraftThread: options.bindHostedDraftThread,
     }),
   );
   const scan = scanRecord(result, scanId);

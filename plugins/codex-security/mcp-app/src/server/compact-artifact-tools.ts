@@ -363,8 +363,7 @@ async function scanContext(
 ): Promise<ArtifactContext> {
   return createScanArtifactContext(input.scanId, options.runWorkbench, {
     requireRunning: access !== "read",
-    bindHostedDraftThread:
-      access === "draft" && input.scanId === process.env.CODEX_SECURITY_SCAN_ID,
+    command: access === "draft" ? "prepare-scan-draft" : "get-scan",
     requireClaim: true,
     modelThreadId: options.threadIdFromExtra(requestContext) ?? "",
     handoffClaimToken:

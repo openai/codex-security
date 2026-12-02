@@ -2730,8 +2730,6 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
         )
     context_claim = getattr(args, "context_claim_token", None)
     model_thread = getattr(args, "model_thread_id", None)
-    if getattr(args, "bind_hosted_draft_thread", False) and model_thread:
-        handoff.bind_hosted_draft_thread(connection, args.scan_id, model_thread, now())
     if context_claim is not None:
         scan = require_scan(connection, args.scan_id)
         handoff.require_tokenless_scan_owner(connection, scan, model_thread)
@@ -3445,6 +3443,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             "recover-scan-results": partial(
                 saved_results.recover_scan_results, _WORKBENCH_DB_CONTEXT
             ),
+            "prepare-scan-draft": partial(handoff.prepare_scan_draft, command_context),
             "write-scan-draft": partial(saved_results.write_scan_draft, _WORKBENCH_DB_CONTEXT),
             "save-scan-artifact": partial(saved_results.save_scan_artifact, _WORKBENCH_DB_CONTEXT),
             "mark-handoff-delivered": partial(handoff.mark_handoff_delivered, command_context),

@@ -202,7 +202,6 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     get_scan = add_command("get-scan", "--scan-id")
     get_scan.add_argument("--model-thread-id")
-    get_scan.add_argument("--bind-hosted-draft-thread", action="store_true")
     get_scan.add_argument("--context-claim-token")
     get_scan.add_argument("--request-id")
     get_scan.add_argument("--action-token")
@@ -374,6 +373,8 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
         "recover-scan-results", help=recovery_help, description=recovery_help
     )
     recover_scan.add_argument("--scan-id", required=True, help="ID of the stopped scan to recover.")
+
+    add_command("prepare-scan-draft", "--scan-id", "--model-thread-id")
 
     write_scan_draft = add_command("write-scan-draft", "--scan-id", "--draft-path")
     write_scan_draft.add_argument("--model-thread-id")

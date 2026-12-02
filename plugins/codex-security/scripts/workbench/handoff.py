@@ -20,31 +20,30 @@ def require_handoff_claim_token(value: str) -> str:
     return f"{RECOVERY_HANDOFF_TOKEN_PREFIX}{normalized}" if recovery_token else normalized
 
 
-def bind_hosted_draft_thread(
-    connection: sqlite3.Connection, scan_id: str, model_thread_id: str, timestamp: str
-) -> None:
-    """Bind the first draft from the registered hosted executor to its Codex thread."""
-    if scan_id != os.environ.get("CODEX_SECURITY_SCAN_ID"):
-        return
-    # Only the dedicated executor can bind its registered scan. A competing
-    # draft must pass the normal owner check against the winner below.
-    with connection:
-        connection.execute(
-            """UPDATE scans SET continuation_thread_id = ?, updated_at = ?
-               WHERE id = ? AND scan_dir = ? AND canceled_at IS NULL
-                 AND json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
-                 AND status = 'running' AND handoff_status = 'delivered'
-                 AND handoff_claim_token IS NULL AND continuation_thread_id IS NULL
-                 AND deep_scan_owner_thread_id IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM workspaces
-                                 WHERE id = scans.workspace_id AND thread_id IS NOT NULL)""",
-            (
-                model_thread_id,
-                timestamp,
-                scan_id,
-                os.environ.get("CODEX_SECURITY_SCAN_DIR"),
-            ),
-        )
+def prepare_scan_draft(
+    wb: Any, connection: sqlite3.Connection, args: argparse.Namespace
+) -> dict[str, Any]:
+    """Bind the hosted draft author before loading the scan for a draft write."""
+    if args.model_thread_id and args.scan_id == os.environ.get("CODEX_SECURITY_SCAN_ID"):
+        with connection:
+            connection.execute(
+                """UPDATE scans SET continuation_thread_id = ?, updated_at = ?
+                   WHERE id = ? AND scan_dir = ? AND canceled_at IS NULL
+                     AND json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
+                     AND status = 'running' AND handoff_status = 'delivered'
+                     AND handoff_claim_token IS NULL AND continuation_thread_id IS NULL
+                     AND deep_scan_owner_thread_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM workspaces
+                                     WHERE id = scans.workspace_id AND thread_id IS NOT NULL)""",
+                (
+                    args.model_thread_id,
+                    wb.now(),
+                    args.scan_id,
+                    os.environ.get("CODEX_SECURITY_SCAN_DIR"),
+                ),
+            )
+    # Reload the owner so a competing draft must pass the check against the winner.
+    return wb.scan_context(connection, args.scan_id, model_thread_id=args.model_thread_id)
 
 
 def set_scan_thread(

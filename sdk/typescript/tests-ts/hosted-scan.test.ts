@@ -759,6 +759,17 @@ async function hostedDraftTool(
   );
   return {
     [Symbol.asyncDispose]: client.close,
+    read(threadId: string) {
+      return client.request("tools/call", {
+        name: "read_codex_security_artifact",
+        _meta: { "openai/threadId": threadId },
+        arguments: {
+          scanId,
+          storage: "persistent",
+          path: "artifacts/evidence.txt",
+        },
+      });
+    },
     draft(threadId?: string) {
       return client.request("tools/call", {
         name: "record_codex_security_scan_draft",
@@ -811,6 +822,19 @@ test.each([false, true])(
             });
           }
           await using tool = await hostedDraftTool(request);
+          if (!prebound) {
+            expect(await tool.read("reader-thread")).toMatchObject({
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: expect.stringContaining(
+                    "awaiting its owning Codex thread",
+                  ),
+                },
+              ],
+            });
+          }
           expect(await tool.draft()).toMatchObject({ isError: true });
           if (prebound)
             expect(await tool.draft("other-thread")).toMatchObject({
