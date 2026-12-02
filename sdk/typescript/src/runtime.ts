@@ -2780,7 +2780,10 @@ export async function createIsolatedHome(
   );
   try {
     if ((process.umask() & 0o700) !== 0) await chmod(path, 0o700);
-    return await validatePreparedOutputDir(path, validateLocation);
+    const home = await validatePreparedOutputDir(path, validateLocation);
+    if (process.platform === "win32")
+      await requirePrivateCredentialHome(await lstat(home), home);
+    return home;
   } catch (error) {
     await rmdir(path).catch(() => undefined);
     throw error;
