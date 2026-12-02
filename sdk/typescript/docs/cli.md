@@ -652,8 +652,11 @@ requested work separately from optional `coverage.openQuestions` follow-up.
 Human-readable output quotes ambiguous paths, while JSON retains their original strings.
 
 A dry run reports `stateDirectory`, the root for saved scan state. It checks the
-storage location without creating a scan directory. Pass boolean scan options
-as bare flags or use lowercase `=true` or `=false`.
+storage location without creating a scan directory. The default Standard
+preview also shows when the scan can save its first incomplete draft, once a
+usable threat model is available.
+
+Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage

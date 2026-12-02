@@ -5869,6 +5869,15 @@ export async function main(
           outcome = { exitCode: 2, error: message };
         }
 
+        if (
+          options.dryRun &&
+          useDefaultOutput(format) &&
+          outcome.exitCode === 0 &&
+          outcome.data?.["mode"] === "standard"
+        ) {
+          outcome.data["checkpointNote"] =
+            "A Standard scan can save its first incomplete draft once a usable threat model is available.";
+        }
         return options.dryRun
           ? finishScan(outcome, format, incurError)
           : finishScanCommand(outcome, format, incurError);
