@@ -524,7 +524,6 @@ test("hosted runs freeze quoted advisory conditions and resume the original work
     executeStackRun(command, { state, input });
   expect(await call("next")).toMatchObject({
     stage: "advisory_analysis",
-    nextCommand: "record-trigger-analysis",
     advisoryDetails,
     sinks: [{ id: "decode" }],
   });
@@ -538,9 +537,9 @@ test("hosted runs freeze quoted advisory conditions and resume the original work
       ],
     }),
   ).rejects.toThrow(/exact quote/);
-  expect(
-    await call("record-trigger-analysis", { triggerAnalysis }),
-  ).toMatchObject({ nextCommand: "next" });
+  expect(await call("record-trigger-analysis", { triggerAnalysis })).toEqual(
+    {},
+  );
 
   await executeStackRun("init", options);
   const { id } = indexStackPacket(packet).items[0]!;
@@ -590,7 +589,7 @@ test("hosted runs freeze quoted advisory conditions and resume the original work
   );
 });
 
-test("frozen trigger analysis supplies the worklist without requiring matching proof labels", async () => {
+test("a partial trigger proof supports potential risk but cannot establish exploitability", async () => {
   await using dir = await scopedTemporaryDirectory("stack-criteria-");
   const files = await sample(dir.path, true);
   const quote = "The decoder must receive unvalidated bytes.";
@@ -617,15 +616,54 @@ test("frozen trigger analysis supplies the worklist without requiring matching p
     openQuestions: [condition, quote],
     sinks: [{ id: "decode", preconditions: [condition, quote] }],
   });
-  row.use.proof.conditions[0]!.label = "Caller bytes reach decode unvalidated.";
-  await call("record-assessments", { items: [row] });
-  const report = await call("finalize");
-  expect(report).toMatchObject({
-    advisoryDetails,
-    triggerAnalysis,
-    verdict: "exploitable",
+  await expect(call("record-assessments", { items: [row] })).rejects.toThrow(
+    /condition|trigger/i,
+  );
+  const verdict = "potentially_exploitable";
+  await call("record-assessments", {
+    items: [
+      {
+        ...row,
+        verdict,
+        use: { ...row.use, verdict },
+        remainingQuestions: [
+          "Does the caller validate the bytes before this call?",
+        ],
+      },
+    ],
   });
+  const report = await call("finalize");
+  expect(report).toMatchObject({ advisoryDetails, triggerAnalysis, verdict });
   expect(report).toEqual(await readFinalStackReport(state));
+});
+
+test("an affected version does not prove deployment or attacker control", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-attacker-control-");
+  const files = await sample(dir.path, true);
+  const { call, row } = await startProof(dir.path, files);
+  await expect(
+    call("record-assessments", {
+      items: [{ ...row, attackerControlClaim: undefined }],
+    }),
+  ).rejects.toThrow(/attacker|access/i);
+  await expect(
+    call("record-assessments", {
+      items: [{ ...row, use: { ...row.use, deployment: "configured" } }],
+    }),
+  ).rejects.toThrow(/deployment|running/i);
+  const verdict = "potentially_exploitable";
+  await expect(
+    call("record-assessments", {
+      items: [
+        {
+          ...row,
+          verdict,
+          use: { ...row.use, verdict, proof: undefined },
+          remainingQuestions: ["Who controls the input?"],
+        },
+      ],
+    }),
+  ).rejects.toThrow(/proof|sink|call site/i);
 });
 
 for (const bindSource of [true, false]) {
@@ -724,7 +762,10 @@ for (const [verdict, version] of [
       verdict,
       version,
       reason,
-      evidence: [callerEvidence],
+      evidence:
+        verdict === "exploitable"
+          ? [{ ...callerEvidence, supports: ["access"] }]
+          : [callerEvidence],
     };
     if (guarded) {
       const guard = use.proof.conditions[0]!;
@@ -733,6 +774,7 @@ for (const [verdict, version] of [
     }
     const row = {
       workItemId: captured.workItemId,
+      ...(verdict === "exploitable" && { attackerControlClaim: claims[0] }),
       verdict,
       use,
       reason,
@@ -741,7 +783,50 @@ for (const [verdict, version] of [
       remainingQuestions:
         verdict === "potentially_exploitable" ? ["Which version ran?"] : [],
     };
+    if (guarded) {
+      const invented = structuredClone(row);
+      invented.use.proof.conditions[0]!.label =
+        "Caller must log the decoded bytes.";
+      await expect(
+        call("record-assessments", { items: [invented] }),
+      ).rejects.toThrow(/condition|trigger/i);
+    }
+    if (verdict === "potentially_exploitable") {
+      await expect(
+        call("record-assessments", {
+          items: [
+            {
+              ...row,
+              verdict: "unknown",
+              use: undefined,
+              reason: "Version missing.",
+            },
+          ],
+        }),
+      ).rejects.toThrow(/attempted check/);
+      expect(await call("next")).toMatchObject({
+        workItem: { id: row.workItemId },
+      });
+    }
     if (verdict === "exploitable") {
+      const { receiptId } = (await call("record-evidence", {
+        kind: "runtime",
+        server: "inventory",
+        tool: "loaded-modules",
+        scope: { workItemId: row.workItemId },
+        result: { file: frames[0].location, package: use.component, version },
+      })) as { receiptId: string };
+      const inventory = (await call("record-claims", {
+        claims: [
+          {
+            id: "loaded",
+            scope: "decoder",
+            payload: `The running module loads ${pkg}.`,
+            receiptIds: [receiptId],
+          },
+        ],
+      })) as { claims: DependencyClaimReference[] };
+      row.supportingClaims.push(...inventory.claims);
       await expect(
         call("record-assessments", { items: [{ ...row, sinkFrameIndex: 1 }] }),
       ).rejects.toThrow();
@@ -1229,7 +1314,7 @@ async function reviewedStackCheck(
           await child(
             "record-assessments",
             { items: [{ ...row, questionChecks: [check] }] },
-            /supporting claim with verified source or capture evidence/,
+            /supporting claim/,
           );
         }
         await child("record-assessments", {
@@ -1525,6 +1610,7 @@ test("offline finalize preserves exact evidence, renders unreviewed findings and
           id: "input",
           scope: "sample",
           payload: value,
+          evidence: [callerEvidence],
           receiptIds: [receiptId],
         },
       ],
@@ -1701,8 +1787,44 @@ async function recordUnattributed(
     checked: "Read the captured frame.",
     missingEvidence: "Loaded package metadata.",
   };
+  await expect(
+    call("record-assessments", {
+      items: [{ ...row, questionChecks: [check] }],
+    }),
+  ).rejects.toThrow(/source|runtime/i);
+  expect(await call("next")).toMatchObject({ workItem: { id: workItemId } });
+  const lookup = (await call("record-evidence", {
+    kind: "runtime",
+    scope: { workItemId },
+    server: "inventory",
+    tool: "loaded-modules",
+    result: { error: "No inventory for this sample." },
+  })) as { receiptId: string };
+  const inventory = (await call("record-claims", {
+    claims: [
+      {
+        id: workItemId + "-lookup",
+        scope: "decoder",
+        payload: "No inventory was available.",
+        receiptIds: [lookup.receiptId],
+      },
+    ],
+  })) as { claims: DependencyClaimReference[] };
+  const supportingClaims = [...claims, ...inventory.claims];
   await call("record-assessments", {
-    items: [{ ...row, questionChecks: [check] }],
+    items: [
+      {
+        ...row,
+        supportingClaims,
+        questionChecks: [
+          {
+            ...check,
+            claims: supportingClaims,
+            checked: "Looked up the loaded module inventory for this sample.",
+          },
+        ],
+      },
+    ],
   });
 }
 

@@ -24,6 +24,7 @@ import { createCliTest } from "./support/cli-run.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
+const callerEvidence = [{ path: "app.js", startLine: 1, endLine: 1 }];
 const advisory = {
   url: "https://example.invalid/advisory",
   summary: "Decoder input error.",
@@ -82,7 +83,8 @@ async function fixture(root: string) {
           questionChecks: [
             {
               question,
-              checked: "Read the captured decoder frame.",
+              checked:
+                "Inspected the sample and the request forwarding bytes in app.js.",
               missingEvidence: "The decoder argument and who supplied it.",
               claims,
             },
@@ -382,6 +384,7 @@ test("interactive runs import runtime evidence, append work, and resume a finali
         id: "runtime-version",
         scope: "decoder",
         payload: "The running version is 1.0.0.",
+        evidence: callerEvidence,
         receiptSelections: [
           {
             receiptId: runtime.receiptId,
@@ -435,6 +438,7 @@ test("interactive runs import runtime evidence, append work, and resume a finali
         id: "second-captured-call",
         scope: "decoder",
         payload: "The second capture lists the call frames.",
+        evidence: callerEvidence,
         receiptIds: [second.receiptId],
       },
     ],
@@ -505,6 +509,7 @@ test.each(["hypothesis", "cve"])(
             id: name,
             scope: "decoder",
             payload: `The captured frame is ${name}.`,
+            evidence: callerEvidence,
             receiptSelections: [
               { receiptId, textBlock: null, record: ["stack", "frames", 0] },
             ],
@@ -597,6 +602,7 @@ test("new matches stale whole-work-item citations and their dependent claims", a
     id: "capture",
     scope: "decoder",
     payload: "No registered sink matched.",
+    evidence: callerEvidence,
     receiptIds: [receiptId],
   };
   const original = await record(whole);
@@ -658,6 +664,7 @@ test("packet-bound verification rejects added work while direct finalize retains
           id: "captured-call-" + index,
           scope: "decoder",
           payload: "The capture lists the decoder call.",
+          evidence: callerEvidence,
           receiptIds: [current.receiptId],
         },
       ],
@@ -712,6 +719,7 @@ test.each(["direct", "imported"])("%s capture provenance", async (kind) => {
         id: "captured-frame",
         scope: "decoder",
         payload: "The captured stack contains decode.",
+        evidence: callerEvidence,
         receiptSelections: [
           {
             receiptId: current.receiptId,
