@@ -307,9 +307,6 @@ codex-security scan . --provider openrouter --model anthropic/claude-sonnet-4.5
 
 export FIREWORKS_API_KEY="<your-fireworks-api-key>"
 codex-security scan . --provider fireworks --model accounts/fireworks/models/qwen3-235b-a22b
-
-export CHEAPER_INFERENCE_API_KEY="<your-cheaper-inference-api-key>"
-codex-security scan . --provider cheaperinference --model gpt-5.4
 ```
 
 When CLI or project settings select an external provider, supply its model
@@ -2471,6 +2468,13 @@ commands with its full scan ID:
 codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
+
+For a completed local scan, `scans show` labels the source file inventory as
+`SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
+counts were saved. The file count is labeled `(estimated)` unless scan completion
+recorded it from the scoped inventory. `DEFERRED REVIEW` lists paths and reasons
+from verified finalized review evidence. If that evidence is unavailable, the
+command still shows the scan status and saved findings.
 
 Completion summaries include that ID and the saved results directory. Failure
 summaries include the same navigation when the current run was registered, plus

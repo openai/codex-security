@@ -19,11 +19,13 @@ import {
   lookupDependencyAdvisory,
 } from "../src/exploitability/advisory.js";
 import {
+  captureWorkItems,
+  indexStackPacket,
   prepareStackInput,
   prepareStackPacket,
   readStackPacket,
-  stackPacketWorkItems,
 } from "../src/exploitability/analyzers/stacks/packet.js";
+import { resolveSink } from "../src/exploitability/analyzers/stacks/sinks.js";
 import type { StackInvestigationReport } from "../src/exploitability/analyzers/stacks/assessment.js";
 import {
   dependencyClaimHash,
@@ -33,6 +35,9 @@ import {
   executeStackRun,
   readFinalStackReport,
 } from "../src/exploitability/analyzers/stacks/run.js";
+import { manualStackExploitabilityReport } from "../src/exploitability/check-output.js";
+import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+import { inspectPath } from "../src/exploitability/report/path.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -157,7 +162,12 @@ async function startPacket(root: string, files: Sample) {
 }
 
 async function startProof(root: string, files: Sample) {
-  const { inputs, state, call } = await startPacket(root, files);
+  const { inputs, state } = await startPacket(root, files);
+  return { inputs, ...(await capturedProof(state)) };
+}
+async function capturedProof(state: string) {
+  const call = (command: string, input?: unknown) =>
+    executeStackRun(command, { state, input });
   const { workItem, receiptId, rootFirstRawIndices } = (await call("next")) as {
     workItem: { id: string; stack: { frames: { package?: unknown }[] } };
     receiptId: string;
@@ -221,8 +231,197 @@ async function startProof(root: string, files: Sample) {
       },
     },
   };
-  return { inputs, state, call, capture, claims, write, row };
+  return { state, call, capture, claims, write, row };
 }
+
+test("a matching function and version alone do not establish a vulnerability", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-reachability-");
+  const files = await sample(dir.path, true);
+  const state = join(dir.path, "live.sqlite");
+  const { sinks } = JSON.parse(await readFile(files.sinksPath, "utf8"));
+  const hypothesis = {
+    package: "npm:sample-codec",
+    description: "Did decode run on version 1.0.0?",
+  };
+  await executeStackRun("init", {
+    state,
+    repo: files.repo,
+    input: {
+      hypothesis,
+      sinks: [{ ...sinks[0], preconditions: [], affectedVersions: ["1.0.0"] }],
+    },
+  });
+  await executeStackRun("record-observations", {
+    state,
+    input: JSON.parse(await readFile(files.stacksPath, "utf8")),
+  });
+  const { call, row, claims } = await capturedProof(state);
+  await expect(call("record-assessments", { items: [row] })).rejects.toThrow(
+    /alone establish no vulnerability/,
+  );
+  const question = "What condition would make this call vulnerable?";
+  await call("record-assessments", {
+    items: [
+      {
+        workItemId: row.workItemId,
+        verdict: "unknown",
+        reason: "Observed decode in 1.0.0.",
+        supportingClaims: claims,
+        remainingQuestions: [question],
+        questionChecks: [
+          {
+            question,
+            claims,
+            checked: "Matched the captured package and version.",
+            missingEvidence: "No vulnerability condition was supplied.",
+          },
+        ],
+      },
+    ],
+  });
+  expect(await call("finalize")).toMatchObject({
+    hypothesis,
+    verdict: "unknown",
+    assessments: [{ sinkMatches: [{ sinkId: sinks[0].id, rawIndex: 0 }] }],
+  });
+});
+
+test("a PyPI exclusion accounts for every spelling of the captured package", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-pypi-copies-");
+  const files = await sample(dir.path, true);
+  const state = join(dir.path, "live.sqlite");
+  const { sinks } = JSON.parse(await readFile(files.sinksPath, "utf8"));
+  const hypothesis = {
+    package: "PyPI:sample_codec",
+    description: "Does caller input reach the affected decoder?",
+  };
+  await executeStackRun("init", {
+    state,
+    repo: files.repo,
+    input: {
+      hypothesis,
+      sinks: [
+        { ...sinks[0], versionScheme: "pep440", affectedVersions: ["==1.0.0"] },
+      ],
+    },
+  });
+  const raw = JSON.parse(await readFile(files.stacksPath, "utf8"));
+  const frames = raw.captures[0].stacks[0].frames;
+  frames[0].package.version = "2.0.0";
+  const affected = structuredClone(frames[0]);
+  affected.package.name = "sample_codec";
+  affected.package.version = "1.0.0+cpu";
+  frames.splice(1, 0, affected);
+  await executeStackRun("record-observations", { state, input: raw });
+  const { call, capture, row } = await capturedProof(state);
+  expect(capture).toMatchObject({
+    sinkMatches: [
+      { sinkId: "decode", rawIndex: 0 },
+      { sinkId: "decode", rawIndex: 1 },
+    ],
+  });
+  await expect(
+    call("record-assessments", {
+      items: [
+        {
+          workItemId: row.workItemId,
+          verdict: "ruled_out",
+          reason: "Only the fixed copy ran.",
+          supportingClaims: row.supportingClaims,
+          frameIndices: [0],
+        },
+      ],
+    }),
+  ).rejects.toThrow();
+  const use = { ...row.use, component: "Sample..Codec", version: "1.0.0+cpu" };
+  await call("record-assessments", {
+    items: [{ ...row, use, frameIndices: [0] }],
+  });
+  const report = await call("finalize");
+  expect(report).toMatchObject({
+    verdict: "exploitable",
+    sinks: [{ package: "sample-codec" }],
+    assessments: [
+      {
+        stack: {
+          frames: [
+            { rawIndex: 0, frame: { package: { name: "sample-codec" } } },
+            { rawIndex: 1, frame: { package: { name: "sample_codec" } } },
+          ],
+        },
+      },
+    ],
+  });
+  const section = prepareDependencyReport(
+    manualStackExploitabilityReport(report),
+  ).sections[0]!;
+  const finding = section.prepared!.findings[0]!;
+  expect(
+    inspectPath(finding, section.stack?.target).destination?.rawIndex,
+  ).toBe(1);
+});
+
+test("a standalone CVE report resolves a PyPI alias without its original catalog", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-cve-pypi-");
+  const files = await sample(dir.path, true);
+  const catalog = JSON.parse(await readFile(files.sinksPath, "utf8"));
+  const sink = {
+    ...catalog.sinks[0],
+    ecosystem: "PyPI",
+    package: "Sample_Codec",
+  };
+  catalog.sinks = [sink, { ...sink, id: "also-decode" }];
+  await writeFile(files.sinksPath, JSON.stringify(catalog));
+  const { call, row } = await startProof(dir.path, files);
+  await call("record-assessments", {
+    items: [{ ...row, use: { ...row.use, component: "sample.codec" } }],
+  });
+  const report = await call("finalize");
+  expect(report).not.toHaveProperty("sinks");
+  const section = prepareDependencyReport(
+    manualStackExploitabilityReport(report),
+  ).sections[0]!;
+  const finding = section.prepared!.findings[0]!;
+  expect(
+    inspectPath(finding, section.stack?.target).destination?.rawIndex,
+  ).toBe(0);
+});
+
+test("only known PyPI sinks normalize package names when matching frames", () => {
+  const sink = {
+    id: "decode",
+    function: "decode",
+    package: "sample-codec",
+    versionScheme: "pep440",
+    affectedVersions: ["==1.0.0"],
+    preconditions: [],
+  };
+  const capture = {
+    stacks: [
+      {
+        frames: [
+          {
+            name: "decode",
+            package: {
+              name: "Sample._Codec",
+              version: "1.0.0",
+              provenance: "loaded module",
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const matches = (extra: { ecosystem?: string }) =>
+    captureWorkItems(capture, 0, [resolveSink({ ...sink, ...extra })])[0]!
+      .sinkMatches;
+  expect(matches({ ecosystem: "PyPI" })).toEqual([
+    { sinkId: "decode", rawIndex: 0 },
+  ]);
+  expect(matches({ ecosystem: "npm" })).toEqual([]);
+  expect(matches({ ecosystem: " PyPI " })).toEqual([]);
+  expect(matches({})).toEqual([]);
+});
 
 test("trigger analysis checks quotations and addresses each supplied sink", async () => {
   const quote = "The decoder must accept a caller-supplied length.";
@@ -352,14 +551,28 @@ for (const bindSource of [true, false]) {
         await expect(call("finalize")).rejects.toThrow();
         return;
       }
-      await call("record-assessments", { items: [row] });
-      const report = await call("finalize");
+      await call("record-assessments", {
+        items: [{ ...row, frameIndices: [0] }],
+      });
+      const report = (await call("finalize")) as StackInvestigationReport;
       expect(report).toMatchObject({
         verdict: "exploitable",
+        assessments: [
+          { stack: { capturedFrameCount: 2, frames: [{ rawIndex: 0 }] } },
+        ],
         review: null,
         coverage: { total: 1, assessed: 1 },
       });
       expect(report).toEqual(await readFinalStackReport(state));
+      // A report finalized before capture depth was stored keeps its digest on replay.
+      delete report.assessments[0]!.stack!.capturedFrameCount;
+      const saved = new DependencyAttemptStore(state, { create: false });
+      try {
+        saved.set("report", "final", report);
+      } finally {
+        saved.close();
+      }
+      expect(await readFinalStackReport(state)).toEqual(report);
       await expect(
         call("record-evidence", {
           scope: "caller",
@@ -501,7 +714,7 @@ test("the stack process gets a private Codex home and can write only its workspa
   const status = await runCodexSkillCommand(
     ["-e", script, "--"],
     {
-      command: "exploitability check",
+      command: "exploitability",
       auth: "auto",
       stackTarget: target,
       directory: work,
@@ -667,7 +880,7 @@ async function reviewedStackCheck(
       expect(argv[0]).toBe("exec");
       expect(requestMetadata(argv)).toMatchObject({
         codex_security_surface: "cli",
-        codex_security_command: "exploitability check",
+        codex_security_command: "exploitability",
       });
       expect(argv).toContain("--ignore-user-config");
       expect(argv).toContain("mcp_servers={}");
@@ -1240,7 +1453,7 @@ test("an explicitly dated observation outside the requested window stays an unre
   original.captures[0].stacks[0].observedAt = "2026-01-02T00:00:00.000001Z";
   await writeFile(files.stacksPath, JSON.stringify(original));
   const { packet, call } = await startPacket(dir.path, files);
-  const [work] = stackPacketWorkItems(packet);
+  const [work] = indexStackPacket(packet).items;
   expect(work!.scopeConflicts.join(" ")).toContain("outside the query window");
   await expect(
     call("record-assessments", {
@@ -1291,7 +1504,7 @@ test("two searches and a raw stack keep their own coverage and positions", async
   };
   await writeFile(files.stacksPath, JSON.stringify(doc));
   const { packet, call } = await startPacket(dir.path, files);
-  const items = stackPacketWorkItems(packet);
+  const items = indexStackPacket(packet).items;
   expect(items.map(({ id, status }) => [id, status])).toEqual([
     ["captures/0/stacks/0", "observed"],
     ["captures/1", "no_match"],
@@ -1400,7 +1613,7 @@ test("without a catalog, frozen OSV ranges can exclude an attributed copy, but a
     "crates.io",
     "npm",
   ]);
-  for (const item of stackPacketWorkItems(ambiguous))
+  for (const item of indexStackPacket(ambiguous).items)
     expect(item).toMatchObject({ sinkMatches: [], leads: [] });
   const frozen = join(dir.path, "frozen");
   const original = await freeze(frozen, ["crates.io"], requested);

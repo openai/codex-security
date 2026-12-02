@@ -236,9 +236,8 @@ test("info resolves a config and its sources without a target, prompt reads, or 
 });
 
 test.each(
-  ["openrouter", "fireworks", "cheaperinference", "amazon-bedrock"].flatMap(
-    (provider) =>
-      ["root", "selected profile"].map((location) => ({ provider, location })),
+  ["openrouter", "fireworks", "amazon-bedrock"].flatMap((provider) =>
+    ["root", "selected profile"].map((location) => ({ provider, location })),
   ),
 )(
   "info requires a configured model for $provider in the $location",

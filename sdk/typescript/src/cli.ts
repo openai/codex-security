@@ -590,13 +590,7 @@ const POST_SCAN_PROMPT_OPTION = optionalValue(
 ).describe("Run FILE after each scan, including failures.");
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
-  .enum([
-    "openai",
-    "openrouter",
-    "fireworks",
-    "cheaperinference",
-    "amazon-bedrock",
-  ])
+  .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
   .optional()
   .describe("Inference provider for scans.");
 const positiveInteger = z.number().int().positive();
@@ -1490,8 +1484,7 @@ interface SkillCommandOutput {
   readonly readOnly?: boolean;
   readonly investigationServers?: JsonObject;
   readonly onExecEvent?: (event: Readonly<Record<string, unknown>>) => void;
-  readonly command:
-    "validate" | "patch" | "verify-fix" | "exploitability check";
+  readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
   readonly stdout: Writable;
   readonly stderr: Writable;
@@ -1973,8 +1966,7 @@ async function runCodexSkillProcess(
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
       const ambientConfig =
-        output.appServer === undefined &&
-        output.command !== "exploitability check"
+        output.appServer === undefined && output.command !== "exploitability"
           ? {}
           : resolveCodexProfile(await readCodexHomeConfig(processEnvironment));
       const resolved = resolveSkillAuthentication(
@@ -3280,8 +3272,11 @@ export async function main(
           throw error;
         }
         if (scanId === undefined) return;
+        const getScan = ["get-scan", "--scan-id", scanId];
+        if (useInteractiveHistory(format))
+          getScan.push("--include-coverage-details");
         return presentHistory(
-          await history(["get-scan", "--scan-id", scanId], async (value) => {
+          await history(getScan, async (value) => {
             const { scan, recipe, parentScanId } = value;
             await showHistoryNavigation(
               scan as ScanLogSource,
@@ -11159,7 +11154,7 @@ async function executeDependencyAgent(
     process.platform === "win32"
       ? request.directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
       : request.directory;
-  const command = "exploitability check";
+  const command = "exploitability";
   const settings: JsonObject = {
     ...overrides,
     responses_api_metadata: codexSecurityRequestContext(overrides, {
@@ -12205,7 +12200,7 @@ export async function readSkillCommandOutput(
 }
 
 export function skillCommandFailure(
-  command: "validate" | "patch" | "verify-fix" | "exploitability check",
+  command: SkillCommandOutput["command"],
   status: number,
   detail: string,
   authentication: ScanAuthentication | null = null,
