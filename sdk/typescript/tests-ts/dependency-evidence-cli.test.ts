@@ -1,6 +1,6 @@
 import { parse as parseToml } from "smol-toml";
 import { expect, test } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
@@ -199,15 +199,36 @@ test.each([
 
 test.each(["inline", "native"] as const)(
   "a reviewed check using the %s profile calls only selected evidence sources and reviews the original replies",
-  checkReviewed,
+  (source) => checkReviewed(source),
 );
 
-async function checkReviewed(source: "inline" | "native") {
+test.each(["sibling", "linked"] as const)(
+  "a reviewed check denies separate credential homes for a %s state directory",
+  (layout) => checkReviewed("inline", layout),
+);
+
+async function checkReviewed(
+  source: "inline" | "native",
+  layout: "nested" | "sibling" | "linked" = "nested",
+) {
   await using repo = await scopedTemporaryDirectory("dependency-evidence-cli-");
   await commitFixture(repo.path);
   const server = { command: "fixture-server", enabled_tools: ["read_build"] };
   const config = join(repo.path, "investigation.json");
   await using home = await scopedTemporaryDirectory("investigator-home-");
+  await using state = await scopedTemporaryDirectory("investigator-state-");
+  let stateDirectory: string | undefined;
+  if (layout === "sibling") stateDirectory = state.path;
+  if (layout === "linked") {
+    stateDirectory = join(home.path, "linked-state");
+    await symlink(
+      state.path,
+      stateDirectory,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+  }
+  const ambientHome = await realpath(home.path);
+  const credentialHome = join(await realpath(state.path), "codex-home");
   if (source === "native") {
     await writeFile(
       join(home.path, "review.config.toml"),
@@ -277,9 +298,25 @@ async function checkReviewed(source: "inline" | "native") {
       currentDirectory: repo.path,
       environment: {
         CODEX_HOME: home.path,
+        ...(stateDirectory && { CODEX_SECURITY_STATE_DIR: stateDirectory }),
         CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
       },
       async onCodex(args, output, _environment, prompt) {
+        const permissions = parseToml(
+          args.find((value) => value.startsWith("permissions="))!,
+        )["permissions"] as Record<
+          string,
+          { filesystem: Record<string, unknown> }
+        >;
+        const filesystem = permissions["dependency_investigation"]!.filesystem;
+        const denied = Object.entries(filesystem)
+          .filter(
+            ([, value]) => (value as Record<string, unknown>)?.["."] === "deny",
+          )
+          .map(([path]) => path);
+        expect(denied).toEqual(
+          layout === "nested" ? [ambientHome] : [ambientHome, credentialHome],
+        );
         expect(args.join(" ")).not.toContain("synthetic-private-value");
         expect(args).toContain('model_provider="openrouter"');
         expect(args).toContain('model="fixture-model"');

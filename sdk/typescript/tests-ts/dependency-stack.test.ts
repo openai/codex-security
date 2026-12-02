@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { main, runCodexSkillCommand } from "../src/cli.js";
+import { canonicalConfigPath } from "../src/runtime.js";
 import { parse as parseToml } from "smol-toml";
 import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
 import {
@@ -732,15 +733,15 @@ test("the stack process gets a private Codex home and can write only its workspa
   const observed = JSON.parse(stdout.text());
   expect(observed.home).not.toBe(home);
   expect(observed.inherited).toBe(false);
-  expect(parseToml(observed.policy)).toMatchObject({
+  expect(parseToml(observed.policy)).toEqual({
     permissions: {
       dependency_investigation: {
         network: { enabled: false },
         filesystem: {
           ":root": "read",
           [work]: { ".": "write" },
-          [home]: { ".": "deny" },
-          [observed.home]: { ".": "deny" },
+          [await canonicalConfigPath(home)]: { ".": "deny" },
+          [await canonicalConfigPath(observed.home)]: { ".": "deny" },
         },
       },
     },
