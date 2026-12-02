@@ -1,4 +1,4 @@
-use crate::windows::{current_user_sid, io_error, os_string, sid_string};
+use crate::windows::{current_user_sid, io_error, os_string, sid_string, wide_bytes};
 use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 use std::{
@@ -11,7 +11,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Wdk::{
@@ -254,6 +254,20 @@ fn relative_directory(
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+pub(crate) struct OutputPathError {
+    pub(crate) code: u32,
+    path: PathBuf,
+}
+
+impl OutputPathError {
+    fn at(code: u32, path: &Path) -> Self {
+        Self {
+            code,
+            path: path.to_path_buf(),
+        }
+    }
+}
+
 /// Open each directory relative to its verified parent, including creation of
 /// a missing leaf. A reparse point added to an empty directory cannot redirect
 /// an absolute-path operation beyond the directory whose ACL we inspected.
@@ -265,12 +279,19 @@ pub(crate) fn inspect_output_path(
     create: Option<PSECURITY_DESCRIPTOR>,
     writable_leaf: Option<bool>,
     retained_directory: Option<&OsStr>,
-) -> Result<(), u32> {
+) -> Result<(), OutputPathError> {
     let mut ancestors: Vec<File> = Vec::new();
     let mut parent = 0;
     for entry in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let at_entry = |code| OutputPathError::at(code, entry);
         let opened = if let Some(handle) = ancestors.last() {
-            relative_directory(handle, entry.file_name().ok_or(ERROR_ACCESS_DENIED)?, None)
+            relative_directory(
+                handle,
+                entry
+                    .file_name()
+                    .ok_or_else(|| at_entry(ERROR_ACCESS_DENIED))?,
+                None,
+            )
         } else {
             OpenOptions::new()
                 .access_mode(PIN_ACCESS)
@@ -283,50 +304,62 @@ pub(crate) fn inspect_output_path(
             Ok(file) => file,
             Err(error @ (ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) => {
                 if replaceable(parent, 0) {
-                    return Err(ERROR_ACCESS_DENIED);
+                    return Err(OutputPathError::at(
+                        ERROR_ACCESS_DENIED,
+                        entry.parent().unwrap_or(entry),
+                    ));
                 }
                 if create.is_none() {
                     return if writable_leaf.is_some() {
-                        Err(error)
+                        Err(at_entry(error))
                     } else {
                         Ok(())
                     };
                 }
                 if entry != path {
-                    return Err(ERROR_PATH_NOT_FOUND);
+                    return Err(at_entry(ERROR_PATH_NOT_FOUND));
                 }
                 relative_directory(
-                    ancestors.last().ok_or(ERROR_PATH_NOT_FOUND)?,
-                    entry.file_name().ok_or(ERROR_ACCESS_DENIED)?,
+                    ancestors
+                        .last()
+                        .ok_or_else(|| at_entry(ERROR_PATH_NOT_FOUND))?,
+                    entry
+                        .file_name()
+                        .ok_or_else(|| at_entry(ERROR_ACCESS_DENIED))?,
                     create,
-                )?;
+                )
+                .map_err(at_entry)?;
                 return Ok(());
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(at_entry(error)),
         };
-        let rights = output_rights(&file, user)?;
+        let rights = output_rights(&file, user).map_err(at_entry)?;
         if replaceable(parent, rights) {
-            return Err(ERROR_ACCESS_DENIED);
+            return Err(at_entry(ERROR_ACCESS_DENIED));
         }
         if entry == path && writable_leaf == Some(true) && rights & SET_REPARSE_POINT != 0 {
             // Windows can retag only an empty directory. A known child that
             // another user cannot remove keeps a resumed output nonempty.
             let name = retained_directory
                 .filter(|name| Path::new(name).file_name() == Some(*name))
-                .ok_or(ERROR_ACCESS_DENIED)?;
+                .ok_or_else(|| at_entry(ERROR_ACCESS_DENIED))?;
             if rights & FILE_DELETE_CHILD != 0 {
-                return Err(ERROR_ACCESS_DENIED);
+                return Err(at_entry(ERROR_ACCESS_DENIED));
             }
-            let child = relative_directory(&file, name, None)?;
-            if output_rights(&child, user)? & DELETE != 0 {
-                return Err(ERROR_ACCESS_DENIED);
+            let at_child = |code| OutputPathError {
+                code,
+                path: entry.join(name),
+            };
+            let child = relative_directory(&file, name, None).map_err(at_child)?;
+            if output_rights(&child, user).map_err(at_child)? & DELETE != 0 {
+                return Err(at_child(ERROR_ACCESS_DENIED));
             }
         }
         ancestors.push(file);
         parent = rights;
     }
     if create.is_some() {
-        Err(ERROR_ALREADY_EXISTS)
+        Err(OutputPathError::at(ERROR_ALREADY_EXISTS, path))
     } else {
         Ok(())
     }
@@ -343,16 +376,46 @@ pub fn validate_windows_output_path(
     writable_leaf: Option<bool>,
     retained_directory: Option<String>,
 ) -> napi::Result<u32> {
+    Ok(validate_windows_output_path_details(path, writable_leaf, retained_directory)?.error)
+}
+
+#[napi(object)]
+pub struct WindowsOutputPathDetails {
+    pub error: u32,
+    pub rejected_path: Option<Buffer>,
+}
+
+#[napi]
+pub fn validate_windows_output_path_details(
+    path: Buffer,
+    writable_leaf: Option<bool>,
+    retained_directory: Option<String>,
+) -> napi::Result<WindowsOutputPathDetails> {
     let path = os_string(path)?;
-    Ok(current_user_sid()
-        .and_then(|user| {
-            inspect_output_path(
-                Path::new(&path),
-                &user,
-                None,
-                writable_leaf,
-                retained_directory.as_deref().map(OsStr::new),
-            )
-        })
-        .map_or_else(|e| e, |_| 0))
+    let user = match current_user_sid() {
+        Ok(user) => user,
+        Err(error) => {
+            return Ok(WindowsOutputPathDetails {
+                error,
+                rejected_path: None,
+            })
+        }
+    };
+    Ok(inspect_output_path(
+        Path::new(&path),
+        &user,
+        None,
+        writable_leaf,
+        retained_directory.as_deref().map(OsStr::new),
+    )
+    .map_or_else(
+        |failure| WindowsOutputPathDetails {
+            error: failure.code,
+            rejected_path: Some(wide_bytes(failure.path.as_os_str().encode_wide())),
+        },
+        |()| WindowsOutputPathDetails {
+            error: 0,
+            rejected_path: None,
+        },
+    ))
 }
