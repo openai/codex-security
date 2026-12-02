@@ -307,7 +307,6 @@ import {
   requireModelSafeOutputDir,
   requireOutputOutsideRepositories,
   requireOutputOutsideRepository,
-  requirePrivateCredentialHome,
   preparePolicyOutputDirectory,
   resolveCodexCommand,
   resolvePluginPath,
@@ -5997,10 +5996,6 @@ export class CodexSecurity {
         // staging beside the validated home, outside it so ZIP plugins are readable.
         process.platform === "win32" ? dirname(codexHome) : temporaryRoot,
         validateLocation,
-      );
-      await requirePrivateCredentialHome(
-        await lstat(bootstrapWorkspace),
-        bootstrapWorkspace,
       );
       const { root: pluginRoot, zip: pluginZipSource } =
         await resolvePluginSource(

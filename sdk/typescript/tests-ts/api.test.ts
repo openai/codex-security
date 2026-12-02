@@ -336,7 +336,7 @@ const unauthenticatedRuntime = (
   }));
 
 describe("CodexSecurity orchestration", () => {
-  // The cross-process lock has its own tests. Its Windows ACL check starts PowerShell.
+  // The cross-process lock has its own tests.
   let restoreScanLock: () => void;
   beforeAll(() => {
     const lock = spyOn(runtime, "acquireScanExecutionLock").mockResolvedValue(

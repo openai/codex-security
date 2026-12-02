@@ -41,6 +41,7 @@
 - share investigation skill and version tools with hosted agents ([#2914](https://github.com/openai/codex-security/pull/2914))
 - support exclusions in hosted scans ([#2735](https://github.com/openai/codex-security/pull/2735))
 - verify credential ACLs without PowerShell ([#2905](https://github.com/openai/codex-security/pull/2905))
+- remove native addons from the CLI and desktop releases ([#2922](https://github.com/openai/codex-security/pull/2922))
 
 </details>
 

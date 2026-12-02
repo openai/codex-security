@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
@@ -22,10 +22,8 @@ import {
   acquireCodexSecurityCredentialHomeLock,
   codexSecurityCredentialHome,
   executablePathForSpawn,
-  type requirePrivateCredentialHome,
   requireSecureCredentialHome,
   resolveCodexCommand,
-  resolveCredentialHomePath,
   type CodexCommand,
   type ProcessEnvironment,
 } from "./runtime.js";
@@ -96,17 +94,17 @@ export function privateReplayOverrides(
 export async function createProviderProfile(
   codexHome: string,
   config: JsonObject,
-  options: Parameters<typeof requirePrivateCredentialHome>[2] & {
+  options: {
     replay?: boolean;
   } = {},
 ): Promise<ProviderProfile> {
   const name = `codex_security_${randomUUID()}`;
   let home = codexHome;
-  if ((options.platform ?? process.platform) === "win32") {
+  if (process.platform === "win32") {
     await mkdir(codexHome, { recursive: true, mode: 0o700 });
     const metadata = await lstat(codexHome, { bigint: true });
-    home = await resolveCredentialHomePath(codexHome);
-    await requireSecureCredentialHome(home, { ...options, metadata });
+    home = await realpath(codexHome);
+    await requireSecureCredentialHome(home, { metadata });
   }
   const path = join(home, `${name}.config.${options.replay ? "json" : "toml"}`);
   if (options.replay) {
@@ -145,7 +143,7 @@ export async function restoreProviderProfile(
       : codexSecurityCredentialHome(environment);
   if (profile["home"] === "managed") {
     const metadata = await lstat(codexHome, { bigint: true });
-    codexHome = await resolveCredentialHomePath(codexHome);
+    codexHome = await realpath(codexHome);
     await requireSecureCredentialHome(codexHome, { metadata });
   }
   let saved: unknown;
