@@ -84,6 +84,7 @@ import {
   planOutputArchive,
   prepareCodexSecurityCredentialHome,
   preparePersistentOutputRoot,
+  preparePolicyOutputDirectory,
   prepareScanArtifactRestorer,
   prepareScanRegistrationOutput,
   preserveCodexSecurityPluginRegistration,
