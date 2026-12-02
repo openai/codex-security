@@ -154,6 +154,7 @@ test("Python pins and module aliases require scoped source evidence", async () =
     execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
   try {
     const projects = [
+      ["conflicting", "[jpeg]==2.6.0", undefined, "==2.7.0"],
       ["empty", "[]==2.7.0", "2.7.0"],
       ["exact-extra", "[jpeg]==2.6.0", "2.6.0"],
       ["image", " [ jpeg, png ] == 2.6.0", "2.6.0"],
@@ -174,12 +175,15 @@ test("Python pins and module aliases require scoped source evidence", async () =
       ["unicode-extra", "[\u212A]==2.6.0", undefined],
       ["worker", "==2.3.4", "2.3.4"],
     ] as const;
-    for (const [project, request] of projects) {
+    for (const [project, request, , extraRequest] of projects) {
       const name = project === "worker" ? "sample_image" : "sample-image";
       await mkdir(join(repo, project));
       await writeFile(
         join(repo, project, "requirements.txt"),
-        name + request + "   # dependency\n",
+        name +
+          request +
+          "   # dependency\n" +
+          (extraRequest ? name + extraRequest + "   # dependency\n" : ""),
       );
       await writeFile(
         join(repo, project, "main.py"),
@@ -226,6 +230,9 @@ test("Python pins and module aliases require scoped source evidence", async () =
         },
       );
     }
+    expect(evidence.coverage.gaps).toContain(
+      "The active version from conflicting/requirements.txt depends on unresolved requirements or installation conditions.",
+    );
     const withoutAlias = await discoverDependencyRepository(args);
     expect(withoutAlias.callers).toEqual([]);
     expect(withoutAlias.coverage.gaps.join("\n")).toContain(
