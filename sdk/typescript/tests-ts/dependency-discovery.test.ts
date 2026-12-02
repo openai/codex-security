@@ -153,14 +153,37 @@ test("Python pins and module aliases require scoped source evidence", async () =
   const git = (...args: string[]) =>
     execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
   try {
-    for (const [project, requirement] of [
-      ["worker", "sample_image==2.3.4"],
-      ["preview", 'sample-image==2.5.0; python_version < "3.12"'],
-    ] as const) {
+    const projects = [
+      ["conflicting", "[jpeg]==2.6.0", undefined, "==2.7.0"],
+      ["empty", "[]==2.7.0", "2.7.0"],
+      ["exact-extra", "[jpeg]==2.6.0", "2.6.0"],
+      ["image", " [ jpeg, png ] == 2.6.0", "2.6.0"],
+      ["invalid-epoch", "[jpeg]==1!2!3", undefined],
+      ["invalid-post", "[jpeg]==1.0.post1.post2", undefined],
+      ["leading-extra", "[.jpeg]==2.6.0", undefined],
+      [
+        "local",
+        `[jpeg]==2.1+cpu_1 --hash=sha256:${"a".repeat(64)}`,
+        "2.1+cpu_1",
+      ],
+      ["missing-extra", "[jpeg,]==2.6.0", undefined],
+      ["preview-extras", '[jpeg]==2.5.0; python_version < "3.12"', undefined],
+      ["preview", '==2.5.0; python_version < "3.12"', undefined],
+      ["punctuation-extra", "[-]==2.6.0", undefined],
+      ["range", "[jpeg]>=2.0.0", undefined],
+      ["trailing-extra", "[jpeg-]==2.6.0", undefined],
+      ["unicode-extra", "[\u212A]==2.6.0", undefined],
+      ["worker", "==2.3.4", "2.3.4"],
+    ] as const;
+    for (const [project, request, , extraRequest] of projects) {
+      const name = project === "worker" ? "sample_image" : "sample-image";
       await mkdir(join(repo, project));
       await writeFile(
         join(repo, project, "requirements.txt"),
-        requirement + "\n",
+        name +
+          request +
+          "   # dependency\n" +
+          (extraRequest ? name + extraRequest + "   # dependency\n" : ""),
       );
       await writeFile(
         join(repo, project, "main.py"),
@@ -190,17 +213,26 @@ test("Python pins and module aliases require scoped source evidence", async () =
     });
     expect(
       evidence.callers.map(({ path, version }) => [path, version]),
-    ).toEqual([
-      ["preview/main.py", undefined],
-      ["worker/main.py", "2.3.4"],
-    ]);
-    expect(evidence.manifests[1]!.selection).toEqual({
-      kind: "requirements-pin",
-      version: "2.3.4",
-      lockfile: "worker/requirements.txt",
-      packagePath: "sample-image",
-      line: 1,
-    });
+    ).toEqual(
+      projects.map(([project, , version]) => [`${project}/main.py`, version]),
+    );
+    for (const [project, request, version] of projects) {
+      const lockfile = `${project}/requirements.txt`;
+      const manifest = evidence.manifests.find((m) => m.path === lockfile)!;
+      expect(manifest.requested).toBe(request.trim());
+      expect(manifest.selection).toEqual(
+        version && {
+          kind: "requirements-pin",
+          version,
+          lockfile,
+          packagePath: "sample-image",
+          line: 1,
+        },
+      );
+    }
+    expect(evidence.coverage.gaps).toContain(
+      "The active version from conflicting/requirements.txt depends on unresolved requirements or installation conditions.",
+    );
     const withoutAlias = await discoverDependencyRepository(args);
     expect(withoutAlias.callers).toEqual([]);
     expect(withoutAlias.coverage.gaps.join("\n")).toContain(
