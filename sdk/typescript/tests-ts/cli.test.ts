@@ -1953,11 +1953,34 @@ describe("CLI", () => {
     expect(stdout.text()).toBe("");
   });
 
+  test("unsupported completion mode fails scans rather than silently succeeding", async () => {
+    for (const flags of [[], ["--format", "bogus"]]) {
+      const child = await runCommand(
+        process.execPath,
+        [
+          join(import.meta.dir, "../src/cli.ts"),
+          "scan",
+          ".",
+          "--dry-run",
+          "--json",
+          ...flags,
+        ],
+        { env: { ...process.env, COMPLETE: "0" }, timeout: 30_000 },
+      );
+      expect(child.status).toBe(2);
+      expect(child.stderr).toContain("COMPLETE");
+      expect(JSON.parse(child.stdout)).toMatchObject({
+        status: "failed",
+      });
+    }
+  });
+
   test("exposes only typed, read-only SDK metadata over MCP", async () => {
     const child = await runCommand(
       process.execPath,
       [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
       {
+        env: { ...process.env, COMPLETE: "0" },
         input: [
           '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
           '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',

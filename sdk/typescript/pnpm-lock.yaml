@@ -75,8 +75,8 @@ importers:
         specifier: 7.2.0
         version: 7.2.0
       tokenx:
-        specifier: 2.2.1
-        version: 2.2.1
+        specifier: 2.2.0
+        version: 2.2.0
       yaml:
         specifier: 2.9.1
         version: 2.9.1
@@ -1035,9 +1035,8 @@ packages:
   tokenx@1.6.0:
     resolution: {integrity: sha512-CKTjk345ajvBAUp5xUI9a5KKN0zU0lBueVHQbCskH1Hp6WkUKsPW2qGCYNs0pxNyfzxfo+IIjdt2W4sMbw/qBw==}
 
-  tokenx@2.2.1:
-    resolution: {integrity: sha512-SUJNDK3y8yv9R3eHgo1HmtfOq1hUFNac3syYwtJ8xKbzKsc1Mbr54fduWceYWFsBIRwTG26GuL7N1AkyomONwg==}
-    engines: {node: '>=24'}
+  tokenx@2.2.0:
+    resolution: {integrity: sha512-VdOqWPybBSlPVATvuxkoa8XfrYOPmOUkpp1xesb0LZjmUBmXDVND2lPlm4tiEc5MHP1OlswxCY4s2KXkc5p3JA==}
     hasBin: true
 
   type-fest@5.10.0:
@@ -1779,7 +1778,7 @@ snapshots:
 
   tokenx@1.6.0: {}
 
-  tokenx@2.2.1: {}
+  tokenx@2.2.0: {}
 
   type-fest@5.10.0:
     dependencies:
