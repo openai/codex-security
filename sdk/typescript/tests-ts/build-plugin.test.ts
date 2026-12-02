@@ -13,7 +13,6 @@ import {
 } from "node:fs/promises";
 import { basename, delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { brotliDecompressSync } from "node:zlib";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, test } from "bun:test";
 import { buildBundledPlugin } from "../scripts/build-plugin.mjs";
@@ -125,7 +124,7 @@ describe("bundled plugin build", () => {
     }
   });
 
-  test("builds the MCP runtime from source with missing and stale native wrappers and no npm launcher", async () => {
+  test("builds the MCP runtime from source without an npm launcher", async () => {
     const root = await temporaryDirectory();
     const plugin = fileURLToPath(
       new URL("../../../plugins/codex-security/", import.meta.url),
@@ -188,36 +187,6 @@ describe("bundled plugin build", () => {
       join(plugin, "mcp-app", "node_modules"),
       join(source, "mcp-app", "node_modules"),
       "junction",
-    );
-    for (const name of await readdir(join(plugin, "native"))) {
-      if (name.endsWith(".mts")) {
-        await writeFixture(
-          source,
-          `native/${name}`,
-          await readFile(join(plugin, "native", name), "utf8"),
-        );
-      }
-    }
-    await symlink(
-      join(plugin, "native", "prebuilt"),
-      join(source, "native", "prebuilt"),
-      "junction",
-    );
-    await writeFixture(
-      source,
-      "plugin-files.json",
-      await readFile(join(plugin, "plugin-files.json"), "utf8"),
-    );
-    const platform = join(source, "native", "platform.mts");
-    await writeFile(
-      platform,
-      'Object.defineProperty(globalThis, "platform-marker", { value: "platform-source-marker" });\n' +
-        (await readFile(platform, "utf8")),
-    );
-    await writeFixture(
-      source,
-      "native/platform.mjs",
-      'throw new Error("stale-wrapper-output");\n',
     );
     const bin = join(root, "bin");
     const launcher = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -292,14 +261,6 @@ describe("bundled plugin build", () => {
         .map((path) => path.slice(4))
         .sort(),
     );
-    const runtime = brotliDecompressSync(
-      await readFile(join(destination, "helpers.mjs.br")),
-    ).toString("utf8");
-    expect(runtime).toContain("platform-source-marker");
-    expect(
-      runtime.includes("stale-wrapper-output"),
-      "stale-wrapper-output",
-    ).toBe(false);
     const helper = await execFileAsync("node", [
       join(destination, "helpers.mjs"),
       "resolve-security-md",

@@ -6,7 +6,6 @@ import {
   readSync,
   writeFileSync,
 } from "node:fs";
-import { unixBinding } from "../native";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { escapeControls } from "./json";
 import {
@@ -51,10 +50,47 @@ export function resolvedPathText(path: string, strict = true): string {
   return decodePosixBytes(resolvedPath(encodePosixPath(path), strict));
 }
 
+// child_process.spawnSync serializes process.env through UTF-8, which loses
+// undecodable bytes before a child can read them. Omitting envPairs from
+// Node's built-in spawn request lets the child inherit the OS environment.
+function inheritedMacValue(name: string): Buffer | undefined {
+  const node = process as NodeJS.Process & {
+    binding(name: "spawn_sync"): {
+      spawn(options: object): { status: number | null; output?: Buffer[] };
+    };
+  };
+  const result = node.binding("spawn_sync").spawn({
+    file: "/usr/bin/printenv",
+    args: ["printenv", name],
+    cwd: "/",
+    stdio: [
+      { type: "ignore" },
+      { type: "pipe", readable: false, writable: true },
+      { type: "ignore" },
+    ],
+  });
+  if (result.status === 0) return result.output?.[1]?.subarray(0, -1);
+}
+
+function inheritedLinuxValue(name: string): Buffer | undefined {
+  // Latin-1 maps each byte to one character while we split the entries.
+  const prefix = Buffer.from(name + "=").toString("latin1");
+  const entry = readFileSync("/proc/self/environ", "latin1")
+    .split("\0")
+    .find((entry) => entry.startsWith(prefix));
+  if (entry !== undefined)
+    return Buffer.from(entry.slice(prefix.length), "latin1");
+}
+
 export function environmentValue(name: string): string | undefined {
-  if (process.platform === "win32") return process.env[name];
-  const value = unixBinding().unixEnvironment(Buffer.from(name));
-  return value === null ? undefined : decodePosixBytes(value);
+  const value = process.env[name];
+  if (!value?.includes("\ufffd")) return value;
+  // A replacement character can also be literal. Only recover bytes
+  // that decode to the value observed by this caller.
+  let original: Buffer | undefined;
+  if (process.platform === "linux") original = inheritedLinuxValue(name);
+  if (process.platform === "darwin") original = inheritedMacValue(name);
+  return original?.toString() === value ? decodePosixBytes(original) : value;
 }
 
 export function isMissingPathError(error: unknown): boolean {

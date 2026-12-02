@@ -1,15 +1,17 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { afterEach, expect, test } from "bun:test";
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type {
-  ScanReadFile,
-  ScanReadRoot,
-} from "../../../plugins/codex-security/native/scan-read-binding.mjs";
 import { loadContract, readScanFile } from "../src/contract.js";
 import { ContractValidationError } from "../src/errors.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { scanReadBinding } from "./support/scan-read-binding.js";
+import { observeFile, renameOpenPath } from "./support/observe-file.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
@@ -18,19 +20,7 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 );
 afterEach(cleanup);
 
-function observeRoot(onOpen: (root: ScanReadRoot) => void) {
-  const binding = scanReadBinding();
-  const open = binding.openScanReadRoot;
-  return spyOn(binding, "openScanReadRoot").mockImplementation((path) => {
-    const root = open(path);
-    onOpen(root);
-    return root;
-  });
-}
-
-test
-  .skipIf(process.platform === "win32")
-  .each(["after opening the root", "between documents"] as const)(
+test.each(["after opening the root", "between documents"] as const)(
   "keeps the scan bound to the same directory %s",
   async (when) => {
     const title = `keeps the scan bound to the same directory ${when}`;
@@ -45,43 +35,76 @@ test
     await cp(scan, replacement, { recursive: true });
     const manifestPath = join(replacement, "scan-manifest.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    const originalName = manifest.scan.target.displayName;
     manifest.scan.target.displayName = "replacement";
     await writeFile(manifestPath, JSON.stringify(manifest));
 
     let attempted = false;
-    let held: ScanReadRoot | undefined;
+    let blocked = false;
     const swap = () => {
       attempted = true;
-      renameSync(scan, join(root, "original"));
-      renameSync(replacement, scan);
+      blocked = !renameOpenPath(scan, join(root, "original"));
+      if (!blocked) renameSync(replacement, scan);
     };
-    const opening = observeRoot((reader) => {
-      held = reader;
-      if (when === "after opening the root") return swap();
-      const open = reader.openFile.bind(reader);
-      let readManifest = false;
-      spyOn(reader, "openFile").mockImplementation((name) => {
-        if (name === "scan-manifest.json") readManifest = true;
-        if (name === "findings.json" && !attempted) {
-          expect(readManifest).toBe(true);
-          swap();
-        }
-        return open(name);
-      });
-    });
+    const opening =
+      when === "after opening the root"
+        ? observeFile("scan-manifest.json", { opening: swap })
+        : observeFile("scan-manifest.json", { closed: swap });
     try {
-      const result = loadContract(scan, { pluginRoot: PLUGIN_ROOT });
-      await expect(result).rejects.toBeInstanceOf(ContractValidationError);
+      const result = await loadContract(scan, {
+        pluginRoot: PLUGIN_ROOT,
+      }).catch((error) => error);
+      if (blocked)
+        expect(result.manifest.scan.target.displayName).toBe(originalName);
+      else expect(result).toBeInstanceOf(ContractValidationError);
       expect(attempted).toBe(true);
-      expect(() => held!.verify()).toThrow(/closed/i);
+      expect(opening.closed).toBe(true);
     } finally {
-      opening.mockRestore();
+      opening.restore();
     }
   },
 );
 
-const parentSwaps = ["replacement", "retained leaf"];
-test.skipIf(process.platform === "win32").each(parentSwaps)(
+const parentReplacement =
+  "rejects a parent replaced while opening an artifact even when its leaf is retained";
+test(parentReplacement, async () => {
+  if (runTestInSubprocess(import.meta.path, parentReplacement)) return;
+  const scan = await temporaryDirectory();
+  const parent = join(scan, "artifacts");
+  const replacement = join(scan, "replacement");
+  const original = join(parent, "report.md");
+  await mkdir(parent);
+  await mkdir(replacement);
+  await writeFile(original, "original");
+  linkSync(original, join(replacement, "report.md"));
+  let replaced = false;
+  const opening = observeFile("report.md", {
+    opened() {
+      if (renameOpenPath(parent, join(scan, "moved"))) {
+        renameSync(replacement, parent);
+        replaced = true;
+      }
+    },
+  });
+  try {
+    const result = await readScanFile(
+      scan,
+      "artifacts/report.md",
+      "report",
+    ).catch((error) => error);
+    if (replaced) expect(result).toBeInstanceOf(ContractValidationError);
+    else expect(result).toEqual(Buffer.from("original"));
+    expect(opening.closed).toBe(true);
+  } finally {
+    opening.restore();
+  }
+});
+
+const parentSwaps =
+  process.platform === "win32"
+    ? ["replacement"]
+    : ["replacement", "retained leaf"];
+test.each(parentSwaps)(
   "reads the held leaf across a parent rename: %s",
   async (kind) => {
     const title = `reads the held leaf across a parent rename: ${kind}`;
@@ -92,27 +115,32 @@ test.skipIf(process.platform === "win32").each(parentSwaps)(
     const leaf = join(parent, "report.md");
     await mkdir(parent);
     await writeFile(leaf, "original");
-    let held: ScanReadFile | undefined;
-    const opening = observeRoot((reader) => {
-      const open = reader.openFile.bind(reader);
-      spyOn(reader, "openFile").mockImplementation((name) => {
-        const file = open(name);
-        if (file === null) throw new Error("Missing fixture");
-        held = file;
-        renameSync(parent, moved);
-        mkdirSync(parent);
-        if (kind === "retained leaf")
-          renameSync(join(moved, "report.md"), leaf);
-        else writeFileSync(leaf, "replacement");
-        return file;
-      });
+    let attempted = false;
+    let blocked = false;
+    const replace = () => {
+      mkdirSync(parent);
+      if (kind === "retained leaf") renameSync(join(moved, "report.md"), leaf);
+      else writeFileSync(leaf, "replacement");
+    };
+    const opening = observeFile("report.md", {
+      reading() {
+        if (attempted) return;
+        attempted = true;
+        blocked = !renameOpenPath(parent, moved);
+        if (!blocked) replace();
+      },
     });
     try {
       const bytes = await readScanFile(scan, "artifacts/report.md", "report");
       expect(bytes.toString()).toBe("original");
-      expect(() => held!.read(1)).toThrow(/closed/i);
+      expect(attempted).toBe(true);
+      expect(opening.closed).toBe(true);
     } finally {
-      opening.mockRestore();
+      opening.restore();
+    }
+    if (blocked) {
+      renameSync(parent, moved);
+      replace();
     }
     const current = await readScanFile(scan, "artifacts/report.md", "report");
     expect(current.toString()).toBe(

@@ -168,18 +168,21 @@ test(
     const saved = names.map((name) => [name, process.env[name]] as const);
     try {
       for (const name of names) process.env[name] = "/fixture/libraries";
+      const program = `process.stdout.write(JSON.stringify(${JSON.stringify(names)}.map(name => process.env[name])));`;
+      // A hardened macOS child can have DYLD_* stripped by the OS.
+      const direct = childProcess.execFileSync(process.execPath, [
+        "-e",
+        program,
+      ]);
       for (const argument of ["ordinary", "raw-\udcff"]) {
         const result = await runTool(process.execPath, [
           "-e",
-          `process.stdout.write(JSON.stringify(${JSON.stringify(names)}.map(name => process.env[name])));`,
+          program,
           argument,
         ]);
         assert.equal(result.status, 0, result.stderr);
         assert.equal(result.stderr, "");
-        assert.deepEqual(JSON.parse(result.stdout.toString()), [
-          "/fixture/libraries",
-          "/fixture/libraries",
-        ]);
+        assert.deepEqual(result.stdout, direct);
         for (const name of names)
           assert.equal(process.env[name], "/fixture/libraries");
       }
