@@ -5,6 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  ws@~8.21.0: ^8.23.0
   glob@13: 14.0.3
   minimatch@10: 11.0.2
   promptfoo@0.125.1>@hono/node-server: 2.1.8
@@ -1569,7 +1570,7 @@ packages:
       '@smithy/hash-node': '>=4.3.0 <5'
       '@smithy/signature-v4': '>=5.4.0 <6'
       undici: '>=5 <9'
-      ws: ^8.21.0
+      ws: ^8.23.0
       zod: ^3.25 || ^4.0
     peerDependenciesMeta:
       '@aws-sdk/credential-provider-node':
@@ -1984,20 +1985,8 @@ packages:
   wrappy@1.0.2:
     resolution: {integrity: sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ==}
 
-  ws@8.21.3:
-    resolution: {integrity: sha512-201TZ/kPWxoPr/OKWjquZR1SWKXcvxdH+e1xrx89b3YbmzLMFCLfnaG1HFIgWzJOEWZ7MvpK++odZufgYR50Rw==}
-    engines: {node: '>=10.0.0'}
-    peerDependencies:
-      bufferutil: ^4.0.1
-      utf-8-validate: '>=5.0.2'
-    peerDependenciesMeta:
-      bufferutil:
-        optional: true
-      utf-8-validate:
-        optional: true
-
-  ws@8.23.1:
-    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
+  ws@8.23.0:
+    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -2317,7 +2306,7 @@ snapshots:
   '@libsql/isomorphic-ws@0.1.5':
     dependencies:
       '@types/ws': 8.18.1
-      ws: 8.21.3
+      ws: 8.23.0
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -2850,7 +2839,7 @@ snapshots:
       '@socket.io/component-emitter': 3.1.2
       debug: 4.4.3
       engine.io-parser: 5.2.3
-      ws: 8.21.3
+      ws: 8.23.0
       xmlhttprequest-ssl: 2.1.2
     transitivePeerDependencies:
       - bufferutil
@@ -2869,7 +2858,7 @@ snapshots:
       cors: 2.8.6
       debug: 4.4.3
       engine.io-parser: 5.2.3
-      ws: 8.23.1
+      ws: 8.23.0
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -3485,10 +3474,10 @@ snapshots:
     dependencies:
       mimic-function: 5.0.1
 
-  openai@7.31.0(undici@7.30.1)(ws@8.21.3)(zod@4.6.7):
+  openai@7.31.0(undici@7.30.1)(ws@8.23.0)(zod@4.6.7):
     optionalDependencies:
       undici: 7.30.1
-      ws: 8.21.3
+      ws: 8.23.0
       zod: 4.6.7
 
   opener@1.5.2: {}
@@ -3617,7 +3606,7 @@ snapshots:
       mathjs: 15.2.0
       minimatch: 11.0.2
       nunjucks: 3.2.4(chokidar@5.0.0)
-      openai: 7.31.0(undici@7.30.1)(ws@8.21.3)(zod@4.6.7)
+      openai: 7.31.0(undici@7.30.1)(ws@8.23.0)(zod@4.6.7)
       opener: 1.5.2
       ora: 9.4.1
       parse5: 8.0.1
@@ -3637,7 +3626,7 @@ snapshots:
       tsx: 4.23.15
       undici: 7.30.1
       winston: 3.19.0
-      ws: 8.21.3
+      ws: 8.23.0
       zod: 4.6.7
     optionalDependencies:
       '@fal-ai/client': 1.10.1
@@ -3857,7 +3846,7 @@ snapshots:
   socket.io-adapter@2.5.8:
     dependencies:
       debug: 4.4.3
-      ws: 8.21.3
+      ws: 8.23.0
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -4027,9 +4016,7 @@ snapshots:
 
   wrappy@1.0.2: {}
 
-  ws@8.21.3: {}
-
-  ws@8.23.1: {}
+  ws@8.23.0: {}
 
   xml-naming@0.3.0: {}
 
