@@ -485,7 +485,7 @@ test("trigger analysis checks quotations and addresses each supplied sink", asyn
   }
 });
 
-test("the exploitability skill explains how to research a missing package and record the result", async () => {
+test("the CLI prints the bundled investigation skill", async () => {
   const cli = createCliTest(main);
   const deps = dependencies();
   deps.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
@@ -493,14 +493,14 @@ test("the exploitability skill explains how to research a missing package and re
     await cli.runCli(["exploitability", "skill"], deps),
     cli.stderr.text(),
   ).toBe(0);
-  const skill = cli.stdout.text();
-  for (const field of [
-    "record-trigger-analysis",
-    "sinkFrameIndex",
-    "supportingClaims",
-    "questionChecks",
-  ])
-    expect(skill).toContain(field);
+  expect(cli.stdout.text().trimEnd()).toBe(
+    (
+      await readFile(
+        new URL("../docs/dependency-exploitability/SKILL.md", import.meta.url),
+        "utf8",
+      )
+    ).trimEnd(),
+  );
 });
 
 test("hosted runs freeze quoted advisory conditions and resume the original worklist offline", async () => {
@@ -1204,6 +1204,11 @@ async function reviewedStackCheck(
         out.stdout.write(JSON.stringify({ decisions }));
         return 0;
       }
+      expect(
+        argv.some(
+          (arg) => arg.startsWith("tools=") && arg.includes("update_plan"),
+        ),
+      ).toBe(true);
       const investigation = JSON.parse(
         prompt!.split("\n").find((line) => line.startsWith('{"command":'))!,
       );
@@ -1250,10 +1255,28 @@ async function reviewedStackCheck(
           rejected.workItemId,
         ]);
       } else originalState = state;
-      for (let i = 0; i < (previousDraft ? 1 : 2); i++) {
+      const plan = {
+        plan: [{ step: "Inspect caller", status: "in_progress" }],
+      };
+      if (!previousDraft && mode === "correct") {
+        await child("update-plan", plan);
+        const { commands } = await child("tools");
+        expect(commands).toContainEqual(
+          expect.objectContaining({ name: "query-graph" }),
+        );
+        await child("query-graph", {});
+      }
+      const workspace = await child("next");
+      if (mode === "correct") expect(workspace.coverage.plan).toEqual(plan);
+      const { observations, openQuestions, advisoryDetails } = workspace;
+      expect(observations).toHaveLength(2);
+      const batch = [];
+      for (const i of previousDraft ? [0] : [1, 0]) {
         const previous = previousDraft?.assessments[i];
-        const { workItem, receiptId, openQuestions, advisoryDetails } =
-          await child("next");
+        const { id, receiptId } = observations[i];
+        const workItem = (await child("read-evidence", { id: receiptId }))
+          .result.structuredContent;
+        expect(workItem.id).toBe(id);
         if (previous) expect(workItem.id).toBe(previous.workItemId);
         if (!raw) {
           expect(openQuestions).toContain(condition);
@@ -1275,7 +1298,9 @@ async function reviewedStackCheck(
             { items: [row] },
             /attempted check for each deciding question/,
           );
-          expect((await child("next")).workItem.id).toBe(workItem.id);
+          expect((await child("summarize-coverage")).outstanding).toContain(
+            workItem.id,
+          );
         }
         const claim =
           drafts.length === 2
@@ -1317,13 +1342,26 @@ async function reviewedStackCheck(
             /supporting claim/,
           );
         }
+        const item = { ...row, supportingClaims, questionChecks: [check] };
+        if (mode === "correct") batch.push(item);
+        else await child("record-assessments", { items: [item] });
+      }
+      if (batch.length) {
+        if (!previousDraft) {
+          await child(
+            "record-assessments",
+            { items: [batch[0], batch[0]] },
+            /duplicate/,
+          );
+          expect((await child("summarize-coverage")).assessed).toBe(0);
+        }
+        // Reuse the ID across rounds so the first receipt cannot shadow the correction.
         await child("record-assessments", {
-          // Reuse the ID across rounds: the first receipt must not shadow the correction.
-          operationId: "assess-" + i,
-          items: [{ ...row, supportingClaims, questionChecks: [check] }],
+          operationId: "assess",
+          items: batch,
         });
       }
-      expect((await child("next")).workItem).toBeNull();
+      expect((await child("next")).coverage.outstanding).toEqual([]);
       await child("finalize");
       out!.stdout.write("Investigation complete.\n");
       return 0;

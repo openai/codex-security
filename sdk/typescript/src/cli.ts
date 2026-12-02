@@ -11195,6 +11195,8 @@ async function executeDependencyAgent(
             ? agents["default_subagent_reasoning_effort"]
             : model.reasoningEffort,
       },
+    }),
+    ...((request.coordinator || (request.stackTarget && !request.readOnly)) && {
       tools: { update_plan: { enabled: true } },
     }),
   };

@@ -27,6 +27,8 @@ const distModules = [
   "classify-severity-records",
   "codeowners",
   "exploitability/advisory",
+  "exploitability/hosted",
+  "exploitability/analyzers/repository/scopes",
   "exploitability/analyzers/repository/blocked-evidence",
   "exploitability/analyzers/repository/check",
   "exploitability/analyzers/repository/claims",
@@ -35,8 +37,9 @@ const distModules = [
   "exploitability/analyzers/repository/source-evidence",
   "exploitability/analyzers/repository/source-worklist",
   "exploitability/analyzers/stacks/assessment",
+  "exploitability/analyzers/stacks/attribution",
   "exploitability/analyzers/stacks/claims",
-  "exploitability/analyzers/stacks/instructions",
+  "exploitability/instructions",
   "exploitability/analyzers/stacks/launcher",
   "exploitability/analyzers/stacks/live",
   "exploitability/analyzers/stacks/packet",
@@ -51,6 +54,7 @@ const distModules = [
   "exploitability/evidence-sources",
   "exploitability/graph-evidence",
   "exploitability/investigation-session",
+  "exploitability/investigation-workspace",
   "exploitability/linked-resources",
   "exploitability/package",
   "exploitability/python-version",
@@ -258,6 +262,7 @@ const distModules = [
 
 export const packageDistFiles = [
   "package/dist/server/embedding-tokenizer.cdx.json",
+  "package/dist/exploitability/graph-session.js",
   ...distModules.flatMap((module) =>
     ["js", "js.map", "d.ts", "d.ts.map"].map(
       (extension) => `package/dist/${module}.${extension}`,

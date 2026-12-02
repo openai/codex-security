@@ -1,0 +1,139 @@
+import { expect, test } from "bun:test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import { createInvestigationWorkspace } from "../src/exploitability/investigation-workspace.js";
+import { git } from "./git-fixture.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+test("independent workspace connections retain source work and the original graph inputs", async () => {
+  await using tmp = await scopedTemporaryDirectory("investigation-workspace-");
+  const repository = join(tmp.path, "repo");
+  await mkdir(repository);
+  const file = "package.json",
+    paths = [file];
+  const manifest =
+    '{"name":"example-app","dependencies":{"example-codec":"1.2.3"}}';
+  await writeFile(join(repository, file), manifest);
+  git(repository, "init", "--quiet");
+  git(repository, "add", file);
+  git(
+    repository,
+    "-c",
+    "commit.gpgSign=false",
+    "commit",
+    "--quiet",
+    "-m",
+    "Fixture",
+  );
+  const revision = git(repository, "rev-parse", "HEAD");
+  const receipt = {
+    sha256: "receipt",
+    server: "example",
+    tool: "sample",
+    arguments: {},
+    result: {
+      structuredContent: {
+        format: "codex-security-graph-evidence/v1",
+        frame_order: "root_first",
+        observations: [
+          {
+            id: "sample",
+            kind: "sampled_stack",
+            scope: {},
+            frames: [
+              { kind: "symbol", name: "caller" },
+              { kind: "symbol", name: "decode" },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  function connect() {
+    const store = new DependencyAttemptStore(join(tmp.path, "state.sqlite"));
+    store.bindIdentity({ repository, revision });
+    const workspace = createInvestigationWorkspace({
+      store,
+      repository,
+      revision,
+      getRecord: () => receipt,
+    });
+    return {
+      ...workspace,
+      async [Symbol.asyncDispose]() {
+        await workspace.close();
+        store.close();
+      },
+    };
+  }
+  await using a = connect();
+  await using b = connect();
+  const { call: write } = await a.tools(),
+    { call: read } = await b.tools();
+  const update = "update_codex_security_graph",
+    query = "query_codex_security_graph";
+  const plan = { plan: [{ step: "Check caller", status: "in_progress" }] };
+  await write("update_plan", plan);
+  await write(update, {
+    sourceWork: {
+      operation: "append_roster_page",
+      id: "apps",
+      owner: "one",
+      paths,
+      search: "manifests",
+      sourceRefs: [],
+      gaps: [],
+      declaredComplete: true,
+    },
+  });
+  const assign = {
+    operation: "assign_partition",
+    id: "app",
+    rosterId: "apps",
+    owner: "one",
+    paths,
+  };
+  await write(update, { sourceWork: assign });
+  expect(b.coverage()).toMatchObject({
+    plan,
+    sourceWork: { remainingFileCount: 1 },
+  });
+  await expect(
+    read(update, { sourceWork: { ...assign, id: "duplicate" } }),
+  ).rejects.toThrow(/owner/);
+  await read(update, {
+    sourceWork: { operation: "record_examined", partitionId: "app", paths },
+  });
+  expect(a.coverage().limitations).toEqual([]);
+  const saved = (await write(update, {
+    note: {
+      claim: "App declares codec",
+      question: "Which build?",
+      scope: "app",
+      evidence: [{ path: file, startLine: 1, endLine: 1 }],
+    },
+  })) as { note: { id: string } };
+  expect(await read(query, { note: saved.note })).toMatchObject({
+    note: { excerpts: [{ text: manifest }] },
+  });
+
+  await write("trace_codex_security_code", {
+    package: "example-codec",
+    files: paths,
+    max_hops: 0,
+    time_budget_ms: 5000,
+  });
+  await write("ingest_dependency_graph_evidence", {
+    receiptId: receipt.sha256,
+    textBlock: null,
+  });
+  const graph = await write(query, {});
+  expect(graph).toMatchObject({ witnesses_found: 1, observed_calls_found: 1 });
+  const facts = await write(query, { search: "example-codec" });
+  expect(facts).toMatchObject({ matches_found: 1 });
+  // The next connection recovers static facts without rescanning changed files.
+  await writeFile(join(repository, file), "{}");
+  expect(await read(query, {})).toEqual(graph);
+  expect(await read(query, { search: "example-codec" })).toEqual(facts);
+});

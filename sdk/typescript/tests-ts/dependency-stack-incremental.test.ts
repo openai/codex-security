@@ -213,6 +213,8 @@ test("interactive package questions survive resume and use the standard report f
   ])
     expect((await init(args)).code).not.toBe(0);
   expect((await init(flags, { hypothesis })).code).not.toBe(0);
+  // An existing interactive run keeps its incremental stack protocol.
+  expect((await init([])).code).toBe(0);
   const initialized = await init(flags, { callerScope });
   expect(initialized.code, initialized.error).toBe(0);
   const resume = (input?: unknown) =>
