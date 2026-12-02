@@ -1673,6 +1673,11 @@ test("a researched package binds to its service through the observed revision an
     location: "example",
     verdict: "exploitable",
   });
+  const tag = `release.${f.revision}.42`;
+  expect((await verify("example", tag)).version).toBe("1.0.0");
+  await expect(
+    verify("example", tag.replace(f.revision, f.revision.slice(0, 12))),
+  ).rejects.toThrow("source revision");
   for (const wrong of [
     release.replace("1.0.0", "2.0.0"),
     release.replace("example", "another-service"),
