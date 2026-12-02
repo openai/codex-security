@@ -1,5 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
-import {
+import { afterEach, expect, spyOn, test } from "bun:test";
+import fs, {
   chmodSync,
   linkSync,
   mkdirSync,
@@ -19,6 +19,55 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "codex-security-directory-identity-",
 );
 afterEach(cleanup);
+
+const restoredRoot =
+  "keeps a read inside the original scan when another directory takes its place during leaf lookups";
+test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+  restoredRoot,
+  async () => {
+    if (runTestInSubprocess(import.meta.path, restoredRoot)) return;
+    const base = await temporaryDirectory();
+    const scan = join(base, "scan");
+    const replacement = join(base, "replacement");
+    const moved = join(base, "moved");
+    await mkdir(scan);
+    await mkdir(replacement);
+    await writeFile(join(scan, "report.md"), "original");
+    await writeFile(join(replacement, "report.md"), "replacement");
+
+    let attempted = false;
+    const { lstatSync, openSync } = fs;
+    const duringSwap =
+      (lookup: typeof lstatSync | typeof openSync) =>
+      (...args: unknown[]) => {
+        const run = () => Reflect.apply(lookup, fs, args);
+        if (!String(args[0]).endsWith("/report.md")) return run();
+        attempted = true;
+        renameSync(scan, moved);
+        renameSync(replacement, scan);
+        try {
+          return run();
+        } finally {
+          renameSync(scan, replacement);
+          renameSync(moved, scan);
+        }
+      };
+    const stat = spyOn(fs, "lstatSync").mockImplementation(
+      duringSwap(lstatSync),
+    );
+    const open = spyOn(fs, "openSync").mockImplementation(duringSwap(openSync));
+    try {
+      await readScanFile(scan, "report.md", "report").then(
+        (bytes) => expect(bytes.toString()).toBe("original"),
+        (error) => expect(error).toBeInstanceOf(ContractValidationError),
+      );
+      expect(attempted).toBe(true);
+    } finally {
+      stat.mockRestore();
+      open.mockRestore();
+    }
+  },
+);
 
 test.each(["after opening the root", "between documents"] as const)(
   "keeps the scan bound to the same directory %s",

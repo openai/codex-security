@@ -52,7 +52,8 @@ export function openScanReadRoot(path: string) {
 
   function verify() {
     if (closed) throw new Error("Scan directory is closed");
-    verifyIdentity(root, metadata(path));
+    const current = metadata(path);
+    verifyIdentity(root, current);
     if (rootFd !== undefined) {
       verifyIdentity(root, identity(rootFd));
       if (
@@ -61,6 +62,7 @@ export function openScanReadRoot(path: string) {
       )
         throw new Error("Scan directory must remain canonical");
     }
+    return current;
   }
 
   // On Linux, look up each child from a held parent descriptor. Walk again
@@ -78,8 +80,12 @@ export function openScanReadRoot(path: string) {
         if (!info.isDirectory())
           throw new Error("Expected a non-symlink scan file parent");
         const before = parents[index];
-        if (before) verifyIdentity(before, info);
-        else parents.push(info);
+        if (before) {
+          verifyIdentity(before, info);
+          // Detect parents renamed away and restored around a Darwin path lookup.
+          if (process.platform === "darwin" && before.ctimeNs !== info.ctimeNs)
+            throw new Error("Scan file parent changed while opening");
+        } else parents.push(info);
         current = join(linux ? "/proc/self/fd/" + parent : current, part);
         if (linux && index < parts.length - 1) {
           const next = openSync(fsPath(current), directoryFlags);
@@ -96,9 +102,8 @@ export function openScanReadRoot(path: string) {
   return {
     // The caller validates the portable relative path before opening it.
     openFile(relativePath: string) {
-      verify();
+      const parents = [verify()];
       const parts = relativePath.split("/");
-      const parents = [root];
       let fd: number | undefined;
       try {
         const leaf = withLeaf(parts, parents, (current) => {
