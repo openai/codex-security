@@ -152,6 +152,8 @@ async function runCase(scenario, runSkill) {
         scenario.cve,
         "--config",
         config,
+        "--cyber-access-program",
+        "daybreak_blue",
         "--report-file",
         reportFile,
         "--json",

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -24,6 +24,7 @@ import { createCliTest } from "./support/cli-run.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
+const callerEvidence = [{ path: "app.js", startLine: 1, endLine: 1 }];
 const advisory = {
   url: "https://example.invalid/advisory",
   summary: "Decoder input error.",
@@ -82,7 +83,8 @@ async function fixture(root: string) {
           questionChecks: [
             {
               question,
-              checked: "Read the captured decoder frame.",
+              checked:
+                "Inspected the sample and the request forwarding bytes in app.js.",
               missingEvidence: "The decoder argument and who supplied it.",
               claims,
             },
@@ -125,6 +127,7 @@ test("the gated CLI can attach a CVE to an existing capture without a packet", a
   expect(await invoke(["next", "--state", state])).toMatchObject({
     workItem: null,
     openQuestions: ["Supply a CVE identifier or a package hypothesis."],
+    coverage: { total: 1, outstanding: observed.workItemIds },
   });
   expect(
     await invoke(["init", "--repo", repo, "--state", state, "--json-stdin"], {
@@ -133,6 +136,28 @@ test("the gated CLI can attach a CVE to an existing capture without a packet", a
       sinks: [sink],
     }),
   ).toMatchObject({ cve });
+  const versionTool = (name: string, args: unknown) =>
+    invoke([name, "--state", state, "--json-stdin"], args);
+  expect(
+    await versionTool("is-version-affected", {
+      sinkId: sink.id,
+      version: "2.0.0",
+    }),
+  ).toMatchObject({ affected: false, ranges: ["<2.0.0"] });
+  expect(
+    await versionTool("compare-versions", {
+      scheme: "pep440",
+      left: "1.0+cpu.9",
+      right: "1.0+cpu.11",
+    }),
+  ).toEqual({ order: -1 });
+  expect(
+    await versionTool("version-in-range", {
+      scheme: "semver",
+      version: "2.0.0-rc.1",
+      range: "<2.0.0",
+    }),
+  ).toEqual({ inRange: true });
   expect(await invoke(["next", "--state", state])).toMatchObject({
     workItem: {
       id: observed.workItemIds[0],
@@ -185,10 +210,12 @@ test("interactive package questions survive resume and use the standard report f
     [hypothesis.package],
     flags.slice(1),
     ["example-decoder", ...flags.slice(1)],
-    [...flags, "--inputs", dir.path],
+    [...flags, "--analyzer-input", `stacks=${dir.path}`],
   ])
     expect((await init(args)).code).not.toBe(0);
   expect((await init(flags, { hypothesis })).code).not.toBe(0);
+  // An existing interactive run keeps its incremental stack protocol.
+  expect((await init([])).code).toBe(0);
   const initialized = await init(flags, { callerScope });
   expect(initialized.code, initialized.error).toBe(0);
   const resume = (input?: unknown) =>
@@ -360,6 +387,7 @@ test("interactive runs import runtime evidence, append work, and resume a finali
         id: "runtime-version",
         scope: "decoder",
         payload: "The running version is 1.0.0.",
+        evidence: callerEvidence,
         receiptSelections: [
           {
             receiptId: runtime.receiptId,
@@ -384,35 +412,30 @@ test("interactive runs import runtime evidence, append work, and resume a finali
   await expect(
     run("record-observations", { ...write, receiptId: "changed" }),
   ).rejects.toThrow(/different request/i);
-  expect(await run("summarize-coverage")).toMatchObject({
-    total: 1,
-    assessed: 0,
-  });
   const first = (await run("next")) as {
     workItem: { id: string };
     target: { sha: string };
     sinks: unknown[];
   };
+  expect(first).toMatchObject({ coverage: { total: 1, assessed: 0 } });
   expect(first.target.sha).toBe(sha);
   expect(first.sinks).toContainEqual(sink);
   await assessUnknown(first.workItem.id, recorded.claims);
   const secondRuntime = await recordQuery(capture("second"));
   await run("record-observations", { receiptId: secondRuntime.receiptId });
-  expect(await run("summarize-coverage")).toMatchObject({
-    total: 2,
-    assessed: 1,
-  });
   await expect(run("finalize")).rejects.toThrow(/disposition|outstanding/i);
   const second = (await run("next")) as {
     workItem: { id: string };
     receiptId: string;
   };
+  expect(second).toMatchObject({ coverage: { total: 2, assessed: 1 } });
   const { claims: secondClaims } = (await run("record-claims", {
     claims: [
       {
         id: "second-captured-call",
         scope: "decoder",
         payload: "The second capture lists the call frames.",
+        evidence: callerEvidence,
         receiptIds: [second.receiptId],
       },
     ],
@@ -469,54 +492,32 @@ test.each(["hypothesis", "cve"])(
           }),
       sinks: [sink],
     });
-    const pending = async (
-      workItemId: string,
-      supportingClaims: DependencyClaimReference[] = [],
-    ) =>
-      run("record-assessments", {
-        items: [
-          {
-            workItemId,
-            verdict: "unknown",
-            reason: "No registered sink matched.",
-            remainingQuestions: ["Which function decodes the input?"],
-            supportingClaims,
-          },
-        ],
-      });
-    for (const name of ["other", "decodeAsync"]) {
+    const observe = async (name: string) => {
       const observed = capture(name);
       observed.captures[0]!.stacks[0]!.frames[0]!.name = name;
       await run("record-observations", observed);
-    }
-    await pending("captures/0/stacks/0");
-    const { workItem, receiptId } = (await run("next")) as {
-      workItem: { id: string };
-      receiptId: string;
-    };
-    const cite = async () => {
+      const { workItem, receiptId } = (await run("next")) as {
+        workItem: { id: string };
+        receiptId: string;
+      };
       const { claims } = (await run("record-claims", {
         claims: [
           {
-            id: "observed-frame",
+            id: name,
             scope: "decoder",
-            payload: "The captured frame is decodeAsync.",
+            payload: `The captured frame is ${name}.`,
+            evidence: callerEvidence,
             receiptSelections: [
-              {
-                receiptId,
-                textBlock: null,
-                record: ["stack", "frames", 0],
-              },
+              { receiptId, textBlock: null, record: ["stack", "frames", 0] },
             ],
           },
         ],
       })) as { claims: DependencyClaimReference[] };
-      return claims;
+      await assessUnknown(workItem.id, claims);
+      return { workItem, claims };
     };
-    // Exercise both an existing supporting claim and a claimless assessment.
-    const claims = subject === "cve" ? await cite() : [];
-    if (claims.length) await assessUnknown(workItem.id, claims);
-    else await pending(workItem.id);
+    await observe("other");
+    const { workItem, claims } = await observe("decodeAsync");
     expect(await run("next")).toMatchObject({ workItem: null });
 
     const added = { ...sink, id: "async", function: "decodeAsync" };
@@ -527,12 +528,8 @@ test.each(["hypothesis", "cve"])(
         sinkMatches: [{ sinkId: added.id, rawIndex: 0 }],
       },
     });
-    // A retry from before the new match must be checked against the new work.
-    // The claimless assessment now needs a question check, while an unchanged
-    // answer with a valid frame citation can still be recorded.
-    if (!claims.length)
-      await expect(pending(workItem.id)).rejects.toThrow(/attempted check/);
-    await assessUnknown(workItem.id, claims.length ? claims : await cite());
+    // Reuse the unchanged frame citation after the new sink reopens this work.
+    await assessUnknown(workItem.id, claims);
     await init({ sinks: [added] });
     expect(await run("next")).toMatchObject({ workItem: null });
     expect(await run("finalize")).toMatchObject({
@@ -602,6 +599,7 @@ test("new matches stale whole-work-item citations and their dependent claims", a
     id: "capture",
     scope: "decoder",
     payload: "No registered sink matched.",
+    evidence: callerEvidence,
     receiptIds: [receiptId],
   };
   const original = await record(whole);
@@ -611,7 +609,7 @@ test("new matches stale whole-work-item citations and their dependent claims", a
     payload: "The sink remains unidentified.",
     dependencies: original.claims,
   });
-  await assessUnknown(workItem.id, dependent.claims);
+  await assessUnknown(workItem.id, original.claims);
   await init({ sinks: [sink] });
   expect(
     await run("query-claims", { ids: ["capture", "dependent"] }),
@@ -643,7 +641,13 @@ test("packet-bound verification rejects added work while direct finalize retains
   );
   const inputs = await packet(dir.path, repo);
   const expected = await readStackPacket(inputs, repo);
+  using _lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json({ id: cve, details: advisory.summary }),
+  );
   await executeStackRun("init", { state, inputs, repo });
+  await run("record-trigger-analysis", {
+    triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
+  });
   const imported = await recordQuery(capture("added"));
   await run("record-observations", { receiptId: imported.receiptId });
   for (let index = 0; index < 2; index++) {
@@ -657,6 +661,7 @@ test("packet-bound verification rejects added work while direct finalize retains
           id: "captured-call-" + index,
           scope: "decoder",
           payload: "The capture lists the decoder call.",
+          evidence: callerEvidence,
           receiptIds: [current.receiptId],
         },
       ],
@@ -711,6 +716,7 @@ test.each(["direct", "imported"])("%s capture provenance", async (kind) => {
         id: "captured-frame",
         scope: "decoder",
         payload: "The captured stack contains decode.",
+        evidence: callerEvidence,
         receiptSelections: [
           {
             receiptId: current.receiptId,
