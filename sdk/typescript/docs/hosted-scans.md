@@ -208,6 +208,12 @@ State transfers include private inventories named
 `<scope-input-filename>.scoped-<24 lowercase hex digits>.jsonl`. Hosts can
 remove the request's private inventories after execution finishes.
 
+Before using the bundled diff review tools, the host must bind `scanId` to
+the executor's thread. Run
+`scripts/workbench_db.py set-scan-thread --scan-id ID --thread-id THREAD`
+from `pluginRoot` with the supplied Python interpreter and environment. Send
+the same thread ID in MCP request metadata (`_meta["openai/threadId"]`).
+
 Run the plugin stdio server from
 `pluginRoot/scripts/launch_codex_security_mcp --stdio` with the supplied
 environment. The executor needs the target files, plugin skills and registered
