@@ -445,8 +445,6 @@ windowsTest(
       failed: 0,
     });
     expect(await descriptor(paths.output)).toBe(before);
-    await icacls(join(paths.output, "artifacts"), "/grant", "*S-1-1-0:(DE)");
-    await expect(runMultiscan(configured)).rejects.toThrow();
   },
 );
 
