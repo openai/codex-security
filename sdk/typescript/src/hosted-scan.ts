@@ -24,18 +24,26 @@ import { severityRubricSnapshotSchema } from "./classify-severity-records.js";
 import { errorMessage } from "./errors.js";
 import {
   abortable,
+  DiffTarget,
+  normalizeExcludedPaths,
   normalizeRepository,
   repositoryRevision,
+  resolveGitRef,
 } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
-/** Hosted v2 mirrors repository/paths targets; only Standard scans are supported. */
+const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+
 export const HostedScanInputSchema = z.strictObject({
   version: z.literal(2),
   repository: z.string().min(1),
-  revision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  revision: commitId,
+  baseRevision: commitId.optional(),
   scope: z
-    .strictObject({ paths: z.array(z.string().min(1)).min(1) })
+    .strictObject({
+      paths: z.array(z.string().min(1)).min(1),
+      excludePaths: z.array(z.string().min(1)).optional(),
+    })
     .optional(),
   outputDirectory: z.string().min(1),
   stateDirectory: z.string().min(1),
@@ -119,6 +127,18 @@ export function normalizeHostedPaths(
       "Repository scope cannot be mixed with narrower paths.",
     );
   return normalized;
+}
+
+function normalizeHostedExclusions(
+  paths: readonly string[] | undefined,
+): string[] {
+  try {
+    const normalized = normalizeExcludedPaths(paths);
+    for (const path of normalized) safeScopePath(path);
+    return normalized.sort(comparePaths);
+  } catch (error) {
+    throw new HostedScanPreparationError("scope_syntax", errorMessage(error));
+  }
 }
 
 /** Validate every path at the frozen commit before registering a scan/executing. */
@@ -211,18 +231,32 @@ export function runHostedScan(
 export async function runHostedScanInternal(
   surface: CodexSecuritySurface,
   value: HostedScanInput,
-  options: HostedScanOptions,
+  options: HostedScanOptions & { diff?: string },
 ) {
   const input = HostedScanInputSchema.parse(value);
+  const baseRef = options.diff ?? input.baseRevision;
+  const excludePaths = normalizeHostedExclusions(input.scope?.excludePaths);
   const context = {
     repository: input.repository,
     revision: input.revision,
-    scope: { paths: normalizeHostedPaths(input.scope?.paths) },
+    ...(input.baseRevision && { baseRevision: input.baseRevision }),
+    scope: {
+      paths: normalizeHostedPaths(input.scope?.paths),
+      ...(excludePaths.length ? { excludePaths } : {}),
+    },
     identity: input.identity,
     ...(input.severityRubric === undefined
       ? {}
       : { severityRubric: input.severityRubric }),
   };
+  if (
+    baseRef !== undefined &&
+    (context.scope.paths[0] !== "." || excludePaths.length > 0)
+  )
+    throw new HostedScanPreparationError(
+      "scope_syntax",
+      "Hosted diff scans cannot be combined with a path scope.",
+    );
   let execution: ScanExecutionResult | undefined;
   let request: ScanExecutionRequest | undefined;
   let scanId: string | undefined;
@@ -249,6 +283,19 @@ export async function runHostedScanInternal(
   });
   try {
     context.repository = await prepareHostedRepository(context, options.signal);
+    if (baseRef !== undefined) {
+      const resolvedBase = await resolveGitRef(
+        context.repository,
+        baseRef,
+        options.signal,
+      );
+      if (input.baseRevision && resolvedBase !== input.baseRevision)
+        throw new HostedScanPreparationError(
+          "revision_mismatch",
+          "Diff base does not match the frozen baseRevision.",
+        );
+      context.baseRevision = resolvedBase;
+    }
   } catch (error) {
     if (
       options.signal?.aborted &&
@@ -295,12 +342,15 @@ export async function runHostedScanInternal(
     { surface },
   );
   try {
+    const { baseRevision, revision } = context;
     const result = await client.run(context.repository, {
-      target:
-        context.scope.paths[0] === "."
+      target: baseRevision
+        ? DiffTarget.refs({ base: baseRevision, head: revision })
+        : context.scope.paths[0] === "."
           ? "repository"
           : context.scope.paths.map((path) => `./${path}`),
       mode: "standard",
+      excludePaths,
       outputDir: outputDirectory,
       signal: options.signal,
       ownerSuggestions: input.ownerSuggestions,
@@ -322,20 +372,29 @@ export async function runHostedScanInternal(
         onEvent({ type: "activity", activity });
       },
     });
+    const { target } = result.manifest.scan;
     if (
-      result.manifest.scan.target.revision !== context.revision ||
+      (baseRevision ? target.headRevision : target.revision) !== revision ||
       // Owner cancellation cannot invalidate an already sealed base scan.
-      (await repositoryRevision(context.repository)) !== context.revision
+      (await repositoryRevision(context.repository)) !== revision
     )
       throw new Error(
         "Checkout changed from the frozen revision during execution.",
       );
     if (
+      baseRevision &&
+      (target.kind !== "git_diff" || target.baseRevision !== baseRevision)
+    )
+      throw new Error("Completed artifacts do not match the requested diff.");
+    if (
       !isDeepStrictEqual(
         [...result.manifest.scan.scope.includePaths].sort(comparePaths),
         context.scope.paths,
       ) ||
-      result.manifest.scan.scope.excludePaths.length !== 0
+      !isDeepStrictEqual(
+        [...result.manifest.scan.scope.excludePaths].sort(comparePaths),
+        excludePaths,
+      )
     )
       throw new Error("Completed artifacts do not match the requested scope.");
     const sources = result.manifest.scan["preservedSources"];

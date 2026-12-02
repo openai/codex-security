@@ -199,10 +199,14 @@ test.each([
 
 test.each(["inline", "native"] as const)(
   "a reviewed check using the %s profile calls only selected evidence sources and reviews the original replies",
-  checkReviewed,
+  (source) => checkReviewed(source),
 );
 
-async function checkReviewed(source: "inline" | "native") {
+test("an explicit Cyber access program reaches investigator and reviewer turns", async () => {
+  await checkReviewed("inline", true);
+});
+
+async function checkReviewed(source: "inline" | "native", blue = false) {
   await using repo = await scopedTemporaryDirectory("dependency-evidence-cli-");
   await commitFixture(repo.path);
   const server = { command: "fixture-server", enabled_tools: ["read_build"] };
@@ -250,7 +254,8 @@ async function checkReviewed(source: "inline" | "native") {
       "--config",
       config,
       "--codex",
-      'model_provider="openrouter"',
+      `model_provider="${blue ? "openai" : "openrouter"}"`,
+      ...(blue ? ["--cyber-access-program", "daybreak_blue"] : []),
       "--codex",
       "features.multi_agent_v2.max_concurrent_threads_per_session=49",
       "--codex",
@@ -281,9 +286,24 @@ async function checkReviewed(source: "inline" | "native") {
       },
       async onCodex(args, output, _environment, prompt) {
         expect(args.join(" ")).not.toContain("synthetic-private-value");
-        expect(args).toContain('model_provider="openrouter"');
+        expect(args).toContain(
+          `model_provider="${blue ? "openai" : "openrouter"}"`,
+        );
         expect(args).toContain('model="fixture-model"');
         expect(args[0]).toBe(output?.appServer ? "app-server" : "exec");
+        if (blue) {
+          if (output?.appServer)
+            expect(output.appServer.cyberAccessProgram).toBe("daybreak_blue");
+          else {
+            expect(args).toContain("--cyber-access-program");
+            expect(args[args.indexOf("--cyber-access-program") + 1]).toBe(
+              "daybreak_blue",
+            );
+          }
+          expect(
+            parseToml(args.find((v) => v.startsWith("features="))!)["features"],
+          ).toMatchObject({ api_key_cyber_access_programs: true });
+        }
         expect(output?.command).toBe("exploitability");
         expect(requestMetadata(args)).toMatchObject({
           codex_security_surface: "cli",
@@ -381,7 +401,9 @@ async function checkReviewed(source: "inline" | "native") {
             {
               ...output!.appServer!,
               linkedEvidence: undefined,
-              cyberAccessProgram: "standard",
+              cyberAccessProgram: blue
+                ? output!.appServer!.cyberAccessProgram
+                : "standard",
               input: new Writable({
                 write(chunk, _encoding, done) {
                   requests.push(JSON.parse(chunk.toString()));
@@ -392,7 +414,9 @@ async function checkReviewed(source: "inline" | "native") {
           );
           expect(
             requests.find((r) => r.method === "turn/start")?.params,
-          ).toMatchObject({ cyberAccessProgram: "standard" });
+          ).toMatchObject({
+            cyberAccessProgram: blue ? "daybreakBlue" : "standard",
+          });
           expect(output?.investigationServers).toEqual({
             builds: server,
             dependency_investigation: expect.objectContaining({
@@ -515,7 +539,7 @@ async function checkReviewed(source: "inline" | "native") {
     expect.objectContaining({
       schemaVersion: 1,
       subject: "sample",
-      program: "standard",
+      program: blue ? "daybreak_blue" : "standard",
     }),
   ]);
   const trace = events.find(
@@ -538,7 +562,7 @@ async function checkReviewed(source: "inline" | "native") {
     type: "finished",
     outcome: "completed",
   });
-  expect(stderr.text()).toContain("standard");
+  expect(stderr.text()).toContain(blue ? "daybreak_blue" : "standard");
   expect(stderr.text()).toContain(reportPath);
   expect(stderr.text()).not.toContain("\u001b");
   expect(report.subject).toEqual({

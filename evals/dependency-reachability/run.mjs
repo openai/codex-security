@@ -96,38 +96,58 @@ async function runJson(repo, args, input) {
   return JSON.parse(result.stdout.toString("utf8"));
 }
 async function initialize(fixture) {
-  const { prepareStackPacket } = await import(
-    pathToFileURL(
-      join(
-        dirname(cli),
-        "..",
-        "dist",
-        "exploitability/analyzers/stacks/packet.js",
-      ),
-    ).href
-  );
+  const sdk = (file) =>
+    import(
+      pathToFileURL(join(dirname(cli), "..", "dist/exploitability", file)).href
+    );
+  const { prepareStackPacket } = await sdk("analyzers/stacks/packet.js");
+  const { executeStackRun } = await sdk("analyzers/stacks/run.js");
+  const { lookupDependencyAdvisory } = await sdk("advisory.js");
   const attempt = await mkdtemp(join(scratch, "attempt-"));
   const inputs = join(attempt, "inputs"),
     state = join(attempt, "state.sqlite");
-  const { manifest } = await prepareStackPacket({
-    cve: summaryCve,
-    sourcesPath: join(fixture.input, "sources.json"),
-    sinksPath: join(fixture.input, "sinks.json"),
-    stacksPath: join(fixture.input, "stacks.json"),
-    inputsDir: inputs,
-    repository: fixture.repo,
-    toolRevision: "eval-harness",
-  });
-  await runJson(fixture.repo, [
-    "run",
-    "init",
-    "--state",
-    state,
-    "--inputs",
-    inputs,
-    "--repo",
-    fixture.repo,
-  ]);
+  const [sink] = fixture.docs.sinks.sinks;
+  const { summary } = fixture.advisory;
+  const { manifest } = await prepareStackPacket(
+    {
+      cve: summaryCve,
+      sourcesPath: join(fixture.input, "sources.json"),
+      sinksPath: join(fixture.input, "sinks.json"),
+      stacksPath: join(fixture.input, "stacks.json"),
+      inputsDir: inputs,
+      repository: fixture.repo,
+      toolRevision: "eval-harness",
+    },
+    {
+      lookupCve: () =>
+        lookupDependencyAdvisory(summaryCve, undefined, async () =>
+          Response.json({
+            id: summaryCve,
+            details: summary,
+            affected: [
+              {
+                package: { ecosystem: "npm", name: sink.package },
+                versions: ["0.2.0"],
+              },
+            ],
+          }),
+        ),
+      analyze: () => [
+        {
+          sinkId: sink.id,
+          conditions: [
+            {
+              advisoryId: summaryCve,
+              label: sink.preconditions[0],
+              quote: summary,
+            },
+          ],
+        },
+      ],
+    },
+  );
+  // Seed the stack analyzer as `check` does. A new CLI `run init` starts a repository investigation.
+  await executeStackRun("init", { state, inputs, repo: fixture.repo });
   const tool = (verb, input) =>
     runJson(
       fixture.repo,
