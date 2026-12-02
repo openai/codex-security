@@ -17,9 +17,11 @@ import re
 import stat
 import struct
 import sys
-from collections.abc import Callable, Iterator
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TextIO
 from urllib.parse import quote, urlsplit
@@ -108,6 +110,13 @@ WINDOWS_UNSAFE_PATH_COMPONENT_RE = re.compile(
 class ContractError(ValueError):
     """Raised when a completed scan does not satisfy the additive contract."""
 
+    def __init__(
+        self, message: str, *, reason: str = "validation_failed", location: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.location = location
+
 
 class ScanLocalIOError(ContractError):
     """Raised when scan-local storage I/O fails, distinct from path validation."""
@@ -173,7 +182,7 @@ def threat_model_provenance(manifest: dict[str, Any]) -> dict[str, Any]:
     scan = _require_dict(manifest, "scan", "manifest")
     target = _require_dict(scan, "target", "manifest.scan") if "target" in scan else {}
     status = scan.get("status")
-    if status == "completed" and not scan.get("sealedAt"):
+    if status == "completed" and not manifest_is_sealed(scan):
         status = "draft"
     return {
         "source": "scan",
@@ -183,7 +192,7 @@ def threat_model_provenance(manifest: dict[str, Any]) -> dict[str, Any]:
         "snapshotDigest": target.get("snapshotDigest"),
         "scanScope": scan.get("scope"),
         "status": status,
-        "provisional": scan.get("status") != "completed" or not scan.get("sealedAt"),
+        "provisional": status != "completed",
     }
 
 
@@ -408,24 +417,32 @@ def _require_safe_json_string(value: str, context: str) -> None:
         raise ContractError(f"{context}: expected well-formed Unicode JSON strings") from exc
 
 
+def _required_field_error(value: Any, location: str, expected: str) -> ContractError:
+    return ContractError(
+        f"{location}: expected {expected}",
+        reason="missing_required_field" if value is None else "invalid_required_field",
+        location=location,
+    )
+
+
 def _require_dict(payload: dict[str, Any], key: str, context: str) -> dict[str, Any]:
     value = payload.get(key)
     if not isinstance(value, dict):
-        raise ContractError(f"{context}.{key}: expected an object")
+        raise _required_field_error(value, f"{context}.{key}", "an object")
     return value
 
 
 def _require_list(payload: dict[str, Any], key: str, context: str) -> list[Any]:
     value = payload.get(key)
     if not isinstance(value, list):
-        raise ContractError(f"{context}.{key}: expected an array")
+        raise _required_field_error(value, f"{context}.{key}", "an array")
     return value
 
 
 def _require_str(payload: dict[str, Any], key: str, context: str) -> str:
     value = payload.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise ContractError(f"{context}.{key}: expected a non-empty string")
+        raise _required_field_error(value, f"{context}.{key}", "a non-empty string")
     return value
 
 
@@ -629,7 +646,9 @@ def _open_scan_local_file_with_path(
             # The Windows backend retains native ERROR_FILE/PATH_NOT_FOUND codes.
             if exc.errno in {2, 3}:
                 raise MissingScanLocalFileError(
-                    f"{context}: expected a file inside the scan directory"
+                    f"{context}: expected a file inside the scan directory",
+                    reason="missing_artifact",
+                    location=relative_path,
                 ) from exc
             raise ContractError(str(exc)) from exc
     root_fd: int | None = None
@@ -648,7 +667,9 @@ def _open_scan_local_file_with_path(
         except OSError as exc:
             if exc.errno == errno.ENOENT:
                 raise MissingScanLocalFileError(
-                    f"{context}: expected a file inside the scan directory"
+                    f"{context}: expected a file inside the scan directory",
+                    reason="missing_artifact",
+                    location=relative_path,
                 ) from exc
             if exc.errno == errno.ELOOP:
                 try:
@@ -749,7 +770,9 @@ def _read_scan_local_json_with_metadata(
         try:
             payload = _loads_json(raw.decode("utf-8-sig"))
         except (UnicodeDecodeError, ValueError) as exc:
-            raise ContractError(f"{context}: invalid JSON: {exc}") from exc
+            raise ContractError(
+                f"{context}: invalid JSON: {exc}", reason="invalid_json", location=relative_path
+            ) from exc
         if not isinstance(payload, dict):
             raise ContractError(f"{context}: expected a JSON object")
         _require_safe_json_value(payload, context, validate_strings=False)
@@ -1765,6 +1788,27 @@ def path_within_scope(path: str, scope: str) -> bool:
     return candidate.is_relative_to(requested)
 
 
+def finding_within_scope(
+    finding: dict[str, Any],
+    scope: Sequence[tuple[str, bool]] | None,
+    exclusions: Sequence[str] = (),
+) -> bool:
+    locations = finding.get("locations")
+    if not isinstance(locations, list):
+        return False
+    for location in locations:
+        if not isinstance(location, dict) or not isinstance(name := location.get("path"), str):
+            continue
+        if any(path_within_scope(name, path) for path in exclusions):
+            continue
+        if scope is None or any(
+            PurePosixPath(name) == PurePosixPath(path) if is_file else path_within_scope(name, path)
+            for path, is_file in scope
+        ):
+            return True
+    return False
+
+
 def _validate_finding(finding: dict[str, Any], context: str) -> None:
     for key in ("findingId", "occurrenceId", "ruleId", "title", "summary", "remediation"):
         _require_str(finding, key, context)
@@ -1966,10 +2010,12 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ContractError(f"manifest.schemaVersion: expected {SCHEMA_VERSION}")
     scan = _require_dict(manifest, "scan", "manifest")
-    for key in ("id", "startedAt", "completedAt", "sealedAt"):
+    for key in ("id", "startedAt", "completedAt"):
         _require_str(scan, key, "manifest.scan")
     if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
         raise ContractError("manifest.scan.status: expected a terminal scan outcome")
+    if scan["status"] == "completed" and scan.get("complete") is False:
+        raise ContractError("manifest.scan: cannot validate an incomplete scan as completed")
     producer = _require_dict(scan, "producer", "manifest.scan")
     _require_str(producer, "name", "manifest.scan.producer")
     _require_str(producer, "version", "manifest.scan.producer")
@@ -1998,7 +2044,9 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     for required_path in ("findings.json", *(["coverage.json"] if "coverageRef" in scan else [])):
         if required_path not in artifact_paths:
             raise ContractError(
-                f"manifest.scan.artifacts: missing required artifact: {required_path}"
+                f"manifest.scan.artifacts: missing required artifact: {required_path}",
+                reason="missing_artifact_record",
+                location=required_path,
             )
     _require_safe_json_value(manifest, "scan-manifest.json")
 
@@ -2200,7 +2248,11 @@ def _validate_schema_node(
                     _validate_schema_node(value, then_schema, context, root_schema)
         for key in schema.get("required", []):
             if key not in value:
-                raise ContractError(f"{context}.{key}: missing required schema property")
+                raise ContractError(
+                    f"{context}.{key}: missing required schema property",
+                    reason="missing_required_field",
+                    location=f"{context}.{key}",
+                )
         if "minProperties" in schema and len(value) < schema["minProperties"]:
             raise ContractError(f"{context}: object has too few properties")
         properties = schema.get("properties", {})
@@ -2339,61 +2391,35 @@ def _github_line_hashes(
     handle: TextIO,
     requested_lines: set[int] | None = None,
 ) -> dict[int, str]:
-    window = [0] * GITHUB_HASH_BLOCK_SIZE
-    line_numbers = [-1] * GITHUB_HASH_BLOCK_SIZE
+    """Hash each line's first window of normalized UTF-16 units, continuing across lines."""
+    window = deque([0] * GITHUB_HASH_BLOCK_SIZE)
     hash_counts: dict[str, int] = {}
     hashes: dict[int, str] = {}
     first_mod = pow(GITHUB_HASH_MOD, GITHUB_HASH_BLOCK_SIZE, 1 << 64)
     hash_raw = 0
-    index = 0
     line_number = 0
-    line_start = True
-    previous_was_cr = False
+    newlines = io.IncrementalNewlineDecoder(None, translate=True)
 
-    def output_hash() -> None:
-        nonlocal index
-        hash_value = format(hash_raw & GITHUB_HASH_MASK, "x")
-        hash_counts[hash_value] = hash_counts.get(hash_value, 0) + 1
-        line_number = line_numbers[index]
-        if requested_lines is None or line_number in requested_lines:
-            hashes[line_number] = f"{hash_value}:{hash_counts[hash_value]}"
-        line_numbers[index] = -1
-
-    def update_hash(current: int) -> None:
-        nonlocal hash_raw, index
-        beginning = window[index]
-        window[index] = current
-        hash_raw = (GITHUB_HASH_MOD * hash_raw + current - first_mod * beginning) & GITHUB_HASH_MASK
-        index = (index + 1) % GITHUB_HASH_BLOCK_SIZE
-
-    def process_character(current: int) -> None:
-        nonlocal line_number, line_start, previous_was_cr
-        if current in {ord(" "), ord("\t")} or (previous_was_cr and current == ord("\n")):
-            previous_was_cr = False
-            return
-        if current == ord("\r"):
-            current = ord("\n")
-            previous_was_cr = True
-        else:
-            previous_was_cr = False
-        if line_numbers[index] != -1:
-            output_hash()
-        if line_start:
-            line_start = False
-            line_number += 1
-            line_numbers[index] = line_number
-        if current == ord("\n"):
-            line_start = True
-        update_hash(current)
-
-    while chunk := handle.read(SOURCE_READ_CHUNK_SIZE):
-        for (code_unit,) in struct.iter_unpack("<H", chunk.encode("utf-16-le")):
-            process_character(code_unit)
-    process_character(GITHUB_HASH_EOF)
-    for _ in range(GITHUB_HASH_BLOCK_SIZE):
-        if line_numbers[index] != -1:
-            output_hash()
-        update_hash(0)
+    # A line's window is complete when its preceding newline leaves the window.
+    # Supply that newline for the first line and pad the final window after EOF.
+    chunks = iter(lambda: handle.read(SOURCE_READ_CHUNK_SIZE), "")
+    tail = chr(GITHUB_HASH_EOF) + "\0" * (GITHUB_HASH_BLOCK_SIZE - 1)
+    for chunk in chain(("\n",), chunks, (tail,)):
+        chunk = newlines.decode(chunk)
+        for space in (" ", "\t"):
+            chunk = chunk.replace(space, "")
+        for (current,) in struct.iter_unpack("<H", chunk.encode("utf-16-le")):
+            beginning = window.popleft()
+            window.append(current)
+            hash_raw = (
+                GITHUB_HASH_MOD * hash_raw + current - first_mod * beginning
+            ) & GITHUB_HASH_MASK
+            if beginning == ord("\n"):
+                line_number += 1
+                hash_value = format(hash_raw, "x")
+                hash_counts[hash_value] = hash_counts.get(hash_value, 0) + 1
+                if requested_lines is None or line_number in requested_lines:
+                    hashes[line_number] = f"{hash_value}:{hash_counts[hash_value]}"
     return hashes
 
 
@@ -2704,12 +2730,9 @@ def _validate_existing_seal(
     *,
     artifact_contents: dict[str, bytes] | None = None,
 ) -> None:
-    sealed_at = scan.get("sealedAt")
     artifacts = scan.get("artifacts")
-    if sealed_at is None and artifacts is None:
+    if artifacts is None:
         return
-    if sealed_at != scan.get("completedAt"):
-        raise ContractError("manifest.scan.sealedAt: must match completedAt")
     if not isinstance(artifacts, list) or not artifacts:
         raise ContractError("manifest.scan.artifacts: sealed manifest requires artifact records")
     artifact_collision_keys: set[str] = set()
@@ -2724,7 +2747,11 @@ def _validate_existing_seal(
             else _sha256_scan_local_file(scan_dir, path, context)
         )
         if actual_sha256 != expected_sha256:
-            raise ContractError(f"{context}: sealed artifact changed or is missing")
+            raise ContractError(
+                f"{context}: sealed artifact changed or is missing",
+                reason="artifact_digest_mismatch",
+                location=path,
+            )
 
 
 def _read_scan_artifacts(
@@ -2760,7 +2787,7 @@ def _read_sealed_scan(
     manifest = _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
     scan = _require_dict(manifest, "scan", "manifest")
     _validate_contract_refs(scan)
-    if scan.get("sealedAt") is None or scan.get("artifacts") is None:
+    if not manifest_is_sealed(scan):
         raise ContractError(f"manifest.scan: {required_for} requires a sealed scan")
     findings, coverage, findings_bytes = _read_sealed_artifacts(scan_dir, scan)
     _validate_manifest(manifest)
@@ -3080,8 +3107,8 @@ class PreparedScanFinalization(NamedTuple):
 
 
 def manifest_is_sealed(scan: dict[str, Any]) -> bool:
-    """Return whether the manifest records a seal time or sealed artifacts."""
-    return scan.get("sealedAt") is not None or scan.get("artifacts") not in (None, [])
+    """Return whether the manifest claims an artifact index that must be verified."""
+    return scan.get("artifacts") not in (None, [])
 
 
 def _prepare_scan_finalization(
@@ -3106,7 +3133,7 @@ def _prepare_scan_finalization(
         else _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
     )
     scan = _require_dict(manifest, "scan", "manifest")
-    if scan.get("sealedAt") is None and scan.get("artifacts") == []:
+    if scan.get("artifacts") == []:
         del scan["artifacts"]
     was_sealed = manifest_is_sealed(scan)
     if (
@@ -3118,6 +3145,8 @@ def _prepare_scan_finalization(
     ):
         scan["coverageRef"] = "coverage.json"
     if not was_sealed:
+        # Fresh publication drops obsolete metadata copied from an older input.
+        scan.pop("sealedAt", None)
         _populate_unsealed_manifest_envelope(manifest, scan, completion_binding)
     _validate_contract_refs(scan)
     if draft_documents is None:
@@ -3153,7 +3182,6 @@ def _prepare_scan_finalization(
             f"coverage.mode: must match selected scan mode {expected_coverage_mode}"
         )
     _validate_existing_seal(scan_dir, scan, artifact_contents=contents)
-    scan["sealedAt"] = _require_str(scan, "completedAt", "manifest.scan")
     _validate_target(_require_dict(scan, "target", "manifest.scan"))
     _validate_completion_binding(manifest, findings, coverage, completion_binding)
     findings_for_validation = (
@@ -3209,19 +3237,7 @@ def _prepare_scan_finalization(
         scoped_findings = []
         excluded_findings = []
         for finding in findings["findings"]:
-            in_scope = any(
-                not any(path_within_scope(location["path"], path) for path in requested_exclusions)
-                and (
-                    finding_scope is None
-                    or any(
-                        PurePosixPath(location["path"]) == PurePosixPath(path)
-                        if is_file
-                        else path_within_scope(location["path"], path)
-                        for path, is_file in finding_scope
-                    )
-                )
-                for location in finding["locations"]
-            )
+            in_scope = finding_within_scope(finding, finding_scope, requested_exclusions)
             (scoped_findings if in_scope else excluded_findings).append(finding)
         if was_sealed and len(scoped_findings) != len(findings["findings"]):
             label = "Deep scan" if finding_scope is not None else "scan"

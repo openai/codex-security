@@ -148,6 +148,16 @@ const cases: [string, unknown, boolean][] = [
     false,
   ],
   ["nonpositive cost", { limits: { max_cost_usd_per_scan: 0 } }, false],
+  [
+    "sources belong to the check command",
+    { exploitability: { sources: [{ function: "handle" }] } },
+    false,
+  ],
+  [
+    "sinks belong to the check command",
+    { exploitability: { sinks: [{ function: "decode" }] } },
+    false,
+  ],
   ["incorrect native model type", { codex: { model: 42 } }, false],
 ];
 
