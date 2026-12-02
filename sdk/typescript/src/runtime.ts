@@ -2781,8 +2781,7 @@ export async function createIsolatedHome(
   try {
     if ((process.umask() & 0o700) !== 0) await chmod(path, 0o700);
     const home = await validatePreparedOutputDir(path, validateLocation);
-    if (process.platform === "win32")
-      await requirePrivateCredentialHome(await lstat(home), home);
+    await requirePrivateCredentialHome(await lstat(home), home);
     return home;
   } catch (error) {
     await rmdir(path).catch(() => undefined);
@@ -3187,16 +3186,20 @@ export async function prepareWindowsScanPluginZip(
       const canonical = candidate.value;
       if (protectedPath(canonical) || isWithin(scanDirectory, canonical))
         continue;
-      // Host-side plugin helpers may execute from this copy. A sibling keeps it
-      // outside the writable scan, and the native creator verifies its parents.
+      // Host-side helpers execute from this copy, so treat it like the runtime home.
       workspace = await prepareOutputDir(
         undefined,
         "plugin-input",
         canonical,
         validateLocation,
       );
+      await requirePrivateCredentialHome(await lstat(workspace), workspace);
       break;
     } catch (error) {
+      if (workspace !== undefined) {
+        await rmdir(workspace).catch(() => undefined);
+        workspace = undefined;
+      }
       if (
         !(error instanceof OutputDirectoryError) &&
         !["EACCES", "EPERM", "ENOENT"].includes(nodeErrorCode(error) ?? "")
