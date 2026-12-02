@@ -5610,7 +5610,7 @@ export async function main(
           suffix:
             "[repository] [--path PATH | --diff REF | --working-tree] [options]",
         },
-        { suffix: "--host" },
+        { suffix: "--host [--diff REF]" },
         { suffix: "import (--csv FILE | --json FILE) [options]" },
       ],
       examples: [
@@ -5644,7 +5644,7 @@ export async function main(
         .object({
           config: PROJECT_CONFIG_OPTION,
           host: optInFlag(
-            "Run one hosted Standard scan over JSON-RPC stdin/stdout; use alone.",
+            "Run a scan over JSON-RPC stdin/stdout (use alone or with --diff REF). The host supplies the diff head.",
           ),
           workflowId: optionalValue("--workflow-id").describe(
             "Reuse completed work in the named local findings workflow.",
@@ -5770,7 +5770,7 @@ export async function main(
       output: scanCommandOutputSchema,
       async run({ args, error: incurError, format, options }) {
         if (options.host)
-          throw new CodexSecurityError("Use scan --host alone.");
+          throw new CodexSecurityError("Use scan --host [--diff REF].");
         if (format === "md") {
           const error = new CodexSecurityError(
             "Markdown output is not supported for scan results.",
@@ -8512,6 +8512,7 @@ export async function main(
         : undefined;
   let protocol = false;
   let classificationRuns: number | undefined;
+  let hostedDiff: string | undefined;
   function validateCliArguments(): string | undefined {
     if (argv.includes("--incur-update-check"))
       return "Unknown flag: --incur-update-check";
@@ -8569,6 +8570,23 @@ export async function main(
               classificationRuns = reviewRunsOption.parse(Number(values.runs));
           } catch {
             return `Use --records with only --runs (an integer from 1 to 10; default: ${DEFAULT_REVIEW_RUNS}).`;
+          }
+        } else if (
+          command === "scan" &&
+          commandIndex === 0 &&
+          !literalArgs.length
+        ) {
+          try {
+            const { values } = parseArgs({
+              args: rest,
+              options: { diff: { type: "string", multiple: true } },
+            });
+            if (values.diff)
+              [hostedDiff] = z
+                .tuple([optionValue("--diff")])
+                .parse(values.diff);
+          } catch {
+            return "--host must be used alone or with --diff REF for scan.";
           }
         } else if (rest.length || literalArgs.length || commandIndex !== 0)
           return `${protocolFlag} must be used alone with ${command}.`;
@@ -8786,7 +8804,12 @@ export async function main(
                 controller.signal,
                 remediationOperation,
               )
-            : await runHostedScanProtocol(input, output, controller.signal);
+            : await runHostedScanProtocol(
+                input,
+                output,
+                controller.signal,
+                hostedDiff,
+              );
       exitCode =
         controller.signal.reason === "SIGINT"
           ? 130

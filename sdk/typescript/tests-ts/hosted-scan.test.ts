@@ -173,9 +173,14 @@ async function writeDraft(
   receiptRefs: string[] = [],
 ) {
   const directory = request.runtime.outputDirectory;
+  const mode =
+    request.baseRevision !== undefined
+      ? "branch_diff"
+      : request.scope.paths[0] === "."
+        ? "repository"
+        : "scoped_path";
   const reviewState = {
-    inventoryStrategy:
-      request.scope.paths[0] === "." ? "repository" : "scoped_path",
+    inventoryStrategy: mode,
     surfaces: [
       {
         id: "fixture",
@@ -191,9 +196,9 @@ async function writeDraft(
   const documents = {
     "scan-manifest.json": {
       scan: {
-        mode: request.scope.paths[0] === "." ? "repository" : "scoped_path",
+        mode,
         reviewState,
-        target: { kind: "git_revision" },
+        target: { kind: mode === "branch_diff" ? "git_diff" : "git_revision" },
         scope: {
           summary: "Synthetic scope fixture",
           runtimeStatus: "not_run",
@@ -254,10 +259,15 @@ function send(stream: Pick<Writable, "write">, message: object) {
   stream.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 }
 
-async function protocolError(params: unknown) {
+async function protocolError(params: unknown, diff?: string) {
   const input = new PassThrough();
   const output = capture();
-  const completed = runHostedScanProtocol(input, output.stream);
+  const completed = runHostedScanProtocol(
+    input,
+    output.stream,
+    undefined,
+    diff,
+  );
   send(input, { id: "run", method: "run", params });
   expect(await completed).toBe(2);
   const messages = parseJsonLines(output.text());
@@ -789,6 +799,26 @@ test("malformed run input returns one protocol error", async () => {
   expect((await protocolError({ version: 2 })).code).toBe(-32602);
 });
 
+test("a frozen diff base is sufficient and cannot be narrowed or overridden", async () => {
+  const params = await fixture();
+  params.baseRevision = params.revision;
+  expect((await protocolError(params)).data).toEqual({
+    reason: "scope_syntax",
+  });
+  delete params.scope;
+  git(params.repository, "commit", "--allow-empty", "-qm", "next");
+  params.revision = git(params.repository, "rev-parse", "HEAD");
+  expect((await protocolError(params, "HEAD")).data).toEqual({
+    reason: "revision_mismatch",
+  });
+  expect(
+    await runHostedScan(params, { executor: draftExecutor() }),
+  ).toMatchObject({
+    status: "completed",
+    baseRevision: params.baseRevision,
+  });
+});
+
 test.each(["valid", "tampered"] as const)(
   "scan --host receives an immediate cancellation with a %s rubric",
   async (rubric) => {
@@ -853,6 +883,8 @@ test.each([
 test.each([
   { args: ["scan", "--host", "--path", "service-a"] },
   { args: ["scan", ".", "--host"] },
+  { args: ["scan", "--host", "--diff"] },
+  { args: ["scan", "--host", "--diff", "main", "--head", "other"] },
 ])("host mode rejects unsupported combinations %p", async ({ args }) => {
   const stdout = capture();
   const stderr = capture();
@@ -876,10 +908,18 @@ test("--host=false leaves a scan preview in CLI mode", async () => {
   expect(JSON.parse(stdout.text()).dryRun).toBe(true);
 });
 
-test.each([false, true])(
-  "CLI pipes retain reasoning effort, progress and execution receipts, including cancellation (%p)",
-  async (cancel) => {
+test.each(["paths", "diff", "cancel"])(
+  "CLI pipes retain reasoning effort, progress and execution receipts (%s)",
+  async (scenario) => {
+    const cancel = scenario === "cancel";
     const input = await fixture();
+    const baseRevision = scenario === "diff" ? input.revision : undefined;
+    if (baseRevision) {
+      delete input.scope;
+      git(input.repository, "rm", "service-a/index.ts");
+      git(input.repository, "commit", "-qm", "remove file");
+      input.revision = git(input.repository, "rev-parse", "HEAD");
+    }
     if (!cancel) {
       input.reasoningEffort = "synthetic-future-effort";
       input.ownerSuggestions = true;
@@ -887,7 +927,12 @@ test.each([false, true])(
     }
     const child = spawn(
       process.execPath,
-      [join(import.meta.dirname, "../src/cli.ts"), "scan", "--host"],
+      [
+        join(import.meta.dirname, "../src/cli.ts"),
+        "scan",
+        ...(baseRevision ? ["--diff", "HEAD~1"] : []),
+        "--host",
+      ],
       {
         env: {
           PATH: process.env["PATH"],
@@ -925,6 +970,13 @@ test.each([false, true])(
             expect(message.params.severityRubric).toEqual(severityRubric);
             expect(message.params.prompt).toContain(
               JSON.stringify({ severityRubric: message.params.severityRubric }),
+            );
+          }
+          expect(message.params.baseRevision).toBe(baseRevision);
+          if (baseRevision) {
+            expect(message.params.prompt).toContain("security-diff-scan");
+            expect(message.params.prompt).not.toContain(
+              "complete_codex_security_scan",
             );
           }
           requestId = message.params.requestId;
@@ -972,6 +1024,20 @@ test.each([false, true])(
           params: { id: "run", event },
         });
       const response = messages.at(-1);
+      expect(response.result.baseRevision).toBe(baseRevision);
+      if (baseRevision) {
+        const { scan } = await readJson<any>(
+          join(input.outputDirectory, "scan-manifest.json"),
+        );
+        expect(scan).toMatchObject({
+          mode: "branch_diff",
+          target: {
+            kind: "git_diff",
+            baseRevision,
+            headRevision: input.revision,
+          },
+        });
+      }
       expect(response).toMatchObject({
         id: "run",
         result: {

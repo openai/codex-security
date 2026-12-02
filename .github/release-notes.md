@@ -37,6 +37,7 @@
 - assess package and sink hypotheses in interactive runs ([#2851](https://github.com/openai/codex-security/pull/2851))
 - attribute exploitability requests to the top-level command ([#2887](https://github.com/openai/codex-security/pull/2887))
 - clarify completed scan coverage in history ([#2904](https://github.com/openai/codex-security/pull/2904))
+- support --host for committed diffs ([#2915](https://github.com/openai/codex-security/pull/2915))
 
 </details>
 
