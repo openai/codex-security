@@ -1,9 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import {
-  stackReport,
-  stacksReport,
-} from "./support/dependency-stack-report-fixture.js";
+import { captureFixture } from "./support/dependency-stack-report-fixture.js";
 import { renderDependencyCode } from "../src/exploitability/report/audit.js";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
 import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
@@ -102,65 +99,43 @@ test("marks only unambiguous expressions on the cited line and escapes syntax in
 
 describe("call site report", () => {
   test("the header distinguishes incomplete searches from searches with no matching stack", () => {
-    const html = renderDependencyReport(stacksReport(stackReport()));
+    const html = renderDependencyReport(captureFixture().output);
     const header = elements(html, ".advisory-head")[0]!.text;
     expect(header).toContain("No matching stack: 1");
     expect(header).toContain("Partial or unknown search coverage: 1");
   });
   test("two catalog entries for one frame share a sink label and jump destination", () => {
-    const raw = stackReport();
-    const [a, empty] = raw.assessments;
-    const report = stacksReport({
-      ...raw,
-      assessments: [
-        {
-          ...a,
-          use: undefined,
-          sinkMatches: [
-            { sinkId: "codec", rawIndex: 1 },
-            { sinkId: "other", rawIndex: 1 },
-          ],
-          frameIndices: [0, 1],
-          stack: {
-            ...a.stack,
-            frames: [
-              { rawIndex: 0, frame: { name: "unrelated_leaf" } },
-              { rawIndex: 1, frame: a.stack.frames[0]!.frame },
-            ],
-          },
-        },
-        empty,
-      ],
-    });
-    const html = panel(renderDependencyReport(report), "stack-1-1");
+    const { sample, output: report } = captureFixture();
+    sample.sinkMatches = [
+      { sinkId: "codec", rawIndex: 1 },
+      { sinkId: "other", rawIndex: 1 },
+    ];
+    sample.frames = [
+      { rawIndex: 0, frame: { name: "unrelated_leaf" } },
+      { rawIndex: 1, frame: sample.frames[0]!.frame },
+    ];
+    const html = panel(renderDependencyReport(report), "use-1-1");
     const [jump] = attributes(html, "[data-jump]", "data-jump");
     expect(
       attributes(html, "details.frame > summary", "id")[Number(jump)],
-    ).toBe("stack-1-1-raw-1");
-    expect(renderDependencyReportMarkdown(report)).toMatch(/^#+ decode —/mu);
+    ).toBe("use-1-1-raw-1");
+    expect(renderDependencyReportMarkdown(report)).toContain(
+      "matched sink, frame 1",
+    );
   });
   test("walks retained frames, opens the exact caller line, and does not pass caller code off as dependency code", () => {
-    const raw = stackReport(),
-      [assessment, empty] = raw.assessments;
+    const { sample, output, target } = captureFixture();
     const caller = {
       rawIndex: 2,
       frame: {
         name: "caller",
-        sourceRevision: raw.target.sha,
+        sourceRevision: target.sha,
         location: "/app.runfiles/_main/src/codec.ts:3",
       },
     };
-    const stack = {
-      ...assessment.stack,
-      frames: [...assessment.stack.frames, caller],
-    };
-    const html = renderDependencyReport(
-      stacksReport({
-        ...raw,
-        assessments: [{ ...assessment, stack }, empty],
-      }),
-    );
-    const observed = panel(html, "stack-1-1");
+    sample.frames.push(caller);
+    const html = renderDependencyReport(output);
+    const observed = panel(html, "use-1-1");
     expect(text(observed)).toContain("caller");
     expect(
       elements(observed, "details.frame[open] [data-highlighted]"),
@@ -171,55 +146,40 @@ describe("call site report", () => {
     expect(text(observed)).toContain("Sampled copy 1.0");
     expect(text(observed)).toContain("Which decoder mode ran?");
     expect(html).not.toContain("RAW_RECEIPT_CONTENT");
-    expect(elements(html, "article[data-finding]")).toHaveLength(1);
+    expect(elements(html, "article[data-finding]")).toHaveLength(2);
     expect(text(html)).toContain("scheduled-job");
   });
   test("sparse stacks jump to the assessed version and show omitted callers and callees", () => {
-    const raw = stackReport();
-    const [a, empty] = raw.assessments;
-    const decoder = a.stack.frames[0]!.frame;
-    const render = (version: string) =>
-      stacksReport({
-        ...raw,
-        assessments: [
-          {
-            ...a,
-            sinkMatches: [
-              { sinkId: "codec", rawIndex: 1 },
-              { sinkId: "other", rawIndex: 3 },
-            ],
-            frameIndices: [1, 3],
-            stack: {
-              ...a.stack,
-              capturedFrameCount: 6,
-              frames: [
-                { rawIndex: 1, frame: decoder },
-                {
-                  rawIndex: 3,
-                  frame: {
-                    ...decoder,
-                    package: { ...decoder.package!, version },
-                  },
-                },
-              ],
-            },
-          },
-          empty,
-        ],
-      });
+    const render = (version: string) => {
+      const { sample, output } = captureFixture();
+      const decoder = sample.frames[0]!.frame;
+      sample.sinkMatches = [
+        { sinkId: "codec", rawIndex: 1 },
+        { sinkId: "other", rawIndex: 3 },
+      ];
+      sample.capturedFrameCount = 6;
+      sample.frames = [
+        { rawIndex: 1, frame: decoder },
+        {
+          rawIndex: 3,
+          frame: { ...decoder, package: { ...decoder.package!, version } },
+        },
+      ];
+      return output;
+    };
     const report = render("2.0");
-    const html = panel(renderDependencyReport(report), "stack-1-1");
+    const html = panel(renderDependencyReport(report), "use-1-1");
     expect(attributes(html, "[data-jump]", "data-jump")).toEqual(["1"]);
     expect(attributes(html, "details.frame > summary", "id")).toEqual([
-      "stack-1-1-raw-3",
-      "stack-1-1-raw-1",
+      "use-1-1-raw-3",
+      "use-1-1-raw-1",
     ]);
     expect(text(html)).toContain("2 frames omitted");
     expect(text(html)).toContain("1 frame omitted at the leaf");
     expect(renderDependencyReportMarkdown(report)).toContain(
       "1 frame omitted at the leaf",
     );
-    const ambiguous = panel(renderDependencyReport(render("1.0")), "stack-1-1");
+    const ambiguous = panel(renderDependencyReport(render("1.0")), "use-1-1");
     expect(elements(ambiguous, "[data-jump]")).toHaveLength(0);
     expect(text(ambiguous)).toContain("does not identify a single sink frame");
   });
@@ -412,7 +372,6 @@ describe("call site report", () => {
           url,
           summary: `Decoder issue ${raw}`,
           overview: "A malformed frame crosses a bound.",
-          applicability: "Only frame mode is affected.",
           vulnerableFunctions: [`Decoder.decode ${raw}`],
           affected: [
             {
@@ -440,7 +399,6 @@ describe("call site report", () => {
       "Decoder.decode",
       "sample-codec",
       "fixed in 1.2.4",
-      "Only frame mode",
     ])
       expect(text(html)).toContain(v);
     expect(html).not.toContain(raw);

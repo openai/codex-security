@@ -1,152 +1,126 @@
-export { manualStackExploitabilityReport as stacksReport } from "../../src/exploitability/check-output.js";
-const sha = "a".repeat(40);
-const hash = "b".repeat(64);
-const range = { path: "src/codec.ts", commit: sha, startLine: 3, endLine: 3 };
-const query = {
-  window: { start: "2099-02-01T00:00:00Z", end: "2099-02-01T01:00:00Z" },
-};
-const ref = { id: "copy", revision: 2, hash };
-const dep = { id: "call", revision: 1, hash };
+import type { ReportObservation } from "../../src/exploitability/report/schema.js";
+import {
+  place,
+  report,
+  reviewed,
+  unresolved,
+  repositoryReport,
+} from "./dependency-report-fixtures.js";
 
-export function stackReport() {
-  const common = {
-    verdict: "unknown",
-    supportingClaims: [],
+export function captureFixture() {
+  const sha = "a".repeat(40);
+  const hash = "b".repeat(64);
+  const range = { path: "src/codec.ts", commit: sha, startLine: 3, endLine: 3 };
+  const window = { start: "2099-02-01T00:00:00Z", end: "2099-02-01T01:00:00Z" };
+  const sample: ReportObservation = {
+    observationId: "captures/0/stacks/0",
+    assessmentId: "copy",
+    receiptId: "sample-1",
+    origin: "debugger backtrace",
+    query: { window, coverage: "partial" },
+    status: "observed",
+    scopeConflicts: [],
+    labels: { process: "uploader", environment: "prod" },
+    sinkMatches: [{ sinkId: "codec", rawIndex: 0 }],
+    leads: [],
+    capturedFrameCount: 5,
+    frames: [
+      {
+        rawIndex: 0,
+        frame: {
+          name: "decode",
+          type: "native",
+          package: {
+            name: "sample-codec",
+            version: "1.0",
+            provenance: "local build record",
+          },
+        },
+      },
+      { rawIndex: 4, frame: { name: "upload", type: "function" } },
+    ],
+  };
+  const empty: ReportObservation = {
+    observationId: "captures/1",
+    assessmentId: "search",
+    receiptId: "sample-2",
+    status: "no_match",
+    capturedFrameCount: 0,
+    frames: [],
     scopeConflicts: [],
     sinkMatches: [],
     leads: [],
-  };
-  const stack = {
-    ...common,
-    workItemId: "captures/0/stacks/0",
-    captureIndex: 0,
-    stackIndex: 0,
-    origin: "debugger backtrace",
-    query: { ...query, coverage: "partial" },
-    reason: "The decoder ran. Its effective mode is unknown.",
-    supportingClaims: [ref],
-    remainingQuestions: ["Which decoder mode ran?"],
-    questionChecks: [
-      {
-        question: "Which decoder mode ran?",
-        checked: "Inspected the decoder configuration.",
-        missingEvidence: "The effective runtime flag.",
-        claims: [ref],
-      },
-    ],
-    frameIndices: [0, 4],
-    use: {
-      location: "decode at the upload handler",
-      component: "sample-codec",
-      version: "1.0",
-      deployment: "unknown",
-      verdict: "unknown",
-      reason: "The guard is configurable.",
-      evidence: [range],
-      proof: {
-        sink: { function: "decode", callSite: { path: range.path, line: 3 } },
-        conditions: [
-          {
-            label: "Affected mode enabled",
-            status: "unknown",
-            explanation: "No effective setting in the sample.",
-            citations: [],
-          },
-        ],
-      },
-    },
-    status: "observed",
-    sinkMatches: [{ sinkId: "codec", rawIndex: 0 }],
-    stack: {
-      labels: { process: "uploader", environment: "prod" },
-      frames: [
-        {
-          rawIndex: 0,
-          frame: {
-            name: "decode",
-            type: "native",
-            package: {
-              name: "sample-codec",
-              version: "1.0",
-              provenance: "local build record",
-            },
-          },
-        },
-        { rawIndex: 4, frame: { name: "upload", type: "function" } },
-      ],
-    },
-  };
-  const noMatch = {
-    ...common,
-    workItemId: "captures/1",
-    captureIndex: 1,
-    stackIndex: null,
-    status: "no_match",
-    stack: null,
-    reason: "The search returned no matching stacks.",
-    remainingQuestions: ["Did the job run?"],
     query: {
-      ...query,
-      selectors: { process: "scheduled-job" },
+      window,
+      selectors: { labels: { process: "scheduled-job" } },
       coverage: "complete",
     },
   };
-  const source = {
-    ...range,
-    blob: sha,
-    contentSha256: hash,
-    text: "return decode(bytes);",
-  };
-  return {
-    schemaVersion: "codex-security.pipeline-stacks.report/v2",
-    review: null,
-    cve: "CVE-2099-10001",
-    runId: "run-a",
-    attemptId: "attempt-a",
-    inputDigest: hash,
-    toolRevision: sha,
-    target: { repository: "example", sha },
-    verdict: "unknown",
-    assessments: [stack, noMatch] as const,
-    claims: [
+  const use = reviewed(1, {
+    conclusionClaim: { id: "copy", revision: 2, hash },
+    location: "decode at the upload handler",
+    version: "1.0",
+    reason: "Sampled copy 1.0 ran. Its effective mode is unknown.",
+    place: place({ unresolvedQuestions: ["Which decoder mode ran?"] }),
+    evidence: [{ ...range, supports: ["affected_use"] }],
+    decidingEvidence: [
+      { kind: "source", ...range },
       {
-        ...ref,
-        scope: { workItemId: stack.workItemId },
-        dependencies: [dep],
-        payload: { fact: "Sampled copy 1.0", limits: "Mode unverified" },
-        sources: [],
-        receipts: [
-          {
-            receiptId: "sample-1",
-            server: "stack-packet",
-            origin: { arguments: { workItemId: stack.workItemId } },
-            originalPayloadSha256: hash,
-            result: "RAW_RECEIPT_CONTENT",
-          },
-        ],
-      },
-      {
-        ...dep,
-        scope: {},
-        dependencies: [],
-        payload: "The upload calls the decoder.",
-        sources: [source],
-        receipts: [],
+        kind: "receipt",
+        receiptId: sample.receiptId,
+        originalPayloadSha256: hash,
       },
     ],
-    coverage: {
-      total: 2,
-      assessed: 2,
-      observed: 1,
-      outstanding: [],
-      noMatch: [noMatch.workItemId],
-      noCoverage: [],
-      scopeConflicts: [],
-      incompleteSearch: [stack.workItemId],
+    proof: {
+      sink: { function: "decode", callSite: { path: range.path, line: 3 } },
+      conditions: [
+        {
+          label: "Affected mode enabled",
+          status: "unknown",
+          explanation: "No effective setting in the sample.",
+          citations: [],
+        },
+      ],
     },
-    remainingQuestions: [
-      ...stack.remainingQuestions,
-      ...noMatch.remainingQuestions,
+  });
+  const missing = unresolved(1, {
+    conclusionClaim: { id: "search", revision: 1, hash },
+    location: "Scheduled job",
+    reason: "The search returned no matching stacks.",
+    decidingEvidence: [
+      {
+        kind: "receipt",
+        receiptId: empty.receiptId,
+        originalPayloadSha256: hash,
+      },
     ],
+    evidence: [],
+  });
+  const target = { repository: "example", sha };
+  const base = report([use], [missing]);
+  const output = repositoryReport({
+    ...base,
+    target,
+    claimEvidence: {
+      sources: { call: { ...range, excerpt: "return decode(bytes);" } },
+      receipts: { "sample-1": { result: "RAW_RECEIPT_CONTENT" } },
+    },
+  });
+  const issue = output.vulnerabilities[0]!;
+  const analysis = issue.analyses[0]!;
+  analysis.analyzer = "stacks";
+  analysis.coverage!.observations = [sample, empty];
+  analysis.audit!.inputDigest = hash;
+  const finding = issue.findings[0]!;
+  finding.analyzer = "stacks";
+  return {
+    output,
+    issue,
+    finding,
+    sample,
+    empty,
+    analysis,
+    target,
+    cve: base.cve,
   };
 }
