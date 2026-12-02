@@ -147,11 +147,16 @@ function packetOptions(files: Sample, inputsDir: string) {
   };
 }
 
-async function startPacket(root: string, files: Sample) {
+async function startPacket(
+  root: string,
+  files: Sample,
+  lookupAdvisory = false,
+) {
   const inputs = join(root, "packet");
   const state = join(root, "attempt.sqlite");
   const packet = await prepareStackPacket(packetOptions(files, inputs));
   const ready = await executeStackRun("init", {
+    lookupAdvisory,
     state,
     repo: files.repo,
     inputs,
@@ -470,6 +475,38 @@ test("trigger analysis checks quotations and addresses each supplied sink", asyn
   }
 });
 
+test("hosted init can freeze public advisory text without changing the packet", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-advisory-");
+  const files = await sample(dir.path, true);
+  const inputs = join(dir.path, "packet");
+  const state = join(dir.path, "attempt.sqlite");
+  const packet = await prepareStackPacket(packetOptions(files, inputs));
+  const options = { inputs, repo: files.repo, state, lookupAdvisory: true };
+  using lookup = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ id: cve }))
+    .mockResolvedValueOnce(Response.json({ id: cve, details: condition }));
+  await expect(executeStackRun("init", options)).rejects.toThrow(
+    /No advisory text/,
+  );
+  await executeStackRun("init", options);
+  await executeStackRun("init", options);
+  expect(lookup).toHaveBeenCalledTimes(2);
+
+  const { call, row } = await capturedProof(state);
+  const advisoryDetails = [{ id: cve, body: condition }];
+  expect(await call("next")).toMatchObject({ advisoryDetails });
+  await call("record-assessments", { items: [row] });
+  const report = await call("finalize");
+  expect(report).toMatchObject({
+    advisoryDetails,
+    inputDigest: packet.manifest.inputDigest,
+    effectiveInputDigest: expect.any(String),
+  });
+  expect(report).toEqual(
+    await readFinalStackReport(state, { packet, repository: files.repo }),
+  );
+});
+
 test("a positive path must prove the supplied and derived conditions in the frozen worklist", async () => {
   await using dir = await scopedTemporaryDirectory("stack-criteria-");
   const files = await sample(dir.path, true);
@@ -490,7 +527,12 @@ test("a positive path must prove the supplied and derived conditions in the froz
     files.sinksPath,
     JSON.stringify({ ...catalog, advisoryDetails, triggerAnalysis }),
   );
-  const { call, row, state } = await startProof(dir.path, files);
+  using lookup = spyOn(globalThis, "fetch").mockRejectedValue(
+    new Error("Offline"),
+  );
+  const { state } = await startPacket(dir.path, files, true);
+  const { call, row } = await capturedProof(state);
+  expect(lookup).not.toHaveBeenCalled();
   expect(await call("next")).toMatchObject({
     advisoryDetails,
     triggerAnalysis,
