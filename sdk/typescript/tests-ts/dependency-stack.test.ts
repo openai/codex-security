@@ -166,6 +166,13 @@ async function startPacket(root: string, files: Sample) {
   const call = (command: string, input?: unknown) =>
     executeStackRun(command, { state, input });
   if (packet.manifest.advisoryDetails) expect(lookup).not.toHaveBeenCalled();
+  if (packet.sinks.sinks && !packet.manifest.triggerAnalysis)
+    await call("record-trigger-analysis", {
+      triggerAnalysis: packet.sinks.sinks.map(({ id }) => ({
+        sinkId: id,
+        conditions: [],
+      })),
+    });
   return { inputs, state, packet, ready, call };
 }
 
@@ -478,33 +485,88 @@ test("trigger analysis checks quotations and addresses each supplied sink", asyn
   }
 });
 
-test("hosted init freezes public advisory text without changing the packet", async () => {
+test("hosted runs freeze quoted advisory conditions and resume the original worklist offline", async () => {
   await using dir = await scopedTemporaryDirectory("stack-advisory-");
   const files = await sample(dir.path, true);
   const inputs = join(dir.path, "packet");
   const state = join(dir.path, "attempt.sqlite");
   const packet = await prepareStackPacket(packetOptions(files, inputs));
   const options = { inputs, repo: files.repo, state };
+  const quote = "The decoder must receive unvalidated bytes.";
   using lookup = spyOn(globalThis, "fetch")
+    .mockRejectedValue(new Error("Offline"))
     .mockResolvedValueOnce(Response.json({ id: cve }))
-    .mockResolvedValueOnce(Response.json({ id: cve, details: condition }));
+    .mockResolvedValueOnce(Response.json({ id: cve, details: quote }));
   await expect(executeStackRun("init", options)).rejects.toThrow(
     /No advisory text/,
   );
   await executeStackRun("init", options);
-  await executeStackRun("init", options);
-  expect(lookup).toHaveBeenCalledTimes(2);
+  const advisoryDetails = [{ id: cve, body: quote }];
+  const call = (command: string, input?: unknown) =>
+    executeStackRun(command, { state, input });
+  expect(await call("next")).toMatchObject({
+    stage: "advisory_analysis",
+    nextCommand: "record-trigger-analysis",
+    instructions: expect.any(String),
+    advisoryDetails,
+    sinks: [{ id: "decode" }],
+  });
+  await expect(call("finalize")).rejects.toThrow(/record-trigger-analysis/);
+  const trigger = { label: "Unvalidated bytes.", advisoryId: cve, quote };
+  const triggerAnalysis = [{ sinkId: "decode", conditions: [trigger] }];
+  await expect(
+    call("record-trigger-analysis", {
+      triggerAnalysis: [
+        { sinkId: "decode", conditions: [{ ...trigger, quote: "Invented." }] },
+      ],
+    }),
+  ).rejects.toThrow(/exact quote/);
+  expect(
+    await call("record-trigger-analysis", { triggerAnalysis }),
+  ).toMatchObject({ nextCommand: "next" });
 
-  const { call, row } = await capturedProof(state);
-  const advisoryDetails = [{ id: cve, body: condition }];
-  expect(await call("next")).toMatchObject({ advisoryDetails });
+  await executeStackRun("init", options);
+  const { id } = indexStackPacket(packet).items[0]!;
+  expect(await call("next")).toMatchObject({
+    workItem: { id },
+    openQuestions: [condition, trigger.label],
+    instructions: expect.any(String),
+  });
+  const { row } = await capturedProof(state);
+  row.use.proof.conditions.push({
+    ...row.use.proof.conditions[0]!,
+    label: trigger.label,
+    explanation: "The caller invokes decode without validation.",
+  });
   await call("record-assessments", { items: [row] });
+  expect(await call("next")).toMatchObject({
+    stage: "review",
+    workItem: null,
+    draft: { assessments: [{ workItemId: id }] },
+    instructions: expect.any(String),
+  });
+  const followUp = "Check whether request validates the length.";
+  await call("record-follow-up", { workItemId: id, followUp });
+  expect(await call("next")).toMatchObject({
+    stage: "investigation",
+    workItem: { id },
+    followUp,
+  });
+  await expect(call("record-assessments", { items: [row] })).rejects.toThrow(
+    /follow-up check/,
+  );
+  const reason = "app.js:2 passes the bytes directly without a length check.";
+  await call("record-assessments", { items: [{ ...row, reason }] });
   const report = await call("finalize");
   expect(report).toMatchObject({
     advisoryDetails,
+    triggerAnalysis,
+    assessments: [{ workItemId: id, reason }],
+    review: null,
     inputDigest: packet.manifest.inputDigest,
     effectiveInputDigest: expect.any(String),
   });
+  expect(lookup).toHaveBeenCalledTimes(2);
   expect(report).toEqual(
     await readFinalStackReport(state, { packet, repository: files.repo }),
   );
@@ -1778,6 +1840,10 @@ test("a caller scope is frozen separately from imported endpoint metadata", asyn
   const state = join(dir.path, "run.sqlite");
   using _lookup = mockAdvisory();
   await executeStackRun("init", { inputs, repo: files.repo, state });
+  await executeStackRun("record-trigger-analysis", {
+    state,
+    input: { triggerAnalysis: [{ sinkId: "decode", conditions: [] }] },
+  });
   expect(await executeStackRun("next", { state })).toMatchObject({
     callerScope,
     sinks: [{ callerScope: catalog.sinks[0].callerScope }],

@@ -647,6 +647,9 @@ test("packet-bound verification rejects added work while direct finalize retains
     Response.json({ id: cve, details: advisory.summary }),
   );
   await executeStackRun("init", { state, inputs, repo });
+  await run("record-trigger-analysis", {
+    triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
+  });
   const imported = await recordQuery(capture("added"));
   await run("record-observations", { receiptId: imported.receiptId });
   for (let index = 0; index < 2; index++) {
