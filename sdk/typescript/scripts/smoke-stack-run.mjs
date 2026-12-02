@@ -98,8 +98,13 @@ export async function smokeStackRun({
   const command = (verb, input, args = []) =>
     JSON.parse(invoke(verb, args, input));
   assert.equal(
-    command("init", undefined, ["--inputs", inputsDir, "--repo", repository])
-      .target.sha,
+    command("init", undefined, [
+      cve,
+      "--analyzer-input",
+      `stacks=${inputsDir}`,
+      "--repo",
+      repository,
+    ]).target.sha,
     sha,
   );
   assert.ok(

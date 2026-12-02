@@ -210,7 +210,7 @@ test("interactive package questions survive resume and use the standard report f
     [hypothesis.package],
     flags.slice(1),
     ["example-decoder", ...flags.slice(1)],
-    [...flags, "--inputs", dir.path],
+    [...flags, "--analyzer-input", `stacks=${dir.path}`],
   ])
     expect((await init(args)).code).not.toBe(0);
   expect((await init(flags, { hypothesis })).code).not.toBe(0);

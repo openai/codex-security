@@ -130,6 +130,90 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
   expect(lookup).toHaveBeenCalledTimes(1);
 });
 
+test("hosted init freezes raw captures, catalog selectors and scope for resume", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-raw-");
+  const { repo, run } = await fixture(dir.path);
+  const raw = join(dir.path, "raw");
+  await mkdir(raw);
+  const write = (name: string, data: unknown) =>
+    writeFile(join(raw, name + ".json"), JSON.stringify(data));
+  const capture = (name: string) =>
+    write("stacks", {
+      format: "codex-security.stacks/v2",
+      captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
+    });
+  await capture("handler");
+  await write("sources", {
+    format: "codex-security.sources/v2",
+    sources: [
+      { id: "request", function: "handler" },
+      { id: "worker", function: "job" },
+    ],
+  });
+  await write("sinks", {
+    format: "codex-security.sinks/v2",
+    cve,
+    sinks: [
+      {
+        id: "decoder",
+        function: "decode",
+        package: "sample-codec",
+        versionScheme: "semver",
+        affectedVersions: ["1.0.0"],
+        preconditions: [],
+      },
+    ],
+  });
+  using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json(advisory),
+  );
+  const init = [
+    "init",
+    cve,
+    "--repo",
+    repo,
+    "--analyzer-input",
+    `stacks=${raw}`,
+    "--sources",
+    "handler",
+    "--sinks",
+    "decode",
+  ];
+  const scope = { callerScope: "External HTTP caller", runId: "test-request" };
+  const plan = [
+    { step: "Check who controls the input", status: "in_progress" },
+  ];
+  await expect(
+    run(["init", cve, "--repo", repo, "--inputs", raw]),
+  ).rejects.toThrow(/inputs/i);
+  const state = await run(init, { ...scope, plan });
+  expect(state).toMatchObject({
+    ...scope,
+    stage: "advisory_analysis",
+    coverage: { plan: { plan } },
+    endpointScope: { sources: ["handler"], sinks: ["decode"] },
+    sinks: [{ id: "decoder" }],
+    sources: [{ id: "request" }],
+    observations: [{ id: "captures/0/stacks/0" }],
+  });
+  await run(["record-trigger-analysis"], {
+    triggerAnalysis: [
+      {
+        sinkId: "decoder",
+        conditions: [{ advisoryId: cve, label: condition, quote: condition }],
+      },
+    ],
+  });
+  expect(await run(init, scope)).toMatchObject({
+    stage: "investigation",
+    ...scope,
+  });
+  await capture("job");
+  await expect(run(init, scope)).rejects.toThrow(/changed|different|match/i);
+  expect((await run(["next"])).observations).toEqual(state.observations);
+  expect(lookup).toHaveBeenCalledTimes(1);
+});
+
 test("hosted assessments cite their own observations even when submitted in reverse order", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-callers-");
   const { repo, run } = await fixture(dir.path);
@@ -160,7 +244,14 @@ test("hosted assessments cite their own observations even when submitted in reve
     repository: repo,
     toolRevision: "test",
   });
-  const init = ["init", "--repo", repo, "--inputs", inputsDir];
+  const init = [
+    "init",
+    cve,
+    "--repo",
+    repo,
+    "--analyzer-input",
+    `stacks=${inputsDir}`,
+  ];
   const { graph } = await run(init);
   expect(graph).toMatchObject({ witnesses_found: 2, observed_calls_found: 2 });
   const { observations } = await run(["next"]);
