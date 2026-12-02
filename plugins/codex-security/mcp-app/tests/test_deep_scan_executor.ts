@@ -50,6 +50,7 @@ import childProcess, {
 import {
   copyFile,
   mkdir,
+  mkdtemp,
   readFile,
   realpath,
   symlink,
@@ -1186,6 +1187,15 @@ async function testOpenAiCredentialsReachWorker() {
       true,
       entry.accountResult ?? noAccount,
     );
+    let codexHome = fixture.root;
+    if (process.platform === "win32" && entry.nativeProvider !== undefined) {
+      // Keep native CLI state outside the system temporary directory.
+      const home = await mkdtemp(
+        path.join(process.cwd(), ".codex-security-native-home-"),
+      );
+      temporaryDirectories.track(home);
+      codexHome = await realpath(home);
+    }
     const runtimeEnvironment = workerRuntimeEnvironment(
       fixture.root,
       virtualenv,
@@ -1207,7 +1217,7 @@ async function testOpenAiCredentialsReachWorker() {
       restoreEnv("OPENAI_FEDERATION_RULE_ID", undefined);
       restoreEnv("OPENAI_IDENTITY_TOKEN_FILE", undefined);
       process.env.CODEX_CLI_PATH = process.execPath;
-      process.env.CODEX_HOME = fixture.root;
+      process.env.CODEX_HOME = codexHome;
       delete process.env.CODEX_SECURITY_CONFIG_PATH;
       if (entry.projectConfiguration !== undefined) {
         const configPath = path.join(fixture.root, "scan-settings.toml");
@@ -1230,7 +1240,7 @@ requires_openai_auth = false
 env_key = "CODEX_API_KEY"
 `;
       }
-      await writeFile(path.join(fixture.root, "config.toml"), configuration);
+      await writeFile(path.join(codexHome, "config.toml"), configuration);
       let nativePreflight:
         | {
             codexHome: string | undefined;
@@ -1300,13 +1310,13 @@ env_key = "CODEX_API_KEY"
         if (resumeThreadId)
           assertFlagPair(invocation.argv, "resume", resumeThreadId);
         else assert.equal(invocation.argv.includes("resume"), false);
-        assert.equal(preflight.codexHome, fixture.root);
+        assert.equal(preflight.codexHome, codexHome);
         assert.equal(
           preflight.runnerTrackingId,
           runtimeEnvironment.RUNNER_TRACKING_ID,
         );
         assert.equal(preflight.libraryPath, runtimeEnvironment.LD_LIBRARY_PATH);
-        assert.equal(invocation.codexHome, fixture.root);
+        assert.equal(invocation.codexHome, codexHome);
         assertFlagPair(invocation.argv, "--model", "gpt-6.1-sol");
         assert.deepEqual(invocation.runtimeEnvironment, runtimeEnvironment);
         if (virtualenv !== undefined) {
