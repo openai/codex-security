@@ -1623,6 +1623,7 @@ def register_cli_scan(
     requested_target = recipe["target"]
     paths = requested_target["paths"]
     recipe.pop("_codexSecurityFileScopes", None)
+    recipe.pop("_codexSecurityHostedScanId", None)
     # Capture host-observed kinds once; resumes and publication use the saved recipe.
     recipe.pop("scopeFilePaths", None)
     if file_paths := [path for path in paths if (repository / path).is_file()]:
@@ -1766,6 +1767,8 @@ def register_cli_scan(
                 launch_kind=launch_kind,
                 hosted=hosted,
             )
+            if hosted and mode == "standard" and launch_kind == "scan":
+                recipe["_codexSecurityHostedScanId"] = scan_id
             connection.execute(
                 "UPDATE scans SET recipe_json = ?, parent_scan_id = ?, user_context = ? WHERE id = ?",
                 (
@@ -1811,16 +1814,7 @@ def register_cli_scan(
 
 
 def set_scan_thread(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
-    scan = require_scan(connection, args.scan_id)
-    with connection:
-        connection.execute(
-            """UPDATE scans SET continuation_thread_id = ?1, updated_at = ?2,
-               recipe_json = CASE WHEN ?3 IS NULL THEN recipe_json
-                   ELSE json_insert(recipe_json, '$.timeBudgetStartedAt', ?3) END
-               WHERE id = ?4""",
-            (args.thread_id, now(), getattr(args, "time_budget_started_at", None), scan["id"]),
-        )
-    return {"scanId": scan["id"], "threadId": args.thread_id}
+    return handoff.set_scan_thread(connection, require_scan(connection, args.scan_id), args, now())
 
 
 def set_scan_cost_limit(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
@@ -2736,6 +2730,8 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
         )
     context_claim = getattr(args, "context_claim_token", None)
     model_thread = getattr(args, "model_thread_id", None)
+    if getattr(args, "bind_hosted_draft_thread", False) and model_thread:
+        handoff.bind_hosted_draft_thread(connection, args.scan_id, model_thread, now())
     if context_claim is not None:
         scan = require_scan(connection, args.scan_id)
         handoff.require_tokenless_scan_owner(connection, scan, model_thread)

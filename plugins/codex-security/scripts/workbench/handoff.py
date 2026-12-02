@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 from typing import Any
 
@@ -17,6 +18,55 @@ def require_handoff_claim_token(value: str) -> str:
     token = value.removeprefix(RECOVERY_HANDOFF_TOKEN_PREFIX) if recovery_token else value
     normalized = require_uuid(token, "claim-token")
     return f"{RECOVERY_HANDOFF_TOKEN_PREFIX}{normalized}" if recovery_token else normalized
+
+
+def bind_hosted_draft_thread(
+    connection: sqlite3.Connection, scan_id: str, model_thread_id: str, timestamp: str
+) -> None:
+    """Bind the first draft from the registered hosted executor to its Codex thread."""
+    if scan_id != os.environ.get("CODEX_SECURITY_SCAN_ID"):
+        return
+    # Only the dedicated executor can bind its registered scan. A competing
+    # draft must pass the normal owner check against the winner below.
+    with connection:
+        connection.execute(
+            """UPDATE scans SET continuation_thread_id = ?, updated_at = ?
+               WHERE id = ? AND scan_dir = ? AND canceled_at IS NULL
+                 AND json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
+                 AND status = 'running' AND handoff_status = 'delivered'
+                 AND handoff_claim_token IS NULL AND continuation_thread_id IS NULL
+                 AND deep_scan_owner_thread_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM workspaces
+                                 WHERE id = scans.workspace_id AND thread_id IS NOT NULL)""",
+            (
+                model_thread_id,
+                timestamp,
+                scan_id,
+                os.environ.get("CODEX_SECURITY_SCAN_DIR"),
+            ),
+        )
+
+
+def set_scan_thread(
+    connection: sqlite3.Connection, scan: sqlite3.Row, args: argparse.Namespace, timestamp: str
+) -> dict[str, Any]:
+    """Save a started thread without replacing a hosted draft's existing owner."""
+    # A hosted execution receipt identifies the session, which may differ from
+    # the model thread that already owns the draft.
+    with connection:
+        connection.execute(
+            """UPDATE scans SET continuation_thread_id = CASE
+                   WHEN json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
+                   THEN coalesce(continuation_thread_id, ?1) ELSE ?1 END, updated_at = ?2,
+               recipe_json = CASE WHEN ?3 IS NULL THEN recipe_json
+                   ELSE json_insert(recipe_json, '$.timeBudgetStartedAt', ?3) END
+               WHERE id = ?4""",
+            (args.thread_id, timestamp, getattr(args, "time_budget_started_at", None), scan["id"]),
+        )
+        thread_id = connection.execute(
+            "SELECT continuation_thread_id FROM scans WHERE id = ?", (scan["id"],)
+        ).fetchone()[0]
+    return {"scanId": scan["id"], "threadId": thread_id}
 
 
 def require_tokenless_scan_owner(

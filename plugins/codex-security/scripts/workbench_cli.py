@@ -202,6 +202,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     get_scan = add_command("get-scan", "--scan-id")
     get_scan.add_argument("--model-thread-id")
+    get_scan.add_argument("--bind-hosted-draft-thread", action="store_true")
     get_scan.add_argument("--context-claim-token")
     get_scan.add_argument("--request-id")
     get_scan.add_argument("--action-token")

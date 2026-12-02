@@ -208,6 +208,13 @@ State transfers include private inventories named
 `<scope-input-filename>.scoped-<24 lowercase hex digits>.jsonl`. Hosts can
 remove the request's private inventories after execution finishes.
 
+For repository and path scans, start a dedicated MCP server for the executor
+with the supplied runtime environment. Send the executor's Codex thread ID in
+MCP request metadata (`_meta["openai/threadId"]`). The first draft call binds
+that thread to the running scan if the host has not already bound one. Only
+expose this server to the intended executor. Other threads cannot take over
+the scan. The session ID returned after execution can differ from the thread ID.
+
 Before using the bundled diff review tools, the host must bind `scanId` to
 the executor's thread. Run
 `scripts/workbench_db.py set-scan-thread --scan-id ID --thread-id THREAD`
