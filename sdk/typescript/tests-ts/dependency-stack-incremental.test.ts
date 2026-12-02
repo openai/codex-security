@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -643,6 +643,9 @@ test("packet-bound verification rejects added work while direct finalize retains
   );
   const inputs = await packet(dir.path, repo);
   const expected = await readStackPacket(inputs, repo);
+  using _lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json({ id: cve, details: advisory.summary }),
+  );
   await executeStackRun("init", { state, inputs, repo });
   const imported = await recordQuery(capture("added"));
   await run("record-observations", { receiptId: imported.receiptId });

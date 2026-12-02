@@ -147,22 +147,25 @@ function packetOptions(files: Sample, inputsDir: string) {
   };
 }
 
-async function startPacket(
-  root: string,
-  files: Sample,
-  lookupAdvisory = false,
-) {
+function mockAdvisory() {
+  return spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json({ id: cve, details: condition }),
+  );
+}
+
+async function startPacket(root: string, files: Sample) {
   const inputs = join(root, "packet");
   const state = join(root, "attempt.sqlite");
   const packet = await prepareStackPacket(packetOptions(files, inputs));
+  using lookup = mockAdvisory();
   const ready = await executeStackRun("init", {
-    lookupAdvisory,
     state,
     repo: files.repo,
     inputs,
   });
   const call = (command: string, input?: unknown) =>
     executeStackRun(command, { state, input });
+  if (packet.manifest.advisoryDetails) expect(lookup).not.toHaveBeenCalled();
   return { inputs, state, packet, ready, call };
 }
 
@@ -475,13 +478,13 @@ test("trigger analysis checks quotations and addresses each supplied sink", asyn
   }
 });
 
-test("hosted init can freeze public advisory text without changing the packet", async () => {
+test("hosted init freezes public advisory text without changing the packet", async () => {
   await using dir = await scopedTemporaryDirectory("stack-advisory-");
   const files = await sample(dir.path, true);
   const inputs = join(dir.path, "packet");
   const state = join(dir.path, "attempt.sqlite");
   const packet = await prepareStackPacket(packetOptions(files, inputs));
-  const options = { inputs, repo: files.repo, state, lookupAdvisory: true };
+  const options = { inputs, repo: files.repo, state };
   using lookup = spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(Response.json({ id: cve }))
     .mockResolvedValueOnce(Response.json({ id: cve, details: condition }));
@@ -527,12 +530,7 @@ test("a positive path must prove the supplied and derived conditions in the froz
     files.sinksPath,
     JSON.stringify({ ...catalog, advisoryDetails, triggerAnalysis }),
   );
-  using lookup = spyOn(globalThis, "fetch").mockRejectedValue(
-    new Error("Offline"),
-  );
-  const { state } = await startPacket(dir.path, files, true);
-  const { call, row } = await capturedProof(state);
-  expect(lookup).not.toHaveBeenCalled();
+  const { call, row, state } = await startProof(dir.path, files);
   expect(await call("next")).toMatchObject({
     advisoryDetails,
     triggerAnalysis,
@@ -1778,6 +1776,7 @@ test("a caller scope is frozen separately from imported endpoint metadata", asyn
   expect(scoped.manifest.inputDigest).not.toBe(manifest.inputDigest);
   expect(scoped.manifest.files).toEqual(manifest.files);
   const state = join(dir.path, "run.sqlite");
+  using _lookup = mockAdvisory();
   await executeStackRun("init", { inputs, repo: files.repo, state });
   expect(await executeStackRun("next", { state })).toMatchObject({
     callerScope,
