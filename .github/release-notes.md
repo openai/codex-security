@@ -38,7 +38,8 @@
 - attribute exploitability requests to the top-level command ([#2887](https://github.com/openai/codex-security/pull/2887))
 - clarify completed scan coverage in history ([#2904](https://github.com/openai/codex-security/pull/2904))
 - support --host for committed diffs ([#2915](https://github.com/openai/codex-security/pull/2915))
-- share investigation skill and version tools with hosted agents (#2914) ([95d8e6f](https://github.com/openai/codex-security/commit/95d8e6fab329b99cf6c2d8e5ae4fd67b2177c2ce))
+- share investigation skill and version tools with hosted agents ([#2914](https://github.com/openai/codex-security/pull/2914))
+- support exclusions in hosted scans ([#2735](https://github.com/openai/codex-security/pull/2735))
 
 </details>
 

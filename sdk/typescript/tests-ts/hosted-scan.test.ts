@@ -782,6 +782,47 @@ test("hosted receipts hash MCP checkpoints as written", async () => {
   expect(checkpoint!.sha256).toBe(hash("sha256", contents));
 });
 
+test("hosted exclusions are normalized, sealed, and checked before dispatch", async () => {
+  const input = await fixture(["service-a/generated.ts"]);
+  const executor = draftExecutor((request) => {
+    expect(request.scope.excludePaths).toEqual([
+      "missing",
+      "service-a/generated.ts",
+    ]);
+    expect(request.prompt).toContain("service-a/generated.ts");
+  });
+  const result = await runHostedScan(
+    {
+      ...input,
+      scope: {
+        paths: ["service-a"],
+        excludePaths: ["service-a/generated.ts", "missing", "./missing"],
+      },
+    },
+    { executor },
+  );
+  expect(result.status, JSON.stringify(result)).toBe("completed");
+  expect(result.scope.excludePaths).toEqual([
+    "missing",
+    "service-a/generated.ts",
+  ]);
+  const manifest = await readJson<any>(
+    join(result.outputDirectory, "scan-manifest.json"),
+  );
+  expect(manifest.scan.scope.excludePaths).toEqual(result.scope.excludePaths);
+  const rejected = noExecution();
+  await expect(
+    runHostedScan(
+      {
+        ...input,
+        scope: { paths: ["service-a"], excludePaths: ["../outside"] },
+      },
+      { executor: rejected },
+    ),
+  ).rejects.toMatchObject({ reason: "scope_syntax" });
+  expect(rejected.run).not.toHaveBeenCalled();
+});
+
 test("a changed checkout cannot produce accepted completed output", async () => {
   const input = await fixture();
   input.severityRubric = severityRubric;
@@ -802,6 +843,10 @@ test("malformed run input returns one protocol error", async () => {
 test("a frozen diff base is sufficient and cannot be narrowed or overridden", async () => {
   const params = await fixture();
   params.baseRevision = params.revision;
+  expect((await protocolError(params)).data).toEqual({
+    reason: "scope_syntax",
+  });
+  params.scope = { paths: ["."], excludePaths: ["service-a"] };
   expect((await protocolError(params)).data).toEqual({
     reason: "scope_syntax",
   });
@@ -882,6 +927,7 @@ test.each([
 
 test.each([
   { args: ["scan", "--host", "--path", "service-a"] },
+  { args: ["scan", "--host", "--exclude-path", "generated"] },
   { args: ["scan", ".", "--host"] },
   { args: ["scan", "--host", "--diff"] },
   { args: ["scan", "--host", "--diff", "main", "--head", "other"] },
@@ -912,13 +958,21 @@ test.each(["paths", "diff", "cancel"])(
   "CLI pipes retain reasoning effort, progress and execution receipts (%s)",
   async (scenario) => {
     const cancel = scenario === "cancel";
-    const input = await fixture();
+    const input = await fixture(
+      scenario === "paths" ? ["service-a/generated.ts"] : [],
+    );
     const baseRevision = scenario === "diff" ? input.revision : undefined;
     if (baseRevision) {
       delete input.scope;
       git(input.repository, "rm", "service-a/index.ts");
       git(input.repository, "commit", "-qm", "remove file");
       input.revision = git(input.repository, "rev-parse", "HEAD");
+    }
+    if (scenario === "paths") {
+      input.scope = {
+        paths: ["service-a"],
+        excludePaths: ["missing", "service-a/generated.ts"],
+      };
     }
     if (!cancel) {
       input.reasoningEffort = "synthetic-future-effort";
@@ -960,6 +1014,7 @@ test.each(["paths", "diff", "cancel"])(
         messages.push(message);
         if (message.method === "execution.run") {
           expect(message.params.reasoningEffort).toBe(input.reasoningEffort);
+          expect(message.params.scope).toEqual(input.scope ?? { paths: ["."] });
           expect(
             message.params.runtime.environment.CODEX_SECURITY_SURFACE,
           ).toBe("cli");
@@ -1743,6 +1798,7 @@ test("the exported contract fixture matches v2 and rejects explicit empty scope"
   expect(fixture.execution.params.severityRubric).toEqual(severityRubric);
   expect(input.scope).toEqual({
     paths: ["service-a", "service-b"],
+    excludePaths: ["service-a/generated"],
   });
   expect(
     HostedScanInputSchema.safeParse({
