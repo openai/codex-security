@@ -319,7 +319,10 @@ export async function prepareCodexSecurityCredentialHome(
         `Codex Security credential home is not a directory: ${path}`,
       );
     }
-    const canonical = await realpath(path);
+    const canonical =
+      process.platform === "win32"
+        ? await resolveWindowsCredentialHome(path)
+        : await realpath(path);
     requireModelSafeOutputDir(canonical);
     validateLocation?.(canonical);
     await requireSecureCredentialHome(canonical, {
@@ -2590,6 +2593,19 @@ async function windowsOutputBinding() {
       "windows.node",
     ),
   ) as {
+    openWindowsFile(
+      path: Buffer,
+      access: number,
+      share: number,
+      disposition: number,
+      flags: number,
+    ): {
+      error: number;
+      handle?: {
+        finalPath(flags: number): { error: number; path: Buffer };
+        close(): number;
+      };
+    };
     readWindowsCredentialDescriptor(path: Buffer): Promise<{
       error: number;
       descriptor?: string;
@@ -2605,6 +2621,38 @@ async function windowsOutputBinding() {
       retainedDirectory?: string,
     ): number;
   };
+}
+
+async function resolveWindowsCredentialHome(path: string): Promise<string> {
+  const native = await windowsOutputBinding();
+  const opened = native.openWindowsFile(
+    Buffer.from(win32.toNamespacedPath(path), "utf16le"),
+    0,
+    7, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    3, // OPEN_EXISTING
+    0x02000000, // FILE_FLAG_BACKUP_SEMANTICS, required to open a directory
+  );
+  const handle = opened.handle;
+  if (!handle) {
+    throw new Error(
+      `Windows credential path could not be opened: ${path} (Windows error ${opened.error})`,
+    );
+  }
+  try {
+    // Bun's realpath can retain a junction in an ancestor path on Windows.
+    const result = handle.finalPath(0);
+    if (result.error !== 0) {
+      throw new Error(
+        `Windows credential path could not be resolved: ${path} (Windows error ${result.error})`,
+      );
+    }
+    return result.path
+      .toString("utf16le")
+      .replace(/^\\\\\?\\UNC\\/iu, "\\\\")
+      .replace(/^\\\\\?\\(?=[a-z]:\\)/iu, "");
+  } finally {
+    handle.close();
+  }
 }
 
 async function readWindowsCredentialDescriptors(
