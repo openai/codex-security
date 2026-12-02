@@ -2511,8 +2511,8 @@ gh() {
   test("binds signing to both verified Darwin builds and packaging to the signed artifact", () => {
     const { jobs } = parseWorkflow(protectedReleaseWorkflow);
     const signing = parseWorkflow(darwinSigningWorkflow);
-    expect(jobs["sign-darwin"]?.needs).toBe("eligibility");
-    expect(jobs["sign-darwin"]?.if).toBe(
+    expect(jobs["sign-native"]?.needs).toBe("eligibility");
+    expect(jobs["sign-native"]?.if).toBe(
       "needs.eligibility.outputs.mode == 'publish'",
     );
     expect(jobs["recover-native"]).toMatchObject({
@@ -2520,7 +2520,7 @@ gh() {
       if: "needs.eligibility.outputs.mode == 'recover'",
       uses: "./.github/workflows/native-artifacts.yml",
     });
-    expect(jobs["sign-darwin"]?.uses).toBe(
+    expect(jobs["sign-native"]?.uses).toBe(
       "openai/codex-security/.github/workflows/sign-darwin-release.yml@main",
     );
     const sign = signing.jobs["sign"]!;
@@ -2536,7 +2536,7 @@ gh() {
     const usedSecrets = [
       ...JSON.stringify(signer).matchAll(/\$\{\{ secrets\.(\w+) \}\}/gu),
     ].map(([reference, name]) => [name!, reference] as const);
-    expect(jobs["sign-darwin"]?.secrets).toEqual(
+    expect(jobs["sign-native"]?.secrets).toEqual(
       Object.fromEntries(usedSecrets),
     );
     for (const [name] of usedSecrets) {
@@ -2576,10 +2576,10 @@ gh() {
     });
     expect(
       verify.find(
-        (step) => step.name === "Overlay signed Darwin addons for publication",
+        (step) => step.name === "Overlay signed addons for publication",
       )?.with,
     ).toMatchObject({
-      "artifact-ids": "${{ needs.native.outputs.signed-darwin-id }}",
+      "artifact-ids": "${{ needs.native.outputs.signed-ids }}",
       "digest-mismatch": "error",
     });
     const setup = signer.findIndex(
@@ -2601,6 +2601,41 @@ gh() {
     });
   });
 
+  test("requires both packaged Windows checks for publication and skips them for recovery", async () => {
+    const { jobs } = parseWorkflow(protectedReleaseWorkflow);
+    expect(jobs["sign-native"]).toMatchObject({
+      with: { "sign-windows": true },
+    });
+    const check = jobs["windows-addons"]!;
+    expect(check.strategy?.matrix).toMatchObject({
+      include: [{ arch: "x64" }, { arch: "arm64" }],
+    });
+    expect(check.steps?.[0]?.with?.["artifact-ids"]).toBe(
+      "${{ needs.verify.outputs.artifact-id }}",
+    );
+    for (const mode of ["publish", "recover"]) {
+      const publish = mode === "publish";
+      const context = {
+        "!cancelled()": "true",
+        "needs.verify.result": "success",
+        "needs.verify.outputs.mode": mode,
+        "needs.verify.outputs.artifact-id": "101",
+        "needs.native.outputs.signed-windows-id": "103",
+        "needs.test.result": "success",
+        "needs.macos-review-items.result": publish ? "success" : "skipped",
+      };
+      expect(await evaluateWorkflowCondition(check.if!, context)).toBe(publish);
+      for (const result of ["success", "failure", "skipped", "cancelled"]) {
+        expect(
+          await evaluateWorkflowCondition(jobs["publish"]!.if!, {
+            ...context,
+            "needs.windows-addons.result": result,
+          }),
+        ).toBe(result === (publish ? "success" : "skipped"));
+      }
+    }
+  });
+
   test("publication and recovery select only their own successful native build", async () => {
     const { jobs } = parseWorkflow(protectedReleaseWorkflow);
     const native = jobs["native"]!;
@@ -2609,8 +2644,9 @@ gh() {
         step.name === "Select the native artifact IDs for this release mode",
     )!;
     expect(select.env).toMatchObject({
-      PUBLISH_NATIVE_ID: "${{ needs.sign-darwin.outputs.native-artifact-id }}",
-      SIGNED_ID: "${{ needs.sign-darwin.outputs.artifact-id }}",
+      PUBLISH_NATIVE_ID: "${{ needs.sign-native.outputs.native-artifact-id }}",
+      DARWIN_ID: "${{ needs.sign-native.outputs.artifact-id }}",
+      WINDOWS_ID: "${{ needs.sign-native.outputs.windows-artifact-id }}",
       RECOVER_NATIVE_ID: "${{ needs.recover-native.outputs.artifact-id }}",
     });
     for (const mode of ["publish", "recover"]) {
@@ -2619,11 +2655,11 @@ gh() {
         "!cancelled()": "true",
         "needs.eligibility.result": "success",
         "needs.eligibility.outputs.mode": mode,
-        "needs.sign-darwin.result": publish ? "success" : "skipped",
+        "needs.sign-native.result": publish ? "success" : "skipped",
         "needs.recover-native.result": publish ? "skipped" : "success",
       };
       expect(await evaluateWorkflowCondition(native.if!, context)).toBe(true);
-      const requiredJob = publish ? "sign-darwin" : "recover-native";
+      const requiredJob = publish ? "sign-native" : "recover-native";
       expect(
         await evaluateWorkflowCondition(native.if!, {
           ...context,
@@ -2637,13 +2673,14 @@ gh() {
       const result = await runShell(select.run!, {
         RELEASE_MODE: mode,
         PUBLISH_NATIVE_ID: "101",
-        SIGNED_ID: "102",
+        DARWIN_ID: "102",
+        WINDOWS_ID: publish ? "103" : "",
         RECOVER_NATIVE_ID: "201",
         GITHUB_OUTPUT: output,
       });
       expect(result.status, result.stderr).toBe(0);
       expect(readFileSync(output, "utf8").trim().split(/\r?\n/u)).toEqual(
-        publish ? ["native-id=101", "signed-id=102"] : ["native-id=201"],
+        publish ? ["native-id=101", "signed-ids=102,103"] : ["native-id=201"],
       );
     }
   });
@@ -2671,11 +2708,11 @@ gh() {
       actions: "read",
       contents: "read",
     });
-    expect(jobs["sign-darwin"]?.needs).toBe("eligibility");
+    expect(jobs["sign-native"]?.needs).toBe("eligibility");
     expect(jobs["verify"]?.needs).toContain("native");
     expect(
       jobs["verify"]?.steps?.find(
-        (step) => step.name === "Overlay signed Darwin addons for publication",
+        (step) => step.name === "Overlay signed addons for publication",
       )?.if,
     ).toBe(guard.if);
     const workflow = `${releaseRepository}/.github/workflows/sign-darwin-release.yml`;
@@ -2958,6 +2995,7 @@ ${steps[record]!.run}`;
       "verify",
       "test",
       "macos-review-items",
+      "windows-addons",
     ]);
     expect(
       jobs["macos-review-items"]?.steps?.find(

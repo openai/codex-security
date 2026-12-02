@@ -31,6 +31,12 @@ on:
       darwin-x64-sha256:
         description: SHA-256 of the addon of the verified macOS x64 build.
         value: ${{ jobs.unix.outputs.darwin-x64-sha256 }}
+      win32-arm64-sha256:
+        description: SHA-256 of the verified Windows arm64 addon.
+        value: ${{ jobs.windows.outputs.win32-arm64-sha256 }}
+      win32-x64-sha256:
+        description: SHA-256 of the verified Windows x64 addon.
+        value: ${{ jobs.windows.outputs.win32-x64-sha256 }}
   workflow_dispatch:
 
 permissions:

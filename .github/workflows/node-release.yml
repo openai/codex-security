@@ -148,14 +148,16 @@ jobs:
           node sdk/typescript/scripts/release-automation.mjs \
             validate-release-notes "$RELEASE_VERSION" "$release_notes_file" >/dev/null
 
-  sign-darwin:
-    name: native / sign Darwin addons
+  sign-native:
+    name: native / sign release addons
     needs: eligibility
     if: needs.eligibility.outputs.mode == 'publish'
     permissions:
       contents: read
       id-token: write
     uses: openai/codex-security/.github/workflows/sign-darwin-release.yml@main # zizmor: ignore[unpinned-uses] -- The signing policy requires this protected branch in job_workflow_ref.
+    with:
+      sign-windows: true
     secrets:
       AKV_CODESIGN_RCODESIGN_BLOB_URI: ${{ secrets.AKV_CODESIGN_RCODESIGN_BLOB_URI }}
       AKV_CODESIGN_RCODESIGN_SHA256: ${{ secrets.AKV_CODESIGN_RCODESIGN_SHA256 }}
@@ -171,19 +173,20 @@ jobs:
 
   native:
     name: native / select verified artifacts
-    needs: [eligibility, recover-native, sign-darwin]
+    needs: [eligibility, recover-native, sign-native]
     if: >-
       !cancelled() && needs.eligibility.result == 'success' &&
-      ((needs.eligibility.outputs.mode == 'publish' && needs.sign-darwin.result == 'success' &&
+      ((needs.eligibility.outputs.mode == 'publish' && needs.sign-native.result == 'success' &&
         needs.recover-native.result == 'skipped') ||
        (needs.eligibility.outputs.mode == 'recover' && needs.recover-native.result == 'success' &&
-        needs.sign-darwin.result == 'skipped'))
+        needs.sign-native.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       actions: read
     outputs:
       artifact-id: ${{ steps.select.outputs.native-id }}
-      signed-darwin-id: ${{ steps.select.outputs.signed-id }}
+      signed-ids: ${{ steps.select.outputs.signed-ids }}
+      signed-windows-id: ${{ needs.sign-native.outputs.windows-artifact-id }}
     steps:
       - name: Verify reusable signing workflow ref
         if: needs.eligibility.outputs.mode == 'publish'
@@ -196,16 +199,18 @@ jobs:
         id: select
         env:
           RELEASE_MODE: ${{ needs.eligibility.outputs.mode }}
-          PUBLISH_NATIVE_ID: ${{ needs.sign-darwin.outputs.native-artifact-id }}
-          SIGNED_ID: ${{ needs.sign-darwin.outputs.artifact-id }}
+          PUBLISH_NATIVE_ID: ${{ needs.sign-native.outputs.native-artifact-id }}
+          DARWIN_ID: ${{ needs.sign-native.outputs.artifact-id }}
+          WINDOWS_ID: ${{ needs.sign-native.outputs.windows-artifact-id }}
           RECOVER_NATIVE_ID: ${{ needs.recover-native.outputs.artifact-id }}
         run: |
           set -euo pipefail
           if [[ "$RELEASE_MODE" == publish ]]; then
             test -n "$PUBLISH_NATIVE_ID"
-            test -n "$SIGNED_ID"
+            test -n "$DARWIN_ID"
+            test -n "$WINDOWS_ID"
             echo "native-id=$PUBLISH_NATIVE_ID" >> "$GITHUB_OUTPUT"
-            echo "signed-id=$SIGNED_ID" >> "$GITHUB_OUTPUT"
+            echo "signed-ids=$DARWIN_ID,$WINDOWS_ID" >> "$GITHUB_OUTPUT"
           else
             test -n "$RECOVER_NATIVE_ID"
             echo "native-id=$RECOVER_NATIVE_ID" >> "$GITHUB_OUTPUT"
@@ -215,7 +220,7 @@ jobs:
     needs: [eligibility, native]
     if: >-
       !cancelled() && needs.eligibility.result == 'success' && needs.native.result == 'success' &&
-      (needs.eligibility.outputs.mode == 'recover' || needs.native.outputs.signed-darwin-id != '')
+      (needs.eligibility.outputs.mode == 'recover' || needs.native.outputs.signed-ids != '')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -240,11 +245,11 @@ jobs:
           merge-multiple: true
           digest-mismatch: error
 
-      - name: Overlay signed Darwin addons for publication
+      - name: Overlay signed addons for publication
         if: needs.eligibility.outputs.mode == 'publish'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.native.outputs.signed-darwin-id }}
+          artifact-ids: ${{ needs.native.outputs.signed-ids }}
           path: plugins/codex-security/native/prebuilt
           merge-multiple: true
           digest-mismatch: error
@@ -444,13 +449,72 @@ jobs:
         shell: bash
         run: .github/scripts/test-macos-review-items.sh dist/*.tgz
 
+  windows-addons:
+    name: release tests / packaged Windows ${{ matrix.arch }} addon
+    needs: [verify, native]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      needs.verify.outputs.mode == 'publish' && needs.verify.outputs.artifact-id != '' &&
+      needs.native.outputs.signed-windows-id != ''
+    strategy:
+      matrix:
+        include:
+          - runner: windows-2022
+            arch: x64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - *download-verified-package
+      - name: Download signed Windows addons
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.native.outputs.signed-windows-id }}
+          path: signed
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Set up native Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
+      - name: Verify and load the packaged Windows addon
+        shell: pwsh
+        env:
+          TARGET: win32-${{ matrix.arch }}
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath dist -Filter '*.tgz' -File)
+          if ($archives.Count -ne 1) { throw "Expected one release tarball." }
+          $addon = "$env:TARGET/windows.node"
+          $member = "package/_bundled_plugin/mcp/native/$addon"
+          tar -xzf $archives[0].FullName $member
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract $member." }
+          $expected = (Get-FileHash -LiteralPath "signed/$addon" -Algorithm SHA256).Hash
+          if ((Get-FileHash -LiteralPath $member -Algorithm SHA256).Hash -ne $expected) {
+            throw "$addon differs from the signed build."
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $member
+          if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+              $null -eq $signature.TimeStamperCertificate) {
+            throw "Expected a valid timestamped Authenticode signature on $addon. Status: $($signature.Status)"
+          }
+          $publisher = $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
+          if ($publisher -cne 'OpenAI OpCo, LLC') { throw "Unexpected publisher for $addon ($publisher)." }
+          Write-Output "Verified $addon ($publisher, SHA-256 $expected)."
+          node -e "require(process.argv[1])" "./$member"
+
   publish:
-    needs: [verify, test, macos-review-items]
+    needs: [verify, test, macos-review-items, windows-addons]
     if: >-
       !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.artifact-id != '' &&
       needs.test.result == 'success' &&
-      ((needs.verify.outputs.mode == 'publish' && needs.macos-review-items.result == 'success') ||
-       (needs.verify.outputs.mode == 'recover' && needs.macos-review-items.result == 'skipped'))
+      ((needs.verify.outputs.mode == 'publish' && needs.macos-review-items.result == 'success' &&
+        needs.windows-addons.result == 'success') ||
+       (needs.verify.outputs.mode == 'recover' && needs.macos-review-items.result == 'skipped' &&
+        needs.windows-addons.result == 'skipped'))
     name: ${{ needs.verify.outputs.mode == 'recover' && 'Verify existing npm release' || 'Publish npm and container images' }}
     runs-on: ubuntu-latest
     environment: npm

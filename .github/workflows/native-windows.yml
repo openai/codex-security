@@ -7,6 +7,13 @@ on:
         description: Source commit to build; defaults to the calling workflow commit.
         type: string
         default: ""
+    outputs:
+      win32-arm64-sha256:
+        description: SHA-256 of the verified Windows arm64 addon.
+        value: ${{ jobs.primitives.outputs.win32-arm64-sha256 }}
+      win32-x64-sha256:
+        description: SHA-256 of the verified Windows x64 addon.
+        value: ${{ jobs.primitives.outputs.win32-x64-sha256 }}
 
 permissions:
   contents: read
@@ -16,6 +23,9 @@ jobs:
     name: primitives / win32-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    outputs:
+      win32-arm64-sha256: ${{ steps.digest.outputs.win32-arm64-sha256 }}
+      win32-x64-sha256: ${{ steps.digest.outputs.win32-x64-sha256 }}
     env:
       CODEX_SECURITY_TEST_WINDOWS_SYMLINKS: required
     strategy:
@@ -113,3 +123,10 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
+      - name: Record verified addon digest
+        id: digest
+        env:
+          TARGET: win32-${{ matrix.arch }}
+        run: |
+          $hash = (Get-FileHash -LiteralPath "dist/$env:TARGET/windows.node" -Algorithm SHA256).Hash
+          "$env:TARGET-sha256=$hash" >> $env:GITHUB_OUTPUT

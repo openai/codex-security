@@ -299,8 +299,11 @@ for that exact commit:
 2. For a new npm version, `node-release` calls
    `sign-darwin-release.yml` on protected `main`. That workflow verifies
    the tag points to a commit in `main`'s history and runs the native build
-   at that commit. It signs the arm64 and x64 addons selected by their
-   platform build IDs after checking their SHA-256 digests.
+   at that commit. It checks the SHA-256 digests reported by the arm64 and
+   x64 platform builds before signing the macOS and Windows addons.
+   Each Windows runner extracts its addon from the npm tarball, compares it
+   with the signed build, verifies its timestamped Authenticode signature
+   from `OpenAI OpCo, LLC`, and loads it with Node.js.
    An arm64 macOS runner extracts the packed npm archive and prepares a
    diff inventory with a released desktop Node that enforces library validation.
    Three TypeScript test shards and the MCP tests also run before publication.
@@ -345,6 +348,22 @@ to `npm-v*` tags and configure its secrets for both steps:
   Set `SIGNER_SERVICE_ENDPOINT`, `SIGNER_SERVICE_PURPOSE`, and
   `SIGNER_SERVICE_KEY_ID` for that key. Set `SIGNING_CERTIFICATE_PEM` to the
   matching public leaf certificate in PEM format.
+
+Before cutting the first Windows-signed release, configure a
+`codesigning-windows` environment with the same `npm-v*` tag restriction
+and required reviewers as `codesigning`. Authorize its GitHub OIDC subject
+in Azure Artifact Signing, bound to the repository and owner IDs and the
+same protected `job_workflow_ref` above. Set these environment secrets for
+the public signing profile.
+
+- `AZURE_ARTIFACT_SIGNING_CLIENT_ID`, `AZURE_ARTIFACT_SIGNING_TENANT_ID`,
+  `AZURE_ARTIFACT_SIGNING_SUBSCRIPTION_ID`
+- `AZURE_ARTIFACT_SIGNING_ENDPOINT`, `AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME`,
+  `AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME`
+
+Approve both signing environments for a new release. The `sign-windows`
+input defaults to false for historical callers of the reusable workflow.
+The current caller enables it for every new npm publication.
 
 The first tag to use this policy must include the updated caller. If an
 unpublished tag still uses inline signing, cut a new version tag from a

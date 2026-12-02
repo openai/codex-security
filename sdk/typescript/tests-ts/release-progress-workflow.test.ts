@@ -70,7 +70,7 @@ function identify(
 
 test("release verification reports a failed Darwin signer when publication is skipped", () => {
   const release = workflow("node-release");
-  const jobName = release.jobs["sign-darwin"]?.name ?? "sign-darwin";
+  const jobName = release.jobs["sign-native"]?.name ?? "sign-native";
   const progress = renderProgress(
     { "node-release": { status: "completed", conclusion: "failure" } },
     {

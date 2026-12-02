@@ -1449,7 +1449,11 @@ Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 
 If Windows Application Control blocks `windows.node` while validating a scan
-output directory, look for the module's block event in Event Viewer under
+output directory, upgrade to the latest npm release and run
+`Get-AuthenticodeSignature -LiteralPath '<path from the error>'` in PowerShell.
+The packaged x64 and ARM64 addons should report `Valid` with publisher
+`OpenAI OpCo, LLC`. If a signed module is blocked, share its signature details
+and the block event with your policy administrator. Find the event under
 Applications and Services Logs → Microsoft → Windows → CodeIntegrity → Operational.
 [Microsoft's App Control event reference](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/operations/event-id-explanations)
 
