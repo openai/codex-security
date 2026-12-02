@@ -264,6 +264,51 @@ def test_missing_deferred_projection_links_first_duplicate_surface(
     assert late.read_bytes() == original_late
 
 
+@pytest.mark.parametrize(
+    ("provenance_attempt", "expected_surface"),
+    [(1, "saved-surface"), (True, "source-surface"), (1.0, "source-surface")],
+    ids=["integer", "boolean", "float"],
+)
+def test_recovery_links_deferred_to_saved_surface_only_for_integer_attempt(
+    workbench_db, publication_scan, provenance_attempt, expected_surface
+):
+    scan = publication_scan()
+    result = scan.add_worker()
+    worker_id = result.parent.name
+    deferred = pending_review("pending", "Verify saved boundary.", "source-surface")
+    # The worker has no surface row of its own; only the saved parent can link it.
+    draft = scan.worker_draft(completeness="partial", surfaces=[], deferred=[deferred])
+    write_result_draft(result, draft, mtime_ns=300)
+    original = result.read_bytes()
+    surface = {
+        **review_surface("saved-surface", "Saved boundary"),
+        "provenance": {
+            "workerId": worker_id,
+            "attempt": provenance_attempt,
+            "sourceId": "source-surface",
+        },
+    }
+    parent = scan.scan_dir / "coverage.json"
+    parent.write_text(
+        json.dumps(
+            {
+                **scan.coverage,
+                "surfaces": [surface],
+                "deferred": [],
+                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}],
+            }
+        )
+    )
+    os.utime(parent, ns=(200, 200))
+    scan.fail()
+    assert scan.recover()["resultsRecoveryNeeded"] is False
+    coverage = read_review_state(workbench_db, scan.scan_dir)
+    pending = [row for row in coverage["deferred"] if row.get("reason") == deferred["reason"]]
+    assert len(pending) == 1
+    assert pending[0]["surfaceIds"] == [expected_surface]
+    assert result.read_bytes() == original
+
+
 @pytest.mark.parametrize("parent_review", [False, True])
 def test_missing_accepted_result_does_not_project_an_archived_attempt(
     workbench_db, publication_scan, parent_review
