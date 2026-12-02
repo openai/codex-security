@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "bun:test";
 import { temporaryDirectory } from "./support/temporary-directories.js";
 import {
+  bundledPluginRoot,
   inspectWindowsCredentialAcl,
   prepareCodexSecurityCredentialHome,
   requireSecureCredentialHome,
@@ -333,6 +334,9 @@ describe("runtime directories and plugin Python boundary", () => {
         expect(foreignGrant.status).toBe(0);
 
         const fixtureModule = join(root, "runtime-node-fixture.mjs");
+        await cp(await bundledPluginRoot(), join(root, "_bundled_plugin"), {
+          recursive: true,
+        });
         const build = spawnSync(
           process.execPath,
           [
