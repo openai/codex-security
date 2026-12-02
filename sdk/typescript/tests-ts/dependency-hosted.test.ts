@@ -109,7 +109,10 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
   await run(["record-assessments"], {
     items: [{ id: "request", use: handler }],
   });
-  await run(init);
+  expect((await run(init)).graph).toMatchObject({
+    witnesses_found: 0,
+    observed_calls_found: 0,
+  });
   const { report, attributions } = await run(["finalize", "--json"]);
   const [issue] = exploitabilityReportSchema.parse(report).vulnerabilities;
   expect(issue).toMatchObject({
@@ -158,13 +161,34 @@ test("hosted assessments cite their own observations even when submitted in reve
     toolRevision: "test",
   });
   const init = ["init", "--repo", repo, "--inputs", inputsDir];
-  await run(init);
+  const { graph } = await run(init);
+  expect(graph).toMatchObject({ witnesses_found: 2, observed_calls_found: 2 });
   const { observations } = await run(["next"]);
   expect(observations).toHaveLength(2);
   const observed = (caller: string) =>
     observations.find(
       (o: { labels: { caller: string } }) => o.labels.caller === caller,
     );
+  const { witnesses, matches_found } = await run(["query-graph"], {
+    search: "decode",
+  });
+  expect(matches_found).toBe(2);
+  const [sample] = witnesses;
+  expect(sample).toMatchObject({
+    native_id: observed("handler").id,
+    scope: { caller: "handler" },
+  });
+  const { frames, frame_receipts } = await run(["query-graph"], {
+    witness: sample.id,
+  });
+  const view = await run(["read-evidence"], {
+    id: frame_receipts[1].receiptSelections[0].receiptId,
+  });
+  expect(view.arguments.receiptId).toBe(observed("handler").receiptId);
+  expect(view.result.structuredContent.observations[0].frames).toMatchObject([
+    { name: "handler", rawIndex: 1 },
+    { name: "decode", rawIndex: 0 },
+  ]);
   const job = {
     scope: handler.scope,
     location: "job",
@@ -219,9 +243,17 @@ test("hosted assessments cite their own observations even when submitted in reve
     /duplicate/i,
   );
   await expect(run(["finalize"])).rejects.toThrow(/missing observations/i);
-  await run(init);
+  expect((await run(init)).graph).toEqual(graph);
   await submit([request]);
   const { report, attributions } = await run(["finalize", "--json"]);
+  const detail = await run(["query-graph"], {
+    witness: sample.id,
+    node: frames[1],
+  });
+  expect(detail.observed_calls).toMatchObject([
+    { from: { name: "handler" }, to: { name: "decode" } },
+  ]);
+  await expect(run(["update-graph"], {})).rejects.toThrow(/finalized/i);
   const [issue] = exploitabilityReportSchema.parse(report).vulnerabilities;
   expect(issue?.result?.review.status).toBe("not_reviewed");
   expect(attributions).toHaveLength(2);

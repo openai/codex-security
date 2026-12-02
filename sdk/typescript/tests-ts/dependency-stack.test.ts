@@ -490,7 +490,7 @@ test("the CLI prints the bundled investigation skill", async () => {
   const deps = dependencies();
   deps.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
   expect(
-    await cli.runCli(["exploitability", "skill"], deps),
+    await cli.runCli(["exploitability", "run", "skill"], deps),
     cli.stderr.text(),
   ).toBe(0);
   expect(cli.stdout.text().trimEnd()).toBe(
@@ -524,6 +524,7 @@ test("hosted runs freeze quoted advisory conditions and resume the original work
     executeStackRun(command, { state, input });
   expect(await call("next")).toMatchObject({
     stage: "advisory_analysis",
+    coverage: { total: 1, assessed: 0 },
     advisoryDetails,
     sinks: [{ id: "decode" }],
   });
@@ -945,7 +946,7 @@ for (const [version, affected] of [
         expect(await call("finalize")).toMatchObject({ verdict });
       } else {
         await expect(result).rejects.toThrow(/affected range/);
-        expect(await call("summarize-coverage")).toMatchObject({ assessed: 0 });
+        expect(await call("next")).toMatchObject({ coverage: { assessed: 0 } });
       }
     },
   );
@@ -1251,7 +1252,7 @@ async function reviewedStackCheck(
             followUp: requests[drafts.length - 1],
           },
         ]);
-        expect((await child("summarize-coverage")).outstanding).toEqual([
+        expect((await child("next")).coverage.outstanding).toEqual([
           rejected.workItemId,
         ]);
       } else originalState = state;
@@ -1264,7 +1265,7 @@ async function reviewedStackCheck(
         expect(commands).toContainEqual(
           expect.objectContaining({ name: "query-graph" }),
         );
-        await child("query-graph", {});
+        expect((await child("query-graph", {})).witnesses_found).toBe(2);
       }
       const workspace = await child("next");
       if (mode === "correct") expect(workspace.coverage.plan).toEqual(plan);
@@ -1298,7 +1299,7 @@ async function reviewedStackCheck(
             { items: [row] },
             /attempted check for each deciding question/,
           );
-          expect((await child("summarize-coverage")).outstanding).toContain(
+          expect((await child("next")).coverage.outstanding).toContain(
             workItem.id,
           );
         }
@@ -1353,7 +1354,7 @@ async function reviewedStackCheck(
             { items: [batch[0], batch[0]] },
             /duplicate/,
           );
-          expect((await child("summarize-coverage")).assessed).toBe(0);
+          expect((await child("next")).coverage.assessed).toBe(0);
         }
         // Reuse the ID across rounds so the first receipt cannot shadow the correction.
         await child("record-assessments", {

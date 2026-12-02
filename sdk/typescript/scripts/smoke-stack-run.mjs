@@ -151,11 +151,8 @@ export async function smokeStackRun({
       },
     ],
   });
-  assert.deepEqual(command("summarize-coverage").remainingObservations, []);
-  assert.match(
-    invoke("summarize-coverage", ["--format", "yaml"]),
-    /remainingObservations:/u,
-  );
+  assert.deepEqual(command("next").coverage.remainingObservations, []);
+  assert.match(invoke("next", ["--format", "yaml"]), /remainingObservations:/u);
   const { report, attributions } = command("finalize", undefined, ["--json"]);
   const [issue] = report.vulnerabilities;
   assert.equal(issue.result.review.status, "not_reviewed");

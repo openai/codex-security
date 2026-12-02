@@ -127,6 +127,7 @@ test("the gated CLI can attach a CVE to an existing capture without a packet", a
   expect(await invoke(["next", "--state", state])).toMatchObject({
     workItem: null,
     openQuestions: ["Supply a CVE identifier or a package hypothesis."],
+    coverage: { total: 1, outstanding: observed.workItemIds },
   });
   expect(
     await invoke(["init", "--repo", repo, "--state", state, "--json-stdin"], {
@@ -411,29 +412,23 @@ test("interactive runs import runtime evidence, append work, and resume a finali
   await expect(
     run("record-observations", { ...write, receiptId: "changed" }),
   ).rejects.toThrow(/different request/i);
-  expect(await run("summarize-coverage")).toMatchObject({
-    total: 1,
-    assessed: 0,
-  });
   const first = (await run("next")) as {
     workItem: { id: string };
     target: { sha: string };
     sinks: unknown[];
   };
+  expect(first).toMatchObject({ coverage: { total: 1, assessed: 0 } });
   expect(first.target.sha).toBe(sha);
   expect(first.sinks).toContainEqual(sink);
   await assessUnknown(first.workItem.id, recorded.claims);
   const secondRuntime = await recordQuery(capture("second"));
   await run("record-observations", { receiptId: secondRuntime.receiptId });
-  expect(await run("summarize-coverage")).toMatchObject({
-    total: 2,
-    assessed: 1,
-  });
   await expect(run("finalize")).rejects.toThrow(/disposition|outstanding/i);
   const second = (await run("next")) as {
     workItem: { id: string };
     receiptId: string;
   };
+  expect(second).toMatchObject({ coverage: { total: 2, assessed: 1 } });
   const { claims: secondClaims } = (await run("record-claims", {
     claims: [
       {
