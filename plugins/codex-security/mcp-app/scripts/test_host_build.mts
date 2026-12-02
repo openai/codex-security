@@ -2,14 +2,7 @@ import { temporaryDirectory } from "../tests/support/temporary-directories.ts";
 import { readJson } from "../tests/support/json.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-  copyFile,
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { copyFile, mkdir, readdir, rm } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 
@@ -26,63 +19,23 @@ function runNode(
   });
 }
 
-test("builds and loads the host runtime from standalone plugin source", async (t) => {
+test("builds and loads the standalone plugin from source", async (t) => {
   const output = await temporaryDirectory("codex-security-host-build-");
   const mcp = join(output, "mcp");
   t.after(() => rm(output, { recursive: true, force: true }));
 
-  runNode(["mcp-app/scripts/build_native.mjs"]);
-  runNode([
-    "mcp-app/scripts/build_mcp_app.mjs",
-    "--output",
-    mcp,
-    "--native",
-    "host",
-  ]);
+  runNode(["mcp-app/scripts/build_mcp_app.mjs", "--output", mcp]);
 
-  const { nativeTarget } = await import("../../native/platform.mjs");
   const contract = await readJson(plugin, "plugin-files.json");
   const actual = (await readdir(mcp, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) =>
       relative(output, join(entry.parentPath, entry.name)).split(sep).join("/"),
     );
-  const expected = contract.shippedExact.filter(
-    (path: string) =>
-      path.startsWith("mcp/") &&
-      !(process.platform === "win32" && path.startsWith("mcp/native/")) &&
-      (!path.endsWith(".node") ||
-        path.startsWith(`mcp/native/${nativeTarget}/`)),
+  const expected = contract.shippedExact.filter((path: string) =>
+    path.startsWith("mcp/"),
   );
   assert.deepEqual(actual.sort(), expected.sort());
-
-  const emptyPathEnvironment = {
-    ...Object.fromEntries(
-      Object.entries(process.env).filter(
-        ([key]) => key.toLowerCase() !== "path",
-      ),
-    ),
-    PATH: "",
-  };
-  if (process.platform !== "win32") {
-    const nativeFile = expected.find((path: string) => path.endsWith(".node"));
-    runNode(
-      [
-        "-e",
-        `const assert = require("node:assert/strict");
-      const os = require("node:os");
-      const native = require(process.argv[1]);
-        const { username, homedir } = os.userInfo();
-        assert.equal(native.userHome(Buffer.from(username)).value.toString(), homedir);`,
-        join(output, nativeFile),
-      ],
-      { env: emptyPathEnvironment },
-    );
-
-    runNode(["--expose-gc", join("native", "proof.mjs")], {
-      env: emptyPathEnvironment,
-    });
-  }
 
   const windows = process.platform === "win32";
   const launcher = `launch_codex_security_mcp${windows ? ".cmd" : ""}`;
@@ -141,47 +94,4 @@ test("builds and loads the host runtime from standalone plugin source", async (t
       { env },
     );
   }
-});
-
-test("rejects an unsupported native host before replacing existing output", async (t) => {
-  const output = await temporaryDirectory("codex-security-unsupported-");
-  t.after(() => rm(output, { recursive: true, force: true }));
-  const marker = join(output, "keep");
-  await writeFile(marker, "previous output");
-
-  const loader = `export function resolve(specifier, context, nextResolve) {
-    if (specifier === "../../native/platform.mjs") {
-      return {
-        url: "data:text/javascript," + encodeURIComponent('export const nativeTarget = "unsupported-platform";'),
-        shortCircuit: true,
-      };
-    }
-    return nextResolve(specifier, context);
-  }`;
-  const register = `import { register } from "node:module";
-    register(new URL(${JSON.stringify(`data:text/javascript,${encodeURIComponent(loader)}`)}));`;
-  assert.throws(
-    () =>
-      runNode(
-        [
-          "--import",
-          `data:text/javascript,${encodeURIComponent(register)}`,
-          "mcp-app/scripts/build_mcp_app.mjs",
-          "--output",
-          output,
-          "--native",
-          "host",
-        ],
-        { stdio: "pipe", encoding: "utf8" },
-      ),
-    (error: Error & { status: number; stderr: string }) => {
-      assert.equal(error.status, 1);
-      assert.equal(
-        error.stderr.trim(),
-        "Unsupported native target: unsupported-platform.",
-      );
-      return true;
-    },
-  );
-  assert.equal(await readFile(marker, "utf8"), "previous output");
 });

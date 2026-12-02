@@ -19,7 +19,7 @@ import type {
   FindingsDocument,
   ScanManifest,
 } from "./models.js";
-import { openScanReadRoot } from "./native.js";
+import { openScanReadRoot } from "./scan-read-root.js";
 import { filesystemErrorMessage, fsPath } from "./helpers/helper-files.js";
 import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path.js";
 import { escapeControls } from "./helpers/json.js";

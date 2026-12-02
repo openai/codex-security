@@ -9,10 +9,10 @@ import {
   writeFileSync,
   type Stats,
 } from "node:fs";
-import { homedir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { homedir, userInfo } from "node:os";
 import { basename, dirname, sep, win32 } from "node:path";
 import { parseArgs } from "node:util";
-import { unixBinding } from "../native";
 import {
   decodePosixBytes,
   encodePosixPath,
@@ -75,6 +75,39 @@ export function resolvedPath(path: Buffer, strict = true): Buffer {
   }
 }
 
+function namedHome(username: string): string | undefined {
+  try {
+    const account = userInfo({ encoding: "buffer" });
+    if (decodePosixBytes(account.username) === username)
+      return decodePosixBytes(account.homedir);
+  } catch {
+    // The current UID may have no account entry in a container.
+  }
+  // For ~other, query the system account database from outside the repository.
+  const mac = process.platform === "darwin";
+  // Numeric getent keys select a UID instead of the requested login name.
+  if (username.isWellFormed() && (mac || !/^\d+$/u.test(username))) {
+    const options = { cwd: "/", env: { PATH: "/usr/bin:/bin" } };
+    const result = mac
+      ? spawnSync(
+          "/usr/bin/dscacheutil",
+          ["-q", "user", "-a", "name", username],
+          options,
+        )
+      : spawnSync("/usr/bin/getent", ["--", "passwd", username], options);
+    if (result.status === 0) {
+      const record = decodePosixBytes(result.stdout);
+      return mac ? /^dir: (.*)$/mu.exec(record)?.[1] : record.split(":")[5];
+    }
+    if ((result.error as NodeJS.ErrnoException)?.code !== "ENOENT") return;
+  }
+  // Minimal containers can ship a passwd file without getent.
+  return decodePosixBytes(readFileSync("/etc/passwd"))
+    .split("\n")
+    .find((line) => line.split(":", 1)[0] === username)
+    ?.split(":")[5];
+}
+
 export function expandHome(
   path: string,
   posixHome: string | undefined,
@@ -123,10 +156,10 @@ export function expandHome(
   }
   const separator = path.indexOf("/");
   const end = separator === -1 ? path.length : separator;
-  const result = unixBinding().userHome(encodePosixPath(path.slice(1, end)));
-  if (result.value === null)
+  const directory = namedHome(path.slice(1, end));
+  if (directory === undefined)
     throw new Error("Could not determine home directory.");
-  const home = decodePosixBytes(result.value).replace(/\/+$/u, "");
+  const home = directory.replace(/\/+$/u, "");
   if (home.startsWith("~"))
     throw new Error("Could not determine home directory.");
   return home + path.slice(end) || "/";

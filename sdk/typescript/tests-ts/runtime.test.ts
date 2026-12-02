@@ -393,7 +393,7 @@ describe("plugin runtime preparation", () => {
     ).toBe(true);
   });
 
-  test("resolves the MCP server's native payload inside its own plugin", async () => {
+  test("resolves the plugin root from the packaged MCP server path", async () => {
     const root = join(await temporaryDirectory(), "standalone plugin");
     expect(bundledPluginCandidates(join(root, "mcp", "server.mjs"))).toEqual([
       root,
