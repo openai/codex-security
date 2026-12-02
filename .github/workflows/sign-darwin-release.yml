@@ -63,16 +63,6 @@ jobs:
     if: github.repository == 'openai/codex-security'
     runs-on: ubuntu-latest
     steps:
-      - name: Validate the Windows signing caller
-        if: inputs.sign-windows
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_WORKFLOW_REF" != "$GITHUB_REPOSITORY/.github/workflows/node-release.yml@$GITHUB_REF" ||
-                ( "$GITHUB_EVENT_NAME" != push && "$GITHUB_EVENT_NAME" != workflow_dispatch ) ]]; then
-            echo "Windows signing requires the node-release workflow on the triggering tag." >&2
-            exit 1
-          fi
       - name: Checkout protected main and its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,6 +77,16 @@ jobs:
              [[ "$(git rev-parse --verify "$GITHUB_REF^{commit}")" != "$GITHUB_SHA" ]] ||
              ! git merge-base --is-ancestor "$GITHUB_SHA" HEAD; then
             echo "The npm release tag must point to the triggering commit on main." >&2
+            exit 1
+          fi
+      - name: Validate the Windows signing caller
+        if: inputs.sign-windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_WORKFLOW_REF" != "$GITHUB_REPOSITORY/.github/workflows/node-release.yml@$GITHUB_REF" ||
+                ( "$GITHUB_EVENT_NAME" != push && "$GITHUB_EVENT_NAME" != workflow_dispatch ) ]]; then
+            echo "Windows signing requires the node-release workflow on the triggering tag." >&2
             exit 1
           fi
 
