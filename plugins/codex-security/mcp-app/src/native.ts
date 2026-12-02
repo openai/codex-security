@@ -27,8 +27,10 @@ export function openScanReadRoot(path: string): ScanReadRoot {
         current = join(current, part);
         const info = lstatSync(current, { throwIfNoEntry: false });
         if (!info) return null;
-        if (index === parts.length - 1 ? !info.isFile() : !info.isDirectory())
-          throw new Error("Expected a regular file inside the scan directory");
+        if (index === parts.length - 1 && !info.isFile())
+          throw new Error("Expected a regular non-symlink scan file");
+        if (index < parts.length - 1 && !info.isDirectory())
+          throw new Error("Expected a non-symlink scan file parent");
       }
       let fd: number | undefined = openSync(current, "r");
       return {

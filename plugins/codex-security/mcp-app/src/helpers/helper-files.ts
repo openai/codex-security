@@ -9,7 +9,11 @@ import {
 import { unixBinding } from "../native";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { escapeControls } from "./json";
-import { parsedPath, resolvedPath } from "./resolve-security-md";
+import {
+  parsedPath,
+  resolvedPath,
+  windowsPathForFs,
+} from "./resolve-security-md";
 import { decodeUtf8 } from "./utf8";
 
 export function filesystemErrorMessage(error: unknown): string {
@@ -39,7 +43,7 @@ export function normalizePath(path: string): string {
 }
 
 export const fsPath = (path: string) =>
-  process.platform === "win32" ? path : encodePosixPath(path);
+  process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
 
 export function resolvedPathText(path: string, strict = true): string {
   if (process.platform === "win32")

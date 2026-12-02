@@ -16,7 +16,14 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import {
+  toNamespacedPath,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  sep,
+} from "node:path";
 import { parseArgs } from "node:util";
 import { fsPath, resolvedPathText as resolvedPath } from "./helper-files";
 import { decodePosixBytes } from "./posix-path";
@@ -528,7 +535,7 @@ export function normalizeCandidatesCommand(
       }
     }
     console.log(
-      `Combined ${rowCount} candidate rows into ${combined.length} rows in ${output}`,
+      `Combined ${rowCount} candidate rows into ${combined.length} rows in ${toNamespacedPath(output)}`,
     );
     return 0;
   } catch (error) {
