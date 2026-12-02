@@ -4,44 +4,19 @@
 
 ## Highlights
 
-<details>
-<summary>Changes to review for highlights</summary>
+Codex Security 0.12.0 fixes diff scans that could stop before Git listed the changed files. The plugin uses Node’s filesystem APIs to prepare scans and open saved reports, so these operations work when a desktop runtime blocks native add-ons.
 
-- bump Codex CLI and SDK to 0.172.0 ([#2823](https://github.com/openai/codex-security/pull/2823))
-- add Tenzai Test findings imports ([#2816](https://github.com/openai/codex-security/pull/2816))
-- include the Tenzai importer in the SDK package inventory ([#2849](https://github.com/openai/codex-security/pull/2849))
-- simplify worker profile checks and coordinator failure events ([#2838](https://github.com/openai/codex-security/pull/2838))
-- simplify workbench actions and artifact schema declarations ([#2837](https://github.com/openai/codex-security/pull/2837))
-- avoid repeated scans when matching truncated command output ([#2839](https://github.com/openai/codex-security/pull/2839))
-- reuse equivalent option and argument schemas ([#2840](https://github.com/openai/codex-security/pull/2840))
-- index retained outcomes and share finding scope checks ([#2841](https://github.com/openai/codex-security/pull/2841))
-- simplify dependency trace tool lookup and report preparation ([#2847](https://github.com/openai/codex-security/pull/2847))
-- render policy diffs directly from changed ranges ([#2829](https://github.com/openai/codex-security/pull/2829))
-- keep duplicate grouping evidence with each finding cluster ([#2832](https://github.com/openai/codex-security/pull/2832))
-- honor Continuum issue changes and member evidence across retries ([#2821](https://github.com/openai/codex-security/pull/2821))
-- simplify worker results and coordinator waits ([#2834](https://github.com/openai/codex-security/pull/2834))
-- simplify session progress and usage accounting ([#2835](https://github.com/openai/codex-security/pull/2835))
-- index and reconcile Linear publication evidence once ([#2833](https://github.com/openai/codex-security/pull/2833))
-- define opt-in flags with a shared schema factory ([#2830](https://github.com/openai/codex-security/pull/2830))
-- simplify workbench requests and finding history projections ([#2827](https://github.com/openai/codex-security/pull/2827))
-- simplify dependency discovery, worklist queries, and trace scheduling ([#2836](https://github.com/openai/codex-security/pull/2836))
-- simplify sealed finding projections and SARIF line hashes ([#2826](https://github.com/openai/codex-security/pull/2826))
-- default scans to GPT-6.1 Sol with high reasoning effort ([#2358](https://github.com/openai/codex-security/pull/2358))
-- honor scan automation options and output contracts ([#1186](https://github.com/openai/codex-security/pull/1186))
-- select workflow instructions at runtime ([#2296](https://github.com/openai/codex-security/pull/2296))
-- document experimental dependency exploitability ([#2853](https://github.com/openai/codex-security/pull/2853))
-- compare Python versions with release labels ([#2818](https://github.com/openai/codex-security/pull/2818))
-- let reviewed dependency claims cite command results ([#2778](https://github.com/openai/codex-security/pull/2778))
-- page oversized dependency investigation inputs ([#2783](https://github.com/openai/codex-security/pull/2783))
-- jump to the assessed sink and show omitted stack frames ([#2796](https://github.com/openai/codex-security/pull/2796))
-- assess package and sink hypotheses in interactive runs ([#2851](https://github.com/openai/codex-security/pull/2851))
-- attribute exploitability requests to the top-level command ([#2887](https://github.com/openai/codex-security/pull/2887))
-- clarify completed scan coverage in history ([#2904](https://github.com/openai/codex-security/pull/2904))
-- support --host for committed diffs ([#2915](https://github.com/openai/codex-security/pull/2915))
-- share investigation skill and version tools with hosted agents ([#2914](https://github.com/openai/codex-security/pull/2914))
-- support exclusions in hosted scans ([#2735](https://github.com/openai/codex-security/pull/2735))
-- verify credential ACLs without PowerShell ([#2905](https://github.com/openai/codex-security/pull/2905))
-- remove native addons from the CLI and desktop releases ([#2922](https://github.com/openai/codex-security/pull/2922))
+- **OpenAI scan defaults.** New scans use `gpt-6.1-sol` with `high` reasoning effort in the CLI, SDK, and GitHub Action. To keep the previous settings, pass `--model gpt-5.6-sol --effort xhigh` or set the equivalent SDK or Action inputs. [Scan settings](https://github.com/openai/codex-security/blob/npm-v0.12.0/sdk/typescript/docs/cli.md#runtime-configuration-and-worker-limits)
+- **Dependency investigations.** The experimental `cs exploitability check` combines evidence from your checkout and optional captured call stacks into one independently reviewed result per vulnerability. The report lists the supporting calls and open questions. A hosted agent can use the instructions from `cs exploitability run skill` to submit its own assessment. The report records its review status as `not_reviewed`. [Investigation guide](https://github.com/openai/codex-security/blob/npm-v0.12.0/sdk/typescript/docs/dependency-exploitability.md)
+- **Hosted scans.** Run `cs scan --diff REF --host` against a clean checkout of the head commit. Hosts can specify a base commit with `baseRevision` and exclude files or directories with `scope.excludePaths`. Upgrade the hosted CLI before sending the new fields. [Hosted scan protocol](https://github.com/openai/codex-security/blob/npm-v0.12.0/sdk/typescript/docs/hosted-scans.md#wire-contract)
+
+<details>
+<summary>More changes to scans and findings</summary>
+
+- `cs scans show` distinguishes files in scope from completed review tasks and lists deferred paths with their recorded reasons.
+- The plugin asks whether to rejoin an active Deep Scan or start another. Resumed scans receive saved reviewer feedback.
+- Scan scripts requesting JSON or JSONL receive structured argument errors on stdout, including failures before a scan starts.
+- Import a Tenzai Test export with `cs publish findings` to keep its identity and runtime evidence in the local workbench. [Import guide](https://github.com/openai/codex-security/blob/npm-v0.12.0/docs/scanner-imports/tenzai.md)
 
 </details>
 
@@ -51,10 +26,9 @@
 
 ## Upgrade notes
 
-<!-- Replace each candidate with the affected users and the action they need to take. -->
-
-- compose repository and stack analyzers and simplify dependency checks ([#2850](https://github.com/openai/codex-security/pull/2850))
-- remove sealedAt from scan manifests ([#2733](https://github.com/openai/codex-security/pull/2733))
-- remove the Cheaper Inference preset ([#2885](https://github.com/openai/codex-security/pull/2885))
+- **Windows storage permissions.** The CLI and SDK now rely on the permissions of your state and scan output directories. Before upgrading, check that only trusted accounts can access those directories. Read access can expose saved tokens and findings. Write access allows changes to staged plugin code and saved reports. [Scan permissions](https://github.com/openai/codex-security/blob/npm-v0.12.0/SECURITY.md#scan-permissions)
+- **Scan manifest readers.** Read the completion timestamp from `scan.completedAt`. Update schemas and validators that require `scan.sealedAt` before upgrading the writer. The new reader accepts existing saved scans.
+- **Cheaper Inference.** The built-in `cheaperinference` preset has been removed. Select another provider and its model, or configure a custom provider profile for your endpoint. [Provider setup](https://github.com/openai/codex-security/blob/npm-v0.12.0/sdk/typescript/docs/cli.md#native-command-authentication-and-other-providers)
+- **Experimental stack captures and reports.** Convert captures to `codex-security.stacks/v2` and supply them with `--analyzer-input stacks=PATH`. The `--sources` and `--sinks` flags now select function names. Update JSON readers for the version 3 report and read each verdict from `vulnerabilities[].result.verdict` when a result is available. [Capture format](https://github.com/openai/codex-security/blob/npm-v0.12.0/sdk/typescript/docs/dependency-exploitability.md#captured-stacks) · [JSON report](https://github.com/openai/codex-security/blob/npm-v0.12.0/sdk/typescript/docs/dependency-exploitability.md#find-results-in-json)
 
 <!-- release-section: upgrades:end -->
