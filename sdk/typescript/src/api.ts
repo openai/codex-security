@@ -777,7 +777,12 @@ interface ClientDependencies {
     executor: ScanExecutor;
     context: Pick<
       ScanExecutionRequest,
-      "repository" | "revision" | "scope" | "identity" | "severityRubric"
+      | "repository"
+      | "revision"
+      | "baseRevision"
+      | "scope"
+      | "identity"
+      | "severityRubric"
     >;
     onEvent(event: ScanExecutionEvent): void;
   };
@@ -3504,7 +3509,7 @@ export class CodexSecurity {
           typeof registration["userContext"] === "string"
           ? registration["userContext"]
           : options.scanPrompt,
-        options.maxCostUsd !== undefined,
+        hosted || options.maxCostUsd !== undefined,
         discoveryPrompt,
         modelProvider,
         options.ownerSuggestions,
@@ -6547,7 +6552,7 @@ function scanPrompt(
   scanId: string,
   hasKnowledgeBase = false,
   additionalPrompt?: string,
-  enforceCostLimit = false,
+  requireSdkCompletion = false,
   discoveryPrompt?: string,
   modelProvider?: unknown,
   ownerSuggestions = false,
@@ -6557,7 +6562,7 @@ function scanPrompt(
   const python = pluginPythonCommand();
   const sdkCompletes =
     skillName === "security-scan" ||
-    enforceCostLimit ||
+    requireSdkCompletion ||
     discoveryPrompt !== undefined;
   const ownership = ownerSuggestions
     ? [
