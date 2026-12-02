@@ -213,7 +213,7 @@ test("only a frame citation from the relevant capture can exclude a fixed copy",
       remainingQuestions: [],
     };
     expect(() => prepareStackAssessment(input, work, inputs, reader)).toThrow(
-      "Supply an evidence-backed use",
+      "Select and cite the original sink frame",
     );
     claim.receipts = [
       {

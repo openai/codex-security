@@ -80,6 +80,8 @@ With no selector, the upstream runner evaluates all 23 cases sequentially. `--he
 
 Use the same cache, model, and case IDs for both CLI builds. Each case has an isolated checkout. `sourceSha` identifies the complete staged checkout, including the synthetic application. The output includes execution failures and full-rubric grades. The grader requires a captured checkout trace of the target dependency and validates the scope, timestamps, outcome and completeness of its search audit.
 
+The runner explicitly requests Daybreak Blue for both the CLI investigator and its independent reviewer. The built-in skill baseline also requests Blue. The selected model and account must have access to that program. A custom adapter controls its own model settings.
+
 ```sh
 runner=evals/dependency-reachability/upstream.mjs
 node "$runner" --cache "$CACHE" --cli "$OLD_CLI" --model "$MODEL" --jobs 3 --out "$OUT/original"

@@ -52,6 +52,8 @@ cs exploitability check CVE-2019-10744 --format md --report-file review.md
 
 To trace a particular path, add `--sources handle --sinks defaultsDeep`. Repeat either flag for more functions. Omit a flag to discover that end of the path.
 
+If your platform already runs an agent, give it the Markdown from `cs exploitability run skill`. The agent can drive the investigation with `cs exploitability run` without starting another model.
+
 The [dependency exploitability guide](dependency-exploitability.md) covers [source and sink selection](dependency-exploitability.md#trace-an-input-to-a-vulnerable-function), captured stacks, report verdicts and hosted agent integration.
 
 ## Updating the CLI
@@ -3241,7 +3243,7 @@ $env.config.completions.external.completer = {|spans|
 
 ### Hosted Standard scan
 
-`codex-security scan --host` runs one versioned JSON-RPC invocation with an explicit host executor. Use it alone; it never performs local inference. See [the hosted scan protocol](hosted-scans.md) for input, filesystem, artifact, usage, and cancellation requirements.
+`cs scan --host` runs one scan over JSON-RPC with a host executor. Use `cs scan --diff origin/main --host` to review committed changes up to the host's frozen `revision`. Neither command performs local inference. See [the hosted scan protocol](hosted-scans.md) for requirements.
 
 ## Containerized bulk scans
 
