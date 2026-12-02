@@ -15,16 +15,26 @@ test("caller ownership and installed versions come from the same committed works
     execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
   try {
     const entries: Record<string, unknown> = { "": { workspaces: ["apps/*"] } };
-    for (const [service, version] of [
-      ["alpha", "1.0.0"],
-      ["beta", "2.0.0"],
-      ["inconsistent", "1.0.0"],
-      ["unlocked", "3.0.0"],
-    ] as const) {
+    const prerelease = "2.0.0-beta.3";
+    const projects = [
+      ["alpha", "^1.0.0", "1.0.0", true],
+      ["beta", "^2.0.0", "2.0.0", true],
+      ["blank", " ", prerelease, false],
+      ["empty", "", prerelease, true],
+      ["explicit", "^2.0.0-beta.1", prerelease, true],
+      ["inconsistent", "^1.0.0", "7.0.0", false],
+      ["padded", " * ", prerelease, true],
+      ["range", ">=1.0.0", prerelease, false],
+      ["star", "*", prerelease, true],
+      ["unlocked", "^3.0.0", undefined, false],
+      ["x", "x", prerelease, false],
+      ["zero", ">=0.0.0", prerelease, false],
+    ] as const;
+    for (const [service, requested, version] of projects) {
       const dir = "apps/" + service;
       const manifest = {
         name: service,
-        dependencies: { [pkg.name]: "^" + version },
+        dependencies: { [pkg.name]: requested },
       };
       await mkdir(join(repo, dir), { recursive: true });
       await writeFile(
@@ -35,13 +45,13 @@ test("caller ownership and installed versions come from the same committed works
         join(repo, dir, "main.js"),
         "// entry point\nimport codec from 'sample-codec';\ncodec.decode('file');\n",
       );
-      if (service !== "unlocked") {
+      if (version) {
         entries[dir] = manifest;
         entries[
           service === "alpha"
             ? "node_modules/sample-codec"
             : dir + "/node_modules/sample-codec"
-        ] = { version: service === "inconsistent" ? "7.0.0" : version };
+        ] = { version };
       }
     }
     await writeFile(
@@ -85,25 +95,31 @@ test("caller ownership and installed versions come from the same committed works
     expect(result.revision).toBe(revision);
     expect(
       result.callers.map(({ path, line, version }) => [path, line, version]),
-    ).toEqual([
-      ["apps/alpha/main.js", 2, "1.0.0"],
-      ["apps/beta/main.js", 2, "2.0.0"],
-      ["apps/inconsistent/main.js", 2, undefined],
-      ["apps/unlocked/main.js", 2, undefined],
-    ]);
-    expect(result.manifests.map((m) => m.selection?.packagePath)).toEqual([
-      "node_modules/sample-codec",
-      "apps/beta/node_modules/sample-codec",
-      undefined,
-      undefined,
-    ]);
+    ).toEqual(
+      projects.map(([service, , version, selected]) => [
+        `apps/${service}/main.js`,
+        2,
+        selected ? version : undefined,
+      ]),
+    );
+    expect(result.manifests.map((m) => m.selection?.packagePath)).toEqual(
+      projects.map(([service, , , selected]) => {
+        if (!selected) return undefined;
+        return service === "alpha"
+          ? "node_modules/sample-codec"
+          : `apps/${service}/node_modules/sample-codec`;
+      }),
+    );
     const lockLines = git(
       "--no-replace-objects",
       "show",
       "HEAD:package-lock.json",
     ).split("\n");
-    for (const m of result.manifests.filter((m) => m.selection)) {
-      const selection = m.selection!;
+    for (const { path, selection } of result.manifests) {
+      expect(result.coverage.gaps.some((gap) => gap.includes(path))).toBe(
+        !selection,
+      );
+      if (!selection) continue;
       expect(lockLines[selection.line - 1]).toContain(
         '"version": "' + selection.version + '"',
       );
