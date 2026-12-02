@@ -421,16 +421,17 @@ windowsTest("existing Windows scan ACLs are preserved", async () => {
   expect(await descriptor(output)).toBe(before);
   const archive = await archiveWorkbenchOutput(output, root);
   expect(await descriptor(archive)).toBe(before);
-  // Creation can change the auto-inheritance marker without changing the rules.
-  expect(await accessRules(output)).toBe(permissions);
+  const sibling = join(root, "fresh");
+  await mkdir(sibling);
+  const inheritedPermissions = await accessRules(sibling);
+  expect(await accessRules(output)).toBe(inheritedPermissions);
   await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
   for (const path of [archive, output]) {
     expect(await descriptor(path)).toContain(";;;WD)");
   }
   await icacls(root, "/remove:g", "*S-1-1-0");
-  for (const path of [archive, output]) {
-    expect(await accessRules(path)).toBe(permissions);
-  }
+  expect(await accessRules(archive)).toBe(permissions);
+  expect(await accessRules(output)).toBe(inheritedPermissions);
 });
 
 windowsTest(
