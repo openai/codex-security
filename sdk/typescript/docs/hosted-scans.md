@@ -1,8 +1,8 @@
 # Hosted Standard scans (protocol v2)
 
 `codex-security scan --host` runs one scan using newline-delimited JSON-RPC on
-stdin/stdout. Use the flag alone. It performs no login, update check, local
-inference, or model fallback.
+stdin/stdout. The only optional flag is `--diff REF`. Hosted scans perform no
+login, update check, local inference, or model fallback.
 
 For hosted patch generation and verification, use the separate
 [hosted remediation API](hosted-remediation.md).
@@ -73,9 +73,10 @@ if (result.status === "completed") {
 ```
 
 The function creates and closes its scan client internally, reusing the ordinary
-Standard scan lifecycle. Omit `scope` for the entire repository, or pass literal
-repository-relative folders/files. Model settings come from the frozen input;
-local profiles and other local scan options are not accepted.
+Standard scan lifecycle. By default it scans the entire repository. Use `scope`
+for literal repository-relative folders/files or `baseRevision` for a committed
+diff. Model settings come from the frozen input. Local profiles and other local
+scan options are not accepted.
 
 To supply grading rules, pass `severityRubric` with the Markdown text in
 `markdown`, a positive integer `revision`, and the lowercase `sha256` digest of
@@ -134,7 +135,15 @@ parameters below. IDs are strings or safe integers from -9007199254740991 throug
 }
 ```
 
-Omit `scope` to scan the entire repository, matching the local CLI default.
+For a committed diff, set `baseRevision` to the full base commit ID or run
+`cs scan --diff origin/main --host`. The CLI resolves the ref in `repository`.
+If both are supplied, they must identify the same commit. The checkout must be
+clean and nonsparse at `revision`, the diff head. Both commits must be available
+to the executor. Omit `scope` or use `{"paths":["."]}`. After preparation,
+`execution.run` and the terminal receipt include the resolved `baseRevision`.
+The CLI verifies both commits in the sealed diff.
+
+Without a diff, omit `scope` to scan the entire repository.
 `{"paths":["."]}` also means the repository. An explicit empty list is invalid;
 root cannot be mixed with narrower paths. Each entry is one literal filename or
 directory: `app/[slug]/page.tsx` and `reports/a,b.ts` are not patterns or lists.
@@ -149,8 +158,8 @@ fail before executor dispatch, including on POSIX where those files may exist.
 Every selected path must exist and remain inside
 the repository at the frozen revision before any execution request. Missing paths fail the whole
 request; the CLI never skips them or broadens the scope. Canonical path aliases
-are rejected with an actionable correction. Diff, Deep, resume, mock, local
-workflow and post-scan execution are unsupported in this hosted Standard API.
+are rejected with an actionable correction. Working-tree diffs, Deep, resume,
+mock, local workflow and post-scan execution are unsupported in this API.
 
 The CLI verifies HEAD before path existence, registers the scan with its bundled
 workbench, and sends one `execution.run` request. Its JSON-RPC ID equals the
