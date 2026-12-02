@@ -63,6 +63,16 @@ jobs:
     if: github.repository == 'openai/codex-security'
     runs-on: ubuntu-latest
     steps:
+      - name: Validate the Windows signing caller
+        if: inputs.sign-windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_WORKFLOW_REF" != "$GITHUB_REPOSITORY/.github/workflows/node-release.yml@$GITHUB_REF" ||
+                ( "$GITHUB_EVENT_NAME" != push && "$GITHUB_EVENT_NAME" != workflow_dispatch ) ]]; then
+            echo "Windows signing requires the node-release workflow on the triggering tag." >&2
+            exit 1
+          fi
       - name: Checkout protected main and its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -210,7 +220,7 @@ jobs:
           X64_SHA256: ${{ needs.build.outputs.win32-x64-sha256 }}
         run: |
           set -euo pipefail
-          printf '%s  %s\n' "$ARM64_SHA256" native/win32-arm64/windows.node \
+          printf '%s *%s\n' "$ARM64_SHA256" native/win32-arm64/windows.node \
             "$X64_SHA256" native/win32-x64/windows.node | sha256sum --strict --check -
       - name: Revalidate tag before Authenticode signing
         uses: $/.github/actions/revalidate-release-tag
