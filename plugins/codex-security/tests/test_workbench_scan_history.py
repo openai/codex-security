@@ -138,12 +138,12 @@ def empty_history_paths(tmp_path: Path) -> tuple[Path, Path]:
     return tmp_path / "state", repository
 
 
-def mark_incomplete_coverage(scan_dir: Path) -> None:
+def mark_incomplete_coverage(scan_dir: Path, path: str = "src/extract.py") -> None:
     coverage_path = scan_dir / "coverage.json"
     coverage = json.loads(coverage_path.read_text())
     coverage["surfaces"][0]["disposition"] = "needs_follow_up"
     coverage["deferred"] = [
-        {"id": "unreviewed-path", "reason": "Review incomplete", "paths": ["src/extract.py"]}
+        {"id": "unreviewed-path", "reason": "Review incomplete", "paths": [path]}
     ]
     coverage_path.write_text(json.dumps(coverage))
 
@@ -219,6 +219,10 @@ def create_cli_scan(
     *,
     complete: bool = True,
     follow_up: bool = False,
+    inline_review: bool = False,
+    prepare_first: bool = False,
+    deferred_path: str = "src/extract.py",
+    inventory_count: int | None = None,
     extra_anchors: tuple[str, ...] = (),
     finding: bool = True,
     identity_anchor: str = "archive-entry-write-without-containment",
@@ -299,13 +303,154 @@ def create_cli_scan(
                 findings["findings"].append(additional)
         findings_path.write_text(json.dumps(findings))
     if follow_up:
-        mark_incomplete_coverage(scan_dir)
-    subprocess.run([sys.executable, str(FINALIZER), "--scan-dir", str(scan_dir)], check=True)
+        mark_incomplete_coverage(scan_dir, deferred_path)
+    if inline_review:
+        manifest_path = scan_dir / "scan-manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        coverage_path = scan_dir / manifest["scan"].pop("coverageRef")
+        manifest["scan"]["reviewState"] = json.loads(coverage_path.read_text())
+        manifest["scan"]["mode"] = coverage_mode
+        manifest_path.write_text(json.dumps(manifest))
+        coverage_path.unlink()
+    else:
+        subprocess.run([sys.executable, str(FINALIZER), "--scan-dir", str(scan_dir)], check=True)
     completion = ["complete-scan", "--scan-id", launched["scanId"]]
+    if inventory_count is not None:
+        (scan_dir / "scoped-source-input.receipt.json").write_text(
+            json.dumps(
+                {
+                    "scanId": launched["scanId"],
+                    "repository": str(repository),
+                    "count": inventory_count,
+                }
+            )
+        )
+    if prepare_first:
+        run_workbench(state_dir, "prepare-scan-completion", "--scan-id", launched["scanId"])
     if cost is not None:
         completion.extend(("--cost-json", json.dumps(cost)))
     run_workbench(state_dir, *completion)
     return launched
+
+
+@pytest.mark.parametrize(
+    ("inline_review", "prepare_first"), [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.parametrize("follow_up", [False, True])
+def test_get_scan_projects_only_verified_deferred_review(
+    tmp_path: Path, inline_review: bool, prepare_first: bool, follow_up: bool
+) -> None:
+    state_dir, repository = empty_history_paths(tmp_path)
+    scan = create_cli_scan(
+        state_dir,
+        tmp_path / "results",
+        repository,
+        inline_review=inline_review,
+        prepare_first=prepare_first,
+        follow_up=follow_up,
+    )
+    scan_id = scan["scanId"]
+    scan_dir = Path(scan["scanDir"])
+    before = get_scan(state_dir, scan_id)["scan"]
+    expected = [{"reason": "Review incomplete", "paths": ["src/extract.py"]}] if follow_up else []
+    result = get_scan(state_dir, scan_id, "--include-coverage-details")["scan"]
+    assert result["coverage"] == {**before["coverage"], "deferredReview": expected}
+    assert "deferredReview" not in before["coverage"]
+
+    if inline_review:
+        manifest = json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]
+        checkpoint = next(
+            path for path in manifest["preservedSources"] if path.startswith("checkpoints/")
+        )
+        path = scan_dir / checkpoint
+        document = json.loads(path.read_text())
+        document["reviewState"]["deferred"] = [
+            {"id": "changed", "reason": "Changed after completion", "paths": ["src/changed.py"]}
+        ]
+        path.write_text(json.dumps(document))
+        changed_input = get_scan(state_dir, scan_id, "--include-coverage-details")["scan"]
+        assert changed_input["coverage"] == result["coverage"]
+        manifest_path = scan_dir / "scan-manifest.json"
+        manifest_path.write_bytes(manifest_path.read_bytes() + b"\n")
+    else:
+        (scan_dir / "coverage.json").unlink()
+    after = get_scan(state_dir, scan_id, "--include-coverage-details")["scan"]
+    assert "deferredReview" not in after.get("coverage", {})
+    assert after["progress"]["status"] == "complete"
+    assert after["findings"] == before["findings"]
+
+
+def test_get_scan_excludes_deferred_records_discarded_at_completion(tmp_path: Path) -> None:
+    state_dir, repository = empty_history_paths(tmp_path)
+    scan = create_cli_scan(
+        state_dir,
+        tmp_path / "results",
+        repository,
+        inline_review=True,
+        follow_up=True,
+        deferred_path="../outside.py",
+    )
+    result = get_scan(state_dir, scan["scanId"], "--include-coverage-details")["scan"]
+    assert result["progress"]["status"] == "complete"
+    assert any("deferred coverage item" in warning for warning in result["warnings"])
+    assert result["coverage"]["deferredReview"] == []
+
+
+def test_get_scan_preserves_findings_with_malformed_legacy_checkpoint_metadata(
+    tmp_path: Path,
+) -> None:
+    state_dir, repository = empty_history_paths(tmp_path)
+    scan = create_cli_scan(
+        state_dir, tmp_path / "results", repository, inline_review=True, follow_up=True
+    )
+    scan_id = scan["scanId"]
+    manifest_path = Path(scan["scanDir"]) / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["scan"]["preservedCheckpointHeads"] = None
+    manifest_path.write_text(json.dumps(manifest))
+    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        connection.execute(
+            "UPDATE scans SET seal_manifest_digest = NULL, finalized_review_json = NULL WHERE id = ?",
+            (scan_id,),
+        )
+    before = get_scan(state_dir, scan_id)["scan"]
+    result = get_scan(state_dir, scan_id, "--include-coverage-details")["scan"]
+    assert result["progress"]["status"] == "complete"
+    assert result["findings"] == before["findings"]
+    assert "deferredReview" not in result["coverage"]
+
+
+@pytest.mark.parametrize("inventory_count", [None, 1, 2])
+def test_get_scan_uses_count_provenance_from_completion(
+    tmp_path: Path, inventory_count: int | None
+) -> None:
+    state_dir, repository = empty_history_paths(tmp_path)
+    source = repository / "src"
+    source.mkdir()
+    (source / "extract.py").touch()
+    scan = create_cli_scan(
+        state_dir, tmp_path / "results", repository, paths=["src"], inventory_count=inventory_count
+    )
+    scan_id = scan["scanId"]
+    before = get_scan(state_dir, scan_id)["scan"]
+    files_total = inventory_count if inventory_count is not None else 1
+    assert before["progress"]["coverage"]["filesTotal"] == files_total
+    assert "sourceFileCountEstimated" not in before
+
+    def assert_estimated() -> None:
+        result = get_scan(state_dir, scan_id, "--include-coverage-details")["scan"]
+        assert result["progress"]["coverage"] == before["progress"]["coverage"]
+        assert result["sourceFileCountEstimated"] is (inventory_count is None)
+
+    assert_estimated()
+    receipt = Path(scan["scanDir"]) / "scoped-source-input.receipt.json"
+    for count in (files_total + 1, files_total):
+        receipt.write_text(
+            json.dumps({"scanId": scan_id, "repository": str(repository), "count": count})
+        )
+        assert_estimated()
+    receipt.unlink()
+    assert_estimated()
 
 
 @pytest.mark.parametrize("artifact", ["findings.json", "coverage.json", "scan-manifest.json"])
@@ -359,6 +504,10 @@ def test_get_scan_reads_legacy_sealed_history_coverage_without_writes(
         "excludePaths": [],
         "explicitExclusions": [],
     }
+    with_deferred = get_scan(state_dir, scan["scanId"], "--include-coverage-details")["scan"]
+    assert with_deferred["coverage"]["deferredReview"] == (
+        [{"reason": "Review incomplete", "paths": ["src/extract.py"]}] if follow_up else []
+    )
     assert {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()} == artifacts
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
         assert connection.execute(
@@ -391,7 +540,6 @@ def test_get_scan_rejects_unverifiable_legacy_sealed_history_coverage(
             / ("coverage.json" if corruption == "missing-coverage" else "scan-manifest.json")
         ).unlink()
     elif corruption == "unsealed":
-        del manifest["scan"]["sealedAt"]
         del manifest["scan"]["artifacts"]
         manifest_path.write_text(json.dumps(manifest))
     elif corruption == "owner":
@@ -542,7 +690,12 @@ def test_get_scan_includes_desktop_deep_worker_threads_without_continuation(tmp_
         state_dir, codex_home, repository, tmp_path / "results", thread_id="desktop-owner"
     )["deepScan"]
     other = begin_target_scan(
-        state_dir, codex_home, other_repository, tmp_path / "results", thread_id="other-owner"
+        state_dir,
+        codex_home,
+        other_repository,
+        tmp_path / "results",
+        thread_id="other-owner",
+        confirmed_concurrent_scans=(scan["scanId"],),
     )["deepScan"]
     workers = [
         (scan["scanId"], "setup", "succeeded", "setup-worker"),
@@ -1109,9 +1262,10 @@ def copy_history_state(database: Path, tmp_path: Path) -> Path:
     [
         (("2026-08-01T00:00:00Z", "2026-08-01T01:00:00+02:00"), (1, 0)),
         (("2026-08-01T00:00:00.000200Z", "2026-08-01T01:00:00.000100+01:00"), (1, 0)),
+        (("2026-08-01T00:00:00Z", "2026-08-01T00:00:00.125000Z"), (0, 1)),
         (("2026-08-01T01:00:00+01:00", "2026-08-01T00:00:00Z"), (0, 1)),
     ],
-    ids=["mixed-offsets", "microseconds", "equal-instants"],
+    ids=["mixed-offsets", "microseconds", "mixed-precision", "equal-instants"],
 )
 def test_finding_occurrence_history_uses_start_instants(
     tmp_path: Path, recurring_history, timestamps: tuple[str, str], expected_order: tuple[int, int]
@@ -1143,7 +1297,9 @@ def test_scan_comparison_requires_saved_matches_and_remains_read_only(tmp_path: 
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT COUNT(*) FROM scan_comparisons").fetchone() == (0,)
         assert connection.execute("SELECT COUNT(*) FROM scan_comparison_matches").fetchone() == (0,)
-        known_since = connection.execute("SELECT MIN(started_at) FROM scans").fetchone()[0]
+        known_since = connection.execute(
+            "SELECT started_at FROM scans WHERE id = ?", (before["scanId"],)
+        ).fetchone()[0]
 
     before_finding, after_finding = (
         get_scan(state_dir, scan["scanId"])["scan"]["findings"][0] for scan in (before, after)
@@ -1524,8 +1680,7 @@ def test_semantic_scan_comparison_caches_matches_and_exposes_related_findings(
     assert after_finding["matches"][0]["occurrenceId"] == previous["occurrenceId"]
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
         known_since = connection.execute(
-            "SELECT MIN(started_at) FROM scans WHERE id IN (?, ?)",
-            (before["scanId"], after["scanId"]),
+            "SELECT started_at FROM scans WHERE id = ?", (before["scanId"],)
         ).fetchone()[0]
     assert before_finding["knownSince"] == known_since
     assert after_finding["knownSince"] == known_since
