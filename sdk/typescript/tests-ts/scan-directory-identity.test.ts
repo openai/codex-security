@@ -28,7 +28,9 @@ function observeRoot(onOpen: (root: ScanReadRoot) => void) {
   });
 }
 
-test.each(["after opening the root", "between documents"] as const)(
+test
+  .skipIf(process.platform === "win32")
+  .each(["after opening the root", "between documents"] as const)(
   "keeps the scan bound to the same directory %s",
   async (when) => {
     const title = `keeps the scan bound to the same directory ${when}`;
@@ -43,7 +45,6 @@ test.each(["after opening the root", "between documents"] as const)(
     await cp(scan, replacement, { recursive: true });
     const manifestPath = join(replacement, "scan-manifest.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-    const originalName = manifest.scan.target.displayName;
     manifest.scan.target.displayName = "replacement";
     await writeFile(manifestPath, JSON.stringify(manifest));
 
@@ -51,12 +52,8 @@ test.each(["after opening the root", "between documents"] as const)(
     let held: ScanReadRoot | undefined;
     const swap = () => {
       attempted = true;
-      const move = () => renameSync(scan, join(root, "original"));
-      if (process.platform === "win32") expect(move).toThrow();
-      else {
-        move();
-        renameSync(replacement, scan);
-      }
+      renameSync(scan, join(root, "original"));
+      renameSync(replacement, scan);
     };
     const opening = observeRoot((reader) => {
       held = reader;
@@ -74,12 +71,7 @@ test.each(["after opening the root", "between documents"] as const)(
     });
     try {
       const result = loadContract(scan, { pluginRoot: PLUGIN_ROOT });
-      if (process.platform === "win32") {
-        expect((await result).manifest.scan.target.displayName).toBe(
-          originalName,
-        );
-      } else
-        await expect(result).rejects.toBeInstanceOf(ContractValidationError);
+      await expect(result).rejects.toBeInstanceOf(ContractValidationError);
       expect(attempted).toBe(true);
       expect(() => held!.verify()).toThrow(/closed/i);
     } finally {
@@ -88,11 +80,8 @@ test.each(["after opening the root", "between documents"] as const)(
   },
 );
 
-const parentSwaps =
-  process.platform === "win32"
-    ? ["replacement"]
-    : ["replacement", "retained leaf"];
-test.each(parentSwaps)(
+const parentSwaps = ["replacement", "retained leaf"];
+test.skipIf(process.platform === "win32").each(parentSwaps)(
   "reads the held leaf across a parent rename: %s",
   async (kind) => {
     const title = `reads the held leaf across a parent rename: ${kind}`;
@@ -110,15 +99,11 @@ test.each(parentSwaps)(
         const file = open(name);
         if (file === null) throw new Error("Missing fixture");
         held = file;
-        const move = () => renameSync(parent, moved);
-        if (process.platform === "win32") expect(move).toThrow();
-        else {
-          move();
-          mkdirSync(parent);
-          if (kind === "retained leaf")
-            renameSync(join(moved, "report.md"), leaf);
-          else writeFileSync(leaf, "replacement");
-        }
+        renameSync(parent, moved);
+        mkdirSync(parent);
+        if (kind === "retained leaf")
+          renameSync(join(moved, "report.md"), leaf);
+        else writeFileSync(leaf, "replacement");
         return file;
       });
     });
@@ -128,11 +113,6 @@ test.each(parentSwaps)(
       expect(() => held!.read(1)).toThrow(/closed/i);
     } finally {
       opening.mockRestore();
-    }
-    if (process.platform === "win32") {
-      renameSync(parent, moved);
-      mkdirSync(parent);
-      writeFileSync(leaf, "replacement");
     }
     const current = await readScanFile(scan, "artifacts/report.md", "report");
     expect(current.toString()).toBe(

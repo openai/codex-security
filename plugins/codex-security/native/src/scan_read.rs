@@ -1,10 +1,7 @@
 use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 
-#[cfg(unix)]
 use crate::scan_read_unix::{ScanReadFileBackend, ScanReadRootBackend};
-#[cfg(windows)]
-use crate::scan_read_windows::{ScanReadFileBackend, ScanReadRootBackend};
 
 pub(super) fn access_denied(env: napi::Env, error: std::io::Error) -> napi::Error {
     let error = napi::Error::new("EACCES", error.to_string());

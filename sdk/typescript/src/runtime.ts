@@ -2258,12 +2258,7 @@ export async function validateOutputDir(
         throw new OutputDirectoryNotEmptyError(path);
       }
       requireOutputDirectoryOwnership(metadata, path);
-      const writableLeaf =
-        !archiveExisting ||
-        (process.platform === "win32" && (await readdir(path)).length === 0);
-      const canonical = await checkedOutputPath(path, writableLeaf).catch(
-        rethrowOutputPathValidationError,
-      );
+      const canonical = await checkedOutputPath(path);
       requireModelSafeOutputDir(canonical);
       return canonical;
     }
@@ -2277,9 +2272,7 @@ export async function validateOutputDir(
             relative(parent, path),
           );
           requireModelSafeOutputDir(canonical);
-          await requireSecureOutputAncestry(canonical).catch(
-            rethrowOutputPathValidationError,
-          );
+          await requireSecureOutputAncestry(canonical);
           return canonical;
         }
         break;
@@ -2333,25 +2326,6 @@ export async function validateDirectoryLinks(
       directory = dirname(directory);
     }
   }
-}
-
-function rethrowOutputPathValidationError(error: unknown): never {
-  if (
-    process.platform !== "win32" ||
-    nodeErrorCode(error) !== "ERR_DLOPEN_FAILED"
-  )
-    throw error;
-  const blocked =
-    error instanceof Error &&
-    /^(?:LoadLibrary failed: )?An Application Control policy has blocked this file\.(?:\s|$)/u.test(
-      error.message,
-    );
-  throw new OutputDirectoryError(
-    blocked
-      ? "Windows Application Control blocked the bundled Codex Security filesystem module (windows.node). Check the CodeIntegrity Operational log in Event Viewer."
-      : "Could not load the bundled Codex Security filesystem module (windows.node) on Windows.",
-    { cause: error },
-  );
 }
 
 export async function prepareScanArtifactRestorer(
@@ -2601,7 +2575,7 @@ async function prepareOutputDirectory(
         canonicalRoot,
         `${prefix.slice(0, prefixLength)}${suffix}`,
       );
-      await createWindowsOutputDirectory(created, false);
+      await mkdir(created);
     } else {
       try {
         created = await mkdtemp(join(canonicalRoot, `${prefix}-`));
@@ -2632,21 +2606,13 @@ async function prepareOutputDirectory(
       }
     }
     if (existing === null) {
-      createdRoot =
-        process.platform === "win32"
-          ? await createWindowsOutputDirectory(path, true)
-          : await mkdir(path, { recursive: true, mode: 0o700 });
+      createdRoot = await mkdir(path, { recursive: true, mode: 0o700 });
       if ((process.umask() & 0o700) !== 0) await chmod(path, 0o700);
     }
-    // Registration retains a populated scan for archival. An empty Windows
-    // directory must still satisfy the checks for a writable scan output.
-    const preserveContents =
-      existingOutput === "preserve" &&
-      (process.platform !== "win32" || (await readdir(path)).length !== 0);
     return await validatePreparedOutputDir(
       path,
       validateLocation,
-      preserveContents,
+      existingOutput === "preserve",
     );
   } catch (error) {
     if (createdRoot !== undefined) {
@@ -2662,75 +2628,6 @@ async function prepareOutputDirectory(
   }
 }
 
-async function windowsOutputBinding() {
-  return createRequire(import.meta.url)(
-    join(
-      await bundledPluginRoot(),
-      "mcp",
-      "native",
-      `win32-${process.arch}`,
-      "windows.node",
-    ),
-  ) as {
-    createPrivateWindowsDirectory(path: Buffer, checkOutput: boolean): number;
-    validateWindowsOutputPath(
-      path: Buffer,
-      writableLeaf?: boolean,
-      retainedDirectory?: string,
-    ): number;
-  };
-}
-
-export async function requireWindowsOutputPath(
-  path: string,
-  writableLeaf?: boolean,
-  retainedDirectory?: string,
-): Promise<void> {
-  const native = await windowsOutputBinding();
-  const error = native.validateWindowsOutputPath(
-    Buffer.from(win32.toNamespacedPath(path), "utf16le"),
-    writableLeaf,
-    retainedDirectory,
-  );
-  if (error !== 0)
-    throw new OutputDirectoryError(
-      `Scan output directory or its parent could not be trusted (Windows error ${error}): ${path}`,
-    );
-}
-
-export async function createWindowsOutputDirectory(
-  path: string,
-  recursive: boolean,
-): Promise<string | undefined> {
-  const native = await windowsOutputBinding();
-  const create = async (target: string): Promise<string | undefined> => {
-    const createOne = () =>
-      native.createPrivateWindowsDirectory(
-        Buffer.from(win32.toNamespacedPath(target), "utf16le"),
-        true,
-      );
-    let error = createOne();
-    let firstCreated: string | undefined;
-    if (
-      recursive &&
-      (error === 2 || error === 3) &&
-      dirname(target) !== target
-    ) {
-      firstCreated = await create(dirname(target));
-      error = createOne();
-    }
-    if (error === 0) return firstCreated ?? target;
-    if (recursive && error === 183 && (await stat(target)).isDirectory()) {
-      await requireWindowsOutputPath(target, target === path);
-      return firstCreated;
-    }
-    throw new OutputDirectoryError(
-      `Unable to create private Windows output directory (Windows error ${error}): ${target}`,
-    );
-  };
-  return create(path);
-}
-
 export async function validatePreparedOutputDir(
   path: string,
   validateLocation?: (path: string) => void,
@@ -2740,7 +2637,7 @@ export async function validatePreparedOutputDir(
   if (!metadata.isDirectory()) {
     throw new OutputDirectoryError(`Scan output is not a directory: ${path}`);
   }
-  const canonical = await checkedOutputPath(path, !allowNonempty);
+  const canonical = await checkedOutputPath(path);
   requireModelSafeOutputDir(canonical);
   validateLocation?.(canonical);
   if (!allowNonempty && (await readdir(canonical)).length !== 0) {
@@ -2752,33 +2649,7 @@ export async function validatePreparedOutputDir(
   return canonical;
 }
 
-async function checkedOutputPath(
-  path: string,
-  writableLeaf: boolean,
-): Promise<string> {
-  if (process.platform === "win32") {
-    // Keep the selected leaf for the no-follow check, including across an
-    // in-place directory change between lstat and canonicalization.
-    const directory = dirname(path);
-    const parent = await realpath(directory);
-    const selected = join(parent, relative(directory, path));
-    await requireWindowsOutputPath(selected, writableLeaf);
-    const canonical = await realpath(selected);
-    if (canonical === selected) return selected;
-    // Accept a canonical leaf spelling (case or short name) within the checked parent.
-    if (dirname(canonical) === parent) {
-      const [leaf, resolved] = await Promise.all([
-        lstat(selected, { bigint: true }),
-        lstat(canonical, { bigint: true }),
-      ]);
-      if (leaf.isDirectory() && leaf.ino !== 0n && sameInode(leaf, resolved)) {
-        return canonical;
-      }
-    }
-    throw new OutputDirectoryError(
-      `Scan output directory changed during preparation: ${path}`,
-    );
-  }
+async function checkedOutputPath(path: string): Promise<string> {
   await requireSecureOutputAncestry(path);
   const canonical = await realpath(path);
   if (canonical !== path) await requireSecureOutputAncestry(canonical);
@@ -2817,7 +2688,7 @@ export async function requireSecureOutputAncestry(
   path: string,
   effectiveUid = process.geteuid?.(),
 ): Promise<void> {
-  if (process.platform === "win32") return requireWindowsOutputPath(path);
+  if (process.platform === "win32") return;
   let current = dirname(resolve(path));
   while (true) {
     try {

@@ -78,7 +78,7 @@ record failures as well as successful runs.
 
 Protected `main` pushes that miss the same native cache share a queue per block
 of 16 consecutive workflow numbers. Each run waits behind at most 15 others,
-then restores the verified payload or builds and proves all eight platforms.
+then restores the verified payload or builds and proves all six Unix targets.
 Hits, unavailable listings, different inputs, and PR checks can start independently.
 
 When a batch can wait, look for the first protected cache save before landing

@@ -222,7 +222,9 @@ async function* responseEvents(
 }
 
 describe("custom validation", () => {
-  test.each(["scan-manifest.json", "findings.json", "coverage.json"])(
+  test
+    .skipIf(process.platform === "win32")
+    .each(["scan-manifest.json", "findings.json", "coverage.json"])(
     "rejects %s replaced by a directory before opening the provisional document",
     async (name) => {
       const title = `rejects ${name} replaced by a directory before opening the provisional document`;
@@ -263,7 +265,9 @@ describe("custom validation", () => {
     },
   );
 
-  test.each(["scan-manifest.json", "findings.json", "coverage.json"])(
+  test
+    .skipIf(process.platform === "win32")
+    .each(["scan-manifest.json", "findings.json", "coverage.json"])(
     "reads and closes held %s after a pathname replacement attempt",
     async (name) => {
       const title = `reads and closes held ${name} after a pathname replacement attempt`;
@@ -288,14 +292,8 @@ describe("custom validation", () => {
               spyOn(file, "read").mockImplementation((size) => {
                 if (!attempted) {
                   attempted = true;
-                  if (process.platform === "win32") {
-                    expect(() =>
-                      renameSync(path, `${path}.original`),
-                    ).toThrow();
-                  } else {
-                    renameSync(path, `${path}.original`);
-                    writeFileSync(path, "not JSON");
-                  }
+                  renameSync(path, `${path}.original`);
+                  writeFileSync(path, "not JSON");
                 }
                 const chunk = read(size);
                 chunks.push(chunk);

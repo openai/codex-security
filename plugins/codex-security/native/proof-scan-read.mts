@@ -24,8 +24,7 @@ export function scanReadProof(): Record<string, boolean> {
   const fixture = realpathSync.native(
     mkdtempSync(join(tmpdir(), "codex-security-scan-read-")),
   );
-  const pathBytes = (path: string) =>
-    Buffer.from(path, process.platform === "win32" ? "utf16le" : "utf8");
+  const pathBytes = (path: string) => Buffer.from(path);
   const scan = join(fixture, "scan");
   const artifacts = join(scan, "artifacts");
   const outside = join(fixture, "outside");
@@ -58,15 +57,6 @@ export function scanReadProof(): Record<string, boolean> {
     mkdirSync(outside, { mode: 0o700 });
     writeFileSync(join(artifacts, "receipt.json"), payload);
     writeFileSync(join(outside, "receipt.json"), "outside scan");
-    if (process.platform === "win32") {
-      const moved = join(fixture, "moved-scan");
-      const heldRoot = openRoot(scan);
-      assert.throws(() => renameSync(scan, moved));
-      heldRoot.verify();
-      heldRoot.close();
-      renameSync(scan, moved);
-      renameSync(moved, scan);
-    }
     if (process.platform === "linux") {
       chmodSync(artifacts, 0o100);
       chmodSync(scan, 0o100);
@@ -98,24 +88,13 @@ export function scanReadProof(): Record<string, boolean> {
 
     const held = openFile(root, "artifacts/receipt.json");
     const moved = join(scan, "moved-artifacts");
-    if (process.platform === "win32") {
-      assert.throws(() => renameSync(artifacts, moved));
-      root.close();
-      assert.throws(() => renameSync(scan, join(fixture, "moved-scan")));
-      assert.throws(() => renameSync(artifacts, moved));
-      assert.deepEqual(chunks(held), payload);
-      held.close();
-      renameSync(artifacts, moved);
-      renameSync(moved, artifacts);
-    } else {
-      renameSync(artifacts, moved);
-      symlinkSync(outside, artifacts, "dir");
-      assert.deepEqual(chunks(held), payload);
-      assert.throws(() => root.openFile("artifacts/receipt.json"));
-      held.close();
-      unlinkSync(artifacts);
-      renameSync(moved, artifacts);
-    }
+    renameSync(artifacts, moved);
+    symlinkSync(outside, artifacts, "dir");
+    assert.deepEqual(chunks(held), payload);
+    assert.throws(() => root.openFile("artifacts/receipt.json"));
+    held.close();
+    unlinkSync(artifacts);
+    renameSync(moved, artifacts);
     assert.throws(() => held.read(1), /closed/i);
     held.close();
     root.close();
@@ -123,20 +102,15 @@ export function scanReadProof(): Record<string, boolean> {
     assert.throws(() => root.verify(), /closed/i);
     assert.throws(() => root.openFile("artifacts/receipt.json"), /closed/i);
 
-    // A junction needs no symlink privilege and exercises the Windows reparse path.
     const link = join(scan, "linked");
-    symlinkSync(
-      outside,
-      link,
-      process.platform === "win32" ? "junction" : "dir",
-    );
+    symlinkSync(outside, link, "dir");
     const linkedRoot = openRoot(scan);
     assert.throws(() => linkedRoot.openFile("linked/receipt.json"));
     assert.throws(() => openRoot(link));
     linkedRoot.close();
     rmSync(link, { recursive: true });
 
-    if (process.platform !== "win32") {
+    {
       const fifo = join(scan, "fifo");
       const created = spawnSync(
         "/bin/sh",

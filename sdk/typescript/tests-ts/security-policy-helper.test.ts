@@ -255,22 +255,11 @@ describe("built SECURITY.md helper", () => {
       const fs = require("node:fs");
       const { join } = require("node:path");
       const windows = process.platform === "win32";
-      const backend = windows
-        ? require(join(${JSON.stringify(dirname(helper))}, "native", "win32-" + process.arch, "windows.node"))
-        : fs;
-      const method = windows ? "windowsDirectoryEntries" : "readdirSync";
       const directory = fs.realpathSync.native(${JSON.stringify(root)});
-      const original = backend[method];
-      if (windows) {
-        const openFile = backend.openWindowsFile;
-        backend.openWindowsFile = (path, ...args) => {
-          if (require("node:path").basename(path.toString("utf16le")) === "unrelated.txt") throw new Error("unrelated file must not be opened");
-          return openFile(path, ...args);
-        };
-      }
-      backend[method] = (path, ...options) => {
+      const original = fs.readdirSync;
+      fs.readdirSync = (path, ...options) => {
         const entries = original(path, ...options);
-        const text = path.toString(windows ? "utf16le" : "utf8");
+        const text = path.toString();
         if (fs.realpathSync.native(text) === directory) {
           fs.unlinkSync(${JSON.stringify(join(root, "temporary.tmp"))});
           fs.rmSync(${JSON.stringify(join(root, "changed-directory"))}, { recursive: true });

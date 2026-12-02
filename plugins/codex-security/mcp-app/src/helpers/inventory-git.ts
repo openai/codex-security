@@ -32,8 +32,6 @@ import {
 } from "node:path";
 import { createRequire } from "node:module";
 import { constants, release, tmpdir } from "node:os";
-import { spawnWindowsProcess } from "../../../native/windows-process.mjs";
-import { nativeTarget } from "../../../native/platform.mjs";
 import {
   decodePosixBytes,
   encodePosixPath,
@@ -83,7 +81,7 @@ const repositoryEnvironment = [
 const posixLoaderSetting = /^(?:LD|DYLD)_[A-Z0-9_]+$/u;
 
 function rawToolValue(value: string): boolean {
-  return (windows ? /[\ud800-\udfff]/u : /[\udc80-\udcff]/u).test(value);
+  return /[\udc80-\udcff]/u.test(value);
 }
 
 function selectedBundledRipgrep(
@@ -235,10 +233,7 @@ function linkTarget(path: string): string | undefined {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    if (!("isNameSurrogate" in info) || !info.isNameSurrogate()) return;
-    // SDK source paths are UTF-8. An unreadable reparse target cannot be trusted.
-    if (!path.isWellFormed())
-      throw new Error("Cannot inspect this Windows link");
+    if (!info.isSymbolicLink()) return;
     return windowsLinkPath(
       decodeUtf8(readlinkSync(fsPath(path), { encoding: "buffer" })),
     );
@@ -510,7 +505,6 @@ function* trustedTools(
   name: "git" | "rg",
   target: string,
   protectedRoot: string,
-  rawWindowsLookup = false,
 ): Generator<string, undefined> {
   const configured =
     name === "git" ? environmentValue("CODEX_SECURITY_GIT") : undefined;
@@ -531,18 +525,8 @@ function* trustedTools(
       : directories.flatMap((entry) => {
           const directory =
             windows && name === "git" ? entry.replace(/^"|"$/gu, "") : entry;
-          let nativeWindowsLookup = rawWindowsLookup;
-          if (windows && name === "rg") {
-            try {
-              nativeWindowsLookup ||= rawToolValue(
-                canonical(resolve(target, directory)),
-              );
-            } catch {
-              return [];
-            }
-          }
           const names = windows
-            ? name === "rg" && !nativeWindowsLookup
+            ? name === "rg"
               ? ["rg.com", "rg.exe"]
               : [`${name}.exe`, `${name}.com`]
             : [name];
@@ -707,7 +691,7 @@ function spawnTool(
     ...(typeof options.cwd === "string" ? [options.cwd] : []),
     ...Object.values(environment),
   ];
-  if (!values.some(rawToolValue)) {
+  if (windows || !values.some(rawToolValue)) {
     try {
       return {
         child: spawn(command, args, { ...options, stdio }),
@@ -723,15 +707,6 @@ function spawnTool(
       )
         throw error;
     }
-  }
-  if (windows) {
-    const binary = createRequire(import.meta.url).resolve(
-      `./native/${nativeTarget}/windows.node`,
-    );
-    return {
-      child: spawnWindowsProcess(binary, command, args, options, environment),
-      failureMarker: undefined,
-    };
   }
   // Node encodes argv/cwd as UTF-8. POSIX sh can reconstruct raw filename bytes
   // with its builtin printf; a sentinel preserves trailing newlines in each value.
@@ -856,10 +831,8 @@ export async function runRipgrep(
     "RIPGREP_CONFIG_PATH",
     "CODEX_SECURITY_GIT",
   ]);
-  const rawWindowsLookup =
-    windows && [repo, ...args, ...Object.values(inherited)].some(rawToolValue);
   let denied: unknown;
-  for (const command of trustedTools("rg", repo, root, rawWindowsLookup)) {
+  for (const command of trustedTools("rg", repo, root)) {
     try {
       return await collect(
         spawnInventoryTool(
@@ -1099,10 +1072,7 @@ export async function directoryPaths(
       throw error;
     }
     found.add(path);
-    if (
-      metadata.isDirectory() &&
-      !("isNameSurrogate" in metadata && metadata.isNameSurrogate())
-    ) {
+    if (metadata.isDirectory()) {
       const nestedRoot = await git(path, ["rev-parse", "--show-toplevel"]);
       const nested =
         nestedRoot.status === 0 && sameFile(gitLine(nestedRoot.stdout), path)

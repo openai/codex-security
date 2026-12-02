@@ -65,12 +65,17 @@ export async function buildMcpApp({ output, native = "universal" }) {
   );
   const nativeFiles = contract.shippedExact.filter(
     (file) =>
+      !hostTarget?.startsWith("win32-") &&
       file.startsWith("mcp/native/") &&
       (!hostTarget ||
         !file.endsWith(".node") ||
         file.startsWith(`mcp/native/${hostTarget}/`)),
   );
-  if (hostTarget && !nativeFiles.some((file) => file.endsWith(".node"))) {
+  if (
+    hostTarget &&
+    !hostTarget.startsWith("win32-") &&
+    !nativeFiles.some((file) => file.endsWith(".node"))
+  ) {
     throw new Error(`Unsupported native target: ${hostTarget}.`);
   }
 

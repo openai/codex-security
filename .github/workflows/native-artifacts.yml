@@ -42,6 +42,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       cache-key: ${{ steps.key.outputs.key }}
+      legacy-windows: ${{ steps.legacy.outputs.windows }}
       cache-hit: ${{ steps.restore.outputs.cache-hit }}
     steps:
       - name: Checkout native inputs
@@ -49,6 +50,12 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+      - name: Check whether the requested revision ships a Windows addon
+        id: legacy
+        run: |
+          if grep -q 'windows\.node' plugins/codex-security/plugin-files.json; then
+            echo "windows=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Identify native build and proof inputs
         id: key
         # Resolve the helper from this workflow even when the caller selects an older checkout.
@@ -81,7 +88,7 @@ jobs:
       ref: ${{ inputs.ref || github.sha }}
   windows:
     needs: prepare
-    if: needs.prepare.outputs.cache-hit != 'true'
+    if: needs.prepare.outputs.cache-hit != 'true' && needs.prepare.outputs.legacy-windows == 'true'
     uses: ./.github/workflows/native-windows.yml
     with:
       ref: ${{ inputs.ref || github.sha }}
@@ -103,11 +110,12 @@ jobs:
         env:
           PREPARE_RESULT: ${{ needs.prepare.result }}
           UNIX_RESULT: ${{ needs.unix.result }}
+          EXPECTED_WINDOWS: ${{ needs.prepare.outputs.legacy-windows == 'true' && 'success' || 'skipped' }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           MUSL_RESULT: ${{ needs.musl.result }}
         run: |
           [[ "$PREPARE_RESULT" == success && "$UNIX_RESULT" == success &&
-             "$WINDOWS_RESULT" == success && "$MUSL_RESULT" == success ]]
+             "$WINDOWS_RESULT" == "$EXPECTED_WINDOWS" && "$MUSL_RESULT" == success ]]
       - name: Download verified platform payloads
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

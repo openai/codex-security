@@ -5,6 +5,7 @@ import { buildNativeWrappers } from "./build_native_wrappers.mjs";
 
 const root = resolve(import.meta.dirname, "../../native");
 
+if (process.platform === "win32") process.exit(0);
 await buildNativeWrappers();
 
 execFileSync("cargo", ["fetch", "--locked"], {

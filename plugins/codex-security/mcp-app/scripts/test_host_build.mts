@@ -50,6 +50,7 @@ test("builds and loads the host runtime from standalone plugin source", async (t
   const expected = contract.shippedExact.filter(
     (path: string) =>
       path.startsWith("mcp/") &&
+      !(process.platform === "win32" && path.startsWith("mcp/native/")) &&
       (!path.endsWith(".node") ||
         path.startsWith(`mcp/native/${nativeTarget}/`)),
   );
@@ -63,29 +64,25 @@ test("builds and loads the host runtime from standalone plugin source", async (t
     ),
     PATH: "",
   };
-  const nativeFile = expected.find((path: string) => path.endsWith(".node"));
-  runNode(
-    [
-      "-e",
-      `const assert = require("node:assert/strict");
+  if (process.platform !== "win32") {
+    const nativeFile = expected.find((path: string) => path.endsWith(".node"));
+    runNode(
+      [
+        "-e",
+        `const assert = require("node:assert/strict");
       const os = require("node:os");
       const native = require(process.argv[1]);
-      if (process.platform === "win32") {
-        assert.ok(native.windowsArguments().length);
-      } else {
         const { username, homedir } = os.userInfo();
-        assert.equal(native.userHome(Buffer.from(username)).value.toString(), homedir);
-      }`,
-      join(output, nativeFile),
-    ],
-    { env: emptyPathEnvironment },
-  );
+        assert.equal(native.userHome(Buffer.from(username)).value.toString(), homedir);`,
+        join(output, nativeFile),
+      ],
+      { env: emptyPathEnvironment },
+    );
 
-  const proof =
-    process.platform === "win32" ? "proof-windows.mjs" : "proof.mjs";
-  runNode(["--expose-gc", join("native", proof)], {
-    env: emptyPathEnvironment,
-  });
+    runNode(["--expose-gc", join("native", "proof.mjs")], {
+      env: emptyPathEnvironment,
+    });
+  }
 
   const windows = process.platform === "win32";
   const launcher = `launch_codex_security_mcp${windows ? ".cmd" : ""}`;

@@ -5,10 +5,7 @@ import { nativeTarget } from "./platform.mjs";
 
 export const root = dirname(fileURLToPath(import.meta.url));
 export const output = join(root, "dist", nativeTarget);
-export const binaryPath = join(
-  output,
-  process.platform === "win32" ? "windows.node" : "unix.node",
-);
+export const binaryPath = join(output, "unix.node");
 
 /** Usernames, home directories and environment values are uninterpreted POSIX bytes. */
 export interface UnixBinding {

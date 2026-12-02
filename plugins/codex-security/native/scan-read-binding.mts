@@ -15,7 +15,7 @@ export interface ScanReadRoot {
 }
 
 export interface ScanReadBinding {
-  /** POSIX path bytes on Unix; UTF-16LE code units on Windows. */
+  /** POSIX path bytes. */
   openScanReadRoot(path: Buffer): ScanReadRoot;
 }
 

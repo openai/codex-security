@@ -92,7 +92,6 @@ import {
   preparePersistentOutputRoot,
   prepareScanArtifactRestorer,
   prepareScanRegistrationOutput,
-  requireWindowsOutputPath,
   preserveCodexSecurityPluginRegistration,
   environmentWithGit,
   requirePrivateCredentialHome,
@@ -6813,54 +6812,6 @@ describe("runtime directories and plugin Python boundary", () => {
     expect(dirname(output)).toBe(selected);
     expect(await readdir(replacement)).toEqual([]);
   });
-
-  test.skipIf(process.platform !== "win32")(
-    "keeps existing output validation on the selected Windows directory",
-    async () => {
-      const root = await temporaryDirectory();
-      const output = join(root, "output");
-      for (const writable of [false, true]) {
-        await expect(
-          requireWindowsOutputPath(output, writable),
-        ).rejects.toThrow();
-      }
-      await mkdir(output);
-      await writeFile(join(output, "old"), "");
-      expect(await validateOutputDir(join(root, "OUTPUT"), true)).toBe(output);
-
-      const staged = join(root, "staged");
-      const unrelated = join(staged, "output");
-      await mkdir(unrelated, { recursive: true });
-      await writeFile(join(unrelated, "keep"), "");
-      const original = fsPromises.realpath;
-      const substitution = spyOn(fsPromises, "realpath").mockImplementation(
-        new Proxy(original, {
-          async apply(target, receiver, args) {
-            if (args[0] !== output)
-              return Reflect.apply(target, receiver, args);
-            const moved = join(root, "moved");
-            renameSync(output, moved);
-            symlinkSync(unrelated, output, "junction");
-            const redirected = await original(output);
-            unlinkSync(output);
-            renameSync(moved, output);
-            renameSync(staged, join(root, "saved"));
-            symlinkSync(root, staged, "junction");
-            return redirected;
-          },
-        }),
-      );
-      try {
-        // The redirected path now identifies the original leaf under a different parent.
-        await expect(validateOutputDir(output, true)).rejects.toThrow(
-          "changed during preparation",
-        );
-        expect(await readdir(join(root, "saved", "output"))).toEqual(["keep"]);
-      } finally {
-        substitution.mockRestore();
-      }
-    },
-  );
 
   testPosix(
     "creates private scan directories for a maximum-length repository name",

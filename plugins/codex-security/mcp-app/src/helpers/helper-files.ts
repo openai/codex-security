@@ -6,8 +6,7 @@ import {
   readSync,
   writeFileSync,
 } from "node:fs";
-import { unixBinding, windowsBinding } from "../native";
-import { widePath, windowsFileSystem } from "../../../native/windows-files.mjs";
+import { unixBinding } from "../native";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { escapeControls } from "./json";
 import { parsedPath, resolvedPath } from "./resolve-security-md";
@@ -39,49 +38,24 @@ export function normalizePath(path: string): string {
   );
 }
 
+export const fsPath = (path: string) =>
+  process.platform === "win32" ? path : encodePosixPath(path);
+
 export function resolvedPathText(path: string, strict = true): string {
-  if (process.platform !== "win32")
-    return decodePosixBytes(resolvedPath(encodePosixPath(path), strict));
-  const canonical = resolvedPath(widePath(path), strict);
-  const text = canonical.toString("utf16le");
-  if (
-    path.startsWith("\\\\?\\") ||
-    path.startsWith("\\\\.\\") ||
-    !text.startsWith("\\\\?\\")
-  )
-    return text;
-  const ordinary = text.startsWith("\\\\?\\UNC\\")
-    ? `\\\\${text.slice(8)}`
-    : text.slice(4);
-  try {
-    if (resolvedPath(widePath(ordinary), strict).equals(canonical))
-      return ordinary;
-  } catch {
-    // Some raw Windows names can only be opened with the namespace prefix.
-  }
-  return text;
+  if (process.platform === "win32")
+    return resolvedPath(Buffer.from(path), strict).toString();
+  return decodePosixBytes(resolvedPath(encodePosixPath(path), strict));
 }
 
 export function environmentValue(name: string): string | undefined {
-  const windows = process.platform === "win32";
-  const value = windows
-    ? windowsBinding().windowsEnvironment(Buffer.from(name, "utf16le"))
-    : unixBinding().unixEnvironment(Buffer.from(name));
-  return value === null
-    ? undefined
-    : windows
-      ? value.toString("utf16le")
-      : decodePosixBytes(value);
+  if (process.platform === "win32") return process.env[name];
+  const value = unixBinding().unixEnvironment(Buffer.from(name));
+  return value === null ? undefined : decodePosixBytes(value);
 }
 
 export function isMissingPathError(error: unknown): boolean {
-  const { code, winerror } = error as NodeJS.ErrnoException & {
-    winerror?: number;
-  };
-  return (
-    ["ENOENT", "ENOTDIR", "ELOOP"].includes(code ?? "") ||
-    winerror === 21 ||
-    winerror === 123
+  return ["ENOENT", "ENOTDIR", "ELOOP"].includes(
+    (error as NodeJS.ErrnoException).code ?? "",
   );
 }
 
@@ -95,9 +69,7 @@ function readError(error: unknown, path: string, label?: string): never {
 export function readFile(path: string | number, label?: string): Buffer {
   if (typeof path === "number") return readFileSync(path);
   try {
-    return process.platform === "win32"
-      ? windowsFileSystem(windowsBinding()).readFile(widePath(path))
-      : readFileSync(encodePosixPath(path));
+    return readFileSync(fsPath(path));
   } catch (error) {
     return readError(error, path, label);
   }
@@ -108,13 +80,9 @@ export function* readChunks(
   label?: string,
   size = 64 * 1024,
 ): Iterable<Buffer> {
-  if (process.platform === "win32") {
-    yield readFile(path, label);
-    return;
-  }
   let descriptor: number | undefined;
   try {
-    descriptor = openSync(encodePosixPath(path), "r");
+    descriptor = openSync(fsPath(path), "r");
     while (true) {
       const chunk = Buffer.allocUnsafe(size);
       const length = readSync(descriptor, chunk, 0, chunk.length, null);
@@ -153,9 +121,7 @@ export function* readUtf8Lines(path: string, label?: string): Iterable<string> {
 }
 
 export function mkdir(path: string): void {
-  if (process.platform === "win32")
-    windowsFileSystem(windowsBinding()).mkdir(widePath(path));
-  else mkdirSync(encodePosixPath(path), { recursive: true });
+  mkdirSync(fsPath(path), { recursive: true });
 }
 
 export function writeFile(
@@ -163,16 +129,8 @@ export function writeFile(
   chunks: Iterable<Buffer>,
   exclusive = false,
 ): void {
-  if (process.platform === "win32") {
-    windowsFileSystem(windowsBinding()).writeFile(
-      widePath(path),
-      chunks,
-      exclusive,
-    );
-    return;
-  }
   const descriptor = openSync(
-    encodePosixPath(path),
+    fsPath(path),
     exclusive ? "wx" : "w",
     exclusive ? 0o600 : undefined,
   );

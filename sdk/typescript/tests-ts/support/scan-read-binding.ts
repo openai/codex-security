@@ -6,12 +6,6 @@ import { PLUGIN_ROOT } from "../plugin-root.js";
 
 export function scanReadBinding(): ScanReadBinding {
   return createRequire(import.meta.url)(
-    join(
-      PLUGIN_ROOT,
-      "mcp",
-      "native",
-      nativeTarget,
-      process.platform === "win32" ? "windows.node" : "unix.node",
-    ),
+    join(PLUGIN_ROOT, "mcp", "native", nativeTarget, "unix.node"),
   ) as ScanReadBinding;
 }

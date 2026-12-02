@@ -1,6 +1,7 @@
+import { closeSync, lstatSync, openSync, readSync } from "node:fs";
+import { join } from "node:path";
 import { createRequire } from "node:module";
 import type { UnixBinding } from "../../native/binding.mjs";
-import type { WindowsBinding } from "../../native/windows-binding.mjs";
 import type {
   ScanReadBinding,
   ScanReadRoot,
@@ -8,21 +9,47 @@ import type {
 import { nativeTarget } from "../../native/platform.mjs";
 import { encodePosixPath } from "./helpers/posix-path.ts";
 
-const binding = (name: string) =>
-  createRequire(import.meta.url)(`./native/${nativeTarget}/${name}.node`);
-
-export const unixBinding = (): UnixBinding => binding("unix");
-export const windowsBinding = (): WindowsBinding => binding("windows");
+export const unixBinding = (): UnixBinding & ScanReadBinding =>
+  createRequire(import.meta.url)("./native/" + nativeTarget + "/unix.node");
 
 export function openScanReadRoot(path: string): ScanReadRoot {
-  const native: ScanReadBinding = binding(
-    process.platform === "win32" ? "windows" : "unix",
-  );
-  return native.openScanReadRoot(
-    process.platform === "win32"
-      ? Buffer.from(path, "utf16le")
-      : encodePosixPath(path),
-  );
+  if (process.platform !== "win32")
+    return unixBinding().openScanReadRoot(encodePosixPath(path));
+
+  const root = lstatSync(path, { bigint: true });
+  if (!root.isDirectory()) throw new Error("Expected a scan directory");
+  return {
+    // The caller validates the portable relative path before opening it.
+    openFile(relativePath) {
+      const parts = relativePath.split("/");
+      let current = path;
+      for (const [index, part] of parts.entries()) {
+        current = join(current, part);
+        const info = lstatSync(current, { throwIfNoEntry: false });
+        if (!info) return null;
+        if (index === parts.length - 1 ? !info.isFile() : !info.isDirectory())
+          throw new Error("Expected a regular file inside the scan directory");
+      }
+      let fd: number | undefined = openSync(current, "r");
+      return {
+        read(size) {
+          if (fd === undefined) throw new Error("Scan file is closed");
+          const buffer = Buffer.allocUnsafe(size);
+          return buffer.subarray(0, readSync(fd, buffer, 0, size, null));
+        },
+        close() {
+          if (fd !== undefined) closeSync(fd);
+          fd = undefined;
+        },
+      };
+    },
+    verify() {
+      const current = lstatSync(path, { bigint: true });
+      if (root.dev !== current.dev || root.ino !== current.ino)
+        throw new Error("Scan directory changed while reading");
+    },
+    close() {},
+  };
 }
 
 export type {
