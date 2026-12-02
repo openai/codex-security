@@ -22,9 +22,10 @@ import {
   acquireCodexSecurityCredentialHomeLock,
   codexSecurityCredentialHome,
   executablePathForSpawn,
-  requirePrivateCredentialHome,
+  type requirePrivateCredentialHome,
   requireSecureCredentialHome,
   resolveCodexCommand,
+  resolveCredentialHomePath,
   type CodexCommand,
   type ProcessEnvironment,
 } from "./runtime.js";
@@ -100,18 +101,14 @@ export async function createProviderProfile(
   } = {},
 ): Promise<ProviderProfile> {
   const name = `codex_security_${randomUUID()}`;
-  const path = join(
-    codexHome,
-    `${name}.config.${options.replay ? "json" : "toml"}`,
-  );
+  let home = codexHome;
   if ((options.platform ?? process.platform) === "win32") {
     await mkdir(codexHome, { recursive: true, mode: 0o700 });
-    await requirePrivateCredentialHome(
-      await lstat(codexHome),
-      codexHome,
-      options,
-    );
+    const metadata = await lstat(codexHome, { bigint: true });
+    home = await resolveCredentialHomePath(codexHome);
+    await requireSecureCredentialHome(home, { ...options, metadata });
   }
+  const path = join(home, `${name}.config.${options.replay ? "json" : "toml"}`);
   if (options.replay) {
     await writePrivateConfig(path, JSON.stringify(config));
   } else {
@@ -142,12 +139,15 @@ export async function restoreProviderProfile(
       "The saved scan contains an invalid provider profile.",
     );
   }
-  const codexHome =
+  let codexHome =
     profile["home"] === "ambient"
       ? configuredCodexHome(environment)
       : codexSecurityCredentialHome(environment);
-  if (profile["home"] === "managed")
-    await requireSecureCredentialHome(codexHome);
+  if (profile["home"] === "managed") {
+    const metadata = await lstat(codexHome, { bigint: true });
+    codexHome = await resolveCredentialHomePath(codexHome);
+    await requireSecureCredentialHome(codexHome, { metadata });
+  }
   let saved: unknown;
   try {
     saved = JSON.parse(

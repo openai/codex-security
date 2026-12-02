@@ -293,6 +293,12 @@ export function codexSecurityCredentialHome(
   return join(codexSecurityStateDirectory(environment), "codex-home");
 }
 
+export async function resolveCredentialHomePath(path: string): Promise<string> {
+  return process.platform === "win32"
+    ? resolveWindowsCredentialHome(path)
+    : realpath(path);
+}
+
 export async function prepareCodexSecurityCredentialHome(
   environment: ProcessEnvironment = process.env,
   validateLocation?: (path: string) => void,
@@ -319,10 +325,7 @@ export async function prepareCodexSecurityCredentialHome(
         `Codex Security credential home is not a directory: ${path}`,
       );
     }
-    const canonical =
-      process.platform === "win32"
-        ? await resolveWindowsCredentialHome(path)
-        : await realpath(path);
+    const canonical = await resolveCredentialHomePath(path);
     requireModelSafeOutputDir(canonical);
     validateLocation?.(canonical);
     await requireSecureCredentialHome(canonical, {
