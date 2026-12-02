@@ -6819,10 +6819,17 @@ describe("runtime directories and plugin Python boundary", () => {
     async () => {
       const root = await temporaryDirectory();
       const output = join(root, "output");
+      const requestedOutput = join(output, "nested");
+      const rejectedDirectory = win32.toNamespacedPath(output);
       for (const writable of [false, true]) {
         await expect(
           requireWindowsOutputPath(output, writable),
         ).rejects.toThrow();
+        const message = await requireWindowsOutputPath(
+          requestedOutput,
+          writable,
+        ).catch((error: Error) => error.message);
+        expect(message).toEndWith(`. Rejected directory: ${rejectedDirectory}`);
       }
       await mkdir(output);
       await writeFile(join(output, "old"), "");
