@@ -317,7 +317,7 @@ def test_registration_rechecks_empty_output_after_competing_archive_rolls_back(
 
         creation_owner, creation_method = (
             windows_scan_local_files,
-            "create_directory_with_same_dacl",
+            "create_windows_output_directory",
         )
     create_directory = getattr(creation_owner, creation_method)
     competitor = threading.Thread(target=compete)

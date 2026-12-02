@@ -1446,27 +1446,10 @@ and does not migrate existing credentials or reports.
 Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 
-On Windows, credential-home checks require trusted ownership and permissions
-through every ancestor, including the volume root. Codex Security can repair
-the credential home and its descendants; it does not change ancestor ownership
-or ACLs. An error identifies the rejected ancestor and its underlying ACL
-problem. A volume root owned by `Everyone` (`S-1-1-0`) is unsupported, even when
-the credential home itself is private.
-
-Preserve existing state, then choose a private `CODEX_SECURITY_STATE_DIR` outside
-the rejected ancestor and the repository, with a full ancestor chain that passes
-the same checks. If the volume root is rejected, another directory on that
-volume cannot resolve it; use a separately provisioned volume with trusted
-ancestry. On Windows, local runtime bootstrap directories are created beside
-`codex-home` in the state directory and removed when the SDK client closes.
-They use the same trusted ancestry checks, so sandbox write permissions on
-`TEMP` do not prevent runtime preparation. `TEMP`, `TMP`, and scan output
-locations are unchanged. Do not change the system volume's owner or ACL to
-make a scan run. If no suitable
-location is available, this layout cannot provision credentials safely under
-the current checks. Sign in again if needed; a new state directory has separate
-scan history and does not migrate credentials or reports from the old state
-directory.
+On Windows, the CLI creates `codex-home` inside its state directory using
+normal filesystem permissions. The state directory controls who can access
+stored credentials. Staged plugin files inherit permissions from their
+containing directory.
 
 ### Progress and cost
 

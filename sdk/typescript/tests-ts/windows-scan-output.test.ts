@@ -233,6 +233,28 @@ async function archiveWorkbenchOutput(
 }
 
 windowsTest(
+  "Windows credentials and runtime workspaces inherit the configured directory permissions",
+  async () => {
+    const state = await sharedRoot();
+    const environment = { CODEX_SECURITY_STATE_DIR: state };
+    const home = await runtime.prepareCodexSecurityCredentialHome(environment);
+    const auth = join(home, "auth.json");
+    await writeFile(auth, '{"token":"synthetic"}\n');
+    const workspace = await runtime.createIsolatedHome(state);
+    for (const path of [home, auth, workspace]) {
+      expect(await descriptor(path)).toContain(";;;WD)");
+    }
+
+    const initial = await descriptor(auth);
+    await runtime.prepareCodexSecurityCredentialHome(environment);
+    expect(await runtime.codexSecurityHasStoredFileCredentials(home)).toBe(
+      true,
+    );
+    expect(await descriptor(auth)).toBe(initial);
+  },
+);
+
+windowsTest(
   "new Windows SDK outputs inherit permissions from their parent",
   async () => {
     const root = await sharedRoot();

@@ -5267,8 +5267,9 @@ export class CodexSecurity {
         modelProvider,
         providerEnvKey,
       );
+      let credentialHome: string | undefined;
       if (this.#dependencies.prepareRuntime === undefined) {
-        const credentialHome = await prepareCodexSecurityCredentialHome(
+        credentialHome = await prepareCodexSecurityCredentialHome(
           scanEnvironment,
           (path) =>
             requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
@@ -5280,14 +5281,22 @@ export class CodexSecurity {
       }
       this.#requireOpen();
       if (this.#runtime === null) {
-        this.#runtime = await this.#prepareRuntime(
-          signal,
-          temporaryRoot,
-          (path) =>
-            requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
-          options.auth,
-          requestedConfig,
-        );
+        this.#runtime =
+          this.#dependencies.prepareRuntime !== undefined
+            ? await this.#dependencies.prepareRuntime(this.config, signal)
+            : await this.#prepareRuntime(
+                credentialHome!,
+                signal,
+                temporaryRoot,
+                (path) =>
+                  requireOutputOutsideRepositories(
+                    protectedRoots,
+                    path,
+                    "runtime",
+                  ),
+                options.auth,
+                requestedConfig,
+              );
         this.#requireOpen();
         this.#runtimeCredentialSource = this.#runtime.credentialsAvailable
           ? "stored_credentials"
@@ -5961,15 +5970,13 @@ export class CodexSecurity {
   }
 
   async #prepareRuntime(
+    codexHome: string,
     signal: AbortSignal,
     temporaryRoot: string | undefined,
     validateLocation: (path: string) => void,
     auth: ScanAuthMode | undefined,
     requestedConfig: JsonObject,
   ): Promise<PreparedRuntime> {
-    if (this.#dependencies.prepareRuntime !== undefined) {
-      return await this.#dependencies.prepareRuntime(this.config, signal);
-    }
     const modelProvider = scanModelProvider(requestedConfig);
     const providerEnvKey = scanProviderEnvKey(requestedConfig);
     const processEnvironment = selectedScanEnvironment(
@@ -5979,9 +5986,6 @@ export class CodexSecurity {
       auth,
       modelProvider,
       providerEnvKey,
-    );
-    const codexHome = await realpath(
-      codexSecurityCredentialHome(processEnvironment),
     );
     let bootstrapWorkspace: string | undefined;
     let deepScanConfigDirectory: string | undefined;
