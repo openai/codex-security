@@ -109,15 +109,13 @@ export function openScanReadRoot(path: string) {
         const leaf = withLeaf(parts, parents, (current) => {
           const info = metadata(current);
           if (!info.isFile())
-            throw new Error(
-              "Expected a regular file inside the scan directory",
-            );
+            throw new Error("Expected a regular non-symlink scan file");
           fd = openSync(fsPath(current), fileFlags);
           return info;
         });
         const opened = identity(fd!);
         if (!opened.isFile())
-          throw new Error("Expected a regular file inside the scan directory");
+          throw new Error("Expected a regular non-symlink scan file");
         // Windows reports different volume serial widths through lstat and fstat.
         // Compare full path identities again below on every platform.
         if (leaf.ino !== opened.ino || (!windows && leaf.dev !== opened.dev))
