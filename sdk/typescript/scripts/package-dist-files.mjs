@@ -38,6 +38,7 @@ const distModules = [
   "exploitability/analyzers/repository/source-worklist",
   "exploitability/analyzers/stacks/assessment",
   "exploitability/analyzers/stacks/claims",
+  "exploitability/analyzers/stacks/instructions",
   "exploitability/analyzers/stacks/launcher",
   "exploitability/analyzers/stacks/live",
   "exploitability/analyzers/stacks/packet",

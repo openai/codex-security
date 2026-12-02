@@ -469,54 +469,31 @@ test.each(["hypothesis", "cve"])(
           }),
       sinks: [sink],
     });
-    const pending = async (
-      workItemId: string,
-      supportingClaims: DependencyClaimReference[] = [],
-    ) =>
-      run("record-assessments", {
-        items: [
-          {
-            workItemId,
-            verdict: "unknown",
-            reason: "No registered sink matched.",
-            remainingQuestions: ["Which function decodes the input?"],
-            supportingClaims,
-          },
-        ],
-      });
-    for (const name of ["other", "decodeAsync"]) {
+    const observe = async (name: string) => {
       const observed = capture(name);
       observed.captures[0]!.stacks[0]!.frames[0]!.name = name;
       await run("record-observations", observed);
-    }
-    await pending("captures/0/stacks/0");
-    const { workItem, receiptId } = (await run("next")) as {
-      workItem: { id: string };
-      receiptId: string;
-    };
-    const cite = async () => {
+      const { workItem, receiptId } = (await run("next")) as {
+        workItem: { id: string };
+        receiptId: string;
+      };
       const { claims } = (await run("record-claims", {
         claims: [
           {
-            id: "observed-frame",
+            id: name,
             scope: "decoder",
-            payload: "The captured frame is decodeAsync.",
+            payload: `The captured frame is ${name}.`,
             receiptSelections: [
-              {
-                receiptId,
-                textBlock: null,
-                record: ["stack", "frames", 0],
-              },
+              { receiptId, textBlock: null, record: ["stack", "frames", 0] },
             ],
           },
         ],
       })) as { claims: DependencyClaimReference[] };
-      return claims;
+      await assessUnknown(workItem.id, claims);
+      return { workItem, claims };
     };
-    // Exercise both an existing supporting claim and a claimless assessment.
-    const claims = subject === "cve" ? await cite() : [];
-    if (claims.length) await assessUnknown(workItem.id, claims);
-    else await pending(workItem.id);
+    await observe("other");
+    const { workItem, claims } = await observe("decodeAsync");
     expect(await run("next")).toMatchObject({ workItem: null });
 
     const added = { ...sink, id: "async", function: "decodeAsync" };
@@ -527,12 +504,8 @@ test.each(["hypothesis", "cve"])(
         sinkMatches: [{ sinkId: added.id, rawIndex: 0 }],
       },
     });
-    // A retry from before the new match must be checked against the new work.
-    // The claimless assessment now needs a question check, while an unchanged
-    // answer with a valid frame citation can still be recorded.
-    if (!claims.length)
-      await expect(pending(workItem.id)).rejects.toThrow(/attempted check/);
-    await assessUnknown(workItem.id, claims.length ? claims : await cite());
+    // Reuse the unchanged frame citation after the new sink reopens this work.
+    await assessUnknown(workItem.id, claims);
     await init({ sinks: [added] });
     expect(await run("next")).toMatchObject({ workItem: null });
     expect(await run("finalize")).toMatchObject({
@@ -611,7 +584,7 @@ test("new matches stale whole-work-item citations and their dependent claims", a
     payload: "The sink remains unidentified.",
     dependencies: original.claims,
   });
-  await assessUnknown(workItem.id, dependent.claims);
+  await assessUnknown(workItem.id, original.claims);
   await init({ sinks: [sink] });
   expect(
     await run("query-claims", { ids: ["capture", "dependent"] }),

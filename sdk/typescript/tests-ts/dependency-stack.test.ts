@@ -180,7 +180,10 @@ async function startProof(root: string, files: Sample) {
   const { inputs, state } = await startPacket(root, files);
   return { inputs, ...(await capturedProof(state)) };
 }
-async function capturedProof(state: string) {
+async function capturedProof(
+  state: string,
+  reason = "The caller supplies bytes to decode.",
+) {
   const call = (command: string, input?: unknown) =>
     executeStackRun(command, { state, input });
   const { workItem, receiptId, rootFirstRawIndices } = (await call("next")) as {
@@ -195,10 +198,10 @@ async function capturedProof(state: string) {
       {
         id: "caller",
         scope: "sample caller",
-        payload: "The caller supplies bytes to decode.",
+        payload: reason,
         evidence: [callerEvidence],
         receiptSelections: capture.stack.frames.flatMap((frame, index) =>
-          frame.package
+          index === 0 || frame.package
             ? [
                 {
                   receiptId,
@@ -249,7 +252,7 @@ async function capturedProof(state: string) {
   return { state, call, capture, claims, write, row };
 }
 
-test("a matching function and version alone do not establish a vulnerability", async () => {
+test("an investigator can report an unknown trigger for a captured package hypothesis", async () => {
   await using dir = await scopedTemporaryDirectory("stack-reachability-");
   const files = await sample(dir.path, true);
   const state = join(dir.path, "live.sqlite");
@@ -271,9 +274,6 @@ test("a matching function and version alone do not establish a vulnerability", a
     input: JSON.parse(await readFile(files.stacksPath, "utf8")),
   });
   const { call, row, claims } = await capturedProof(state);
-  await expect(call("record-assessments", { items: [row] })).rejects.toThrow(
-    /alone establish no vulnerability/,
-  );
   const question = "What condition would make this call vulnerable?";
   await call("record-assessments", {
     items: [
@@ -485,6 +485,24 @@ test("trigger analysis checks quotations and addresses each supplied sink", asyn
   }
 });
 
+test("the exploitability skill explains how to research a missing package and record the result", async () => {
+  const cli = createCliTest(main);
+  const deps = dependencies();
+  deps.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
+  expect(
+    await cli.runCli(["exploitability", "skill"], deps),
+    cli.stderr.text(),
+  ).toBe(0);
+  const skill = cli.stdout.text();
+  for (const field of [
+    "record-trigger-analysis",
+    "sinkFrameIndex",
+    "supportingClaims",
+    "questionChecks",
+  ])
+    expect(skill).toContain(field);
+});
+
 test("hosted runs freeze quoted advisory conditions and resume the original worklist offline", async () => {
   await using dir = await scopedTemporaryDirectory("stack-advisory-");
   const files = await sample(dir.path, true);
@@ -507,7 +525,6 @@ test("hosted runs freeze quoted advisory conditions and resume the original work
   expect(await call("next")).toMatchObject({
     stage: "advisory_analysis",
     nextCommand: "record-trigger-analysis",
-    instructions: expect.any(String),
     advisoryDetails,
     sinks: [{ id: "decode" }],
   });
@@ -527,11 +544,13 @@ test("hosted runs freeze quoted advisory conditions and resume the original work
 
   await executeStackRun("init", options);
   const { id } = indexStackPacket(packet).items[0]!;
-  expect(await call("next")).toMatchObject({
+  const next = await call("next");
+  expect(next).toMatchObject({
     workItem: { id },
     openQuestions: [condition, trigger.label],
-    instructions: expect.any(String),
   });
+  expect(next).not.toHaveProperty("instructions");
+  expect(next).not.toHaveProperty("guidance");
   const { row } = await capturedProof(state);
   row.use.proof.conditions.push({
     ...row.use.proof.conditions[0]!,
@@ -543,7 +562,6 @@ test("hosted runs freeze quoted advisory conditions and resume the original work
     stage: "review",
     workItem: null,
     draft: { assessments: [{ workItemId: id }] },
-    instructions: expect.any(String),
   });
   const followUp = "Check whether request validates the length.";
   await call("record-follow-up", { workItemId: id, followUp });
@@ -572,7 +590,7 @@ test("hosted runs freeze quoted advisory conditions and resume the original work
   );
 });
 
-test("a positive path must prove the supplied and derived conditions in the frozen worklist", async () => {
+test("frozen trigger analysis supplies the worklist without requiring matching proof labels", async () => {
   await using dir = await scopedTemporaryDirectory("stack-criteria-");
   const files = await sample(dir.path, true);
   const quote = "The decoder must receive unvalidated bytes.";
@@ -599,19 +617,7 @@ test("a positive path must prove the supplied and derived conditions in the froz
     openQuestions: [condition, quote],
     sinks: [{ id: "decode", preconditions: [condition, quote] }],
   });
-  const original = row.use.proof.conditions[0]!;
-  const derived = {
-    ...original,
-    label: quote,
-    explanation: "The caller invokes decode without validation.",
-  };
-  for (const proof of [original, derived]) {
-    row.use.proof.conditions = [proof];
-    await expect(call("record-assessments", { items: [row] })).rejects.toThrow(
-      /Each advisory precondition/,
-    );
-  }
-  row.use.proof.conditions = [original, derived];
+  row.use.proof.conditions[0]!.label = "Caller bytes reach decode unvalidated.";
   await call("record-assessments", { items: [row] });
   const report = await call("finalize");
   expect(report).toMatchObject({
@@ -626,7 +632,7 @@ for (const bindSource of [true, false]) {
   test(
     bindSource
       ? "a captured frame tied to this checkout can support a positive verdict"
-      : "an installed package alone cannot prove which revision ran",
+      : "a captured version can support an assessment without a frame source revision",
     async () => {
       await using dir = await scopedTemporaryDirectory("stack-proof-");
       const files = await sample(dir.path, bindSource);
@@ -646,13 +652,6 @@ for (const bindSource of [true, false]) {
       expect(await call("query-claims", { ids: ["caller"] })).toMatchObject({
         claims: [{ ...claims[0], state: "recorded" }],
       });
-      if (!bindSource) {
-        await expect(
-          call("record-assessments", { items: [row] }),
-        ).rejects.toThrow(/frame source revision matching the checkout/);
-        await expect(call("finalize")).rejects.toThrow();
-        return;
-      }
       await call("record-assessments", {
         items: [{ ...row, frameIndices: [0] }],
       });
@@ -691,6 +690,91 @@ for (const bindSource of [true, false]) {
       await expect(call("next")).rejects.toThrow();
     },
   );
+}
+
+for (const [verdict, version] of [
+  ["potentially_exploitable", null],
+  ["exploitable", "1.0.0"],
+  ["ruled_out", "2.1.0"],
+  ["ruled_out", null],
+] as const) {
+  test(`a researched sink supports ${verdict} with ${version ?? "no known version"}`, async () => {
+    await using dir = await scopedTemporaryDirectory("stack-researched-sink-");
+    const guarded = verdict === "ruled_out" && version === null;
+    const pkg = version ? `npm:sample-codec@${version}` : "sample-codec";
+    const source = `import {decode} from "${pkg}";\nexport function request(bytes) { return decode(${guarded ? "[]" : "bytes"}); }\n`;
+    const files = await sample(dir.path, false, source);
+    const raw = JSON.parse(await readFile(files.stacksPath, "utf8"));
+    const frames = raw.captures[0].stacks[0].frames;
+    frames[0] = {
+      name: "decode",
+      location: "node_modules/sample-codec/index.js",
+    };
+    if (guarded) frames[0].package = { name: "sample-codec" };
+    if (verdict === "exploitable")
+      frames.splice(1, 0, { name: "decode", location: "other/codec.js" });
+    await writeFile(files.stacksPath, JSON.stringify(raw));
+    const { state, packet, call } = await startPacket(dir.path, files);
+    const reason = guarded
+      ? "The caller passes constant input."
+      : `The request forwards caller bytes to ${pkg}.`;
+    const { row: captured, claims, write } = await capturedProof(state, reason);
+    const use = {
+      ...captured.use,
+      verdict,
+      version,
+      reason,
+      evidence: [callerEvidence],
+    };
+    if (guarded) {
+      const guard = use.proof.conditions[0]!;
+      guard.status = "ruled_out";
+      guard.explanation = reason;
+    }
+    const row = {
+      workItemId: captured.workItemId,
+      verdict,
+      use,
+      reason,
+      sinkFrameIndex: 0,
+      supportingClaims: claims,
+      remainingQuestions:
+        verdict === "potentially_exploitable" ? ["Which version ran?"] : [],
+    };
+    if (verdict === "exploitable") {
+      await expect(
+        call("record-assessments", { items: [{ ...row, sinkFrameIndex: 1 }] }),
+      ).rejects.toThrow();
+      const onlyCapture = (await call("record-claims", {
+        claims: [{ ...write.claims[0], id: "frame", evidence: [] }],
+      })) as { claims: DependencyClaimReference[] };
+      await expect(
+        call("record-assessments", {
+          items: [{ ...row, supportingClaims: onlyCapture.claims }],
+        }),
+      ).rejects.toThrow(/supporting claim/);
+    }
+    if (version) {
+      await expect(
+        call("record-assessments", {
+          items: [{ ...row, use: { ...use, version: null } }],
+        }),
+      ).rejects.toThrow();
+    }
+    await call("record-assessments", { items: [row] });
+    const report = await call("finalize");
+    expect(report).toMatchObject({
+      verdict,
+      assessments: [{ sinkFrameIndex: 0, use: { version } }],
+    });
+    const section = prepareDependencyReport(
+      manualStackExploitabilityReport(report),
+    ).sections[0]!;
+    expect(section.prepared!.findings[0]).toHaveProperty("sinkRawIndex", 0);
+    expect(report).toEqual(
+      await readFinalStackReport(state, { packet, repository: files.repo }),
+    );
+  });
 }
 
 for (const [secondVersion, expected] of [
@@ -736,7 +820,7 @@ for (const [version, affected] of [
   ["2.1.0", false],
 ] as const) {
   test(
-    "potential verdict requires an affected frame version " + version,
+    "potential verdict accounts for a known frame version " + version,
     async () => {
       await using dir = await scopedTemporaryDirectory("stack-configured-");
       const source = `import { decode } from "npm:sample-codec@${version}";\nexport function request(bytes) { return decode(bytes); }\n`;
@@ -1584,6 +1668,44 @@ test("an explicitly dated observation outside the requested window stays an unre
   });
 });
 
+async function recordUnattributed(
+  call: (command: string, input?: unknown) => Promise<unknown>,
+  workItemId: string,
+) {
+  const { receiptId } = (await call("next")) as { receiptId: string };
+  const reason = "The frame does not identify a package.";
+  const { claims } = (await call("record-claims", {
+    claims: [
+      {
+        id: workItemId,
+        scope: "decoder",
+        payload: reason,
+        receiptIds: [receiptId],
+      },
+    ],
+  })) as { claims: DependencyClaimReference[] };
+  const question = "Which package supplied this function?";
+  const row = {
+    workItemId,
+    reason,
+    verdict: "unknown",
+    supportingClaims: claims,
+    remainingQuestions: [question],
+  };
+  await expect(call("record-assessments", { items: [row] })).rejects.toThrow(
+    /attempted check/,
+  );
+  const check = {
+    question,
+    claims,
+    checked: "Read the captured frame.",
+    missingEvidence: "Loaded package metadata.",
+  };
+  await call("record-assessments", {
+    items: [{ ...row, questionChecks: [check] }],
+  });
+}
+
 test("two searches and a raw stack keep their own coverage and positions", async () => {
   await using dir = await scopedTemporaryDirectory("stack-multiple-");
   const files = await sample(dir.path, true);
@@ -1618,18 +1740,21 @@ test("two searches and a raw stack keep their own coverage and positions", async
   });
   expect(items[2]).not.toHaveProperty("query");
   for (const work of items) {
-    if (work.status === "no_match")
-      await expect(
-        call("record-assessments", {
-          items: [
-            {
-              workItemId: work.id,
-              verdict: "ruled_out",
-              reason: "No stacks returned.",
-            },
-          ],
-        }),
-      ).rejects.toThrow(/requires a scoped unknown assessment/);
+    if (work.status === "observed") {
+      await recordUnattributed(call, work.id);
+      continue;
+    }
+    await expect(
+      call("record-assessments", {
+        items: [
+          {
+            workItemId: work.id,
+            verdict: "ruled_out",
+            reason: "No stacks returned.",
+          },
+        ],
+      }),
+    ).rejects.toThrow(/requires a scoped unknown assessment/);
     await call("record-assessments", {
       items: [
         {
@@ -1793,17 +1918,8 @@ test("without a catalog, frozen OSV ranges can exclude an attributed copy, but a
         },
       ],
     }),
-  ).rejects.toThrow();
-  await call("record-assessments", {
-    items: [
-      {
-        workItemId: second.workItem.id,
-        verdict: "unknown",
-        reason: "The frame does not identify a package.",
-        remainingQuestions: ["Which package supplied this function?"],
-      },
-    ],
-  });
+  ).rejects.toThrow(/outside work item/);
+  await recordUnattributed(call, second.workItem.id);
   expect(await call("finalize")).toMatchObject({
     endpointScope: requested,
     assessments: [{ verdict: "ruled_out" }, { verdict: "unknown" }],
