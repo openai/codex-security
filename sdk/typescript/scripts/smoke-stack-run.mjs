@@ -40,7 +40,9 @@ export async function smokeStackRun({
     { name: "decode" },
     { name: "handler", location: "app.js", line: 2, sourceRevision: sha },
   ];
-  const stacksPath = join(root, "stacks.json");
+  const inputsDir = join(root, "captures");
+  await mkdir(inputsDir);
+  const stacksPath = join(inputsDir, "stacks.json");
   await writeFile(
     stacksPath,
     JSON.stringify({
@@ -48,12 +50,9 @@ export async function smokeStackRun({
       captures: [{ stacks: [{ frames }] }],
     }),
   );
-  const sdk = (file) =>
-    import(
-      pathToFileURL(join(installedRoot, "dist/exploitability", file)).href
-    );
-  const { prepareStackPacket } = await sdk("analyzers/stacks/packet.js");
-  const { lookupDependencyAdvisory } = await sdk("advisory.js");
+  const { lookupDependencyAdvisory } = await import(
+    pathToFileURL(join(installedRoot, "dist/exploitability/advisory.js")).href
+  );
   const advisory = {
     id: cve,
     details: "Caller-controlled bytes may overflow decode.",
@@ -64,15 +63,18 @@ export async function smokeStackRun({
       },
     ],
   };
-  const inputsDir = join(root, "packet");
-  await prepareStackPacket(
-    { cve, repository, inputsDir, toolRevision: "fixture", stacksPath },
-    {
-      lookupCve: () =>
-        lookupDependencyAdvisory(cve, undefined, async () =>
-          Response.json(advisory),
-        ),
-    },
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async () => Response.json(advisory),
+  );
+  await writeFile(
+    join(inputsDir, "sinks.json"),
+    JSON.stringify({
+      format: "codex-security.sinks/v2",
+      cve,
+      advisoryDetails: advisories,
+    }),
   );
   const state = join(root, "attempt.sqlite");
   const env = {
@@ -158,7 +160,10 @@ export async function smokeStackRun({
   });
   assert.deepEqual(command("next").coverage.remainingObservations, []);
   assert.match(invoke("next", ["--format", "yaml"]), /remainingObservations:/u);
+  const draft = command("draft", undefined, ["--json"]);
+  assert.equal(command("next").stage, "investigation");
   const { report, attributions } = command("finalize", undefined, ["--json"]);
+  assert.deepEqual(draft, { report, attributions });
   const [issue] = report.vulnerabilities;
   assert.equal(issue.result.review.status, "not_reviewed");
   assert.equal(issue.findings[0].verdict, verdict);

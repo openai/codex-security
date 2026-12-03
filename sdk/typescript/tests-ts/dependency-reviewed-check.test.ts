@@ -1345,8 +1345,10 @@ test("the reviewer corrects an omitted direct access citation without repeating 
   expect(reviews).toBe(2);
   expect(check.findings[0]!.verdict).toBe("exploitable");
   expect<unknown>(check.findings[0]!.observations).toEqual(
-    positive.observations.map((ref) => ({
+    positive.observations.map((ref, i) => ({
       server: ref.server,
+      tool: ref.tool,
+      sha256: records[i]!.sha256,
       record: ref.quote,
       supports: ref.supports,
     })),

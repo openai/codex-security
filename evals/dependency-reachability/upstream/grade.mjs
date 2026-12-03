@@ -181,7 +181,7 @@ export function gradeSnapshot(response, scenario, repo, commit) {
     const check = (ok, issue) => {
       if (!ok) errors.push(issue);
     };
-    const cites = approvedCitations(report, use, read, commit);
+    const cites = approvedCitations(report, use, read);
     check(
       use.reason?.trim() && use.location?.trim(),
       "missing reason or location",

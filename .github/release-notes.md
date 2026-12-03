@@ -1,4 +1,4 @@
-<!-- release-version: 0.12.1 -->
+<!-- release-version: 0.13.0 -->
 
 <!-- release-section: highlights:start -->
 

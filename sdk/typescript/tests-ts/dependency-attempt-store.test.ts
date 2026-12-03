@@ -6,24 +6,19 @@ import { promisify } from "node:util";
 import {
   DependencyAttemptStore,
   dependencyRecordHash,
-  type StoredClaim,
 } from "../src/exploitability/attempt-store.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-test("an attempt reopens with its original evidence and atomically replays a write", async () => {
+test("an attempt reopens with its original evidence and only accepts the same repository and commit", async () => {
   await using directory = await scopedTemporaryDirectory("dependency-attempt-");
   const file = join(directory.path, "attempt.sqlite");
-  const identity = {
-    runId: "sample",
-    attemptId: "first",
-    inputDigest: "fixture",
-  };
+  const identity = { repo: directory.path, sha: "a".repeat(40) };
   const input = { version: "1.0.0", path: "package.json" };
   const store = new DependencyAttemptStore(file);
   try {
     store.bindIdentity(identity);
     expect(() =>
-      store.mutate("save", "record", input, () => {
+      store.transaction(() => {
         store.set("evidence", "package", input);
         store.recordClaim("version", input);
         throw new Error("interrupted");
@@ -31,7 +26,7 @@ test("an attempt reopens with its original evidence and atomically replays a wri
     ).toThrow("interrupted");
     expect(store.get("evidence", "package")).toBeUndefined();
     expect(store.claim("version")).toBeUndefined();
-    store.mutate("save", "record", input, () => {
+    store.transaction(() => {
       store.set("evidence", "package", input);
       return store.recordClaim("version", input, 0);
     });
@@ -40,23 +35,13 @@ test("an attempt reopens with its original evidence and atomically replays a wri
   }
   const reopened = new DependencyAttemptStore(file, { create: false });
   try {
-    reopened.bindIdentity({
-      inputDigest: "fixture",
-      runId: "sample",
-      attemptId: "first",
-    });
-    expect(() =>
-      reopened.bindIdentity({ ...identity, inputDigest: "different" }),
-    ).toThrow(/different investigation/);
-    const unexpectedWrite = (): StoredClaim<typeof input> => {
-      throw new Error("repeated write");
-    };
-    const previous = reopened.mutate(
-      "save",
-      "record",
-      { path: input.path, version: input.version },
-      unexpectedWrite,
-    );
+    reopened.bindIdentity(identity);
+    for (const change of [{ repo: "other" }, { sha: "b".repeat(40) }]) {
+      expect(() => reopened.bindIdentity({ ...identity, ...change })).toThrow(
+        /different investigation/,
+      );
+    }
+    const previous = reopened.claim("version");
     expect(previous).toEqual({
       id: "version",
       revision: 1,
@@ -64,18 +49,12 @@ test("an attempt reopens with its original evidence and atomically replays a wri
       value: input,
     });
     expect(reopened.get("evidence", "package")).toEqual(input);
-    expect(() =>
-      reopened.mutate("save", "another-command", input, unexpectedWrite),
-    ).toThrow(/different request/);
-    expect(() =>
-      reopened.mutate("save", "record", {}, unexpectedWrite),
-    ).toThrow(/different request/);
   } finally {
     reopened.close();
   }
 });
 
-test("asynchronous database callbacks cannot commit a mutation receipt", async () => {
+test("asynchronous database callbacks cannot commit writes", async () => {
   const store = new DependencyAttemptStore(":memory:");
   try {
     const deferredWrite = async () => {
@@ -84,9 +63,7 @@ test("asynchronous database callbacks cannot commit a mutation receipt", async (
       throw new Error("deferred failure");
     };
     // @ts-expect-error JavaScript callers can supply an async function.
-    expect(() => store.mutate("save", "record", {}, deferredWrite)).toThrow(
-      /synchronous/,
-    );
+    expect(() => store.transaction(deferredWrite)).toThrow(/synchronous/);
     // @ts-expect-error Read snapshots also expire when the callback returns.
     expect(() => store.read(deferredWrite)).toThrow(/synchronous/);
     const returnsPromise = () => {
@@ -97,8 +74,6 @@ test("asynchronous database callbacks cannot commit a mutation receipt", async (
     expect(() => store.transaction(returnsPromise)).toThrow(/synchronous/);
     await Promise.resolve();
     expect(store.keys("evidence")).toEqual([]);
-    expect(store.operation("save", "record", {})).toBeUndefined();
-    expect(store.mutate("save", "record", {}, () => "retried")).toBe("retried");
   } finally {
     store.close();
   }

@@ -3,12 +3,10 @@ import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   assembleExploitabilityReport,
-  stackAnalyzerBatch,
   runPreparedAnalyzers,
   withDependencyCheckOutput,
   writeDependencyReportFile,
 } from "../src/exploitability/check-output.js";
-import { stackInvestigationReportSchema } from "../src/exploitability/analyzers/stacks/assessment.js";
 import { synthesizeVulnerabilityResult } from "../src/exploitability/report/synthesis.js";
 import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
@@ -21,10 +19,7 @@ import {
   unresolved,
   withExcerpts,
 } from "./support/dependency-report-fixtures.js";
-import {
-  stackReport,
-  stacksReport,
-} from "./support/dependency-stack-report-fixture.js";
+import { captureFixture } from "./support/dependency-stack-report-fixture.js";
 
 const signal = new AbortController().signal;
 
@@ -94,7 +89,7 @@ test("a blocked analyzer preserves completed findings without publishing a compl
 });
 
 test("synthesis combines complementary findings only for the same advisory and checkout", async () => {
-  const stack = stackReport();
+  const stack = captureFixture();
   const source = "decode(upload.bytes);\n".repeat(28000);
   const repo = {
     ...withExcerpts(
@@ -117,7 +112,11 @@ test("synthesis combines complementary findings only for the same advisory and c
   const combine = (other: typeof stack) =>
     assembleExploitabilityReport(stack.cve, [
       repositoryBatch(repo),
-      stackAnalyzerBatch(stackInvestigationReportSchema.parse(other)),
+      {
+        ...other.output,
+        target: other.target,
+        vulnerabilities: [{ ...other.issue, kind: "advisory", id: other.cve }],
+      },
     ]);
   expect(() => combine({ ...stack, cve: "CVE-2099-44099" })).toThrow(
     /advisory/i,
@@ -132,8 +131,9 @@ test("synthesis combines complementary findings only for the same advisory and c
     "stacks",
   ]);
   const analysis = combined!.analyses.find((a) => a.analyzer === "stacks")!;
-  expect(analysis.coverage?.items).toMatchObject([
-    { status: "no_match", workItemId: "captures/1" },
+  expect(analysis.coverage?.observations).toMatchObject([
+    { status: "observed", observationId: "captures/0/stacks/0" },
+    { status: "no_match", observationId: "captures/1" },
   ]);
   const responses = [
     {
@@ -162,7 +162,7 @@ test("synthesis combines complementary findings only for the same advisory and c
           reason: claim.decision.reason,
         },
       ]);
-      expect(data.analyses[1].claims[0].receipts[0].originalPayloadSha256).toBe(
+      expect(data.findings[1].decidingEvidence[1].originalPayloadSha256).toBe(
         "b".repeat(64),
       );
       return JSON.stringify(responses.shift());
@@ -338,7 +338,7 @@ test("failed rendering and concurrent saves do not replace another report", asyn
   await expect(save({ wrong: "shape" })).rejects.toThrow();
   expect(await readdir(dir.path)).toEqual([]);
   const results = await Promise.allSettled(
-    [repositoryReport(report([reviewed(1)])), stacksReport(stackReport())].map(
+    [repositoryReport(report([reviewed(1)])), captureFixture().output].map(
       save,
     ),
   );

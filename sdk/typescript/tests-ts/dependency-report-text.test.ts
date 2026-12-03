@@ -11,10 +11,7 @@ import {
   report,
   unresolved,
 } from "./support/dependency-report-fixtures.js";
-import {
-  stackReport,
-  stacksReport,
-} from "./support/dependency-stack-report-fixture.js";
+import { captureFixture } from "./support/dependency-stack-report-fixture.js";
 
 test("Markdown attaches the missing check and scoped exclusion to their respective uses", () => {
   const report = prepareDependencyReport(repositoryReport(variantReport()));
@@ -55,8 +52,8 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
 });
 
 test("a no-match keeps its search context but receives no sampled evidence", () => {
-  const output = renderDependencyReportMarkdown(stacksReport(stackReport()));
-  const [sampled, missing] = output.split("Search coverage records");
+  const output = renderDependencyReportMarkdown(captureFixture().output);
+  const [sampled, missing] = output.split("Receipt `sample-2`");
   expect(sampled).toContain("Which decoder mode ran?");
   expect(sampled).toContain("return decode(bytes);");
   expect(missing).toContain("scheduled-job");
@@ -66,28 +63,20 @@ test("a no-match keeps its search context but receives no sampled evidence", () 
 });
 
 test("Markdown annotates a caller only when its revision matches the cited code", () => {
-  const raw = stackReport();
-  const [sampled] = raw.assessments;
+  const { target } = captureFixture();
   const render = (sourceRevision: string) => {
     const frame = {
       name: "handle",
       location: "src/codec.ts:3",
       sourceRevision,
     };
-    const stack = {
-      ...sampled.stack,
-      frames: [...sampled.stack.frames, { rawIndex: 2, frame }],
-    };
-    const output = renderDependencyReportMarkdown(
-      stacksReport({
-        ...raw,
-        assessments: [{ ...sampled, stack }, raw.assessments[1]],
-      }),
-    );
+    const { sample, output: report } = captureFixture();
+    sample.frames.push({ rawIndex: 2, frame });
+    const output = renderDependencyReportMarkdown(report);
     return output
       .split("**Captured stack**")[1]!
       .split("**Source review**")[0]!;
   };
-  expect(render(raw.target.sha)).toContain("return decode(bytes);");
+  expect(render(target.sha)).toContain("return decode(bytes);");
   expect(render("d".repeat(40))).not.toContain("return decode(bytes);");
 });
