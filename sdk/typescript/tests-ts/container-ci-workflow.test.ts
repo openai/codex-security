@@ -9,27 +9,21 @@ import { workflow } from "./support/workflow.js";
 
 const ci = workflow("node-ci");
 
-test("shares one native build and container matrix in automatic CI", () => {
+test("shares one container matrix in automatic CI", () => {
   const container = workflow("container-ci");
   const validation = workflow("container-validate");
   expect(Object.keys(container.on)).toEqual(["workflow_dispatch"]);
-  expect(
-    Object.values(ci.jobs).filter(
-      (job) => job.uses === "./.github/workflows/native-artifacts.yml",
-    ),
-  ).toHaveLength(1);
   expect(
     Object.values(ci.jobs).filter((job) =>
       job.uses?.startsWith("./.github/workflows/container-"),
     ),
   ).toEqual([ci.jobs["container-validate"]!]);
   expect(ci.jobs["container-validate"]).toMatchObject({
-    needs: ["classify-changes", "native", "static-checks"],
+    needs: ["classify-changes", "static-checks"],
     if: "needs.classify-changes.outputs.container-required == 'true'",
     uses: "./.github/workflows/container-validate.yml",
   });
   expect(container.jobs["container"]).toMatchObject({
-    needs: "native",
     uses: "./.github/workflows/container-validate.yml",
   });
   expect(validation.jobs["validate"]?.strategy?.matrix).toMatchObject({
@@ -50,7 +44,6 @@ test("keeps container validation available to forks and publication upstream-onl
   const container = workflow("container-ci");
   const validation = workflow("container-validate");
   const release = workflow("container-publish");
-  expect(container.jobs["native"]).not.toHaveProperty("if");
   expect(container.jobs["container"]).not.toHaveProperty("if");
   expect(validation.jobs["validate"]).not.toHaveProperty("if");
   expect(Object.keys(release.on)).toEqual(["workflow_call"]);

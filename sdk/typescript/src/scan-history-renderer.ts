@@ -306,7 +306,11 @@ export function renderScanHistory(
     } else if (typeof result["updatedAt"] === "string") {
       lines.push(`  ${strong("UPDATED")}  ${clean(result["updatedAt"])}`);
     }
-    const canonicalCoverage = result["coverage"] as CoverageSummary | undefined;
+    const canonicalCoverage = result["coverage"] as
+      | (CoverageSummary & {
+          deferredReview?: { reason: string; paths: string[] }[];
+        })
+      | undefined;
     if (canonicalCoverage) {
       wrap(
         formatCoverageScopeParts(canonicalCoverage),
@@ -375,7 +379,38 @@ export function renderScanHistory(
     }
     const coverage = (result["progress"] as JsonObject)["coverage"] as
       JsonObject | undefined;
-    if (coverage) {
+    if (status === "complete") {
+      if (coverage?.["filesTotal"] != null) {
+        const estimate =
+          result["sourceFileCountEstimated"] === true ? " (estimated)" : "";
+        lines.push(
+          `  ${strong("SOURCE FILES")}  ${clean(coverage["filesTotal"])} in scope${estimate}`,
+        );
+      }
+      if (
+        coverage?.["closedRows"] != null &&
+        coverage["worklistRows"] != null
+      ) {
+        lines.push(
+          `  ${strong("SOURCE REVIEW TASKS")}  ${clean(coverage["closedRows"])} of ${clean(coverage["worklistRows"])} closed`,
+        );
+      }
+      const deferred = canonicalCoverage?.deferredReview;
+      lines.push(`  ${strong("DEFERRED REVIEW")}`);
+      if (!deferred?.length) {
+        wrap(
+          deferred
+            ? "None recorded in saved review state"
+            : "Saved review state unavailable or unverifiable",
+          4,
+        );
+      } else {
+        for (const { reason, paths } of deferred) {
+          wrap(reason, 6, "    • ");
+          for (const path of paths) wrap([path], 6);
+        }
+      }
+    } else if (coverage) {
       const parts = [
         ...(coverage["worklistRows"] == null
           ? []
@@ -521,7 +556,7 @@ export function renderScanHistory(
     lines.push(
       `  ${strong(clean(basename(result["repository"] as string)))}`,
       "",
-      `  ${paint("●", 36)} ${clean(result["scanCount"])} scans    ${paint("↔", 36)} ${clean(result["matchedPairs"])} comparisons    ${paint("◆", 32)} ${clean(result["findingMatches"])} root-cause matches`,
+      `  ${paint("●", 36)} ${clean(result["scanCount"])} scan${result["scanCount"] === 1 ? "" : "s"}    ${paint("↔", 36)} ${clean(result["matchedPairs"])} comparison${result["matchedPairs"] === 1 ? "" : "s"}    ${paint("◆", 32)} ${clean(result["findingMatches"])} root-cause match${result["findingMatches"] === 1 ? "" : "es"}`,
     );
     if (result["relatedPairs"] || result["uncertainPairs"]) {
       const related = result["relatedPairs"] ?? 0;
@@ -532,7 +567,7 @@ export function renderScanHistory(
     }
     if (result["unavailableScans"]) {
       lines.push(
-        `  ${paint(`${clean(result["unavailableScans"])} scans unavailable`, 33)}`,
+        `  ${paint(`${clean(result["unavailableScans"])} scan${result["unavailableScans"] === 1 ? "" : "s"} unavailable`, 33)}`,
       );
     }
   }
