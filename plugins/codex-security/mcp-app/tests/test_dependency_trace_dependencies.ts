@@ -147,6 +147,25 @@ test("a build declares one package per explicit installing stage and consuming f
   );
 });
 
+test("package names with plus signs are part of a literal install list", () => {
+  for (const [command, name] of [
+    ["apt-get install -y g++ ffmpeg", "ffmpeg"],
+    ["apt-get install -y g++ ffmpeg", "g++"],
+    ["apt-get install libstdc++6 ffmpeg", "libstdc++6"],
+    ["apk add --no-cache libstdc++ ffmpeg", "ffmpeg"],
+  ]) {
+    assert.deepEqual(
+      dependencyEvidence(
+        `FROM debian\nRUN ${command}`,
+        "Dockerfile",
+        name!,
+      ).map(({ line }) => line),
+      [2],
+      command,
+    );
+  }
+});
+
 test("only complete literal RUN instructions in a known stage yield build facts", () => {
   for (const directive of [
     "# RUN apt-get install ffmpeg",
