@@ -220,6 +220,30 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   });
   expect((await run(init, scope)).observations).toEqual(state.observations);
   expect((await run(["next"])).observations).toEqual(state.observations);
+  const [{ id, receiptId }] = state.observations;
+  const use = {
+    ...handler,
+    verdict: "exploitable",
+    receiptSelections: [
+      { receiptId, textBlock: null, record: ["stack", "frames", 0] },
+    ],
+    proof: {
+      ...handler.proof,
+      conditions: [
+        {
+          label: "Attacker controls decoder input",
+          status: "met",
+          explanation: handler.reason,
+          citations: [handler.proof.sink.callSite],
+        },
+      ],
+    },
+  };
+  await expect(
+    run(["record-assessments"], {
+      items: [{ id: "handler", observationId: id, use }],
+    }),
+  ).rejects.toThrow(new RegExp(`proof\\.conditions.*${condition}.*missing`));
   expect(lookup).toHaveBeenCalledTimes(1);
 });
 
