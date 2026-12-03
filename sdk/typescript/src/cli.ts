@@ -1789,24 +1789,43 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     );
     const configuredPython =
       pythonPath ?? environmentEntry(environment, "PYTHON");
+    const repositoryFlag =
+      args[0] === "list-scans" ? args.indexOf("--repository") : -1;
+    const repository =
+      repositoryFlag === -1 ? undefined : args[repositoryFlag + 1];
+    const discoverGit = repository !== undefined && configuredGit === undefined;
+    const discoverPython =
+      !configuredPython || !isPythonPathCandidate(configuredPython);
     const boundaries =
-      configuredPython && isPythonPathCandidate(configuredPython)
-        ? undefined
-        : await savedCheckoutBoundaries(environment);
+      discoverPython || discoverGit
+        ? await savedCheckoutBoundaries(environment)
+        : undefined;
+    const discoveryProtectedRoots =
+      boundaries && (discoverPython || !boundaries.complete)
+        ? await savedDiscoveryRoots(
+            boundaries,
+            repository ? [process.cwd(), repository] : [],
+            signal,
+          )
+        : [];
     const python = await resolvePluginPython({
       configuredPath: pythonPath,
       environment,
       signal,
       protectedRoot: protectedRoot === undefined ? undefined : protectedRoots,
-      discoveryProtectedRoots: boundaries
-        ? await savedDiscoveryRoots(
-            boundaries,
-            [...boundaries.byTarget.keys()],
-            signal,
-          )
-        : undefined,
-      allowPathLookup: boundaries?.complete,
+      discoveryProtectedRoots,
+      excludeParentsOf: boundaries?.legacyTargets,
     });
+    // The workbench disables Git lookup for incomplete history, hiding versioned scans.
+    if (discoverGit && boundaries?.complete === false) {
+      const git = await inspectTrustedExecutable(
+        "git",
+        environment,
+        discoveryProtectedRoots,
+        boundaries.legacyTargets,
+      );
+      environment = environmentWithGit(environment, git);
+    }
     if (
       checkingTarget &&
       gitProtectedRoots.length > 0 &&

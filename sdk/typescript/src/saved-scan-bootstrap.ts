@@ -38,6 +38,7 @@ interface SavedCheckout {
 interface SavedBoundaries {
   byTarget: Map<string, string | null>;
   roots: string[];
+  legacyTargets: string[];
   complete: boolean;
 }
 
@@ -120,7 +121,7 @@ export async function savedScanWorkbench(
   ];
   const discoveryProtectedRoots = await savedDiscoveryRoots(
     checkouts,
-    [options.currentDirectory, ...targets.map((row) => row.target_path)],
+    [options.currentDirectory],
     options.signal,
   );
   let python: string | undefined;
@@ -147,7 +148,7 @@ export async function savedScanWorkbench(
       environment,
       protectedRoot: protectedRoots,
       discoveryProtectedRoots,
-      allowPathLookup: checkouts.complete,
+      excludeParentsOf: checkouts.legacyTargets,
       currentDirectory: options.currentDirectory,
       signal,
     });
@@ -301,7 +302,13 @@ export async function savedDiscoveryRoots(
   paths: readonly string[],
   signal?: AbortSignal,
 ): Promise<string[]> {
-  const targets = [...new Set([...paths, ...(checkouts?.roots ?? [])])];
+  const targets = [
+    ...new Set([
+      ...paths,
+      ...(checkouts?.byTarget.keys() ?? []),
+      ...(checkouts?.roots ?? []),
+    ]),
+  ];
   const currentRoots = await Promise.all(
     targets.map((path) => gitProtectionRoots(path, signal)),
   );
@@ -426,16 +433,27 @@ function savedCheckouts(database: RuntimeDatabase): SavedBoundaries {
     ? "rejected_checkout_roots_json"
     : "NULL";
   const rejected = workspace.has("target_path_unvalidated")
-    ? readRows<{ root: string | null }>(
+    ? readRows<{ root: string | null; target: string | null }>(
         database,
-        `SELECT DISTINCT value AS root FROM workspaces LEFT JOIN json_each(${saved})
+        `SELECT DISTINCT value AS root,
+             CASE WHEN target_path_unvalidated = 1 AND target_id IS NULL THEN target_path END AS target
+         FROM workspaces LEFT JOIN json_each(${saved})
          WHERE ${saved} IS NOT NULL OR
              (target_path IS NOT NULL AND target_path_unvalidated = 1 AND target_id IS NULL)`,
-      ).map((row) => row.root)
+      )
     : [];
-  const roots = [...rows.map((row) => row.checkout_root), ...rejected];
+  const byTarget = new Map(
+    rows.map((row) => [row.target_path, row.checkout_root]),
+  );
+  for (const { root, target } of rejected)
+    if (root === null && target && isAbsolute(target) && !byTarget.has(target))
+      byTarget.set(target, null);
+  const roots = [...byTarget.values(), ...rejected.map((row) => row.root)];
   return {
-    byTarget: new Map(rows.map((row) => [row.target_path, row.checkout_root])),
+    byTarget,
+    legacyTargets: [...byTarget].flatMap(([target, root]) =>
+      root === null ? [target] : [],
+    ),
     roots: roots.filter((root): root is string => root !== null),
     complete: !roots.includes(null),
   };
@@ -508,7 +526,7 @@ async function latestTargets(
     // Resolve metadata with a host Git, never a Git executable from any candidate checkout.
     const protectedRoots = await savedDiscoveryRoots(
       checkouts,
-      [directory, ...checkouts.byTarget.keys()],
+      [directory],
       signal,
     );
     const configured = environmentEntry(environment, "CODEX_SECURITY_GIT");

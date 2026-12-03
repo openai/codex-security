@@ -138,11 +138,12 @@ test.each([
   { recorded: true, corrected: true },
   { recorded: false, corrected: true },
 ])(
-  "a rejected workspace excludes its former checkout from Python discovery: %j",
+  "Python discovery excludes known paths from rejected workspaces: %j",
   async ({ recorded, corrected }) => {
     const root = await temporaryDirectory();
     const checkout = join(root, "untrusted");
     const candidate = join(checkout, "requested");
+    const correctedTarget = join(root, "corrected");
     await mkdir(checkout);
     const database = new Database(join(root, "workbench.sqlite3"), {
       create: true,
@@ -163,18 +164,18 @@ test.each([
           .run(JSON.stringify(recorded ? [checkout, candidate] : null));
       }
       if (corrected) {
-        const target = join(root, "corrected");
+        await mkdir(correctedTarget);
         database.exec(
           "CREATE TABLE security_targets (current_path, git_checkout_root)",
         );
         database
           .query("INSERT INTO security_targets VALUES (?, ?)")
-          .run(target, target);
+          .run(correctedTarget, correctedTarget);
         database
           .query(
             "UPDATE workspaces SET target_path = ?, target_path_unvalidated = 0, target_id = 1",
           )
-          .run(target);
+          .run(correctedTarget);
       }
     } finally {
       database.close();
@@ -187,14 +188,16 @@ test.each([
     if (recorded) expect(roots).toContain(checkout);
 
     if (process.platform !== "win32") {
+      // After correction a legacy row only identifies the new target.
+      const blocked = corrected && !recorded ? correctedTarget : checkout;
       const marker = join(root, "probed");
-      await writePythonProbe(join(checkout, "python3"));
+      await writePythonProbe(join(blocked, "python3"));
       await expect(
         resolvePluginPython({
           configuredPath: "python3",
-          environment: { PATH: checkout, TEST_PYTHON_PROBE: marker },
+          environment: { PATH: blocked, TEST_PYTHON_PROBE: marker },
           discoveryProtectedRoots: roots,
-          allowPathLookup: boundaries?.complete,
+          excludeParentsOf: boundaries?.legacyTargets,
           managedRuntimeRoots: [],
         }),
       ).rejects.toThrow();
@@ -988,12 +991,62 @@ test.skipIf(process.platform === "win32")(
       await expect(latest(configured)).rejects.toThrow(
         "codex-security dedupe --scan SCAN_ID",
       );
-    await expect(getById()).rejects.toThrow("absolute trusted interpreter");
+    expect((await getById())["scan"]).toMatchObject({ scanId });
     expect(await latest(hostGit)).toBe(f.second.scanId);
     expect(existsSync(gitProbe)).toBe(false);
     expect(existsSync(pythonProbe)).toBe(false);
   },
 );
+
+test("scans list returns the requested repository's scans with unrelated legacy history", async () => {
+  const f = await workspace(true);
+  const scanId = await registerScan(f, join(f.root, "scan"));
+  const legacy = join(f.root, "legacy");
+  await mkdir(legacy);
+  await registerScan({ ...f, repository: legacy }, join(f.root, "old-scan"));
+  const db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  try {
+    const updated = db
+      .query(
+        "UPDATE security_targets SET git_checkout_root = NULL WHERE current_path = ?",
+      )
+      .run(legacy);
+    expect(updated.changes).toBe(1);
+  } finally {
+    db.close();
+  }
+  if (process.platform !== "win32") {
+    for (const name of ["git", "python3"]) {
+      await writeFile(
+        join(legacy, name),
+        '#!/bin/sh\nprintf probed > "$0.ran"\nexit 1\n',
+        {
+          mode: 0o700,
+        },
+      );
+    }
+  }
+  const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+  const result = spawnSync(
+    process.execPath,
+    [cli, "scans", "list", f.repository, "--json"],
+    {
+      cwd: f.repository,
+      env: {
+        ...f.environment,
+        PATH: legacy + delimiter + f.environment.PATH,
+        XDG_CACHE_HOME: join(f.root, "empty-cache"),
+      },
+      encoding: "utf8",
+    },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).scans).toMatchObject([{ scanId }]);
+  expect(existsSync(join(legacy, "python3.ran"))).toBe(false);
+  expect(existsSync(join(legacy, "git.ran"))).toBe(false);
+});
 
 for (const history of ["scan", "workspace"] as const) {
   test.skipIf(process.platform === "win32")(
@@ -1020,42 +1073,29 @@ for (const history of ["scan", "workspace"] as const) {
       const state = await copyLegacyWorkbench(f, 60);
       await rename(join(former, ".git"), join(f.root, "previous-metadata"));
       const executable = join(former, "python3");
+      const alias = join(f.root, "alias");
+      await mkdir(alias);
+      await symlink(executable, join(alias, "python3"));
       await writeFile(
         executable,
-        '#!/bin/sh\nprintf probed > "$0.ran"\nexit 1\n',
+        `#!/bin/sh\nprintf probed > ${JSON.stringify(executable + ".ran")}\nexit 1\n`,
         { mode: 0o700 },
       );
       const cache = join(f.root, "cache");
       const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
       const command = ["scans", "list", "--scan-root", scanDir, "--json"];
-      function list(python?: string) {
-        return spawnSync(process.execPath, [cli, ...command], {
+      function expectScans(python?: string) {
+        const result = spawnSync(process.execPath, [cli, ...command], {
           cwd: f.repository,
           env: {
             ...f.environment,
             CODEX_SECURITY_STATE_DIR: state,
             XDG_CACHE_HOME: cache,
             PYTHON: python,
-            PATH: former + delimiter + f.environment.PATH,
+            PATH: [alias, former, f.environment.PATH].join(delimiter),
           },
           encoding: "utf8",
         });
-      }
-      for (const python of [undefined, "python3"]) {
-        const result = list(python);
-        expect(existsSync(executable + ".ran")).toBe(false);
-        expect(result.status).toBe(2);
-        expect(result.stderr).toContain("absolute trusted interpreter");
-      }
-      const managed = join(
-        cache,
-        "codex-runtimes",
-        "codex-primary-runtime/dependencies/python/bin/python3",
-      );
-      await mkdir(dirname(managed), { recursive: true });
-      await symlink(f.python, managed);
-      for (const python of [f.python, undefined]) {
-        const result = list(python);
         expect(result.status, result.stderr).toBe(0);
         expect(
           JSON.parse(result.stdout).scans.map(
@@ -1064,6 +1104,17 @@ for (const history of ["scan", "workspace"] as const) {
         ).toEqual(expected);
         expect(existsSync(executable + ".ran")).toBe(false);
       }
+      expectScans();
+      expectScans("python3");
+      const managed = join(
+        cache,
+        "codex-runtimes",
+        "codex-primary-runtime/dependencies/python/bin/python3",
+      );
+      await mkdir(dirname(managed), { recursive: true });
+      await symlink(f.python, managed);
+      expectScans(f.python);
+      expectScans();
     },
   );
 }

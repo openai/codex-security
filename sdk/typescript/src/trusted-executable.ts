@@ -135,11 +135,13 @@ export async function resolveTrustedExecutable(
   candidate: string,
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string | readonly string[],
+  excludeParentsOf?: readonly string[],
 ): Promise<TrustedExecutable | null> {
   const inspected = await inspectTrustedExecutable(
     candidate,
     environment,
     protectedRoot,
+    excludeParentsOf,
   );
   return inspected.executable === null
     ? null
@@ -150,6 +152,7 @@ export async function inspectTrustedExecutable(
   candidate: string,
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string | readonly string[],
+  excludeParentsOf: readonly string[] = [],
 ): Promise<InspectedExecutable> {
   const selectedRoots = await Promise.all(
     (typeof protectedRoot === "string" ? [protectedRoot] : protectedRoot).map(
@@ -165,6 +168,10 @@ export async function inspectTrustedExecutable(
   const roots = campaign ? [...campaign.roots, ...extra] : selectedRoots;
   const isProtected = (path: string) =>
     roots.some((root) => isWithin(root, path));
+  // A legacy scan may identify only a subdirectory of a former checkout.
+  // Skip a search directory containing it without excluding sibling tools.
+  const containsTarget = (directory: string) =>
+    excludeParentsOf.some((target) => isWithin(directory, target));
   const path =
     searchPath(environment) ??
     (campaign
@@ -183,7 +190,12 @@ export async function inspectTrustedExecutable(
     }
     if (entry.length === 0) continue;
     const canonical = await realpath(entry).catch(() => null);
-    if (canonical === null || isProtected(canonical)) continue;
+    if (
+      canonical === null ||
+      isProtected(canonical) ||
+      containsTarget(canonical)
+    )
+      continue;
     // A directory containing the separator can be on PATH through a safe alias.
     // Keep that absolute spelling so joining the entries cannot split its name.
     const directory = canonical.includes(delimiter)
@@ -254,6 +266,7 @@ export async function inspectTrustedExecutable(
     if (canonical === null) continue;
     if (
       isProtected(canonical) ||
+      (!pathLike && containsTarget(dirname(canonical))) ||
       (pathLike && view && crossesSource && !view.allows(canonical))
     ) {
       if (current.entry !== null) unsafeEntries.add(current.entry);

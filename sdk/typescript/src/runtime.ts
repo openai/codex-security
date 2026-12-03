@@ -225,8 +225,8 @@ export interface PluginPythonOptions {
   protectedRoot?: string | readonly string[];
   /** @internal Additional roots excluded only from ambient interpreter discovery. */
   discoveryProtectedRoots?: readonly string[];
-  /** @internal Ambient PATH lookup requires a known boundary for saved Git targets. */
-  allowPathLookup?: boolean;
+  /** @internal Skip PATH directories containing targets with no recorded checkout root. */
+  excludeParentsOf?: readonly string[];
   currentDirectory?: string;
   signal?: AbortSignal;
 }
@@ -3106,14 +3106,7 @@ export async function resolvePluginPython(
     )
       discoveryRoots.push(directory);
   }
-  const missingBoundaryMessage =
-    "Could not establish the saved checkout boundary for Python discovery. Set PYTHON to an absolute trusted interpreter.";
   if (options.configuredPath !== undefined) {
-    if (
-      !isPythonPathCandidate(options.configuredPath) &&
-      options.allowPathLookup === false
-    )
-      throw new PluginPythonUnavailableError(missingBoundaryMessage);
     return await requirePython(
       options.configuredPath,
       "configured plugin Python",
@@ -3122,12 +3115,11 @@ export async function resolvePluginPython(
         ? protectedRoot
         : discoveryRoots,
       options.signal,
+      options.excludeParentsOf,
     );
   }
   const inherited = environmentValue(environment, "PYTHON", true);
   if (inherited) {
-    if (!isPythonPathCandidate(inherited) && options.allowPathLookup === false)
-      throw new PluginPythonUnavailableError(missingBoundaryMessage);
     const roots = isPythonPathCandidate(inherited)
       ? protectedRoot
       : discoveryRoots;
@@ -3147,6 +3139,7 @@ export async function resolvePluginPython(
       environment,
       roots,
       options.signal,
+      options.excludeParentsOf,
     );
   }
 
@@ -3191,8 +3184,6 @@ export async function resolvePluginPython(
     }
   }
 
-  if (options.allowPathLookup === false)
-    throw new PluginPythonUnavailableError(missingBoundaryMessage);
   for (const candidate of process.platform === "win32"
     ? ["python", "python3", "py"]
     : ["python3", "python"]) {
@@ -3201,6 +3192,7 @@ export async function resolvePluginPython(
       environment,
       discoveryRoots,
       options.signal,
+      options.excludeParentsOf,
     );
     if (resolved !== null) return resolved;
   }
@@ -3605,12 +3597,14 @@ async function requirePython(
   environment: ProcessEnvironment,
   protectedRoot: string | readonly string[],
   signal?: AbortSignal,
+  excludeParentsOf?: readonly string[],
 ): Promise<string> {
   const resolved = await usablePython(
     candidate,
     environment,
     protectedRoot,
     signal,
+    excludeParentsOf,
   );
   if (resolved !== null) return resolved;
   throw new PluginPythonUnavailableError(
@@ -3624,13 +3618,14 @@ async function usablePython(
   environment: ProcessEnvironment = process.env,
   protectedRoot: string | readonly string[] = process.cwd(),
   signal?: AbortSignal,
+  excludeParentsOf?: readonly string[],
 ): Promise<string | null> {
+  const pathLike = isPythonPathCandidate(candidate);
   const command = await resolveTrustedExecutable(
-    isPythonPathCandidate(candidate)
-      ? expandHomeForLookup(candidate, environment)
-      : candidate,
+    pathLike ? expandHomeForLookup(candidate, environment) : candidate,
     environment,
     protectedRoot,
+    pathLike ? undefined : excludeParentsOf,
   );
   if (command === null) return null;
   try {
