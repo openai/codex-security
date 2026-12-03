@@ -395,6 +395,56 @@ test("hosted assessments cite their own observations even when submitted in reve
   expect(lookup).toHaveBeenCalledTimes(1);
 });
 
+test("hosted assessments use the advisory's PyPI names for catalog and frame matching", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-pypi-");
+  const { repo, run } = await fixture(dir.path);
+  const pypi = structuredClone(advisory);
+  pypi.affected[0]!.package.ecosystem = "PyPI";
+  using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json(pypi),
+  );
+  const sink = {
+    id: "decoder",
+    function: "decode",
+    package: "Sample_Codec",
+    versionScheme: "pep440",
+    affectedVersions: ["==1.0.0"],
+    preconditions: [],
+  };
+  await run(["init", cve, "--repo", repo], { sinks: [sink] });
+  await run(["record-trigger-analysis"], {
+    triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
+  });
+  const frame = {
+    name: "decode",
+    package: {
+      name: "Sample.Codec",
+      version: "1.0.0",
+      provenance: "loaded module",
+    },
+  };
+  await run(["record-observations"], {
+    format: "codex-security.stacks/v2",
+    captures: [{ stacks: [{ frames: [frame] }] }],
+  });
+  const [{ id, receiptId, sinkMatches }] = (await run(["next"])).observations;
+  expect(sinkMatches).toEqual([{ sinkId: sink.id, rawIndex: 0 }]);
+  const use = {
+    ...handler,
+    receiptSelections: [
+      { receiptId, textBlock: null, record: ["stack", "frames", 0] },
+    ],
+  };
+  await run(["record-assessments"], {
+    items: [{ id: "handler", observationId: id, use }],
+  });
+  const { report } = await run(["finalize"]);
+  expect(report.vulnerabilities[0].findings).toMatchObject([
+    { observationId: id, verdict: handler.verdict },
+  ]);
+  expect(lookup).toHaveBeenCalledTimes(1);
+});
+
 const hypothesis = [
   "npm:sample-codec",
   "--vuln-description",
