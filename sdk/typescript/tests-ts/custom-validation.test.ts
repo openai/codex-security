@@ -56,6 +56,7 @@ import { rejecting } from "./support/errors.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { observeFile, renameOpenPath } from "./support/observe-file.js";
 import { readReviewState } from "./support/review-state.js";
+import { assessment, intake } from "./support/discovery-fixtures.js";
 
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
 const resultName = "artifacts/custom-validation/results.json";
@@ -203,6 +204,60 @@ async function fixture(count = 1) {
     signal: new AbortController().signal,
   };
 }
+
+test("a focused dependency review sees no original candidates and enters the same validation set", async () => {
+  const f = await fixture();
+  const repository = await temporaryDirectory();
+  await writeFile(join(repository, "handler.ts"), "decode(frame)");
+  await writeFile(join(repository, "lock.json"), "{}");
+  const stages: string[] = [];
+  await runCustomValidation({
+    ...f,
+    repository,
+    target: { kind: "paths", paths: ["handler.ts"] },
+    discovery: { dependencies: intake },
+    async run(prompt, _schema, stage) {
+      stages.push(stage ?? "validation");
+      if (stage === "dependency") {
+        expect(prompt).toContain("CVE-2099-44001");
+        expect(prompt).not.toContain("Fixture 0");
+        const answer = assessment();
+        answer.locations.push({ path: "lock.json", startLine: 1 });
+        return JSON.stringify({ assessments: [answer] });
+      }
+      const validated = result("reportable", "reportable");
+      validated.validations[1]!.candidateId = "dependency-1";
+      return JSON.stringify(validated);
+    },
+  });
+  expect(stages).toEqual(["dependency", "validation"]);
+  const saved = await json<FindingsDocument>(join(f.scanDir, "findings.json"));
+  expect(saved.findings).toHaveLength(2);
+  expect(saved.findings[1]!.locations).toEqual([
+    { path: "handler.ts", startLine: 1 },
+  ]);
+  expect(saved.findings[1]!.provenance).toMatchObject({
+    dependency: { advisoryId: "CVE-2099-44001" },
+  });
+  expect(
+    await readFile(
+      join(f.scanDir, "artifacts/custom-validation/discovery.json"),
+      "utf8",
+    ),
+  ).toContain("lock.json");
+});
+
+test("supporting evidence alone cannot create an out-of-scope finding", async () => {
+  const f = await fixture(0);
+  await expect(
+    runCustomValidation({
+      ...f,
+      target: { kind: "paths", paths: ["different.ts"] },
+      discovery: { dependencies: intake },
+      run: async () => JSON.stringify({ assessments: [assessment()] }),
+    }),
+  ).rejects.toThrow(/in-scope/);
+});
 
 async function* responseEvents(
   value: unknown,

@@ -1153,7 +1153,7 @@ def read_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace) ->
         connection,
         require_scan(connection, args.scan_id),
         thread_id=args.thread_id,
-        validation_thread_id=args.validation_thread_id,
+        review_thread_ids=args.validation_thread_id,
         completed_at=now(),
     )
     if "cacheWriteInputTokens" in usage:

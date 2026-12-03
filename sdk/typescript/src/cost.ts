@@ -50,7 +50,7 @@ export async function readScanBudgetUsage(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
   scanId: string,
   threadId: string,
-  validationThreadId?: string,
+  validationThreadId?: string | readonly string[],
   requireWorkerUsage = false,
 ) {
   const result = await workbench(

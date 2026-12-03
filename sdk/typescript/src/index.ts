@@ -97,6 +97,7 @@ export type {
 export type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
 export type { DeepScanProgress } from "./scan-progress.js";
 export type { CustomValidationResult } from "./custom-validation.js";
+export type { DependencyDiscoveryOptions } from "./dependency-discovery.js";
 export type {
   ValidationProvider,
   ValidationProviderAssessment,

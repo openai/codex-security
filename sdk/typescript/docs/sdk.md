@@ -193,6 +193,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
+| `dependencyDiscovery`                       | Investigate open leads from a reviewed exploitability report (default off).    |
 | `validationProvider`                        | Host-side provider configuration; pass it to `validate()` after `run()`.       |
 | `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions after the scan.                                         |
 | `ownerSuggestions`                          | Write optional owner suggestions after a committed scan (default: `false`).    |
@@ -216,6 +217,34 @@ model call, including when `maxCostUsd` is set. Missing hints abstain and invali
 hints produce per-finding errors. Working-tree and directory snapshots are
 unsupported. Explicit owner-only analysis remains available through `suggestOwners`
 and `suggest-owners`, sharing the same evidence validation and report code.
+
+### Investigate dependency leads
+
+Run [an exploitability check](dependency-exploitability.md#check-a-batch) at the
+same repository revision and save its JSON report outside the checkout. Pass a
+parsed single check or batch to a new local Standard repository or path scan.
+
+```ts
+import { readFile } from "node:fs/promises";
+
+const exploitability = JSON.parse(await readFile("checked.json", "utf8"));
+const result = await security.run("/path/to/repository", {
+  dependencyDiscovery: { exploitability },
+});
+```
+
+Initial source discovery receives no advisory hints. A separate investigator
+gets each approved result that remains open, including unknowns, together with
+its callers and unanswered questions. Ruled-out callers, dismissed leads and
+unreviewed results stay out of these assignments. The handoff records skipped
+components, blocked checks and pending work in
+`artifacts/custom-validation/discovery.json`. The supplied report is evidence
+and cannot expand the scan target.
+
+Dependency candidates go through the same validation as the original candidates.
+By default this uses the plugin's source validation instructions. A supplied
+`validationPrompt` replaces them. Additional investigators use the scan's cost
+budget. This option does not apply to Deep, hosted, resumed, mock or diff scans.
 
 ### Use a validation provider
 

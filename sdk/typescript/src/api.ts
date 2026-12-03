@@ -181,6 +181,8 @@ import {
   runCustomValidation,
   writeCustomValidationStatus,
 } from "./custom-validation.js";
+import type { DependencyDiscoveryOptions } from "./dependency-discovery.js";
+import type { DiscoveryPlan } from "./supplemental-discovery.js";
 import {
   customDiscoveryPrompt,
   customValidationConfig,
@@ -416,6 +418,8 @@ const scanLifecycleSchema = z.object({
 export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 
 export interface ScanOptions extends ScanSettings {
+  /** Investigate reviewed, open dependency leads separately from Standard source discovery. */
+  dependencyDiscovery?: DependencyDiscoveryOptions;
   /** @internal A bounded batch omits unmetered model calls after the scan. */
   skipFindingMatching?: boolean;
   /** Explicit policy for the initial scan and its workers. */
@@ -749,6 +753,7 @@ interface LocalScanInputs extends Omit<
   protectedRoots: readonly string[];
   stateDirectory: string;
   deepScanConfiguration?: ResolvedDeepScanConfig;
+  discovery?: DiscoveryPlan;
   prompts: ScanPromptSettings;
   retryRecipe?: JsonObject;
 }
@@ -2319,7 +2324,7 @@ export class CodexSecurity {
       status: "pending" as "pending" | "running" | "complete",
     };
     let completionCost: ScanCost | ReturnType<typeof measuredScanCost> = null;
-    let validationThreadId: string | undefined;
+    const reviewThreadIds = new Set<string>();
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
     let budgetRecovery: {
@@ -2676,6 +2681,19 @@ export class CodexSecurity {
           ? await pluginCapabilities(shellPluginRoot)
           : undefined;
       const standard = standardCapabilities?.["standardScanHandoff"] === 1;
+      if (inputs.discovery && options.validationPrompt === undefined) {
+        options.validationPrompt = [
+          "Validate independently against current source, offline and read-only. Do not execute application code.",
+          await readFile(
+            join(
+              runtime.plugin.installedRoot,
+              "references",
+              "validate-scan-findings.md",
+            ),
+            "utf8",
+          ),
+        ].join("\n");
+      }
       const discoveryPrompt =
         options.validationPrompt === undefined
           ? undefined
@@ -3039,6 +3057,7 @@ export class CodexSecurity {
       savedProviderProfile = undefined;
       const registeredScanId = registration["scanId"];
       let timeBudgetStartedAt: string | undefined;
+      let investigationAllowance: string | undefined;
       const resumeThreadId =
         options.resumeScanId === undefined
           ? undefined
@@ -3173,7 +3192,7 @@ export class CodexSecurity {
                     ),
                   scanId,
                   threadId,
-                  validationThreadId,
+                  [...reviewThreadIds],
                   directDeepScan,
                 ),
         maxCostUsd: options.maxCostUsd,
@@ -3773,7 +3792,8 @@ export class CodexSecurity {
             : Date.parse(timeBudgetStartedAt),
         );
         timeBudgetStartedAt = timing.startedAt;
-        prompt += `\n\n${renderScanTimeBudgetPolicy(timePolicy, timing)}`;
+        investigationAllowance = renderScanTimeBudgetPolicy(timePolicy, timing);
+        prompt += `\n\n${investigationAllowance}`;
       }
       tracker.beginParentTurn(resumeThreadId !== undefined);
       const events = directDeepScan
@@ -3870,15 +3890,19 @@ export class CodexSecurity {
               prompt: options.validationPrompt,
               severityRubric,
               falsePositives: falsePositiveExamples,
+              discovery: inputs.discovery,
+              investigationAllowance,
+              excludePaths: inputs.excludePaths,
+              userContext: options.scanPrompt,
               signal,
-              run: async (validationPrompt, outputSchema) => {
-                // This turn follows the primary scan's reporting phase.
+              run: async (validationPrompt, outputSchema, stage) => {
+                // Start each investigation and the final validation in a fresh context.
                 scanProgressTracker?.stop();
-                latestPhase = "validation";
-                customValidation.status = "running";
+                latestPhase = stage ? "discovery" : "validation";
+                if (!stage) customValidation.status = "running";
                 if (scopeFileCount !== null)
                   reportProgress({
-                    phase: "validation",
+                    phase: latestPhase,
                     filesCompleted: reviewedFileCount,
                     filesTotal: scopeFileCount,
                   });
@@ -3901,7 +3925,7 @@ export class CodexSecurity {
                       event.type === "thread.started" &&
                       typeof event["thread_id"] === "string"
                     )
-                      validationThreadId = event["thread_id"];
+                      reviewThreadIds.add(event["thread_id"]);
                   },
                   onReconnect: (message, attempts) =>
                     notifyObserver(options, "onReconnect")(
@@ -3913,16 +3937,16 @@ export class CodexSecurity {
                 if (turn.status !== "completed")
                   throw new IncompleteScanError(
                     turn.lastStreamError ??
-                      "The custom validation turn did not complete.",
+                      `The ${stage ?? "custom validation"} turn did not complete.`,
                   );
-                budgetAbortController.abort();
+                if (!stage) budgetAbortController.abort();
                 if (turn.threadId === null && maxCostUsd !== undefined) {
                   runPostScan = null;
                   throw new CodexSecurityError(
                     "Could not verify the cost of the custom validation turn.",
                   );
                 }
-                validationThreadId = turn.threadId ?? undefined;
+                if (turn.threadId !== null) reviewThreadIds.add(turn.threadId);
                 tracker.recordUsage(turn.usage, turn.threadId);
                 await tracker.refresh().catch(reportTrackingError);
                 checkOpen();
@@ -4286,8 +4310,7 @@ export class CodexSecurity {
         snapshot &&
         verifiedCost &&
         verifiedCost.estimatedUsd > failure.maxCostUsd &&
-        (customValidation.status !== "running" ||
-          validationThreadId !== undefined) &&
+        (customValidation.status !== "running" || reviewThreadIds.size > 0) &&
         budgetRecovery !== null &&
         budgetRecovery.threadId !== null &&
         activeScan !== null &&
@@ -5907,6 +5930,28 @@ export class CodexSecurity {
     throwIfAborted(signal);
     const mode = options.mode ?? DEFAULT_SCAN_MODE;
     validateMode(normalized, mode);
+    let discovery: DiscoveryPlan | undefined;
+    if (options.dependencyDiscovery !== undefined) {
+      if (
+        mode !== "standard" ||
+        options.mock ||
+        options.resumeScanId !== undefined ||
+        (normalized.kind !== "paths" && normalized.kind !== "repository") ||
+        this.#dependencies.hostedScan
+      )
+        throw new ConfigurationError(
+          "Dependency discovery requires a new local Standard repository or path scan.",
+        );
+      const { buildDependencyPackets } =
+        await import("./dependency-discovery.js");
+      discovery = {
+        dependencies: await buildDependencyPackets(
+          options.dependencyDiscovery,
+          repo,
+          signal,
+        ),
+      };
+    }
     const prompts = await resolveScanPrompts(options, repo);
     if (prompts.validationPrompt !== undefined) {
       if (
@@ -5952,6 +5997,7 @@ export class CodexSecurity {
       protectedRoot,
       protectedRoots,
       stateDirectory,
+      discovery,
       prompts,
       ...(mode === "deep"
         ? {

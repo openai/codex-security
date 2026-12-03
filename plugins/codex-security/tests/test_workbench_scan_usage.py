@@ -1958,6 +1958,7 @@ def test_budget_usage_includes_final_receipts_and_validation_after_completion(
         {
             "scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(after, 8, 2)]),
             "validation": _rollout(tmp_path, "validation", [_token_event(after, 40, 10)]),
+            "discovery": _rollout(tmp_path, "discovery", [_token_event(after, 12, 3)]),
             "validation-child": (
                 tmp_path / "missing.jsonl"
                 if missing_child
@@ -1972,11 +1973,17 @@ def test_budget_usage_includes_final_receipts_and_validation_after_completion(
         [("validation", "validation-child")],
     )
     usage = fixture.command(
-        "read-scan-usage", "--thread-id", "scan-parent", "--validation-thread-id", "validation"
+        "read-scan-usage",
+        "--thread-id",
+        "scan-parent",
+        "--validation-thread-id",
+        "discovery",
+        "--validation-thread-id",
+        "validation",
     )
     assert usage["coverage"] == ("partial" if missing_child else "complete")
-    assert usage["totalTokens"] == (60 if missing_child else 85)
-    assert usage["byRole"]["parent"]["threadCount"] == 2
+    assert usage["totalTokens"] == (75 if missing_child else 100)
+    assert usage["byRole"]["parent"]["threadCount"] == 3
     assert fixture.command("get-scan")["scan"]["usage"] == stored
 
 

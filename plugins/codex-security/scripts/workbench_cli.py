@@ -214,7 +214,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     add_command("rename-scan", "--scan-id", "--name")
 
     read_scan_usage = add_command("read-scan-usage", "--scan-id", "--thread-id")
-    read_scan_usage.add_argument("--validation-thread-id")
+    read_scan_usage.add_argument("--validation-thread-id", action="append", default=[])
 
     add_command("get-scan-feedback", "--scan-id")
 
