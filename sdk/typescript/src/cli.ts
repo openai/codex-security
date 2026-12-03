@@ -236,6 +236,7 @@ import {
   modelProviderConfigOverride,
   resolveCommandAuthConfig,
   resolveCodexProfile,
+  selectedScanProfile,
   mergedCodexConfig,
   readCodexAuthConfig,
   readCodexFileProfile,
