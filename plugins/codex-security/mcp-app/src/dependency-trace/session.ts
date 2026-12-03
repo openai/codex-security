@@ -17,6 +17,14 @@ import {
 import { createDependencyTracer } from "./trace.js";
 import type { TraceObservation } from "./types.ts";
 
+// Replay only graph inputs. Traces and catalog lookups must never run again
+// just to reopen the graph in another process.
+type GraphChange =
+  | { trace: Parameters<EvidenceGraph["addTrace"]>; files?: string[] }
+  | { paths: string[]; project?: string }
+  | { answer: ServiceResolution }
+  | { observations: Parameters<EvidenceGraph["recordObservations"]> };
+
 export const dependencyGraphTools = {
   trace_codex_security_code: {
     description:
@@ -53,10 +61,15 @@ export async function createDependencyGraphSession(
     fullTraceReply = false,
     excludedSourcePaths,
     productionDiscovery = false,
+    journal,
   }: {
     fullTraceReply?: boolean;
     excludedSourcePaths?: readonly string[];
     productionDiscovery?: boolean;
+    journal?: <T>(
+      apply: (entry: GraphChange) => T,
+      next?: GraphChange,
+    ) => T | undefined;
   } = {},
 ) {
   const root = await canonicalDirectory(checkout, "Dependency trace checkout");
@@ -73,6 +86,21 @@ export async function createDependencyGraphSession(
     sourceScope ? localProvider(root, sourceScope) : undefined,
   );
   const graph = new EvidenceGraph();
+
+  function apply(entry: GraphChange) {
+    if ("trace" in entry) {
+      for (const file of entry.files ?? []) sourceScope?.includeExactFile(file);
+      graph.addTrace(...entry.trace);
+    } else if ("paths" in entry) {
+      graph.requestServices(entry.paths, entry.project, true);
+    } else if ("answer" in entry) {
+      graph.requestServices([entry.answer.path], entry.answer.project, true);
+      graph.resolveServices([entry.answer]);
+    } else return graph.recordObservations(...entry.observations);
+  }
+  function update(entry: GraphChange) {
+    return journal ? journal(apply, entry) : apply(entry);
+  }
 
   function serviceResolution() {
     return {
@@ -100,6 +128,7 @@ export async function createDependencyGraphSession(
       }),
     ),
     async call(name: string, args: unknown, signal?: AbortSignal) {
+      journal?.(apply);
       switch (name) {
         case "trace_codex_security_code": {
           const request = traceInputSchema.parse(args);
@@ -113,16 +142,17 @@ export async function createDependencyGraphSession(
             { ...request, paths, files },
             signal,
           );
-          if (sourceScope && files)
-            for (const file of files) sourceScope.includeExactFile(file);
-          graph.addTrace(result, catalogConfigured && !request.source_only);
+          update({
+            trace: [result, catalogConfigured && !request.source_only],
+            files,
+          });
           const response = reply(traceResponse(result));
           return fullTraceReply ? response : boundTraceResponse(response);
         }
         case "resolve_codex_security_services": {
           const { paths, project } = catalogInput(args);
           if (paths !== undefined) {
-            if (catalogConfigured) graph.requestServices(paths, project, true);
+            if (catalogConfigured) update({ paths, project });
             return boundGraphResponse(reply(graph.query()));
           }
           return reply({
@@ -149,10 +179,9 @@ export async function createDependencyGraphSession(
         project: answer.project,
       });
       const path = paths![0]!;
-      graph.requestServices([path], project, true);
-      graph.resolveServices([
-        { ...answer, path, ...(project !== undefined && { project }) },
-      ]);
+      update({
+        answer: { ...answer, path, ...(project !== undefined && { project }) },
+      });
       return boundGraphResponse(reply(graph.query()));
     },
     // The host reads observation receipts off-model and owns graph ingestion.
@@ -163,12 +192,9 @@ export async function createDependencyGraphSession(
       recordPrefix: readonly (string | number)[] = ["observations"],
       textBlock: number | null = 0,
     ) {
-      return graph.recordObservations(
-        observations,
-        receiptId,
-        recordPrefix,
-        textBlock,
-      );
+      return update({
+        observations: [observations, receiptId, recordPrefix, textBlock],
+      })!;
     },
     close: () => tracer.close(),
   };

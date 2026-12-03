@@ -3272,8 +3272,11 @@ export async function main(
           throw error;
         }
         if (scanId === undefined) return;
+        const getScan = ["get-scan", "--scan-id", scanId];
+        if (useInteractiveHistory(format))
+          getScan.push("--include-coverage-details");
         return presentHistory(
-          await history(["get-scan", "--scan-id", scanId], async (value) => {
+          await history(getScan, async (value) => {
             const { scan, recipe, parentScanId } = value;
             await showHistoryNavigation(
               scan as ScanLogSource,
@@ -5607,7 +5610,7 @@ export async function main(
           suffix:
             "[repository] [--path PATH | --diff REF | --working-tree] [options]",
         },
-        { suffix: "--host" },
+        { suffix: "--host [--diff REF]" },
         { suffix: "import (--csv FILE | --json FILE) [options]" },
       ],
       examples: [
@@ -5641,7 +5644,7 @@ export async function main(
         .object({
           config: PROJECT_CONFIG_OPTION,
           host: optInFlag(
-            "Run one hosted Standard scan over JSON-RPC stdin/stdout; use alone.",
+            "Run a scan over JSON-RPC stdin/stdout (use alone or with --diff REF). The host supplies the diff head.",
           ),
           workflowId: optionalValue("--workflow-id").describe(
             "Reuse completed work in the named local findings workflow.",
@@ -5767,7 +5770,7 @@ export async function main(
       output: scanCommandOutputSchema,
       async run({ args, error: incurError, format, options }) {
         if (options.host)
-          throw new CodexSecurityError("Use scan --host alone.");
+          throw new CodexSecurityError("Use scan --host [--diff REF].");
         if (format === "md") {
           const error = new CodexSecurityError(
             "Markdown output is not supported for scan results.",
@@ -8509,6 +8512,7 @@ export async function main(
         : undefined;
   let protocol = false;
   let classificationRuns: number | undefined;
+  let hostedDiff: string | undefined;
   function validateCliArguments(): string | undefined {
     if (argv.includes("--incur-update-check"))
       return "Unknown flag: --incur-update-check";
@@ -8566,6 +8570,23 @@ export async function main(
               classificationRuns = reviewRunsOption.parse(Number(values.runs));
           } catch {
             return `Use --records with only --runs (an integer from 1 to 10; default: ${DEFAULT_REVIEW_RUNS}).`;
+          }
+        } else if (
+          command === "scan" &&
+          commandIndex === 0 &&
+          !literalArgs.length
+        ) {
+          try {
+            const { values } = parseArgs({
+              args: rest,
+              options: { diff: { type: "string", multiple: true } },
+            });
+            if (values.diff)
+              [hostedDiff] = z
+                .tuple([optionValue("--diff")])
+                .parse(values.diff);
+          } catch {
+            return "--host must be used alone or with --diff REF for scan.";
           }
         } else if (rest.length || literalArgs.length || commandIndex !== 0)
           return `${protocolFlag} must be used alone with ${command}.`;
@@ -8783,7 +8804,12 @@ export async function main(
                 controller.signal,
                 remediationOperation,
               )
-            : await runHostedScanProtocol(input, output, controller.signal);
+            : await runHostedScanProtocol(
+                input,
+                output,
+                controller.signal,
+                hostedDiff,
+              );
       exitCode =
         controller.signal.reason === "SIGINT"
           ? 130
@@ -11043,6 +11069,10 @@ async function executeDependencyAgent(
     typeof overrides["model_provider"] === "string"
       ? overrides["model_provider"]
       : undefined;
+  if (request.cyberAccessProgram && provider && provider !== "openai")
+    throw new ConfigurationError(
+      "Cyber access programs require the OpenAI model provider.",
+    );
   // The reviewer ignores user config, including endpoint overrides for the
   // built-in OpenAI provider. Never fall back to a different endpoint.
   if (
@@ -11182,6 +11212,12 @@ async function executeDependencyAgent(
       multi_agent: false,
       multi_agent_v2: request.coordinator === true,
       ...(request.coordinator && { multi_agent_v2_dynamic_tools: true }),
+      ...(request.cyberAccessProgram && {
+        api_key_cyber_access_programs:
+          (isJsonObject(nativeFeatures)
+            ? nativeFeatures["api_key_cyber_access_programs"]
+            : undefined) ?? true,
+      }),
     },
     ...(request.coordinator && {
       agents: {
@@ -11192,6 +11228,8 @@ async function executeDependencyAgent(
             ? agents["default_subagent_reasoning_effort"]
             : model.reasoningEffort,
       },
+    }),
+    ...((request.coordinator || (request.stackTarget && !request.readOnly)) && {
       tools: { update_plan: { enabled: true } },
     }),
   };
@@ -11202,6 +11240,9 @@ async function executeDependencyAgent(
         ? ["app-server", "--stdio"]
         : [
             "exec",
+            ...(request.cyberAccessProgram
+              ? ["--cyber-access-program", request.cyberAccessProgram]
+              : []),
             "--ignore-user-config",
             "--ephemeral",
             "--color",
@@ -11237,6 +11278,7 @@ async function executeDependencyAgent(
           resumableCoordinator: true,
           onCoordinatorAnswer: request.onCoordinatorAnswer,
           onAccessProgram: request.onAccessProgram,
+          cyberAccessProgram: request.cyberAccessProgram,
         },
       }),
       ...(request.stackTarget && { stackTarget: request.stackTarget }),

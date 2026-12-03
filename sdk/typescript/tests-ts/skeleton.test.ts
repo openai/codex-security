@@ -309,7 +309,7 @@ describe("TypeScript package skeleton", () => {
   test("runs static checks independently and keeps diagnostic uploads non-blocking", () => {
     const steps = Object.values(ci.jobs).flatMap((job) => job.steps ?? []);
     expect(ci.jobs["static-checks"]?.needs).toBe("classify-changes");
-    expect(ci.jobs["package"]?.needs).toEqual(["classify-changes", "native"]);
+    expect(ci.jobs["package"]?.needs).toBe("classify-changes");
     for (const [name, job] of [
       ["Check plugin source boundary", "package"],
       ["Typecheck", "static-checks"],
@@ -332,19 +332,6 @@ describe("TypeScript package skeleton", () => {
         "continue-on-error": true,
       });
     }
-  });
-
-  test("runs Windows native proofs with and without symbolic-link privileges", () => {
-    const { jobs } = workflow("native-windows");
-    const job = jobs["primitives"]!;
-    expect(job.env?.["CODEX_SECURITY_TEST_WINDOWS_SYMLINKS"]).toBe("required");
-    const restricted = job.steps!.find(
-      (step) => step.name === "Verify Windows proofs without symbolic links",
-    );
-    expect(restricted?.env?.["CODEX_SECURITY_TEST_WINDOWS_SYMLINKS"]).toBe(
-      "disabled",
-    );
-    expect(restricted).not.toHaveProperty("continue-on-error");
   });
 
   test("keeps machine-wide policy changes out of shared and diagnostic shards", () => {

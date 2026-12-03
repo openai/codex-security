@@ -52,6 +52,8 @@ cs exploitability check CVE-2019-10744 --format md --report-file review.md
 
 To trace a particular path, add `--sources handle --sinks defaultsDeep`. Repeat either flag for more functions. Omit a flag to discover that end of the path.
 
+If your platform already runs an agent, give it the Markdown from `cs exploitability run skill`. The agent can drive the investigation with `cs exploitability run` without starting another model.
+
 The [dependency exploitability guide](dependency-exploitability.md) covers [source and sink selection](dependency-exploitability.md#trace-an-input-to-a-vulnerable-function), captured stacks, report verdicts and hosted agent integration.
 
 ## Updating the CLI
@@ -698,14 +700,10 @@ canonical paths for shared documents and prompt files.
 
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
-Existing directories keep their permissions. Newly created directories are
-private to you by default. On Windows, the directory and its parents must be
-owned by your account, Administrators, SYSTEM, or TrustedInstaller. Choose a
-path where another user cannot replace the output directory or one of its
-parents. A parent can allow other users to read it or create sibling directories.
-For an empty write destination, grant content-writing permissions to children
-through inheritance. Other users must not have permission to set reparse data
-on the destination directory itself.
+Existing directories keep their permissions. New output directories on Windows
+inherit permissions from their parent. On Unix, new output directories are
+private to you by default.
+
 `--archive-existing` moves earlier output to a sibling directory with a unique
 suffix, such as `results.previous-ab12cd34` for an output directory named
 `results`. If adding the suffix exceeds the filesystem's filename limit on POSIX,
@@ -1448,32 +1446,10 @@ and does not migrate existing credentials or reports.
 Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 
-If Windows Application Control blocks `windows.node` while validating a scan
-output directory, look for the module's block event in Event Viewer under
-Applications and Services Logs → Microsoft → Windows → CodeIntegrity → Operational.
-[Microsoft's App Control event reference](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/operations/event-id-explanations)
-
-On Windows, credential-home checks require trusted ownership and permissions
-through every ancestor, including the volume root. Codex Security can repair
-the credential home and its descendants; it does not change ancestor ownership
-or ACLs. An error identifies the rejected ancestor and its underlying ACL
-problem. A volume root owned by `Everyone` (`S-1-1-0`) is unsupported, even when
-the credential home itself is private.
-
-Preserve existing state, then choose a private `CODEX_SECURITY_STATE_DIR` outside
-the rejected ancestor and the repository, with a full ancestor chain that passes
-the same checks. If the volume root is rejected, another directory on that
-volume cannot resolve it; use a separately provisioned volume with trusted
-ancestry. On Windows, local runtime bootstrap directories are created beside
-`codex-home` in the state directory and removed when the SDK client closes.
-They use the same trusted ancestry checks, so sandbox write permissions on
-`TEMP` do not prevent runtime preparation. `TEMP`, `TMP`, and scan output
-locations are unchanged. Do not change the system volume's owner or ACL to
-make a scan run. If no suitable
-location is available, this layout cannot provision credentials safely under
-the current checks. Sign in again if needed; a new state directory has separate
-scan history and does not migrate credentials or reports from the old state
-directory.
+On Windows, the CLI creates `codex-home` inside its state directory using
+normal filesystem permissions. The state directory controls who can access
+stored credentials. Staged plugin files inherit permissions from their
+containing directory.
 
 ### Progress and cost
 
@@ -2467,6 +2443,13 @@ codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
 
+For a completed local scan, `scans show` labels the source file inventory as
+`SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
+counts were saved. The file count is labeled `(estimated)` unless scan completion
+recorded it from the scoped inventory. `DEFERRED REVIEW` lists paths and reasons
+from verified finalized review evidence. If that evidence is unavailable, the
+command still shows the scan status and saved findings.
+
 Completion summaries include that ID and the saved results directory. Failure
 summaries include the same navigation when the current run was registered, plus
 the last observed phase when available. A failure before registration has no
@@ -3234,7 +3217,7 @@ $env.config.completions.external.completer = {|spans|
 
 ### Hosted Standard scan
 
-`codex-security scan --host` runs one versioned JSON-RPC invocation with an explicit host executor. Use it alone; it never performs local inference. See [the hosted scan protocol](hosted-scans.md) for input, filesystem, artifact, usage, and cancellation requirements.
+`cs scan --host` runs one scan over JSON-RPC with a host executor. Use `cs scan --diff origin/main --host` to review committed changes up to the host's frozen `revision`. Neither command performs local inference. See [the hosted scan protocol](hosted-scans.md) for requirements.
 
 ## Containerized bulk scans
 
