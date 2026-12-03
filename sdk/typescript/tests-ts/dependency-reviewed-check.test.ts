@@ -15,7 +15,10 @@ import {
   premiseKey,
   type PremiseRef,
 } from "../src/exploitability/analyzers/repository/review-queue";
-import { evidencePreviews } from "../src/exploitability/investigation-session";
+import {
+  dependencyAgentPrompt,
+  evidencePreviews,
+} from "../src/exploitability/investigation-session";
 import { renderDependencyReport } from "../src/exploitability/report/renderer";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text";
 import {
@@ -212,6 +215,114 @@ async function fixture(extraFiles: Record<string, string> = {}) {
     },
   };
 }
+
+test("a large coverage review keeps every approved caller and can page the original source", async () => {
+  const app =
+    'import parse from "fixture-parser";\nparse(request.body); // ' +
+    "x".repeat(360_000) +
+    " end\n";
+  await using f = await fixture({ "app.js": app });
+  const locations = ["reader", "dispatch", "indexer"];
+  let reviewed = false;
+  const batch = await runReviewedDependencyCheck(
+    {
+      directory: f.path,
+      subject: "npm:fixture-parser",
+      vulnDescription: "Parser issue",
+      signal,
+    },
+    {
+      async runAgent(req) {
+        expect(req.prompt.length).toBeLessThanOrEqual(1_048_576);
+        const { call } = await req.investigationTools!();
+        if (req.coordinator) {
+          for (const location of locations) {
+            await call("record-assessments", {
+              assessments: [
+                {
+                  id: location,
+                  expectedRevision: 0,
+                  use: { ...f.use, location },
+                },
+              ],
+            });
+            await call("query-claims", {
+              ids: ["assessment:" + location],
+              wait: true,
+            });
+          }
+          return JSON.stringify({ uses: [], limitations: [] });
+        }
+        const { claims, approvedClaims } = JSON.parse(
+          req.prompt.split("\n\n").at(-1)!,
+        );
+        if (claims[0].payload.kind === "coverage") {
+          reviewed = true;
+          expect(
+            approvedClaims
+              .map((claim: { location: string }) => claim.location)
+              .sort(),
+          ).toEqual([...locations].sort());
+          expect(approvedClaims.at(-1)).toMatchObject({
+            verdict: f.use.verdict,
+            conclusion: f.use.reason,
+            sources: [
+              { path: "app.js", startLine: 1, endLine: 2 },
+              { path: "package-lock.json", startLine: 1, endLine: 1 },
+            ],
+          });
+          const id = /read-evidence with id ([0-9a-f]{64})/u.exec(
+            req.prompt,
+          )![1];
+          const offset = 360_000;
+          const page = await call("read-evidence", {
+            id,
+            path: [
+              "approvedClaims",
+              2,
+              "payload",
+              "use",
+              "evidence",
+              0,
+              "excerpt",
+            ],
+            offset,
+          });
+          expect(page).toMatchObject({
+            text: JSON.stringify(app).slice(offset),
+            next: null,
+          });
+          expect(await call("read-evidence", { tool: "agent_input" })).toEqual({
+            receipts: [],
+            next: null,
+          });
+        }
+        return approvedReview(claims);
+      },
+    },
+  );
+  expect(reviewed, batch.reason).toBe(true);
+});
+
+test("paged coverage reviews distinguish dismissed and unresolved dispositions", () => {
+  const excerpt = "x".repeat(530_000);
+  const approvedClaims = ["dismissed", "unresolved"].map((kind) => ({
+    payload: {
+      kind: "disposition",
+      disposition: {
+        kind,
+        reason: "Reviewed the caller.",
+        evidence: [{ path: "app.js", startLine: 1, endLine: 1, excerpt }],
+      },
+    },
+  }));
+  const { prompt, packet } = dependencyAgentPrompt([], { approvedClaims });
+  expect(packet).toBeDefined();
+  expect(agentInput(prompt).approvedClaims).toMatchObject([
+    { kind: "disposition", dispositionKind: "dismissed" },
+    { kind: "disposition", dispositionKind: "unresolved" },
+  ]);
+});
 
 test("reviewed trace and service citations keep their revision through publication and rendering", async () => {
   await using f = await fixture();

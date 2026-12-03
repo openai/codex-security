@@ -189,7 +189,7 @@ export function repositoryReport(input: RepositoryFixture) {
 // The CLI fixtures have no established exploit. Both calls must see the
 // current vulnerability's own findings, including the empty repository case.
 export function synthesisAnswer(prompt: string) {
-  const original = /Original findings and coverage:\n\n([^\n]+)/u.exec(prompt);
+  const original = /Original findings and coverage:\n([^\n]+)/u.exec(prompt);
   if (!original) return;
   if (prompt.includes("\n\nProposed result:"))
     return { status: "approved", reason: "Checked the cited findings." };
