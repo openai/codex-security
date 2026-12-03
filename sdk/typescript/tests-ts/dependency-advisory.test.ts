@@ -145,6 +145,41 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
   expect(check("1.2.0", "PyPI:other")).toMatchObject({ affected: null });
 });
 
+test("GitHub single-version ranges match exact PyPI versions", async () => {
+  const ghsa = "GHSA-dddd-eeee-ffff";
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async (url) =>
+      url.startsWith("https://api.osv.dev/")
+        ? new Response(null, { status: 404 })
+        : Response.json([
+            {
+              ghsa_id: ghsa,
+              cve_id: cve,
+              identifiers: [{ type: "CVE", value: cve }],
+              html_url: `https://github.com/advisories/${ghsa}`,
+              summary: record.summary,
+              description: record.details,
+              withdrawn_at: null,
+              vulnerabilities: [
+                {
+                  package: { ecosystem: "pip", name: "sample-codec" },
+                  vulnerable_version_range: "= 1.2.0",
+                },
+              ],
+            },
+          ]),
+  );
+  const frozen = frozenDependencyAdvisorySchema.parse(advisories[0]);
+  const tool = versionTools.find((t) => t.name === "is-version-affected")!;
+  const check = (version: string) =>
+    tool.run({ package: "PyPI:sample-codec", version }, [frozen]);
+  expect(check("1.2.0")).toMatchObject({ affected: true });
+  expect(check("1.2")).toMatchObject({ affected: true });
+  expect(check("1.2.1")).toMatchObject({ affected: false });
+});
+
 test.each(["not found", "unreachable"])(
   "tries GitHub when the OSV record is %s",
   async (failure) => {
