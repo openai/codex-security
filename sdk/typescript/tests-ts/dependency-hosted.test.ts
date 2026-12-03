@@ -292,15 +292,17 @@ test("hosted assessments cite their own observations even when submitted in reve
     observations: [],
     remainingQuestions: ["Which plugin does the job load?"],
   };
-  function assess(use: typeof handler | typeof job) {
+  function assess(use: typeof handler | typeof job, indices = [0]) {
     const { id, receiptId } = observed(use.location);
     return {
       id: use.location,
       use: {
         ...use,
-        receiptSelections: [
-          { receiptId, textBlock: null, record: ["stack", "frames", 0] },
-        ],
+        receiptSelections: indices.map((index) => ({
+          receiptId,
+          textBlock: null,
+          record: ["stack", "frames", index],
+        })),
       },
       observationId: id,
     };
@@ -322,7 +324,7 @@ test("hosted assessments cite their own observations even when submitted in reve
         },
       },
     ]),
-  ).rejects.toThrow(/frame|caller/i);
+  ).rejects.toThrow(/Frame 0: .*cite app\.js:3/i);
   await submit([worker]);
   expect((await run(["next"])).assessments).toMatchObject([
     {
@@ -335,7 +337,10 @@ test("hosted assessments cite their own observations even when submitted in reve
   );
   await expect(run(["finalize"])).rejects.toThrow(/missing observations/i);
   expect((await run(init)).graph).toEqual(graph);
-  await submit([request]);
+  await expect(submit([assess(handler, [1])])).rejects.toThrow(
+    /Frame 1: .*proof\.sink\.function.*handler/i,
+  );
+  await submit([assess(handler, [1, 0])]);
   const { report } = await run(["finalize", "--json"]);
   const detail = await run(["query-graph"], {
     witness: sample.id,
