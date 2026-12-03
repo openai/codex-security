@@ -2158,7 +2158,7 @@ test("a reviewed premise retains independently selected rows of the historical m
   expect(html).not.toContain("UNRELATED-GRAPH-PROFILE-BYTES");
 });
 
-test("the reviewer finishes its current batch before reviewing queued revisions together", async () => {
+test("reviews independent submissions concurrently and uses only the corrected revision", async () => {
   await using f = await fixture();
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -2212,7 +2212,7 @@ test("the reviewer finishes its current batch before reviewing queued revisions 
           ["premise:before", 2, "approved"],
           ["premise:sibling", 1, "approved"],
         ]);
-        expect(batches).toEqual([1, 2]);
+        expect(batches).toEqual([1, 1, 1]);
 
         await call("record-claims", {
           claims: [

@@ -25,7 +25,7 @@ function premise(store: DependencyAttemptStore, id: string, previous = 0) {
   );
 }
 
-test("one review runs at a time and the next review takes all pending revisions", async () => {
+test("independent claims finish while a correction waits for its own reviewer", async () => {
   const store = new DependencyAttemptStore(":memory:");
   const first = premise(store, "first");
   const second = premise(store, "second");
@@ -60,10 +60,12 @@ test("one review runs at a time and the next review takes all pending revisions"
     queue.enqueue([second]);
     const revised = premise(store, "first", first.revision);
     queue.enqueue([revised, second]);
-    expect(batches).toEqual([[premiseKey(first)]]);
+    const result = await queue.query({ ids: [second.id], wait: true });
+    expect(result).toMatchObject([{ id: second.id, state: "approved" }]);
+    expect(batches).toEqual([[premiseKey(first)], [premiseKey(second)]]);
     gate.resolve();
     await queue.drain();
-    expect(batches[1]).toEqual([premiseKey(second), premiseKey(revised)]);
+    expect(batches.slice(2)).toEqual([[premiseKey(revised)]]);
     expect(currentApproval(store, first)).toBeUndefined();
     expect(currentApproval(store, revised)).toBeDefined();
     expect(currentApproval(store, second)).toBeDefined();
