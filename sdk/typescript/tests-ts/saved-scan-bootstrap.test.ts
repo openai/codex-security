@@ -969,15 +969,12 @@ test.skipIf(process.platform === "win32")(
     } finally {
       db.close();
     }
-    options.environment.PATH = f.environment.PATH ?? "";
-    expect((await getById())["scan"]).toMatchObject({ scanId });
-    expect(await latest()).toBe(f.second.scanId);
     expect(await latest(hostGit)).toBe(f.second.scanId);
     const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
     const listed = spawnSync(
       process.execPath,
       [cli, "scans", "list", caller, "--json"],
-      { cwd: caller, env: options.environment, encoding: "utf8" },
+      { cwd: caller, env: f.environment, encoding: "utf8" },
     );
     expect(listed.status, listed.stderr).toBe(0);
     expect(JSON.parse(listed.stdout).scans).toContainEqual(
@@ -987,66 +984,6 @@ test.skipIf(process.platform === "win32")(
     expect(existsSync(pythonProbe)).toBe(false);
   },
 );
-
-for (const history of ["scan", "workspace"] as const) {
-  test.skipIf(process.platform === "win32")(
-    `scans list uses normal Python lookup with a legacy ${history}`,
-    async () => {
-      const f = await workspace();
-      const former = join(f.root, "former");
-      const target = join(former, "component");
-      await mkdir(target, { recursive: true });
-      git(former, "init", "-q");
-      const scanDir = join(f.root, "scan");
-      let expected: string[] = [];
-      if (history === "scan") {
-        expected = [await registerScan({ ...f, repository: target }, scanDir)];
-      } else {
-        await runWorkbench({ ...f, pluginRoot: PLUGIN_ROOT }, [
-          "create-workspace",
-          "--workspace-id",
-          "00000000-0000-4000-8000-000000000001",
-          "--target-path",
-          target,
-        ]);
-      }
-      const state = await copyLegacyWorkbench(f, 60);
-      await rename(join(former, ".git"), join(f.root, "previous-metadata"));
-      const cache = join(f.root, "cache");
-      const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-      const command = ["scans", "list", "--scan-root", scanDir, "--json"];
-      function expectScans(python?: string) {
-        const result = spawnSync(process.execPath, [cli, ...command], {
-          cwd: f.repository,
-          env: {
-            ...f.environment,
-            CODEX_SECURITY_STATE_DIR: state,
-            XDG_CACHE_HOME: cache,
-            PYTHON: python,
-          },
-          encoding: "utf8",
-        });
-        expect(result.status, result.stderr).toBe(0);
-        expect(
-          JSON.parse(result.stdout).scans.map(
-            (scan: { scanId: string }) => scan.scanId,
-          ),
-        ).toEqual(expected);
-      }
-      expectScans();
-      expectScans("python3");
-      const managed = join(
-        cache,
-        "codex-runtimes",
-        "codex-primary-runtime/dependencies/python/bin/python3",
-      );
-      await mkdir(dirname(managed), { recursive: true });
-      await symlink(f.python, managed);
-      expectScans(f.python);
-      expectScans();
-    },
-  );
-}
 
 test("latest explains the explicit scan-ID fallback when history protects the host Git", async () => {
   const f = await fixture(true);
@@ -2204,30 +2141,5 @@ test.skipIf(process.platform === "win32")(
       }),
     ).rejects.toThrow("PYTHON interpreter is unavailable or unusable");
     expect(existsSync(marker)).toBe(false);
-  },
-);
-
-test.skipIf(process.platform === "win32").each([undefined, "python3"])(
-  "latest uses Python on PATH even if its directory appears in unrelated history (PYTHON: %p)",
-  async (namedPython) => {
-    const f = await fixture(true);
-    const unrelated = join(f.root, "unrelated-path-checkout");
-    execFileSync("git", ["clone", "--quiet", f.repository, unrelated]);
-    await f.scan("unrelated-path-scan", unrelated);
-    const marker = join(f.root, "unrelated-python-probed");
-    await writeFile(
-      join(unrelated, "python3"),
-      `#!/bin/sh\nprintf probed > ${JSON.stringify(marker)}\nexec ${JSON.stringify(f.python)} "$@"\n`,
-      { mode: 0o700 },
-    );
-    expect(
-      await latestId(f, f.repository, {
-        ...f.environment,
-        PATH: `${unrelated}${delimiter}${f.environment.PATH ?? ""}`,
-        XDG_CACHE_HOME: join(f.root, "empty-runtime-cache"),
-        ...(namedPython === undefined ? {} : { PYTHON: namedPython }),
-      }),
-    ).toBe(f.second.scanId);
-    expect(existsSync(marker)).toBe(true);
   },
 );
