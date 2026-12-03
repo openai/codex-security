@@ -5,6 +5,10 @@ import {
   summarizeDependencyReport,
 } from "../src/exploitability/report/text.js";
 import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+import { createDependencyBlockEvidence } from "../src/exploitability/analyzers/repository/blocked-evidence.js";
+import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
+import { dependencyLookupSearch } from "../src/exploitability/evidence-sources.js";
+import type { DependencySearch } from "../src/exploitability/reachability.js";
 import {
   variantReport,
   repositoryReport,
@@ -79,4 +83,153 @@ test("Markdown annotates a caller only when its revision matches the cited code"
   };
   expect(render(target.sha)).toContain("return decode(bytes);");
   expect(render("d".repeat(40))).not.toContain("return decode(bytes);");
+});
+
+test("the terminal summary identifies unavailable and skipped MCP sources", () => {
+  const unavailable = "sample-release-catalog";
+  const skipped = "sample-build-inventory";
+  const block = createDependencyBlockEvidence(
+    new Set([unavailable, skipped]),
+    new Map(),
+  );
+  const startupReceipt = block.startup(
+    unavailable,
+    "failed",
+    false,
+    "Synthetic connection failure",
+  )!;
+  const searchBase = {
+    scope: [],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "not_run" as const,
+  };
+  const searches: DependencySearch[] = [
+    {
+      ...searchBase,
+      source: unavailable,
+      tool: "MCP startup",
+      completeness: "unavailable",
+      details: ["The configured server could not start."],
+      evidenceReferences: [startupReceipt],
+    },
+    {
+      ...searchBase,
+      source: skipped,
+      tool: "MCP inventory",
+      completeness: "skipped",
+      details: ["No lookup from this source was recorded."],
+      evidenceReferences: [],
+    },
+  ];
+  const noEvidence =
+    "The investigation obtained no evidence from the configured MCP sources.";
+  const fixture = repositoryReport({
+    ...report([]),
+    limitations: [noEvidence],
+    claimEvidence: {
+      sources: {},
+      receipts: Object.fromEntries(block.failures),
+    },
+  });
+  const repository = fixture.vulnerabilities[0]!.analyses.find(
+    (analysis) => analysis.analyzer === "repository",
+  )!;
+  repository.coverage!.searches.push(...searches);
+
+  const prepared = prepareDependencyReport(fixture);
+  expect(prepared.sections[0]?.repo?.coverage?.searches).toEqual(searches);
+  const lines = summarizeDependencyReport(prepared).split("\n");
+  expect(lines).toContain(`  Gap: ${noEvidence}`);
+  const sourcesWithReasons = searches
+    .filter(({ source, completeness, details }) =>
+      lines.some(
+        (line) =>
+          line.includes(source) &&
+          line.includes(completeness) &&
+          details.every((reason) => line.includes(reason)),
+      ),
+    )
+    .map(({ source }) => source);
+  expect(sourcesWithReasons).toEqual([unavailable, skipped]);
+});
+
+test("the terminal summary identifies missed sources when another lookup succeeds", () => {
+  const reply = {
+    server: "sample-inventory",
+    tool: "lookup_package",
+    arguments: { package: "sample-codec" },
+    result: { structuredContent: { status: "found" } },
+  };
+  const receipt = { ...reply, sha256: dependencyRecordHash(reply) };
+  const records = new Map([[receipt.sha256, receipt]]);
+  const unavailable = "sample-release-catalog";
+  const skipped = "sample-deployment-history";
+  const block = createDependencyBlockEvidence(
+    new Set([reply.server, unavailable, skipped]),
+    records,
+  );
+  const startupReceipt = block.startup(
+    unavailable,
+    "failed",
+    false,
+    "Synthetic connection failure",
+  )!;
+  const limitation =
+    "The optional sample workspace was outside the review scope.";
+  const output = repositoryReport({
+    ...report([]),
+    limitations: [limitation],
+    claimEvidence: {
+      sources: {},
+      receipts: Object.fromEntries([...records, ...block.failures]),
+    },
+  });
+  const repo = output.vulnerabilities[0]!.analyses.find(
+    (analysis) => analysis.analyzer === "repository",
+  )!;
+  const finishedAt = "2099-02-01T01:00:00Z";
+  repo.coverage!.searches.push(
+    { ...dependencyLookupSearch(receipt), finishedAt },
+    {
+      source: unavailable,
+      tool: "MCP startup",
+      scope: [],
+      startedAt: null,
+      finishedAt,
+      result: "not_run",
+      completeness: "unavailable",
+      details: ["The configured server could not start."],
+      evidenceReferences: [startupReceipt],
+    },
+    {
+      source: skipped,
+      tool: "MCP inventory",
+      scope: [],
+      startedAt: null,
+      finishedAt,
+      result: "not_run",
+      completeness: "skipped",
+      details: ["No lookup from this source was recorded."],
+      evidenceReferences: [],
+    },
+  );
+
+  const summary = summarizeDependencyReport(prepareDependencyReport(output));
+  expect(summary).not.toContain(reply.server);
+  expect(summary).not.toContain(reply.tool);
+  expect(summary).not.toContain(
+    "The investigation obtained no evidence from the configured MCP sources.",
+  );
+  expect(summary.split("\n")).toContain(`  Gap: ${limitation}`);
+  expect(
+    summary
+      .split("\n")
+      .filter((line) =>
+        [unavailable, skipped].some((text) => line.includes(text)),
+      ),
+  ).toEqual([
+    `  Evidence source · ${unavailable} · unavailable · The configured server could not start.`,
+    `  Evidence source · ${skipped} · skipped · No lookup from this source was recorded.`,
+  ]);
 });
