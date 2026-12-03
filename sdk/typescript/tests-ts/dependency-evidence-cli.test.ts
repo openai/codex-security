@@ -287,6 +287,11 @@ async function checkReviewed(source: "inline" | "native", blue = false) {
           codex_security_surface: "cli",
           codex_security_command: "exploitability",
         });
+        const guidance = parseToml(
+          args.find((v) => v.startsWith("developer_instructions="))!,
+        )["developer_instructions"];
+        expect(guidance).toContain("Never run `git grep`");
+        expect(guidance).toContain("rg --no-config --threads 1");
         const text = (prompt ?? output?.appServer?.prompt)!;
         const synthesis = synthesisAnswer(text);
         if (synthesis) {

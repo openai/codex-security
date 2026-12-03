@@ -10,6 +10,7 @@ import type {
   DependencyCoordinatorEvents,
 } from "./exploitability/analyzers/repository/coordinator.js";
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
+import { investigationSkill } from "./exploitability/instructions.js";
 import {
   providerPreflightCommand,
   restoreProviderProfile,
@@ -11180,6 +11181,7 @@ async function executeDependencyAgent(
   const command = "exploitability";
   const settings: JsonObject = {
     ...overrides,
+    developer_instructions: investigationSkill("Search the checkout"),
     responses_api_metadata: codexSecurityRequestContext(overrides, {
       surface: "cli",
       command,
