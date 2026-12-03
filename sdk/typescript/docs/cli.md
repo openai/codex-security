@@ -1414,9 +1414,6 @@ explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
 
-Unrelated saved scans do not affect Python lookup. Use a trusted `PATH` or
-set `PYTHON` to an absolute interpreter path.
-
 ### Troubleshooting
 
 Use `--verbose` or `CODEX_SECURITY_LOG_LEVEL=debug` for lifecycle, configuration,
