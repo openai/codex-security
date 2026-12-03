@@ -5,8 +5,12 @@ import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
 import { createInvestigationWorkspace } from "../src/exploitability/investigation-workspace.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 
-test("independent workspace connections retain source work and the original graph inputs", async () => {
+const sharedWorkspace =
+  "independent workspace connections retain source work and the original graph inputs";
+test(sharedWorkspace, async () => {
+  if (runTestInSubprocess(import.meta.filename, sharedWorkspace)) return;
   await using tmp = await scopedTemporaryDirectory("investigation-workspace-");
   const repository = join(tmp.path, "repo");
   await mkdir(repository);
