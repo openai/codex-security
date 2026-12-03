@@ -248,6 +248,43 @@ test("a focused dependency review sees no original candidates and enters the sam
   ).toContain("lock.json");
 });
 
+test("a matching dependency review corroborates a semantic draft before IDs are assigned", async () => {
+  const f = await fixture();
+  const repository = await temporaryDirectory();
+  await writeFile(join(repository, "handler.ts"), "decode(frame)");
+  const {
+    findingId: _id,
+    occurrenceId: _occurrence,
+    fingerprints: _fingerprints,
+    ...source
+  } = f.findings.findings[0]!;
+  await save(join(f.scanDir, "findings.json"), {
+    ...f.findings,
+    findings: [source],
+  });
+  await runCustomValidation({
+    ...f,
+    repository,
+    discovery: { dependencies: intake },
+    async run(_prompt, _schema, stage) {
+      if (stage === "dependency") {
+        const answer = assessment(source.identity.anchor);
+        answer.finding.ruleId = source.ruleId;
+        return JSON.stringify({ assessments: [answer] });
+      }
+      return JSON.stringify(result("reportable"));
+    },
+  });
+  const { findings } = await json<FindingsDocument>(
+    join(f.scanDir, "findings.json"),
+  );
+  expect(findings).toHaveLength(1);
+  expect(findings[0]!.title).toBe(source.title);
+  expect(findings[0]!.extensions?.["discoveryEvidenceIds"]).toEqual([
+    "dependency-1",
+  ]);
+});
+
 test("supporting evidence alone cannot create an out-of-scope finding", async () => {
   const f = await fixture(0);
   await expect(

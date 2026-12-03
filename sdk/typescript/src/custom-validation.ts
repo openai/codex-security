@@ -18,6 +18,7 @@ import {
 import { IncompleteScanError, errorMessage } from "./errors.js";
 import type { CoverageDocument, FindingsDocument } from "./models.js";
 import { isRecord } from "./record.js";
+import { deriveFindingIdentity } from "./contract-values.js";
 import {
   runSupplementalDiscovery,
   type DiscoveryPlan,
@@ -33,6 +34,8 @@ import type { NormalizedTarget } from "./targets.js";
 type Finding = Pick<
   FindingsDocument["findings"][number],
   | "title"
+  | "ruleId"
+  | "identity"
   | "locations"
   | "severity"
   | "confidence"
@@ -335,6 +338,18 @@ export async function runCustomValidation(options: {
   };
   findings.forEach(checkFinding);
   const candidates = findings.map((finding, index) => {
+    // A semantic draft has anchors but receives IDs only when sealed. Use the
+    // finalizer's identity here to match independently submitted candidates.
+    if (options.discovery && finding.identity)
+      Object.assign(
+        finding,
+        deriveFindingIdentity(
+          scanId,
+          manifest.scan.target.targetId,
+          finding.ruleId,
+          finding.identity,
+        ),
+      );
     const ids = finding.extensions?.["customValidationSurfaceIds"];
     if (
       !Array.isArray(ids) ||

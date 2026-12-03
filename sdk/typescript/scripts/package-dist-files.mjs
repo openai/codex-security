@@ -143,6 +143,8 @@ const distModules = [
   "coverage-presentation",
   "custom-validation",
   "custom-validation-prompt",
+  "dependency-discovery",
+  "supplemental-discovery",
   "custom-publish",
   "scan-progress",
   "deep-scan",
