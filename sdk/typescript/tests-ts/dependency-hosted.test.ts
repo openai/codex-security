@@ -48,6 +48,14 @@ const handler = {
   remainingQuestions: ["Can an external caller reach the handler?"],
 };
 
+function selectFrames(receiptId: string, indices = [0]) {
+  return indices.map((index) => ({
+    receiptId,
+    textBlock: null,
+    record: ["stack", "frames", index],
+  }));
+}
+
 async function fixture(root: string) {
   const repo = join(root, "repo");
   await mkdir(repo);
@@ -224,9 +232,7 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   const use = {
     ...handler,
     verdict: "exploitable",
-    receiptSelections: [
-      { receiptId, textBlock: null, record: ["stack", "frames", 0] },
-    ],
+    receiptSelections: selectFrames(receiptId),
     proof: {
       ...handler.proof,
       conditions: [
@@ -320,14 +326,7 @@ test("hosted assessments cite their own observations even when submitted in reve
     const { id, receiptId } = observed(use.location);
     return {
       id: use.location,
-      use: {
-        ...use,
-        receiptSelections: indices.map((index) => ({
-          receiptId,
-          textBlock: null,
-          record: ["stack", "frames", index],
-        })),
-      },
+      use: { ...use, receiptSelections: selectFrames(receiptId, indices) },
       observationId: id,
     };
   }
@@ -395,55 +394,56 @@ test("hosted assessments cite their own observations even when submitted in reve
   expect(lookup).toHaveBeenCalledTimes(1);
 });
 
-test("hosted assessments use the advisory's PyPI names for catalog and frame matching", async () => {
-  await using dir = await scopedTemporaryDirectory("hosted-pypi-");
-  const { repo, run } = await fixture(dir.path);
-  const pypi = structuredClone(advisory);
-  pypi.affected[0]!.package.ecosystem = "PyPI";
-  using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
-    Response.json(pypi),
-  );
-  const sink = {
-    id: "decoder",
-    function: "decode",
-    package: "Sample_Codec",
-    versionScheme: "pep440",
-    affectedVersions: ["==1.0.0"],
-    preconditions: [],
-  };
-  await run(["init", cve, "--repo", repo], { sinks: [sink] });
-  await run(["record-trigger-analysis"], {
-    triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
-  });
-  const frame = {
-    name: "decode",
-    package: {
-      name: "Sample.Codec",
-      version: "1.0.0",
-      provenance: "loaded module",
-    },
-  };
-  await run(["record-observations"], {
-    format: "codex-security.stacks/v2",
-    captures: [{ stacks: [{ frames: [frame] }] }],
-  });
-  const [{ id, receiptId, sinkMatches }] = (await run(["next"])).observations;
-  expect(sinkMatches).toEqual([{ sinkId: sink.id, rawIndex: 0 }]);
-  const use = {
-    ...handler,
-    receiptSelections: [
-      { receiptId, textBlock: null, record: ["stack", "frames", 0] },
-    ],
-  };
-  await run(["record-assessments"], {
-    items: [{ id: "handler", observationId: id, use }],
-  });
-  const { report } = await run(["finalize"]);
-  expect(report.vulnerabilities[0].findings).toMatchObject([
-    { observationId: id, verdict: handler.verdict },
-  ]);
-  expect(lookup).toHaveBeenCalledTimes(1);
-});
+test.each([
+  { ecosystem: undefined, catalog: "Sample_Codec", frame: "Sample.Codec" },
+  { ecosystem: "npm", catalog: "sample-codec", frame: "sample-codec" },
+])(
+  "checks the PyPI advisory against catalog package $catalog",
+  async ({ ecosystem, catalog, frame }) => {
+    await using dir = await scopedTemporaryDirectory("hosted-pypi-");
+    const { repo, run } = await fixture(dir.path);
+    const pypi = structuredClone(advisory);
+    pypi.affected[0]!.package.ecosystem = "PyPI";
+    using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json(pypi),
+    );
+    const sink = {
+      id: "decoder",
+      function: "decode",
+      ecosystem,
+      package: catalog,
+      versionScheme: "pep440",
+      affectedVersions: ["==1.0.0"],
+      preconditions: [],
+    };
+    await run(["init", cve, "--repo", repo], { sinks: [sink] });
+    await run(["record-trigger-analysis"], {
+      triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
+    });
+    const pkg = { name: frame, version: handler.version, provenance: "stack" };
+    const frames = [{ name: sink.function, package: pkg }];
+    await run(["record-observations"], {
+      format: "codex-security.stacks/v2",
+      captures: [{ stacks: [{ frames }] }],
+    });
+    const [{ id, receiptId, sinkMatches }] = (await run(["next"])).observations;
+    expect(sinkMatches).toEqual([{ sinkId: sink.id, rawIndex: 0 }]);
+    const use = { ...handler, receiptSelections: selectFrames(receiptId) };
+    const record = run(["record-assessments"], {
+      items: [{ id: "handler", observationId: id, use }],
+    });
+    if (ecosystem === "npm") {
+      await expect(record).rejects.toThrow(/expected ecosystem npm, got PyPI/i);
+      return;
+    }
+    await record;
+    const { report } = await run(["finalize"]);
+    expect(report.vulnerabilities[0].findings).toMatchObject([
+      { observationId: id, verdict: handler.verdict },
+    ]);
+    expect(lookup).toHaveBeenCalledTimes(1);
+  },
+);
 
 const hypothesis = [
   "npm:sample-codec",
@@ -557,16 +557,7 @@ test("draft exports stay editable and finalization seals the reviewed revision",
   await run(["init", ...hypothesis, "--repo", repo]);
   await run(["record-observations"], document("handler"));
   const [sample] = (await run(["next"])).observations;
-  const use = {
-    ...handler,
-    receiptSelections: [
-      {
-        receiptId: sample.receiptId,
-        textBlock: null,
-        record: ["stack", "frames", 0],
-      },
-    ],
-  };
+  const use = { ...handler, receiptSelections: selectFrames(sample.receiptId) };
   const submit = (reason: string, expectedRevision: number) =>
     run(["record-assessments"], {
       items: [
