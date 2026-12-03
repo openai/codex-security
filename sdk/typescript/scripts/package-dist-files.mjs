@@ -44,6 +44,7 @@ const distModules = [
   "exploitability/analyzers/stacks/runtime-receipts",
   "exploitability/analyzers/stacks/sinks",
   "exploitability/attempt-store",
+  "exploitability/batch",
   "exploitability/caller-scope",
   "exploitability/check-output",
   "exploitability/cli",
