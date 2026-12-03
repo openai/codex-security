@@ -588,7 +588,38 @@ export function approvedCitations(report, use, read) {
     new Set(selected.receipts.keys()),
     "display every selected receipt",
   );
-  return [...selected.sources.values()].map(read);
+  const citations = [...selected.sources.values()].map(read);
+  // A reviewer can select a captured Git excerpt directly. A row selection
+  // only approves that row, never the rest of the source reply.
+  for (const ref of selected.receipts.values()) {
+    if (ref.selection) continue;
+    const receipt = report.claimEvidence.receipts[ref.receiptId];
+    if (
+      receipt.server !== "dependency_investigation" ||
+      receipt.tool !== "read-source"
+    )
+      continue;
+    const source = receipt.result.structuredContent;
+    if (source?.request?.kind !== "git") continue;
+    const { sourceId, startLine, endLine } = source;
+    assert.deepEqual(
+      receipt.arguments,
+      { sourceId, startLine, endLine },
+      "captured source request",
+    );
+    citations.push(
+      read({
+        path: source.request.path,
+        commit: source.request.commit,
+        blob: source.git.blob,
+        contentSha256: source.sha256,
+        startLine,
+        endLine,
+        text: source.text.replaceAll("\r\n", "\n").replace(/\n$/u, ""),
+      }),
+    );
+  }
+  return citations;
 }
 
 // Compare report citations with replies recorded by the independent MCP process.

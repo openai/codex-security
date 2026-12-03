@@ -27,6 +27,7 @@ import {
   approvedCitations,
   gradeEvidenceSource,
   gradeMixed as gradeMixedReport,
+  sourceReader,
 } from "./grade.mjs";
 
 function repositoryFixture(report, packageCheck = false) {
@@ -686,6 +687,64 @@ test("the skill and standalone adapter use the same 23 blind questions and verif
   assert.equal(missing.grade.pass, false);
   assert.equal(missing.grade.verdictCorrect, false);
   assert(missing.grade.errors.includes("Missing verified source citation"));
+});
+
+test("only a reviewer-selected Git receipt with an exact checkout excerpt counts as a citation", async () => {
+  const repo = await mkdtemp(join(root, "receipt-"));
+  const path = "workers.txt";
+  const bytes = "first\r\nsecond\r\n";
+  await writeFile(join(repo, path), bytes);
+  const commit = commitFixture(repo);
+  const read = sourceReader(repo, commit);
+  const conclusionClaim = { id: "use", revision: 1, hash: "1".repeat(64) };
+  const args = { sourceId: "a".repeat(64), startLine: 2, endLine: 2 };
+  function grade(text, selected = true) {
+    const receipt = {
+      server: "dependency_investigation",
+      tool: "read-source",
+      arguments: args,
+      result: {
+        structuredContent: {
+          ...args,
+          request: { kind: "git", path, commit },
+          git: { blob: git(repo, "rev-parse", commit + ":" + path) },
+          sha256: sha256(bytes),
+          text,
+        },
+      },
+    };
+    const receiptId = evidenceHash(receipt);
+    const ref = {
+      kind: "receipt",
+      receiptId,
+      originalPayloadSha256: evidenceHash(receipt.result),
+    };
+    const use = {
+      conclusionClaim,
+      evidence: [],
+      decidingEvidence: selected ? [ref] : [],
+    };
+    const claim = {
+      ...conclusionClaim,
+      payload: { kind: "use", use },
+      state: "approved",
+      decision: { evidenceKeys: selected ? [receiptId] : [] },
+      evidence: { sourceIds: [], receiptIds: [receiptId] },
+    };
+    return approvedCitations(
+      {
+        claims: [claim],
+        claimEvidence: { sources: {}, receipts: { [receiptId]: receipt } },
+      },
+      use,
+      read,
+    );
+  }
+  assert.deepEqual(grade("second\r\n"), [
+    { path, startLine: 2, endLine: 2, excerpt: "second", totalLines: 2 },
+  ]);
+  assert.deepEqual(grade("second\r\n", false), []);
+  assert.throws(() => grade("first\r\n"), /quoted source/);
 });
 
 test("a reviewer-selected row verifies its linked reply, origin, exact selection and displayed record", () => {
