@@ -14,13 +14,5 @@ curl --fail --location --retry 3 --output "$work/desktop.zip" \
 unzip -p "$work/desktop.zip" 'ChatGPT.app/Contents/Resources/cua_node/bin/node' > "$work/node"
 chmod +x "$work/node"
 
-CODEX_MCP_NODE_PATH="$work/node" "$work/node" \
+CODEX_MCP_NODE_PATH="$work/node" "$work/node" --no-addons \
   sdk/typescript/scripts/fixtures/package-review-items.mjs "$work/package"
-
-# The arm64 host exercises its own slice. Check the other shipped addon has
-# the same Developer ID signature before publishing the universal package.
-team=$(codesign -dv --verbose=4 "$work/node" 2>&1 | sed -n 's/^TeamIdentifier=//p')
-for arch in arm64 x64; do
-  codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$team\"" \
-    "$work/package/_bundled_plugin/mcp/native/darwin-$arch/unix.node"
-done

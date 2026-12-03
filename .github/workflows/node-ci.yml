@@ -29,8 +29,6 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
-      native-cache-group: ${{ steps.native-cache.outputs.cold-group }}
-      native-cache-week: ${{ steps.native-cache.outputs.week }}
       source-run: ${{ steps.proof.outputs.source-run }}
       edit-attempt: ${{ steps.proof.outputs.edit-attempt }}
       source-required: ${{ steps.scope.outputs.source-required }}
@@ -62,14 +60,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_CHANGED: ${{ github.event.action == 'edited' }}
         run: node .github/scripts/select-ci-checks.mjs
-
-      - name: Group protected pushes waiting for the same native cache
-        id: native-cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/actions/native-cache-key/key.sh cold-group >> "$GITHUB_OUTPUT"
 
   workflow-quality:
     needs: classify-changes
@@ -131,27 +121,15 @@ jobs:
       - name: Audit production dependencies
         run: pnpm --dir sdk/typescript run audit:prod
 
-  native:
-    if: needs.classify-changes.outputs.package-required == 'true'
-    needs: classify-changes
-    # Hits and PRs keep a unique group. Every entrant restores or rebuilds on its own commit.
-    concurrency:
-      group: native-producer-${{ github.run_attempt == 1 && needs.classify-changes.outputs.native-cache-group || github.run_id }}
-      queue: max
-    uses: ./.github/workflows/native-artifacts.yml
-    with:
-      reuse-verified: true
-      cache-week: ${{ fromJSON(github.run_attempt == 1 && needs.classify-changes.outputs.native-cache-week || '0') }}
-
   container-validate:
-    needs: [classify-changes, native, static-checks]
+    needs: [classify-changes, static-checks]
     if: needs.classify-changes.outputs.container-required == 'true'
     uses: ./.github/workflows/container-validate.yml
 
   package:
     if: needs.classify-changes.outputs.package-required == 'true'
     name: build and check package
-    needs: [classify-changes, native]
+    needs: classify-changes
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -162,8 +140,6 @@ jobs:
           persist-credentials: false
       - name: Check plugin source boundary
         run: node sdk/typescript/scripts/check-plugin-source.mjs
-      - name: Prepare native runtime
-        uses: ./.github/actions/download-native
       - *set-up-typescript-tools
       - *install-dependencies
       - name: Pack
@@ -216,7 +192,6 @@ jobs:
         shell: bash
         run: |
           tar -xzf dist/*.tgz --strip-components=1 -C sdk/typescript package/_bundled_plugin
-          cp -R sdk/typescript/_bundled_plugin/mcp/native/. plugins/codex-security/native/prebuilt
           python3 -I -m compileall -q --invalidation-mode checked-hash sdk/typescript/_bundled_plugin/scripts
       - name: Install ripgrep
         if: matrix.os == 'ubuntu-latest'
@@ -323,8 +298,7 @@ jobs:
         uses: ./.github/actions/setup-tools
         with:
           cache-dependency-path: plugins/codex-security/mcp-app/pnpm-lock.yaml
-      - name: Install dependencies
-        run: pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
+      - *install-dependencies
       - name: Install ripgrep
         run: .github/scripts/install-ripgrep.sh
       - *download-package-for-this-commit
@@ -369,9 +343,6 @@ jobs:
         run: pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
       - name: Build and test the standalone host runtime
         run: node --experimental-strip-types --test plugins/codex-security/mcp-app/scripts/test_host_build.mts
-      - name: Test concurrent native wrapper publication on Windows
-        if: runner.os == 'Windows'
-        run: node --experimental-strip-types --test plugins/codex-security/mcp-app/tests/test_build_native_wrappers.ts
 
   plugin-source:
     if: needs.classify-changes.outputs.plugin-tests-required == 'true'
@@ -466,7 +437,7 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Set up eval dependencies and host runtime
+      - name: Set up eval dependencies
         run: |
           pnpm --dir sdk/typescript install --frozen-lockfile
           pnpm --dir evals/triage-finding run setup
@@ -475,10 +446,16 @@ jobs:
         run: node --run test:deterministic
       - name: Test secret discovery eval contracts
         run: node --experimental-strip-types --test evals/secret-discovery/test_*.mts
-      - name: Build host plugin for Standard eval integration
+      - name: Build plugin for Standard eval integration
         run: |
-          node plugins/codex-security/mcp-app/scripts/build_mcp_app.mjs --output plugins/codex-security/mcp --native host
+          node plugins/codex-security/mcp-app/scripts/build_mcp_app.mjs --output plugins/codex-security/mcp
           ln -s ../../plugins/codex-security sdk/typescript/_bundled_plugin
+      - name: Test dependency reachability eval contracts
+        run: |
+          node --test evals/dependency-reachability/test-eval.mjs
+          node --experimental-strip-types --test evals/package-application-mapping/test_grade.mts
+          python3 -B -m unittest discover -s evals/dependency-reachability/upstream/fixtures/zip -p test_catalog.py
+          node evals/dependency-reachability/run.mjs contracts --cli sdk/typescript/bin/codex-security.mjs
       - name: Test Standard time-budget eval contracts
         run: node --experimental-strip-types --test evals/standard-time-budget/test_*.mts
       - name: Test workflow routing eval contracts
@@ -492,7 +469,6 @@ jobs:
         static-checks,
         action-ci,
         eval-contracts,
-        native,
         package,
         test,
         compatibility,
@@ -560,11 +536,37 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="^(testAbortKillsPreflightChild|testDiscoveryDeadlineReducesSingleBufferedFinding)$"
           tests/test_deep_scan_permission_profile_preflight.ts tests/test_deep_scan_coordinator.ts
+      - name: Test Deep Scan worker settings and executable selection on Windows
+        if: matrix.shard == 3
+        working-directory: plugins/codex-security/mcp-app
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test --test-reporter=tap
+          --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
+          tests/test_deep_scan_executor.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
         run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
+      - name: Test MCP app with long saved patch paths on Windows
+        if: matrix.shard == 4
+        working-directory: plugins/codex-security/mcp-app
+        env: *windows-shard-env
+        shell: pwsh
+        run: |
+          $ripgrep = 'ripgrep-15.2.0-x86_64-pc-windows-msvc'
+          $zip = Join-Path $env:RUNNER_TEMP "$ripgrep.zip"
+          Invoke-WebRequest "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/$ripgrep.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5') {
+            throw 'Unexpected ripgrep archive checksum'
+          }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          $env:PATH = (Join-Path $env:RUNNER_TEMP $ripgrep) + ";" + $env:PATH
+          $deepTemp = Join-Path $env:TEMP 'remediation-smoke\local-app-workspace\temporary-files'
+          New-Item -ItemType Directory -Path $deepTemp -Force | Out-Null
+          $env:TEMP = $env:TMP = $env:TMPDIR = $deepTemp
+          node --experimental-strip-types --test --test-reporter=tap tests/test_mcp_app_smoke.ts
       - name: Upload Windows test reports
         if: always()
         continue-on-error: true

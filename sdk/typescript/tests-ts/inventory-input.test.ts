@@ -29,6 +29,14 @@ const pathNameBytes =
   process.platform === "darwin" ? Buffer.from("雪") : Buffer.from([0xff]);
 afterEach(temporary.cleanup);
 
+function diffScopeArgs(base: string, mode: string) {
+  return ["--scope", ".", "--diff-base", base, "--diff-mode", mode];
+}
+
+function rankArgs(base: string, mode: string) {
+  return ["--base", base, "--mode", mode];
+}
+
 function fixture(name = "repository") {
   const root = temporary.create("codex-security-inventory-"),
     repo = join(root, name),
@@ -63,33 +71,6 @@ function fixture(name = "repository") {
       out,
       ...args,
     ];
-    const home = env["HOME"];
-    if (process.platform === "win32" && home && !home.isWellFormed()) {
-      const binding = join(
-        PLUGIN_ROOT,
-        "mcp",
-        "native",
-        `win32-${process.arch}`,
-        "windows.node",
-      );
-      const check = join(root, "raw-home-check.cjs");
-      writeFileSync(
-        check,
-        `require("node:assert/strict").equal(require(${JSON.stringify(binding)}).windowsEnvironment(Buffer.from("HOME", "utf16le"))?.toString("utf16le"), ${JSON.stringify(home)});`,
-      );
-      // The native launch preserves HOME before the helper reads its environment.
-      const script = `
-const native = require(${JSON.stringify(binding)});
-const wide = value => Buffer.from(value, "utf16le");
-const result = native.runWindowsProcess(wide(process.execPath), ["--require", ${JSON.stringify(check)}, ...process.argv.slice(1)].map(wide), undefined, [{ name: wide("HOME"), value: wide(${JSON.stringify(home)}) }]);
-if (result.error) throw Object.assign(new Error(result.message), { errno: result.error });
-process.exitCode = result.status;
-`;
-      return spawnSync(node, ["-e", script, ...arguments_], {
-        env,
-        encoding: "utf8",
-      });
-    }
     return spawnSync(node, arguments_, { env, encoding: "utf8" });
   };
   const success = (command: string, args: string[] = []) => {
@@ -112,10 +93,10 @@ process.exitCode = result.status;
       );
   const localRows = (args: string[] = []) =>
     rows("make-diff-rank-input", [
-      "--base",
-      git(repo, "hash-object", "-w", "-t", "tree", "--stdin"),
-      "--mode",
-      "local-patch",
+      ...rankArgs(
+        git(repo, "hash-object", "-w", "-t", "tree", "--stdin"),
+        "local-patch",
+      ),
       ...args,
     ]);
   const commit = () => {
@@ -210,14 +191,10 @@ cp.spawn = (command, args, options) => {
 require("node:module").syncBuiltinESMExports();
 `,
   );
-  const result = f.run(
-    "make-diff-rank-input",
-    ["--base", base, "--mode", "revisions"],
-    {
-      ...f.toolEnvironment,
-      NODE_OPTIONS: `${f.toolEnvironment["NODE_OPTIONS"] ?? ""} --require ${JSON.stringify(preload)}`,
-    },
-  );
+  const result = f.run("make-diff-rank-input", rankArgs(base, "revisions"), {
+    ...f.toolEnvironment,
+    NODE_OPTIONS: `${f.toolEnvironment["NODE_OPTIONS"] ?? ""} --require ${JSON.stringify(preload)}`,
+  });
   expect(result.status, result.stderr).toBe(0);
   const rows = readFileSync(f.out, "utf8")
     .trim()
@@ -241,76 +218,68 @@ require("node:module").syncBuiltinESMExports();
 });
 
 for (const command of ["generate-in-scope-files", "make-repo-scope-input"]) {
-  for (const rawWindowsHome of [false, true]) {
-    test.skipIf(rawWindowsHome && process.platform !== "win32")(
-      `${command} uses the selected project-local Codex ripgrep${rawWindowsHome ? " through the UTF-16 bridge" : ""}`,
-      () => {
-        const f = fixture();
-        rmSync(join(f.repo, ".git"), { recursive: true });
-        f.write(".ignore", "scope/ignored.py\n");
-        f.write("scope/visible.py");
-        f.write("scope/ignored.py");
-        const env = { ...f.toolEnvironment };
-        const pathKey =
-          Object.keys(env).find((key) => key.toUpperCase() === "PATH") ??
-          "PATH";
-        const ripgrep = Bun.which("rg", { PATH: env[pathKey] });
-        expect(ripgrep).not.toBeNull();
-        const runtime = join(
-          f.repo,
-          "node_modules",
-          "@openai",
-          `codex-${process.platform}-${process.arch}`,
-          "vendor",
-          "synthetic-target",
-        );
-        const suffix = process.platform === "win32" ? ".exe" : "";
-        const codex = join(runtime, "bin", `codex${suffix}`);
-        const tools = join(runtime, "codex-path");
-        mkdirSync(dirname(codex), { recursive: true });
-        mkdirSync(tools);
-        copyFileSync(node, codex);
-        copyFileSync(ripgrep!, join(tools, `rg${suffix}`));
-        copyFileSync(node, join(f.repo, `rg${suffix}`));
-        env[pathKey] = [f.repo, tools].join(delimiter);
-        env["CODEX_CLI_PATH"] = codex;
-        env["CODEX_SECURITY_GIT"] = "";
-        if (rawWindowsHome) env["HOME"] = `${f.root}${sep}home-\ud800`;
-        const result = f.run(
-          command,
-          command === "generate-in-scope-files"
-            ? ["--scope", "scope"]
-            : f.scopeArgs("scope"),
-          env,
-        );
-        expect(result.status, result.stderr).toBe(0);
-        const contents = readFileSync(f.out, "utf8");
-        expect(
-          command === "generate-in-scope-files"
-            ? contents.trim()
-            : JSON.parse(contents).path,
-        ).toBe("scope/visible.py");
-      },
+  test(`${command} uses the selected project-local Codex ripgrep`, () => {
+    const f = fixture();
+    rmSync(join(f.repo, ".git"), { recursive: true });
+    f.write(".ignore", "scope/ignored.py\n");
+    f.write("scope/visible.py");
+    f.write("scope/ignored.py");
+    const env = { ...f.toolEnvironment };
+    const pathKey =
+      Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+    const ripgrep = Bun.which("rg", { PATH: env[pathKey] });
+    expect(ripgrep).not.toBeNull();
+    const runtime = join(
+      f.repo,
+      "node_modules",
+      "@openai",
+      `codex-${process.platform}-${process.arch}`,
+      "vendor",
+      "synthetic-target",
     );
-  }
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    const codex = join(runtime, "bin", `codex${suffix}`);
+    const tools = join(runtime, "codex-path");
+    mkdirSync(dirname(codex), { recursive: true });
+    mkdirSync(tools);
+    copyFileSync(node, codex);
+    copyFileSync(ripgrep!, join(tools, `rg${suffix}`));
+    copyFileSync(node, join(f.repo, `rg${suffix}`));
+    env[pathKey] = [f.repo, tools].join(delimiter);
+    env["CODEX_CLI_PATH"] = codex;
+    env["CODEX_SECURITY_GIT"] = "";
+    const result = f.run(
+      command,
+      command === "generate-in-scope-files"
+        ? ["--scope", "scope"]
+        : f.scopeArgs("scope"),
+      env,
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const contents = readFileSync(f.out, "utf8");
+    expect(
+      command === "generate-in-scope-files"
+        ? contents.trim()
+        : JSON.parse(contents).path,
+    ).toBe("scope/visible.py");
+  });
 }
 
 for (const command of ["generate-in-scope-files", "make-repo-scope-input"]) {
-  for (const rawWindowsHome of [false, true]) {
-    test.skipIf(process.platform !== "win32")(
-      `${command} selects trusted ripgrep outside the repository${rawWindowsHome ? " through the UTF-16 bridge" : ""}`,
-      () => {
-        const f = fixture();
-        f.write("scope/visible.py");
-        const hostile = join(f.repo, "rg.exe");
-        copyFileSync(node, hostile);
-        const scopes = join(f.root, "scopes.json");
-        writeFileSync(scopes, '["scope"]');
-        const preload = join(f.root, "tool-launch.cjs");
-        const calls = join(f.root, "tool-launch.jsonl");
-        writeFileSync(
-          preload,
-          `
+  test.skipIf(process.platform !== "win32")(
+    `${command} selects trusted ripgrep outside the repository`,
+    () => {
+      const f = fixture();
+      f.write("scope/visible.py");
+      const hostile = join(f.repo, "rg.exe");
+      copyFileSync(node, hostile);
+      const scopes = join(f.root, "scopes.json");
+      writeFileSync(scopes, '["scope"]');
+      const preload = join(f.root, "tool-launch.cjs");
+      const calls = join(f.root, "tool-launch.jsonl");
+      writeFileSync(
+        preload,
+        `
 const cp = require("node:child_process");
 const spawn = cp.spawn;
 const record = command => {
@@ -331,60 +300,44 @@ cp.spawn = (command, args, options) => {
 };
 require("node:module").syncBuiltinESMExports();
 `,
-        );
-        const env = { ...f.toolEnvironment };
-        const pathKey =
-          Object.keys(env).find((key) => key.toUpperCase() === "PATH") ??
-          "PATH";
-        // The bridge case also checks Windows' implicit current-directory lookup.
-        if (!rawWindowsHome)
-          env[pathKey] = `${f.repo}${delimiter}${env[pathKey] ?? ""}`;
-        if (rawWindowsHome) {
-          env["HOME"] = `${f.root}${sep}home-\ud800`;
-          expect(env["HOME"].isWellFormed()).toBe(false);
-        }
-        env["CODEX_SECURITY_GIT"] = "";
-        env["NODE_OPTIONS"] =
-          `${env["NODE_OPTIONS"] ?? ""} --require ${JSON.stringify(preload)}`;
-        const result = f.run(
-          command,
-          command === "generate-in-scope-files"
-            ? ["--scope", "scope"]
-            : ["--scopes-file", scopes],
-          env,
-        );
-        expect(result.status, result.stderr).toBe(0);
-        const contents = readFileSync(f.out, "utf8");
-        expect(
-          command === "generate-in-scope-files"
-            ? contents.trim()
-            : JSON.parse(contents).path,
-        ).toBe("scope/visible.py");
-        const launched = readFileSync(calls, "utf8")
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line));
-        expect(launched.length).toBeGreaterThan(0);
-        for (const executable of launched) {
-          expect(parse(executable).root).not.toBe("");
-          expect(executable).not.toBe(hostile);
-        }
-      },
-    );
-  }
+      );
+      const env = { ...f.toolEnvironment };
+      const pathKey =
+        Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+      env[pathKey] = `${f.repo}${delimiter}${env[pathKey] ?? ""}`;
+      env["CODEX_SECURITY_GIT"] = "";
+      env["NODE_OPTIONS"] =
+        `${env["NODE_OPTIONS"] ?? ""} --require ${JSON.stringify(preload)}`;
+      const result = f.run(
+        command,
+        command === "generate-in-scope-files"
+          ? ["--scope", "scope"]
+          : ["--scopes-file", scopes],
+        env,
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const contents = readFileSync(f.out, "utf8");
+      expect(
+        command === "generate-in-scope-files"
+          ? contents.trim()
+          : JSON.parse(contents).path,
+      ).toBe("scope/visible.py");
+      const launched = readFileSync(calls, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(launched.length).toBeGreaterThan(0);
+      for (const executable of launched) {
+        expect(parse(executable).root).not.toBe("");
+        expect(executable).not.toBe(hostile);
+      }
+    },
+  );
 }
 
 for (const command of ["generate-in-scope-files", "make-repo-scope-input"]) {
-  for (const location of [
-    "relative",
-    "symlink parent",
-    "Windows bridge",
-  ] as const) {
-    test.skipIf(
-      location === "symlink parent"
-        ? process.platform === "win32"
-        : location === "Windows bridge" && process.platform !== "win32",
-    )(
+  for (const location of ["relative", "symlink parent"] as const) {
+    test.skipIf(location === "symlink parent" && process.platform === "win32")(
       `${command} resolves ${location} ripgrep PATH entries from the repository`,
       () => {
         const f = fixture();
@@ -412,10 +365,6 @@ for (const command of ["generate-in-scope-files", "make-repo-scope-input"]) {
         }
         env[pathKey] =
           location === "symlink parent" ? "../link/../tools" : "../tools";
-        if (location === "Windows bridge") {
-          env["HOME"] = `${f.root}${sep}home-\ud800`;
-          expect(env["HOME"].isWellFormed()).toBe(false);
-        }
         env["CODEX_SECURITY_GIT"] = "";
         const scopes = join(f.root, "scopes.json");
         writeFileSync(scopes, '["scope"]');
@@ -662,7 +611,8 @@ for (const command of ["generate-in-scope-files", "make-repo-scope-input"]) {
       });
       const shell = join(f.root, "operator's shell");
       mkdirSync(shell);
-      const envAlias = join(f.root, "launch-env");
+      // Multicall implementations select the utility by its executable name.
+      const envAlias = join(f.root, "env");
       symlinkSync("/usr/bin/env", envAlias);
       symlinkSync("/bin/sh", join(shell, "final-sh"));
       writeFileSync(
@@ -818,58 +768,49 @@ for (const command of ["generate-in-scope-files", "make-repo-scope-input"]) {
     "single-quoted semicolon",
     "extension precedence",
   ] as const) {
-    for (const bridge of lookup === "single-quoted semicolon"
-      ? [false]
-      : [false, true]) {
-      test.skipIf(process.platform !== "win32")(
-        `${command} retains Windows ${lookup} lookup${bridge ? " through the UTF-16 bridge" : ""}`,
-        () => {
-          const f = fixture();
-          f.write("scope/visible.py");
-          const env = { ...f.toolEnvironment };
-          const pathKey =
-            Object.keys(env).find((key) => key.toUpperCase() === "PATH") ??
-            "PATH";
-          const executable = Bun.which("rg", { PATH: env[pathKey] });
-          expect(executable).not.toBeNull();
-          const quoted = lookup !== "extension precedence";
-          const quotedName =
-            lookup === "double-quoted semicolon"
-              ? "worker's tools;version"
-              : "tools;version";
-          const tools = join(f.root, quoted ? quotedName : "tools");
-          mkdirSync(tools);
-          // Ordinary Node lookup prefers COM; the existing raw bridge prefers EXE.
-          const extension = !quoted && !bridge ? "com" : "exe";
-          copyFileSync(executable!, join(tools, `rg.${extension}`));
-          if (!quoted)
-            copyFileSync(
-              node,
-              join(tools, `rg.${extension === "com" ? "exe" : "com"}`),
-            );
-          const quote = lookup === "single-quoted semicolon" ? "'" : '"';
-          // A single-quoted absolute path can contain a quote from the host profile.
-          const entry =
-            lookup === "single-quoted semicolon"
-              ? relative(f.repo, tools)
-              : tools;
-          env[pathKey] = quoted ? `${quote}${entry}${quote}` : entry;
-          if (bridge) {
-            env["HOME"] = `${f.root}${sep}home-\ud800`;
-            expect(env["HOME"].isWellFormed()).toBe(false);
-          }
-          env["CODEX_SECURITY_GIT"] = "";
-          const result = runPathInventory(f, command, env);
-          expect(result.status, result.stderr).toBe(0);
-          const output = readFileSync(f.out, "utf8");
-          expect(
-            command === "generate-in-scope-files"
-              ? output.trim()
-              : JSON.parse(output).path,
-          ).toBe("scope/visible.py");
-        },
-      );
-    }
+    test.skipIf(process.platform !== "win32")(
+      `${command} retains Windows ${lookup} lookup`,
+      () => {
+        const f = fixture();
+        f.write("scope/visible.py");
+        const env = { ...f.toolEnvironment };
+        const pathKey =
+          Object.keys(env).find((key) => key.toUpperCase() === "PATH") ??
+          "PATH";
+        const executable = Bun.which("rg", { PATH: env[pathKey] });
+        expect(executable).not.toBeNull();
+        const quoted = lookup !== "extension precedence";
+        const quotedName =
+          lookup === "double-quoted semicolon"
+            ? "worker's tools;version"
+            : "tools;version";
+        const tools = join(f.root, quoted ? quotedName : "tools");
+        mkdirSync(tools);
+        const extension = !quoted ? "com" : "exe";
+        copyFileSync(executable!, join(tools, `rg.${extension}`));
+        if (!quoted)
+          copyFileSync(
+            node,
+            join(tools, `rg.${extension === "com" ? "exe" : "com"}`),
+          );
+        const quote = lookup === "single-quoted semicolon" ? "'" : '"';
+        // A single-quoted absolute path can contain a quote from the host profile.
+        const entry =
+          lookup === "single-quoted semicolon"
+            ? relative(f.repo, tools)
+            : tools;
+        env[pathKey] = quoted ? `${quote}${entry}${quote}` : entry;
+        env["CODEX_SECURITY_GIT"] = "";
+        const result = runPathInventory(f, command, env);
+        expect(result.status, result.stderr).toBe(0);
+        const output = readFileSync(f.out, "utf8");
+        expect(
+          command === "generate-in-scope-files"
+            ? output.trim()
+            : JSON.parse(output).path,
+        ).toBe("scope/visible.py");
+      },
+    );
   }
 }
 
@@ -1171,12 +1112,7 @@ for (const mode of ["revisions", "local-patch"]) {
       );
     }
     if (mode === "revisions") f.commit();
-    const rows = f.rows("make-diff-rank-input", [
-      "--base",
-      base,
-      "--mode",
-      mode,
-    ]);
+    const rows = f.rows("make-diff-rank-input", rankArgs(base, mode));
     expect(rows.map(({ path, preview }) => [path, preview])).toEqual(
       ["text-utf16be", "text-utf16le", "text-utf8"].map((path) => [
         path,
@@ -1253,7 +1189,7 @@ for (const mode of ["revisions", "local-patch"]) {
       f.commit();
       f.write("changed.py", "worktree must not leak\n");
     }
-    const args = ["--base", base, "--mode", mode];
+    const args = rankArgs(base, mode);
     const rows = f.rows("make-diff-rank-input", args);
     expect(rows.find((row) => row.path === "changed.py")?.preview).toBe("new");
     expect(rows.find((row) => row.path === "deleted.py")?.preview).toBe("");
@@ -1265,14 +1201,7 @@ for (const mode of ["revisions", "local-patch"]) {
       "unstaged.py",
     ]);
     expect(
-      f.success("generate-in-scope-files", [
-        "--scope",
-        ".",
-        "--diff-base",
-        base,
-        "--diff-mode",
-        mode,
-      ]),
+      f.success("generate-in-scope-files", diffScopeArgs(base, mode)),
     ).toBe(rows.map((row) => row.path + "\n").join(""));
   });
 }
@@ -1305,12 +1234,7 @@ test("local diff retains the historical text when a rename destination cannot be
   symlinkSync(outside, join(f.repo, "link"), "junction");
 
   const expected = ["excluded.py", "linked.py", "live.py", "removed.py"];
-  const ranked = f.rows("make-diff-rank-input", [
-    "--base",
-    base,
-    "--mode",
-    "local-patch",
-  ]);
+  const ranked = f.rows("make-diff-rank-input", rankArgs(base, "local-patch"));
   expect(ranked.map(({ path }) => path)).toEqual(expected);
   expect(ranked.map(({ preview }) => preview)).toEqual([
     "",
@@ -1319,14 +1243,7 @@ test("local diff retains the historical text when a rename destination cannot be
     "",
   ]);
   expect(
-    f.success("generate-in-scope-files", [
-      "--scope",
-      ".",
-      "--diff-base",
-      base,
-      "--diff-mode",
-      "local-patch",
-    ]),
+    f.success("generate-in-scope-files", diffScopeArgs(base, "local-patch")),
   ).toBe(expected.join("\n") + "\n");
 });
 
@@ -1349,21 +1266,9 @@ for (const [mode, undoStagedChange] of [
       symlinkSync("routes.py", changed, "file");
     } else if (mode === "revisions") f.commit();
     const inventory = f
-      .success("generate-in-scope-files", [
-        "--scope",
-        ".",
-        "--diff-base",
-        base,
-        "--diff-mode",
-        mode,
-      ])
+      .success("generate-in-scope-files", diffScopeArgs(base, mode))
       .split("\n");
-    const ranked = f.rows("make-diff-rank-input", [
-      "--base",
-      base,
-      "--mode",
-      mode,
-    ]);
+    const ranked = f.rows("make-diff-rank-input", rankArgs(base, mode));
     expect(inventory.includes("changed.py")).toBe(!undoStagedChange);
     expect(ranked.some(({ path }) => path === "changed.py")).toBe(
       !undoStagedChange,
@@ -1407,20 +1312,13 @@ for (const mode of ["revisions", "local-patch"] as const) {
           : ["visible.py"];
       expect(
         f
-          .success("generate-in-scope-files", [
-            "--scope",
-            ".",
-            "--diff-base",
-            base,
-            "--diff-mode",
-            mode,
-          ])
+          .success("generate-in-scope-files", diffScopeArgs(base, mode))
           .trim()
           .split("\n"),
       ).toEqual(expected);
       expect(
         f
-          .rows("make-diff-rank-input", ["--base", base, "--mode", mode])
+          .rows("make-diff-rank-input", rankArgs(base, mode))
           .map(({ path }) => path),
       ).toEqual(expected);
     });
@@ -1455,24 +1353,15 @@ for (const location of ["outside", "repository-extra", "inside"]) {
 
       const retained = location === "inside" && !binary;
       expect(
-        f.success("generate-in-scope-files", [
-          "--scope",
-          ".",
-          "--diff-base",
-          base,
-          "--diff-mode",
-          "local-patch",
-        ]),
+        f.success(
+          "generate-in-scope-files",
+          diffScopeArgs(base, "local-patch"),
+        ),
       ).toBe(
         `safe.py\nsrc/nested/changed.py\n${retained ? "src/nested/source.py\n" : ""}`,
       );
       expect(
-        f.rows("make-diff-rank-input", [
-          "--base",
-          base,
-          "--mode",
-          "local-patch",
-        ]),
+        f.rows("make-diff-rank-input", rankArgs(base, "local-patch")),
       ).toEqual([
         { path: "safe.py", area: "diff", preview: "after" },
         { path: "src/nested/changed.py", area: "diff", preview: "" },
@@ -1525,7 +1414,7 @@ require("node:module").syncBuiltinESMExports();
     );
     const result = f.run(
       "generate-in-scope-files",
-      ["--scope", ".", "--diff-base", base, "--diff-mode", "local-patch"],
+      diffScopeArgs(base, "local-patch"),
       {
         ...f.toolEnvironment,
         NODE_OPTIONS: `${f.toolEnvironment["NODE_OPTIONS"] ?? ""} --require ${JSON.stringify(preload)}`,
@@ -1552,32 +1441,11 @@ const fs = require("node:fs");
 const open = fs.openSync;
 fs.openSync = (path, ...args) => String(path).endsWith("unreadable.py") ? failure() : open(path, ...args);
 require("node:module").syncBuiltinESMExports();
-const Module = require("node:module");
-const native = Module._extensions[".node"];
-Module._extensions[".node"] = (loaded, path) => {
-  native(loaded, path);
-  if (!path.endsWith("windows.node")) return;
-  loaded.exports = new Proxy(loaded.exports, { get(exports, key) {
-    const value = Reflect.get(exports, key);
-    if (key !== "openWindowsFile") return value;
-    return (path, ...args) => {
-      const result = value(path, ...args);
-      if (path.toString("utf16le").endsWith("unreadable.py") && result.handle) {
-        return { ...result, handle: new Proxy(result.handle, { get(handle, key) {
-          if (key === "read") return failure;
-          const member = Reflect.get(handle, key);
-          return typeof member === "function" ? member.bind(handle) : member;
-        }}) };
-      }
-      return result;
-    };
-  }});
-};
 `,
   );
   const result = f.run(
     "generate-in-scope-files",
-    ["--scope", ".", "--diff-base", base, "--diff-mode", "local-patch"],
+    diffScopeArgs(base, "local-patch"),
     {
       ...f.toolEnvironment,
       NODE_OPTIONS: `${f.toolEnvironment["NODE_OPTIONS"] ?? ""} --require ${JSON.stringify(preload)}`,
@@ -1665,14 +1533,7 @@ test("failed inventory generation preserves the existing file", () => {
     ["--scope", "missing"],
     ["--scope", ".."],
     ["--scope", ".", "--diff-base", "missing-revision"],
-    [
-      "--scope",
-      ".",
-      "--diff-base",
-      "missing-revision",
-      "--diff-mode",
-      "local-patch",
-    ],
+    diffScopeArgs("missing-revision", "local-patch"),
   ]) {
     expect(f.run("generate-in-scope-files", args).status).toBe(2);
     expect(readFileSync(f.out, "utf8")).toBe("previous\n");
@@ -1742,14 +1603,10 @@ for (const mode of ["revisions", "local-patch"]) {
       const name = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x2e, 0x70, 0x79]);
       writeFileSync(Buffer.concat([Buffer.from(f.repo + "/"), name]), "text\n");
       if (mode === "revisions") f.commit();
-      const result = f.run("generate-in-scope-files", [
-        "--scope",
-        ".",
-        "--diff-base",
-        base,
-        "--diff-mode",
-        mode,
-      ]);
+      const result = f.run(
+        "generate-in-scope-files",
+        diffScopeArgs(base, mode),
+      );
       expect(result.status, result.stderr).toBe(0);
       expect(readFileSync(f.out)).toEqual(
         Buffer.concat([name, Buffer.from("\n")]),
@@ -2556,93 +2413,6 @@ test("inventory preserves scoped names beneath dotted-I repository names", () =>
   expect(rows.map((row) => row.path)).toEqual(["scope/source.py"]);
 });
 
-test.skipIf(process.platform !== "win32")(
-  "Windows Git inventories and revision previews retain indexed lone UTF-16 names",
-  () => {
-    const f = fixture();
-    f.write("base.py");
-    const base = f.commit();
-    const names = ["high-\ud800.py", "low-\udfff.py"];
-    f.write(".gitignore", "high-*\nlow-*\n");
-    git(f.repo, "add", ".gitignore");
-    try {
-      const blob = spawnSync(
-        "git",
-        ["-C", f.repo, "hash-object", "-w", "--stdin"],
-        { input: "kept\n", encoding: "utf8" },
-      );
-      expect(blob.status, blob.stderr).toBe(0);
-      const rawNames = [
-        Buffer.concat([
-          Buffer.from("high-"),
-          Buffer.from([0xed, 0xa0, 0x80]),
-          Buffer.from(".py"),
-        ]),
-        Buffer.concat([
-          Buffer.from("low-"),
-          Buffer.from([0xed, 0xbf, 0xbf]),
-          Buffer.from(".py"),
-        ]),
-      ];
-      const index = Buffer.concat(
-        rawNames.map((name) =>
-          Buffer.concat([
-            Buffer.from(`100644 ${blob.stdout.trim()}\t`),
-            name,
-            Buffer.from([0]),
-          ]),
-        ),
-      );
-      const updated = spawnSync(
-        "git",
-        ["-C", f.repo, "update-index", "-z", "--index-info"],
-        { input: index },
-      );
-      expect(updated.status, updated.stderr.toString()).toBe(0);
-      git(f.repo, "checkout-index", "--all", "--force");
-      git(f.repo, "commit", "-qm", "Indexed path fixture");
-      for (const diff of [false, true]) {
-        const inventory = f.run("generate-in-scope-files", [
-          "--scope",
-          ".",
-          ...(diff ? ["--diff-base", base] : []),
-        ]);
-        expect(inventory.status, inventory.stderr).toBe(0);
-        for (const name of rawNames)
-          expect(
-            readFileSync(f.out).includes(
-              Buffer.concat([
-                Buffer.from(diff ? "" : "./"),
-                name,
-                Buffer.from("\n"),
-              ]),
-            ),
-          ).toBe(true);
-      }
-      const scopes = join(f.root, "scopes.json");
-      writeFileSync(scopes, '["."]');
-      for (const command of ["make-repo-scope-input", "make-diff-rank-input"]) {
-        const rows = f.rows(
-          command,
-          command === "make-diff-rank-input"
-            ? ["--base", base]
-            : ["--scopes-file", scopes],
-        );
-        expect(
-          rows
-            .filter((row) => /^(high|low)-/u.test(row.path))
-            .map((row) => row.path),
-        ).toEqual(names);
-        if (command !== "make-repo-scope-input")
-          for (const name of names)
-            expect(rows.find((row) => row.path === name)?.preview).toBe("kept");
-      }
-    } finally {
-      git(f.repo, "reset", "--hard", base);
-    }
-  },
-);
-
 for (const raw of ["ordinary", "HOME", "PATH", "repository"])
   for (const tool of ["missing", "non-executable"])
     test.skipIf(process.platform === "win32")(
@@ -2959,12 +2729,7 @@ test("diff inventory accepts a base revision matching a path", () => {
   f.write("release/build.py", "build = 2\n");
   expect(
     f
-      .rows("make-diff-rank-input", [
-        "--base",
-        "release",
-        "--mode",
-        "local-patch",
-      ])
+      .rows("make-diff-rank-input", rankArgs("release", "local-patch"))
       .map((row) => row.path),
   ).toEqual(["release/build.py"]);
 });
@@ -2996,19 +2761,12 @@ test("local diffs exclude SVN metadata and revision diffs retain it", () => {
       .sort();
     expect(
       f
-        .rows("make-diff-rank-input", ["--base", base, "--mode", mode])
+        .rows("make-diff-rank-input", rankArgs(base, mode))
         .map((row) => row.path),
     ).toEqual(expected);
     expect(
       f
-        .success("generate-in-scope-files", [
-          "--scope",
-          ".",
-          "--diff-base",
-          base,
-          "--diff-mode",
-          mode,
-        ])
+        .success("generate-in-scope-files", diffScopeArgs(base, mode))
         .trim()
         .split("\n"),
     ).toEqual(expected);
