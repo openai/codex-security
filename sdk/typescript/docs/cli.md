@@ -1414,9 +1414,8 @@ explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
 
-If an older scan lacks a checkout root, `scans list` still searches `PATH`
-for Python and Git. It skips known checkouts and directories containing saved
-targets.
+Unrelated saved scans do not affect Python lookup. Use a trusted `PATH` or
+set `PYTHON` to an absolute interpreter path.
 
 ### Troubleshooting
 

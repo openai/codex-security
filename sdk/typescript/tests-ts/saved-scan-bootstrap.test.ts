@@ -138,7 +138,7 @@ test.each([
   { recorded: true, corrected: true },
   { recorded: false, corrected: true },
 ])(
-  "a rejected workspace excludes its former checkout from Python discovery: %j",
+  "a rejected workspace retains its recorded checkout roots: %j",
   async ({ recorded, corrected }) => {
     const root = await temporaryDirectory();
     const checkout = join(root, "untrusted");
@@ -184,22 +184,7 @@ test.each([
     });
     expect(boundaries?.complete).toBe(recorded);
     const roots = await savedDiscoveryRoots(boundaries, []);
-    if (recorded) expect(roots).toContain(checkout);
-
-    if (process.platform !== "win32") {
-      const marker = join(root, "probed");
-      await writePythonProbe(join(checkout, "python3"));
-      await expect(
-        resolvePluginPython({
-          configuredPath: "python3",
-          environment: { PATH: checkout, TEST_PYTHON_PROBE: marker },
-          discoveryProtectedRoots: roots,
-          allowPathLookup: boundaries?.complete,
-          managedRuntimeRoots: [],
-        }),
-      ).rejects.toThrow();
-      expect(existsSync(marker)).toBe(false);
-    }
+    expect(roots.includes(checkout)).toBe(recorded);
   },
 );
 
@@ -918,7 +903,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-  "a replacement nested checkout cannot supply Git or Python from its former parent",
+  "saved scans protect recorded checkouts and remain readable without a checkout root",
   async () => {
     const f = await fixture(true);
     const outer = join(f.root, "former-checkout");
@@ -984,11 +969,9 @@ test.skipIf(process.platform === "win32")(
     } finally {
       db.close();
     }
-    for (const configured of [undefined, "git"])
-      await expect(latest(configured)).rejects.toThrow(
-        "codex-security dedupe --scan SCAN_ID",
-      );
-    await expect(getById()).rejects.toThrow("absolute trusted interpreter");
+    options.environment.PATH = f.environment.PATH ?? "";
+    expect((await getById())["scan"]).toMatchObject({ scanId });
+    expect(await latest()).toBe(f.second.scanId);
     expect(await latest(hostGit)).toBe(f.second.scanId);
     const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
     const listed = spawnSync(
@@ -1007,7 +990,7 @@ test.skipIf(process.platform === "win32")(
 
 for (const history of ["scan", "workspace"] as const) {
   test.skipIf(process.platform === "win32")(
-    `scans list avoids ambient Python from a former unborn checkout with a legacy ${history}`,
+    `scans list uses normal Python lookup with a legacy ${history}`,
     async () => {
       const f = await workspace();
       const former = join(f.root, "former");
@@ -1029,12 +1012,6 @@ for (const history of ["scan", "workspace"] as const) {
       }
       const state = await copyLegacyWorkbench(f, 60);
       await rename(join(former, ".git"), join(f.root, "previous-metadata"));
-      const executable = join(former, "python3");
-      await writeFile(
-        executable,
-        '#!/bin/sh\nprintf probed > "$0.ran"\nexit 1\n',
-        { mode: 0o700 },
-      );
       const cache = join(f.root, "cache");
       const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
       const command = ["scans", "list", "--scan-root", scanDir, "--json"];
@@ -1046,7 +1023,6 @@ for (const history of ["scan", "workspace"] as const) {
             CODEX_SECURITY_STATE_DIR: state,
             XDG_CACHE_HOME: cache,
             PYTHON: python,
-            PATH: former + delimiter + f.environment.PATH,
           },
           encoding: "utf8",
         });
@@ -1056,7 +1032,6 @@ for (const history of ["scan", "workspace"] as const) {
             (scan: { scanId: string }) => scan.scanId,
           ),
         ).toEqual(expected);
-        expect(existsSync(executable + ".ran")).toBe(false);
       }
       expectScans();
       expectScans("python3");
@@ -2233,7 +2208,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32").each([undefined, "python3"])(
-  "latest excludes unrelated historical checkouts from Python PATH discovery (PYTHON: %p)",
+  "latest uses Python on PATH even if its directory appears in unrelated history (PYTHON: %p)",
   async (namedPython) => {
     const f = await fixture(true);
     const unrelated = join(f.root, "unrelated-path-checkout");
@@ -2253,6 +2228,6 @@ test.skipIf(process.platform === "win32").each([undefined, "python3"])(
         ...(namedPython === undefined ? {} : { PYTHON: namedPython }),
       }),
     ).toBe(f.second.scanId);
-    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(marker)).toBe(true);
   },
 );

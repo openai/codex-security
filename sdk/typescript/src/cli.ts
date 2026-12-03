@@ -49,7 +49,6 @@ import {
 import { tmpdir } from "node:os";
 import {
   basename,
-  delimiter,
   dirname,
   extname,
   isAbsolute,
@@ -351,7 +350,6 @@ import {
   logoutCredentialHome,
   executablePathForSpawn,
   environmentWithGit,
-  isPythonPathCandidate,
   expandHome,
   resolveInputPath,
   resolveParentTraversal,
@@ -441,7 +439,6 @@ import {
 } from "./targets.js";
 import {
   inspectTrustedExecutable,
-  isWithin,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
 import {
@@ -1789,48 +1786,31 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
           (await gitMarkerRoot(root, signal, "outermost")) ?? root,
       ),
     );
-    const configuredPython =
-      pythonPath ?? environmentEntry(environment, "PYTHON");
-    const listingScans = args[0] === "list-scans";
-    const boundaries =
-      !listingScans &&
-      configuredPython &&
-      isPythonPathCandidate(configuredPython)
-        ? undefined
-        : await savedCheckoutBoundaries(environment);
-    const targets = [...(boundaries?.byTarget.keys() ?? [])];
-    const savedRoots = await savedDiscoveryRoots(
-      boundaries,
-      listingScans ? [process.cwd(), ...targets] : targets,
-      signal,
-    );
-    if (listingScans && boundaries?.complete === false) {
-      // An older scan may only record a subdirectory of a checkout on PATH.
-      const path = environmentEntry(environment, "PATH") ?? "";
-      for (const dir of path.split(delimiter)) {
-        if (isAbsolute(dir) && targets.some((target) => isWithin(dir, target)))
-          savedRoots.push(dir);
-      }
-
-      // The workbench skips Git discovery when any checkout root is missing.
-      if (configuredGit === undefined) {
-        const git = await inspectTrustedExecutable(
-          "git",
-          environment,
-          savedRoots,
-        );
-        environment = environmentWithGit(environment, git);
-      }
-    }
     const python = await resolvePluginPython({
       configuredPath: pythonPath,
       environment,
       signal,
       protectedRoot: protectedRoot === undefined ? undefined : protectedRoots,
-      discoveryProtectedRoots: savedRoots,
-      allowPathLookup: listingScans || boundaries?.complete,
     });
-    if (
+    // The workbench skips Git discovery if any saved checkout root is missing.
+    const saved =
+      configuredGit === undefined
+        ? await savedCheckoutBoundaries(environment)
+        : undefined;
+    if (saved && !saved.complete) {
+      const roots = await savedDiscoveryRoots(
+        saved,
+        [
+          process.cwd(),
+          ...saved.byTarget.keys(),
+          ...protectedRoots,
+          ...gitProtectedRoots,
+        ],
+        signal,
+      );
+      const git = await inspectTrustedExecutable("git", environment, roots);
+      environment = environmentWithGit(environment, git);
+    } else if (
       checkingTarget &&
       gitProtectedRoots.length > 0 &&
       (configuredGit === undefined || isAbsolute(configuredGit))

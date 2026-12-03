@@ -118,11 +118,6 @@ export async function savedScanWorkbench(
       )
     ).flat(),
   ];
-  const discoveryProtectedRoots = await savedDiscoveryRoots(
-    checkouts,
-    [options.currentDirectory, ...targets.map((row) => row.target_path)],
-    options.signal,
-  );
   let python: string | undefined;
   const workbench: SavedScanDependencies["runWorkbench"] = async (
     args,
@@ -142,12 +137,10 @@ export async function savedScanWorkbench(
       throw new CodexSecurityError(
         "Saved scan history changed during lookup. Retry the command.",
       );
-    // Pin one interpreter; ambient discovery also excludes historical candidate paths.
+    // Reuse the selected interpreter throughout this operation.
     python ??= await resolvePluginPython({
       environment,
       protectedRoot: protectedRoots,
-      discoveryProtectedRoots,
-      allowPathLookup: checkouts.complete,
       currentDirectory: options.currentDirectory,
       signal,
     });
@@ -234,7 +227,11 @@ export async function savedScanWorkbench(
     environment,
     protectedRoots: [options.currentDirectory, ...protectedRoots],
     nodeDiscovery: {
-      protectedRoots: discoveryProtectedRoots,
+      protectedRoots: await savedDiscoveryRoots(
+        checkouts,
+        [options.currentDirectory, ...targets.map((row) => row.target_path)],
+        options.signal,
+      ),
       allowPathLookup: checkouts.complete,
     },
   });
@@ -513,8 +510,7 @@ async function latestTargets(
     );
     const configured = environmentEntry(environment, "CODEX_SECURITY_GIT");
     const inspected =
-      configured === "" ||
-      (!checkouts.complete && !isAbsolute(configured ?? ""))
+      configured === ""
         ? { executable: null, environment }
         : await inspectTrustedExecutable(
             configured ?? "git",
