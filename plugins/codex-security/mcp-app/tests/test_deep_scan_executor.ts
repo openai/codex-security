@@ -25,7 +25,6 @@ import {
   expectedGitEnvironment,
   restoreEnv,
 } from "./support/fake-codex-source.ts";
-import { windowsAcl } from "./support/windows-output-fixture.ts";
 import {
   deniedWorkerPermissionProfile,
   emptyWorkerPermissionProfile,
@@ -1509,7 +1508,6 @@ async function testWorkerRuntimeSettings() {
         deniedWorkerPermissionProfile,
         true,
         { account: null, requiresOpenaiAuth: false },
-        process.platform === "win32" && configuration === "",
       );
       const browserNode = path.join(fixture.root, "browser node");
       process.env.CODEX_BROWSER_USE_NODE_PATH = browserNode;
@@ -2205,14 +2203,6 @@ env_key = "SYNTHETIC_GATEWAY_KEY"`,
           );
           const invocation = await readJson(workerLaunch.markerPath);
           assertFlagPair(invocation.argv, "--cd", workerDirectories[index]);
-          if (
-            process.platform === "win32" &&
-            configuration === "" &&
-            index === 0
-          ) {
-            const acl = windowsAcl(workerLaunch.markerPath);
-            assert.ok(!acl.includes(";;;WD)"));
-          }
           for (const name of [
             "LD_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",

@@ -53,7 +53,8 @@ import {
 } from "./support/temporary-directories.js";
 import { parseJsonLines, readJson, writeJson } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
-import { writeSource } from "./support/shell.js";
+import { nodeCommand, writeSource } from "./support/shell.js";
+import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 
 const pythonExecutable = useTestPython();
 
@@ -741,6 +742,124 @@ test.each(["scan-manifest.json", "findings.json", "artifacts/evidence.txt"])(
   },
 );
 
+async function hostedDraftTool(
+  { scanId, runtime }: ScanExecutionRequest,
+  overrides: Record<string, string> = {},
+) {
+  const client = await startMcpClient(
+    {
+      command: nodeCommand().command,
+      args: [join(runtime.pluginRoot, "mcp", "server.mjs"), "--stdio"],
+      env: { ...process.env, ...runtime.environment, ...overrides } as Record<
+        string,
+        string
+      >,
+    },
+    "hosted-draft-test",
+  );
+  return {
+    [Symbol.asyncDispose]: client.close,
+    read(threadId: string) {
+      return client.request("tools/call", {
+        name: "read_codex_security_artifact",
+        _meta: { "openai/threadId": threadId },
+        arguments: {
+          scanId,
+          storage: "persistent",
+          path: "artifacts/evidence.txt",
+        },
+      });
+    },
+    draft(threadId?: string) {
+      return client.request("tools/call", {
+        name: "record_codex_security_scan_draft",
+        _meta: { "openai/threadId": threadId },
+        arguments: {
+          scanId,
+          findings: [],
+          reviewState: {
+            surfaces: [
+              {
+                label: "Synthetic scope fixture",
+                disposition: "no_issue_found",
+              },
+            ],
+            explicitExclusions: [],
+            deferred: [],
+          },
+        },
+      });
+    },
+  };
+}
+
+test.each([false, true])(
+  "hosted drafts bind the executor thread before it returns its session (prebound=%p)",
+  async (prebound) => {
+    const input = await fixture();
+    const owner = "executor-thread";
+    const result = await runHostedScan(input, {
+      executor: {
+        async run(request) {
+          if (prebound) {
+            const { pluginRoot, environment } = request.runtime;
+            await runWorkbench(
+              { pluginRoot, environment, python: pythonExecutable()! },
+              [
+                "set-scan-thread",
+                "--scan-id",
+                request.scanId,
+                "--thread-id",
+                owner,
+              ],
+            );
+          } else {
+            await using unrelated = await hostedDraftTool(request, {
+              CODEX_SECURITY_SCAN_ID: "other-scan",
+            });
+            expect(await unrelated.draft("other-thread")).toMatchObject({
+              isError: true,
+            });
+          }
+          await using tool = await hostedDraftTool(request);
+          if (!prebound) {
+            expect(await tool.read("reader-thread")).toMatchObject({
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: expect.stringContaining(
+                    "awaiting its owning Codex thread",
+                  ),
+                },
+              ],
+            });
+          }
+          expect(await tool.draft()).toMatchObject({ isError: true });
+          if (prebound)
+            expect(await tool.draft("other-thread")).toMatchObject({
+              isError: true,
+            });
+          const saved = await tool.draft(owner);
+          expect(saved, JSON.stringify(saved)).toMatchObject({
+            structuredContent: { status: "draft_written" },
+          });
+          expect(await tool.draft("other-thread")).toMatchObject({
+            isError: true,
+          });
+          return receipt(request);
+        },
+      },
+    });
+    expect(result.status, JSON.stringify(result)).toBe("completed");
+    expect(result.execution?.sessionId).toBe("host-session");
+    expect(result.artifacts.map(({ path }) => path)).toContain("report.md");
+    expect((await hostedHistory(input))["scans"]).toMatchObject([
+      { scanId: result.scanId, continuationThreadId: owner },
+    ]);
+  },
+);
+
 test("hosted receipts hash MCP checkpoints as written", async () => {
   const { saveScanDraftCheckpoint } = await import(
     new URL(
@@ -782,6 +901,47 @@ test("hosted receipts hash MCP checkpoints as written", async () => {
   expect(checkpoint!.sha256).toBe(hash("sha256", contents));
 });
 
+test("hosted exclusions are normalized, sealed, and checked before dispatch", async () => {
+  const input = await fixture(["service-a/generated.ts"]);
+  const executor = draftExecutor((request) => {
+    expect(request.scope.excludePaths).toEqual([
+      "missing",
+      "service-a/generated.ts",
+    ]);
+    expect(request.prompt).toContain("service-a/generated.ts");
+  });
+  const result = await runHostedScan(
+    {
+      ...input,
+      scope: {
+        paths: ["service-a"],
+        excludePaths: ["service-a/generated.ts", "missing", "./missing"],
+      },
+    },
+    { executor },
+  );
+  expect(result.status, JSON.stringify(result)).toBe("completed");
+  expect(result.scope.excludePaths).toEqual([
+    "missing",
+    "service-a/generated.ts",
+  ]);
+  const manifest = await readJson<any>(
+    join(result.outputDirectory, "scan-manifest.json"),
+  );
+  expect(manifest.scan.scope.excludePaths).toEqual(result.scope.excludePaths);
+  const rejected = noExecution();
+  await expect(
+    runHostedScan(
+      {
+        ...input,
+        scope: { paths: ["service-a"], excludePaths: ["../outside"] },
+      },
+      { executor: rejected },
+    ),
+  ).rejects.toMatchObject({ reason: "scope_syntax" });
+  expect(rejected.run).not.toHaveBeenCalled();
+});
+
 test("a changed checkout cannot produce accepted completed output", async () => {
   const input = await fixture();
   input.severityRubric = severityRubric;
@@ -802,6 +962,10 @@ test("malformed run input returns one protocol error", async () => {
 test("a frozen diff base is sufficient and cannot be narrowed or overridden", async () => {
   const params = await fixture();
   params.baseRevision = params.revision;
+  expect((await protocolError(params)).data).toEqual({
+    reason: "scope_syntax",
+  });
+  params.scope = { paths: ["."], excludePaths: ["service-a"] };
   expect((await protocolError(params)).data).toEqual({
     reason: "scope_syntax",
   });
@@ -882,6 +1046,7 @@ test.each([
 
 test.each([
   { args: ["scan", "--host", "--path", "service-a"] },
+  { args: ["scan", "--host", "--exclude-path", "generated"] },
   { args: ["scan", ".", "--host"] },
   { args: ["scan", "--host", "--diff"] },
   { args: ["scan", "--host", "--diff", "main", "--head", "other"] },
@@ -912,13 +1077,21 @@ test.each(["paths", "diff", "cancel"])(
   "CLI pipes retain reasoning effort, progress and execution receipts (%s)",
   async (scenario) => {
     const cancel = scenario === "cancel";
-    const input = await fixture();
+    const input = await fixture(
+      scenario === "paths" ? ["service-a/generated.ts"] : [],
+    );
     const baseRevision = scenario === "diff" ? input.revision : undefined;
     if (baseRevision) {
       delete input.scope;
       git(input.repository, "rm", "service-a/index.ts");
       git(input.repository, "commit", "-qm", "remove file");
       input.revision = git(input.repository, "rev-parse", "HEAD");
+    }
+    if (scenario === "paths") {
+      input.scope = {
+        paths: ["service-a"],
+        excludePaths: ["missing", "service-a/generated.ts"],
+      };
     }
     if (!cancel) {
       input.reasoningEffort = "synthetic-future-effort";
@@ -960,6 +1133,7 @@ test.each(["paths", "diff", "cancel"])(
         messages.push(message);
         if (message.method === "execution.run") {
           expect(message.params.reasoningEffort).toBe(input.reasoningEffort);
+          expect(message.params.scope).toEqual(input.scope ?? { paths: ["."] });
           expect(
             message.params.runtime.environment.CODEX_SECURITY_SURFACE,
           ).toBe("cli");
@@ -1743,6 +1917,7 @@ test("the exported contract fixture matches v2 and rejects explicit empty scope"
   expect(fixture.execution.params.severityRubric).toEqual(severityRubric);
   expect(input.scope).toEqual({
     paths: ["service-a", "service-b"],
+    excludePaths: ["service-a/generated"],
   });
   expect(
     HostedScanInputSchema.safeParse({

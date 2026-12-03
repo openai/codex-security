@@ -374,6 +374,8 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     )
     recover_scan.add_argument("--scan-id", required=True, help="ID of the stopped scan to recover.")
 
+    add_command("prepare-scan-draft", "--scan-id", "--model-thread-id")
+
     write_scan_draft = add_command("write-scan-draft", "--scan-id", "--draft-path")
     write_scan_draft.add_argument("--model-thread-id")
     write_scan_draft.add_argument("--checkpoint-path")
