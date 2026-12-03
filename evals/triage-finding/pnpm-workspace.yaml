@@ -34,6 +34,7 @@ ignoredOptionalDependencies:
   - "@aws-sdk/*"
   - "@aws/bedrock-token-generator"
   - "@azure/*"
+  - "@azure-rest/core-client"
   - "@opencode-ai/sdk"
   - natural
   - node-sql-parser
