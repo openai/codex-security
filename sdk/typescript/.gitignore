@@ -9,3 +9,5 @@
 /*.tsbuildinfo
 /schemas/dependency-stack-inputs-v2.schema.json
 /schemas/exploitability-report.schema.json
+/schemas/exploitability-batch.schema.json
+/schemas/exploitability-vulnerabilities.schema.json

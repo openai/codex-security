@@ -36,7 +36,9 @@
     "./schemas/project-config.schema.json": "./schemas/project-config.schema.json",
     "./schemas/hosted-scan-v2.fixture.json": "./schemas/hosted-scan-v2.fixture.json",
     "./schemas/dependency-stack-inputs-v2.schema.json": "./schemas/dependency-stack-inputs-v2.schema.json",
-    "./schemas/exploitability-report.schema.json": "./schemas/exploitability-report.schema.json"
+    "./schemas/exploitability-report.schema.json": "./schemas/exploitability-report.schema.json",
+    "./schemas/exploitability-batch.schema.json": "./schemas/exploitability-batch.schema.json",
+    "./schemas/exploitability-vulnerabilities.schema.json": "./schemas/exploitability-vulnerabilities.schema.json"
   },
   "bin": {
     "codex-security": "./bin/codex-security.mjs",

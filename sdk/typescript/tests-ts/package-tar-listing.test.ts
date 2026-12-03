@@ -101,6 +101,8 @@ function packageTar({
     "package/schemas/external-findings.schema.json",
     "package/schemas/dependency-stack-inputs-v2.schema.json",
     "package/schemas/exploitability-report.schema.json",
+    "package/schemas/exploitability-batch.schema.json",
+    "package/schemas/exploitability-vulnerabilities.schema.json",
     "package/LICENSE",
     ...executablePaths,
     ...packageDistFiles,

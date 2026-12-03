@@ -128,6 +128,8 @@ function validatePackagePaths(entries) {
     "package/dist/cli.js",
     "package/schemas/dependency-stack-inputs-v2.schema.json",
     "package/schemas/exploitability-report.schema.json",
+    "package/schemas/exploitability-batch.schema.json",
+    "package/schemas/exploitability-vulnerabilities.schema.json",
     "package/schemas/project-config.schema.json",
     "package/schemas/external-findings.schema.json",
     "package/_bundled_plugin/.codex-plugin/plugin.json",

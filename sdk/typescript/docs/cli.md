@@ -48,7 +48,11 @@ Use `cs exploitability check` to investigate whether a CVE or suspected vulnerab
 ```sh
 export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
 cs exploitability check CVE-2019-10744 --format md --report-file review.md
+cs exploitability check sbom.json --report-file checked.json
+cs exploitability check vulns.json --format json
 ```
+
+To [check a batch](dependency-exploitability.md#check-a-batch), pass a CycloneDX or SPDX JSON inventory or a list of vulnerabilities. Checking an inventory sends versioned package identifiers to OSV.
 
 To trace a particular path, add `--sources handle --sinks defaultsDeep`. Repeat either flag for more functions. Omit a flag to discover that end of the path.
 
