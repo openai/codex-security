@@ -136,6 +136,9 @@ changes; other workflow content comes from the latest `main`. After the release
 PR merges, this example can reference the new version before npm publication
 finishes. Wait for publication before using that pin.
 
+The updater sets the `version` in [CITATION.cff](CITATION.cff) to the same
+package version. The tagged GitHub release supplies the publication date.
+
 After updating an existing release branch and its title, the updater waits briefly
 if GitHub still shows the exact commit it just replaced. A different head or a
 newer `main` stops that review handoff; the next updater can use the current branches.
@@ -158,12 +161,11 @@ pauses updates; restore its `main` base before resuming. Both ready proposals
 and existing drafts receive updates. Existing drafts can be marked ready
 without pausing the updater. Review the current head before merging if
 `main` has advanced. The updater rechecks pause conditions before advancing
-the branch. Changes to other files on the release branch, to package
-fields other than the version, or to the standalone example beyond its CLI
-version also pause the
-updater so those edits cannot be lost. These intentional pauses return
-`action: "held"` and leave the workflow successful. Preserve or merge the
-additional changes, then rerun the updater to resume.
+the branch. The updater also pauses for edits beyond the version in a package
+file, the citation, or the standalone example, and for edits to other files
+outside the release proposal. These intentional pauses return `action: "held"`
+and leave the workflow successful. Preserve or merge the additional changes,
+then rerun the updater to resume.
 
 ### Editing the release notes
 
@@ -262,8 +264,9 @@ Generated PRs leave the disclosure attestations unchecked for maintainer review.
 ## Prepare a release
 
 1. Choose the next stable version and update `sdk/typescript/package.json`,
-   `github-action/package.json`, and both root version fields in
-   `github-action/package-lock.json`. The rolling release PR normally prepares
+   `github-action/package.json`, both root version fields in
+   `github-action/package-lock.json`, and the top-level `version` in
+   `CITATION.cff`. The rolling release PR normally prepares
    these changes. Keep the Action runtime pin on its published CLI baseline;
    release packaging updates it after npm publication.
 2. Update `.github/release-notes.md`. Its first line must be
@@ -293,11 +296,7 @@ for that exact commit:
 
 1. `node-release-cut` verifies that the version increased, checks the reviewed
    summary, and creates the exact `npm-vX.Y.Z` tag.
-2. For a new npm version, `node-release` calls
-   `sign-darwin-release.yml` on protected `main`. That workflow verifies
-   the tag points to a commit in `main`'s history and runs the native build
-   at that commit. It signs the arm64 and x64 addons selected by their
-   platform build IDs after checking their SHA-256 digests.
+2. For a new npm version, `node-release` packs the SDK and plugin from the tagged source.
    An arm64 macOS runner extracts the packed npm archive and prepares a
    diff inventory with a released desktop Node that enforces library validation.
    Three TypeScript test shards and the MCP tests also run before publication.
@@ -325,27 +324,7 @@ for that exact commit:
    distribution commit SHA. It is never marked Latest. A final status job
    reports publication, installation smoke, Action, and container results.
 
-Before the first signed release, restrict the `codesigning` GitHub environment
-to `npm-v*` tags and configure its secrets for both steps:
-
-- **Download tools.** The `AKV_CODESIGN_*` inputs in `sign-darwin-release.yml` select
-  a blob-reader identity and pin the downloads of `rcodesign` and a PKCS#11
-  provider that supports Signer Service. The identity needs read access to
-  those blobs only.
-- **Sign addons.** Authorize the tagged release workflow's GitHub OIDC
-  identity in Signer Service to read the public key and sign with the
-  Developer ID Application key for the desktop runtime's Apple Developer team.
-  For both tag pushes and manual dispatches on release tags, require the
-  tagged `node-release.yml` caller and the exact OIDC claim
-  `job_workflow_ref: openai/codex-security/.github/workflows/sign-darwin-release.yml@refs/heads/main`.
-  Land the reusable workflow on `main` before enabling this authorization.
-  Set `SIGNER_SERVICE_ENDPOINT`, `SIGNER_SERVICE_PURPOSE`, and
-  `SIGNER_SERVICE_KEY_ID` for that key. Set `SIGNING_CERTIFICATE_PEM` to the
-  matching public leaf certificate in PEM format.
-
-The first tag to use this policy must include the updated caller. If an
-unpublished tag still uses inline signing, cut a new version tag from a
-commit containing the updated caller. Recovery of an already published
+Recovery of an already published
 version uses the original npm archive.
 
 The Action tag points to a generated distribution commit whose parent is the
@@ -410,7 +389,7 @@ For new scanner releases, `node-github-release` publishes the matching Action
 before starting the Debian and Wolfi builders. The Action distribution records
 the runtime dependency lock used by both images with the verified npm tarball.
 Debian (amd64 and arm64) and Wolfi (amd64) use the tagged release recipes.
-After the native builds pass, the coordinator publishes the tested images
+After the image builds pass, the coordinator publishes the tested images
 under the release approval and verifies both public version tags.
 
 To recover a missing image, dispatch `node-github-release` on `main` with the

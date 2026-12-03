@@ -20,7 +20,6 @@ const files = execFileSync(
     ".github/release-notes.md",
     ":(glob)sdk/typescript/**/*.md",
     ":(glob)examples/custom-validation/*.md",
-    ":(glob)plugins/codex-security/native/*.md",
   ],
   {
     cwd: root,
