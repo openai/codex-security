@@ -1309,7 +1309,10 @@ if (fs.existsSync(${JSON.stringify(failure)})) {
             suite === "SAST"
               ? [
                   ...(template.derivedMetrics ?? []),
-                  { name: "valid_rate", value: "1 - execution_or_parse_error_rate" },
+                  {
+                    name: "error_percent",
+                    value: "100 * execution_or_parse_error_rate",
+                  },
                 ]
               : template.derivedMetrics,
           extensions: legacy
@@ -1380,7 +1383,7 @@ if (fs.existsSync(${JSON.stringify(failure)})) {
         const scores = JSON.parse(row?.prompts as string)[0].metrics.namedScores;
         // Neither a provider error nor the synthetic "ok" is a valid verdict.
         assert.equal(scores.execution_or_parse_error_rate, 1);
-        assert.equal(scores.valid_rate, 0);
+        assert.equal(scores.error_percent, 100);
       }
       checkAggregates(initialDatabase);
       initialDatabase.close();
