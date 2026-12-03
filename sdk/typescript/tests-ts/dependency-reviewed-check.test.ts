@@ -705,6 +705,36 @@ test("package checks freeze each advisory independently and verify exact source 
   }
 });
 
+test("a frozen inventory match reaches the reviewer without another CVE lookup", async () => {
+  await using f = await fixture();
+  const subject = "CVE-2099-0001";
+  const advisoryDetails = [
+    {
+      id: "SAMPLE-1",
+      aliases: [subject],
+      url: "https://example.invalid/advisory",
+      summary: "The parser accepts an invalid length.",
+      affected: [{ package: f.pkg, versions: ["1.0.0"] }],
+    },
+  ];
+  const checked = await runReviewedDependencyCheck(
+    { directory: f.path, subject, signal, advisoryDetails },
+    {
+      lookupCve: async () => {
+        throw new Error("Unexpected second OSV lookup");
+      },
+      runAgent: async ({ prompt }) => {
+        const { claims } = agentInput(prompt);
+        return claims ? approvedReview(claims) : proposalJson(f.use);
+      },
+    },
+  );
+  expect(checked.status, checked.reason).toBe("complete");
+  expect(
+    checked.vulnerabilities[0]!.analyses[0]!.audit?.advisoryDetails,
+  ).toEqual(advisoryDetails);
+});
+
 test("caller descriptions stay scoped and a source-only positive is blocked", async () => {
   await using f = await fixture();
   await expect(
