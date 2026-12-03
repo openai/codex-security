@@ -75,20 +75,51 @@ test("independent workspace connections retain source work and the original grap
     query = "query-graph";
   const plan = { plan: [{ step: "Check caller", status: "in_progress" }] };
   await write("update-plan", plan);
-  await write(update, {
-    sourceWork: {
-      operation: "record_search",
-      paths,
-      search: "manifests",
-      gaps: [],
-    },
-  });
+  const roster = {
+    operation: "append_roster_page",
+    id: "apps",
+    owner: "one",
+    paths,
+    search: "manifests",
+    sourceRefs: [],
+    gaps: [],
+    declaredComplete: true,
+  };
+  await write(update, { sourceWork: roster });
+  const assign = {
+    operation: "assign_partition",
+    id: "app",
+    rosterId: "apps",
+    owner: "one",
+    paths,
+  };
+  await write(update, { sourceWork: assign });
   expect(b.coverage()).toMatchObject({
     plan,
-    sourceWork: { remaining: paths },
+    sourceWork: { remainingFileCount: 1 },
   });
-  await read(update, { sourceWork: { operation: "mark_examined", paths } });
+  await expect(
+    read(update, { sourceWork: { ...assign, id: "duplicate" } }),
+  ).rejects.toThrow(/owner/);
+  await read(update, {
+    sourceWork: { operation: "record_examined", partitionId: "app", paths },
+  });
   expect(a.coverage().limitations).toEqual([]);
+  // Reading a file for one question must not close a separate search.
+  await read(update, {
+    sourceWork: { ...roster, id: "versions", search: "selected versions" },
+  });
+  await write(update, {
+    sourceWork: { ...assign, id: "pins", rosterId: "versions" },
+  });
+  expect(
+    await read(query, {
+      sourceWork: {
+        partitionId: "pins",
+        page: { view: "remaining", limit: 1 },
+      },
+    }),
+  ).toMatchObject({ source_work: { page: { items: paths } } });
   const saved = (await write(update, {
     note: {
       claim: "App declares codec",
