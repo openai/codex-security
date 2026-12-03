@@ -15,6 +15,19 @@ export const precondition =
   "A caller can send an empty array of samples to the long-lived summary service.";
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
+export function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, canonical(value[key])]),
+    );
+  }
+  return value;
+}
+
+export const evidenceHash = (value) => sha256(JSON.stringify(canonical(value)));
 export const jsonFile = (file, value) =>
   writeFile(file, JSON.stringify(value, null, 2) + "\n", { flag: "wx" });
 export function git(repo, ...args) {
@@ -224,12 +237,24 @@ async function packet(root, repo, capture, variant) {
     summary:
       "Synthetic advisory. Before 0.2.1, the sample-summary sum function throws on an empty sample list. An unhandled exception can terminate a long-lived server.",
   };
+  const detail = {
+    id: summaryCve,
+    url: advisory.url,
+    body: advisory.summary,
+    affected: [
+      {
+        package: { ecosystem: "npm", name: sink.package },
+        versions: ["0.2.0"],
+      },
+    ],
+  };
   const docs = {
     sources: { format: "codex-security.sources/v2", sources: [source] },
     sinks: {
       format: "codex-security.sinks/v2",
       cve: summaryCve,
       advisory,
+      advisoryDetails: [{ ...detail, sha256: evidenceHash(detail) }],
       sinks: [sink],
     },
     stacks: {
@@ -249,13 +274,11 @@ async function packet(root, repo, capture, variant) {
 }
 
 async function readPacket(repo, input, variant) {
-  const files = {},
-    docs = {};
-  for (const role of ["sources", "sinks", "stacks"]) {
-    const bytes = await readFile(join(input, role + ".json"));
-    files[role] = { sha256: sha256(bytes), byteLength: bytes.byteLength };
-    docs[role] = JSON.parse(bytes);
-  }
+  const docs = {};
+  for (const role of ["sources", "sinks", "stacks"])
+    docs[role] = JSON.parse(
+      await readFile(join(input, role + ".json"), "utf8"),
+    );
   assert.equal(
     docs.stacks.format,
     "codex-security.stacks/v2",
@@ -276,7 +299,6 @@ async function readPacket(repo, input, variant) {
   return {
     repo,
     input,
-    files,
     docs,
     variant,
     observation,

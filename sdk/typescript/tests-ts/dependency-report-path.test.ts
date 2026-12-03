@@ -1,10 +1,7 @@
 import { expect, test } from "bun:test";
 import { inspectPath } from "../src/exploitability/report/path.js";
 import { prepareDependencyReport } from "../src/exploitability/report/model.js";
-import {
-  stackReport,
-  stacksReport,
-} from "./support/dependency-stack-report-fixture.js";
+import { captureFixture } from "./support/dependency-stack-report-fixture.js";
 import {
   report,
   repositoryReport,
@@ -15,13 +12,12 @@ import {
 const sha = "a".repeat(40);
 const path = "src/codec.ts";
 function sample() {
-  const section = prepareDependencyReport(stacksReport(stackReport()))
-    .sections[0]!;
+  const section = prepareDependencyReport(captureFixture().output).sections[0]!;
   const finding = section.prepared!.findings.find(
-    (f) => f.kind === "stack" && f.assessment.stack,
+    (f) => f.capture?.status === "observed",
   )!;
-  if (finding.kind !== "stack") throw new Error("Expected sample");
-  const observation = finding.assessment.stack!;
+  if (finding.kind !== "use") throw new Error("Expected sample");
+  const observation = finding.capture!;
   const caller: (typeof observation.frames)[number]["frame"] = {
     name: "handle",
     sourceRevision: sha,
@@ -29,9 +25,7 @@ function sample() {
   };
   observation.frames.push({ rawIndex: 2, frame: caller });
   const frame = () =>
-    inspectPath(finding, section.stack!.target).frames.find(
-      (f) => f.rawIndex === 2,
-    )!;
+    inspectPath(finding, section.target).frames.find((f) => f.rawIndex === 2)!;
   return { finding, observation, caller, frame };
 }
 test("a different reviewed revision cannot label the captured frame as its call site", () => {
@@ -39,7 +33,7 @@ test("a different reviewed revision cannot label the captured frame as its call 
   expect(frame().role).toBe("call_site");
   finding.item.evidence[0]!.commit = "d".repeat(40);
   expect(frame().role).toBe("call");
-  expect(frame().code?.commit).toBe(sha);
+  expect(frame().code).toBeUndefined();
 });
 test("a repeated call site stays in the source review instead of labeling either captured frame", () => {
   const { finding, observation, caller } = sample();
@@ -75,12 +69,14 @@ test("exact path and line required; no basename or arbitrary suffix matches", ()
 });
 test("source excerpts from a different revision or contradicting the same line never annotate a sample", () => {
   const { frame, finding } = sample();
-  const claim = finding.assessment.claims.find((c) => c.sources.length)!;
-  const source = claim.sources[0]!;
+  const source = finding.item.evidence[0]!;
   source.commit = "d".repeat(40);
   expect(frame().code).toBeUndefined();
   source.commit = sha;
-  claim.sources.push({ ...source, text: "return other(bytes);" });
+  const other = { ...source, startLine: 2 };
+  finding.item.evidence.push(other);
+  finding.excerpts[JSON.stringify([path, sha, 2, 3])] =
+    "function handler(bytes) {\nreturn other(bytes);";
   expect(frame().code).toBeUndefined();
 });
 test("a missing or unreviewed source step is a gap, not a selectable call", () => {

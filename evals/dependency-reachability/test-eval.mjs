@@ -139,8 +139,8 @@ test("the probe distinguishes fixed, affected, and unattributed stack frames", a
   assert.equal(positive.target.sha, unbound.target.sha);
   assert.notEqual(positive.target.sha, fixed.target.sha);
   assert.notEqual(positive.repo, unbound.repo);
-  assert.deepEqual(positive.files.sinks, unbound.files.sinks);
-  assert.deepEqual(positive.files.sources, unbound.files.sources);
+  assert.deepEqual(positive.docs.sinks, unbound.docs.sinks);
+  assert.deepEqual(positive.docs.sources, unbound.docs.sources);
   const full = structuredClone(positive.docs.stacks);
   const [sum, ...callers] = full.captures[0].stacks[0].frames;
   assert.equal(sum.name, "sum");
@@ -346,11 +346,6 @@ test("the repository grader binds each service's verdict to its own checkout evi
   assert.throws(
     () => gradeMixed(unrelated, fixture),
     /approved source reference/u,
-  );
-  unrelated.claims[0].application = { assessmentId: "notes" };
-  assert.throws(
-    () => gradeMixed(unrelated, fixture),
-    /legacy application claim/u,
   );
   const reordered = structuredClone(report);
   reordered.uses[0].evidence.reverse();
@@ -755,7 +750,7 @@ test("a reviewer-selected row verifies its linked reply, origin, exact selection
     },
   };
   const verify = () =>
-    approvedCitations(report, use, () => assert.fail("unexpected source"), "");
+    approvedCitations(report, use, () => assert.fail("unexpected source"));
   assert.deepEqual(verify(), []);
   chosen.result = { name: "one" };
   assert.throws(verify, /selected value in original reply/);

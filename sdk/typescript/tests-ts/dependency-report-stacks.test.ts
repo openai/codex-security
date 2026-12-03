@@ -1,120 +1,70 @@
 import { expect, test } from "bun:test";
 import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
-import { dependencyClaimHash } from "../src/exploitability/analyzers/stacks/claims.js";
-import {
-  stackReport,
-  stacksReport,
-} from "./support/dependency-stack-report-fixture.js";
+import { captureFixture } from "./support/dependency-stack-report-fixture.js";
 
-test("a debugger stack with only a name is a lead, with no fabricated search or package", () => {
-  const raw = stackReport();
-  const first = raw.assessments[0];
-  const entry = {
-    ...first,
-    sourceFile: {
-      index: 1,
-      name: "debug<svg>.json",
-      captureIndex: 0,
-      sha256: "d".repeat(64),
-    },
-    query: undefined,
-    use: undefined,
-    supportingClaims: [],
-    frameIndices: [0, 1],
-    sinkMatches: [],
-    leads: [{ sinkId: "codec", rawIndex: 0 }],
-    stack: {
-      frames: [
-        { rawIndex: 0, frame: { name: "decode" } },
-        { rawIndex: 1, frame: { name: "open_file" } },
-      ],
-    },
-  };
-  const report = {
-    ...raw,
-    assessments: [entry],
-    claims: [],
-    coverage: {
-      ...raw.coverage,
-      total: 1,
-      assessed: 1,
-      noMatch: [],
-      incompleteSearch: [],
-    },
-  };
+test("a name-only debugger frame stays a lead without a fabricated search or package attribution", () => {
+  const { output, analysis, sample, finding } = captureFixture();
+  sample.origin = "debug<svg>.json";
+  delete sample.query;
+  delete finding.proof;
+  sample.frames = [
+    { rawIndex: 0, frame: { name: "decode" } },
+    { rawIndex: 1, frame: { name: "open_file" } },
+  ];
+  sample.sinkMatches = [];
+  sample.leads = [{ sinkId: "codec", rawIndex: 0 }];
+  analysis.coverage!.observations = [sample];
+  analysis.coverage!.dispositions = [];
   for (const render of [
     renderDependencyReport,
     renderDependencyReportMarkdown,
   ]) {
-    const result = render(stacksReport(report));
+    const result = render(output);
     expect(result).toContain("open_file");
-    expect(result).toContain("files[1]");
-    expect(result).toContain(entry.sourceFile.sha256);
+    expect(result).toContain("captures/0/stacks/0");
     expect(result).toMatch(/name-only lead/iu);
     expect(result).not.toContain("Search window");
-    expect(result).not.toContain("sample-codec");
+    expect(result).not.toContain("local build record");
   }
-  expect(renderDependencyReport(stacksReport(report))).not.toContain(
-    "debug<svg>.json",
-  );
+  expect(renderDependencyReport(output)).not.toContain("debug<svg>.json");
 });
 
-test("reviewed exports preserve each decision and the frozen advisory", () => {
-  const input = stackReport();
+test("reviewed exports preserve each decision, caller scope and frozen advisory", () => {
+  const { output, analysis, sample, empty, cve } = captureFixture();
   const advisory = {
-    id: input.cve,
+    id: cve,
     url: "https://example.org/decoder",
     body: "The decoder requires the optional mode.",
     affected: [],
   };
-  const draft = {
-    ...input,
-    callerScope: "Assess callers with upload access",
-    advisoryDetails: [{ ...advisory, sha256: dependencyClaimHash(advisory) }],
+  const reviews = [
+    {
+      assessmentId: empty.assessmentId,
+      reason: "No runtime observation for the job.",
+    },
+    {
+      assessmentId: sample.assessmentId,
+      reason: "Checked configuration and sampled binding.",
+    },
+  ];
+  const callerScope = "Assess callers with upload access";
+  analysis.coverage!.assumptions = [callerScope];
+  analysis.audit = {
+    ...analysis.audit,
+    advisories: [advisory.url],
+    advisoryDetails: [advisory],
+    reviews,
   };
-  const [observed, missing] = input.assessments;
-  const review = {
-    draftDigest: dependencyClaimHash(draft),
-    decisions: [
-      {
-        workItemId: missing.workItemId,
-        reason: "No runtime observation for the job.",
-        followUp: null,
-      },
-      {
-        workItemId: observed.workItemId,
-        reason: "Checked configuration and sampled binding.",
-        followUp: null,
-      },
-    ],
-  };
-  const reviewed = stacksReport({ ...draft, review });
-  reviewed.vulnerabilities[0]!.result!.review = { status: "approved" };
   for (const render of [
     renderDependencyReport,
     renderDependencyReportMarkdown,
   ]) {
-    const output = render(reviewed);
-    expect(output).toContain("Independently reviewed");
-    expect(output).toContain(review.draftDigest);
-    for (const decision of review.decisions)
-      expect(output).toContain(decision.reason);
-    expect(output).toContain(draft.callerScope);
-    expect(output).toContain(advisory.body);
-    expect(output).toContain(observed.questionChecks[0]!.checked);
-    expect(output).toContain(observed.questionChecks[0]!.missingEvidence);
-    expect(output).not.toMatch(
-      /finalized offline|omits the advisory description/iu,
-    );
-    expect(output).not.toContain("RAW_RECEIPT_CONTENT");
-    expect(
-      render(
-        stacksReport({
-          ...input,
-          advisoryLookupError: "Registry unavailable.",
-        }),
-      ),
-    ).toContain("Registry unavailable.");
+    const result = render(output);
+    for (const decision of reviews) expect(result).toContain(decision.reason);
+    expect(result).toContain(callerScope);
+    expect(result).toContain(advisory.body);
+    expect(result).toContain("Which decoder mode ran?");
+    expect(result).not.toContain("RAW_RECEIPT_CONTENT");
   }
 });

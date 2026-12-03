@@ -52,7 +52,7 @@ test("independent workspace connections retain source work and the original grap
   };
   function connect() {
     const store = new DependencyAttemptStore(join(tmp.path, "state.sqlite"));
-    store.bindIdentity({ repository, revision });
+    store.bindIdentity({ repo: repository, sha: revision });
     const workspace = createInvestigationWorkspace({
       store,
       repository,
