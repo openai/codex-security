@@ -4,11 +4,13 @@
   "sections": {
     "highlights": {
       "generatedHash": "33f4289fc9f0fbfe644d3575bb41058f5d092b0c7c08b05df43607ac8062f81f",
-      "humanOwned": true
+      "humanOwned": true,
+      "reset": true
     },
     "upgrades": {
       "generatedHash": "f0e089f37da057fc30882ef40dfe50f6b52abdc17018bf2d70c34afb22c66fe2",
-      "humanOwned": true
+      "humanOwned": true,
+      "reset": true
     }
   }
 }
