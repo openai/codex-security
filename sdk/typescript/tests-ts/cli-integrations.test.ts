@@ -420,6 +420,32 @@ describe("integration command dispatch", () => {
     }
   });
 
+  test.skipIf(process.platform !== "win32")(
+    "MCP registration preserves an existing relative Windows launcher with spaces",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("cli-mcp-relative-");
+      const { home, project, run } = await isolatedCli(temp.path);
+      const filename = "server with spaces.exe";
+      await writeFile(join(project, filename), "");
+      const command = `.\\${filename}`;
+      const result = await run(
+        "mcp",
+        "add",
+        "--agent=cursor",
+        `--command=${command}`,
+        "--json",
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const config = JSON.parse(
+        await readFile(join(home, ".cursor", "mcp.json"), "utf8"),
+      );
+      expect(config.mcpServers["codex-security"]).toEqual({
+        command,
+        args: [],
+      });
+    },
+  );
+
   test("project registration keeps linked configurations inside the project", async () => {
     await using temp = await scopedTemporaryDirectory("cli-project-links-");
     const { home, project, run } = await isolatedCli(temp.path);
