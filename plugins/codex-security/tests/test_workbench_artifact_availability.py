@@ -34,3 +34,21 @@ def test_get_scan_keeps_results_when_sarif_probe_is_denied(
     assert after["findings"] == before["findings"]
     assert after["progress"] == before["progress"]
     assert context(workbench_db, scan.scan_id)["scan"]["artifacts"] == before["artifacts"]
+
+
+@pytest.mark.cross_platform
+def test_get_scan_keeps_results_when_exports_is_a_file(
+    workbench_api, workbench_db, publication_scan
+):
+    scan = publication_scan(mode="standard")
+    before = scan.complete()
+    exports = scan.scan_dir / "exports"
+    if exports.exists():
+        exports.rename(scan.scan_dir / "previous-exports")
+    exports.write_text("This is now a regular file.", encoding="utf-8")
+
+    after = workbench_api["scan_context"](workbench_db, scan.scan_id)["scan"]
+
+    assert "sarifReport" not in after["artifacts"]
+    assert after["artifacts"]["markdownReport"] == before["artifacts"]["markdownReport"]
+    assert after["findings"] == before["findings"]

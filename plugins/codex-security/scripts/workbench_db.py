@@ -3267,7 +3267,7 @@ def available_artifact_path(scan_dir: Path, candidate: Path) -> Path | None:
         resolved.relative_to(resolved_scan_dir)
         if os.path.normcase(resolved) != os.path.normcase(candidate) or not candidate.is_file():
             return None
-    except (FileNotFoundError, PermissionError, RuntimeError, SystemExit, ValueError):
+    except (OSError, RuntimeError, SystemExit, ValueError):
         return None
     return resolved
 
