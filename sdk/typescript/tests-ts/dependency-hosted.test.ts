@@ -282,11 +282,17 @@ test("hosted assessments cite their own observations even when submitted in reve
     repo,
     "--analyzer-input",
     `stacks=${stacksPath}`,
+    "--sinks",
+    "decode",
   ];
   const { graph } = await run(init);
   expect(graph).toMatchObject({ witnesses_found: 2, observed_calls_found: 2 });
   const { observations } = await run(["next"]);
-  expect(observations).toHaveLength(2);
+  expect(observations).toMatchObject(
+    [2, 3].map((line) => ({
+      leads: [{ sinkId: "decode", rawIndex: 0, caller: { path, line } }],
+    })),
+  );
   const observed = (caller: string) =>
     observations.find(
       (o: { labels: { caller: string } }) => o.labels.caller === caller,
@@ -421,13 +427,24 @@ test.each([
       triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
     });
     const pkg = { name: frame, version: handler.version, provenance: "stack" };
-    const frames = [{ name: sink.function, package: pkg }];
+    const frames = [
+      { name: sink.function, package: pkg },
+      {
+        name: "handler",
+        location: path,
+        line: 2,
+        sourceRevision: git(repo, "rev-parse", "HEAD"),
+      },
+    ];
     await run(["record-observations"], {
       format: "codex-security.stacks/v2",
       captures: [{ stacks: [{ frames }] }],
     });
     const [{ id, receiptId, sinkMatches }] = (await run(["next"])).observations;
-    expect(sinkMatches).toEqual([{ sinkId: sink.id, rawIndex: 0 }]);
+    const match = { sinkId: sink.id, rawIndex: 0 };
+    expect(sinkMatches).toEqual([{ ...match, caller: { path, line: 2 } }]);
+    const receipt = await run(["read-evidence"], { id: receiptId });
+    expect(receipt.result.structuredContent.sinkMatches).toEqual([match]);
     const use = { ...handler, receiptSelections: selectFrames(receiptId) };
     const record = run(["record-assessments"], {
       items: [{ id: "handler", observationId: id, use }],
