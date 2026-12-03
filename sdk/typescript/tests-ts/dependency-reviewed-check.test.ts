@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { tokenUsage } from "../src/cost-model";
 import { reviewedBatch } from "./support/dependency-report-fixtures";
 import { scopedTemporaryDirectory } from "./support/temporary-directories";
 import {
@@ -761,6 +762,32 @@ test("package checks freeze each advisory independently and verify exact source 
     });
     expect(details("assessment_finished")).toEqual({ uses: 1 });
   }
+});
+
+test("keeps an overflowed dependency usage total unavailable after a later receipt", async () => {
+  await using f = await fixture();
+  const result = await f.check(
+    { vulnDescription: "Check calls to the parser." },
+    {
+      runAgent: async (req) => {
+        const input = agentInput(req.prompt);
+        if (input.claims) return approvedReview(input.claims);
+        if (!req.onUsage) throw new Error("Expected the usage callback");
+        for (const inputTokens of [Number.MAX_SAFE_INTEGER, 2, 1]) {
+          req.onUsage(
+            tokenUsage({ input_tokens: inputTokens, output_tokens: 0 })!,
+          );
+        }
+        return proposalJson(f.use);
+      },
+    },
+  );
+  expect(result).toMatchObject({
+    status: "complete",
+    vulnerabilities: [
+      { analyses: [{ analyzer: "repository", audit: { usage: null } }] },
+    ],
+  });
 });
 
 test("caller descriptions stay scoped and a source-only positive is blocked", async () => {
