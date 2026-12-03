@@ -1132,7 +1132,7 @@ test.each(["corrected", "exhausted"] as const)(
           for (;;) {
             submissions++;
             const use = structuredClone(f.use);
-            if (mode === "exhausted" || submissions < 3)
+            if (mode === "exhausted" || submissions < 4)
               use.proof.sink!.callSite.line = 3;
             const answer = proposalJson(use);
             const next = await req.onCoordinatorAnswer!(answer);
@@ -1143,8 +1143,8 @@ test.each(["corrected", "exhausted"] as const)(
               "outside the citations",
             );
             await write();
-            if (submissions >= 3)
-              throw Error("A fourth submission was requested");
+            if (submissions >= 10)
+              throw Error("An eleventh submission was requested");
           }
         },
       },
@@ -1154,13 +1154,13 @@ test.each(["corrected", "exhausted"] as const)(
       expect(firstIssue(report).findings[0]!.verdict).toBe(
         "potentially_exploitable",
       );
-      expect(submissions).toBe(3);
+      expect(submissions).toBe(4);
     } else {
       await expect(result).resolves.toMatchObject({
         status: "blocked",
         reason: expect.stringContaining("outside the citations"),
       });
-      expect(submissions).toBe(3);
+      expect(submissions).toBe(10);
     }
     expect(coordinatorStarts).toBe(1);
   },
