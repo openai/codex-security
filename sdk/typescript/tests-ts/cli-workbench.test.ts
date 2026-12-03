@@ -1,3 +1,4 @@
+import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { codexWithRun, jsonCodex } from "./support/codex.js";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
@@ -655,14 +656,7 @@ describe("CLI workbench", () => {
     const before = [{ occurrenceId: "before" }];
     const after = [{ occurrenceId: "after" }];
     const matching = {
-      matches: [
-        {
-          beforeOccurrenceIds: ["before"],
-          afterOccurrenceIds: ["after"],
-          confidence: "high" as const,
-          reason: "Same root cause.",
-        },
-      ],
+      matches: [confirmedGroup(["before"], ["after"], "Same root cause.")],
       uncertain: [],
     };
 
@@ -1016,29 +1010,18 @@ describe("CLI workbench", () => {
 
   test("matches all scans once per later scan", async () => {
     const finding = (occurrenceId: string) => ({ occurrenceId });
-    const batches = [
-      {
-        afterScanId: "scan-b",
-        afterFindings: [finding("b"), finding("b-shared")],
-        beforeScans: [
-          {
-            scanId: "scan-a",
-            findings: [finding("a"), finding("a-shared")],
-          },
-        ],
-      },
+    const findingsByScanId = {
+      "scan-a": [finding("a"), finding("a-shared")],
+      "scan-b": [finding("b"), finding("b-shared")],
+      "scan-c": [finding("c"), finding("c-shared")],
+    };
+    const batches: JsonObject[] = [
+      { afterScanId: "scan-b", beforeScans: [{ scanId: "scan-a" }] },
       {
         afterScanId: "scan-c",
-        afterFindings: [finding("c"), finding("c-shared")],
         beforeScans: [
-          {
-            scanId: "scan-a",
-            findings: [finding("a"), finding("a-shared")],
-          },
-          {
-            scanId: "scan-b",
-            findings: [finding("b"), finding("b-shared")],
-          },
+          { scanId: "scan-a" },
+          { scanId: "scan-b", crossModeOccurrenceIds: ["b", "c"] },
         ],
       },
     ];
@@ -1047,37 +1030,20 @@ describe("CLI workbench", () => {
     const matcherCalls = mock<typeof matchScanFindings>(async (input) => {
       return input.after[0]?.occurrenceId === "b"
         ? {
-            matches: [
-              {
-                beforeOccurrenceIds: ["a"],
-                afterOccurrenceIds: ["b"],
-                confidence: "high",
-                reason: "Same root cause.",
-              },
-            ],
+            matches: [confirmedGroup(["a"], ["b"], "Same root cause.")],
             uncertain: [],
           }
         : {
             matches: [
-              {
-                beforeOccurrenceIds: ["a", "b"],
-                afterOccurrenceIds: ["c"],
-                confidence: "high",
-                reason: "Same root cause.",
-              },
-              {
-                beforeOccurrenceIds: ["a-shared"],
-                afterOccurrenceIds: ["c-shared"],
-                confidence: "high",
-                reason: "Same root cause.",
-              },
+              confirmedGroup(["a", "b"], ["c"], "Same root cause."),
+              confirmedGroup(["a-shared"], ["c-shared"], "Same root cause."),
             ],
             uncertain: [
-              {
-                beforeOccurrenceId: "b-shared",
-                afterOccurrenceId: "c-shared",
-                reason: "Possibly the same root cause.",
-              },
+              findingPair(
+                "b-shared",
+                "c-shared",
+                "Possibly the same root cause.",
+              ),
             ],
           };
     });
@@ -1096,6 +1062,7 @@ describe("CLI workbench", () => {
                   scanCount: 5,
                   unavailableScans: 2,
                   skippedPairs: 1,
+                  findingsByScanId,
                   batches,
                 }
               : {};
@@ -1105,6 +1072,9 @@ describe("CLI workbench", () => {
       ),
     ).toBe(0);
     expect(matcherCalls).toHaveBeenCalledTimes(2);
+    expect(matcherCalls.mock.calls[1]?.[0]).toMatchObject({
+      crossModeOccurrenceIds: ["b", "c"],
+    });
     expect(calls[0]).toEqual([
       "list-unmatched-scan-pairs",
       "--repository",
@@ -1158,11 +1128,11 @@ describe("CLI workbench", () => {
     const before = [{ occurrenceId: "before", findingId: "known-a" }];
     const after = [{ occurrenceId: "after", findingId: "other" }];
     const knownFindingGroups = [["known-a", "known-b"]];
-    const related = {
-      beforeOccurrenceId: "before",
-      afterOccurrenceId: "after",
-      reason: "Separate controls share a nearby trust boundary.",
-    };
+    const related = findingPair(
+      "before",
+      "after",
+      "Separate controls share a nearby trust boundary.",
+    );
     let saved: string | undefined;
 
     expect(
@@ -1253,12 +1223,11 @@ describe("CLI workbench", () => {
             return matchedInputs.length === 1
               ? {
                   matches: [
-                    {
-                      beforeOccurrenceIds: [first.occurrenceId],
-                      afterOccurrenceIds: [third.occurrenceId],
-                      confidence: "high",
-                      reason: "These confirmed identities describe one issue.",
-                    },
+                    confirmedGroup(
+                      [first.occurrenceId],
+                      [third.occurrenceId],
+                      "These confirmed identities describe one issue.",
+                    ),
                   ],
                   uncertain: [],
                 }
@@ -1286,17 +1255,12 @@ describe("CLI workbench", () => {
               scanCount: 2,
               unavailableScans: 0,
               skippedPairs: 0,
+              findingsByScanId: {
+                before: [{ occurrenceId: "before" }],
+                after: [],
+              },
               batches: [
-                {
-                  afterScanId: "after",
-                  afterFindings: [],
-                  beforeScans: [
-                    {
-                      scanId: "before",
-                      findings: [{ occurrenceId: "before" }],
-                    },
-                  ],
-                },
+                { afterScanId: "after", beforeScans: [{ scanId: "before" }] },
               ],
             }
           : {};
@@ -1312,6 +1276,38 @@ describe("CLI workbench", () => {
       matches: [],
       uncertain: [],
     });
+  });
+
+  test("rejects a missing scan before matching or saving the batch", async () => {
+    const calls: string[] = [];
+    const stderr = captureCli(main, "stderr");
+    const match = mock(rejecting("unexpected matching call"));
+    expect(
+      await stderr.run(
+        ["scans", "match", "--all"],
+        dependencies({
+          onWorkbench: ([command]): JsonObject => {
+            calls.push(command!);
+            return {
+              findingsByScanId: {
+                before: [{ occurrenceId: "before" }],
+                after: [{ occurrenceId: "after" }],
+              },
+              batches: [
+                {
+                  afterScanId: "after",
+                  beforeScans: [{ scanId: "before" }, { scanId: "missing" }],
+                },
+              ],
+            };
+          },
+          onMatch: match,
+        }),
+      ),
+    ).toBe(2);
+    expect(stderr.text()).toContain("missing findings for scan missing");
+    expect(match).not.toHaveBeenCalled();
+    expect(calls).toEqual(["list-unmatched-scan-pairs"]);
   });
 
   test("projects historical uncertainty per scan without losing a known match", async () => {
@@ -1366,11 +1362,12 @@ describe("CLI workbench", () => {
               codex: jsonCodex(() => ({
                 matches: [],
                 uncertain: ["uncertain", "earlier-uncertain"].map(
-                  (beforeOccurrenceId) => ({
-                    beforeOccurrenceId,
-                    afterOccurrenceId: "after",
-                    reason: "Possibly the same root cause.",
-                  }),
+                  (beforeOccurrenceId) =>
+                    findingPair(
+                      beforeOccurrenceId,
+                      "after",
+                      "Possibly the same root cause.",
+                    ),
                 ),
               })),
             }),
@@ -1763,6 +1760,7 @@ describe("CLI workbench", () => {
               recipe: {
                 repository,
                 target: { kind: "paths", paths: ["src", "packages/core"] },
+                excludePaths: ["src/examples"],
                 mode: "deep",
                 pluginVersion: "1.2.3",
                 failOnSeverity: "high",
@@ -1784,6 +1782,7 @@ describe("CLI workbench", () => {
       expect(onTurn.mock.lastCall?.[0]).toBe(repository);
       expect(onTurn.mock.lastCall?.[1]).toMatchObject({
         target: ["src", "packages/core"],
+        excludePaths: ["src/examples"],
         mode: "deep",
         parentScanId: "scan-original",
         expectedPluginVersion: "1.2.3",

@@ -10,7 +10,6 @@ import {
 } from "./deep_scan_worker_usage_assertions.ts";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.js";
-import type { JsonObject } from "../src/types.js";
 import type {
   DeepScanConfig,
   DeepScanRunState,
@@ -18,7 +17,6 @@ import type {
   PersistedDeepScanWorker,
   DeepScanLogEvent,
   CodexWorkerRequest,
-  CodexWorkerResult,
 } from "../src/deep-scan/types.js";
 import { after, mock, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -55,18 +53,22 @@ import {
   promptContext,
   standardScanDraft,
   eventually,
-  assertNoPublishedCandidates,
   immediateClock,
   createCoordinator,
   runCoordinator,
   recordingClock,
-  recordCodexSecurityWorkerScanDraft,
   type TestWorker,
   type StoreInput,
 } from "./deep_scan_coordinator_fixture.ts";
 
 function twoRunConfig(config: Partial<DeepScanConfig> = {}) {
   return { ...config, stopAfterNoNew: 2, maxDiscoveryRuns: 2 };
+}
+
+async function assertNoPublishedCandidates(scanDir: string) {
+  await assert.rejects(readFile(path.join(scanDir, "scan-manifest.json")), {
+    code: "ENOENT",
+  });
 }
 
 async function testStandardWorkersReceiveExistingFalsePositiveFeedback() {
@@ -79,14 +81,30 @@ async function testStandardWorkersReceiveExistingFalsePositiveFeedback() {
   );
   await mkdir(path.dirname(feedbackPath), { recursive: true });
   await writeJson(feedbackPath, [{ reason: "existing control still applies" }]);
-  const terminal = await runCoordinator(fixture, store, new FakeExecutor());
+  const rubric = {
+    markdown: "Fixture grading criteria",
+    sha256: "a".repeat(64),
+    revision: 1,
+  };
+  fixture.run.severityRubric = rubric;
+  const executor = new FakeExecutor({ failFirstDiscoveryAttempt: true });
+  const terminal = await runCoordinator(fixture, store, executor);
   assert.equal(terminal?.status, "succeeded", terminal?.error);
   const worker = [...store.workers.values()].find(
     (candidate) => candidate.kind === "discovery",
   );
   assert.ok(worker);
   const prompt = await readFile(worker.promptPath, "utf8");
-  assert.equal(prompt.includes(JSON.stringify(feedbackPath)), true);
+  const continuation = executor.discoveryContinuationPrompts.find(
+    (text) => text !== undefined,
+  );
+  assert.ok(continuation);
+  for (const turn of [prompt, continuation]) {
+    assert.ok(turn.includes(JSON.stringify(feedbackPath)));
+    assert.ok(turn.includes(rubric.markdown));
+    assert.ok(turn.includes("severityRubric.markdown"));
+    assert.doesNotMatch(turn, /default-severity-rubric\.md/);
+  }
   assert.equal(
     Object.hasOwn(
       await promptContext(worker.promptPath),
@@ -1023,6 +1041,7 @@ async function testWaiterDetachAndCancellation() {
   coordinator.cancel("user canceled in UI");
   const canceled = await coordinator.wait(undefined, 5_000);
   assert.equal(canceled?.status, "canceled");
+  assert.deepEqual(await coordinator.wait(waiterAbort.signal), canceled);
   assert.equal(executor.runningDiscovery, 0);
   assert.ok(
     [...store.workers.values()].every((worker) => worker.status === "canceled"),
