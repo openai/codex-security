@@ -1959,7 +1959,13 @@ test("catalog mappings bind the selected row and keep failed lookups open", asyn
   });
 });
 
-test.each(["omission", "stale", "malformed", "persistent"] as const)(
+test.each([
+  "omission",
+  "stale",
+  "malformed",
+  "foreign-key",
+  "persistent",
+] as const)(
   "only current review decisions count, with one retry (%s)",
   async (mode) => {
     await using f = await fixture();
@@ -1979,6 +1985,10 @@ test.each(["omission", "stale", "malformed", "persistent"] as const)(
           if (mode === "malformed") return "{";
           const [use, coverage] = rows;
           if (mode === "omission") return JSON.stringify({ decisions: [use] });
+          if (mode === "foreign-key")
+            return JSON.stringify({
+              decisions: [use, { ...coverage, evidenceKeys: ["not-cited"] }],
+            });
           if (mode === "stale")
             return JSON.stringify({
               decisions: [{ ...use, revision: use!.revision + 1 }, coverage],

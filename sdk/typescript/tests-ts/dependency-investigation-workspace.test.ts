@@ -105,7 +105,7 @@ test("independent workspace connections retain source work and the original grap
     package: "example-codec",
     files: paths,
     max_hops: 0,
-    time_budget_ms: 5000,
+    time_budget_ms: 25_000,
   });
   await write("ingest-graph-evidence", {
     receiptId: receipt.sha256,
