@@ -245,6 +245,7 @@ export async function runCustomValidation(options: {
     );
   const documentNames = legacy ? [...DOCUMENTS, "coverage.json"] : DOCUMENTS;
   if (legacy) documents.push(coverage);
+  const original = options.discovery ? structuredClone(documents) : documents;
   if (
     manifest.scan?.scope?.validationMode !== "custom_pending" ||
     (manifest.scan.artifacts != null &&
@@ -503,7 +504,7 @@ export async function runCustomValidation(options: {
     }
   } catch (error) {
     for (const [index, name] of documentNames.entries())
-      await writeJson(scanDir, name, documents[index]);
+      await writeJson(scanDir, name, original[index]);
     throw new IncompleteScanError(
       `Custom validation is incomplete: ${errorMessage(error)}`,
       { cause: error },

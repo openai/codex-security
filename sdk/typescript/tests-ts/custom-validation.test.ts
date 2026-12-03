@@ -221,6 +221,7 @@ test("a focused dependency review sees no original candidates and enters the sam
       if (stage === "dependency") {
         expect(prompt).toContain("CVE-2099-44001");
         expect(prompt).not.toContain("Fixture 0");
+        expect(prompt).not.toContain(f.pluginRoot);
         const answer = assessment();
         answer.locations.push({ path: "lock.json", startLine: 1 });
         return JSON.stringify({ assessments: [answer] });
