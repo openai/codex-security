@@ -8,6 +8,7 @@
 <summary>Changes to review for highlights</summary>
 
 - bind hosted scans to the executor thread before saving drafts ([#2919](https://github.com/openai/codex-security/pull/2919))
+- revert GPT-6.1 Sol scan defaults ([#2928](https://github.com/openai/codex-security/pull/2928))
 
 </details>
 
