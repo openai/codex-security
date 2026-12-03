@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Resolve packaged schemas and native bindings when a source fixture runs from a temporary bundle.
+// Resolve packaged schemas when a source fixture runs from a temporary bundle.
 export const bundledMcpServerUrl = pathToFileURL(
   join(
     process.env["CODEX_SECURITY_TEST_PLUGIN_ROOT"] ??
@@ -82,7 +82,6 @@ export async function importCoordinatorServer(fixture: string) {
   });
 }
 
-// Native bindings are installed beside the generated server and helper bundles.
 export function bundledMcpUrl(entry: "helpers" | "server") {
   return new URL(
     `../../../../sdk/typescript/_bundled_plugin/mcp/${entry}.mjs`,

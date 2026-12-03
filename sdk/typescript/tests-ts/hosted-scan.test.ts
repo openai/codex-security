@@ -53,7 +53,8 @@ import {
 } from "./support/temporary-directories.js";
 import { parseJsonLines, readJson, writeJson } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
-import { writeSource } from "./support/shell.js";
+import { nodeCommand, writeSource } from "./support/shell.js";
+import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 
 const pythonExecutable = useTestPython();
 
@@ -738,6 +739,124 @@ test.each(["scan-manifest.json", "findings.json", "artifacts/evidence.txt"])(
       "error",
       `The sealed file ${path} changed before the hosted receipt was created.`,
     );
+  },
+);
+
+async function hostedDraftTool(
+  { scanId, runtime }: ScanExecutionRequest,
+  overrides: Record<string, string> = {},
+) {
+  const client = await startMcpClient(
+    {
+      command: nodeCommand().command,
+      args: [join(runtime.pluginRoot, "mcp", "server.mjs"), "--stdio"],
+      env: { ...process.env, ...runtime.environment, ...overrides } as Record<
+        string,
+        string
+      >,
+    },
+    "hosted-draft-test",
+  );
+  return {
+    [Symbol.asyncDispose]: client.close,
+    read(threadId: string) {
+      return client.request("tools/call", {
+        name: "read_codex_security_artifact",
+        _meta: { "openai/threadId": threadId },
+        arguments: {
+          scanId,
+          storage: "persistent",
+          path: "artifacts/evidence.txt",
+        },
+      });
+    },
+    draft(threadId?: string) {
+      return client.request("tools/call", {
+        name: "record_codex_security_scan_draft",
+        _meta: { "openai/threadId": threadId },
+        arguments: {
+          scanId,
+          findings: [],
+          reviewState: {
+            surfaces: [
+              {
+                label: "Synthetic scope fixture",
+                disposition: "no_issue_found",
+              },
+            ],
+            explicitExclusions: [],
+            deferred: [],
+          },
+        },
+      });
+    },
+  };
+}
+
+test.each([false, true])(
+  "hosted drafts bind the executor thread before it returns its session (prebound=%p)",
+  async (prebound) => {
+    const input = await fixture();
+    const owner = "executor-thread";
+    const result = await runHostedScan(input, {
+      executor: {
+        async run(request) {
+          if (prebound) {
+            const { pluginRoot, environment } = request.runtime;
+            await runWorkbench(
+              { pluginRoot, environment, python: pythonExecutable()! },
+              [
+                "set-scan-thread",
+                "--scan-id",
+                request.scanId,
+                "--thread-id",
+                owner,
+              ],
+            );
+          } else {
+            await using unrelated = await hostedDraftTool(request, {
+              CODEX_SECURITY_SCAN_ID: "other-scan",
+            });
+            expect(await unrelated.draft("other-thread")).toMatchObject({
+              isError: true,
+            });
+          }
+          await using tool = await hostedDraftTool(request);
+          if (!prebound) {
+            expect(await tool.read("reader-thread")).toMatchObject({
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: expect.stringContaining(
+                    "awaiting its owning Codex thread",
+                  ),
+                },
+              ],
+            });
+          }
+          expect(await tool.draft()).toMatchObject({ isError: true });
+          if (prebound)
+            expect(await tool.draft("other-thread")).toMatchObject({
+              isError: true,
+            });
+          const saved = await tool.draft(owner);
+          expect(saved, JSON.stringify(saved)).toMatchObject({
+            structuredContent: { status: "draft_written" },
+          });
+          expect(await tool.draft("other-thread")).toMatchObject({
+            isError: true,
+          });
+          return receipt(request);
+        },
+      },
+    });
+    expect(result.status, JSON.stringify(result)).toBe("completed");
+    expect(result.execution?.sessionId).toBe("host-session");
+    expect(result.artifacts.map(({ path }) => path)).toContain("report.md");
+    expect((await hostedHistory(input))["scans"]).toMatchObject([
+      { scanId: result.scanId, continuationThreadId: owner },
+    ]);
   },
 );
 

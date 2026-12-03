@@ -68,20 +68,19 @@ function identify(
   return { output: output.join(""), calls };
 }
 
-test("release verification reports a failed Darwin signer when publication is skipped", () => {
+test("release verification reports a failed packaged macOS check when publication is skipped", () => {
   const release = workflow("node-release");
-  const jobName = release.jobs["sign-darwin"]?.name ?? "sign-darwin";
+  const jobName = release.jobs["macos-review-items"]!.name!;
   const progress = renderProgress(
     { "node-release": { status: "completed", conclusion: "failure" } },
     {
       "node-release": [
-        { name: "native / bundle", status: "completed", conclusion: "success" },
+        { name: "verify", status: "completed", conclusion: "success" },
         {
-          name: `${jobName} / sign`,
+          name: jobName,
           status: "completed",
           conclusion: "failure",
         },
-        { name: "verify", status: "completed", conclusion: "skipped" },
         {
           name: "Publish npm and container images",
           status: "completed",
