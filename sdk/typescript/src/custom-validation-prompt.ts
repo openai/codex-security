@@ -57,7 +57,21 @@ async function source(pluginRoot: string, name: keyof typeof SOURCES) {
 }
 
 function step(text: string, number: number): string {
-  return text.match(new RegExp(`^${number}\\. (.+)$`, "m"))![1]!;
+  const instruction = text.match(new RegExp(`^${number}\\. (.+)$`, "m"))?.[1];
+  if (!instruction)
+    throw new IncompleteScanError(
+      `Missing step ${number} in the installed plugin workflow. Update the SDK and plugin together.`,
+    );
+  return instruction;
+}
+
+/** Follow-ups reuse the same packet grouping instructions as initial discovery. */
+export async function investigationPacketInstructions(pluginRoot: string) {
+  const workflow = await readFile(
+    join(pluginRoot, "references", "core-scan.md"),
+    "utf8",
+  );
+  return step(workflow, 4);
 }
 
 async function legacyDiscoveryPrompt(pluginRoot: string) {

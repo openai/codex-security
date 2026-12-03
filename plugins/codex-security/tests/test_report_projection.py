@@ -969,6 +969,29 @@ def test_projection_preserves_follow_up_without_classifying_its_reason(reason: s
     assert "Paths: src/parser.py." in markdown
 
 
+def test_findings_link_both_ways_after_sorting_and_filtering() -> None:
+    manifest, document, coverage = canonical_documents()
+    source = document["findings"][0]
+    source.update(
+        findingId="csf_source",
+        title="Source",
+        extensions={"chainedFindingIds": ["csf_combined", "csf_combined", "csf_source", "absent"]},
+    )
+    document["findings"].append(
+        {
+            **source,
+            "findingId": "csf_combined",
+            "occurrenceId": "occ_2",
+            "severity": {"level": "critical"},
+            "title": "Combined impact",
+            "extensions": {"parentFindingIds": ["csf_source", "missing"]},
+        }
+    )
+    markdown = PROJECTION.build_report_markdown(manifest, document, coverage)
+    assert "| Built from | [Finding 2](#finding-2) |" in markdown
+    assert "| Contributes to | [Finding 1](#finding-1) |" in markdown
+
+
 def test_finding_summary_link_uses_stable_markdown_anchor() -> None:
     manifest, findings, coverage = canonical_documents()
     findings["findings"][0]["title"] = "Missing <tenant_id> check"

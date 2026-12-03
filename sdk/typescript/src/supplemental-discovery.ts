@@ -7,7 +7,9 @@ import {
 } from "./contract-values.js";
 import type { DependencyIntake } from "./dependency-discovery.js";
 import { IncompleteScanError } from "./errors.js";
-import type { Finding } from "./models.js";
+import type { CoverageDocument, Finding } from "./models.js";
+import { isRecord } from "./record.js";
+import { investigationPacketInstructions } from "./custom-validation-prompt.js";
 import {
   severityRubricInstructions,
   type SeverityRubricSnapshot,
@@ -15,10 +17,11 @@ import {
 import { normalizeTarget, type NormalizedTarget } from "./targets.js";
 
 export interface DiscoveryPlan {
-  dependencies: DependencyIntake;
+  dependencies?: DependencyIntake;
+  chains?: boolean;
 }
 
-export type DiscoveryStage = "dependency";
+export type DiscoveryStage = "dependency" | "follow-up";
 
 const text = z.string().trim().min(1);
 const list = z.array(text);
@@ -57,6 +60,10 @@ const review = z.strictObject({
 });
 const dependencyResponse = z.strictObject({
   assessments: z.array(review).min(1),
+});
+const followUpResponse = z.strictObject({
+  assessments: z.array(review.extend({ parentIds: list.min(2) })),
+  rationale: text,
 });
 
 type Review = z.infer<typeof review>;
@@ -200,9 +207,13 @@ export async function runSupplementalDiscovery(options: Options) {
     return schema.parse(JSON.parse(response));
   };
   const additions: { id: string; finding: Finding }[] = [];
-  const dependencyReviews = [];
+  const dependencyReviews: {
+    id: string;
+    source: DependencyIntake["packets"][number]["source"];
+    assessment: Review;
+  }[] = [];
   // A fresh investigator only sees the evidence for the assigned vulnerability.
-  for (const packet of plan.dependencies.packets) {
+  for (const packet of plan.dependencies?.packets ?? []) {
     const { assessments } = await run(
       "dependency",
       dependencyResponse,
@@ -224,9 +235,133 @@ export async function runSupplementalDiscovery(options: Options) {
   }
   return {
     additions,
+    followUp: plan.chains ? followUp : undefined,
     evidence: {
       ...plan.dependencies,
       dependencyReviews,
     },
   };
+
+  async function followUp(
+    candidates: readonly {
+      candidateId: string;
+      finding: Record<string, unknown>;
+    }[],
+    deferred: CoverageDocument["deferred"],
+  ) {
+    const leads = sourceLeads(candidates, deferred);
+    // Ordinary candidates and dependency reviews already have a saved copy.
+    const deferredLeads = Object.fromEntries(
+      [...leads].filter(([id]) => id.startsWith("deferred-")),
+    );
+    for (const item of dependencyReviews)
+      if (item.assessment.disposition === "conditional")
+        leads.set(item.id, item);
+    const additions: { id: string; finding: Finding }[] = [];
+    const reviews: { id: string; parentIds: string[]; assessment: Review }[] =
+      [];
+    if (leads.size < 2)
+      return {
+        additions,
+        reviews,
+        deferredLeads,
+        rationale: "Fewer than two distinct source-backed leads.",
+      };
+    const response = await run(
+      "follow-up",
+      followUpResponse,
+      [
+        await investigationPacketInstructions(options.pluginRoot),
+        "Use the grouping step above to form and investigate follow-up questions in this same review. Compare what one lead provides with what another requires. Consider any combination of origins and multi-step paths. The inputs are provisional. Multiple descriptions of the same flaw are not a chain.",
+        "Trace each proposed handoff in order through the same reachable actor, data, authority, configuration and deployment. Verify the connecting code and controls. Each named parent must be necessary. Return a finding only for additional concrete impact beyond the individual issues. Preserve standalone findings. Shared code or severity alone is insufficient.",
+        "For every assessment list the distinct input IDs in attack order as parentIds. Do not feed new findings back into this pass. If nothing composes, return an empty assessments array and explain why.",
+        reviewInstructions,
+      ].join("\n"),
+      Object.fromEntries(leads),
+    );
+    for (const { parentIds, ...assessment } of response.assessments) {
+      if (
+        new Set(parentIds).size !== parentIds.length ||
+        parentIds.some((id) => !leads.has(id))
+      )
+        throw new IncompleteScanError(
+          "Follow-up requires distinct, known parent IDs.",
+        );
+      const id = `follow-up-${reviews.length + 1}`;
+      const finding = await toFinding(options, assessment, {
+        candidateId: id,
+        parentCandidateIds: parentIds,
+      });
+      reviews.push({ id, parentIds, assessment });
+      if (finding) additions.push({ id, finding });
+    }
+    return { additions, reviews, deferredLeads, rationale: response.rationale };
+  }
+}
+
+// A checkpoint commonly retains the raw candidate that produced a finding.
+// Keep a single lead for it, and omit expanded history from the model context.
+function sourceLeads(
+  candidates: readonly {
+    candidateId: string;
+    finding: Record<string, unknown>;
+  }[],
+  deferred: CoverageDocument["deferred"],
+) {
+  const leads = new Map<string, unknown>();
+  const ids = new Set<string>();
+  const identities = new Set<string>();
+  function add(
+    id: string,
+    finding: Record<string, unknown>,
+    sourceId?: unknown,
+  ) {
+    const {
+      provenance,
+      extensions: _extensions,
+      fingerprints: _fingerprints,
+      ...evidence
+    } = finding;
+    if (!Array.isArray(evidence["locations"]) || !evidence["locations"].length)
+      return;
+    const original =
+      sourceId ??
+      (isRecord(provenance) ? provenance["candidateId"] : undefined);
+    const identity = finding["identity"];
+    const key =
+      isRecord(identity) && identity["anchor"]
+        ? JSON.stringify([
+            finding["ruleId"],
+            identity["anchor"],
+            identity["instance"],
+          ])
+        : undefined;
+    if (
+      (typeof original === "string" && ids.has(original)) ||
+      (key && identities.has(key))
+    )
+      return;
+    if (typeof original === "string") ids.add(original);
+    if (
+      isRecord(provenance) &&
+      Array.isArray(provenance["originalCandidates"])
+    ) {
+      for (const item of provenance["originalCandidates"]) {
+        if (!isRecord(item) || !isRecord(item["provenance"])) continue;
+        const alias = item["provenance"]["candidateId"];
+        if (typeof alias === "string") ids.add(alias);
+      }
+    }
+    if (key) identities.add(key);
+    leads.set(id, evidence);
+  }
+  for (const { candidateId, finding } of candidates) add(candidateId, finding);
+  for (const [i, item] of deferred.entries())
+    if (isRecord(item["candidate"]))
+      add(
+        `deferred-${i + 1}`,
+        { ...item["candidate"], deferredReason: item.reason },
+        item["candidateId"] ?? item.id,
+      );
+  return leads;
 }

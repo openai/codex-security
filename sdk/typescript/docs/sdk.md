@@ -194,6 +194,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
 | `dependencyDiscovery`                       | Investigate open leads from a reviewed exploitability report (default off).    |
+| `chainDiscovery`                            | Check whether distinct leads combine for added impact (default off).           |
 | `validationProvider`                        | Host-side provider configuration; pass it to `validate()` after `run()`.       |
 | `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions after the scan.                                         |
 | `ownerSuggestions`                          | Write optional owner suggestions after a committed scan (default: `false`).    |
@@ -245,6 +246,33 @@ Dependency candidates go through the same validation as the original candidates.
 By default this uses the plugin's source validation instructions. A supplied
 `validationPrompt` replaces them. Additional investigators use the scan's cost
 budget. This option does not apply to Deep, hosted, resumed, mock or diff scans.
+
+### Investigate chains
+
+Enable `chainDiscovery` independently, or combine it with `dependencyDiscovery`
+to consider both source and dependency leads.
+
+```ts
+const result = await security.run("/path/to/repository", {
+  chainDiscovery: true,
+});
+```
+
+While the original candidates go through validation, a fresh investigator uses
+the scan's packet grouping instructions to check how one lead might satisfy
+another's prerequisites. This pass includes source-backed partial paths, skips
+rejected leads, and runs only when at least two distinct leads remain. It must
+trace the handoffs and establish additional impact in the same deployment.
+The scan validates new candidates once using the same workflow. The pass does
+not recursively investigate its own output.
+
+A reportable chain is an ordinary finding. Its `extensions.parentFindingIds`
+list points to reported inputs in attack order. Each reported input links back
+through `extensions.chainedFindingIds`. Markdown reports link both ways. Inputs
+without a published finding remain traceable through
+`provenance.parentCandidateIds` and the files in `artifacts/custom-validation/`.
+The same local Standard scan restrictions and cost budget apply as for
+dependency discovery.
 
 ### Use a validation provider
 

@@ -420,6 +420,8 @@ export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 export interface ScanOptions extends ScanSettings {
   /** Investigate reviewed, open dependency leads separately from Standard source discovery. */
   dependencyDiscovery?: DependencyDiscoveryOptions;
+  /** Revisit source-backed leads for additional impact while the original findings are validated. */
+  chainDiscovery?: boolean;
   /** @internal A bounded batch omits unmetered model calls after the scan. */
   skipFindingMatching?: boolean;
   /** Explicit policy for the initial scan and its workers. */
@@ -3939,7 +3941,9 @@ export class CodexSecurity {
                     turn.lastStreamError ??
                       `The ${stage ?? "custom validation"} turn did not complete.`,
                   );
-                if (!stage) budgetAbortController.abort();
+                // Keep monitoring while follow-up investigation and validation overlap.
+                if (!stage && !inputs.discovery?.chains)
+                  budgetAbortController.abort();
                 if (turn.threadId === null && maxCostUsd !== undefined) {
                   runPostScan = null;
                   throw new CodexSecurityError(
@@ -5931,7 +5935,12 @@ export class CodexSecurity {
     const mode = options.mode ?? DEFAULT_SCAN_MODE;
     validateMode(normalized, mode);
     let discovery: DiscoveryPlan | undefined;
-    if (options.dependencyDiscovery !== undefined) {
+    if (
+      options.chainDiscovery !== undefined &&
+      typeof options.chainDiscovery !== "boolean"
+    )
+      throw new ConfigurationError("chainDiscovery must be a boolean.");
+    if (options.dependencyDiscovery !== undefined || options.chainDiscovery) {
       if (
         mode !== "standard" ||
         options.mock ||
@@ -5940,17 +5949,18 @@ export class CodexSecurity {
         this.#dependencies.hostedScan
       )
         throw new ConfigurationError(
-          "Dependency discovery requires a new local Standard repository or path scan.",
+          "Dependency and chain discovery require a new local Standard repository or path scan.",
         );
-      const { buildDependencyPackets } =
-        await import("./dependency-discovery.js");
-      discovery = {
-        dependencies: await buildDependencyPackets(
+      discovery = { chains: options.chainDiscovery };
+      if (options.dependencyDiscovery !== undefined) {
+        const { buildDependencyPackets } =
+          await import("./dependency-discovery.js");
+        discovery.dependencies = await buildDependencyPackets(
           options.dependencyDiscovery,
           repo,
           signal,
-        ),
-      };
+        );
+      }
     }
     const prompts = await resolveScanPrompts(options, repo);
     if (prompts.validationPrompt !== undefined) {

@@ -297,11 +297,167 @@ test("supporting evidence alone cannot create an out-of-scope finding", async ()
   ).rejects.toThrow(/in-scope/);
 });
 
+function combined(parentIds: string[]) {
+  const answer = assessment("combined");
+  answer.finding.title = "Decoded bytes reach the protected writer";
+  return {
+    rationale: "The writer accepts the decoder output.",
+    assessments: [{ ...answer, parentIds }],
+  };
+}
+
+test.each(["reportable", "suppressed"] as const)(
+  "follow-up starts during validation, validates only new findings and links surviving endpoints: %s",
+  async (disposition) => {
+    const f = await fixture();
+    const repository = await temporaryDirectory();
+    await writeFile(join(repository, "handler.ts"), "write(decode(frame))");
+    const investigating = Promise.withResolvers<void>();
+    const stages: string[] = [];
+    const parentIds = ["dependency-1", "candidate-1"];
+    await runCustomValidation({
+      ...f,
+      repository,
+      discovery: { dependencies: intake, chains: true },
+      async run(prompt, _schema, stage) {
+        stages.push(stage ?? "validation");
+        if (stage === "dependency")
+          return JSON.stringify({ assessments: [assessment()] });
+        if (stage === "follow-up") {
+          investigating.resolve();
+          for (const id of parentIds) expect(prompt).toContain(id);
+          expect(prompt).not.toContain("integration test");
+          return JSON.stringify(combined(parentIds));
+        }
+        if (prompt.includes("follow-up-candidates.json")) {
+          const fresh = result(disposition);
+          fresh.validations[0]!.candidateId = "follow-up-1";
+          return JSON.stringify(fresh);
+        }
+        await investigating.promise;
+        const originals = result("reportable", "reportable");
+        originals.validations[1]!.candidateId = "dependency-1";
+        return JSON.stringify(originals);
+      },
+    });
+    expect(stages).toEqual([
+      "dependency",
+      "validation",
+      "follow-up",
+      "validation",
+    ]);
+    const { findings } = await json<FindingsDocument>(
+      join(f.scanDir, "findings.json"),
+    );
+    const [source, dependency, child] = findings;
+    expect(findings).toHaveLength(disposition === "reportable" ? 3 : 2);
+    for (const parent of [source!, dependency!])
+      expect(parent.extensions?.["chainedFindingIds"]).toEqual(
+        child ? [child.findingId] : undefined,
+      );
+    if (child) {
+      expect(child.provenance).toMatchObject({ parentCandidateIds: parentIds });
+      expect(child.extensions?.["parentFindingIds"]).toEqual([
+        dependency!.findingId,
+        source!.findingId,
+      ]);
+    }
+    const saved = await json<CustomValidationResult>(
+      join(f.scanDir, resultName),
+    );
+    expect(saved.validations.map((v) => v.candidateId)).toEqual([
+      "candidate-1",
+      "dependency-1",
+      "follow-up-1",
+    ]);
+  },
+);
+
+test("a conditional path can contribute evidence without creating a dangling link", async () => {
+  const f = await fixture();
+  const repository = await temporaryDirectory();
+  await writeFile(join(repository, "handler.ts"), "write(decode(frame))");
+  await runCustomValidation({
+    ...f,
+    repository,
+    discovery: { dependencies: intake, chains: true },
+    async run(prompt, _schema, stage) {
+      if (stage === "dependency")
+        return JSON.stringify({
+          assessments: [
+            { ...assessment(), disposition: "conditional", finding: null },
+            { ...assessment(), disposition: "rejected", finding: null },
+          ],
+        });
+      if (stage === "follow-up") {
+        expect(prompt).toContain("dependency-1");
+        expect(prompt).not.toContain("dependency-2");
+        return JSON.stringify(combined(["candidate-1", "dependency-1"]));
+      }
+      const checked = result("reportable");
+      if (prompt.includes("follow-up-candidates.json"))
+        checked.validations[0]!.candidateId = "follow-up-1";
+      return JSON.stringify(checked);
+    },
+  });
+  const { findings } = await json<FindingsDocument>(
+    join(f.scanDir, "findings.json"),
+  );
+  expect(findings).toHaveLength(2);
+  expect(findings[1]!.extensions?.["parentFindingIds"]).toEqual([
+    findings[0]!.findingId,
+  ]);
+});
+
+test.each(["candidate-1", "missing"])(
+  "follow-up rejects a repeated or unknown parent %s and restores the draft",
+  async (other) => {
+    const f = await fixture(2);
+    await expect(
+      runCustomValidation({
+        ...f,
+        discovery: { chains: true },
+        async run(_prompt, _schema, stage) {
+          return JSON.stringify(
+            stage === "follow-up"
+              ? combined(["candidate-1", other])
+              : result("reportable", "reportable"),
+          );
+        },
+      }),
+    ).rejects.toThrow(/distinct, known parent/);
+    expect(await json(join(f.scanDir, "findings.json"))).toEqual(f.findings);
+  },
+);
+
+test("a checkpoint of an existing lead does not trigger a second investigation", async () => {
+  const f = await fixture();
+  const coveragePath = join(f.scanDir, "coverage.json");
+  const coverage = await json<CoverageDocument>(coveragePath);
+  coverage.deferred.push({
+    id: "source-copy",
+    reason: "Saved before reconciliation.",
+    candidate: f.findings.findings[0],
+  });
+  await save(coveragePath, coverage);
+  const stages: string[] = [];
+  await runCustomValidation({
+    ...f,
+    discovery: { chains: true },
+    async run(_prompt, _schema, stage) {
+      stages.push(stage ?? "validation");
+      return JSON.stringify(result("reportable"));
+    },
+  });
+  expect(stages).toEqual(["validation"]);
+});
+
 async function* responseEvents(
   value: unknown,
   activity?: string,
+  threadId = "validation-thread",
 ): AsyncGenerator<ThreadEvent> {
-  for await (const event of completedEvents("validation-thread")) {
+  for await (const event of completedEvents(threadId)) {
     if (
       event.type === "item.completed" &&
       event.item.type === "agent_message"
@@ -777,6 +933,7 @@ describe("custom validation", () => {
 
   const completionScenarios = [
     "standard",
+    "chains",
     "progress",
     "diff",
     "empty",
@@ -792,7 +949,8 @@ describe("custom validation", () => {
     async (scenario) => {
       const diff = scenario === "diff";
       const maxTimeMinutes = scenario === "standard" || diff ? 5 : undefined;
-      const count = scenario === "empty" ? 0 : 1;
+      const chains = scenario === "chains";
+      const count = scenario === "empty" ? 0 : chains ? 2 : 1;
       const root = await temporaryDirectory();
       const repository = join(root, "repository");
       const scanDir = join(root, "scan");
@@ -1020,6 +1178,41 @@ describe("custom validation", () => {
                       }
                       return { events: completedEvents() };
                     }
+                    if (chains) {
+                      expect(turnOptions.outputSchema).toBeDefined();
+                      if (!prompt.includes(workflow)) {
+                        expect(prompt).toContain("candidate-2");
+                        const proposal = combined([
+                          "candidate-1",
+                          "candidate-2",
+                        ]);
+                        proposal.assessments[0]!.locations[0]!.path =
+                          "src/extract.py";
+                        return {
+                          events: responseEvents(
+                            proposal,
+                            undefined,
+                            "investigation",
+                          ),
+                        };
+                      }
+                      if (prompt.includes("follow-up-candidates.json")) {
+                        const fresh = result("reportable");
+                        fresh.validations[0]!.candidateId = "follow-up-1";
+                        return {
+                          events: responseEvents(
+                            fresh,
+                            undefined,
+                            "follow-up-validation",
+                          ),
+                        };
+                      }
+                      return {
+                        events: responseEvents(
+                          result("reportable", "reportable"),
+                        ),
+                      };
+                    }
                     if (scenario === "progress") {
                       await Promise.resolve();
                       expect(
@@ -1142,6 +1335,7 @@ describe("custom validation", () => {
       try {
         const pending = client.run(repository, {
           severityRubric,
+          chainDiscovery: chains,
           cyberAccessProgram: "daybreak_blue",
           maxTimeMinutes,
           ...(scenario === "standard"
@@ -1219,6 +1413,32 @@ describe("custom validation", () => {
           return;
         }
         const completed = await pending;
+        if (chains) {
+          expect(turns).toBe(4);
+          const findings = completed.findings.findings;
+          expect(findings).toHaveLength(3);
+          const child = findings.find(
+            (f) => f.extensions?.["parentFindingIds"],
+          );
+          expect(child).toBeDefined();
+          const parents = findings.filter((f) => f !== child);
+          expect(child!.extensions?.["parentFindingIds"]).toEqual(
+            expect.arrayContaining(parents.map((f) => f.findingId)),
+          );
+          for (const parent of parents)
+            expect(parent.extensions?.["chainedFindingIds"]).toEqual([
+              child!.findingId,
+            ]);
+          const report = await readFile(join(scanDir, "report.md"), "utf8");
+          expect(report.match(/\[Finding \d+\]\(#finding-\d+\)/g)).toHaveLength(
+            4,
+          );
+          expect(completed.turnResult.usage).toMatchObject({
+            input_tokens: 40,
+            output_tokens: 12,
+          });
+          return;
+        }
         if (progressScenario) {
           expect(observerErrors).toEqual(
             scenario === "late-progress-observer-error" ? ["onProgress"] : [],

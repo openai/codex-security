@@ -552,7 +552,27 @@ def _remediation_section(finding: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
+def _finding_links(finding: dict[str, Any], numbers: dict[str, int]) -> list[str]:
+    extensions = finding.get("extensions")
+    if not isinstance(extensions, dict):
+        return []
+    rows = []
+    for key, label in (
+        ("parentFindingIds", "Built from"),
+        ("chainedFindingIds", "Contributes to"),
+    ):
+        related = dict.fromkeys(
+            numbers[other]
+            for other in _string_values(extensions.get(key))
+            if other in numbers and other != finding.get("findingId")
+        )
+        if related:
+            links = ", ".join(f"[Finding {n}](#finding-{n})" for n in related)
+            rows.append(f"| {label} | {links} |")
+    return rows
+
+
+def _finding_header(number: int, finding: dict[str, Any], numbers: dict[str, int]) -> list[str]:
     cwes = ", ".join(finding["taxonomy"]["cwe"]) or "none"
     title = _text(finding["title"], "Untitled finding")
     return [
@@ -568,10 +588,11 @@ def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
         f"| Category | {_cell(finding['taxonomy']['category'])} |",
         f"| CWE | {_cell(cwes)} |",
         "| Affected lines | " + _locations(finding).replace("|", "\\|") + " |",
+        *_finding_links(finding, numbers),
     ]
 
 
-def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
+def _finding_section(number: int, finding: dict[str, Any], numbers: dict[str, int]) -> list[str]:
     validation = finding.get("validation") if isinstance(finding.get("validation"), dict) else {}
     _, raw_root_cause = merged_root_cause(finding)
     root_cause = raw_root_cause if isinstance(raw_root_cause, dict) else {}
@@ -643,7 +664,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         "Additional runtime or deployment evidence could raise or lower this severity.",
     )
     lines = [
-        *_finding_header(number, finding),
+        *_finding_header(number, finding, numbers),
         "",
         "#### Summary",
         "",
@@ -736,9 +757,11 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _linked_finding_section(number: int, finding: dict[str, Any], report_path: str) -> list[str]:
+def _linked_finding_section(
+    number: int, finding: dict[str, Any], report_path: str, numbers: dict[str, int]
+) -> list[str]:
     link = f"[detailed technical write-up]({report_path})"
-    lines = _finding_header(number, finding)
+    lines = _finding_header(number, finding, numbers)
     for heading in ("Summary", "Validation", "Dataflow", "Reachability", "Severity"):
         lines.extend(["", f"#### {heading}", "", f"See the {link}."])
     if any(
@@ -941,11 +964,16 @@ def build_report_markdown(
                 "| low | Evidence is incomplete and the item is retained only for explicit follow-up. |",
             ]
         )
+        numbers = {
+            key: number
+            for number, finding, _ in numbered_findings
+            if isinstance((key := finding.get("findingId")), str)
+        }
         for number, finding, report_path in numbered_findings:
             if report_path is not None:
-                lines.extend(["", *_linked_finding_section(number, finding, report_path)])
+                lines.extend(["", *_linked_finding_section(number, finding, report_path, numbers)])
             else:
-                lines.extend(["", *_finding_section(number, finding)])
+                lines.extend(["", *_finding_section(number, finding, numbers)])
     else:
         stopped = manifest.get("scan", {}).get("status") in {
             "failed",
