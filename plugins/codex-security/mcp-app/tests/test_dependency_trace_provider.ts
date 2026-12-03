@@ -199,7 +199,7 @@ test("manifest fingerprints and declarations need no external tool", async (t) =
   }
 });
 
-test("OpenGrep follows a same-file caller and records an imported alias as a candidate", async (t) => {
+test("OpenGrep reports the caller and imported alias without scheduling a ruleless scan", async (t) => {
   if (!(await available("opengrep"))) return t.skip("OpenGrep required");
   const dirs = createTemporaryDirectories(true);
   t.after(() => dirs.cleanup());
@@ -228,7 +228,7 @@ test("OpenGrep follows a same-file caller and records an imported alias as a can
       },
       signal,
     );
-    assert.equal(result.complete, true, result.reason ?? "incomplete scope");
+    assert.equal(result.complete, false);
     assert.deepEqual(sourceEvidence(result.evidence), [
       {
         source: path,
@@ -240,18 +240,8 @@ test("OpenGrep follows a same-file caller and records an imported alias as a can
         },
       },
     ]);
-    assert.equal(result.next[0]?.symbol, "wrapper");
-    const upstream = await provider.run(
-      {
-        ...result.next[0]!,
-        rules: nativeRules(
-          result.next[0]!.symbol!,
-          path.endsWith(".py") ? "python" : "typescript",
-        ),
-      },
-      signal,
-    );
-    assert.equal(upstream.evidence[0]?.step.from.name, "outer");
+    assert.deepEqual(result.next, []);
+    assert.match(result.reason ?? "", /caller symbols/);
   }
 });
 
@@ -333,10 +323,9 @@ test("dense source files retain every call beyond the old processing cap", async
     },
     signal,
   );
-  assert.equal(result.complete, true, result.reason ?? "incomplete scope");
   assert.equal(result.evidence.length, 96);
   assert.equal(result.evidence.at(-1)?.step.from.name, "wrapper_95");
-  assert.ok(result.next.some(({ symbol }) => symbol === "wrapper_95"));
+  assert.deepEqual(result.next, []);
 
   await writeFile(
     join(root, path),
@@ -354,7 +343,6 @@ test("dense source files retain every call beyond the old processing cap", async
     },
     signal,
   );
-  assert.equal(all.complete, true, all.reason ?? "incomplete native scan");
   assert.equal(all.evidence.length, 641);
   assert.equal(all.evidence.at(-1)?.line, 643);
 });

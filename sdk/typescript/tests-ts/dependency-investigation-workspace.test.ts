@@ -71,40 +71,23 @@ test("independent workspace connections retain source work and the original grap
   await using b = connect();
   const { call: write } = await a.tools(),
     { call: read } = await b.tools();
-  const update = "update_codex_security_graph",
-    query = "query_codex_security_graph";
+  const update = "update-graph",
+    query = "query-graph";
   const plan = { plan: [{ step: "Check caller", status: "in_progress" }] };
-  await write("update_plan", plan);
+  await write("update-plan", plan);
   await write(update, {
     sourceWork: {
-      operation: "append_roster_page",
-      id: "apps",
-      owner: "one",
+      operation: "record_search",
       paths,
       search: "manifests",
-      sourceRefs: [],
       gaps: [],
-      declaredComplete: true,
     },
   });
-  const assign = {
-    operation: "assign_partition",
-    id: "app",
-    rosterId: "apps",
-    owner: "one",
-    paths,
-  };
-  await write(update, { sourceWork: assign });
   expect(b.coverage()).toMatchObject({
     plan,
-    sourceWork: { remainingFileCount: 1 },
+    sourceWork: { remaining: paths },
   });
-  await expect(
-    read(update, { sourceWork: { ...assign, id: "duplicate" } }),
-  ).rejects.toThrow(/owner/);
-  await read(update, {
-    sourceWork: { operation: "record_examined", partitionId: "app", paths },
-  });
+  await read(update, { sourceWork: { operation: "mark_examined", paths } });
   expect(a.coverage().limitations).toEqual([]);
   const saved = (await write(update, {
     note: {
@@ -115,16 +98,16 @@ test("independent workspace connections retain source work and the original grap
     },
   })) as { note: { id: string } };
   expect(await read(query, { note: saved.note })).toMatchObject({
-    note: { excerpts: [{ text: manifest }] },
+    note: { value: { kind: "note", sources: [{ excerpt: manifest }] } },
   });
 
-  await write("trace_codex_security_code", {
+  await write("trace-code", {
     package: "example-codec",
     files: paths,
     max_hops: 0,
     time_budget_ms: 5000,
   });
-  await write("ingest_dependency_graph_evidence", {
+  await write("ingest-graph-evidence", {
     receiptId: receipt.sha256,
     textBlock: null,
   });

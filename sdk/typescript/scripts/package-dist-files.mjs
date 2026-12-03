@@ -59,12 +59,12 @@ const distModules = [
   "exploitability/report/audit",
   "exploitability/report/model",
   "exploitability/report/path",
-  "exploitability/report/reader",
   "exploitability/report/renderer",
   "exploitability/report/schema",
   "exploitability/report/synthesis",
   "exploitability/report/text",
   "exploitability/report/ui",
+  "exploitability/schemas",
   "exploitability/source-identity",
   "exploitability/version-tools",
   "classify-scan-severity",
@@ -259,7 +259,6 @@ const distModules = [
 
 export const packageDistFiles = [
   "package/dist/server/embedding-tokenizer.cdx.json",
-  "package/dist/exploitability/graph-session.js",
   ...distModules.flatMap((module) =>
     ["js", "js.map", "d.ts", "d.ts.map"].map(
       (extension) => `package/dist/${module}.${extension}`,

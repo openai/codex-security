@@ -51,7 +51,7 @@ The benchmark initializes five fresh SQLite investigations. Each timed trial wri
 
 ## Pinned upstream suites
 
-The optional suites materialize 23 source snapshots and run ordinary reviewed CVE checks. A caller scope is supplied through the public project config, `exploitability.scope.instructions`. Each isolated checkout combines a pinned upstream source tree and the selected synthetic application or build files. The CLI never receives a case ID, expected verdict or grading rubric.
+The optional suites materialize 23 source snapshots. In CLI mode, `check` runs the investigator and an independent reviewer with `exploitability.scope.instructions` in the project config. With `--hosted`, the harness initializes the same CVE and caller scope with `run init`. A separate agent uses the packaged skill and investigation commands. The harness checks the draft, finalizes it and verifies that the exported report matches the draft. Each isolated checkout combines a pinned upstream source tree and the selected synthetic application or build files. The CLI never receives a case ID, expected verdict or grading rubric.
 
 | Suite        | Cases | What changes                                                                                                                                                                  |
 | ------------ | ----: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -72,15 +72,23 @@ node evals/dependency-reachability/upstream.mjs --cache "$cache" --case fixed-de
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --case task-parameter --cli "$CLI"
 ```
 
-To regrade saved CLI reports, pass `--grade-existing RESULTS_DIR` instead of `--cli PATH`. This re-creates the pinned Git source and preserves the original report bytes.
+To run all 23 cases in both modes, use the same CLI and cache for both commands. The hosted runner needs the built SDK and Node.js TypeScript support.
 
-With no selector, the upstream runner evaluates all 23 cases sequentially. `--help` lists their IDs. `--prepare-only` verifies materialization and every required evidence group against the generated Git commit. A live case checks one assessed location's identity, expected version, deciding source citations, caller-specific conditions and claim approval. Alternatives within an evidence group are equivalent. All groups must be supported by the same assessed use. The expected distribution is nine `potentially_exploitable`, twelve `ruled_out` and two `unknown`. It describes the rubric; actual per-case scores and execution failures are recorded when the suite runs.
+```sh
+runner=evals/dependency-reachability/upstream.mjs
+node "$runner" --cache "$cache" --cli "$CLI" --jobs 3 --out results-cli
+node --experimental-strip-types "$runner" --cache "$cache" --cli "$CLI" --hosted --jobs 3 --out results-hosted
+```
+
+To regrade saved reports, pass `--grade-existing RESULTS_DIR` in place of `--cli PATH`. Keep `--hosted` when regrading hosted reports. This re-creates the pinned Git source and preserves the original report bytes.
+
+With no selector, the upstream runner evaluates all 23 cases sequentially. `--help` lists their IDs. `--prepare-only` verifies materialization and every required evidence group against the generated Git commit. A live case checks one assessed location's identity, expected version, source citations and caller-specific conditions. CLI grades require independently approved claims and deciding evidence. Hosted grades require an unreviewed result and verify each cited excerpt against the stored evidence and the pinned checkout. Alternatives within an evidence group are equivalent. All groups must be supported by the same assessed use. The expected distribution is nine `potentially_exploitable`, twelve `ruled_out` and two `unknown`. It describes the rubric; actual per-case scores and execution failures are recorded when the suite runs.
 
 ### Compare investigator and skill runs
 
 Use the same cache, model, and case IDs for both CLI builds. Each case has an isolated checkout. `sourceSha` identifies the complete staged checkout, including the synthetic application. The output includes execution failures and full-rubric grades. The grader requires a captured checkout trace of the target dependency and validates the scope, timestamps, outcome and completeness of its search audit.
 
-The runner explicitly requests Daybreak Blue for both the CLI investigator and its independent reviewer. The built-in skill baseline also requests Blue. The selected model and account must have access to that program. A custom adapter controls its own model settings.
+The runner explicitly requests Daybreak Blue for the CLI investigator, the independent reviewer and the hosted agent. The built-in skill baseline also requests Blue. The selected model and account must have access to that program. A custom adapter controls its own model settings.
 
 ```sh
 runner=evals/dependency-reachability/upstream.mjs

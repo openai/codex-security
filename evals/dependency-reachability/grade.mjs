@@ -85,7 +85,7 @@ export function exactClaim(claims, ref) {
 }
 
 export function vulnerabilityFor(report, advisoryId, { reviewed = true } = {}) {
-  assert.equal(report.schemaVersion, 3);
+  assert.equal(report.schemaVersion, 4);
   assert.equal(report.status, "complete");
   if (report.subject.kind === "advisory")
     assert.equal(report.subject.id, advisoryId);
@@ -150,8 +150,8 @@ function analysisFor(vulnerability, analyzer) {
   return matches[0];
 }
 
-export function repositoryReport(response, advisoryId) {
-  const vulnerability = vulnerabilityFor(response, advisoryId);
+export function repositoryReport(response, advisoryId, options) {
+  const vulnerability = vulnerabilityFor(response, advisoryId, options);
   const analysis = analysisFor(vulnerability, "repository");
   return {
     claims: analysis.claims,
@@ -179,13 +179,17 @@ export function gradeStack(response, fixture, { reviewed }) {
   assert.equal(vulnerability.findings.length, 1, "one assessed call");
   assert.deepEqual(vulnerability.result.findingRefs, [0]);
   const [finding] = vulnerability.findings;
-  assert.equal(coverage.observations.length, 1, "one captured caller");
-  const [observed] = coverage.observations;
-  assert.equal(observed.observationId, "captures/0/stacks/0");
-  assert.equal(observed.assessmentId, finding.conclusionClaim.id);
+  const id = "captures/0/stacks/0";
+  assert.equal(finding.observationId, id);
+  assert.deepEqual(coverage.observations, {
+    ids: [id],
+    observed: 1,
+    noMatch: 0,
+    noCoverage: 0,
+  });
   if (reviewed) {
     assert.equal(audit.reviews.length, 1, "one review decision");
-    assert.equal(audit.reviews[0].assessmentId, observed.assessmentId);
+    assert.equal(audit.reviews[0].assessmentId, finding.conclusionClaim.id);
     assert.match(audit.reviews[0].reason, /\S/u);
   } else assert.equal(audit.reviews, undefined, "offline finalization");
 
@@ -193,77 +197,80 @@ export function gradeStack(response, fixture, { reviewed }) {
   const match = { sinkId: "sum", rawIndex: 0 };
   const attributed = Boolean(observation.frames[0].package);
   const item = {
-    id: observed.observationId,
+    id,
     captureIndex: 0,
     stackIndex: 0,
     origin,
     status: "observed",
-    scopeConflicts: [],
     sinkMatches: attributed ? [match] : [],
     leads: attributed ? [] : [match],
-    stack: observation,
   };
-  for (const field of [
-    "status",
-    "origin",
-    "scopeConflicts",
-    "sinkMatches",
-    "leads",
-  ])
-    assert.deepEqual(observed[field], item[field], field);
-  assert.deepEqual(observed.labels, scope);
-  assert.equal(observed.observedAt, observation.observedAt);
-  assert.equal(observed.capturedFrameCount, observation.frames.length);
-  const indices = observed.frames.map(({ rawIndex, frame }) => {
-    assert.deepEqual(
-      frame,
-      observation.frames[rawIndex],
-      "original capture selection",
-    );
-    return rawIndex;
+  const receiptId = evidenceHash([audit.inputDigest, id]);
+  const capture = { server: "stack-packet", tool: "capture", receiptId };
+  const receipts = evidence.receipts;
+  assert.deepEqual(
+    receipts[receiptId],
+    {
+      ...capture,
+      ...item,
+      labels: scope,
+      observedAt: observation.observedAt,
+      capturedFrameCount: observation.frames.length,
+    },
+    "original capture summary",
+  );
+  const originalPayloadSha256 = evidenceHash({
+    structuredContent: { ...item, stack: observation },
   });
   const caller = observation.frames.findIndex(
     (frame) => frame.name === "parseBatch" && frame.location === "server.cjs",
   );
-  assert(
-    caller > 0 && indices.includes(caller) && indices.includes(0),
-    "caller and sink frame citations",
-  );
-  const digest = evidenceHash({ structuredContent: item });
-  const receipts = Object.values(evidence.receipts);
-  for (const index of indices) {
-    const ref = {
-      receiptId: observed.receiptId,
-      originalPayloadSha256: digest,
-      selection: { textBlock: null, record: ["stack", "frames", index] },
-    };
+  assert(caller > 0, "captured caller");
+  const frames = new Set();
+  for (const ref of finding.decidingEvidence) {
+    if (ref.kind !== "receipt" || ref.receiptId !== receiptId) continue;
+    const index = ref.selection.record[2];
     assert(
-      receipts.some((row) =>
-        isDeepStrictEqual(row, {
-          ...ref,
-          server: "stack-packet",
-          tool: "capture",
-        }),
-      ),
-      "original captured evidence",
+      Number.isSafeInteger(index) && observation.frames[index],
+      "captured frame index",
     );
-    assert(
-      finding.decidingEvidence.some((row) =>
-        isDeepStrictEqual(row, {
-          ...ref,
-          kind: "receipt",
-        }),
-      ),
+    const selection = { textBlock: null, record: ["stack", "frames", index] };
+    assert.deepEqual(
+      ref,
+      { kind: "receipt", receiptId, originalPayloadSha256, selection },
       "deciding frame citation",
     );
+    const row =
+      "receipt:" +
+      evidenceHash({
+        server: capture.server,
+        origin: { tool: capture.tool, arguments: { id } },
+        payloadSha256: originalPayloadSha256,
+        selection,
+      });
+    assert.deepEqual(
+      receipts[row],
+      {
+        ...capture,
+        originalPayloadSha256,
+        selection,
+        result: observation.frames[index],
+      },
+      "original capture selection",
+    );
+    frames.add(index);
   }
+  assert(
+    frames.has(caller) && frames.has(0),
+    "caller and sink frame citations",
+  );
   const validate = sourceReader(repo, target.sha);
   const ranges = finding.decidingEvidence
     .filter((r) => r.kind === "source")
     .map((ref) => {
       const range = validate(ref);
       const source = Object.values(evidence.sources).find(
-        (s) => rangeKey(s) === rangeKey(ref) && s.commit === ref.commit,
+        (s) => rangeKey(s) === rangeKey(ref),
       );
       assert(source, "retained source for the deciding range");
       validate(source);
@@ -347,12 +354,12 @@ export function gradeStack(response, fixture, { reviewed }) {
     verdict,
     inputDigest: audit.inputDigest,
     sourceRanges: ranges.length,
-    receipts: receipts.length,
+    receipts: Object.keys(receipts).length,
   };
 }
 
-function rangeKey({ path, startLine, endLine }) {
-  return JSON.stringify([path, startLine, endLine]);
+function rangeKey({ path, startLine, endLine, commit }) {
+  return JSON.stringify([path, startLine, endLine, commit]);
 }
 
 function receiptKey(ref) {
@@ -427,10 +434,7 @@ function reviewedEvidence(report, conclusion, supportingClaims) {
   const keyFor = (ref) =>
     "claim:" + JSON.stringify([ref.id, ref.revision, ref.hash]);
   for (const claim of selected) {
-    assert(
-      claim.state === "approved" && claim.decision?.accepted === true,
-      "approved premise",
-    );
+    assert(claim.state === "approved", "approved premise");
     const refs = new Map(
       (claim.dependencies ?? []).map((ref) => [keyFor(ref), ref]),
     );
@@ -503,12 +507,30 @@ function reviewedEvidence(report, conclusion, supportingClaims) {
   return { sources, receipts };
 }
 
+// A hosted caller exports its own conclusions. Require original, pinned source
+// for every displayed range without conferring the check command's approval.
+export function hostedCitations(report, use, read) {
+  const sources = new Map();
+  for (const [id, source] of Object.entries(report.claimEvidence.sources)) {
+    assert.equal(id, evidenceHash(source), "hosted source identity");
+    sources.set(rangeKey(source), source);
+  }
+  return use.evidence.map((citation) => {
+    const source = sources.get(rangeKey(citation));
+    assert(source, "hosted citation was recorded");
+    const verified = read(source);
+    assert.equal(
+      source.excerpt.replaceAll("\r\n", "\n").replace(/\n$/u, ""),
+      verified.excerpt,
+      "original source excerpt",
+    );
+    return verified;
+  });
+}
+
 export function approvedCitations(report, use, read) {
   const claim = exactClaim(report.claims, use.conclusionClaim);
-  assert(
-    claim.state === "approved" && claim.decision?.accepted === true,
-    "independent approval",
-  );
+  assert(claim.state === "approved", "independent approval");
   assert.equal(
     claim.payload?.kind,
     "use",
@@ -520,10 +542,8 @@ export function approvedCitations(report, use, read) {
   assert(Array.isArray(approvedUse.evidence), "approved source evidence");
   const reviewed = new Map();
   const selected = reviewedEvidence(report, claim, use.supportingClaims);
-  for (const source of approvedUse.evidence) {
-    const commit = source.commit ?? approvedUse.place?.revision;
-    reviewed.set(rangeKey(source), { ...source, commit });
-  }
+  for (const source of approvedUse.evidence)
+    reviewed.set(rangeKey(source), source);
   if (use.supportingClaims !== undefined) {
     for (const [key, source] of selected.sources) reviewed.set(key, source);
   }
@@ -536,10 +556,7 @@ export function approvedCitations(report, use, read) {
   for (const citation of use.evidence) {
     const source = reviewed.get(rangeKey(citation));
     read(source);
-    read({
-      ...citation,
-      commit: citation.commit ?? use.place?.revision ?? source.commit,
-    });
+    read(citation);
   }
   const deciding = use.decidingEvidence;
   assert(Array.isArray(deciding), "reported deciding evidence");
@@ -577,20 +594,14 @@ export function approvedCitations(report, use, read) {
 // Compare report citations with replies recorded by the independent MCP process.
 export function gradeEvidenceSource(report, use, { calls, withAccess }) {
   const claim = exactClaim(report.claims, use.conclusionClaim);
-  assert(
-    claim.state === "approved" && claim.decision.accepted === true,
-    "approved runtime observations",
-  );
+  assert(claim.state === "approved", "approved runtime observations");
   const records = claim.payload.use.observations;
-  const compact = ({ server, record, supports }) => ({
-    server,
-    record,
-    supports,
-  });
   assert.deepEqual(
-    use.observations.map(compact),
-    records.map(({ server, quote, supports }) => ({
+    use.observations,
+    records.map(({ server, tool, sha256, quote, supports }) => ({
       server,
+      tool,
+      sha256,
       record: quote,
       supports: supports.filter((s) =>
         ["running", "access", "affected_copy"].includes(s),
@@ -617,15 +628,12 @@ export function gradeEvidenceSource(report, use, { calls, withAccess }) {
       continue;
     }
     assert(
-      records.some((ref, index) => {
-        const shown = use.observations[index];
+      records.some((ref) => {
         if (
           !ref.supports.includes(support) ||
           ref.server !== "service_records" ||
           ref.tool !== tool ||
-          !ref.quote?.trim() ||
-          (shown.tool !== undefined && shown.tool !== ref.tool) ||
-          (shown.sha256 !== undefined && shown.sha256 !== ref.sha256)
+          !ref.quote?.trim()
         )
           return false;
         const receipt = report.claimEvidence.receipts[ref.sha256];
