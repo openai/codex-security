@@ -52,10 +52,14 @@ assert.ok(
   ),
 );
 assert.ok(
-  config.extensions.includes("file://./assertions/sastbench-metrics.mts:beforeAll"),
+  config.extensions.includes(
+    "file://./assertions/sastbench-metrics.mts:beforeAll",
+  ),
 );
 const derivedMetrics = new Map(
-  beforeAll({ suite: config }).suite.derivedMetrics.map(({ name, value }) => [name, value] as const),
+  beforeAll({ suite: config }).suite.derivedMetrics.map(
+    ({ name, value }) => [name, value] as const,
+  ),
 );
 for (const metric of [
   "strict_precision",
