@@ -2,6 +2,7 @@
 
 Audit the repository's architecture, entry points, and security boundaries independently. Follow attacker-controlled input through effective controls to sensitive operations. Use the surfaces you encounter to choose which vulnerability classes to investigate.
 
+- Inspect access rules that the platform enforces directly from configuration or metadata, even without an application caller. Trace who can do what to which resources under the checked-in rule after other controls apply. Do not assume the attacker can edit the rule. State any unverified role assignment or deployment setting the attack requires.
 - At object reads and state changes, check authentication, ownership, tenant isolation, and authorization differences between sibling operations.
 - At query builders, renderers, and interpreters, check SQL or NoSQL injection, XSS, template or command injection, and unsafe deserialization.
 - At file and network boundaries, check traversal, unsafe uploads, open redirects, SSRF, and sensitive data exposure.
