@@ -379,7 +379,9 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
         # A derived report can disappear even when all sealed inputs are unchanged.
         db.require_recorded_manifest_digest(scan, scan_dir)
         prepared = _prepare_scan_finalization(
-            scan_dir, expected_coverage_mode=db.expected_coverage_mode(scan)
+            scan_dir,
+            expected_coverage_mode=db.expected_coverage_mode(scan),
+            render_sealed_report=False,
         )
         db.verify_manifest_binding(scan, prepared.manifest)
         return prepared.was_sealed
