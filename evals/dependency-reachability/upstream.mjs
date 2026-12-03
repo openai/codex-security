@@ -12,11 +12,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { invokeCli, writeCliLogs } from "./cli.mjs";
-import { commitFixture, jsonFile } from "./fixtures.mjs";
+import { commitFixture, jsonFile, sha256 } from "./fixtures.mjs";
 import { cases } from "./upstream/cases.mjs";
 import { gradeSnapshot, validateSnapshot } from "./upstream/grade.mjs";
 
-const usage = `Usage: node upstream.mjs --cache DIR [--suite mailparser|pillow|backstage] [--case ID]
+const usage = `Usage: node upstream.mjs --cache DIR [--suite mailparser|pillow|backstage|thumbor|zulip] [--case ID]
        (--prepare-only | --cli PATH | --skill-baseline | --grade-existing RESULTS_DIR) [--jobs N] [--model MODEL] [--out NEW_DIR]
        For --skill-baseline, append -- COMMAND [ARG...] to evaluate a local adapter.
 Fetch verified public inputs using: python3 upstream/assets.py fetch CACHE`;
@@ -78,6 +78,17 @@ for (const signal of ["SIGINT", "SIGTERM"])
 const results = [];
 let saved = Promise.resolve();
 console.log("Results: " + out);
+// Only time the investigator, including its process startup and response.
+// Keep the question identity and duration even when the invocation fails.
+async function timedInvocation(result, question, invoke) {
+  result.promptSha256 = sha256(question);
+  const start = performance.now();
+  try {
+    return await invoke();
+  } finally {
+    result.elapsedMs = Math.round(performance.now() - start);
+  }
+}
 async function runCase(scenario, runSkill) {
   const scratch = await mkdtemp(join(tmpdir(), "upstream-eval-"));
   const dest = join(out, scenario.id);
@@ -124,18 +135,16 @@ async function runCase(scenario, runSkill) {
     if (runSkill) {
       result.status = "execution_error";
       const { runBaseline } = await import("./upstream/skill-baseline.mjs");
-      const start = performance.now();
-      const { answer, grade, usage, promptSha256 } = await runBaseline(
-        runSkill,
+      const { answer, grade, usage } = await runBaseline(
+        (cwd, prompt, schema) =>
+          timedInvocation(result, prompt, () => runSkill(cwd, prompt, schema)),
         scenario,
         repo,
         sha,
       );
-      result.elapsedMs = Math.round(performance.now() - start);
       Object.assign(result, {
         grade,
         usage,
-        promptSha256,
         evaluator: adapter.length ? "adapter" : "attack-path-analysis",
       });
       await jsonFile(join(dest, "answer.json"), answer);
@@ -159,9 +168,11 @@ async function runCase(scenario, runSkill) {
         "--json",
       ];
       if (values.model) args.push("--model", values.model);
-      const start = performance.now();
-      const proc = await invokeCli(cli, repo, args, { signal: abort.signal });
-      result.elapsedMs = Math.round(performance.now() - start);
+      const proc = await timedInvocation(
+        result,
+        JSON.stringify([scenario.cve, scenario.callerScope]),
+        () => invokeCli(cli, repo, args, { signal: abort.signal }),
+      );
       await writeCliLogs(dest, proc);
       if (proc.code !== 0) {
         result.status = "execution_error";
@@ -195,6 +206,7 @@ async function runCase(scenario, runSkill) {
       JSON.stringify(
         {
           model: values.model ?? null,
+          ...(cli || values["skill-baseline"] ? { timing: "invocation" } : {}),
           results: selected.flatMap((c) =>
             results.filter((r) => r.id === c.id),
           ),

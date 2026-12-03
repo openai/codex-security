@@ -52,6 +52,10 @@ export function commitFixture(repo) {
       repo,
       "-c",
       "commit.gpgSign=false",
+      // A large one-commit fixture can trigger a detached repack that runs
+      // during the timed investigation and races removal of the checkout.
+      "-c",
+      "maintenance.auto=false",
       "commit",
       "--quiet",
       "-m",

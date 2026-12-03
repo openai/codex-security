@@ -1,5 +1,12 @@
+import { thumborCases } from "./thumbor/cases.mjs";
+import { zulipCases } from "./zulip-cases.mjs";
+
 // Historical attack-path prompts; the investigator receives only the question.
 export const questions = new Map([
+  ...[...thumborCases, ...zulipCases].map(({ id, cve, callerScope }) => [
+    id,
+    `Assess ${cve}. ${callerScope} For this source-only question, use exploitable if the caller can reach the affected operation with controlled input under the stated assumptions.`,
+  ]),
   ...["affected-decode", "fixed-decode"].map((id) => [
     id,
     "Assess CVE-2023-4863 in libwebp for this Pillow checkout. The flaw is a heap overflow when decoding Huffman tables in a crafted lossless WebP. Upstream fixed it in 1.3.2. Assume the official Linux CPython 3.12 x86_64 manylinux_2_28 wheel built for this release. An attacker supplies the bytes in request_body to Image.open(BytesIO(request_body)).load(). Can this caller trigger the advisory? Report the bundled libwebp version.",

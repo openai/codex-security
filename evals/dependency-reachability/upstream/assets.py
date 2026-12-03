@@ -54,15 +54,20 @@ def fetch(cache):
         print(name, flush=True)
 
 
-def materialize(cache, destination, case):
-    source = cached(cache, f"{case['repository']}@{case['revision']}")
-    destination.mkdir()
+def extract(source, destination):
     # tarfile's data filter rejects archive traversal, escaping links and devices.
     with tarfile.open(source, "r:gz") as archive:
         archive.extractall(destination, filter="data")
     (checkout,) = destination.iterdir()
     if checkout.is_symlink() or not checkout.is_dir():
         raise ValueError("Expected one upstream source directory")
+    return checkout
+
+
+def materialize(cache, destination, case):
+    source = cached(cache, f"{case['repository']}@{case['revision']}")
+    destination.mkdir()
+    checkout = extract(source, destination)
     new_directories = set()
     with ExitStack() as handles:
         packages = {}
@@ -82,6 +87,15 @@ def materialize(cache, destination, case):
                 content = (
                     json.dumps(file["value"], ensure_ascii=False, indent=2) + "\n"
                 ).encode()
+            elif kind == "src":
+                # Include the dependency implementation without its tests and sample data.
+                pinned = cached(cache, f"{file['repository']}@{file['revision']}")
+                with tempfile.TemporaryDirectory(dir=destination) as tmp:
+                    src = extract(pinned, Path(tmp)) / "src"
+                    if src.is_symlink() or not src.is_dir():
+                        raise ValueError("Expected an upstream src directory")
+                    src.rename(dest)
+                continue
             elif kind == "git":
                 content = cached(
                     cache, f"{file['repository']}@{file['revision']}:{file['source']}"

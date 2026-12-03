@@ -51,30 +51,34 @@ The benchmark initializes five fresh SQLite investigations. Each timed trial wri
 
 ## Pinned upstream suites
 
-The optional suites materialize 23 source snapshots and run ordinary reviewed CVE checks. A caller scope is supplied through the public project config, `exploitability.scope.instructions`. Each isolated checkout combines a pinned upstream source tree and the selected synthetic application or build files. The CLI never receives a case ID, expected verdict or grading rubric.
+The optional suites exercise ordinary reviewed CVE checks in 30 cases on pinned source snapshots. A caller scope is supplied through the public project config, `exploitability.scope.instructions`. Each isolated checkout combines a pinned upstream source tree and the selected synthetic application or build files. The CLI never receives a case ID, expected verdict or grading rubric.
 
-| Suite        | Cases | What changes                                                                                                                                                                  |
-| ------------ | ----: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mailparser` |    16 | Direct and queued parsing, disabled or unmounted routing, an external recipient, a backported address parser, filtered headers, MIME-part promotion and ZIP extraction paths. |
-| `pillow`     |     6 | WebP decode versus encode, official wheel selection, a backported system library, and which library copy a synthetic worker has loaded.                                       |
-| `backstage`  |     1 | Which inputs the configured task API, catalog, template and skeleton actually expose to the sandboxed operation.                                                              |
+| Suite        | Cases | What changes                                                                                                                                                                                  |
+| ------------ | ----: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mailparser` |    16 | Direct and queued parsing, disabled or unmounted routing, an external recipient, a backported address parser, filtered headers, MIME-part promotion and ZIP extraction paths.                 |
+| `pillow`     |     6 | WebP decode versus encode, official wheel selection, a backported system library, and which library copy a synthetic worker has loaded.                                                       |
+| `thumbor`    |     4 | Four real HTTP requests against one Thumbor checkout and one Pillow wheel. Two reach the libwebp Huffman table builder. See the [caller paths and native replay](upstream/thumbor/README.md). |
+| `zulip`      |     3 | [Time two analyzers on Zulip 7.3](upstream/zulip.md). Trace attachments, avatars and animated emoji through the same full application and its pinned Pillow release.                          |
+| `backstage`  |     1 | Which inputs the configured task API, catalog, template and skeleton actually expose to the sandboxed operation.                                                                              |
 
-The SHA-256 manifest pins five GitHub archives by full revision, ten selected upstream files and two published npm archives. Snapshot preparation also checks the MIME packages' lockfile SHA-512 integrity and individual file hashes. Upstream source is staged as inert evidence. The checkout's dependency installation scripts and application code are never executed by the snapshot builder. The published wheel manifests describe the exact wheel artifacts in those cases. Rollout records and application overlays are synthetic.
+The SHA-256 manifest pins eight GitHub archives by full revision, ten selected upstream files and two published npm archives. Snapshot preparation also checks the MIME packages' lockfile SHA-512 integrity and individual file hashes. Upstream source is staged as inert evidence. The checkout's dependency installation scripts and application code are never executed by the snapshot builder. The published wheel manifests describe the exact wheel artifacts in those cases. Rollout records and application overlays are synthetic.
 
-Fetch the sources once into a local cache (about 226 MiB). This optional step uses Python 3.12 or later with HTTPS access to GitHub and npm. Snapshot assembly and verification then work offline. Live runs use the selected CLI's OSV access and model credentials. Put OpenGrep on `PATH` and use a private temporary directory visible inside the Codex sandbox. On Linux, avoid setting `TMPDIR` under `/dev/shm`. Preparation can succeed there even when the investigator cannot see the checkout.
+Fetch the sources once into a local cache (about 293 MiB). This optional step uses Python 3.12 or later with HTTPS access to GitHub and npm. Snapshot assembly and verification then work offline. Live runs use the selected CLI's OSV access and model credentials. Put OpenGrep on `PATH` and use a private temporary directory visible inside the Codex sandbox. On Linux, avoid setting `TMPDIR` under `/dev/shm`. Preparation can succeed there even when the investigator cannot see the checkout.
 
 ```sh
 cache=$(mktemp -d)
 python3 evals/dependency-reachability/upstream/assets.py fetch "$cache"
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --prepare-only
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --suite mailparser --cli "$CLI"
+node evals/dependency-reachability/upstream.mjs --cache "$cache" --suite zulip --cli "$CLI"
+node evals/dependency-reachability/upstream.mjs --cache "$cache" --suite thumbor --cli "$CLI"
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --case fixed-decode --cli "$CLI"
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --case task-parameter --cli "$CLI"
 ```
 
 To regrade saved CLI reports, pass `--grade-existing RESULTS_DIR` instead of `--cli PATH`. This re-creates the pinned Git source and preserves the original report bytes.
 
-With no selector, the upstream runner evaluates all 23 cases sequentially. `--help` lists their IDs. `--prepare-only` verifies materialization and every required evidence group against the generated Git commit. A live case checks one assessed location's identity, expected version, deciding source citations, caller-specific conditions and claim approval. Alternatives within an evidence group are equivalent. All groups must be supported by the same assessed use. The expected distribution is nine `potentially_exploitable`, twelve `ruled_out` and two `unknown`. It describes the rubric; actual per-case scores and execution failures are recorded when the suite runs.
+With no selector, the upstream runner evaluates all 30 cases sequentially. `--help` lists their IDs. `--prepare-only` verifies materialization and every required evidence group against the generated Git commit. A live case checks one assessed location's identity, expected version, deciding source citations, caller-specific conditions and claim approval. Alternatives within an evidence group are equivalent. All groups must be supported by the same assessed use. The expected distribution is thirteen `potentially_exploitable`, fifteen `ruled_out` and two `unknown`. It describes the rubric; actual per-case scores and execution failures are recorded when the suite runs.
 
 ### Compare investigator and skill runs
 
