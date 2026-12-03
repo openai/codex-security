@@ -5,23 +5,40 @@ import os from "node:os";
 import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
-import config from "../promptfooconfig.sastbench.mts";
-import sampleConfig from "../promptfooconfig.sastbench-sample.mts";
+import { parse } from "yaml";
+import { beforeAll } from "../assertions/sastbench-metrics.mts";
 
 const sastbenchRoot = path.resolve(import.meta.dirname, "..");
 const evalRoot = path.resolve(sastbenchRoot, "..");
+const entryConfig = parse(
+  fs.readFileSync(
+    path.join(sastbenchRoot, "promptfooconfig.sastbench.yaml"),
+    "utf8",
+  ),
+);
+assert.equal(entryConfig.$ref, "./promptfooconfig.sastbench.yaml");
+const config = parse(
+  fs.readFileSync(path.resolve(evalRoot, entryConfig.$ref), "utf8"),
+);
+const sampleConfig = parse(
+  fs.readFileSync(
+    path.join(sastbenchRoot, "promptfooconfig.sastbench-sample.yaml"),
+    "utf8",
+  ),
+);
 const packageJson = JSON.parse(
   fs.readFileSync(path.join(evalRoot, "package.json"), "utf8"),
 );
 
-const [provider] = config.providers;
+const providerPath = path.resolve(evalRoot, config.providers[0].$ref);
+const provider = parse(fs.readFileSync(providerPath, "utf8"));
 assert.match(provider.id, /^openai:codex-sdk:/);
 assert.deepEqual(provider.config.additional_directories, [
   "{{env.SASTBENCH_GIT_CACHE_ROOT}}",
   "{{target_repo}}",
 ]);
 assert.equal(provider.config.cli_env, undefined);
-assert.equal("evaluateOptions" in config, false);
+assert.equal(config.evaluateOptions?.maxConcurrency, undefined);
 assert.equal(config.tests, "file://./scripts/sastbench-lib.mts:generateTests");
 assert.deepEqual(
   config.defaultTest.assert.map(
@@ -34,8 +51,11 @@ assert.ok(
     "file://./assertions/sastbench-metrics.mts:afterEach",
   ),
 );
+assert.ok(
+  config.extensions.includes("file://./assertions/sastbench-metrics.mts:beforeAll"),
+);
 const derivedMetrics = new Map(
-  config.derivedMetrics.map(({ name, value }) => [name, value] as const),
+  beforeAll({ suite: config }).suite.derivedMetrics.map(({ name, value }) => [name, value] as const),
 );
 for (const metric of [
   "strict_precision",
@@ -74,12 +94,13 @@ assert.equal(
   }),
   0,
 );
+assert.equal(sampleConfig.$ref, entryConfig.$ref);
 assert.equal(
   sampleConfig.tests,
   "file://./scripts/sastbench-lib.mts:generateSampleTests",
 );
-assert.equal(sampleConfig.providers, config.providers);
-assert.equal(sampleConfig.derivedMetrics, config.derivedMetrics);
+assert.equal(sampleConfig.providers, undefined);
+assert.equal(sampleConfig.derivedMetrics, undefined);
 
 assert.match(packageJson.scripts["eval:sastbench"], /run-promptfoo\.mts eval/);
 assert.match(packageJson.scripts["eval:sastbench"], /--no-cache/);
@@ -92,11 +113,11 @@ assert.doesNotMatch(
 );
 assert.match(
   packageJson.scripts["validate:sastbench:sample"],
-  /run-promptfoo\.mts validate config -c .\/sastbench\/promptfooconfig\.sastbench-sample\.mts/,
+  /run-promptfoo\.mts validate config -c .\/sastbench\/promptfooconfig\.sastbench-sample\.yaml/,
 );
 assert.match(
   packageJson.scripts["eval:sastbench:sample"],
-  /run-promptfoo\.mts eval -c .\/sastbench\/promptfooconfig\.sastbench-sample\.mts/,
+  /run-promptfoo\.mts eval -c .\/sastbench\/promptfooconfig\.sastbench-sample\.yaml/,
 );
 assert.match(packageJson.scripts["eval:sastbench:sample"], /--no-cache/);
 assert.match(packageJson.scripts["eval:sastbench:sample"], /--no-share/);

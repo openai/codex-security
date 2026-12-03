@@ -7,7 +7,6 @@ import path from "node:path";
 import test, { after, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { parse } from "yaml";
-import sastbench from "../sastbench/promptfooconfig.sastbench.mts";
 import { CODEX_EXECUTABLE_VERSION } from "../../../sdk/typescript/dist/version.js";
 import { beforeAll } from "./triage-provider.mts";
 
@@ -1273,15 +1272,17 @@ if (fs.existsSync(${JSON.stringify(failure)})) {
         ...promptfooEnvironment(root),
         CODEX_MCP_NODE_PATH: process.execPath,
       };
-      const template =
-        suite === "SAST"
-          ? sastbench
-          : parse(
-              fs.readFileSync(
-                path.join(evalRoot, "promptfooconfig.calibration.yaml"),
-                "utf8",
-              ),
-            );
+      const template = parse(
+        fs.readFileSync(
+          path.join(
+            evalRoot,
+            suite === "SAST"
+              ? "promptfooconfig.sastbench.yaml"
+              : "promptfooconfig.calibration.yaml",
+          ),
+          "utf8",
+        ),
+      );
       const provider = providerConfig(
         suite === "SAST" ? "sastbench" : "calibration",
       );
@@ -1304,6 +1305,7 @@ if (fs.existsSync(${JSON.stringify(failure)})) {
       fs.writeFileSync(
         configPath,
         JSON.stringify({
+          derivedMetrics: template.derivedMetrics,
           extensions: legacy
             ? [...extensions, ...(template.extensions ?? [])]
             : template.extensions,
@@ -1364,6 +1366,16 @@ if (fs.existsSync(${JSON.stringify(failure)})) {
           initial.output,
         );
       }
+      function checkAggregates(db: DatabaseSync) {
+        if (suite !== "SAST") return;
+        const row = db
+          .prepare("SELECT prompts FROM evals ORDER BY created_at DESC LIMIT 1")
+          .get();
+        const scores = JSON.parse(row?.prompts as string)[0].metrics.namedScores;
+        // Neither a provider error nor the synthetic "ok" is a valid verdict.
+        assert.equal(scores.execution_or_parse_error_rate, 1);
+      }
+      checkAggregates(initialDatabase);
       initialDatabase.close();
       if (!legacy) {
         fs.writeFileSync(
@@ -1410,6 +1422,9 @@ if (fs.existsSync(${JSON.stringify(failure)})) {
       const resumed = await invoke(evalArgs("--resume"), environment);
       assert.equal(resumed.code, 0, resumed.output);
 
+      const resumedDatabase = openDatabase(environment);
+      checkAggregates(resumedDatabase);
+      resumedDatabase.close();
       const resumedResult = storedReplayResult(environment, stored.id);
       // Match the viewer: prefer saved inputVars, then the resolved test-case vars.
       const replayVariables =

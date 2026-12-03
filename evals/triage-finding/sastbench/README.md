@@ -53,7 +53,7 @@ pnpm --dir evals/triage-finding run eval:sastbench:sample \
   --output ./artifacts/sastbench-results/representative-sample.promptfoo.jsonl
 ```
 
-`eval:sastbench:sample` always passes `--no-cache --no-share` and defaults to 32 concurrent cases, so check your provider’s capacity and budget before starting. If capacity errors occur, use Promptfoo's `--retry-errors` mode at lower concurrency so successful rows stay in the same evaluation.
+`eval:sastbench:sample` always passes `--no-cache --no-share` and defaults to 32 concurrent cases, so check your provider’s capacity and budget before starting. If capacity errors occur, use Promptfoo's `--retry-errors` mode at lower concurrency so successful rows stay in the same evaluation. After retry, Promptfoo retains the weighted counters but drops derived rates from the saved summary. Use the [formulas below](#aggregate-metric-definitions) with those counters.
 
 The `representative-100-v1` selection retains its established `en-US` collation for paired baseline comparisons. It allocates each class proportionally across scanner evidence-size buckets (`1`, `2-3`, `4-10`, and `11+` locations), then uses seeded systematic sampling ordered by repository, CWE, language, and original case index. It preserves the original opaque case IDs so baseline and candidate skill runs compare the same findings.
 
@@ -76,7 +76,7 @@ Both evaluation scripts pass `--no-cache --no-share`. Keep the checkout, skill, 
 
 ## Inspect native metrics
 
-Promptfoo computes the SastBench confusion matrix, strict and decided-only metrics, abstention rates, workflow rates, and error rates while the evaluation runs. The `afterEach` extension adds counters to every row, including provider errors, and weights representative-sample counters back to the full benchmark population. The `derivedMetrics` section in `promptfooconfig.sastbench.mts` calculates the aggregate results.
+Promptfoo computes the SastBench confusion matrix, strict and decided-only metrics, abstention rates, workflow rates, and error rates while the evaluation runs. The `afterEach` extension adds counters to every row, including provider errors, and weights representative-sample counters back to the full benchmark population. The `beforeAll` hook in `assertions/sastbench-metrics.mts` registers aggregate formulas on every run, including retries and resumes.
 
 ### Verdict mapping
 
