@@ -107,13 +107,14 @@ export function errorMessage(error: unknown): string {
 }
 
 export function exceedsContext(error: unknown) {
+  if (asRecord(error)?.code === "context_length_exceeded") return true;
+  const message = errorMessage(error);
   return (
-    asRecord(error)?.code === "context_length_exceeded" ||
-    /\binput exceeds the maximum length of \d+ characters\b/i.test(
-      errorMessage(error),
+    /\binput exceeds the maximum length of \d+(?:,\d{3})* characters\b/i.test(
+      message,
     ) ||
     /\b(?:context_length_exceeded|context (?:length|window) exceeded|maximum context length is|exceeds? (?:the |this model's |the model's )?context (?:length|window)|(?:ran out of room in|exceeded) (?:the |this model's |the model's )?context window)\b/i.test(
-      errorMessage(error),
+      message,
     )
   );
 }

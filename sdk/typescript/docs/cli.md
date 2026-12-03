@@ -1422,6 +1422,12 @@ such as worker retries and duplicate-comparison failures. Diagnostic text is pre
 saved failures, receipts, and patch-risk summaries. Review it for sensitive
 information before sharing; upstream Codex output may already be redacted.
 
+A Deep Scan `finding_comparison_failed` event can precede a successful retry.
+If a batch exceeds the model's context window or input length limit, Deep Scan
+retries smaller comparisons for findings that cite the same file. This can take
+many more requests. Pairs that still exceed the limit stay separate. See
+`scan.scope.limitations` in the manifest for details.
+
 Keep state and reports when recovering authentication or locking problems.
 Finish older-version operations before upgrading. Never remove
 `.codex-security-scan.sqlite3` during an operation. Stop all operations using the
