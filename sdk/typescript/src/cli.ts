@@ -49,6 +49,7 @@ import {
 import { tmpdir } from "node:os";
 import {
   basename,
+  delimiter,
   dirname,
   extname,
   isAbsolute,
@@ -440,6 +441,7 @@ import {
 } from "./targets.js";
 import {
   inspectTrustedExecutable,
+  isWithin,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
 import {
@@ -1789,43 +1791,45 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     );
     const configuredPython =
       pythonPath ?? environmentEntry(environment, "PYTHON");
-    const repositoryFlag =
-      args[0] === "list-scans" ? args.indexOf("--repository") : -1;
-    const repository =
-      repositoryFlag === -1 ? undefined : args[repositoryFlag + 1];
-    const discoverGit = repository !== undefined && configuredGit === undefined;
-    const discoverPython =
-      !configuredPython || !isPythonPathCandidate(configuredPython);
+    const listingScans = args[0] === "list-scans";
     const boundaries =
-      discoverPython || discoverGit
-        ? await savedCheckoutBoundaries(environment)
-        : undefined;
-    const discoveryProtectedRoots =
-      boundaries && (discoverPython || !boundaries.complete)
-        ? await savedDiscoveryRoots(
-            boundaries,
-            repository ? [process.cwd(), repository] : [],
-            signal,
-          )
-        : [];
+      !listingScans &&
+      configuredPython &&
+      isPythonPathCandidate(configuredPython)
+        ? undefined
+        : await savedCheckoutBoundaries(environment);
+    const targets = [...(boundaries?.byTarget.keys() ?? [])];
+    const savedRoots = await savedDiscoveryRoots(
+      boundaries,
+      listingScans ? [process.cwd(), ...targets] : targets,
+      signal,
+    );
+    if (listingScans && boundaries?.complete === false) {
+      // An older scan may only record a subdirectory of a checkout on PATH.
+      const path = environmentEntry(environment, "PATH") ?? "";
+      for (const dir of path.split(delimiter)) {
+        if (isAbsolute(dir) && targets.some((target) => isWithin(dir, target)))
+          savedRoots.push(dir);
+      }
+
+      // The workbench skips Git discovery when any checkout root is missing.
+      if (configuredGit === undefined) {
+        const git = await inspectTrustedExecutable(
+          "git",
+          environment,
+          savedRoots,
+        );
+        environment = environmentWithGit(environment, git);
+      }
+    }
     const python = await resolvePluginPython({
       configuredPath: pythonPath,
       environment,
       signal,
       protectedRoot: protectedRoot === undefined ? undefined : protectedRoots,
-      discoveryProtectedRoots,
-      excludeParentsOf: boundaries?.legacyTargets,
+      discoveryProtectedRoots: savedRoots,
+      allowPathLookup: listingScans || boundaries?.complete,
     });
-    // The workbench disables Git lookup for incomplete history, hiding versioned scans.
-    if (discoverGit && boundaries?.complete === false) {
-      const git = await inspectTrustedExecutable(
-        "git",
-        environment,
-        discoveryProtectedRoots,
-        boundaries.legacyTargets,
-      );
-      environment = environmentWithGit(environment, git);
-    }
     if (
       checkingTarget &&
       gitProtectedRoots.length > 0 &&

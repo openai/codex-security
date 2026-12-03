@@ -1414,9 +1414,9 @@ explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
 
-When `scans list` searches `PATH` for Python or Git, it skips executables in
-known checkouts. If an older scan records only a target folder, the CLI skips
-directories that contain that folder and continues searching the rest of `PATH`.
+If an older scan lacks a checkout root, `scans list` still searches `PATH`
+for Python and Git. It skips known checkouts and directories containing saved
+targets.
 
 ### Troubleshooting
 
