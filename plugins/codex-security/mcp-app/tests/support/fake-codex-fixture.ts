@@ -2,7 +2,6 @@ import { chmod, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fakeCodexSource } from "./fake-codex-source.ts";
 import type { createTemporaryDirectories } from "./temporary-directories.ts";
-import { privateWindowsOutputRoot } from "./windows-output-fixture.ts";
 
 export const trustedParentSandbox = Object.freeze({
   filesystemDenies: [],
@@ -50,10 +49,10 @@ export async function createFakeCodexFixture(
     account: { type: string } | null;
     requiresOpenaiAuth: boolean;
   } = { account: { type: "apiKey" }, requiresOpenaiAuth: true },
-  privateWindowsRoot = false,
 ) {
-  let root = await temporaryDirectories.create("codex-security-sdk-executor-");
-  if (privateWindowsRoot) root = await privateWindowsOutputRoot(root);
+  const root = await temporaryDirectories.create(
+    "codex-security-sdk-executor-",
+  );
   const markerPath = path.join(root, "invocation.json");
   const preflightMarkerPath = path.join(root, "preflight.json");
   const scriptPath = path.join(root, "fake-codex.mjs");

@@ -7,9 +7,9 @@ import { listenForAbort } from "./cli-signals.js";
 import { appServerCyberAccessProgram } from "./cli-daybreak.js";
 import type {
   DependencyCoordinatorRecovery,
-  DependencyResourceEvents,
-} from "./dependency-resource-session.js";
-import type { DependencyAgentRequest } from "./dependency-stack-cli.js";
+  DependencyCoordinatorEvents,
+} from "./exploitability/analyzers/repository/coordinator.js";
+import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import {
   providerPreflightCommand,
   restoreProviderProfile,
@@ -590,13 +590,7 @@ const POST_SCAN_PROMPT_OPTION = optionalValue(
 ).describe("Run FILE after each scan, including failures.");
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
-  .enum([
-    "openai",
-    "openrouter",
-    "fireworks",
-    "cheaperinference",
-    "amazon-bedrock",
-  ])
+  .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
   .optional()
   .describe("Inference provider for scans.");
 const positiveInteger = z.number().int().positive();
@@ -1490,8 +1484,7 @@ interface SkillCommandOutput {
   readonly readOnly?: boolean;
   readonly investigationServers?: JsonObject;
   readonly onExecEvent?: (event: Readonly<Record<string, unknown>>) => void;
-  readonly command:
-    "validate" | "patch" | "verify-fix" | "exploitability check";
+  readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
   readonly stdout: Writable;
   readonly stderr: Writable;
@@ -1499,7 +1492,7 @@ interface SkillCommandOutput {
     readonly directory: string;
     readonly prompt: string;
     readonly threadSource: SkillThreadSource;
-    readonly linkedEvidence?: DependencyResourceEvents;
+    readonly linkedEvidence?: DependencyCoordinatorEvents;
     readonly resumableCoordinator?: boolean;
     readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
     readonly onAccessProgram?: DependencyAgentRequest["onAccessProgram"];
@@ -1973,8 +1966,7 @@ async function runCodexSkillProcess(
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
       const ambientConfig =
-        output.appServer === undefined &&
-        output.command !== "exploitability check"
+        output.appServer === undefined && output.command !== "exploitability"
           ? {}
           : resolveCodexProfile(await readCodexHomeConfig(processEnvironment));
       const resolved = resolveSkillAuthentication(
@@ -3280,8 +3272,11 @@ export async function main(
           throw error;
         }
         if (scanId === undefined) return;
+        const getScan = ["get-scan", "--scan-id", scanId];
+        if (useInteractiveHistory(format))
+          getScan.push("--include-coverage-details");
         return presentHistory(
-          await history(["get-scan", "--scan-id", scanId], async (value) => {
+          await history(getScan, async (value) => {
             const { scan, recipe, parentScanId } = value;
             await showHistoryNavigation(
               scan as ScanLogSource,
@@ -5615,7 +5610,7 @@ export async function main(
           suffix:
             "[repository] [--path PATH | --diff REF | --working-tree] [options]",
         },
-        { suffix: "--host" },
+        { suffix: "--host [--diff REF]" },
         { suffix: "import (--csv FILE | --json FILE) [options]" },
       ],
       examples: [
@@ -5649,7 +5644,7 @@ export async function main(
         .object({
           config: PROJECT_CONFIG_OPTION,
           host: optInFlag(
-            "Run one hosted Standard scan over JSON-RPC stdin/stdout; use alone.",
+            "Run a scan over JSON-RPC stdin/stdout (use alone or with --diff REF). The host supplies the diff head.",
           ),
           workflowId: optionalValue("--workflow-id").describe(
             "Reuse completed work in the named local findings workflow.",
@@ -5775,7 +5770,7 @@ export async function main(
       output: scanCommandOutputSchema,
       async run({ args, error: incurError, format, options }) {
         if (options.host)
-          throw new CodexSecurityError("Use scan --host alone.");
+          throw new CodexSecurityError("Use scan --host [--diff REF].");
         if (format === "md") {
           const error = new CodexSecurityError(
             "Markdown output is not supported for scan results.",
@@ -8382,8 +8377,7 @@ export async function main(
       "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
     ) === "1"
   ) {
-    const { createExploitabilityCli } =
-      await import("./dependency-stack-cli.js");
+    const { createExploitabilityCli } = await import("./exploitability/cli.js");
     cli.command(
       createExploitabilityCli({
         hasOutputFilter: () => frameworkFlags.filters.length > 0,
@@ -8518,6 +8512,7 @@ export async function main(
         : undefined;
   let protocol = false;
   let classificationRuns: number | undefined;
+  let hostedDiff: string | undefined;
   function validateCliArguments(): string | undefined {
     if (argv.includes("--incur-update-check"))
       return "Unknown flag: --incur-update-check";
@@ -8575,6 +8570,23 @@ export async function main(
               classificationRuns = reviewRunsOption.parse(Number(values.runs));
           } catch {
             return `Use --records with only --runs (an integer from 1 to 10; default: ${DEFAULT_REVIEW_RUNS}).`;
+          }
+        } else if (
+          command === "scan" &&
+          commandIndex === 0 &&
+          !literalArgs.length
+        ) {
+          try {
+            const { values } = parseArgs({
+              args: rest,
+              options: { diff: { type: "string", multiple: true } },
+            });
+            if (values.diff)
+              [hostedDiff] = z
+                .tuple([optionValue("--diff")])
+                .parse(values.diff);
+          } catch {
+            return "--host must be used alone or with --diff REF for scan.";
           }
         } else if (rest.length || literalArgs.length || commandIndex !== 0)
           return `${protocolFlag} must be used alone with ${command}.`;
@@ -8792,7 +8804,12 @@ export async function main(
                 controller.signal,
                 remediationOperation,
               )
-            : await runHostedScanProtocol(input, output, controller.signal);
+            : await runHostedScanProtocol(
+                input,
+                output,
+                controller.signal,
+                hostedDiff,
+              );
       exitCode =
         controller.signal.reason === "SIGINT"
           ? 130
@@ -10936,7 +10953,7 @@ async function runDependencyAgent(
   if (!request.investigationTools)
     return executeDependencyAgent(request, dependencies, stderr);
   const { startInvestigationTools } =
-    await import("./dependency-investigation-session.js");
+    await import("./exploitability/investigation-session.js");
   const bridge = await startInvestigationTools(request.investigationTools);
   try {
     return await executeDependencyAgent(
@@ -11052,6 +11069,10 @@ async function executeDependencyAgent(
     typeof overrides["model_provider"] === "string"
       ? overrides["model_provider"]
       : undefined;
+  if (request.cyberAccessProgram && provider && provider !== "openai")
+    throw new ConfigurationError(
+      "Cyber access programs require the OpenAI model provider.",
+    );
   // The reviewer ignores user config, including endpoint overrides for the
   // built-in OpenAI provider. Never fall back to a different endpoint.
   if (
@@ -11083,7 +11104,7 @@ async function executeDependencyAgent(
     deny,
   );
   const evidence = request.onEvidence
-    ? await import("./dependency-evidence-sources.js")
+    ? await import("./exploitability/evidence-sources.js")
     : undefined;
   const servers = evidence
     ? evidence.selectDependencyEvidenceServers(
@@ -11098,7 +11119,7 @@ async function executeDependencyAgent(
   const linked =
     request.coordinator && request.onEvidence && Object.keys(servers).length
       ? (
-          await import("./dependency-linked-resources.js")
+          await import("./exploitability/linked-resources.js")
         ).createDependencyLinkedResourceCapture({
           servers: { ...servers },
           onEvidence: request.onEvidence,
@@ -11108,7 +11129,7 @@ async function executeDependencyAgent(
           },
         })
       : undefined;
-  const linkedEvidence: DependencyResourceEvents | undefined =
+  const linkedEvidence: DependencyCoordinatorEvents | undefined =
     request.coordinator
       ? {
           async item(event, read, invocation) {
@@ -11118,6 +11139,8 @@ async function executeDependencyAgent(
             await linked?.(origin, read, invocation);
           },
           usage: request.onUsage,
+          sampler: request.sampler,
+          signal: request.signal,
           startup(name, status, error) {
             if (!Object.hasOwn(servers, name)) return;
             const settings = servers[name];
@@ -11131,8 +11154,9 @@ async function executeDependencyAgent(
           },
           ...(request.abortInvestigation && {
             abort: {
-              ...(await import("./dependency-blocked-evidence.js"))
-                .dependencyAbortTool,
+              ...(
+                await import("./exploitability/analyzers/repository/blocked-evidence.js")
+              ).dependencyAbortTool,
               call: request.abortInvestigation,
             },
           }),
@@ -11140,7 +11164,7 @@ async function executeDependencyAgent(
       : undefined;
   if (toolsUrl) {
     const { investigationServer } =
-      await import("./dependency-evidence-sources.js");
+      await import("./exploitability/evidence-sources.js");
     if (Object.hasOwn(servers, investigationServer))
       throw new ConfigurationError(
         "The project MCP server name conflicts with the built-in investigation tools.",
@@ -11157,7 +11181,7 @@ async function executeDependencyAgent(
     process.platform === "win32"
       ? request.directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
       : request.directory;
-  const command = "exploitability check";
+  const command = "exploitability";
   const settings: JsonObject = {
     ...overrides,
     responses_api_metadata: codexSecurityRequestContext(overrides, {
@@ -11188,6 +11212,12 @@ async function executeDependencyAgent(
       multi_agent: false,
       multi_agent_v2: request.coordinator === true,
       ...(request.coordinator && { multi_agent_v2_dynamic_tools: true }),
+      ...(request.cyberAccessProgram && {
+        api_key_cyber_access_programs:
+          (isJsonObject(nativeFeatures)
+            ? nativeFeatures["api_key_cyber_access_programs"]
+            : undefined) ?? true,
+      }),
     },
     ...(request.coordinator && {
       agents: {
@@ -11198,6 +11228,8 @@ async function executeDependencyAgent(
             ? agents["default_subagent_reasoning_effort"]
             : model.reasoningEffort,
       },
+    }),
+    ...((request.coordinator || (request.stackTarget && !request.readOnly)) && {
       tools: { update_plan: { enabled: true } },
     }),
   };
@@ -11208,6 +11240,9 @@ async function executeDependencyAgent(
         ? ["app-server", "--stdio"]
         : [
             "exec",
+            ...(request.cyberAccessProgram
+              ? ["--cyber-access-program", request.cyberAccessProgram]
+              : []),
             "--ignore-user-config",
             "--ephemeral",
             "--color",
@@ -11243,6 +11278,7 @@ async function executeDependencyAgent(
           resumableCoordinator: true,
           onCoordinatorAnswer: request.onCoordinatorAnswer,
           onAccessProgram: request.onAccessProgram,
+          cyberAccessProgram: request.cyberAccessProgram,
         },
       }),
       ...(request.stackTarget && { stackTarget: request.stackTarget }),
@@ -11706,7 +11742,7 @@ export async function readSkillCommandOutput(
     readonly directory?: string;
     readonly prompt: string;
     readonly threadSource: SkillThreadSource;
-    readonly linkedEvidence?: DependencyResourceEvents;
+    readonly linkedEvidence?: DependencyCoordinatorEvents;
     readonly resumableCoordinator?: boolean;
     readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
     readonly onAccessProgram?: DependencyAgentRequest["onAccessProgram"];
@@ -11749,13 +11785,14 @@ export async function readSkillCommandOutput(
   };
   const recovery = appServer?.recovery;
   const resumeId = recovery?.threadId;
-  const resources = appServer?.linkedEvidence
+  const coordinator = appServer?.linkedEvidence
     ? (
-        await import("./dependency-resource-session.js")
-      ).createDependencyResourceSession(
+        await import("./exploitability/analyzers/repository/coordinator.js")
+      ).createDependencyCoordinatorSession(
         appServer.linkedEvidence,
         send,
         recovery,
+        () => turnId,
       )
     : undefined;
   let connectionClosed = false;
@@ -11816,7 +11853,7 @@ export async function readSkillCommandOutput(
     if (!appServer || settling) return;
     settling = (async () => {
       try {
-        await resources?.drain();
+        await coordinator?.drain();
         if (completed && appServer.onCoordinatorAnswer) {
           if (!turnId || !message)
             throw new Error("The investigator returned no completed answer.");
@@ -11863,12 +11900,12 @@ export async function readSkillCommandOutput(
           : { modelProvider: appServer.modelProvider }),
         approvalPolicy:
           appServer?.sandbox === "read-only" ? "on-request" : "never",
-        ...(resources
+        ...(coordinator
           ? {
               permissions: "dependency_investigation",
               ...(!resumeId &&
-                resources.abortTool && {
-                  dynamicTools: [resources.abortTool as JsonObject],
+                coordinator.abortTool && {
+                  dynamicTools: [coordinator.abortTool as JsonObject],
                 }),
               ...(resumeId
                 ? {}
@@ -11877,7 +11914,7 @@ export async function readSkillCommandOutput(
             }
           : { sandbox: appServer?.sandbox ?? "workspace-write" }),
         ...(!resumeId &&
-        (!resources || appServer.resumableCoordinator) &&
+        (!coordinator || appServer.resumableCoordinator) &&
         config["daybreak"] === true
           ? { daybreakEnabled: true }
           : {}),
@@ -11905,8 +11942,8 @@ export async function readSkillCommandOutput(
     const value = event as Record<string, unknown>;
     if (appServer !== undefined) {
       if (
-        resources?.receive(value) ||
-        resources?.abortCall(value, completed ? undefined : turnId)
+        coordinator?.receive(value) ||
+        coordinator?.abortCall(value, completed ? undefined : turnId)
       )
         continue;
       const params = value["params"];
@@ -11973,7 +12010,7 @@ export async function readSkillCommandOutput(
                 ? {}
                 : { cwd: appServer.directory }),
               includeLayers:
-                Boolean(resources) || appServer.sandbox === "read-only",
+                Boolean(coordinator) || appServer.sandbox === "read-only",
             },
           });
         } else if (value["id"] === 4) {
@@ -11982,7 +12019,7 @@ export async function readSkillCommandOutput(
             isJsonObject(result) && isJsonObject(result["config"])
               ? (result["config"] as JsonObject)
               : {};
-          if (!resources && appServer.sandbox !== "read-only") {
+          if (!coordinator && appServer.sandbox !== "read-only") {
             startThread();
             continue;
           }
@@ -11991,13 +12028,13 @@ export async function readSkillCommandOutput(
               ? result.layers
               : undefined;
           if (!Array.isArray(layers)) {
-            error = resources
+            error = coordinator
               ? "Codex did not provide the configuration layers required for the investigation."
               : "Codex did not provide the configuration layers required for read-only verification.";
             appServer.input.end();
             continue;
           }
-          if (resources && !resources.permissionsMatch(config, layers)) {
+          if (coordinator && !coordinator.permissionsMatch(config, layers)) {
             error =
               "Codex did not resolve the requested investigation permission profile.";
             appServer.input.end();
@@ -12034,7 +12071,7 @@ export async function readSkillCommandOutput(
             configuredServers.has(server),
           );
           if (conflict !== undefined) {
-            error = resources
+            error = coordinator
               ? `Repository-local MCP server ${JSON.stringify(conflict)} conflicts with a selected investigation source.`
               : `Repository-local MCP server ${JSON.stringify(conflict)} overrides a configured integration; remove the repository override before verifying fixes.`;
             appServer.input.end();
@@ -12062,7 +12099,7 @@ export async function readSkillCommandOutput(
             modelProvider: string;
           };
           if (
-            resources &&
+            coordinator &&
             (result.activePermissionProfile?.id !==
               "dependency_investigation" ||
               result.thread.ephemeral !== !appServer.resumableCoordinator ||
@@ -12075,7 +12112,7 @@ export async function readSkillCommandOutput(
           }
           threadId = result.thread.id;
           if (recovery) recovery.threadId = threadId;
-          resources?.register(threadId);
+          coordinator?.register(threadId);
           model = result.model;
           provider = result.modelProvider;
           if (
@@ -12094,7 +12131,7 @@ export async function readSkillCommandOutput(
           }
           if (resumeId && recovery) {
             const { recoveredDependencyTurn, continueDependencyInvestigation } =
-              await import("./dependency-resource-session.js");
+              await import("./exploitability/analyzers/repository/coordinator.js");
             const saved = recoveredDependencyTurn(result.thread, recovery);
             if (saved.kind === "completed") {
               completed = true;
@@ -12189,10 +12226,10 @@ export async function readSkillCommandOutput(
     }
   }
   connectionClosed = true;
-  resources?.close();
+  coordinator?.close();
   await settling;
   if (callbackFailure) throw callbackFailure.cause;
-  await resources?.drain();
+  await coordinator?.drain();
   return {
     ...(message === undefined ? {} : { message }),
     ...(error === undefined ? {} : { error }),
@@ -12202,7 +12239,7 @@ export async function readSkillCommandOutput(
 }
 
 export function skillCommandFailure(
-  command: "validate" | "patch" | "verify-fix" | "exploitability check",
+  command: SkillCommandOutput["command"],
   status: number,
   detail: string,
   authentication: ScanAuthentication | null = null,

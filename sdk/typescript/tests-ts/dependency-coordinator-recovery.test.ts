@@ -34,7 +34,7 @@ for (const scenario of [
     const execution = runCodexSkillCommand(
       [fixture, repo.path, scenario],
       {
-        command: "exploitability check",
+        command: "exploitability",
         ...(scenario === "invalid-answer" && {
           responseSchema: new Ajv2020().compile({ type: "object" }),
         }),
@@ -135,7 +135,7 @@ for (const fails of [false, true]) {
       const execute = runCodexSkillCommand(
         [fixture, repo.path, "feedback"],
         {
-          command: "exploitability check",
+          command: "exploitability",
           stdout: stdout.stream,
           stderr: stderr.stream,
           directory: repo.path,

@@ -15,8 +15,10 @@ overrides:
   "@inquirer/figures": 2.0.10
   "@inquirer/select": 5.2.8
   "glob@13": 14.0.3
-  "minimatch@10": 11.0.2
-  "promptfoo@0.125.1>@hono/node-server": 2.1.8
+  "minimatch@10": 11.0.9
+  "minimatch@11": 11.0.9
+  "ws@8": 8.23.0
+  "promptfoo@0.126.0>@hono/node-server": 2.1.11
   "get-uri@8.0.1>basic-ftp": 6.2.6
 
 allowBuilds:

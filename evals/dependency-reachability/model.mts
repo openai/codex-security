@@ -54,6 +54,9 @@ export async function withModel(
     async ({ root, home, signal }) => {
       const codexPath = await realpath(resolveCodexCommand({}).command);
       const settings = routingSettings(home, codexPath);
+      settings.configOverrides.push(
+        "features.api_key_cyber_access_programs=true",
+      );
       const { runtime, path, instructions } = await stageSkill(root);
       await execute({
         root,
@@ -75,7 +78,7 @@ export async function withModel(
             codex,
             prompt,
             schema,
-            { model, signal },
+            { model, signal, cyberAccessProgram: "daybreak_blue" },
           );
           return {
             answer: JSON.parse(finalResponse) as unknown,
