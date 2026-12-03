@@ -74,6 +74,20 @@ pnpm --dir evals/triage-finding run eval:sastbench \
 
 Both evaluation scripts pass `--no-cache --no-share`. Keep the checkout, skill, prompt, configuration, dataset and Promptfoo version fixed when resuming an evaluation. Interpret the results using the [verdict mapping](#verdict-mapping) and [aggregate metric definitions](#aggregate-metric-definitions).
 
+### Runs saved with Promptfoo 0.125.1
+
+Finish or retry these runs **before upgrading**. Promptfoo 0.126.0 rejects the
+old saved formulas (for example, `Invalid formula for derived metric
+"strict_precision"`). `--resume`, `--retry-errors` and the viewer's **Edit and
+re-run** use that saved configuration, not the updated YAML on disk.
+
+If you have already upgraded, use the original checkout and lockfile at the
+original path, run `pnpm --dir evals/triage-finding run setup`, and use the same
+Promptfoo state directory to finish the run. To run the benchmark on 0.126.0,
+start a **new** evaluation with `eval:sastbench` or `eval:sastbench:sample`
+instead. This reruns cases and may incur model costs. Do not delete the old
+evaluation or edit its database.
+
 ## Inspect native metrics
 
 Promptfoo computes the SastBench confusion matrix, strict and decided-only metrics, abstention rates, workflow rates, and error rates while the evaluation runs. The `afterEach` extension adds counters to every row, including provider errors, and weights representative-sample counters back to the full benchmark population. The `beforeAll` hook in `assertions/sastbench-metrics.mts` registers aggregate formulas on every run, including retries and resumes.

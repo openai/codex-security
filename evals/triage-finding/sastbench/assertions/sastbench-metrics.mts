@@ -175,6 +175,15 @@ const derivedMetrics = [
 
 // Saved Promptfoo configs retain hook paths, not functions. Install the
 // formulas each time the evaluation starts, including retries and resumes.
-export function beforeAll({ suite }: { suite: object }) {
-  return { suite: { ...suite, derivedMetrics } };
+export function beforeAll<T = never>({
+  suite,
+}: {
+  suite: { derivedMetrics?: T[] };
+}) {
+  return {
+    suite: {
+      ...suite,
+      derivedMetrics: [...derivedMetrics, ...(suite.derivedMetrics ?? [])],
+    },
+  };
 }
