@@ -52,6 +52,7 @@
     "docs/cli.md",
     "docs/dependency-exploitability.md",
     "docs/dependency-exploitability/SKILL.md",
+    "docs/dependency-repository/SKILL.md",
     "docs/sdk.md",
     "docs/findings-service.md",
     "docs/dedupe-records.md",
