@@ -61,7 +61,6 @@ const { createCodexSecurityServer } = await importModule({
       new URL("../server.ts", import.meta.url).href,
     ),
   },
-  loader: { ".md": "text" },
 });
 
 try {

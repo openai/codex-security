@@ -14,6 +14,7 @@ import {
   workerPermissionProfileOverride,
   assertWorkerSubagentPolicy,
 } from "./deep_scan_executor_fixture.ts";
+import { saveEnv } from "./support/environment.ts";
 import {
   mockWorkerSpawn,
   testWorkerCancellation,
@@ -331,8 +332,7 @@ async function testWindowsLongExecutableLaunches() {
   await writeFile(promptPath, "fixture long executable worker\n");
   await copyFile(process.execPath, executable);
   assert.ok(executable.length > 260);
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousCodexHome = process.env.CODEX_HOME;
+  const restore = saveEnv("CODEX_CLI_PATH", "CODEX_HOME");
   const originalSpawn = childProcess.spawn;
   const launchedCommands: string[] = [];
   const children: ChildProcess[] = [];
@@ -404,8 +404,7 @@ async function testWindowsLongExecutableLaunches() {
         });
       }),
     );
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("CODEX_HOME", previousCodexHome);
+    restore();
   }
 }
 
@@ -746,8 +745,7 @@ function windowsLauncherEnvironment(...directories: string[]) {
 
 async function testWorkerLaunchesWithoutGlobalCodex() {
   const fixture = await fakeCodexFixture();
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousSearchPath = process.env.PATH;
+  const restore = saveEnv("CODEX_CLI_PATH", "PATH");
   process.env.CODEX_CLI_PATH = fixture.executablePath;
   process.env.PATH = path.dirname(process.execPath);
 
@@ -775,8 +773,7 @@ async function testWorkerLaunchesWithoutGlobalCodex() {
       "--experimental-json",
     ]);
   } finally {
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("PATH", previousSearchPath);
+    restore();
   }
 }
 
@@ -827,10 +824,7 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
   const expectedHome = await realpath(relativeHome);
   assert.notEqual(path.resolve(originalCwd, relativeHome), expectedHome);
 
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousCodexHome = process.env.CODEX_HOME;
-  const previousSearchPath = process.env.PATH;
-  const previousLowercaseSearchPath = process.env.path;
+  const restore = saveEnv("CODEX_CLI_PATH", "CODEX_HOME", "PATH", "path");
   process.env.CODEX_HOME = relativeHome;
   process.env.path = path.relative(originalCwd, nonExecutableDirectory);
   process.env.PATH = [
@@ -926,10 +920,7 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
       }
     }
   } finally {
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("CODEX_HOME", previousCodexHome);
-    restoreEnv("PATH", previousSearchPath);
-    restoreEnv("path", previousLowercaseSearchPath);
+    restore();
   }
 }
 
@@ -1199,7 +1190,7 @@ async function testOpenAiCredentialsReachWorker() {
       fixture.root,
       virtualenv,
     );
-    const previousEnvironment = [
+    const restore = saveEnv(
       "OPENAI_API_KEY",
       "CODEX_API_KEY",
       "OPENAI_FEDERATION_RULE_ID",
@@ -1208,7 +1199,7 @@ async function testOpenAiCredentialsReachWorker() {
       "CODEX_HOME",
       "CODEX_SECURITY_CONFIG_PATH",
       ...Object.keys(runtimeEnvironment),
-    ].map((name) => [name, process.env[name]] as const);
+    );
     const originalSpawn = childProcess.spawn;
     try {
       restoreEnv("OPENAI_API_KEY", entry.openai);
@@ -1359,7 +1350,7 @@ env_key = "CODEX_API_KEY"
     } finally {
       childProcess.spawn = originalSpawn;
       syncBuiltinESMExports();
-      for (const [name, value] of previousEnvironment) restoreEnv(name, value);
+      restore();
     }
   }
 }
@@ -1385,10 +1376,10 @@ async function testUnsupportedProviderSnapshotFailsBeforeLaunch() {
       },
     }),
   );
-  const saved = [
+  const restore = saveEnv(
     "CODEX_SECURITY_CONFIG_PATH",
     "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-  ].map((name) => [name, process.env[name]] as const);
+  );
   try {
     process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
     process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = deepPath;
@@ -1419,7 +1410,7 @@ async function testUnsupportedProviderSnapshotFailsBeforeLaunch() {
       (error: NodeJS.ErrnoException) => error.code === "ENOENT",
     );
   } finally {
-    for (const [name, value] of saved) restoreEnv(name, value);
+    restore();
   }
 }
 
@@ -2776,9 +2767,7 @@ async function testBedrockCredentialsReachWorker(
     CODEX_CLI_PATH: fixture.executablePath,
     FAKE_CODEX_BEDROCK_ENV_KEYS: JSON.stringify(awsNames),
   };
-  const previousEnvironment = Object.keys(environment).map(
-    (name) => [name, process.env[name]] as const,
-  );
+  const restore = saveEnv(...Object.keys(environment));
   for (const [name, value] of Object.entries(environment))
     restoreEnv(name, value);
 
@@ -2839,9 +2828,7 @@ async function testBedrockCredentialsReachWorker(
       enabled: false,
     });
   } finally {
-    for (const [name, value] of previousEnvironment) {
-      restoreEnv(name, value);
-    }
+    restore();
   }
 }
 
@@ -2903,9 +2890,7 @@ async function testExternalProviderCredentialsReachWorker() {
         FIREWORKS_API_KEY: undefined,
         SYNTHETIC_GATEWAY_KEY: undefined,
       };
-      const saved = Object.keys(environment).map(
-        (name) => [name, process.env[name]] as const,
-      );
+      const restore = saveEnv(...Object.keys(environment));
       try {
         for (const [name, value] of Object.entries(environment))
           restoreEnv(name, value);
@@ -2955,7 +2940,7 @@ async function testExternalProviderCredentialsReachWorker() {
           );
         }
       } finally {
-        for (const [name, value] of saved) restoreEnv(name, value);
+        restore();
       }
     };
     await withWorkerFixture(verifyCredentials, undefined, true, {
@@ -3451,11 +3436,11 @@ async function completedWorkerSettlesWithoutWaitingForProcessExit(
   resumed = false,
 ) {
   const fixture = await fakeCodexFixture();
-  const saved = [
+  const restore = saveEnv(
     "CODEX_HOME",
     "CODEX_SECURITY_CONFIG_PATH",
     "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-  ].map((name) => [name, process.env[name]] as const);
+  );
   const deadline = Promise.withResolvers<never>();
   let timeout: NodeJS.Timeout | undefined;
   function armDeadline(ms: number, message: string) {
@@ -3550,7 +3535,7 @@ async function completedWorkerSettlesWithoutWaitingForProcessExit(
     await execution?.catch(() => {});
     process.removeListener("uncaughtException", captureUnexpectedError);
     restoreSpawn();
-    for (const [name, value] of saved) restoreEnv(name, value);
+    restore();
   }
 }
 

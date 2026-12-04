@@ -24,6 +24,7 @@ import {
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
+import { saveEnv } from "./support/environment.ts";
 import { restoreEnv } from "./support/fake-codex-source.ts";
 
 export async function testExecutorExecutablePinning() {
@@ -162,8 +163,7 @@ export async function testExecutorExecutablePinning() {
   }
 
   async function testExecutorPinsCodexExecutableAcrossWorkers() {
-    const previousPath = process.env.CODEX_CLI_PATH;
-    const previousMarker = process.env.FAKE_CODEX_MARKER;
+    const restore = saveEnv("CODEX_CLI_PATH", "FAKE_CODEX_MARKER");
     const fixtures = [await fakeCodexFixture(), await fakeCodexFixture()];
     const executors = fixtures.map(
       () => new CodexSdkWorkerExecutor({ parentSandbox }),
@@ -244,8 +244,7 @@ export async function testExecutorExecutablePinning() {
         }
       }
     } finally {
-      restoreEnv("CODEX_CLI_PATH", previousPath);
-      restoreEnv("FAKE_CODEX_MARKER", previousMarker);
+      restore();
     }
   }
 
@@ -446,8 +445,7 @@ export async function testExecutorExecutablePinning() {
       workingDirectory: string,
     ) => Promise<void>,
   ) {
-    const previousPath = process.env.CODEX_CLI_PATH;
-    const previousMarker = process.env.FAKE_CODEX_MARKER;
+    const restore = saveEnv("CODEX_CLI_PATH", "FAKE_CODEX_MARKER");
     try {
       const fixture = await fakeCodexFixture();
       process.env.CODEX_CLI_PATH = fixture.executablePath;
@@ -459,8 +457,7 @@ export async function testExecutorExecutablePinning() {
         workingDirectory,
       );
     } finally {
-      restoreEnv("CODEX_CLI_PATH", previousPath);
-      restoreEnv("FAKE_CODEX_MARKER", previousMarker);
+      restore();
     }
   }
 }

@@ -11,6 +11,7 @@ import { syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
 import path from "node:path";
 import { mock } from "node:test";
+import { saveEnv } from "./support/environment.ts";
 import {
   isUsablePythonExecutable,
   missingPythonHelperMessage,
@@ -125,7 +126,7 @@ for (const platform of ["darwin", "linux", "win32"] as const) {
     "python",
     ...(platform === "win32" ? ["python.exe"] : ["bin", "python3"]),
   );
-  const previousCache = process.env.XDG_CACHE_HOME;
+  const restore = saveEnv("XDG_CACHE_HOME");
   process.env.XDG_CACHE_HOME = cacheDirectory;
   try {
     for (const configuredCache of [cacheDirectory, undefined]) {
@@ -141,8 +142,7 @@ for (const platform of ["darwin", "linux", "win32"] as const) {
       );
     }
   } finally {
-    if (previousCache === undefined) delete process.env.XDG_CACHE_HOME;
-    else process.env.XDG_CACHE_HOME = previousCache;
+    restore();
   }
 }
 
@@ -164,8 +164,7 @@ const executableFixtureRoot = await mkdtemp(
 );
 const python =
   process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
-const previousPython = process.env.PYTHON;
-const previousResolvedPython = process.env.CODEX_SECURITY_PYTHON_COMMAND;
+const restore = saveEnv("PYTHON", "CODEX_SECURITY_PYTHON_COMMAND");
 try {
   const directoryCandidate = path.join(executableFixtureRoot, "directory");
   const fileCandidate = path.join(executableFixtureRoot, "python3");
@@ -210,7 +209,7 @@ try {
         mode: 0o700,
       },
     );
-    const previousPath = process.env.PATH;
+    const restore = saveEnv("PATH");
     try {
       process.env.PATH = [trusted, executableFixtureRoot].join(path.delimiter);
       const command = await resolvePythonCommand({
@@ -221,8 +220,7 @@ try {
         "trusted",
       );
     } finally {
-      if (previousPath === undefined) delete process.env.PATH;
-      else process.env.PATH = previousPath;
+      restore();
     }
   }
   process.env.PYTHON = ` ${fileCandidate} `;
@@ -302,11 +300,7 @@ try {
   }
   assert.equal(await isUsablePythonExecutable(fileCandidate, "win32"), true);
 } finally {
-  if (previousPython === undefined) delete process.env.PYTHON;
-  else process.env.PYTHON = previousPython;
-  if (previousResolvedPython === undefined)
-    delete process.env.CODEX_SECURITY_PYTHON_COMMAND;
-  else process.env.CODEX_SECURITY_PYTHON_COMMAND = previousResolvedPython;
+  restore();
   await rm(executableFixtureRoot, { force: true, recursive: true });
 }
 

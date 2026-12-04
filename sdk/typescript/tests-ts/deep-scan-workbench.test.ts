@@ -9,8 +9,6 @@ import {
   workbenchCommand as workbench,
 } from "./support/workbench-command.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { fileURLToPath } from "node:url";
-import { importSource } from "../../../plugins/codex-security/mcp-app/tests/import-module.ts";
 import { runPython } from "./support/python-probe.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
@@ -223,14 +221,11 @@ test.each([
       },
     });
 
-    const { renderDiscoveryPrompt } = await importSource(
-      fileURLToPath(
-        new URL(
-          "../../../plugins/codex-security/mcp-app/src/deep-scan/templates.ts",
-          import.meta.url,
-        ),
-      ),
-      { loader: { ".md": "text" } },
+    const { renderDiscoveryPrompt } = await import(
+      new URL(
+        "../../../plugins/codex-security/mcp-app/src/deep-scan/templates.ts",
+        import.meta.url,
+      ).href
     );
     const prompt = renderDiscoveryPrompt({
       ...deepScan,

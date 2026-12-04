@@ -108,7 +108,6 @@ const {
     resolveDir: path.join(pluginRoot, "mcp-app"),
   },
   define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
-  loader: { ".md": "text" },
 })) as FixtureRuntime;
 async function writeReceipt(file: string, contents: string) {
   await mkdir(path.dirname(file), { recursive: true });

@@ -45,7 +45,6 @@ export { createScanArtifactContext } from "./src/artifact-context.ts";
 export { recordCodexSecurityScanDraftViaWorkbench, saveScanDraftCheckpoint } from "./src/artifact-scan-draft.ts";`,
     resolveDir: mcpAppRoot,
   },
-  loader: { ".md": "text" },
 });
 
 await testCanonicalParentCheckpointsSurviveSuccessiveWrites();

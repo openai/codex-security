@@ -13,9 +13,10 @@ import {
 import { createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stringify } from "smol-toml";
+import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import {
+  deepMerge,
   mergedCodexConfig,
   resolveCodexProfile,
   type JsonObject,
@@ -338,6 +339,45 @@ test.serial.each([
   }),
 );
 
+function expectWorkerLaunches(
+  launches: { resumed: boolean; overrides: string[] }[],
+  config: JsonObject,
+) {
+  expect(launches.map(({ resumed }) => resumed)).toEqual([false, true, false]);
+  for (const { overrides } of launches) {
+    const selected: JsonObject = {};
+    for (const override of overrides)
+      deepMerge(selected, parse(override) as JsonObject);
+    for (const key of [
+      "analytics",
+      "cli_auth_credentials_store",
+      "forced_login_method",
+      "forced_chatgpt_workspace_id",
+      "openai_base_url",
+      "shell_environment_policy",
+      "otel",
+      "skills",
+      "model_catalog_json",
+    ])
+      expect(selected[key]).toStrictEqual(config[key]);
+    expect((selected["agents"] as JsonObject)["reviewer"]).toStrictEqual(
+      (config["agents"] as JsonObject)["reviewer"],
+    );
+    expect((selected["features"] as JsonObject)["view_image"]).toBe(false);
+    expect((selected["features"] as JsonObject)["shell_tool"]).toBe(false);
+    expect(selected["approval_policy"]).toBe("never");
+    expect(
+      (selected["permissions"] as JsonObject)[
+        "codex_security_deep_scan_worker"
+      ],
+    ).toStrictEqual({
+      extends: ":read-only",
+      filesystem: { ":root": "read" },
+      network: { enabled: false },
+    });
+  }
+}
+
 test.each(
   (["rerun", "resume"] as const).flatMap((command) =>
     (["inherited", "explicit", "empty", "null"] as const).map(
@@ -525,18 +565,22 @@ test.each(
           { path: join(skill, "SKILL.md"), enabled: false },
         ],
       });
+      const input = JSON.stringify(worker);
       const workerResult = execFileSync(
         Bun.which("node")!,
         [
           "--experimental-strip-types",
           fileURLToPath(
-            new URL("./support/replay-worker-boundary.ts", import.meta.url),
+            new URL(
+              "../../../plugins/codex-security/mcp-app/tests/support/replay-worker-boundary.ts",
+              import.meta.url,
+            ),
           ),
           root,
         ],
-        { input: JSON.stringify(worker), encoding: "utf8" },
+        { input, encoding: "utf8" },
       );
-      expect(JSON.parse(workerResult)).toEqual({ launches: 3 });
+      expectWorkerLaunches(JSON.parse(workerResult), JSON.parse(input));
       const profile = recipe!["providerProfile"] as JsonObject;
       const privatePath = join(
         codexSecurityCredentialHome(environment),

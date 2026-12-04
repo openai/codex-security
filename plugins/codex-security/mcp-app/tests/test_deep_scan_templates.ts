@@ -4,7 +4,6 @@ import { importSource } from "./import-module.ts";
 
 const { renderDiscoveryPrompt } = await importSource(
   "src/deep-scan/templates.ts",
-  { loader: { ".md": "text" } },
 );
 
 const template = await readFile(

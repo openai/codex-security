@@ -14,7 +14,6 @@ import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const { registerCompactArtifactTools } = await importSource(
   "src/server/compact-artifact-tools.ts",
-  { loader: { ".md": "text" } },
 );
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
 const nativeCli = sdkRequire.resolve("@openai/codex/bin/codex.js");

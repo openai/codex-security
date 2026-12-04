@@ -1,4 +1,5 @@
 import { fixturePython } from "./support/python.ts";
+import { saveEnv } from "./support/environment.ts";
 import {
   CodexSdkWorkerExecutor,
   fakeCodexFixture,
@@ -36,7 +37,6 @@ export async function testDeepScanContextSnapshots() {
       ].join("\n"),
       resolveDir: path.join(pluginRoot, "mcp-app/src/deep-scan"),
     },
-    loader: { ".md": "text" },
   })) as {
     WorkbenchDeepScanStore: typeof Store;
     DeepScanWorkerRunner: typeof Runner;
@@ -51,8 +51,10 @@ export async function testDeepScanContextSnapshots() {
       "process.argv[process.argv.indexOf('--cd') + 1] + '/invocation.json'",
     ),
   );
-  const previousPath = process.env.CODEX_CLI_PATH;
-  const previousDeepConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
+  const restore = saveEnv(
+    "CODEX_CLI_PATH",
+    "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
+  );
   process.env.CODEX_CLI_PATH = fixture.executablePath;
   const environment = {
     ...process.env,
@@ -358,10 +360,6 @@ export async function testDeepScanContextSnapshots() {
       if (outcome.status === "rejected") throw outcome.reason;
     }
   } finally {
-    if (previousPath === undefined) delete process.env.CODEX_CLI_PATH;
-    else process.env.CODEX_CLI_PATH = previousPath;
-    if (previousDeepConfig === undefined)
-      delete process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-    else process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = previousDeepConfig;
+    restore();
   }
 }
