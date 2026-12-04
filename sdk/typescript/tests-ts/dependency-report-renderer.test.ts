@@ -152,9 +152,9 @@ describe("call site report", () => {
       ["safeMode();"],
       ["dismissedMode();"],
     );
-    input.uses.push(b);
-    input.coverage.unshift(unresolved(1));
-    input.coverage.push(unresolved(3));
+    input.findings.push(b);
+    input.dispositions.unshift(unresolved(1));
+    input.dispositions.push(unresolved(3));
     input.claimEvidence.sources["uncited"] = {
       path: "src/handler-1.ts",
       startLine: 3,
@@ -179,7 +179,7 @@ describe("call site report", () => {
     const use = reviewed(1);
     use.evidence[0]!.commit = "a".repeat(40);
     const input = withExcerpts(report([use]), ["hiddenExcerpt()"]);
-    const premise = input.uses[0]!.supportingClaims![0]!;
+    const premise = input.findings[0]!.supportingClaims![0]!;
     const ref = { ...premise, id: "conclusion" };
     const conclusion = {
       ...input.claims[0]!,
@@ -191,7 +191,9 @@ describe("call site report", () => {
     const render = () =>
       renderRepository({
         ...input,
-        uses: [{ ...use, conclusionClaim: ref, supportingClaims: [premise] }],
+        findings: [
+          { ...use, conclusionClaim: ref, supportingClaims: [premise] },
+        ],
         claims: [conclusion, ...input.claims],
       });
     const complete = text(panel(render(), "use-1-1"));
