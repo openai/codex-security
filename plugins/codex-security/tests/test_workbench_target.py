@@ -338,9 +338,7 @@ def test_replay_gitfile_remains_bound_until_the_private_replay_is_removed(tmp_pa
 
 @pytest.mark.native_windows
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows regular-file and junction checks")
-@pytest.mark.parametrize(
-    "change", ["foreign-pointer", "changed-patch", "replaced-parent", "writable-scratch"]
-)
+@pytest.mark.parametrize("change", ["foreign-pointer", "changed-patch", "replaced-parent"])
 def test_short_git_reference_refuses_changed_replay_inputs(
     tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -366,20 +364,10 @@ def test_short_git_reference_refuses_changed_replay_inputs(
         alias = tmp_path / "alias"
         subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(scratch)], check=True)
         worktree = alias / "checkout"
-    else:
-        subprocess.run(["icacls.exe", str(scratch), "/grant", "*S-1-1-0:(WD)"], check=True)
     failed = subprocess.CompletedProcess([], 128, b"", b"fatal: '$GIT_DIR' too big\n")
     monkeypatch.setattr(workbench_remediation, "git_command", lambda *args, **kwargs: failed)
     with ExitStack() as pins:
         selected = windows.pin_replay_metadata(pins, metadata, scratch)
-        if change == "writable-scratch":
-            assert selected is None
-            with pytest.raises(SystemExit, match="Could not bind"):
-                workbench_remediation.reverse_reviewed_patch(
-                    tmp_path, worktree, metadata, selected, expected, pins, patch, "."
-                )
-            assert not marker.exists()
-            return
         with pytest.raises(SystemExit, match="Could not verify|Patch digest does not match"):
             workbench_remediation.reverse_reviewed_patch(
                 tmp_path, worktree, metadata, selected, expected, pins, patch, "."

@@ -4,19 +4,18 @@ import {
   sourceStep,
 } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { traceResponse } from "../src/dependency-trace/response.ts";
+import {
+  boundTraceResponse,
+  traceResponse,
+} from "../src/dependency-trace/response.ts";
 import type {
   TraceEvidence,
   TraceResult,
 } from "../src/dependency-trace/types.ts";
-import { buildServer, loadGraphSession } from "./build-server.ts";
+import { loadGraphSession } from "./build-server.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 test("operator discovery exclusions preserve nested policy and exact caller follow-ups", async (t) => {
@@ -103,7 +102,7 @@ test("operator discovery exclusions preserve nested policy and exact caller foll
   };
   type Session = Awaited<ReturnType<typeof createDependencyGraphSession>>;
   async function trace(session: Session, targets: object) {
-    return (await session.call("trace_codex_security_code", {
+    return (await session.call("trace-code", {
       ...request,
       ...targets,
     })) as unknown as ReturnType<typeof traceResponse>;
@@ -190,7 +189,7 @@ test("operator discovery exclusions preserve nested policy and exact caller foll
     { path: "examples/worker.py", excludedBy: "examples" },
   ]);
   assert.equal(
-    scoped.boundTraceResponse(first).coverage.discovery_omissions,
+    boundTraceResponse(first).coverage.discovery_omissions,
     undefined,
   );
   assert.deepEqual(
@@ -241,7 +240,7 @@ test("filtered directory discovery registers OpenGrep hits without selecting fil
     );
   }
 
-  const result = await session.call("trace_codex_security_code", {
+  const result = await session.call("trace-code", {
     package: "image-package",
     source_terms: ["image_lib"],
     symbol: "save",
@@ -274,7 +273,7 @@ test("filtered directory discovery registers OpenGrep hits without selecting fil
     { scheduled: 2, completed: 2, files: 18 },
   );
   assert.equal(result.service_resolution.pending, 0);
-  const graph = await session.call("query_codex_security_graph", {});
+  const graph = await session.call("query-graph", {});
   assert.equal(graph.code_paths_found, 18);
 
   await mkdir(join(checkout, "overflow"));
@@ -294,7 +293,7 @@ test("filtered directory discovery registers OpenGrep hits without selecting fil
     "from image_lib import Image\n\ndef render_one(image: Image):\n" +
       '    image.save("result.png", format="PNG")\n',
   );
-  const overflow = await session.call("trace_codex_security_code", {
+  const overflow = await session.call("trace-code", {
     package: "image-package",
     source_terms: ["image_lib"],
     symbol: "save",
@@ -376,271 +375,175 @@ test("filtered directory discovery registers OpenGrep hits without selecting fil
     fullTraceReply: true,
   });
   t.after(() => host.close());
-  const raw = await host.call("trace_codex_security_code", wideRequest);
+  const raw = await host.call("trace-code", wideRequest);
   const rawTrace = raw.trace as typeof trace;
   assert.equal(rawTrace.length, totalCalls);
   assert.equal((raw.coverage as { complete: boolean }).complete, true);
   assert.equal(
-    (await host.call("query_codex_security_graph", {})).code_paths_found,
+    (await host.call("query-graph", {})).code_paths_found,
     totalCalls,
   );
 
-  // Include the extra candidate list that the SDK adds after observing raw.
-  const candidates = rawTrace.map(({ evidence }, index) => ({
-    id: "candidate-" + (index + 1),
-    path: evidence[0].source,
-    line: evidence[0].lines?.[0],
-  }));
-  const model = host.boundTraceResponse({ ...raw, candidates });
+  const model = boundTraceResponse(raw);
   assert.ok(Buffer.byteLength(JSON.stringify(model)) <= 32 * 1024);
   assert.ok(
     Buffer.byteLength(JSON.stringify(model)) <
       Buffer.byteLength(JSON.stringify(raw)),
   );
 
-  const summaryBefore = await session.call("query_codex_security_graph", {});
-  const standalone = await session.call(
-    "trace_codex_security_code",
-    wideRequest,
-  );
+  const summaryBefore = await session.call("query-graph", {});
+  const standalone = await session.call("trace-code", wideRequest);
   assert.ok(Buffer.byteLength(JSON.stringify(standalone)) <= 32 * 1024);
   assert.ok((standalone.trace as typeof trace).length < totalCalls);
   assert.equal((standalone.coverage as { complete: boolean }).complete, true);
   assert.equal(
-    (await session.call("query_codex_security_graph", {})).code_paths_found,
+    (await session.call("query-graph", {})).code_paths_found,
     Number(summaryBefore.code_paths_found) + totalCalls,
   );
 });
 
-test("standalone dependency tools preserve source evidence with no service catalog", async (t) => {
+test("dependency graph sessions preserve source evidence with no service catalog", async (t) => {
   const temps = createTemporaryDirectories(true);
   t.after(() => temps.cleanup());
   const checkout = await temps.create("dependency-trace-checkout-");
-  const runtime = await temps.create("dependency-trace-server-");
-  const bundle = join(runtime, "server.cjs");
-  await buildServer(bundle);
+  const runtime = await temps.create("dependency-trace-session-");
+  const { createDependencyGraphSession } = await loadGraphSession(runtime);
+  const session = await createDependencyGraphSession(checkout, false);
+  t.after(() => session.close());
   await mkdir(join(checkout, "src"));
   await writeFile(join(checkout, "src/uses.js"), "example\nother\nexample\n");
-  await assert.rejects(
-    promisify(execFile)(
-      process.execPath,
-      [bundle, "--dependency-trace", checkout],
-      {
-        env: {
-          ...process.env,
-          CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "0",
-        },
-      },
-    ),
-    /Dependency tracing is disabled/u,
-  );
-  const client = new Client({ name: "dependency-test", version: "1" });
-  await client.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [bundle, "--dependency-trace", checkout],
-      env: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-    }),
-  );
-  try {
-    const { tools } = await client.listTools();
-    const name = "trace_codex_security_code";
-    const resolve = "resolve_codex_security_services";
-    const inspect = "query_codex_security_graph";
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), [
-      inspect,
-      resolve,
-      name,
-    ]);
-    assert.equal(
-      tools.find((tool) => tool.name === inspect)?.annotations?.readOnlyHint,
-      true,
-    );
-    const emptyQueue = {
-      catalog_configured: false,
-      pending: 0,
-      checked: 0,
-      unresolved: 0,
-      paths: [] as string[],
-      unresolved_paths: [],
-      revision: 0,
-    };
-    const emptyGraph = {
-      code_paths_found: 0,
-      services_found: 0,
-      services: [],
-      service_resolution: emptyQueue,
-    };
-    assert.deepEqual(
-      (await client.callTool({ name: inspect, arguments: {} }))
-        .structuredContent,
-      emptyGraph,
-    );
-    const query = { package: "example", time_budget_ms: 5000, max_hops: 0 };
-    const response = await client.callTool({
-      name,
-      arguments: { ...query, paths: ["src"] },
-    });
-    assert.equal(response.isError, undefined);
-    const content = response.content as { type: string; text: string }[];
-    const result = JSON.parse(content[0].text);
-    assert.deepEqual(result, response.structuredContent);
-    assert.deepEqual(result, {
-      trace: [],
-      textMatches: [{ source: "src/uses.js", text: "example", lines: [] }],
-      service_resolution: emptyQueue,
-      coverage: {
-        complete: true,
-        limits: [],
-        searched_paths: ["src"],
-        partial: [],
-        frontier: [],
-      },
-    });
-    const detail = await client.callTool({
-      name: inspect,
-      arguments: { node: "src/uses.js" },
-    });
-    assert.deepEqual(detail.structuredContent, {
-      matches: [],
-      service_resolution: emptyQueue,
-    });
-    await writeFile(
-      join(checkout, "src/main.js"),
-      "import 'reader-package';\n",
-    );
-    await writeFile(
-      join(checkout, "src/package.json"),
-      '{"name":"example-reader","dependencies":{"reader-package":"1.0.0"}}\n',
-    );
-    await writeFile(
-      join(checkout, "src/catalog-info.yaml"),
-      "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: example-reader\nspec:\n  type: service\n",
-    );
-    const traced = await client.callTool({
-      name,
-      arguments: {
-        ...query,
-        package: "reader-package",
-        paths: ["src"],
-        max_hops: 2,
-      },
-    });
-    assert.equal(traced.isError, undefined);
-    const trace = traced.structuredContent as {
-      service_resolution: typeof emptyQueue;
-      trace: { from: { kind: string }; to?: { kind: string; name: string } }[];
-    };
-    assert.deepEqual(trace.service_resolution, emptyQueue);
-    assert.ok(
-      trace.trace.some(
-        ({ to }) =>
-          to?.kind === "component" && to.name === "default/example-reader",
-      ),
-    );
-    assert.ok(
-      trace.trace.every(
-        ({ from, to }) => from.kind !== "service" && to?.kind !== "service",
-      ),
-    );
-    assert.deepEqual(
-      (
-        await client.callTool({
-          name: resolve,
-          arguments: { paths: ["src/main.js"], project: "src" },
-        })
-      ).structuredContent,
-      emptyGraph,
-    );
-    await mkdir(join(checkout, "config"));
-    await writeFile(
-      join(checkout, "config/run.yaml"),
-      "application: portal\nproject: src\n",
-    );
-    const references = await client.callTool({
-      name: resolve,
-      arguments: { project: "src" },
-    });
-    assert.equal(references.isError, undefined);
-    assert.deepEqual(references.structuredContent, {
-      project: "src",
-      references: [{ path: "config/run.yaml", line: 2 }],
+  const { tools } = session;
+  const name = "trace-code";
+  const resolve = "resolve-services";
+  const inspect = "query-graph";
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    inspect,
+    resolve,
+    name,
+  ]);
+  const emptyQueue = {
+    catalog_configured: false,
+    pending: 0,
+    checked: 0,
+    unresolved: 0,
+    paths: [] as string[],
+    unresolved_paths: [],
+    revision: 0,
+  };
+  const emptyGraph = {
+    code_paths_found: 0,
+    services_found: 0,
+    services: [],
+    service_resolution: emptyQueue,
+  };
+  assert.deepEqual(await session.call(inspect, {}), emptyGraph);
+  const query = { package: "example", time_budget_ms: 5000, max_hops: 0 };
+  const result = await session.call(name, { ...query, paths: ["src"] });
+  assert.deepEqual(result, {
+    trace: [],
+    textMatches: [{ source: "src/uses.js", text: "example", lines: [] }],
+    service_resolution: emptyQueue,
+    coverage: {
       complete: true,
-      service_resolution: emptyQueue,
-    });
-    for (const arguments_ of [
-      { project: "../outside" },
-      {
-        paths: ["src/main.js"],
-        observations: [{ service: "reader", source: "catalog:reader" }],
-      },
-      {
-        paths: ["src/main.js"],
-        resolutions: [
-          {
-            path: "src/main.js",
-            services: [{ name: "example-reader" }],
-            source: "src/package.json",
-          },
-        ],
-      },
-    ]) {
-      const rejected = await client.callTool({
-        name: resolve,
-        arguments: arguments_,
-      });
-      assert.equal(rejected.isError, true);
-    }
-    assert.deepEqual(
-      (await client.callTool({ name: inspect, arguments: {} }))
-        .structuredContent,
-      emptyGraph,
-    );
-
-    const second = new Client({ name: "second-check", version: "1" });
-    try {
-      await second.connect(
-        new StdioClientTransport({
-          command: process.execPath,
-          args: [bundle, "--dependency-trace", checkout],
-          env: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-        }),
-      );
-      assert.deepEqual(
-        (await second.callTool({ name: inspect, arguments: {} }))
-          .structuredContent,
-        emptyGraph,
-      );
-    } finally {
-      await second.close();
-    }
-    for (const args of [
-      { ...query, paths: ["../outside"] },
-      { ...query, paths: [checkout] },
-      { ...query, max_hops: -1 },
-      { package: "example", max_hops: 1 },
-    ]) {
-      const rejected = await client.callTool({ name, arguments: args });
-      assert.equal(rejected.isError, true);
-    }
-    const outside = await temps.create("dependency-trace-outside-");
-    await writeFile(join(outside, "manifest.txt"), "example\n");
-    await symlink(outside, join(checkout, "linked"), "junction");
-    const escaped = await client.callTool({
-      name,
-      arguments: { ...query, paths: ["linked"], max_hops: 1 },
-    });
-    const [report] = escaped.content as { text: string }[];
-    const denied = JSON.parse(report.text);
-    assert.equal(denied.coverage.complete, false);
-    assert.deepEqual(denied.trace, []);
-    assert.deepEqual(denied.coverage.searched_paths, []);
-    assert.equal(denied.coverage.partial.length, 1);
-    assert.equal(denied.coverage.partial[0].path, "linked");
-    assert.match(denied.coverage.partial[0].reason, /symlink/u);
-  } finally {
-    await client.close();
+      limits: [],
+      searched_paths: ["src"],
+      partial: [],
+      frontier: [],
+    },
+  });
+  assert.deepEqual(await session.call(inspect, { node: "src/uses.js" }), {
+    matches: [],
+    service_resolution: emptyQueue,
+  });
+  await writeFile(join(checkout, "src/main.js"), "import 'reader-package';\n");
+  await writeFile(
+    join(checkout, "src/package.json"),
+    '{"name":"example-reader","dependencies":{"reader-package":"1.0.0"}}\n',
+  );
+  await writeFile(
+    join(checkout, "src/catalog-info.yaml"),
+    "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: example-reader\nspec:\n  type: service\n",
+  );
+  const traced = await session.call(name, {
+    ...query,
+    package: "reader-package",
+    paths: ["src"],
+    max_hops: 2,
+  });
+  const trace = traced.trace as ReturnType<typeof traceResponse>["trace"];
+  assert.deepEqual(traced.service_resolution, emptyQueue);
+  assert.ok(
+    trace.some(
+      ({ to }) =>
+        to?.kind === "component" && to.name === "default/example-reader",
+    ),
+  );
+  assert.ok(
+    trace.every(
+      ({ from, to }) => from.kind !== "service" && to?.kind !== "service",
+    ),
+  );
+  assert.deepEqual(
+    await session.call(resolve, { paths: ["src/main.js"], project: "src" }),
+    emptyGraph,
+  );
+  await mkdir(join(checkout, "config"));
+  await writeFile(
+    join(checkout, "config/run.yaml"),
+    "application: portal\nproject: src\n",
+  );
+  assert.deepEqual(await session.call(resolve, { project: "src" }), {
+    project: "src",
+    references: [{ path: "config/run.yaml", line: 2 }],
+    complete: true,
+    service_resolution: emptyQueue,
+  });
+  for (const arguments_ of [
+    { project: "../outside" },
+    {
+      paths: ["src/main.js"],
+      observations: [{ service: "reader", source: "catalog:reader" }],
+    },
+    {
+      paths: ["src/main.js"],
+      resolutions: [
+        {
+          path: "src/main.js",
+          services: [{ name: "example-reader" }],
+          source: "src/package.json",
+        },
+      ],
+    },
+  ]) {
+    await assert.rejects(session.call(resolve, arguments_));
   }
+  assert.deepEqual(await session.call(inspect, {}), emptyGraph);
+
+  const second = await createDependencyGraphSession(checkout, false);
+  t.after(() => second.close());
+  assert.deepEqual(await second.call(inspect, {}), emptyGraph);
+  for (const args of [
+    { ...query, paths: ["../outside"] },
+    { ...query, paths: [checkout] },
+    { ...query, max_hops: -1 },
+    { package: "example", max_hops: 1 },
+  ]) {
+    await assert.rejects(session.call(name, args));
+  }
+  const outside = await temps.create("dependency-trace-outside-");
+  await writeFile(join(outside, "manifest.txt"), "example\n");
+  await symlink(outside, join(checkout, "linked"), "junction");
+  const denied = (await session.call(name, {
+    ...query,
+    paths: ["linked"],
+    max_hops: 1,
+  })) as unknown as ReturnType<typeof traceResponse>;
+  assert.equal(denied.coverage.complete, false);
+  assert.deepEqual(denied.trace, []);
+  assert.deepEqual(denied.coverage.searched_paths, []);
+  assert.equal(denied.coverage.partial.length, 1);
+  assert.equal(denied.coverage.partial[0].path, "linked");
+  assert.match(denied.coverage.partial[0].reason, /symlink/u);
 });
 
 test("only host catalog results settle requested service lookups", async (t) => {
@@ -651,19 +554,19 @@ test("only host catalog results settle requested service lookups", async (t) => 
   const { createDependencyGraphSession } = await loadGraphSession(runtime);
   const session = await createDependencyGraphSession(checkout, true);
   t.after(() => session.close());
-  const resolve = "resolve_codex_security_services";
-  const query = "query_codex_security_graph";
+  const resolve = "resolve-services";
+  const query = "query-graph";
   await writeFile(join(checkout, "README.md"), "A note about example.\n");
   const search = {
     package: "example",
     time_budget_ms: 5000,
     max_hops: 1,
   };
-  const prose = await session.call("trace_codex_security_code", search);
+  const prose = await session.call("trace-code", search);
   assert.deepEqual(prose.textMatches, []);
   assert.deepEqual(prose.trace, []);
   await writeFile(join(checkout, "package.json"), '{"description":"example"}');
-  const raw = await session.call("trace_codex_security_code", search);
+  const raw = await session.call("trace-code", search);
   assert.deepEqual(raw.trace, []);
   assert.deepEqual(raw.textMatches, [
     { source: "package.json", text: "example", lines: [] },
@@ -687,7 +590,7 @@ test("only host catalog results settle requested service lookups", async (t) => 
     join(checkout, "discovery/package.json"),
     '{"dependencies":{"example":"1.0.0"}}',
   );
-  const source = await session.call("trace_codex_security_code", {
+  const source = await session.call("trace-code", {
     ...search,
     files: ["discovery/package.json"],
     source_only: true,
@@ -741,14 +644,17 @@ test("only host catalog results settle requested service lookups", async (t) => 
     pending.service_resolution.paths,
     queued.service_resolution.paths,
   );
-  session.recordCatalogResolution({
+  const row = { receiptId: "catalog-page", textBlock: 0, record: ["rows", 0] };
+  const main = {
     path: "src/main.js",
     project: ".",
+    directory: "src",
     services: [
       {
         name: "portal",
         scope: "production",
         source: "catalog:service/portal",
+        receiptSelections: [row],
       },
       {
         name: "preview",
@@ -756,18 +662,32 @@ test("only host catalog results settle requested service lookups", async (t) => 
         source: "catalog:service/preview",
       },
     ],
-  });
-  const resolved = session.recordCatalogResolution({ ...lookup, project: "." });
+  };
+  const empty = { ...lookup, project: "." };
+  session.recordCatalogResolution({ ...main, complete: false });
+  session.recordCatalogResolution({ ...empty, complete: false });
+  const missing = await session.call(query, { node: empty.path });
+  assert.equal(missing.service_lookup, "unresolved");
+  assert.deepEqual(missing.evidence, []);
+  const file = await session.call(query, { node: main.path });
+  assert.equal(file.service_lookup, "unresolved");
+  const facts = file.evidence as {
+    source: string;
+    relation: string;
+    receiptSelections?: unknown;
+  }[];
+  assert.deepEqual(
+    facts.map((f) => [f.relation, f.source, f.receiptSelections]),
+    [
+      ["uses", "catalog:service/portal", [row]],
+      ["uses", "catalog:service/preview", undefined],
+    ],
+  );
+  session.recordCatalogResolution({ ...main, complete: true });
+  const resolved = session.recordCatalogResolution(empty);
   assert.equal(resolved.services_found, 2);
   assert.equal(resolved.service_resolution.pending, 0);
   assert.equal(resolved.service_resolution.checked, 2);
-  const file = await session.call(query, { node: "src/main.js" });
-  assert.deepEqual(
-    (file.evidence as { source: string; relation?: string }[])
-      .filter(({ relation }) => relation === "uses")
-      .map(({ source }) => source),
-    ["catalog:service/portal", "catalog:service/preview"],
-  );
 });
 
 test("trace groups citations and keeps linked and similarly named endpoints distinct", () => {
@@ -810,7 +730,6 @@ test("trace groups citations and keeps linked and similarly named endpoints dist
     scopes: [
       {
         scope,
-        id: 0,
         hops: 0,
         complete: true,
         evidence: items,
@@ -818,7 +737,6 @@ test("trace groups citations and keeps linked and similarly named endpoints dist
       },
       {
         scope: { ...scope, path: "other.js" },
-        id: 1,
         hops: 1,
         complete: true,
         textMatches: [9, 3, 9].map((line) => ({
@@ -846,7 +764,6 @@ test("trace groups citations and keeps linked and similarly named endpoints dist
           package: "library",
           path: "catalog-info.yaml",
         },
-        id: 2,
         hops: 1,
         complete: true,
         evidence: [],
