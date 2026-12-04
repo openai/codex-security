@@ -4,7 +4,6 @@ import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdtempSync, readFileSync,
   realpathSync, statSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { dirname, join } from "node:path";
@@ -43,16 +42,13 @@ const { resolveCodexCommand } = await import(pathToFileURL(join(pkg, "dist/index
 const { command: codex } = resolveCodexCommand({});
 assert.equal(run(codex, ["--version"]), `codex-cli ${info.codexVersion}`);
 const plugin = join(pkg, "_bundled_plugin");
-const libc = process.report.getReport().header.glibcVersionRuntime ? "gnu" : "musl";
-const addon = join(plugin, "mcp/native", `linux-${process.arch}-${libc}`, "unix.node");
-assert.equal(createRequire(import.meta.url)(addon).unixEnvironment(Buffer.from("HOME")).toString(), "/state");
 const mcp = read(join(plugin, ".mcp.json")).mcpServers["codex-security"];
 const initialized = JSON.parse(run(join(plugin, mcp.command), mcp.args, { cwd: plugin,
   input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
     protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "offline-image-test", version: "1" }
   } }) + "\n" }));
 assert.equal(initialized.result.serverInfo.name, "codex-security");
-console.log(`PASS native Codex ${info.codexVersion}, plugin addon and MCP startup on linux/${process.arch}; Node ${process.version}`);
+console.log(`PASS native Codex ${info.codexVersion} and MCP startup on linux/${process.arch}; Node ${process.version}`);
 
 const helper = "/usr/local/bin/codex-security-git-credential";
 const helperResult = (host) => run(helper, ["get"], { env: { ...process.env, GH_TOKEN: "fixture-only" },

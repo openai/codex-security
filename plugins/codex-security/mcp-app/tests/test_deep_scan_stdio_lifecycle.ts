@@ -105,7 +105,6 @@ async function testDeepScanStdioLifecycle() {
     "references",
     "schemas",
     "shared",
-    "mcp/native",
     ".codex-plugin",
   ]) {
     await cp(

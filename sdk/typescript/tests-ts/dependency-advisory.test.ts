@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   affectedByFrozenVersion,
+  frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
 } from "../src/exploitability/advisory.js";
@@ -13,6 +14,7 @@ import {
   matchesPackage,
   parseDependencyPackage,
 } from "../src/exploitability/package.js";
+import { versionTools } from "../src/exploitability/version-tools.js";
 
 const cve = "CVE-2099-0001";
 const id = "SAMPLE-1";
@@ -76,12 +78,104 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
       advisoryDetails: advisories,
     }),
   ).toEqual([]);
-  expect(advisories[0]!.sha256).toMatch(/^[a-f0-9]{64}$/);
+});
+
+test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
+  const ghsa = "GHSA-aaaa-bbbb-cccc";
+  const github = {
+    ghsa_id: ghsa,
+    cve_id: cve,
+    identifiers: [
+      { type: "GHSA", value: ghsa },
+      { type: "CVE", value: cve },
+    ],
+    html_url: `https://github.com/advisories/${ghsa}`,
+    summary: record.summary,
+    description: record.details,
+    withdrawn_at: null,
+    vulnerabilities: [
+      {
+        package: { ecosystem: "pip", name: "Sample_Codec" },
+        vulnerable_version_range: "< 1.3.0",
+        first_patched_version: "1.3.0",
+        vulnerable_functions: [],
+      },
+      {
+        package: { ecosystem: "pip", name: "other" },
+        vulnerable_version_range: "before the patch",
+      },
+    ],
+  };
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async (url, init) => {
+      if (url === `https://api.osv.dev/v1/vulns/${cve}`)
+        return new Response(null, { status: 403 });
+      const endpoint = new URL(url);
+      expect(endpoint.origin + endpoint.pathname).toBe(
+        "https://api.github.com/advisories",
+      );
+      expect(endpoint.searchParams.get("cve_id")).toBe(cve);
+      expect(init).toMatchObject({ redirect: "error", credentials: "omit" });
+      return Response.json([
+        { ...github, cve_id: "CVE-2099-0002", identifiers: [] },
+        { ...github, withdrawn_at: "2099-05-01T00:00:00Z" },
+        github,
+      ]);
+    },
+  );
+  expect(advisories).toHaveLength(1);
+  const frozen = frozenDependencyAdvisorySchema.parse(advisories[0]);
+  expect(frozen).toMatchObject({
+    id: ghsa,
+    body: github.description,
+    source: { type: "github_global_advisory" },
+    lookupErrors: [{ message: expect.stringContaining("403") }],
+  });
+  const tool = versionTools.find((t) => t.name === "is-version-affected")!;
+  const check = (version: string, pkg = "PyPI:sample-codec") =>
+    tool.run({ package: pkg, version }, [frozen]);
+  expect(check("1.2.0")).toMatchObject({
+    affected: true,
+    advisories: [{ id: ghsa, vulnerableVersionRange: "< 1.3.0" }],
+  });
+  expect(check("1.3.0")).toMatchObject({ affected: false });
+  expect(check("1.2.0", "PyPI:other")).toMatchObject({ affected: null });
+});
+
+test.each(["not found", "unreachable"])(
+  "tries GitHub when the OSV record is %s",
+  async (failure) => {
+    const attempts: string[] = [];
+    await expect(
+      lookupDependencyAdvisory(cve, undefined, async (url) => {
+        attempts.push(new URL(url).hostname);
+        if (failure === "unreachable") throw new Error("connection refused");
+        return url.endsWith("/" + cve)
+          ? Response.json({ code: 5, message: "Not found" }, { status: 404 })
+          : Response.json([]);
+      }),
+    ).rejects.toThrow(
+      failure === "unreachable"
+        ? "connection refused"
+        : "No active public advisory",
+    );
+    expect(attempts).toEqual(["api.osv.dev", "api.github.com"]);
+  },
+);
+
+test("cancellation stops lookup before fallback", async () => {
+  const controller = new AbortController();
+  const attempts: string[] = [];
   await expect(
-    lookupDependencyAdvisory(cve, undefined, async () =>
-      Response.json({ code: 5, message: "Not found" }, { status: 404 }),
-    ),
-  ).rejects.toThrow("No active public OSV advisory");
+    lookupDependencyAdvisory(cve, controller.signal, async (url) => {
+      attempts.push(new URL(url).hostname);
+      controller.abort(new Error("cancel lookup"));
+      throw controller.signal.reason;
+    }),
+  ).rejects.toThrow("cancel lookup");
+  expect(attempts).toEqual(["api.osv.dev"]);
 });
 
 test("an advisory binds each affected operation and version range to its own package", async () => {
@@ -140,7 +234,6 @@ test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem
         {
           id,
           url: "https://example.invalid/advisory",
-          sha256: "a".repeat(64),
           affected: [
             { package: { ecosystem: otherEcosystem, name: "Sample_Codec" } },
           ],
@@ -197,7 +290,6 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
     {
       id,
       url: "https://example.invalid/advisory",
-      sha256: "a".repeat(64),
       affected: [
         {
           package: { ecosystem: "PyPI", name: "Sample.._Codec" },
@@ -229,7 +321,6 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
       {
         id: "test-advisory",
         url: "https://example.invalid/advisory",
-        sha256: "a".repeat(64),
         affected: [{ package: pkg, versions }],
       },
     ]);

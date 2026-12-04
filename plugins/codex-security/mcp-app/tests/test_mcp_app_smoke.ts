@@ -9,6 +9,7 @@ import { readOnlyParentSandboxState } from "./sandbox-state.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -62,9 +63,14 @@ const continuationQuestion = {
 };
 
 const sourcePluginRoot = path.resolve(import.meta.dirname, "../..");
+const sdkRoot = path.resolve(sourcePluginRoot, "../../sdk/typescript");
+// build_mcp_app.mjs includes the saved assessment reader when the SDK is installed.
+const includesSdkValidation =
+  existsSync(path.join(sdkRoot, "src/plugin-validation.ts")) &&
+  existsSync(path.join(sdkRoot, "node_modules"));
 const pluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
   ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.resolve(sourcePluginRoot, "../../sdk/typescript/_bundled_plugin");
+  : path.join(sdkRoot, "_bundled_plugin");
 const mcpAppRoot = path.join(sourcePluginRoot, "mcp-app");
 const pluginManifest = await readJson(
   pluginRoot,
@@ -2663,7 +2669,9 @@ try {
   assert.deepEqual(Object.keys(stage.result.structuredContent), ["scan"]);
   const scopedScan = stage.result.structuredContent.scan;
   assert.deepEqual(scopedScan.findings, [
-    { ...original, continuumAssessment: modelAssessment },
+    includesSdkValidation
+      ? { ...original, continuumAssessment: modelAssessment }
+      : original,
   ]);
   assert.deepEqual(Object.keys(scopedScan).sort(), [
     "findings",
@@ -2821,10 +2829,12 @@ try {
   assertNoError(refreshedStage);
   const refreshedFinding =
     refreshedStage.result.structuredContent.scan.findings[0];
-  assert.deepEqual(refreshedFinding.continuumAssessment, {
-    ...modelAssessment,
-    freshness: { stale: true },
-  });
+  assert.deepEqual(
+    refreshedFinding.continuumAssessment,
+    includesSdkValidation
+      ? { ...modelAssessment, freshness: { stale: true } }
+      : undefined,
+  );
   assert.deepEqual(refreshedFinding.remediationTests, remediationCriteria);
   await rm(configFile);
   await rm(configFile + ".result");
