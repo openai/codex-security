@@ -5,25 +5,28 @@ export function failedChecks(needs) {
     return ["classify-changes"];
   const selected = needs["classify-changes"].outputs;
   if (selected["source-run"]) return [];
-  const required = ["static-checks"];
-  const groups = {
-    "package-required": ["package", "compatibility"],
-    "source-required": ["test", "windows-test"],
-    "container-required": ["container-validate"],
-    "plugin-tests-required": ["mcp", "plugin-host", "plugin-source"],
-    "workflow-quality": ["workflow-quality"],
-    "action-ci": ["action-ci"],
-    "eval-contracts": ["eval-contracts"],
-  };
-  for (const [name, checks] of Object.entries(groups)) {
-    if (selected[name] === "true") required.push(...checks);
-    else if (selected[name] !== "false") return [`${name} classification`];
+  let required;
+  try {
+    required = JSON.parse(selected.required);
+  } catch {
+    return ["required classification"];
   }
-  return required.filter(
-    (name) =>
+  if (required?.["static-checks"] !== true) return ["required classification"];
+  const failures = [];
+  for (const name of new Set([
+    ...Object.keys(required),
+    ...Object.keys(needs),
+  ])) {
+    if (name === "classify-changes") continue;
+    if (typeof required[name] !== "boolean") return [`${name} classification`];
+    if (!required[name]) continue;
+    if (
       needs[name]?.result !== "success" ||
-      (name === "action-ci" && needs[name].outputs?.passed !== "true"),
-  );
+      (name === "action-ci" && needs[name].outputs?.passed !== "true")
+    )
+      failures.push(name);
+  }
+  return failures;
 }
 
 if (
