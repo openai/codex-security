@@ -2380,6 +2380,21 @@ snapshots:
       results[1]?.scanner.rawOutputPath,
     );
   });
+  test("does not report complete coverage for an unexplained empty source", async () => {
+    const { repository, output } = await setup();
+    await execFile("git", ["init", "--quiet", repository]);
+    const lockfile = join(repository, "package-lock.json");
+    await writeFile(lockfile, npmLock());
+    const result = await runOsvScan(
+      { repositoryPath: repository, outputDir: output },
+      scannerReturning({
+        results: [{ source: { path: lockfile }, packages: [] }],
+      }),
+    );
+    expect(result.coverage.status).toBe("failed");
+    expect(result.coverage.inputs[0]?.status).toBe("failed");
+  });
+
   test("preserves an explicit empty effective scope when OSV applies exclusions", async () => {
     const result = await scanFixture(
       {

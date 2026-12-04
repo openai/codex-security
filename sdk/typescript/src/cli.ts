@@ -5935,154 +5935,153 @@ export async function main(
           ? finishScan(outcome, format, incurError)
           : finishScanCommand(outcome, format, incurError);
       },
-    })
-      .command("import", {
-        usage: [{ suffix: "FILE [options]" }],
-        description:
-          "Save CSV or JSON findings as a completed scan without security analysis.",
-        destructive: true,
-        args: z.object({
-          file: z
-            .string({ error: "Provide a findings file to import." })
-            .min(1)
-            .describe("Findings file to import."),
-        }),
-        options: z
-          .object({
-            inputFormat: z
-              .enum(["csv", "json"])
-              .optional()
-              .describe("Input format (default: inferred from .csv or .json)."),
-            outputDir: optionalValue("--output-dir").describe(
-              "Artifact directory (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
-            ),
-            archiveExisting: ARCHIVE_EXISTING_OPTION,
-            dryRun: optInFlag("Validate the input without saving a scan."),
-          })
-          .refine(
-            (options) =>
-              !options.archiveExisting || options.outputDir !== undefined,
-            { message: "--archive-existing requires --output-dir." },
+    }).command("import", {
+      usage: [{ suffix: "FILE [options]" }],
+      description:
+        "Save CSV or JSON findings as a completed scan without security analysis.",
+      destructive: true,
+      args: z.object({
+        file: z
+          .string({ error: "Provide a findings file to import." })
+          .min(1)
+          .describe("Findings file to import."),
+      }),
+      options: z
+        .object({
+          inputFormat: z
+            .enum(["csv", "json"])
+            .optional()
+            .describe("Input format (default: inferred from .csv or .json)."),
+          outputDir: optionalValue("--output-dir").describe(
+            "Artifact directory (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
           ),
-        examples: [
-          { args: { file: "findings.csv" } },
-          { args: { file: "report" }, options: { inputFormat: "json" } },
-        ],
-        hint: "Each input row is retained, including duplicates. Use FILE --json for JSON output. Legacy --csv FILE and --json FILE still select the input format.",
-        output: z.record(z.string(), z.unknown()).optional(),
-        async run({ args, options, format, error: incurError }) {
-          const directory = dependencies.currentDirectory();
-          const inputFormat =
-            options.inputFormat ?? extname(args.file).slice(1).toLowerCase();
-          if (inputFormat !== "csv" && inputFormat !== "json") {
-            exitCode = 2;
-            const message =
-              "Cannot infer input format. Use --input-format csv or --input-format json.";
-            errorOutput.write(`codex-security: ${message}\n`);
-            return incurError({
-              code: "INVALID_INPUT_FORMAT",
-              message,
-              exitCode,
-            });
-          }
-          const outcome = await runImport({
-            sourcePath: resolveCliPath(directory, args.file),
-            format: inputFormat,
-            outputDir:
-              options.outputDir === undefined
-                ? undefined
-                : resolveCliPath(directory, options.outputDir),
-            archiveExisting: options.archiveExisting,
-            dryRun: options.dryRun,
+          archiveExisting: ARCHIVE_EXISTING_OPTION,
+          dryRun: optInFlag("Validate the input without saving a scan."),
+        })
+        .refine(
+          (options) =>
+            !options.archiveExisting || options.outputDir !== undefined,
+          { message: "--archive-existing requires --output-dir." },
+        ),
+      examples: [
+        { args: { file: "findings.csv" } },
+        { args: { file: "report" }, options: { inputFormat: "json" } },
+      ],
+      hint: "Each input row is retained, including duplicates. Use FILE --json for JSON output. Legacy --csv FILE and --json FILE still select the input format.",
+      output: z.record(z.string(), z.unknown()).optional(),
+      async run({ args, options, format, error: incurError }) {
+        const directory = dependencies.currentDirectory();
+        const inputFormat =
+          options.inputFormat ?? extname(args.file).slice(1).toLowerCase();
+        if (inputFormat !== "csv" && inputFormat !== "json") {
+          exitCode = 2;
+          const message =
+            "Cannot infer input format. Use --input-format csv or --input-format json.";
+          errorOutput.write(`codex-security: ${message}\n`);
+          return incurError({
+            code: "INVALID_INPUT_FORMAT",
+            message,
+            exitCode,
           });
-          exitCode = outcome.exitCode;
-          if (outcome.error !== undefined) {
-            return incurError({
-              code: "SCAN_IMPORT_FAILED",
-              message: outcome.error,
-              exitCode,
-            });
-          }
-          if (!options.dryRun && useDefaultOutput(format)) {
-            return;
-          }
-          return outcome.data;
-        },
-      });
+        }
+        const outcome = await runImport({
+          sourcePath: resolveCliPath(directory, args.file),
+          format: inputFormat,
+          outputDir:
+            options.outputDir === undefined
+              ? undefined
+              : resolveCliPath(directory, options.outputDir),
+          archiveExisting: options.archiveExisting,
+          dryRun: options.dryRun,
+        });
+        exitCode = outcome.exitCode;
+        if (outcome.error !== undefined) {
+          return incurError({
+            code: "SCAN_IMPORT_FAILED",
+            message: outcome.error,
+            exitCode,
+          });
+        }
+        if (!options.dryRun && useDefaultOutput(format)) {
+          return;
+        }
+        return outcome.data;
+      },
+    });
 
     return scan.command("dependencies", {
-        description:
-          "Scan dependency advisories and assess their static applicability.",
-        hint:
-          "Requires osv-scanner on PATH; it is not installed automatically.\n" +
-          "Scans the whole repository. Source scopes, modes, prompts, severity policy, and workflow options are not supported.\n" +
-          "Results are separate SCA artifacts: sca-result.json and report.md.\n" +
-          "Incomplete JSON/JSONL --full-output returns ok: false and keeps SCA results under data.\n" +
-          "Use codex-security scan ./dependencies to scan a repository named dependencies.",
-        destructive: true,
-        alias: { config: "c" },
-        args: SCAN_REPOSITORY_ARGUMENTS,
-        options: z.object(DEPENDENCY_SCAN_OPTION_SCHEMAS),
-        output: dependencyScanOutputSchema,
-        async run({ args, options, format, error: incurError }) {
-          let outcome: ScanOutcome;
-          try {
-            const directory = dependencies.currentDirectory();
-            const project = await selectedProjectConfig(
-              options.config,
-              dependencies,
-            );
-            requireDependencyScanConfig(project?.input);
-            const resolved = resolveScanSettings(
-              project,
-              {
-                auth: options.auth,
-                outputDir: options.outputDir,
-                maxCostUsd: options.maxCost,
-                codexOverrides: parseCodexOverrides(
-                  options.codex,
-                  options.model,
-                  options.effort,
-                  options.provider,
-                  project?.input.codex,
-                ),
-              },
-              directory,
-            );
-            outcome = await withTerminalErrorsHandled(errorOutput, () =>
-              runDependencyScan(
-                {
-                  repositoryPath: resolveInputPath(
-                    args.repository ?? ".",
-                    directory,
-                  ),
-                  auth: resolved.options.auth,
-                  outputDir: resolved.options.outputDir,
-                  maxCostUsd: resolved.options.maxCostUsd,
-                },
-                {
-                  ...resolved.config,
-                  pluginPath: options.pluginPath,
-                  pythonPath: options.python,
-                },
-                options,
-                errorOutput,
-                dependencies,
-                format !== "json" && format !== "jsonl",
+      description:
+        "Scan dependency advisories and assess their static applicability.",
+      hint:
+        "Requires osv-scanner on PATH; it is not installed automatically.\n" +
+        "Scans the whole repository. Source scopes, modes, prompts, severity policy, and workflow options are not supported.\n" +
+        "Results are separate SCA artifacts: sca-result.json and report.md.\n" +
+        "Incomplete JSON/JSONL --full-output returns ok: false and keeps SCA results under data.\n" +
+        "Use codex-security scan ./dependencies to scan a repository named dependencies.",
+      destructive: true,
+      alias: { config: "c" },
+      args: SCAN_REPOSITORY_ARGUMENTS,
+      options: z.object(DEPENDENCY_SCAN_OPTION_SCHEMAS),
+      output: dependencyScanOutputSchema,
+      async run({ args, options, format, error: incurError }) {
+        let outcome: ScanOutcome;
+        try {
+          const directory = dependencies.currentDirectory();
+          const project = await selectedProjectConfig(
+            options.config,
+            dependencies,
+          );
+          requireDependencyScanConfig(project?.input);
+          const resolved = resolveScanSettings(
+            project,
+            {
+              auth: options.auth,
+              outputDir: options.outputDir,
+              maxCostUsd: options.maxCost,
+              codexOverrides: parseCodexOverrides(
+                options.codex,
+                options.model,
+                options.effort,
+                options.provider,
+                project?.input.codex,
               ),
-            );
-          } catch (error) {
-            const message = errorMessage(error);
-            errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
-            outcome = { exitCode: 2, error: message };
-          }
-          if (outcome.data !== undefined && useDefaultOutput(format)) {
-            exitCode = outcome.exitCode;
-            return;
-          }
-          return finishScan(outcome, format, incurError);
-        },
-      });
+            },
+            directory,
+          );
+          outcome = await withTerminalErrorsHandled(errorOutput, () =>
+            runDependencyScan(
+              {
+                repositoryPath: resolveInputPath(
+                  args.repository ?? ".",
+                  directory,
+                ),
+                auth: resolved.options.auth,
+                outputDir: resolved.options.outputDir,
+                maxCostUsd: resolved.options.maxCostUsd,
+              },
+              {
+                ...resolved.config,
+                pluginPath: options.pluginPath,
+                pythonPath: options.python,
+              },
+              options,
+              errorOutput,
+              dependencies,
+              format !== "json" && format !== "jsonl",
+            ),
+          );
+        } catch (error) {
+          const message = errorMessage(error);
+          errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+          outcome = { exitCode: 2, error: message };
+        }
+        if (outcome.data !== undefined && useDefaultOutput(format)) {
+          exitCode = outcome.exitCode;
+          return;
+        }
+        return finishScan(outcome, format, incurError);
+      },
+    });
   }
   cli
     .command(createScanCommands())

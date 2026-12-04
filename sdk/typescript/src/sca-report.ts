@@ -185,7 +185,7 @@ export function renderScaReport(result: ScaResult): string {
     bullets(
       result.components.map(
         (component) =>
-          `${code(component.name)} ${code(component.version ?? "unresolved version")} (${component.ecosystem ?? "unknown ecosystem"}), ${code(component.sourcePath)}${component.dependencyGroups.length ? `; dependency groups: ${component.dependencyGroups.map(code).join(", ")}` : ""}.`,
+          `${code(component.name)} ${code(component.version ?? "unresolved version")} (${component.ecosystem === null ? "unknown ecosystem" : code(component.ecosystem)}), ${code(component.sourcePath)}${component.dependencyGroups.length ? `; dependency groups: ${component.dependencyGroups.map(code).join(", ")}` : ""}.`,
       ),
       "No components were reported.",
     ),
@@ -198,7 +198,7 @@ export function renderScaReport(result: ScaResult): string {
     sections.push(
       `## ${code(component.name)} ${code(component.version ?? "unresolved version")}`,
       `Match: ${code(match.id)}. Source dependency file: ${code(component.sourcePath)}.`,
-      `Advisories and aliases: ${identifiers(match).map(code).join(", ")}. Source severity: ${match.severity ?? "not supplied"}.`,
+      `Advisories and aliases: ${identifiers(match).map(code).join(", ")}. Source severity: ${match.severity === null ? "not supplied" : code(match.severity)}.`,
       `Candidate fixed versions from advisories: ${match.fixedVersions.length ? match.fixedVersions.map(code).join(", ") : "none supplied"}. Compatibility and resolution are not verified.`,
       "Introduction chain and direct/transitive classification: unknown from scanner evidence.",
       `Application assessment: **${assessment?.status ?? "not_started"}**${triage ? `; **${triage.verdict}** (${triage.confidence} confidence)` : ""}. Scope: static review of the current repository context.`,
@@ -488,7 +488,7 @@ export function createScaUpdateHandoff(
       ...candidates.map((candidate) =>
         [
           `## ${code(candidate.matchId)}`,
-          `Package: ${code(candidate.package)} ${code(candidate.currentVersion ?? "unresolved")} (${candidate.ecosystem ?? "unknown ecosystem"}). Source: ${code(candidate.sourcePath)}.`,
+          `Package: ${code(candidate.package)} ${code(candidate.currentVersion ?? "unresolved")} (${candidate.ecosystem === null ? "unknown ecosystem" : code(candidate.ecosystem)}). Source: ${code(candidate.sourcePath)}.`,
           `Advisories: ${candidate.advisoryIds.map(code).join(", ")}. Candidate fixed versions: ${candidate.fixedVersions.length ? candidate.fixedVersions.map(code).join(", ") : "none supplied"}.`,
         ].join("\n\n"),
       ),
