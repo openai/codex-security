@@ -2,11 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseJson } from "./value.js";
 import { isLinearIssueIdentifier, linearIssueReference } from "./linear.js";
 import { isRecord } from "./record.js";
-import {
-  linearPublicationArguments,
-  type PreparedPublicationIssue,
-  type PreparedScanPublication,
-} from "./publication.js";
+import type { PlannedLinearIssue } from "./publication.js";
 
 export const MISSING_PUBLICATION_IDENTIFIER_ERROR =
   "The connected Linear app did not return a created issue identifier.";
@@ -48,18 +44,20 @@ export type PublicationEventEvidence =
 
 export function collectPublicationEvents(
   output: string,
-  publication: PreparedScanPublication,
+  issues: readonly PlannedLinearIssue[],
   failureMessage: string,
 ): PublicationEventEvidence[] {
   if (!output) return [];
-  const { issues } = publication;
-  const byDescription = Map.groupBy(issues, (issue) => issue.description);
+  const byDescription = Map.groupBy(
+    issues,
+    (issue) => issue.arguments.description,
+  );
 
   function matchIssue(actual: unknown) {
     const description = isRecord(actual) ? actual["description"] : undefined;
     if (typeof description !== "string") return undefined;
     const exact = (byDescription.get(description) ?? []).filter((issue) =>
-      hasExpectedPublicationArguments(publication, issue, actual),
+      isDeepStrictEqual(actual, issue.arguments),
     );
     const matches =
       exact.length === 1
@@ -111,66 +109,54 @@ export function collectPublicationEvents(
   return evidence;
 }
 
-export function hasExpectedPublicationArguments(
-  publication: PreparedScanPublication,
-  issue: PreparedPublicationIssue,
-  actual: unknown,
-): boolean {
-  return isDeepStrictEqual(
-    actual,
-    linearPublicationArguments(publication.destination, issue),
-  );
-}
-
 export function resolvePublicationClaims(value: unknown): ClaimResolution {
-  const claims: PublicationClaim[] = [];
-  collectPublicationClaims(value, claims);
-  return resolveClaims(claims);
+  return resolveClaims(collectPublicationClaims(value));
 }
 
 export function resolveClaims(
-  claims: readonly PublicationClaim[],
+  claims: Iterable<PublicationClaim>,
 ): ClaimResolution {
-  const normalized = new Map<string, PublicationClaim>();
-  claims.forEach((claim) => {
-    const trimmed = claim.value.trim();
-    if (trimmed.length === 0) return;
-    const value = isCanonicalUuid(trimmed) ? trimmed.toLowerCase() : trimmed;
-    const kind = claim.kind;
-    normalized.set(`${kind}\0${value}`, { kind, value });
-  });
-  const retained = [...normalized.values()].sort(compareClaims);
-  const identifiers = new Set<string>();
-  const entityIds = new Set<string>();
-  const urls = new Set<string>();
-  const byKind = { identifier: identifiers, entityId: entityIds, url: urls };
-  for (const { kind, value } of retained) byKind[kind]?.add?.(value);
-  const canonicalUrls = new Set([...urls].map(canonicalPublicationUrlClaim));
-  const urlContradictsIdentifier =
-    identifiers.size > 0 &&
-    Array.from(urls, linearIssueReferenceFromUrl).some(
-      (reference) => reference !== undefined && !identifiers.has(reference.id),
-    );
-  const overlappingIdentity = !identifiers.isDisjointFrom(entityIds);
+  const byKind = {
+    identifier: new Set<string>(),
+    entityId: new Set<string>(),
+    url: new Set<string>(),
+  };
+  for (const { kind, value } of claims) byKind[kind].add(value);
+  const retained: PublicationClaim[] = [];
+  function collect(kind: PublicationClaim["kind"]) {
+    const values = [...byKind[kind]].sort();
+    for (const value of values) retained.push({ kind, value });
+    return values;
+  }
+  const identifiers = collect("identifier");
+  const entityIds = collect("entityId");
+  const urls = collect("url");
+  const identifier = identifiers[0];
+  const conflicting = { state: "conflicting" as const, claims: retained };
   if (
-    identifiers.size > 1 ||
-    entityIds.size > 1 ||
-    canonicalUrls.size > 1 ||
-    urlContradictsIdentifier ||
-    overlappingIdentity
-  ) {
-    return { state: "conflicting", claims: retained };
+    identifiers.length > 1 ||
+    entityIds.length > 1 ||
+    (identifier !== undefined && identifier === entityIds[0])
+  )
+    return conflicting;
+  const canonicalUrls = new Set<string>();
+  for (const value of urls) {
+    const reference = linearIssueReferenceFromUrl(value);
+    if (reference && identifier && reference.id !== identifier)
+      return conflicting;
+    canonicalUrls.add(
+      reference === undefined
+        ? `raw:\0${value}`
+        : `linear:\0${reference.workspace}\0${reference.id}`,
+    );
   }
-  if (identifiers.size === 0) {
-    return { state: "absent", claims: retained };
-  }
-  const url =
-    [...urls].find((value) => /^https:\/\//iu.test(value)) ??
-    urls.values().next().value;
+  if (canonicalUrls.size > 1) return conflicting;
+  if (!identifier) return { state: "absent", claims: retained };
+  const url = urls.find((value) => /^https:\/\//iu.test(value)) ?? urls[0];
   return {
     state: "resolved",
     claims: retained,
-    issueIdentifier: identifiers.values().next().value!,
+    issueIdentifier: identifier,
     ...(url === undefined ? {} : { url }),
   };
 }
@@ -185,14 +171,11 @@ function isLinearCreateCall(item: unknown): item is Record<string, unknown> {
   );
 }
 
-function collectPublicationClaims(
-  value: unknown,
-  claims: PublicationClaim[],
-): void {
+function* collectPublicationClaims(value: unknown) {
   const pending = isRecord(value) ? [value] : [];
   while (pending.length > 0) {
     const candidate = pending.pop()!;
-    collectDirectClaims(candidate, claims);
+    yield* directPublicationClaims(candidate);
 
     const data = candidate["data"];
     const nested: unknown[] = [
@@ -216,48 +199,36 @@ function collectPublicationClaims(
   }
 }
 
-function collectDirectClaims(
+export const publicationClaimFields = [
+  "identifier",
+  "issueIdentifier",
+  "key",
+  "id",
+  "url",
+] as const;
+
+export function directPublicationClaims(
   candidate: Record<string, unknown>,
-  claims: PublicationClaim[],
-): void {
-  for (const field of ["identifier", "issueIdentifier", "key", "id"] as const) {
-    const claim = classifyIdentityClaim(field, candidate[field]);
-    if (claim !== undefined) claims.push(claim);
+): PublicationClaim[] {
+  const claims: PublicationClaim[] = [];
+  for (const field of publicationClaimFields) {
+    const raw = candidate[field];
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const uuid = isCanonicalUuid(trimmed);
+    const value = uuid ? trimmed.toLowerCase() : trimmed;
+    if (field === "url") claims.push({ kind: "url", value });
+    else if (uuid) claims.push({ kind: "entityId", value });
+    else if (
+      field === "identifier" ||
+      field === "issueIdentifier" ||
+      isLinearIssueIdentifier(value)
+    )
+      claims.push({ kind: "identifier", value });
+    else if (field === "id") claims.push({ kind: "entityId", value });
   }
-  const url = candidate["url"];
-  const normalizedUrl = normalizeNonemptyString(url);
-  if (normalizedUrl !== undefined) {
-    claims.push({ kind: "url", value: normalizedUrl });
-  }
-}
-
-function classifyIdentityClaim(
-  field: "identifier" | "issueIdentifier" | "key" | "id",
-  value: unknown,
-): PublicationClaim | undefined {
-  const normalized = normalizeNonemptyString(value);
-  if (normalized === undefined) return undefined;
-  if (isCanonicalUuid(normalized)) {
-    return { kind: "entityId", value: normalized };
-  }
-  if (field === "identifier" || field === "issueIdentifier") {
-    return { kind: "identifier", value: normalized };
-  }
-  if (isLinearIssueIdentifier(normalized)) {
-    return { kind: "identifier", value: normalized };
-  }
-  return field === "id" ? { kind: "entityId", value: normalized } : undefined;
-}
-
-function compareClaims(
-  left: PublicationClaim,
-  right: PublicationClaim,
-): number {
-  const order = { identifier: 0, entityId: 1, url: 2 } as const;
-  const kindOrder = order[left.kind] - order[right.kind];
-  if (kindOrder !== 0) return kindOrder;
-  if (left.value === right.value) return 0;
-  return left.value < right.value ? -1 : 1;
+  return claims;
 }
 
 function isCanonicalUuid(value: string): boolean {
@@ -281,13 +252,6 @@ function linearIssueReferenceFromUrl(
   }
 }
 
-function canonicalPublicationUrlClaim(value: string): string {
-  const reference = linearIssueReferenceFromUrl(value);
-  return reference === undefined
-    ? `raw:\0${value}`
-    : `linear:\0${reference.workspace}\0${reference.id}`;
-}
-
 export function publicationClaimAliases(
   claim: PublicationClaim,
 ): PublicationClaim[] {
@@ -296,12 +260,6 @@ export function publicationClaimAliases(
   return reference === undefined
     ? [claim]
     : [claim, { kind: "identifier", value: reference.id }];
-}
-
-function normalizeNonemptyString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const normalized = value.trim();
-  return normalized.length === 0 ? undefined : normalized;
 }
 
 function containsIdentifier(value: string, identifier: string): boolean {
