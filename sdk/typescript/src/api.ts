@@ -373,7 +373,8 @@ interface PreparedRuntime {
   providerProfile?: ProviderProfile;
   plugin: PluginInstall;
   environment: Record<string, string>;
-  credentialsAvailable: boolean;
+  // API-key use invalidates the cached stored credential check. Recheck under the home lock.
+  credentialsAvailable: boolean | null;
 }
 
 interface PreparedSession {
@@ -841,15 +842,15 @@ export class CodexSecurity {
   readonly #surface: CodexSecuritySurface;
   readonly #onDeepScanDiagnostic: CodexSecurityRuntimeOptions["onDeepScanDiagnostic"];
   readonly #loginHandles = new Set<CodexLoginHandle>();
-  readonly #abortController = new AbortController();
   readonly #loginPreparation = new AbortController();
-  #activeOperation: Promise<unknown> | null = null;
-  #operationTelemetry: OperationTelemetry | null = null;
-  #operationTelemetryStart: Promise<void> | null = null;
+  #activeOperation: {
+    controller: AbortController;
+    done: Promise<void>;
+    journal?: OperationTelemetry | null;
+    journalStarted?: Promise<void>;
+  } | null = null;
   #runtime: PreparedRuntime | null = null;
-  #runtimeCredentialSource: "api_key" | "stored_credentials" | null = null;
-  #closed = false;
-  #closePromise: Promise<void> | null = null;
+  #closed: Promise<void> | null = null;
 
   public constructor(config?: CodexSecurityConfig);
   /** @internal */
@@ -904,10 +905,7 @@ export class CodexSecurity {
     workflowId: string,
   ): Promise<ScanResult> {
     this.#requireOpen();
-    const signal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal ? [options.signal] : []),
-    ]);
+    const signal = this.#operationSignal(options.signal);
     const local = await this.#prepareLocalInputs(
       repository,
       { ...options, outputDir: undefined, archiveExisting: false },
@@ -1043,10 +1041,7 @@ export class CodexSecurity {
   }
 
   async #validate(options: ValidationOptions): Promise<ValidationResult> {
-    const signal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal === undefined ? [] : [options.signal]),
-    ]);
+    const signal = this.#operationSignal(options.signal);
     if (options.validationProvider !== undefined) {
       throwIfAborted(signal);
       const configured = options.validationProvider;
@@ -1570,10 +1565,7 @@ export class CodexSecurity {
   }
 
   async #patch(options: PatchOptions): Promise<PatchResult> {
-    const signal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal === undefined ? [] : [options.signal]),
-    ]);
+    const signal = this.#operationSignal(options.signal);
     let repository = "";
     let tracker: ScanCostTracker | null = null;
     let finalUsage: unknown;
@@ -1932,10 +1924,7 @@ export class CodexSecurity {
     options: { signal?: AbortSignal } = {},
   ): Promise<string> {
     return await this.#trackOperation(async () => {
-      const signal = AbortSignal.any([
-        this.#abortController.signal,
-        ...(options.signal === undefined ? [] : [options.signal]),
-      ]);
+      const signal = this.#operationSignal(options.signal);
       return formatSecurityPolicyText(
         await securityPolicyDiff(draft, undefined, signal),
         true,
@@ -1949,9 +1938,8 @@ export class CodexSecurity {
   ): Promise<SecurityPolicyDraft> {
     const budgetController = new AbortController();
     const signal = AbortSignal.any([
-      this.#abortController.signal,
+      this.#operationSignal(options.signal),
       budgetController.signal,
-      ...(options.signal === undefined ? [] : [options.signal]),
     ]);
     let outputDir = "";
     let knowledgeBase: PreparedKnowledgeBase | null = null;
@@ -2289,10 +2277,7 @@ export class CodexSecurity {
     this.#requireOpen();
     if (options.mock) return await this.#runMock(repository, options);
     const costAbortController = new AbortController();
-    const callerSignal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal === undefined ? [] : [options.signal]),
-    ]);
+    const callerSignal = this.#operationSignal(options.signal);
     const signal = AbortSignal.any([callerSignal, costAbortController.signal]);
     const budgetAbortController = new AbortController();
     const budgetSignal = AbortSignal.any([
@@ -4607,7 +4592,6 @@ export class CodexSecurity {
             () => {
               if (this.#runtime !== null)
                 this.#runtime.credentialsAvailable = false;
-              this.#runtimeCredentialSource = null;
             },
           );
         },
@@ -4618,13 +4602,12 @@ export class CodexSecurity {
   }
 
   public async close(): Promise<void> {
-    if (this.#closePromise !== null) return await this.#closePromise;
-    this.#closed = true;
+    if (this.#closed !== null) return await this.#closed;
     const completion = Promise.withResolvers<void>();
     // Abort listeners can reenter close before finishClose reaches its first await.
-    this.#closePromise = completion.promise;
+    this.#closed = completion.promise;
     void this.#finishClose().then(completion.resolve, completion.reject);
-    await this.#closePromise;
+    await this.#closed;
   }
 
   async #finishClose(): Promise<void> {
@@ -4632,13 +4615,12 @@ export class CodexSecurity {
     const loginHandles = [...this.#loginHandles];
     // A login waiting on the credential home does not yet have a child handle.
     this.#loginPreparation.abort();
-    if (activeOperation !== null) this.#abortController.abort();
+    activeOperation?.controller.abort();
     for (const handle of loginHandles) handle.cancel();
-    await Promise.allSettled(
-      [activeOperation, ...loginHandles.map((handle) => handle.wait())].filter(
-        (operation): operation is Promise<unknown> => operation !== null,
-      ),
-    );
+    await Promise.allSettled([
+      ...(activeOperation ? [activeOperation.done] : []),
+      ...loginHandles.map((handle) => handle.wait()),
+    ]);
     const runtime = this.#runtime;
     this.#runtime = null;
     const cleanupErrors: unknown[] = [];
@@ -4719,8 +4701,23 @@ export class CodexSecurity {
     source: "api_key" | "stored_credentials",
   ): Promise<void> {
     await setCodexSecurityCredentialLogout(codexHome, false);
-    if (this.#runtime !== null) this.#runtime.credentialsAvailable = true;
-    this.#runtimeCredentialSource = source;
+    if (this.#runtime !== null)
+      this.#runtime.credentialsAvailable = source === "api_key" ? null : true;
+  }
+
+  get #abortController() {
+    return this.#activeOperation!.controller;
+  }
+
+  #operationSignal(external?: AbortSignal) {
+    const signal = this.#abortController.signal;
+    return external === undefined
+      ? signal
+      : AbortSignal.any([signal, external]);
+  }
+
+  get #operationTelemetry() {
+    return this.#activeOperation?.journal ?? null;
   }
 
   async #trackOperation<T>(
@@ -4738,29 +4735,26 @@ export class CodexSecurity {
         "A Codex Security operation is already in progress.",
       );
     }
-    const callerSignal = telemetry?.options.signal
-      ? AbortSignal.any([
-          this.#abortController.signal,
-          telemetry.options.signal,
-        ])
-      : this.#abortController.signal;
-    const activeOperation = Promise.withResolvers<void>();
-    this.#activeOperation = activeOperation.promise;
-    let journal: OperationTelemetry | null = null;
-    let journalStarted: Promise<void> | null = null;
-    let invoked = false;
+    const controller = new AbortController();
+    let callerSignal = controller.signal;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.#activeOperation = { done: promise, controller };
+    const active = this.#activeOperation;
+    let pending: Promise<T> | undefined;
     const release = () => {
-      if (this.#activeOperation === activeOperation.promise) {
-        this.#operationTelemetry = null;
-        this.#operationTelemetryStart = null;
-        this.#activeOperation = null;
-      }
-      activeOperation.resolve();
+      if (this.#activeOperation === active) this.#activeOperation = null;
+      resolve();
     };
     try {
+      callerSignal = this.#operationSignal(telemetry?.options.signal);
       if (telemetry !== undefined) {
+        const warn = (error: unknown) =>
+          notifyObserver(
+            telemetry.options,
+            "onWarning",
+          )(`Could not start operation telemetry: ${errorMessage(error)}`);
         try {
-          journal = (
+          active.journal = (
             this.#dependencies.createOperationTelemetry ??
             ((options) => new OperationTelemetry(options))
           )({
@@ -4794,28 +4788,16 @@ export class CodexSecurity {
                 "onWarning",
               )(`Could not save operation telemetry: ${errorMessage(error)}`),
           });
-          this.#operationTelemetry = journal;
-          journalStarted =
-            journal?.start().catch((error: unknown) => {
-              notifyObserver(
-                telemetry.options,
-                "onWarning",
-              )(`Could not start operation telemetry: ${errorMessage(error)}`);
-            }) ?? null;
-          this.#operationTelemetryStart = journalStarted;
+          active.journalStarted = active.journal?.start().catch(warn);
         } catch (error) {
-          notifyObserver(
-            telemetry.options,
-            "onWarning",
-          )(`Could not start operation telemetry: ${errorMessage(error)}`);
+          warn(error);
         }
       }
       // Preserve synchronous serialization and operation-slot registration.
-      const pending = operation();
-      invoked = true;
+      pending = operation();
       const result = await pending;
-      await journalStarted;
-      await journal?.finish(
+      await active.journalStarted;
+      await active.journal?.finish(
         "completed",
         result instanceof ScanResult
           ? {
@@ -4830,13 +4812,13 @@ export class CodexSecurity {
       );
       return result;
     } catch (error) {
-      const status = journal?.nativeTurnFailed
+      const status = active.journal?.nativeTurnFailed
         ? "failed"
         : hostedScanFailureStatus(error, callerSignal);
       const canceled = status === "canceled";
-      if (!invoked) release();
-      await journalStarted;
-      await journal?.finish(
+      if (pending === undefined) release();
+      await active.journalStarted;
+      await active.journal?.finish(
         status === "acceptance_unknown"
           ? "unresolved"
           : canceled
@@ -5165,8 +5147,8 @@ export class CodexSecurity {
     temporaryRoot?: string,
     deepScan = false,
   ): Promise<PreparedSession> {
-    if (this.#operationTelemetryStart !== null)
-      await this.#operationTelemetryStart;
+    if (this.#activeOperation?.journalStarted)
+      await this.#activeOperation.journalStarted;
     if (this.#dependencies.hostedScan !== undefined) {
       // Hosted scans use only the explicitly selected bundle and configuration.
       // No local auth, Codex subprocess, provider profile, or ambient config.
@@ -5293,9 +5275,6 @@ export class CodexSecurity {
                 requestedConfig,
               );
         this.#requireOpen();
-        this.#runtimeCredentialSource = this.#runtime.credentialsAvailable
-          ? "stored_credentials"
-          : null;
       } else if (this.#dependencies.prepareRuntime === undefined) {
         await this.#refreshPersistentRuntime(
           this.#runtime,
@@ -5353,7 +5332,7 @@ export class CodexSecurity {
       checkOpen();
       if (
         authentication.method === "stored_credentials" &&
-        this.#runtimeCredentialSource === "api_key"
+        runtime.credentialsAvailable === null
       ) {
         const ambientHome = scanCodexHome(this.#dependencies.environment);
         runtime.credentialsAvailable = await initialCredentialsAvailable(
@@ -5361,14 +5340,11 @@ export class CodexSecurity {
           ambientHome,
           runtime.codexHome,
         );
-        this.#runtimeCredentialSource = runtime.credentialsAvailable
-          ? "stored_credentials"
-          : null;
       }
       await releaseCredentialHome?.();
       releaseCredentialHome = null;
       if (providerEnvKey === undefined && apiKey !== null) {
-        this.#runtimeCredentialSource = "api_key";
+        runtime.credentialsAvailable = null;
       }
       let nativeChatGptLogin: boolean | undefined;
       if (
@@ -5382,9 +5358,6 @@ export class CodexSecurity {
         );
         nativeChatGptLogin = /^Logged in using ChatGPT$/im.test(status.details);
         runtime.credentialsAvailable = status.authenticated;
-        this.#runtimeCredentialSource = status.authenticated
-          ? "stored_credentials"
-          : null;
       }
       if (
         !runtime.credentialsAvailable &&
@@ -5586,10 +5559,7 @@ export class CodexSecurity {
     repository: string,
     options: ScanOptions,
   ): Promise<ScanResult> {
-    const signal = AbortSignal.any([
-      this.#abortController.signal,
-      ...(options.signal ? [options.signal] : []),
-    ]);
+    const signal = this.#operationSignal(options.signal);
     const local = await this.#prepareLocalInputs(repository, options, signal);
     options = {
       ...options,
