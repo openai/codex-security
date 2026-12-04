@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { importSource } from "./import-module.ts";
 import { after, test } from "node:test";
@@ -156,6 +157,31 @@ async function scanLoop(
   assert.equal(comparisonsRun, comparisons.length);
   return { terminal, draft, started, previousByPass };
 }
+
+test("only dispatched comparisons create worker usage receipts", async () => {
+  // Three reports exceed the native input limit. Any pair fits in Unicode characters.
+  const reports = ["A", "B", "C"].map((title) => ({
+    ...base,
+    title,
+    remediation: (title === "A" ? "🔧" : "x").repeat(350_000),
+  }));
+  const pairs: string[][] = [];
+  const compare = (rows: Report[]) => {
+    pairs.push(rows.map(({ title }) => title).sort());
+    return { uncertain: rows.map(({ id }) => id), defects: [] };
+  };
+  const { draft, terminal } = await scanLoop([reports], {
+    comparisons: [compare, compare, compare],
+  });
+  assert.deepEqual(pairs.sort(), [
+    ["A", "B"],
+    ["A", "C"],
+    ["B", "C"],
+  ]);
+  assert.equal(draft.findings.length, 3);
+  // One discovery and three pairwise comparisons.
+  assert.equal((await readdir(terminal.workerUsageDirectory!)).length, 4);
+});
 
 test("a duplicate stops the loop and every observation survives", async () => {
   const alias = {

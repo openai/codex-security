@@ -12,6 +12,7 @@
 - show the pinned caller and guide hosted assessments ([#2932](https://github.com/openai/codex-security/pull/2932))
 - remove upfront registration file counts ([#2948](https://github.com/openai/codex-security/pull/2948))
 - correct GPT-5.6 Sol scan prices and the GPT-6 Cyber cost range ([#2949](https://github.com/openai/codex-security/pull/2949))
+- prevent false --max-cost failures when Deep Scan compares large findings ([#2951](https://github.com/openai/codex-security/pull/2951))
 
 </details>
 
