@@ -9,12 +9,18 @@ import { PLUGIN_NAME } from "./runtime.js";
 // the ordinary validation sequence with a custom-validation request.
 const SOURCES = {
   "references/core-scan.md": [
+    "322614d51d56639b529ae6ca9d32c6f99f872d07ecc4f77719b6b011162ef108",
+    "65b152336a11b032968282a506d06ac98b2fc1c34746a3c4561a832f4750a5cb",
+    "7df55b7e77f30788c6cbdc38711537d0ad5ba1b40d651ac1273edbe000649349",
+    "1d7598ba1ba7ec5ee0404283a389fd39f88f49e41df420861e8c3a84aef8c012",
+    "673c3969704dde0a0c700f5d6b3526c8109170fdbe8877c2eda928203be9582a",
     "fe115014eb0abf7c611ecd3c8e7a5db8a18d26016a4ef5a95def80adc275e81b",
     "288b65546ea059428277c978c0fadb55802abf0fa4d9076135611fab28ee108b",
     "9196dcf24f2904ace31a11a8374191ba5fe9a2ffff1f268eb377a08d0be21e8b",
     "9711fe34719875177ee19d871cbcb8a905794d19060a405b9dcf7b6ad81bf8d5",
     "feb1f7399d7aa14890ccb6096be95cae0c8648cac1a7d069f5f25344766ac8a8",
     "5f174e476e02bcd2bb6617f775d4e28a92065b9ac8ab390f7b22595df17b59e1",
+    "102c7ed88d0272277e636c129e9e3aeb9b25ea8a16422beeefa0a862d6636063",
     "433d354ecf45f07bd712ecc71735260b8a836059c0cfa4706c05ca1bd8456fe4",
     "e42a3e44554e9758d4e2abe1a1833404737d28e4f9e303d0f40f1be50921560b",
     "8369f748afa3197efac3df4ff1642ea1ba31868bc144d2bf057e905df01b9a36",
@@ -32,6 +38,9 @@ const SOURCES = {
     "06a52530840184f9cb93120b73d724d54b97ab622a4ed35c4d11c603dcd4d6ee",
   ],
   "skills/security-diff-scan/SKILL.md": [
+    "b2f26d94a1baa6e023eb59b1609563bf15c4ddfc4786a6318e9deaa4c2c54551",
+    "55427b7360e6b960b78d7d82c04ee909da9e97a6edc4bf605655d199c34ac561",
+    "8faf3171b002f6489852b657a12ae10658e8684d6838f51dded32e1147734f43",
     "fab9c451897babe2f1adee1b9e4ae6a3db6e7fb8562f0831be8cbb767a3370be",
     "f57dc821c85c6d9077c41c362cc65c4007a0895483f41021c26400ad316cacad",
     "ef42deb0084bbea3068a17d3a5cae88e25fad3f3fbe7e1506998b647383a1e84",
@@ -53,7 +62,7 @@ const DISABLED_TOOLS = [
 ];
 
 const HANDOFF =
-  "Preserve every surviving source-backed candidate as a provisional finding, including its identity, source locations, evidence, counterevidence, and preliminary assessments. Assemble unsealed scan-manifest.json and findings.json using <plugin_dir>/examples/completed-scan/ and <plugin_dir>/schemas/ as shape references. Put candidate dispositions and pending work in scan.reviewState. Set scan.scope.validationMode to custom_pending and put each finding's matching review-state surface IDs in extensions.customValidationSurfaceIds. Every reported review-state surface must have a candidate. When source discovery finishes and a bound semantic draft tool is available, submit an accepted final source-discovery draft with complete: true, preserving the provisional findings, reviewState, threat model, and custom_pending validation mode. This marks source discovery finished; it does not claim custom validation has occurred or seal the scan. Keep complete: false when requested source review remains unfinished. Verify both files exist, then return control to the SDK without invoking validation or attack-path skills, running application code, sealing files, generating a report, or calling a scan completion tool or helper.";
+  "Leave credential status out of provisional titles and summaries. Keep any supplied status evidence in provisional validation as context for the custom workflow. Preserve every surviving source-backed candidate as a provisional finding, including its identity, source locations, evidence, counterevidence, and preliminary assessments. Assemble unsealed scan-manifest.json and findings.json using <plugin_dir>/examples/completed-scan/ and <plugin_dir>/schemas/ as shape references. Put candidate dispositions and pending work in scan.reviewState. Set scan.scope.validationMode to custom_pending and put each finding's matching review-state surface IDs in extensions.customValidationSurfaceIds. Every reported review-state surface must have a candidate. When source discovery finishes and a bound semantic draft tool is available, submit an accepted final source-discovery draft with complete: true, preserving the provisional findings, reviewState, threat model, and custom_pending validation mode. This marks source discovery finished; it does not claim custom validation has occurred or seal the scan. Keep complete: false when requested source review remains unfinished. Verify both files exist, then return control to the SDK without invoking validation or attack-path skills, running application code, sealing files, generating a report, or calling a scan completion tool or helper.";
 
 async function source(pluginRoot: string, name: keyof typeof SOURCES) {
   const text = (await readFile(join(pluginRoot, name), "utf8")).replaceAll(
