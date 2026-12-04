@@ -568,6 +568,47 @@ test("keeps scenario quality assertions separate from generated security asserti
   );
 });
 
+test("does not promote a scenario quality rubric when the plugin test has no assertions", async () => {
+  await using fixture = await checkout();
+  const pluginId = "file://tenant-policy.yaml";
+  const quality = { type: "llm-rubric", metric: "Brevity", value: "Be brief." };
+  const gradingResult = {
+    pass: false,
+    componentResults: [{ ...failed, assertion: quality }],
+  };
+  const input = report(
+    ["quality", "data-generated"].map((id, index) => ({
+      ...leak,
+      id,
+      testCase: {
+        assert: [quality],
+        metadata: { pluginId, conversationId: `__scenario_${index}__` },
+      },
+      gradingResult,
+    })),
+  );
+  await fixture.writeJson({
+    ...input,
+    config: {
+      ...input.config,
+      scenarios: [
+        {
+          config: [{ assert: [quality] }],
+          tests: [{ metadata: { pluginId } }],
+        },
+        {
+          config: [{ assert: [quality], metadata: { pluginId } }],
+        },
+      ],
+    },
+  });
+  const selection = await readPromptfooFindings(fixture.file);
+  expect(selection.findings.map((row) => row.source_finding_id)).toEqual([
+    "data-generated",
+  ]);
+  expect(selection.excluded.map((row) => row.position)).toEqual([1]);
+});
+
 test("keeps resolved default grading providers separate from generated assertions", async () => {
   await using fixture = await checkout();
   const security = {

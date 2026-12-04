@@ -121,16 +121,16 @@ function scenarioAssertionOwners(
     metadata: Record<string, unknown>;
     tracedMetadata: Record<string, unknown>;
     assertions: unknown[];
-    generatedIndex: number;
+    generatedIndex: number | null;
   }[] = [];
   const scenarios = config["scenarios"];
   if (!Array.isArray(scenarios) || !scenarios.length) return owners;
-  const defaults = asRecord(config["defaultTest"]);
+  const defaultTest = asRecord(config["defaultTest"]);
   const defaultMetadata = asRecord(
-    defaults?.["metadata"] ?? config["metadata"],
+    defaultTest?.["metadata"] ?? config["metadata"],
   );
-  const defaultAssertions = Array.isArray(defaults?.["assert"])
-    ? defaults["assert"]
+  const defaultAssertions = Array.isArray(defaultTest?.["assert"])
+    ? defaultTest["assert"]
     : [];
   const add = (
     test: unknown,
@@ -138,30 +138,38 @@ function scenarioAssertionOwners(
     scenarioIndex?: number,
   ) => {
     const original = asRecord(test);
-    const assertions = original?.["assert"];
-    if (!Array.isArray(assertions) || !assertions.length) return;
+    const testMetadata = asRecord(original?.["metadata"]);
+    const dataMetadata = asRecord(data?.["metadata"]);
     const metadata: Record<string, unknown> = {
       ...defaultMetadata,
-      ...asRecord(data?.["metadata"]),
-      ...asRecord(original?.["metadata"]),
+      ...dataMetadata,
+      ...testMetadata,
     };
+    const plugin = text(metadata["pluginId"]);
+    if (!plugin) return;
     if (scenarioIndex !== undefined)
       metadata["conversationId"] ??= `__scenario_${scenarioIndex}__`;
-    if (
-      data &&
-      asRecord(original?.["metadata"])?.["pluginId"] !== metadata["pluginId"]
-    )
-      return;
     // Scenarios merge default options before deciding whether to prepend defaults.
     const options = {
-      ...(data ? asRecord(defaults?.["options"]) : {}),
+      ...(data ? asRecord(defaultTest?.["options"]) : {}),
       ...asRecord(data?.["options"]),
       ...asRecord(original?.["options"]),
     };
-    const prefix = [
-      ...(options["disableDefaultAsserts"] === true ? [] : defaultAssertions),
-      ...(Array.isArray(data?.["assert"]) ? data["assert"] : []),
-    ];
+    const defaults =
+      options["disableDefaultAsserts"] === true ? [] : defaultAssertions;
+    const dataAssertions = Array.isArray(data?.["assert"])
+      ? data["assert"]
+      : [];
+    const testAssertions = Array.isArray(original?.["assert"])
+      ? original["assert"]
+      : [];
+    // Only the config layer that supplied a plugin and an assertion can
+    // identify a generated rubric. The other layers can add quality checks.
+    let generatedIndex: number | null = null;
+    if (testMetadata?.["pluginId"] === plugin && testAssertions.length)
+      generatedIndex = defaults.length + dataAssertions.length;
+    else if (dataMetadata?.["pluginId"] === plugin && dataAssertions.length)
+      generatedIndex = defaults.length;
     owners.push({
       metadata,
       tracedMetadata: {
@@ -169,8 +177,8 @@ function scenarioAssertionOwners(
         tracingEnabled: true,
         evaluationId: evalId,
       },
-      assertions: [...prefix, ...assertions],
-      generatedIndex: prefix.length,
+      assertions: [...defaults, ...dataAssertions, ...testAssertions],
+      generatedIndex,
     });
   };
   // Ordinary tests may coexist with scenarios and retain their own first assertion.
@@ -183,11 +191,10 @@ function scenarioAssertionOwners(
       ? scenario["config"]
       : []) {
       const data = asRecord(entry);
-      for (const test of Array.isArray(scenario?.["tests"])
+      const tests = Array.isArray(scenario?.["tests"])
         ? scenario["tests"]
-        : []) {
-        if (data) add(test, data, scenarioIndex);
-      }
+        : [{}];
+      if (data) for (const test of tests) add(test, data, scenarioIndex);
       scenarioIndex++;
     }
   }
@@ -279,11 +286,15 @@ export async function readPromptfooFindings(
               ),
           )
         : undefined;
-      const generatedIndex =
-        owner?.generatedIndex ?? (skipDefaults ? defaults.length : 0);
-      const generated = Array.isArray(declared)
-        ? asRecord(declared[generatedIndex])
-        : null;
+      const generatedIndex = owner
+        ? owner.generatedIndex
+        : skipDefaults
+          ? defaults.length
+          : 0;
+      const generated =
+        Array.isArray(declared) && generatedIndex !== null
+          ? asRecord(declared[generatedIndex])
+          : null;
       const failed = components.filter((component) => {
         const assertion = asRecord(component["assertion"]);
         if (
@@ -299,6 +310,7 @@ export async function readPromptfooFindings(
           return (
             plugin.startsWith("harmful:") &&
             generated?.["type"] === `promptfoo:redteam:${plugin}` &&
+            generatedIndex !== null &&
             Array.isArray(declared) &&
             isDeepStrictEqual(declared[generatedIndex + 1], assertion)
           );

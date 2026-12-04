@@ -785,8 +785,8 @@ and errors. If the approved ID was lost or the preview changed, show the new
 preview for review.
 `listLocalFindingPublications({ repository, id })` returns receipts for a
 stored version, including completed private inbox job IDs. Promptfoo, CrowdStrike,
-Tenable, Tenzai and custom provider names support local storage. Cloud eligibility follows its provider
-contract and the selected destination.
+Tenable, Tenzai and custom provider names support local storage. Cloud eligibility
+follows its provider contract and the selected destination.
 
 For a saved scanner report, call `prepareLocalExternalImport` for a checkout
 or `prepareExternalPublication` for a connected Cloud repository. Review the

@@ -52,20 +52,12 @@ import {
   localFindingRepositories,
   semgrepSarifRepositories,
   LOCAL_ONLY_PROVIDERS,
+  LOCAL_ONLY_REPORT_PROVIDERS,
 } from "./external-findings-read.js";
-import {
-  tenableReportFormat,
-  tenableSourceRepository,
-} from "./tenable-findings.js";
-import {
-  crowdstrikeCheckout,
-  crowdstrikeReportFormat,
-} from "./crowdstrike-findings.js";
+import { tenableSourceRepository } from "./tenable-findings.js";
+import { crowdstrikeCheckout } from "./crowdstrike-findings.js";
 import { promptfooReportFormat } from "./promptfoo-findings.js";
-import {
-  tenzaiReportFormat,
-  tenzaiSourceRepository,
-} from "./tenzai-findings.js";
+import { tenzaiSourceRepository } from "./tenzai-findings.js";
 import {
   guardianFindingRepository,
   guardianSelectionFormat,
@@ -1005,12 +997,7 @@ export function distinctSourceRepositories(
 }
 
 function checkLocalOnlyProvider(selected: string, current: ExternalFindings) {
-  for (const [provider, format] of [
-    ["tenable", tenableReportFormat],
-    ["crowdstrike", crowdstrikeReportFormat],
-    ["tenzai", tenzaiReportFormat],
-    ["promptfoo", promptfooReportFormat],
-  ] as const)
+  for (const [format, provider] of LOCAL_ONLY_REPORT_PROVIDERS)
     if (
       selected !== provider &&
       (current.report?.["format"] === format ||
