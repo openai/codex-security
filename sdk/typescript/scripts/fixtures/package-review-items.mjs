@@ -32,7 +32,7 @@ try {
     HOME: root,
     CODEX_HOME: join(root, ".codex"),
     CODEX_MCP_NODE_PATH: node,
-    NODE_OPTIONS: `--import=${pathToFileURL(recordHost).href}`,
+    NODE_OPTIONS: `--no-addons --import=${pathToFileURL(recordHost).href}`,
     CODEX_SECURITY_PLUGIN_ROOT: plugin,
     CODEX_SECURITY_SCAN_ROOT: join(root, "scans"),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
