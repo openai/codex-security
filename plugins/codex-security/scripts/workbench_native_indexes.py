@@ -49,7 +49,7 @@ def list_global_findings(
             connection,
             identities=identities,
             scan_scope=scan_scope,
-            finding_id_sha256=args.finding_id_sha256,
+            finding_id_sha256=getattr(args, "finding_id_sha256", None),
         )
         if (args.severity is None or row["severity"] == args.severity)
         and (args.status is None or row["status"] == args.status)
