@@ -341,6 +341,7 @@ export type { AbsolutePath } from "./config-path.js";
 export { BUNDLED_PLUGIN_VERSION, VERSION } from "./version.js";
 
 export type { DependencyScanOptions, DependencyScanResult } from "./api.js";
+export type { DependencyScanProgress } from "./sca.js";
 export type {
   ScaResult,
   ScaScanner,
