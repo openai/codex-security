@@ -1,14 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import {
-  stackReport,
-  stacksReport,
-} from "./support/dependency-stack-report-fixture.js";
 import { renderDependencyCode } from "../src/exploitability/report/audit.js";
-import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
 import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
 import {
-  receiptRef,
   repositoryReport,
   report,
   reviewed,
@@ -17,7 +11,6 @@ import {
   unresolved,
   variantReport,
   withExcerpts,
-  zeroReport,
 } from "./support/dependency-report-fixtures.js";
 
 function renderRepository(input: Parameters<typeof repositoryReport>[0]) {
@@ -101,128 +94,6 @@ test("marks only unambiguous expressions on the cited line and escapes syntax in
 });
 
 describe("call site report", () => {
-  test("the header distinguishes incomplete searches from searches with no matching stack", () => {
-    const html = renderDependencyReport(stacksReport(stackReport()));
-    const header = elements(html, ".advisory-head")[0]!.text;
-    expect(header).toContain("No matching stack: 1");
-    expect(header).toContain("Partial or unknown search coverage: 1");
-  });
-  test("two catalog entries for one frame share a sink label and jump destination", () => {
-    const raw = stackReport();
-    const [a, empty] = raw.assessments;
-    const report = stacksReport({
-      ...raw,
-      assessments: [
-        {
-          ...a,
-          use: undefined,
-          sinkMatches: [
-            { sinkId: "codec", rawIndex: 1 },
-            { sinkId: "other", rawIndex: 1 },
-          ],
-          frameIndices: [0, 1],
-          stack: {
-            ...a.stack,
-            frames: [
-              { rawIndex: 0, frame: { name: "unrelated_leaf" } },
-              { rawIndex: 1, frame: a.stack.frames[0]!.frame },
-            ],
-          },
-        },
-        empty,
-      ],
-    });
-    const html = panel(renderDependencyReport(report), "stack-1-1");
-    const [jump] = attributes(html, "[data-jump]", "data-jump");
-    expect(
-      attributes(html, "details.frame > summary", "id")[Number(jump)],
-    ).toBe("stack-1-1-raw-1");
-    expect(renderDependencyReportMarkdown(report)).toMatch(/^#+ decode —/mu);
-  });
-  test("walks retained frames, opens the exact caller line, and does not pass caller code off as dependency code", () => {
-    const raw = stackReport(),
-      [assessment, empty] = raw.assessments;
-    const caller = {
-      rawIndex: 2,
-      frame: {
-        name: "caller",
-        sourceRevision: raw.target.sha,
-        location: "/app.runfiles/_main/src/codec.ts:3",
-      },
-    };
-    const stack = {
-      ...assessment.stack,
-      frames: [...assessment.stack.frames, caller],
-    };
-    const html = renderDependencyReport(
-      stacksReport({
-        ...raw,
-        assessments: [{ ...assessment, stack }, empty],
-      }),
-    );
-    const observed = panel(html, "stack-1-1");
-    expect(text(observed)).toContain("caller");
-    expect(
-      elements(observed, "details.frame[open] [data-highlighted]"),
-    ).toHaveLength(1);
-    expect(
-      elements(observed, "details.frame[data-role=sink] pre"),
-    ).toHaveLength(0);
-    expect(text(observed)).toContain("Sampled copy 1.0");
-    expect(text(observed)).toContain("Which decoder mode ran?");
-    expect(html).not.toContain("RAW_RECEIPT_CONTENT");
-    expect(elements(html, "article[data-finding]")).toHaveLength(1);
-    expect(text(html)).toContain("scheduled-job");
-  });
-  test("sparse stacks jump to the assessed version and show omitted callers and callees", () => {
-    const raw = stackReport();
-    const [a, empty] = raw.assessments;
-    const decoder = a.stack.frames[0]!.frame;
-    const render = (version: string) =>
-      stacksReport({
-        ...raw,
-        assessments: [
-          {
-            ...a,
-            sinkMatches: [
-              { sinkId: "codec", rawIndex: 1 },
-              { sinkId: "other", rawIndex: 3 },
-            ],
-            frameIndices: [1, 3],
-            stack: {
-              ...a.stack,
-              capturedFrameCount: 6,
-              frames: [
-                { rawIndex: 1, frame: decoder },
-                {
-                  rawIndex: 3,
-                  frame: {
-                    ...decoder,
-                    package: { ...decoder.package!, version },
-                  },
-                },
-              ],
-            },
-          },
-          empty,
-        ],
-      });
-    const report = render("2.0");
-    const html = panel(renderDependencyReport(report), "stack-1-1");
-    expect(attributes(html, "[data-jump]", "data-jump")).toEqual(["1"]);
-    expect(attributes(html, "details.frame > summary", "id")).toEqual([
-      "stack-1-1-raw-3",
-      "stack-1-1-raw-1",
-    ]);
-    expect(text(html)).toContain("2 frames omitted");
-    expect(text(html)).toContain("1 frame omitted at the leaf");
-    expect(renderDependencyReportMarkdown(report)).toContain(
-      "1 frame omitted at the leaf",
-    );
-    const ambiguous = panel(renderDependencyReport(render("1.0")), "stack-1-1");
-    expect(elements(ambiguous, "[data-jump]")).toHaveLength(0);
-    expect(text(ambiguous)).toContain("does not identify a single sink frame");
-  });
   test("source-only code starts at the reviewed call, with conditions and the deciding check", () => {
     const raw = variantReport();
     const html = renderRepository(
@@ -251,77 +122,12 @@ describe("call site report", () => {
     expect(canary).not.toContain("2".repeat(64));
     expect(source).not.toContain("3".repeat(64));
   });
-  test("unresolved handoffs retain worker-specific launch and mitigation facts", () => {
-    const html = renderRepository(zeroReport());
-    const stable = text(panel(html, "coverage-1-1")),
-      canary = text(panel(html, "coverage-1-2"));
-    expect(stable).toContain("Submitted bytes reach the parser entrypoint");
-    expect(stable).toContain("Which registered provider handles this field?");
-    expect(stable).toContain("parser-worker --variant=stable");
-    expect(stable).toContain("Mitigation enabled (configured)");
-    expect(canary).toContain("Mitigation disabled (configured)");
-    expect(canary).not.toContain("parser-worker --variant=stable");
-    expect(elements(html, "details.frame[data-role=sink]")).toHaveLength(0);
-  });
-  test("does not promote uncited associations into service or input facts", () => {
+  test("does not promote uncited associations into service facts", () => {
     const u = reviewed(1, {
       services: [service("wrong", "Wrong service", sourceRef("other.ts", 9))],
-      inputSource: {
-        exposure: "internet",
-        endpoint: "POST /unverified",
-        evidence: [receiptRef("not-cited")],
-      },
     });
     const html = renderRepository(report([u]));
-    expect(html).not.toContain("POST /unverified");
     expect(html).not.toContain("Wrong service");
-  });
-  test("preserves measurements, target, time window, missing data and comparison scope without relabeling samples as calls", () => {
-    const u = reviewed(1);
-    const ref = receiptRef("sampled");
-    u.decidingEvidence.push(ref);
-    const target = {
-      label: "Live worker",
-      relationship: "target" as const,
-      observationWindow: "00:00–01:00",
-    };
-    u.inspections = [
-      {
-        question: "Target samples",
-        target,
-        source: "profiler",
-        outcome: "zero_results",
-        evidence: [ref],
-        measurement: { unit: "cpu_samples", count: 0 },
-      },
-      {
-        question: "Other window",
-        target,
-        source: "profiler",
-        outcome: "no_data",
-        evidence: [ref],
-      },
-      {
-        question: "Peer",
-        target: { ...target, label: "Neighbor", relationship: "comparison" },
-        source: "profiler",
-        outcome: "partial",
-        evidence: [ref],
-        measurement: { unit: "cpu_samples", count: 321 },
-        completeness: "partial",
-      },
-    ];
-    const h = text(panel(renderRepository(report([u])), "use-1-1"));
-    for (const fact of [
-      "0 CPU samples",
-      "00:00–01:00",
-      "No measurement or data",
-      "Comparison workload Neighbor",
-      "321 CPU samples",
-      "Backend reported partial",
-    ])
-      expect(h).toContain(fact);
-    expect(h).not.toContain("321 calls");
   });
   test("preserves links, dismissed coverage and source bindings after priority sorting", () => {
     const a = reviewed(1, {
@@ -409,14 +215,16 @@ describe("call site report", () => {
       ...report([u]),
       advisoryDetails: [
         {
+          id: "CVE-2099-44001",
           url,
           summary: `Decoder issue ${raw}`,
-          overview: "A malformed frame crosses a bound.",
-          applicability: "Only frame mode is affected.",
-          vulnerableFunctions: [`Decoder.decode ${raw}`],
+          body: "A malformed frame crosses a bound.",
           affected: [
             {
               package: { ecosystem: "npm", name: "sample-codec" },
+              ecosystem_specific: {
+                affects: { functions: ["Decoder.decode " + raw] },
+              },
               ranges: [
                 {
                   type: "SEMVER",
@@ -427,12 +235,12 @@ describe("call site report", () => {
           ],
         },
         {
-          url: "https://unrelated.invalid",
-          summary: "Unreferenced advisory",
+          id: "invalid",
+          url: "javascript:alert(1)",
           affected: [],
         },
+        { id: "sensitive", url: suspicious, affected: [] },
       ],
-      advisories: [url, "javascript:alert(1)", suspicious],
     };
     const html = renderRepository(r);
     for (const v of [
@@ -440,13 +248,11 @@ describe("call site report", () => {
       "Decoder.decode",
       "sample-codec",
       "fixed in 1.2.4",
-      "Only frame mode",
     ])
       expect(text(html)).toContain(v);
     expect(html).not.toContain(raw);
     expect(html).not.toContain('href="javascript:');
     expect(html).toContain("&lt;img");
-    expect(html).not.toContain("Unreferenced advisory");
     expect(html).toContain("Link omitted (credentials in URL)");
     expect(html).not.toContain("synthetic-password");
     expect(html).not.toContain("synthetic-token");
@@ -487,21 +293,6 @@ describe("call site report", () => {
     expect(policy).toContain("default-src 'none'");
     expect(elements(html, "script[src]")).toHaveLength(0);
     expect(elements(html, "link[rel]")).toHaveLength(0);
-  });
-  test("rejects workload samples presented as transferable immutable artifact evidence", () => {
-    const u = reviewed(1);
-    u.inspections = [
-      {
-        question: "Sample a worker",
-        target: { label: "shared bytes", relationship: "shared_artifact" },
-        source: "profiler",
-        outcome: "succeeded",
-        evidence: [u.decidingEvidence[0]!],
-        measurement: { unit: "cpu_samples", count: 1 },
-        transferBasis: "The files match.",
-      },
-    ];
-    expect(() => renderRepository(report([u]))).toThrow();
   });
   test("follows cited argument renames and retains an exact anchor for each frame", () => {
     const input = "read.ts";

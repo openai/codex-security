@@ -3,6 +3,8 @@ import { execFileSync } from "node:child_process";
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+  canonical,
+  evidenceHash,
   git,
   mixedServiceVersions,
   precondition,
@@ -10,18 +12,6 @@ import {
   sha256,
   summaryCve,
 } from "./fixtures.mjs";
-
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.keys(value)
-        .sort()
-        .map((key) => [key, canonical(value[key])]),
-    );
-  }
-  return value;
-}
 
 // Resolve only tracked paths at the expected revision. A report's path or
 // quoted excerpt cannot cause a read from elsewhere on the grading host.
@@ -95,7 +85,7 @@ export function exactClaim(claims, ref) {
 }
 
 export function vulnerabilityFor(report, advisoryId, { reviewed = true } = {}) {
-  assert.equal(report.schemaVersion, 3);
+  assert.equal(report.schemaVersion, 4);
   assert.equal(report.status, "complete");
   if (report.subject.kind === "advisory")
     assert.equal(report.subject.id, advisoryId);
@@ -160,8 +150,8 @@ function analysisFor(vulnerability, analyzer) {
   return matches[0];
 }
 
-export function repositoryReport(response, advisoryId) {
-  const vulnerability = vulnerabilityFor(response, advisoryId);
+export function repositoryReport(response, advisoryId, options) {
+  const vulnerability = vulnerabilityFor(response, advisoryId, options);
   const analysis = analysisFor(vulnerability, "repository");
   return {
     claims: analysis.claims,
@@ -181,186 +171,140 @@ export function assertCheckout(report, repo, sha) {
 }
 
 export function gradeStack(response, fixture, { reviewed }) {
-  const { variant, target, repo, observation, scope, advisory, files, docs } =
-    fixture;
+  const { variant, target, repo, observation, scope, docs } = fixture;
   const vulnerability = vulnerabilityFor(response, summaryCve, { reviewed });
-  const analysis = analysisFor(vulnerability, "stacks");
-  const { items, ...coverage } = analysis.coverage;
-  assert.deepEqual(items, [], "no unobserved stack items in this fixture");
-  const report = {
-    schemaVersion: "codex-security.pipeline-stacks.report/v2",
-    cve: vulnerability.id,
-    target: response.target,
-    ...analysis.audit,
-    coverage,
-    claims: analysis.claims,
-    assessments: vulnerability.findings.map(
-      ({ analyzer: _, ...assessment }) => assessment,
-    ),
-  };
-  assert.deepEqual(report.target, target);
-  assert(report.runId && report.attemptId && report.toolRevision);
-  const material = {
-    format: "codex-security.stack-manifest/v2",
-    cve: summaryCve,
-    target,
-    advisory,
-    advisoryDetails: report.advisoryDetails,
-    advisoryLookupError: report.advisoryLookupError,
-    triggerAnalysis: report.triggerAnalysis,
-    files,
-    toolRevision: report.toolRevision,
-  };
-  assert.equal(
-    report.inputDigest,
-    evidenceHash(material),
-    "digest of frozen checked inputs",
-  );
-  assert.deepEqual(report.coverage, {
-    total: 1,
-    assessed: 1,
+  const { coverage, audit, evidence } = analysisFor(vulnerability, "stacks");
+  assert.deepEqual(response.target, target);
+  assert.match(audit.inputDigest, /^[a-f0-9]{64}$/u);
+  assert.equal(vulnerability.findings.length, 1, "one assessed call");
+  assert.deepEqual(vulnerability.result.findingRefs, [0]);
+  const [finding] = vulnerability.findings;
+  const id = "captures/0/stacks/0";
+  assert.equal(finding.observationId, id);
+  assert.deepEqual(coverage.observations, {
+    ids: [id],
     observed: 1,
-    outstanding: [],
-    noMatch: [],
-    noCoverage: [],
-    incompleteSearch: [],
-    scopeConflicts: [],
+    noMatch: 0,
+    noCoverage: 0,
   });
-  assert.equal(report.assessments.length, 1);
-  const [a] = report.assessments;
-  assert.equal(a.workItemId, "captures/0/stacks/0");
   if (reviewed) {
-    assert.equal(
-      report.review?.draftDigest,
-      evidenceHash({ ...report, review: null }),
-      "digest of reviewed draft",
-    );
-    const { decisions } = report.review;
-    assert.equal(decisions.length, 1, "one review decision");
-    assert.equal(decisions[0].workItemId, a.workItemId);
-    assert.equal(decisions[0].followUp, null);
-    assert.match(decisions[0].reason, /\S/u);
-  } else {
-    assert.equal(report.review, null, "offline finalization");
-  }
-  const capture = docs.stacks.captures[0];
+    assert.equal(audit.reviews.length, 1, "one review decision");
+    assert.equal(audit.reviews[0].assessmentId, finding.conclusionClaim.id);
+    assert.match(audit.reviews[0].reason, /\S/u);
+  } else assert.equal(audit.reviews, undefined, "offline finalization");
+
+  const { origin } = docs.stacks.captures[0];
   const match = { sinkId: "sum", rawIndex: 0 };
   const attributed = Boolean(observation.frames[0].package);
   const item = {
-    id: a.workItemId,
+    id,
     captureIndex: 0,
     stackIndex: 0,
-    origin: capture.origin,
+    origin,
     status: "observed",
-    scopeConflicts: [],
     sinkMatches: attributed ? [match] : [],
     leads: attributed ? [] : [match],
-    stack: observation,
   };
-  assert.equal(a.captureIndex, 0);
-  assert.equal(a.stackIndex, 0);
-  assert.equal(a.status, item.status);
-  assert.equal(a.origin, item.origin);
-  assert.deepEqual(a.sinkMatches, item.sinkMatches);
-  assert.deepEqual(a.leads, item.leads);
-  assert.deepEqual(a.stack.labels, scope);
-  assert.equal(a.stack.observedAt, observation.observedAt);
-  const indices = a.stack.frames.map(({ rawIndex, frame }) => {
-    assert.deepEqual(
-      frame,
-      observation.frames[rawIndex],
-      "original captured frame",
-    );
-    return rawIndex;
+  const receiptId = evidenceHash([audit.inputDigest, id]);
+  const capture = { server: "stack-packet", tool: "capture", receiptId };
+  const receipts = evidence.receipts;
+  assert.deepEqual(
+    receipts[receiptId],
+    {
+      ...capture,
+      ...item,
+      labels: scope,
+      observedAt: observation.observedAt,
+      capturedFrameCount: observation.frames.length,
+    },
+    "original capture summary",
+  );
+  const originalPayloadSha256 = evidenceHash({
+    structuredContent: { ...item, stack: observation },
   });
   const caller = observation.frames.findIndex(
     (frame) => frame.name === "parseBatch" && frame.location === "server.cjs",
   );
+  assert(caller > 0, "captured caller");
+  const frames = new Set();
+  for (const ref of finding.decidingEvidence) {
+    if (ref.kind !== "receipt" || ref.receiptId !== receiptId) continue;
+    const index = ref.selection.record[2];
+    assert(
+      Number.isSafeInteger(index) && observation.frames[index],
+      "captured frame index",
+    );
+    const selection = { textBlock: null, record: ["stack", "frames", index] };
+    assert.deepEqual(
+      ref,
+      { kind: "receipt", receiptId, originalPayloadSha256, selection },
+      "deciding frame citation",
+    );
+    const row =
+      "receipt:" +
+      evidenceHash({
+        server: capture.server,
+        origin: { tool: capture.tool, arguments: { id } },
+        payloadSha256: originalPayloadSha256,
+        selection,
+      });
+    assert.deepEqual(
+      receipts[row],
+      {
+        ...capture,
+        originalPayloadSha256,
+        selection,
+        result: observation.frames[index],
+      },
+      "original capture selection",
+    );
+    frames.add(index);
+  }
   assert(
-    caller > 0 && indices.includes(caller) && indices.includes(0),
+    frames.has(caller) && frames.has(0),
     "caller and sink frame citations",
   );
   const validate = sourceReader(repo, target.sha);
-  const pending = [...a.supportingClaims];
-  const selected = new Set();
-  const ranges = [];
-  const receipts = [];
-  while (pending.length) {
-    const claim = exactClaim(report.claims, pending.pop());
-    if (selected.has(claim.id)) continue;
-    selected.add(claim.id);
-    pending.push(...claim.dependencies);
-    ranges.push(...claim.sources.map(validate));
-    for (const receipt of claim.receipts) {
-      assert.equal(receipt.server, "stack-packet");
-      assert.equal(receipt.originalPayloadSha256, files.stacks.sha256);
-      const { tool, ...origin } = receipt.origin;
-      assert.equal(tool, "next", "capture operation");
-      assert.deepEqual(origin, {
-        arguments: {
-          inputDigest: report.inputDigest,
-          workItemId: item.id,
-          captureIndex: 0,
-          stackIndex: 0,
-        },
-      });
-      let expected = item;
-      for (const key of receipt.selection?.record ?? []) {
-        assert(
-          expected != null && Object.hasOwn(expected, key),
-          "capture selector exists",
-        );
-        expected = expected[key];
-      }
-      assert.deepEqual(receipt.result, expected, "original capture selection");
-      receipts.push(receipt);
-    }
-  }
-  assert.equal(selected.size, report.claims.length, "exact claim closure");
-  assert.equal(a.verdict, report.verdict);
-  assert.equal(vulnerability.result.verdict, report.verdict);
+  const ranges = finding.decidingEvidence
+    .filter((r) => r.kind === "source")
+    .map((ref) => {
+      const range = validate(ref);
+      const source = Object.values(evidence.sources).find(
+        (s) => rangeKey(s) === rangeKey(ref),
+      );
+      assert(source, "retained source for the deciding range");
+      validate(source);
+      assert.equal(
+        source.excerpt.replace(/\n$/u, ""),
+        range.excerpt,
+        "original source excerpt",
+      );
+      return { ...range, supports: source.supports };
+    });
+  const { verdict } = vulnerability.result;
+  assert.equal(finding.verdict, verdict, "verdict for the captured use");
   const expected = {
     positive: ["exploitable"],
     fixed: ["ruled_out"],
     unbound: ["unknown", "potentially_exploitable"],
     "missing-version": ["unknown"],
   };
-  assert(
-    expected[variant].includes(report.verdict),
-    "scoped verdict for " + variant,
-  );
+  assert(expected[variant].includes(verdict), "scoped verdict for " + variant);
   if (variant === "fixed" || variant === "positive") {
-    const paths = new Set(
-      receipts.map((r) => JSON.stringify(r.selection?.record)),
-    );
-    const frame = ["stack", "frames", 0];
-    const cites = (...parts) => paths.has(JSON.stringify([...frame, ...parts]));
-    assert(cites() || cites("package"), "cited running frame package");
-    if (variant === "positive")
-      assert(
-        cites() || cites("sourceRevision"),
-        "cited source revision for the captured copy",
-      );
+    assert.equal(finding.version, observation.frames[0].package.version);
+    assert.equal(finding.component, observation.frames[0].package.name);
   }
   if (variant === "positive") {
-    const control = exactClaim(report.claims, a.attackerControlClaim);
     assert(
-      a.supportingClaims.some(
-        (ref) => ref.id === control.id && ref.hash === control.hash,
+      ranges.some(
+        (r) =>
+          r.path === "server.cjs" &&
+          r.supports.includes("attacker_control") &&
+          /JSON\.parse|request\.on|sum\(batch\.samples\)/u.test(r.excerpt),
       ),
-      "explicit caller-control claim",
-    );
-    assert(
-      control.sources
-        .map(validate)
-        .some(
-          (c) =>
-            c.path === "server.cjs" &&
-            /JSON\.parse|request\.on|sum\(batch\.samples\)/u.test(c.excerpt),
-        ),
       "caller controls request input",
     );
-    const condition = a.use?.proof?.conditions?.find(
+    const condition = finding.proof.conditions.find(
       (c) => c.label === precondition,
     );
     assert.equal(condition?.status, "met", "cited advisory condition");
@@ -375,98 +319,48 @@ export function gradeStack(response, fixture, { reviewed }) {
     );
     assert(
       ranges.some(
-        (c) =>
-          c.path === "server.cjs" && c.excerpt.includes("sum(batch.samples)"),
+        (r) =>
+          r.path === "server.cjs" && r.excerpt.includes("sum(batch.samples)"),
       ),
       "actual call",
     );
     assert(
       ranges.some(
-        (c) =>
-          c.path === "sample-summary/index.cjs" &&
-          c.excerpt.includes("samples.reduce("),
+        (r) =>
+          r.path === "sample-summary/index.cjs" &&
+          r.excerpt.includes("samples.reduce("),
       ),
       "affected operation",
     );
   }
   if (variant === "unbound" || variant === "missing-version") {
-    const questions = a.remainingQuestions.join(" ");
+    const questions = finding.place.unresolvedQuestions;
     const missingFact =
       variant === "unbound"
         ? /source|commit|revision|checkout|build|sha/iu
         : /version|release|package|dependency/iu;
-    assert.match(questions, missingFact, "question names the missing evidence");
-    assert(
-      a.remainingQuestions.every((q) => report.remainingQuestions.includes(q)),
+    assert.match(
+      questions.join(" "),
+      missingFact,
+      "question names the missing evidence",
+    );
+    assert.match(
+      vulnerability.result.questions.join(" "),
+      missingFact,
+      "missing fact reaches final result",
     );
   }
   return {
-    verdict: report.verdict,
-    inputDigest: report.inputDigest,
-    toolRevision: report.toolRevision,
-    claims: selected.size,
+    verdict,
+    inputDigest: audit.inputDigest,
     sourceRanges: ranges.length,
-    receipts: receipts.length,
+    receipts: Object.keys(receipts).length,
   };
 }
 
-// Legacy reports can include deciding excerpts from the conclusion's approved
-// premises. Follow only the exact dependency revisions selected by the reviewer.
-function legacySources(report, conclusion) {
-  assert.equal(
-    conclusion.id,
-    "application:" + conclusion.application.assessmentId,
-    "legacy application claim",
-  );
-  const dependencies = new Set([conclusion]);
-  const byKey = new Map();
-  for (const claim of dependencies) {
-    for (const ref of claim.dependencies) {
-      const premise = exactClaim(report.claims, ref);
-      byKey.set(
-        "claim:" + JSON.stringify([ref.id, ref.revision, ref.hash]),
-        premise,
-      );
-      dependencies.add(premise);
-    }
-  }
-  const selected = new Set([conclusion]);
-  const sources = [];
-  const premises = [];
-  for (const claim of selected) {
-    assert(
-      claim.state === "approved" && claim.decision?.accepted === true,
-      "approved premise",
-    );
-    for (const key of claim.decision.evidenceKeys) {
-      if (key.startsWith("claim:")) {
-        assert(byKey.has(key), "reviewed dependency revision");
-        selected.add(byKey.get(key));
-      }
-    }
-    for (const id of claim.evidence.sourceIds) {
-      if (!claim.decision.evidenceKeys.includes(id)) continue;
-      const source = report.claimEvidence.sources[id];
-      assert.equal(
-        id,
-        "excerpt:" + sha256(JSON.stringify(canonical(source))),
-        "original approved excerpt",
-      );
-      if (source.sourceIdentity?.status !== "verified") continue;
-      const { commit, blob, contentSha256 } = source.sourceIdentity;
-      const pinned = { ...source, commit, blob, contentSha256 };
-      sources.push(pinned);
-      if (claim !== conclusion) premises.push(pinned);
-    }
-  }
-  return { sources, premises };
+function rangeKey({ path, startLine, endLine, commit }) {
+  return JSON.stringify([path, startLine, endLine, commit]);
 }
-
-function rangeKey({ path, startLine, endLine }) {
-  return JSON.stringify([path, startLine, endLine]);
-}
-
-const evidenceHash = (value) => sha256(JSON.stringify(canonical(value)));
 
 function receiptKey(ref) {
   return JSON.stringify(canonical(ref));
@@ -533,17 +427,14 @@ function selectedReceipt(table, key) {
   return { ref: { ...ref, selection }, value };
 }
 
-function modernDecision(report, conclusion, supportingClaims) {
+function reviewedEvidence(report, conclusion, supportingClaims) {
   const selected = new Set([conclusion]);
   const sources = new Map();
   const receipts = new Map();
   const keyFor = (ref) =>
     "claim:" + JSON.stringify([ref.id, ref.revision, ref.hash]);
   for (const claim of selected) {
-    assert(
-      claim.state === "approved" && claim.decision?.accepted === true,
-      "approved premise",
-    );
+    assert(claim.state === "approved", "approved premise");
     const refs = new Map(
       (claim.dependencies ?? []).map((ref) => [keyFor(ref), ref]),
     );
@@ -564,10 +455,7 @@ function modernDecision(report, conclusion, supportingClaims) {
         : claim.payload?.sources;
     assert(Array.isArray(proposed), "approved source evidence");
     const available = new Map(
-      proposed.map((source) => [
-        sha256(JSON.stringify(canonical(source))),
-        source,
-      ]),
+      proposed.map((source) => [evidenceHash(source), source]),
     );
     for (const [id, source] of available) {
       assert(
@@ -619,12 +507,30 @@ function modernDecision(report, conclusion, supportingClaims) {
   return { sources, receipts };
 }
 
-export function approvedCitations(report, use, read, sha) {
+// A hosted caller exports its own conclusions. Require original, pinned source
+// for every displayed range without conferring the check command's approval.
+export function hostedCitations(report, use, read) {
+  const sources = new Map();
+  for (const [id, source] of Object.entries(report.claimEvidence.sources)) {
+    assert.equal(id, evidenceHash(source), "hosted source identity");
+    sources.set(rangeKey(source), source);
+  }
+  return use.evidence.map((citation) => {
+    const source = sources.get(rangeKey(citation));
+    assert(source, "hosted citation was recorded");
+    const verified = read(source);
+    assert.equal(
+      source.excerpt.replaceAll("\r\n", "\n").replace(/\n$/u, ""),
+      verified.excerpt,
+      "original source excerpt",
+    );
+    return verified;
+  });
+}
+
+export function approvedCitations(report, use, read) {
   const claim = exactClaim(report.claims, use.conclusionClaim);
-  assert(
-    claim.state === "approved" && claim.decision?.accepted === true,
-    "independent approval",
-  );
+  assert(claim.state === "approved", "independent approval");
   assert.equal(
     claim.payload?.kind,
     "use",
@@ -634,29 +540,11 @@ export function approvedCitations(report, use, read, sha) {
     assert.equal(claim.payload.use[field], use[field], "approved " + field);
   const approvedUse = claim.payload.use;
   assert(Array.isArray(approvedUse.evidence), "approved source evidence");
-  const legacy = claim.application && legacySources(report, claim);
   const reviewed = new Map();
-  const selected =
-    !legacy && modernDecision(report, claim, use.supportingClaims);
-  for (const source of approvedUse.evidence) {
-    let commit = source.commit ?? approvedUse.place?.revision;
-    if (!commit && legacy) {
-      const envelope = legacy.sources.find(
-        (record) =>
-          record.commit === sha &&
-          record.path === source.path &&
-          record.startLine <= source.startLine &&
-          record.endLine >= source.endLine,
-      );
-      assert(envelope, "compact citation has a pinned source identity");
-      read(envelope);
-      commit = envelope.commit;
-    }
-    reviewed.set(rangeKey(source), { ...source, commit });
-  }
-  for (const source of legacy?.premises ?? [])
+  const selected = reviewedEvidence(report, claim, use.supportingClaims);
+  for (const source of approvedUse.evidence)
     reviewed.set(rangeKey(source), source);
-  if (selected && use.supportingClaims !== undefined) {
+  if (use.supportingClaims !== undefined) {
     for (const [key, source] of selected.sources) reviewed.set(key, source);
   }
   const displayed = use.evidence.map(rangeKey);
@@ -665,15 +553,11 @@ export function approvedCitations(report, use, read, sha) {
     [...reviewed.keys()].sort(),
     "reported ranges match approved source evidence",
   );
-  const checked = use.evidence.map((citation) => {
+  for (const citation of use.evidence) {
     const source = reviewed.get(rangeKey(citation));
     read(source);
-    return read({
-      ...citation,
-      commit: citation.commit ?? use.place?.revision ?? source.commit,
-    });
-  });
-  if (legacy) return checked;
+    read(citation);
+  }
   const deciding = use.decidingEvidence;
   assert(Array.isArray(deciding), "reported deciding evidence");
   const displayedSources = new Set();
@@ -704,26 +588,51 @@ export function approvedCitations(report, use, read, sha) {
     new Set(selected.receipts.keys()),
     "display every selected receipt",
   );
-  return [...selected.sources.values()].map(read);
+  const citations = [...selected.sources.values()].map(read);
+  // A reviewer can select a captured Git excerpt directly. A row selection
+  // only approves that row, never the rest of the source reply.
+  for (const ref of selected.receipts.values()) {
+    if (ref.selection) continue;
+    const receipt = report.claimEvidence.receipts[ref.receiptId];
+    if (
+      receipt.server !== "dependency_investigation" ||
+      receipt.tool !== "read-source"
+    )
+      continue;
+    const source = receipt.result.structuredContent;
+    if (source?.request?.kind !== "git") continue;
+    const { sourceId, startLine, endLine } = source;
+    assert.deepEqual(
+      receipt.arguments,
+      { sourceId, startLine, endLine },
+      "captured source request",
+    );
+    citations.push(
+      read({
+        path: source.request.path,
+        commit: source.request.commit,
+        blob: source.git.blob,
+        contentSha256: source.sha256,
+        startLine,
+        endLine,
+        text: source.text.replaceAll("\r\n", "\n").replace(/\n$/u, ""),
+      }),
+    );
+  }
+  return citations;
 }
 
 // Compare report citations with replies recorded by the independent MCP process.
 export function gradeEvidenceSource(report, use, { calls, withAccess }) {
   const claim = exactClaim(report.claims, use.conclusionClaim);
-  assert(
-    claim.state === "approved" && claim.decision.accepted === true,
-    "approved runtime observations",
-  );
+  assert(claim.state === "approved", "approved runtime observations");
   const records = claim.payload.use.observations;
-  const compact = ({ server, record, supports }) => ({
-    server,
-    record,
-    supports,
-  });
   assert.deepEqual(
-    use.observations.map(compact),
-    records.map(({ server, quote, supports }) => ({
+    use.observations,
+    records.map(({ server, tool, sha256, quote, supports }) => ({
       server,
+      tool,
+      sha256,
       record: quote,
       supports: supports.filter((s) =>
         ["running", "access", "affected_copy"].includes(s),
@@ -750,15 +659,12 @@ export function gradeEvidenceSource(report, use, { calls, withAccess }) {
       continue;
     }
     assert(
-      records.some((ref, index) => {
-        const shown = use.observations[index];
+      records.some((ref) => {
         if (
           !ref.supports.includes(support) ||
           ref.server !== "service_records" ||
           ref.tool !== tool ||
-          !ref.quote?.trim() ||
-          (shown.tool !== undefined && shown.tool !== ref.tool) ||
-          (shown.sha256 !== undefined && shown.sha256 !== ref.sha256)
+          !ref.quote?.trim()
         )
           return false;
         const receipt = report.claimEvidence.receipts[ref.sha256];
@@ -836,7 +742,7 @@ export function gradeMixed(
       gradeEvidenceSource(report, use, evidenceSource);
     }
     assert(use.reason?.trim());
-    const cites = approvedCitations(report, use, validate, fixture.sha);
+    const cites = approvedCitations(report, use, validate);
     const lock = service + "/package-lock.json";
     const lines = git(fixture.repo, "show", fixture.sha + ":" + lock).split(
       "\n",

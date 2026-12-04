@@ -45,7 +45,6 @@ for (const scenario of [
           directory: repo.path,
           prompt: "Original investigator assignment.",
           threadSource: "security_validation",
-          resumableCoordinator: true,
           cyberAccessProgram: "standard",
           linkedEvidence: {
             async item(e) {
@@ -143,7 +142,6 @@ for (const fails of [false, true]) {
             directory: repo.path,
             prompt: "Original investigator assignment.",
             threadSource: "security_validation",
-            resumableCoordinator: true,
             cyberAccessProgram: "standard",
             linkedEvidence: {
               async item() {},
