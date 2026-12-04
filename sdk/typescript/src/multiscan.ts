@@ -18,15 +18,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { hostname } from "node:os";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import Papa from "papaparse";
 import type { CodexSecurity, ScanOptions } from "./api.js";
@@ -48,10 +40,8 @@ import {
 } from "./knowledge-base.js";
 import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
-  canonicalConfigPath,
-  createWindowsOutputDirectory,
   requireSecureOutputAncestry,
-  requireWindowsOutputPath,
+  canonicalConfigPath,
   resolveParentTraversal,
   resolvePluginPath,
   validateOutputDir,
@@ -264,7 +254,7 @@ export async function runMultiscan(
     if (!manifest?.isFile())
       throw new Error("Bulk recovery requires an existing campaign manifest.");
   }
-  const output = await ensureOutputDirectory(requestedOutput, "artifacts");
+  const output = await ensureOutputDirectory(requestedOutput);
   if (process.platform !== "win32") await requireSecureOutputAncestry(output);
   const unlock = await acquireLock(output);
   let pluginWorkspace: string | undefined;
@@ -935,30 +925,14 @@ async function removeCheckout(
   }
 }
 
-async function ensureOutputDirectory(
-  path: string,
-  retainedDirectory?: string,
-): Promise<string> {
+async function ensureOutputDirectory(path: string): Promise<string> {
   const linkedOutput =
     "Multiscan output directories must not be symbolic links.";
   let metadata = await lstat(path, { bigint: true }).catch(
     undefinedIfMissingFile,
   );
   if (metadata === undefined) {
-    if (process.platform === "win32") {
-      // Resolve parent aliases while leaving the leaf for lstat to verify.
-      path = join(await canonicalConfigPath(dirname(path)), basename(path));
-      try {
-        await createWindowsOutputDirectory(path, true);
-      } catch (error) {
-        if ((await lstat(path).catch(() => undefined))?.isSymbolicLink()) {
-          throw new Error(linkedOutput, { cause: error });
-        }
-        throw error;
-      }
-    } else {
-      await mkdir(path, { recursive: true, mode: 0o700 });
-    }
+    await mkdir(path, { recursive: true, mode: 0o700 });
     metadata = await lstat(path, { bigint: true });
   }
   if (metadata.isSymbolicLink()) {
@@ -972,10 +946,7 @@ async function ensureOutputDirectory(
   if (directory.dev !== metadata.dev || directory.ino !== metadata.ino) {
     throw new Error("Multiscan output directories changed during preparation.");
   }
-  if (process.platform === "win32") {
-    await requireWindowsOutputPath(canonical, true, retainedDirectory);
-    return canonical;
-  }
+  if (process.platform === "win32") return canonical;
   if ((directory.mode & 0o022n) !== 0n) {
     throw new Error(
       "Multiscan output directories must not be group- or world-writable.",

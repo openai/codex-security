@@ -73,6 +73,7 @@ const PROJECT_SETTING_KEYS = {
   knowledgeBasePaths: "scan.knowledge_base",
   scanPromptFile: "scan.instructions_file",
   validationPromptFile: "scan.validation_file",
+  validationProvider: "scan.validation.provider",
   outputDir: "output.directory",
   failureSeverity: "policy.fail_on_severity",
   maxCostUsd: "limits.max_cost_usd_per_scan",
@@ -457,6 +458,11 @@ export function resolveScanSettings(
       filePath(file?.scan?.validation_file),
       cliPath(overrides.validationPromptFile),
     ),
+    validationProvider: choose(
+      "scan.validation.provider",
+      file?.scan?.validation,
+      overrides.validationProvider,
+    ),
     postScanPromptFile: cliPath(overrides.postScanPromptFile),
     outputDir: choose(
       "output.directory",
@@ -485,7 +491,6 @@ export function resolveScanSettings(
               ...new Set([
                 ...(project.selectedPath ? [project.selectedPath] : []),
                 project.path,
-                resolve(project.directory, basename(project.path)),
                 ...(project.resolvedPath ? [project.resolvedPath] : []),
               ]),
             ],

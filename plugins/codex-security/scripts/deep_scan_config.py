@@ -135,6 +135,8 @@ def resolve_deep_scan_setup(
             setup["legacyConfigResolvedPath"] = str(destination)
     if project is not None:
         setup["projectConfigPath"] = project["path"]
+        if "validation" in project:
+            setup["validation"] = project["validation"]
         # Retain the checkout on each side of a selected symlink, even after it moves.
         setup["projectConfigPaths"] = [
             project[key] for key in ("selectedPath", "path") if key in project
