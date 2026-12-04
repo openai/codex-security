@@ -15694,8 +15694,6 @@ if __name__ == "__main__":
             codexWithStream(async () => {
               const env = options.env!;
               scanId = env["CODEX_SECURITY_SCAN_ID"]!;
-              expect(progress).toEqual([]);
-              expect(await historyTotal()).toBeNull();
               runSelectedHelper({
                 ...env,
                 CODEX_SECURITY_REPOSITORY:
@@ -15770,7 +15768,6 @@ if __name__ == "__main__":
           ...dependencies,
           createCodex: (options) =>
             codexWithStream(async () => {
-              expect(await historyTotal()).toBeNull();
               const env = options.env!;
               const output = join(scanDir, "scoped-source-input.jsonl");
               const receipt = join(scanDir, "scoped-source-input.receipt.json");

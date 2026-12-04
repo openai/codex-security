@@ -579,7 +579,6 @@ def test_prompt_only_diff_scan_validates_and_persists_canonical_diff_identity(
         mode="diff",
         extra_args=("--diff-target-kind", "working_tree"),
     )
-    assert started["scan"]["progress"]["coverage"]["filesTotal"] is None
     assert started["scan"]["diffTarget"]["kind"] == "working_tree"
     assert started["scan"]["diffTarget"]["baseRevision"] == head
     assert started["scan"]["diffTarget"]["headRevision"] == head

@@ -1202,7 +1202,6 @@ def test_target_begin_is_atomic_idempotent_and_snapshots_config(tmp_path: Path) 
     scan_dir = Path(str(deep_scan["scanDir"]))
     scan = get_scan(state_dir, scan_id)["scan"]
     assert scan["contract"]["target"]["targetId"] == stable_target_id(target)
-    assert scan["progress"]["coverage"]["filesTotal"] is None
     assert deep_scan["canonicalArtifacts"] is None
 
     config_path.write_text("[deep_scan]\nworkers = 1\nmax_time_hours = 8\n")

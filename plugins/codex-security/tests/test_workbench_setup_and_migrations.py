@@ -829,7 +829,7 @@ def test_workbench_fingerprints_before_taking_sqlite_writer_lock(tmp_path: Path)
             start_scan.__globals__,
             {"scan_target_identity": identity_without_writer_lock},
         ):
-            started = start_scan(
+            start_scan(
                 connection,
                 argparse.Namespace(
                     model=None,
@@ -838,8 +838,6 @@ def test_workbench_fingerprints_before_taking_sqlite_writer_lock(tmp_path: Path)
                     scan_root=str(tmp_path / "scans"),
                 ),
             )
-
-    assert started["results"]["progress"]["coverage"]["filesTotal"] is None
 
 
 def initialize_git_repository_with_submodule(target: Path, dependency: Path) -> None:

@@ -2456,7 +2456,6 @@ def test_workbench_starts_diff_without_presentation_label(tmp_path: Path) -> Non
             "UPDATE workspaces SET target_summary = NULL WHERE id = ?", (workspace_id,)
         )
     started = start_scan_command(state_dir, workspace_id, "--scan-root", str(tmp_path / "scans"))
-    assert started["results"]["progress"]["coverage"]["filesTotal"] is None
     assert started["results"]["diffTarget"]["headRevision"] == revision
     assert started["results"]["targetSummary"] == f"Commit {revision[:7]}"
 

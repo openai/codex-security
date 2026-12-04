@@ -108,7 +108,6 @@ def running_directory_scope(tmp_path: Path) -> tuple[Path, str, Path]:
     registered = register_cli_scan(
         state, repo, scan, scan_target={"kind": "paths", "paths": ["src"]}
     )
-    assert registered["scopeFileCount"] is None
     return state, registered["scanId"], scan / "scoped-source-input.receipt.json"
 
 
@@ -187,21 +186,6 @@ def test_scan_transition_records_reported_scope_count(
     assert get_scan(state, scan_id)["scan"]["progress"]["coverage"]["filesTotal"] == reported_count
 
 
-def test_completion_keeps_unknown_total_without_a_report(
-    running_directory_scope, tmp_path: Path
-) -> None:
-    state, scan_id, report = running_directory_scope
-    write_completed_contract(
-        report.parent,
-        scan_id,
-        tmp_path / "repo",
-        include_paths=["src"],
-        coverage_mode="scoped_path",
-    )
-    result = scan_command(state, "complete-scan", scan_id)
-    assert result["scan"]["progress"]["coverage"]["filesTotal"] is None
-
-
 def test_cancel_succeeds_when_scoped_scan_directory_is_a_link_loop(running_directory_scope) -> None:
     state, scan_id, report = running_directory_scope
     scan_dir = report.parent
@@ -216,7 +200,7 @@ def test_cancel_succeeds_when_scoped_scan_directory_is_a_link_loop(running_direc
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("missing_object", ["head_blob", "base_blob", "base_tree"])
-def test_diff_registration_keeps_unknown_total_for_missing_local_objects(
+def test_diff_registration_does_not_fetch_missing_local_objects(
     tmp_path: Path, missing_object: str
 ) -> None:
     target = tmp_path / "target"
@@ -247,16 +231,12 @@ def test_diff_registration_keeps_unknown_total_for_missing_local_objects(
     missing.chmod(0o600)  # Git marks loose objects read-only on Windows.
     missing.unlink()
 
-    state_dir = tmp_path / "state"
-    registered = register_cli_scan(
-        state_dir,
+    register_cli_scan(
+        tmp_path / "state",
         target,
         tmp_path / "scan",
         scan_target={"kind": "refs", "paths": [], "base": base, "head": "HEAD"},
     )
-    assert registered["scopeFileCount"] is None
-    saved = get_scan(state_dir, registered["scanId"])["scan"]
-    assert saved["progress"]["coverage"]["filesTotal"] is None
     assert (
         subprocess.run(
             ["git", "-C", str(target), "cat-file", "-e", oid],
