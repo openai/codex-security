@@ -338,6 +338,27 @@ tool calling and streaming. Verification covered profile loading and a request t
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
 
+For Morse, save this profile in `$CODEX_HOME/morse.config.toml`
+(default `~/.codex/morse.config.toml`). Morse serves the Responses API at the
+same base URL as its Chat Completions API.
+
+```toml
+model_provider = "morse"
+model = "moonshotai/kimi-k3.1-pro-uncensored"
+web_search = "disabled"
+
+[model_providers.morse]
+name = "Morse"
+base_url = "https://inference.trymorse.ai/v1"
+wire_api = "responses"
+env_key = "MORSE_API_KEY"
+```
+
+Set `MORSE_API_KEY` in your environment and run
+`codex-security scan . --codex 'profile="morse"'`. Choose a model that supports
+tool calling and streaming.
+See [Morse's Codex setup guide](https://trymorse.ai/inference/docs/tools/codex).
+
 ### xAI Responses API through a local gateway
 
 Codex 0.167.0 sends collaboration and Codex Security MCP tools as `namespace`
