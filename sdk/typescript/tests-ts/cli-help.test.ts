@@ -6,7 +6,8 @@ import { main, parseCodexOverrides } from "../src/cli.js";
 import { DEFAULT_CODEX_CONFIG, scanModelConfiguration } from "../src/config.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 import { capture, dependencies } from "./cli-fixtures.js";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest } from "./support/cli-run.js";
 
 async function help(args: readonly string[], columns?: number) {
   const stdout = capture(true);
@@ -59,11 +60,8 @@ describe("CLI help", () => {
       const deps = dependencies({
         environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: value },
       });
-      const root = createCliTest(main);
-      expect(await root.runCli(["--help"], deps)).toBe(0);
-      expect(/^  exploitability\s/mu.test(root.stdout.text())).toBe(
-        value === "1",
-      );
+      const root = await expectCliExit(0, ["--help"], deps);
+      expect(/^  exploitability\s/mu.test(root.stdout)).toBe(value === "1");
 
       const group = createCliTest(main);
       const status = await group.runCli(["exploitability", "--help"], deps);
@@ -377,10 +375,9 @@ describe("CLI help", () => {
   )(
     "rejects unknown discovery paths or surplus words (%j)",
     async ({ args }) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(await runCli(args, dependencies())).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toMatch(
+      const { stdout, stderr } = await expectCliExit(2, args, dependencies());
+      expect(stdout).toBe("");
+      expect(stderr).toMatch(
         /Unknown command|not a command|Unexpected positional/,
       );
     },
@@ -391,9 +388,8 @@ describe("CLI help", () => {
     ["mcp", "doctr", "doctor"],
     ["skills", "lsit", "list"],
   ])("preserves suggested verbs for %s %s", async (group, typo, verb) => {
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run([group, typo], dependencies())).toBe(2);
-    expect(stderr.text()).toContain(`Did you mean '${verb}'?`);
+    const { stderr } = await expectCliExit(2, [group, typo], dependencies());
+    expect(stderr).toContain(`Did you mean '${verb}'?`);
   });
 
   test.each([
@@ -407,10 +403,13 @@ describe("CLI help", () => {
     "formats the text from $command before applying JSON token controls",
     async ({ command, expected }) => {
       async function run(...flags: string[]) {
-        const { runCli, stdout, stderr } = createCliTest(main);
-        expect(await runCli([...command, ...flags], dependencies())).toBe(0);
-        expect(stderr.text()).toBe("");
-        return stdout.text();
+        const { stdout, stderr } = await expectCliExit(
+          0,
+          [...command, ...flags],
+          dependencies(),
+        );
+        expect(stderr).toBe("");
+        return stdout;
       }
       const plain = await run();
       expect(plain).toContain(expected);
@@ -446,10 +445,9 @@ describe("CLI help", () => {
       ["scan", ".", "--dry-run", "--incur-update-check"],
     ].map((args) => ({ args })),
   )("rejects mixed or private actions (%j)", async ({ args }) => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(args, dependencies())).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toMatch(/must be used alone|Unknown flag/);
+    const { stdout, stderr } = await expectCliExit(2, args, dependencies());
+    expect(stdout).toBe("");
+    expect(stderr).toMatch(/must be used alone|Unknown flag/);
   });
 
   test.each(["--filter-output", "--format", "--token-limit", "--token-offset"])(
@@ -471,13 +469,12 @@ describe("CLI help", () => {
         "--full-output",
         "-c",
       ]) {
-        const stderr = captureCli(main, "stderr");
-        expect(await stderr.run([flag, next, "init", "new.yaml"], deps)).toBe(
+        const { stderr } = await expectCliExit(
           2,
+          [flag, next, "init", "new.yaml"],
+          deps,
         );
-        expect(stderr.text()).toMatch(
-          /Missing value|must be used alone|Unknown flag/,
-        );
+        expect(stderr).toMatch(/Missing value|must be used alone|Unknown flag/);
       }
       expect(await readdir(temp.path)).toEqual([]);
     },

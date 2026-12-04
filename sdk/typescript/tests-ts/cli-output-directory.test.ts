@@ -5,6 +5,7 @@ import { main } from "../src/cli.js";
 import { validateOutputDir } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -51,14 +52,13 @@ describe("CLI output directory permissions", () => {
       const { output, started, deps } = await scanFixture();
       await mkdir(output);
       await chmod(output, permissions);
-      const { runCli } = createCliTest(main, { stderr: true });
 
-      expect(
-        await runCli(
-          ["scan", ".", "--mode", mode, "--output-dir", output, ...flags],
-          deps,
-        ),
-      ).toBe(0);
+      await expectCliExit(
+        0,
+        ["scan", ".", "--mode", mode, "--output-dir", output, ...flags],
+        deps,
+        { stderr: true },
+      );
       expect((await stat(output)).mode & 0o777).toBe(permissions);
       expect(started).toHaveBeenCalledTimes(1);
     },
@@ -100,9 +100,10 @@ describe("CLI output directory permissions", () => {
     async (state) => {
       const { output, started, deps } = await scanFixture();
       if (state === "private") await mkdir(output, { mode: 0o700 });
-      const { runCli } = createCliTest(main, { stderr: true });
 
-      expect(await runCli(["scan", ".", "--output-dir", output], deps)).toBe(0);
+      await expectCliExit(0, ["scan", ".", "--output-dir", output], deps, {
+        stderr: true,
+      });
       expect(started).toHaveBeenCalledTimes(1);
     },
   );
@@ -118,11 +119,10 @@ describe("CLI output directory permissions", () => {
         await chmod(actual, 0o755);
         if (state === "symlink") await symlink(actual, output, "dir");
         else await writeFile(join(output, "previous.txt"), "previous scan\n");
-        const { runCli } = createCliTest(main, { stderr: true });
 
-        expect(await runCli(["scan", ".", "--output-dir", output], deps)).toBe(
-          2,
-        );
+        await expectCliExit(2, ["scan", ".", "--output-dir", output], deps, {
+          stderr: true,
+        });
         expect((await stat(actual)).mode & 0o777).toBe(0o755);
         expect(started).not.toHaveBeenCalled();
       }

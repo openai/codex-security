@@ -8,6 +8,7 @@ import type { OwnerSuggestions } from "../src/suggest-owners.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   createCliTest,
   captureCli,
@@ -127,9 +128,7 @@ test("rejects invalid input and extra arguments before model execution", async (
     ["findings.json", "extra"],
     ["findings.json", "--source-root"],
   ]) {
-    expect(await runCapturedCli(main, ["suggest-owners", ...args], deps)).toBe(
-      2,
-    );
+    await expectCliExit(2, ["suggest-owners", ...args], deps);
   }
   expect(suggestOwners).not.toHaveBeenCalled();
 });
@@ -163,9 +162,12 @@ test("reports owner lookup errors without changing the diagnostic or leaving lis
   deps.suggestOwners = async () => {
     throw new Error("Owner lookup failed.");
   };
-  const stderr = captureCli(main, "stderr");
-  expect(await stderr.run(["suggest-owners", "findings.json"], deps)).toBe(2);
-  expect(stderr.text()).toBe("codex-security: Owner lookup failed.\n");
+  const { stderr } = await expectCliExit(
+    2,
+    ["suggest-owners", "findings.json"],
+    deps,
+  );
+  expect(stderr).toBe("codex-security: Owner lookup failed.\n");
   expect(signals.listeners.get("SIGINT")?.size).toBe(0);
   expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
 });

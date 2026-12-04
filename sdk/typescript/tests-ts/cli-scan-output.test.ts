@@ -2,21 +2,16 @@ import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { main } from "../src/cli.js";
 import type { ThreatModel } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
 import { dependencies, fakePreflight, fakeResult } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { throwing } from "./support/errors.js";
 
 type CliOptions = Parameters<typeof dependencies>[0];
 
-async function run(args: string[], options: CliOptions, expectedExit = 0) {
-  const { runCli, stdout, stderr } = createCliTest(main);
-  expect(await runCli(args, dependencies(options)), stderr.text()).toBe(
-    expectedExit,
-  );
-  return { stdout: stdout.text(), stderr: stderr.text() };
+function run(args: string[], options: CliOptions, expectedExit = 0) {
+  return expectCliExit(expectedExit, args, dependencies(options));
 }
 
 let validate: ValidateFunction;

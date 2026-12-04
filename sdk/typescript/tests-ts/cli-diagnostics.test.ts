@@ -17,6 +17,7 @@ import {
 import { git } from "./git-fixture.js";
 import { throwing } from "./support/errors.js";
 
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { temporaryDirectory } from "./support/temporary-directories.js";
 import { runCommand } from "./support/shell.js";
@@ -136,7 +137,6 @@ describe("CLI diagnostics", () => {
           join(home, "config.toml"),
           'synthetic = "\u001b[2J\u009b2J-token=SYNTHETIC_VALUE',
         );
-        const { stderr, runCli } = createCliTest(main);
         const deps = dependencies({
           currentDirectory: directory,
           environment: {
@@ -152,12 +152,12 @@ describe("CLI diagnostics", () => {
             },
           }),
         });
-        expect(await runCli(args, deps)).toBe(2);
-        expect(stderr.text()).toContain(
+        const { stderr } = await expectCliExit(2, args, deps);
+        expect(stderr).toContain(
           "Could not read the configured Codex provider from",
         );
-        expect(stderr.text()).toContain("token=SYNTHETIC_VALUE");
-        expect(stderr.text()).not.toMatch(/[\u001b\u009b]/u);
+        expect(stderr).toContain("token=SYNTHETIC_VALUE");
+        expect(stderr).not.toMatch(/[\u001b\u009b]/u);
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
@@ -177,7 +177,6 @@ describe("CLI diagnostics", () => {
         );
         await mkdir(home);
         await writeFile(join(home, "config.toml"), "synthetic = [");
-        const { stderr, runCli } = createCliTest(main);
         const deps = dependencies({
           environment: { CODEX_HOME: home, OPENAI_API_KEY: "SYNTHETIC_VALUE" },
           onCodex: async (_args, _output, environment) => {
@@ -186,12 +185,16 @@ describe("CLI diagnostics", () => {
           },
         });
 
-        expect(await runCli(["validate", "Synthetic finding"], deps)).toBe(2);
-        expect(stderr.text()).toContain(
+        const { stderr } = await expectCliExit(
+          2,
+          ["validate", "Synthetic finding"],
+          deps,
+        );
+        expect(stderr).toContain(
           "Could not read the configured Codex provider from",
         );
-        expect(stderr.text()).toContain("token=SYNTHETIC_VALUE-home");
-        expect(stderr.text()).not.toMatch(/[\u001b\u009b]/u);
+        expect(stderr).toContain("token=SYNTHETIC_VALUE-home");
+        expect(stderr).not.toMatch(/[\u001b\u009b]/u);
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
@@ -213,9 +216,12 @@ describe("CLI diagnostics", () => {
             return { scans: [] };
           },
         });
-        const { stderr, runCli } = createCliTest(main);
-        expect(await runCli(["scans", "rerun", ...flags], deps)).toBe(2);
-        expect(stderr.text()).toBe(`codex-security: ${message}\n`);
+        const { stderr } = await expectCliExit(
+          2,
+          ["scans", "rerun", ...flags],
+          deps,
+        );
+        expect(stderr).toBe(`codex-security: ${message}\n`);
         expect(calls).toEqual(["list-scans"]);
       }
     },
@@ -240,11 +246,14 @@ describe("CLI diagnostics", () => {
       fakeSecurity(async () => {
         throw wrapped;
       });
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(["scan", ".", "--json"], deps)).toBe(2);
-    expect(JSON.parse(stdout.text()).message).toBe(wrapped.message);
-    expect(stderr.text()).toContain(wrapped.message);
-    expect(stderr.text()).not.toContain("model access");
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["scan", ".", "--json"],
+      deps,
+    );
+    expect(JSON.parse(stdout).message).toBe(wrapped.message);
+    expect(stderr).toContain(wrapped.message);
+    expect(stderr).not.toContain("model access");
   });
 
   test.each<string[]>([
@@ -262,15 +271,16 @@ describe("CLI diagnostics", () => {
     ["init"],
   ])("does not format success after %j fails (case %#)", async (...command) => {
     for (const flags of [["--full-output"], ["--token-count"]]) {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const deps = dependencies();
       deps.currentDirectory = throwing("Synthetic command failure.");
 
-      expect(await runCli([...command, ...flags], deps)).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toBe(
-        "codex-security: Synthetic command failure.\n",
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        [...command, ...flags],
+        deps,
       );
+      expect(stdout).toBe("");
+      expect(stderr).toBe("codex-security: Synthetic command failure.\n");
     }
   });
 
@@ -285,22 +295,20 @@ describe("CLI diagnostics", () => {
     ].map((command) => ({ command })),
   )("emits one full JSON error for $command", async ({ command }) => {
     for (const format of [["--json"], ["--format=jsonl"]]) {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const deps = dependencies();
       deps.runWorkbench = throwing("Missing saved scan.");
-      expect(
-        await runCli(
-          [...command, ...format, "--full-output", "--token-limit=1"],
-          deps,
-        ),
-      ).toBe(2);
-      const failure = JSON.parse(stdout.text());
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        [...command, ...format, "--full-output", "--token-limit=1"],
+        deps,
+      );
+      const failure = JSON.parse(stdout);
       expect(failure.ok).toBe(false);
       expect(typeof failure.error.code).toBe("string");
-      expect(stderr.text()).toContain(failure.error.message.split("\n")[0]);
-      expect(stderr.text()).not.toContain('"ok":');
+      expect(stderr).toContain(failure.error.message.split("\n")[0]);
+      expect(stderr).not.toContain('"ok":');
       if (format[0] === "--format=jsonl")
-        expect(stdout.text().trimEnd().split("\n")).toHaveLength(1);
+        expect(stdout.trimEnd().split("\n")).toHaveLength(1);
     }
   });
 
@@ -308,48 +316,45 @@ describe("CLI diagnostics", () => {
     "checks %s before executing the command",
     async (flag) => {
       for (const operand of ["", "-1", "1.5", "NaN", "9007199254740992"]) {
-        const { stdout, stderr, runCli } = createCliTest(main);
         const deps = dependencies();
         deps.currentDirectory = throwing("Unexpected execution.");
-        expect(
-          await runCli(
-            ["info", "--json", "--full-output", `${flag}=${operand}`],
-            deps,
-          ),
-        ).toBe(2);
-        expect(stderr.text()).toContain("nonnegative integer");
-        expect(JSON.parse(stdout.text()).error.message).toContain(flag);
+        const { stdout, stderr } = await expectCliExit(
+          2,
+          ["info", "--json", "--full-output", `${flag}=${operand}`],
+          deps,
+        );
+        expect(stderr).toContain("nonnegative integer");
+        expect(JSON.parse(stdout).error.message).toContain(flag);
       }
     },
   );
 
   test("does not format a token count after patch fails", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const deps = dependencies();
     deps.currentDirectory = throwing("Synthetic command failure.");
 
-    expect(
-      await runCli(["patch", "Synthetic finding", "--token-count"], deps),
-    ).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toBe("codex-security: Synthetic command failure.\n");
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["patch", "Synthetic finding", "--token-count"],
+      deps,
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toBe("codex-security: Synthetic command failure.\n");
   });
 
   test.each<string[]>([["scan"], ["scans", "rerun", "scan-original"]])(
     "rejects late Markdown selection for %j without a success result",
     async (...command) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const fail = throwing("Must not load or execute a scan.");
       const deps = dependencies({ onWorkbench: fail, onRun: fail });
       deps.currentDirectory = fail;
-      expect(
-        await runCli(
-          [...command, "--format", "json", "--format", "md", "--full-output"],
-          deps,
-        ),
-      ).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toBe(
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        [...command, "--format", "json", "--format", "md", "--full-output"],
+        deps,
+      );
+      expect(stdout).toBe("");
+      expect(stderr).toBe(
         "codex-security: Markdown output is not supported for scan results.\n",
       );
     },
@@ -425,16 +430,15 @@ describe("CLI diagnostics", () => {
       deps.importGitHubAlerts = fail;
       if (command === "policy" || command === "suggest-owners")
         deps.currentDirectory = fail;
-      const { stdout, stderr, runCli } = createCliTest(main);
 
-      expect(await runCli(args, deps)).toBe(2);
+      const { stdout, stderr } = await expectCliExit(2, args, deps);
       const separator = command === "validate" ? "\n" : " ";
-      expect(stderr.text()).toContain(
+      expect(stderr).toContain(
         `codex-security: Operation failed: token=SYNTHETIC_VALUE [2J${separator}continued  tail 2J 0;title \n`,
       );
-      expect(stderr.text()).not.toContain("\u001b");
+      expect(stderr).not.toContain("\u001b");
       if (structured) {
-        const result = JSON.parse(stdout.text());
+        const result = JSON.parse(stdout);
         expect(result.ok).toBe(false);
         expect(result.error?.message ?? result.message).toBe(message);
       }
@@ -450,15 +454,17 @@ describe("CLI diagnostics", () => {
     new CodexSecurityError("request timed out token=SYNTHETIC_TIMEOUT_VALUE"),
   ]) {
     test(`preserves scan failure details for ${failure.message}`, async () => {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
       const deps = dependencies();
       deps.createSecurity = () =>
         fakeSecurity((Promise.reject<never>).bind(Promise, failure));
 
-      expect(await runCli(["scan", ".", "--json", "--verbose"], deps)).toBe(2);
-      expect(JSON.parse(stdout.text()).message).toBe(failure.message);
-      expect(stderr.text()).toContain(failure.message);
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        ["scan", ".", "--json", "--verbose"],
+        deps,
+      );
+      expect(JSON.parse(stdout).message).toBe(failure.message);
+      expect(stderr).toContain(failure.message);
     });
   }
 
@@ -560,19 +566,21 @@ describe("CLI diagnostics", () => {
 
   test("preserves target warning details in diagnostics and result data", async () => {
     const warning = "Source changed: token=SYNTHETIC_TARGET_VALUE";
-    const { stdout, stderr, runCli } = createCliTest(main);
 
     const deps = dependencies();
     deps.createSecurity = () => fakeSecurity(warningResult(warning, true));
-    expect(await runCli(["scan", ".", "--json", "--verbose"], deps)).toBe(2);
-    expect(JSON.parse(stdout.text()).warnings).toEqual([warning]);
-    expect(stderr.text()).toContain(`codex-security: warning: ${warning}`);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["scan", ".", "--json", "--verbose"],
+      deps,
+    );
+    expect(JSON.parse(stdout).warnings).toEqual([warning]);
+    expect(stderr).toContain(`codex-security: warning: ${warning}`);
   });
 
   test("preserves live activity and observer messages", async () => {
     const activity = "command result: token=SYNTHETIC_ACTIVITY_VALUE";
     const observer = "observer result: token=SYNTHETIC_OBSERVER_VALUE";
-    const { stderr, runCli } = createCliTest(main, { stderr: true });
 
     const deps = dependencies({ environment: { NO_COLOR: "1" } });
     deps.createSecurity = () =>
@@ -589,15 +597,14 @@ describe("CLI diagnostics", () => {
         return fakeResult();
       });
 
-    expect(await runCli(["scan", "."], deps)).toBe(0);
-    const output = stripVTControlCharacters(stderr.text()).replace(
-      /\s+/gu,
-      " ",
-    );
+    const { stderr } = await expectCliExit(0, ["scan", "."], deps, {
+      stderr: true,
+    });
+    const output = stripVTControlCharacters(stderr).replace(/\s+/gu, " ");
     expect(output).toContain(activity);
     expect(output).toContain(observer);
-    expect(stderr.text()).toContain("\u001B[?1049h");
-    expect(stderr.text()).toContain("\u001B[?1049l");
+    expect(stderr).toContain("\u001B[?1049h");
+    expect(stderr).toContain("\u001B[?1049l");
   });
 });
 
@@ -611,32 +618,30 @@ test.each([
     ["--format", "jsonl"],
     ["--json", "--full-output"],
   ]) {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    const code = await runCli(
+    const { stdout, stderr } = await expectCliExit(
+      2,
       [...args, ...flags],
       dependencies({
         onWorkbench: throwing("Synthetic saved scan lookup failure"),
       }),
     );
-    expect(code).toBe(2);
-    const output = JSON.parse(stdout.text());
+    const output = JSON.parse(stdout);
     expect(output.error?.message ?? output.message).toBe(
       "Synthetic saved scan lookup failure",
     );
-    expect(stderr.text()).toContain("Synthetic saved scan lookup failure");
+    expect(stderr).toContain("Synthetic saved scan lookup failure");
   }
 });
 
 test("saved resume rejects Markdown before loading state", async () => {
-  const { stderr, runCli } = createCliTest(main);
-  const code = await runCli(
+  const { stderr } = await expectCliExit(
+    2,
     ["scans", "resume", "saved", "--format", "md"],
     dependencies({
       onWorkbench: throwing("Must not load state"),
     }),
   );
-  expect(code).toBe(2);
-  expect(stderr.text()).toContain("Markdown output is not supported");
+  expect(stderr).toContain("Markdown output is not supported");
 });
 
 test.each([
@@ -650,15 +655,13 @@ test.each([
     ],
   },
 ])("requires values for saved scan selectors in $args", async ({ args }) => {
-  const { stderr, runCli } = createCliTest(main);
-  expect(await runCli(args, dependencies())).toBe(2);
-  expect(stderr.text()).toContain("Missing value for flag: --scan");
+  const { stderr } = await expectCliExit(2, args, dependencies());
+  expect(stderr).toContain("Missing value for flag: --scan");
 });
 
 test.each(["authentication", "patch review"])(
   "treats dismissed %s prompts as cancellation",
   async (stage) => {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
     const error = new Error("User dismissed the prompt");
     error.name = "ExitPromptError";
     const deps = dependencies({
@@ -680,9 +683,14 @@ test.each(["authentication", "patch review"])(
       };
       deps.patchEditor = async () => null;
     }
-    expect(await runCli(["scan", "--format", "toon"], deps)).toBe(130);
-    expect(stderr.text()).toContain("canceled");
-    if (stage === "patch review") expect(stdout.text()).toContain("manifest:");
+    const { stdout, stderr } = await expectCliExit(
+      130,
+      ["scan", "--format", "toon"],
+      deps,
+      { stderr: true },
+    );
+    expect(stderr).toContain("canceled");
+    if (stage === "patch review") expect(stdout).toContain("manifest:");
   },
 );
 
@@ -704,7 +712,6 @@ test.each(
 )(
   "retains $command results when patch $stage is canceled, format: $format, full output: $fullOutput",
   async ({ command, stage, format, fullOutput }) => {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
     const result = fakeResult(["high"]);
     const cancellation = new Error("User dismissed the prompt");
     cancellation.name = "ExitPromptError";
@@ -740,7 +747,8 @@ test.each(
       selections += 1;
       throw cancellation;
     };
-    const code = await runCli(
+    const { stdout, stderr } = await expectCliExit(
+      130,
       [
         ...(command === "scan" ? ["scan"] : ["scans", command, "saved"]),
         ...(command === "scan" && stage === "selector" ? ["--patch"] : []),
@@ -748,15 +756,15 @@ test.each(
         ...(fullOutput ? ["--full-output"] : []),
       ],
       deps,
+      { stderr: true },
     );
-    expect(code).toBe(130);
     expect(confirmations).toBe(
       command === "scan" && stage === "selector" ? 0 : 1,
     );
     expect(selections).toBe(stage === "selector" ? 1 : 0);
     expect(patches).toBe(0);
-    expect(stderr.text()).toContain(`codex-security: ${message}\n`);
-    const output = stdout.text();
+    expect(stderr).toContain(`codex-security: ${message}\n`);
+    const output = stdout;
     if (fullOutput) {
       expect(output).toStartWith("ok: false\n");
       expect(output).toContain(
@@ -788,7 +796,6 @@ test.each(
 )(
   "keeps $format $command output noninteractive with full output",
   async ({ command, format }) => {
-    const { stdout, runCli } = createCliTest(main, { stderr: true });
     const result = fakeResult(["high"]);
     let prompts = 0;
     const deps = dependencies({
@@ -813,19 +820,19 @@ test.each(
       prompts += 1;
       throw new Error("Must not select patches");
     };
-    expect(
-      await runCli(
-        [
-          ...(command === "scan" ? ["scan"] : ["scans", command, "saved"]),
-          "--format",
-          format,
-          "--full-output",
-        ],
-        deps,
-      ),
-    ).toBe(0);
+    const { stdout } = await expectCliExit(
+      0,
+      [
+        ...(command === "scan" ? ["scan"] : ["scans", command, "saved"]),
+        "--format",
+        format,
+        "--full-output",
+      ],
+      deps,
+      { stderr: true },
+    );
     expect(prompts).toBe(0);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    expect(JSON.parse(stdout)).toMatchObject({
       ok: true,
       data: JSON.parse(JSON.stringify(result.toJSON())),
     });
@@ -833,7 +840,6 @@ test.each(
 );
 
 test("preserves complete YAML diagnostics with retained scan results", async () => {
-  const { stdout, stderr, runCli } = createCliTest(main);
   const result = fakeResult(["high"]);
   const message = "Synthetic patch preparation failure.\nDetail retained.\n\n";
   let commands = 0;
@@ -844,25 +850,24 @@ test("preserves complete YAML diagnostics with retained scan results", async () 
       throw new Error(message);
     },
   });
-  expect(
-    await runCli(
-      [
-        "scan",
-        "--patch",
-        "--patch-severity",
-        "high",
-        "--format",
-        "yaml",
-        "--full-output",
-      ],
-      deps,
-    ),
-  ).toBe(2);
+  const { stdout, stderr } = await expectCliExit(
+    2,
+    [
+      "scan",
+      "--patch",
+      "--patch-severity",
+      "high",
+      "--format",
+      "yaml",
+      "--full-output",
+    ],
+    deps,
+  );
   expect(commands).toBeGreaterThan(0);
-  expect(stderr.text()).toContain(
+  expect(stderr).toContain(
     "codex-security: Synthetic patch preparation failure. Detail retained.  \n",
   );
-  const output = parseYaml(stdout.text());
+  const output = parseYaml(stdout);
   expect(output.ok).toBe(false);
   expect(output.error).toEqual({ code: "SCAN_FAILED", message });
   expect(output.data).toEqual({
@@ -872,7 +877,6 @@ test("preserves complete YAML diagnostics with retained scan results", async () 
 });
 
 test("uses stored API-key advice for a forbidden model request", async () => {
-  const { stderr, runCli } = createCliTest(main);
   const deps = dependencies();
   deps.createSecurity = () =>
     fakeSecurity(async (_repository, options) => {
@@ -883,9 +887,9 @@ test("uses stored API-key advice for a forbidden model request", async () => {
       });
       throw new Error("403 model access denied");
     });
-  expect(await runCli(["scan", "--json"], deps)).toBe(2);
-  expect(stderr.text()).toContain("stored API key");
-  expect(stderr.text()).not.toContain("stored ChatGPT credentials");
+  const { stderr } = await expectCliExit(2, ["scan", "--json"], deps);
+  expect(stderr).toContain("stored API key");
+  expect(stderr).not.toContain("stored ChatGPT credentials");
 });
 
 test.each(["resume", "rerun"])(

@@ -10,6 +10,7 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { rejecting, throwing } from "./support/errors.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest, captureCli } from "./support/cli-run.js";
 
 function importDependencies(result = fakeResult(["high", "high"])) {
@@ -151,24 +152,22 @@ describe("scan import", () => {
     "imports --%s while --format json controls output",
     async (format) => {
       const { deps, calls, result } = importDependencies();
-      const { stdout, stderr, runCli } = createCliTest(main);
 
-      expect(
-        await runCli(
-          [
-            "scan",
-            "import",
-            `--${format}`,
-            `inputs/findings.${format}`,
-            "--output-dir",
-            "saved scan",
-            "--archive-existing",
-            "--format",
-            "json",
-          ],
-          deps,
-        ),
-      ).toBe(0);
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        [
+          "scan",
+          "import",
+          `--${format}`,
+          `inputs/findings.${format}`,
+          "--output-dir",
+          "saved scan",
+          "--archive-existing",
+          "--format",
+          "json",
+        ],
+        deps,
+      );
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({
         sourcePath: resolve("workspace", `inputs/findings.${format}`),
@@ -178,11 +177,11 @@ describe("scan import", () => {
         dryRun: false,
         signal: expect.any(AbortSignal),
       });
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(JSON.parse(stdout)).toMatchObject({
         manifest: result.manifest,
         findings: result.findings,
       });
-      expect(stderr.text()).toContain("Imported 2 findings as scan scan.");
+      expect(stderr).toContain("Imported 2 findings as scan scan.");
     },
   );
 
@@ -197,12 +196,13 @@ describe("scan import", () => {
     "selects the input format for %j and emits JSON",
     async (args, format) => {
       const { deps, calls } = importDependencies();
-      const { stdout, runCli } = createCliTest(main);
-      expect(
-        await runCli(["scan", "import", ...args, "--dry-run", "--json"], deps),
-      ).toBe(0);
+      const { stdout } = await expectCliExit(
+        0,
+        ["scan", "import", ...args, "--dry-run", "--json"],
+        deps,
+      );
       expect(calls[0]?.format).toBe(format);
-      expect(JSON.parse(stdout.text())).toMatchObject({ dryRun: true, format });
+      expect(JSON.parse(stdout)).toMatchObject({ dryRun: true, format });
     },
   );
 
@@ -223,65 +223,63 @@ describe("scan import", () => {
     "keeps JSON output before the import verb with $input",
     async ({ input, file, prefix = [] }) => {
       const { deps, calls } = importDependencies();
-      const { stdout, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["scan", ...prefix, "--json", "import", "--dry-run", ...input],
-          deps,
-        ),
-      ).toBe(0);
+      const { stdout } = await expectCliExit(
+        0,
+        ["scan", ...prefix, "--json", "import", "--dry-run", ...input],
+        deps,
+      );
       expect(calls[0]).toMatchObject({
         sourcePath: resolve("workspace", file),
         format: "json",
       });
-      expect(JSON.parse(stdout.text())).toMatchObject({ dryRun: true });
+      expect(JSON.parse(stdout)).toMatchObject({ dryRun: true });
     },
   );
 
   test("negated scan output options preserve import file validation", async () => {
     const { deps } = importDependencies();
-    const { stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(["scan", "--no-json", "import", "--dry-run"], deps),
-    ).toBe(2);
-    expect(stderr.text()).toContain("file");
+    const { stderr } = await expectCliExit(
+      2,
+      ["scan", "--no-json", "import", "--dry-run"],
+      deps,
+    );
+    expect(stderr).toContain("file");
   });
 
   test("accepts equals input syntax and validates without saving", async () => {
     const { deps, calls } = importDependencies();
-    const { stdout, stderr, runCli } = createCliTest(main);
 
-    expect(
-      await runCli(
-        [
-          "scan",
-          "import",
-          "--json=inputs/findings with spaces.json",
-          "--dry-run",
-          "--format=json",
-        ],
-        deps,
-      ),
-    ).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      [
+        "scan",
+        "import",
+        "--json=inputs/findings with spaces.json",
+        "--dry-run",
+        "--format=json",
+      ],
+      deps,
+    );
     expect(calls[0]).toMatchObject({ dryRun: true, format: "json" });
-    expect(JSON.parse(stdout.text())).toEqual({
+    expect(JSON.parse(stdout)).toEqual({
       dryRun: true,
       inputPath: resolve("workspace", "inputs/findings with spaces.json"),
       format: "json",
       findingCount: 2,
     });
-    expect(stderr.text()).toBe("");
+    expect(stderr).toBe("");
   });
 
   test("uses a concise singular summary for one imported finding", async () => {
     const { deps } = importDependencies(fakeResult(["high"]));
-    const { stdout, stderr, runCli } = createCliTest(main);
 
-    expect(
-      await runCli(["scan", "import", "--json", "findings.json"], deps),
-    ).toBe(0);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Imported 1 finding as scan scan.");
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["scan", "import", "--json", "findings.json"],
+      deps,
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Imported 1 finding as scan scan.");
   });
 
   test.each([
@@ -309,24 +307,31 @@ describe("scan import", () => {
     ],
   ])("rejects invalid import arguments %j", async (args, message) => {
     const { deps, calls } = importDependencies();
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run(["scan", "import", ...args], deps)).toBe(2);
+    const { stderr } = await expectCliExit(
+      2,
+      ["scan", "import", ...args],
+      deps,
+    );
     expect(calls).toHaveLength(0);
-    expect(stderr.text()).toContain(message);
+    expect(stderr).toContain(message);
   });
 
   test("exposes a positional file, an input format, and a separate JSON output option", async () => {
     const { deps, calls } = importDependencies();
-    const help = captureCli(main, "stdout");
-    expect(await help.run(["scan", "import", "--help"], deps)).toBe(0);
-    expect(help.text()).toContain("FILE [options]");
-    expect(help.text()).toContain("--input-format");
-    expect(help.text()).toContain("--format json");
-    const schema = captureCli(main, "stdout");
-    expect(
-      await schema.run(["scan", "import", "--schema", "--json"], deps),
-    ).toBe(0);
-    expect(JSON.parse(schema.text())).toMatchObject({
+    const { stdout: help } = await expectCliExit(
+      0,
+      ["scan", "import", "--help"],
+      deps,
+    );
+    expect(help).toContain("FILE [options]");
+    expect(help).toContain("--input-format");
+    expect(help).toContain("--format json");
+    const { stdout: schema } = await expectCliExit(
+      0,
+      ["scan", "import", "--schema", "--json"],
+      deps,
+    );
+    expect(JSON.parse(schema)).toMatchObject({
       args: { required: ["file"] },
       options: { properties: { inputFormat: { enum: ["csv", "json"] } } },
     });
@@ -340,15 +345,13 @@ describe("scan import", () => {
   ])(
     "ordinary scan retains repository arguments and the JSON output shortcut (%s, %s)",
     async (first, second) => {
-      const { stdout, runCli } = createCliTest(main);
-
       const onRun = mock();
       const deps = dependencies({
         onRun,
       });
-      expect(await runCli(["scan", first, second], deps)).toBe(0);
+      const { stdout } = await expectCliExit(0, ["scan", first, second], deps);
       expect(onRun).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(JSON.parse(stdout)).toMatchObject({
         manifest: { scan: { id: "scan" } },
       });
     },
@@ -356,15 +359,13 @@ describe("scan import", () => {
 
   test("preserves the global JSON shortcut before the scan command", async () => {
     const { deps, calls } = importDependencies();
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        ["--json", "scan", "import", "--csv", "findings.csv"],
-        deps,
-      ),
-    ).toBe(0);
+    const { stdout } = await expectCliExit(
+      0,
+      ["--json", "scan", "import", "--csv", "findings.csv"],
+      deps,
+    );
     expect(calls[0]?.format).toBe("csv");
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    expect(JSON.parse(stdout)).toMatchObject({
       manifest: { scan: { id: "scan" } },
     });
   });
@@ -405,16 +406,17 @@ describe("scan import", () => {
           },
         };
       };
-      const stdout = captureCli(main, "stdout");
-      expect(
-        await stdout.run(["scans", "rerun", selector, "--json"], deps),
-      ).toBe(0);
+      const { stdout } = await expectCliExit(
+        0,
+        ["scans", "rerun", selector, "--json"],
+        deps,
+      );
       expect(calls[0]).toMatchObject({
         sourcePath: resolve("retained", "source.csv"),
         format: "csv",
         parentScanId: scanId,
       });
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(JSON.parse(stdout)).toMatchObject({
         manifest: { scan: { id: "scan" } },
       });
     },
@@ -432,14 +434,12 @@ describe("scan import", () => {
           },
         },
       });
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          ["scans", "rerun", "previous-scan", option, "workflow.md"],
-          deps,
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain(
+      const { stderr } = await expectCliExit(
+        2,
+        ["scans", "rerun", "previous-scan", option, "workflow.md"],
+        deps,
+      );
+      expect(stderr).toContain(
         `${option} is not supported when rerunning an imported scan`,
       );
       expect(calls).toHaveLength(0);
@@ -450,11 +450,12 @@ describe("scan import", () => {
     const signals = new FakeSignals();
     const deps = dependencies({ signals });
     deps.importScan = rejecting("Input JSON is not a findings document.");
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(["scan", "import", "--json", "findings.json"], deps),
-    ).toBe(2);
-    expect(stderr.text()).toBe(
+    const { stderr } = await expectCliExit(
+      2,
+      ["scan", "import", "--json", "findings.json"],
+      deps,
+    );
+    expect(stderr).toBe(
       "codex-security: Input JSON is not a findings document.\n",
     );
     expect(signals.listeners.get("SIGINT")?.size).toBe(0);

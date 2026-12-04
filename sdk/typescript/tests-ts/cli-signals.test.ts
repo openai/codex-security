@@ -10,6 +10,7 @@ import {
   fakeSecurity,
 } from "./cli-fixtures.js";
 import { throwing } from "./support/errors.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest, runCapturedCli } from "./support/cli-run.js";
 
 describe("CLI signals", () => {
@@ -40,8 +41,6 @@ describe("CLI signals", () => {
   });
 
   test("cancels runtime preparation when a signal arrives", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const signals = new FakeSignals();
     const deps = dependencies({ signals });
     deps.createSecurity = () =>
@@ -51,14 +50,13 @@ describe("CLI signals", () => {
         expect(signal?.aborted).toBe(true);
         throw new DOMException("aborted", "AbortError");
       });
-    expect(await runCli(["scan", "."], deps)).toBe(130);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Scan canceled by Ctrl-C.");
-    expect(stderr.text()).not.toMatch(/output directory|partial output/i);
+    const { stdout, stderr } = await expectCliExit(130, ["scan", "."], deps);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Scan canceled by Ctrl-C.");
+    expect(stderr).not.toMatch(/output directory|partial output/i);
   });
 
   test("uses the SDK output directory when archive registration is interrupted", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const scanDir = "/tmp/pending-registration";
     const signals = new FakeSignals();
     const deps = dependencies({ signals });
@@ -67,21 +65,20 @@ describe("CLI signals", () => {
         signals.emit("SIGINT");
         throw new ScanInterruptedError("Scan interrupted", scanDir);
       });
-    expect(
-      await runCli(
-        [
-          "scan",
-          ".",
-          "--archive-existing",
-          "--output-dir",
-          "pending-registration",
-        ],
-        deps,
-      ),
-    ).toBe(130);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain(`Output directory: ${scanDir}`);
-    expect(stderr.text()).not.toContain("scans show");
+    const { stdout, stderr } = await expectCliExit(
+      130,
+      [
+        "scan",
+        ".",
+        "--archive-existing",
+        "--output-dir",
+        "pending-registration",
+      ],
+      deps,
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toContain(`Output directory: ${scanDir}`);
+    expect(stderr).not.toContain("scans show");
   });
 
   test.each([
@@ -130,19 +127,17 @@ describe("CLI signals", () => {
   );
 
   test("preserves signals received during client cleanup", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const signals = new FakeSignals();
-    const exit = await runCli(
+    const { stdout, stderr } = await expectCliExit(
+      143,
       ["scan", "."],
       dependencies({
         signals,
         onClose: () => signals.emit("SIGTERM"),
       }),
     );
-    expect(exit).toBe(143);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Scan terminated by SIGTERM.");
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Scan terminated by SIGTERM.");
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });
 

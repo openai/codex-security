@@ -9,6 +9,7 @@ import {
   fakePreflight,
   fakeResult,
 } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest, captureCli } from "./support/cli-run.js";
 
 const commands = [
@@ -73,13 +74,14 @@ for (const flags of [["--json"], ["--format", "jsonl", "--full-output"]]) {
     test.each(commands)(
       "formats %s execution failures consistently",
       async (_name, command) => {
-        const { stdout, stderr, runCli } = createCliTest(main);
         const message = `network failure ECONNRESET ${SYNTHETIC_CREDENTIALS}`;
-        expect(await runCli([...command, ...flags], failingScan(message))).toBe(
+        const { stdout, stderr } = await expectCliExit(
           2,
+          [...command, ...flags],
+          failingScan(message),
         );
-        expectFailure(stdout.text(), fullOutput, "SCAN_FAILED", message);
-        expect(stderr.text()).toContain(`${message}\n`);
+        expectFailure(stdout, fullOutput, "SCAN_FAILED", message);
+        expect(stderr).toContain(`${message}\n`);
       },
     );
 
@@ -87,39 +89,37 @@ for (const flags of [["--json"], ["--format", "jsonl", "--full-output"]]) {
       ["rerun", "SCAN_REPLAY_UNAVAILABLE"],
       ["resume", "SCAN_RESUME_UNAVAILABLE"],
     ])("preserves %s preparation failure codes", async (command, code) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const message = "This scan does not have a saved launch recipe.";
       const deps = scanDependencies();
       deps.runWorkbench = async () => ({
         scanId: "saved-scan",
         scanDir: "/tmp/saved-scan",
       });
-      expect(
-        await runCli(["scans", command, "saved-scan", ...flags], deps),
-      ).toBe(2);
-      expectFailure(stdout.text(), fullOutput, code, message);
-      expect(stderr.text()).toBe(`codex-security: ${message}\n`);
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        ["scans", command, "saved-scan", ...flags],
+        deps,
+      );
+      expectFailure(stdout, fullOutput, code, message);
+      expect(stderr).toBe(`codex-security: ${message}\n`);
     });
 
     test("reports unavailable latest scans with the replay failure code", async () => {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const deps = scanDependencies();
       deps.runWorkbench = async () => ({ scans: [] });
-      expect(await runCli(["scans", "rerun", ...flags], deps)).toBe(2);
-      const message = "No completed scans found for the current repository.";
-      expectFailure(
-        stdout.text(),
-        fullOutput,
-        "SCAN_REPLAY_UNAVAILABLE",
-        message,
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        ["scans", "rerun", ...flags],
+        deps,
       );
-      expect(stderr.text()).toBe(`codex-security: ${message}\n`);
+      const message = "No completed scans found for the current repository.";
+      expectFailure(stdout, fullOutput, "SCAN_REPLAY_UNAVAILABLE", message);
+      expect(stderr).toBe(`codex-security: ${message}\n`);
     });
 
     test.each(["csv", "json"])(
       "formats rerun failures independently of the %s import format",
       async (format) => {
-        const { stdout, stderr, runCli } = createCliTest(main);
         const message = "The saved import source is unavailable.";
         const deps = scanDependencies();
         deps.runWorkbench = async () => ({
@@ -130,11 +130,13 @@ for (const flags of [["--json"], ["--format", "jsonl", "--full-output"]]) {
         deps.importScan = async () => {
           throw new CodexSecurityError(message);
         };
-        expect(
-          await runCli(["scans", "rerun", "saved-scan", ...flags], deps),
-        ).toBe(2);
-        expectFailure(stdout.text(), fullOutput, "SCAN_IMPORT_FAILED", message);
-        expect(stderr.text()).toBe(`codex-security: ${message}\n`);
+        const { stdout, stderr } = await expectCliExit(
+          2,
+          ["scans", "rerun", "saved-scan", ...flags],
+          deps,
+        );
+        expectFailure(stdout, fullOutput, "SCAN_IMPORT_FAILED", message);
+        expect(stderr).toBe(`codex-security: ${message}\n`);
       },
     );
   });
@@ -143,11 +145,12 @@ for (const flags of [["--json"], ["--format", "jsonl", "--full-output"]]) {
 test.each(commands)(
   "preserves successful %s JSON output",
   async (_name, command) => {
-    const stdout = captureCli(main, "stdout");
-    expect(await stdout.run([...command, "--json"], scanDependencies())).toBe(
+    const { stdout } = await expectCliExit(
       0,
+      [...command, "--json"],
+      scanDependencies(),
     );
-    expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
+    expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
   },
 );
 
@@ -155,13 +158,14 @@ test.each(commands)(
   "keeps non-JSON %s failures on stderr",
   async (_name, command) => {
     for (const flags of [[], ["--full-output"], ["--format", "yaml"]]) {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const message = "The scan could not save its results.";
-      expect(await runCli([...command, ...flags], failingScan(message))).toBe(
+      const { stdout, stderr } = await expectCliExit(
         2,
+        [...command, ...flags],
+        failingScan(message),
       );
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(`${message}\n`);
+      expect(stdout).toBe("");
+      expect(stderr).toContain(`${message}\n`);
     }
   },
 );
@@ -203,18 +207,21 @@ test.each(commands)(
 
 test("retains diagnostics when the latest-scan working directory is unavailable", async () => {
   for (const flags of [[], ["--json"], ["--json", "--full-output"]]) {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const deps = scanDependencies();
     const message = "The working directory is unavailable.";
     deps.currentDirectory = () => {
       throw new Error(message);
     };
-    expect(await runCli(["scans", "rerun", ...flags], deps)).toBe(2);
-    expect(stderr.text()).toBe(`codex-security: ${message}\n`);
-    if (flags.length === 0) expect(stdout.text()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["scans", "rerun", ...flags],
+      deps,
+    );
+    expect(stderr).toBe(`codex-security: ${message}\n`);
+    if (flags.length === 0) expect(stdout).toBe("");
     else
       expectFailure(
-        stdout.text(),
+        stdout,
         flags.includes("--full-output"),
         "SCAN_REPLAY_UNAVAILABLE",
         message,
@@ -235,11 +242,12 @@ test.each([
 ])(
   "documents failure codes in the %j output schema",
   async (command, codes) => {
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run([...command, "--schema", "--json"], dependencies()),
-    ).toBe(0);
-    const schema = JSON.parse(stdout.text());
+    const { stdout } = await expectCliExit(
+      0,
+      [...command, "--schema", "--json"],
+      dependencies(),
+    );
+    const schema = JSON.parse(stdout);
     const failure = schema.output.anyOf.find(
       (variant: { properties?: { status?: { const?: string } } }) =>
         variant.properties?.status?.const === "failed",
@@ -263,30 +271,26 @@ test.each(commands.slice(1))(
         ["--token-limit", "4"],
         ["--token-offset=4", "--token-limit=4"],
       ]) {
-        const reference = captureCli(main, "stdout");
-        expect(
-          await reference.run(
-            [...command, ...formatArgs, ...tokens],
-            failingScan(message),
-          ),
-        ).toBe(2);
+        const { stdout: reference } = await expectCliExit(
+          2,
+          [...command, ...formatArgs, ...tokens],
+          failingScan(message),
+        );
         for (const filter of [
           ["--filter-output", "manifest,findings"],
           ["--filter-output=manifest,findings"],
           ["--filter-output", "findings"],
           ["--filter-output=manifest"],
         ]) {
-          const { stdout, stderr, runCli } = createCliTest(main);
           let runs = 0;
-          expect(
-            await runCli(
-              [...command, ...formatArgs, ...filter, ...tokens],
-              failingScan(message, () => runs++),
-            ),
-          ).toBe(2);
+          const { stdout, stderr } = await expectCliExit(
+            2,
+            [...command, ...formatArgs, ...filter, ...tokens],
+            failingScan(message, () => runs++),
+          );
           expect(runs).toBe(1);
-          expect(stdout.text()).toBe(reference.text());
-          expect(stderr.text()).toContain(message);
+          expect(stdout).toBe(reference);
+          expect(stderr).toContain(message);
         }
       }
     }
@@ -296,27 +300,25 @@ test.each(commands.slice(1))(
 test.each(["rerun", "resume"])(
   "preserves filtered %s preparation failures",
   async (command) => {
-    const stdout = captureCli(main, "stdout");
     const deps = scanDependencies();
     deps.runWorkbench = async () => ({
       scanId: "saved-scan",
       scanDir: "/tmp/saved-scan",
     });
-    expect(
-      await stdout.run(
-        [
-          "scans",
-          command,
-          "saved-scan",
-          "--json",
-          "--filter-output",
-          "manifest,findings",
-        ],
-        deps,
-      ),
-    ).toBe(2);
+    const { stdout } = await expectCliExit(
+      2,
+      [
+        "scans",
+        command,
+        "saved-scan",
+        "--json",
+        "--filter-output",
+        "manifest,findings",
+      ],
+      deps,
+    );
     expectFailure(
-      stdout.text(),
+      stdout,
       false,
       command === "rerun"
         ? "SCAN_REPLAY_UNAVAILABLE"
@@ -329,33 +331,29 @@ test.each(["rerun", "resume"])(
 test.each(commands.slice(1))(
   "preserves success filtering and full error envelopes for %s",
   async (_name, command) => {
-    const success = captureCli(main, "stdout");
-    expect(
-      await success.run(
-        [...command, "--json", "--filter-output", "manifest,findings"],
-        scanDependencies(),
-      ),
-    ).toBe(0);
+    const { stdout: success } = await expectCliExit(
+      0,
+      [...command, "--json", "--filter-output", "manifest,findings"],
+      scanDependencies(),
+    );
     const original = fakeResult().toJSON();
-    expect(JSON.parse(success.text())).toEqual({
+    expect(JSON.parse(success)).toEqual({
       manifest: original["manifest"],
       findings: original["findings"],
     });
-    const failure = captureCli(main, "stdout");
     const message = "Synthetic full envelope failure.";
-    expect(
-      await failure.run(
-        [
-          ...command,
-          "--json",
-          "--full-output",
-          "--filter-output",
-          "manifest,findings",
-        ],
-        failingScan(message),
-      ),
-    ).toBe(2);
-    expectFailure(failure.text(), true, "SCAN_FAILED", message);
+    const { stdout: failure } = await expectCliExit(
+      2,
+      [
+        ...command,
+        "--json",
+        "--full-output",
+        "--filter-output",
+        "manifest,findings",
+      ],
+      failingScan(message),
+    );
+    expectFailure(failure, true, "SCAN_FAILED", message);
   },
 );
 
@@ -382,10 +380,7 @@ for (const command of ["rerun", "resume"]) {
           observed = options.ownerSuggestions;
         },
       });
-      const { runCli } = createCliTest(main);
-      expect(
-        await runCli(["scans", command, "saved-scan", "--json"], deps),
-      ).toBe(0);
+      await expectCliExit(0, ["scans", command, "saved-scan", "--json"], deps);
       expect(called).toBe(true);
       expect(observed).toBe(ownerSuggestions);
     },
@@ -435,15 +430,13 @@ test.each([
   "returns a JSON error envelope for invalid scan arguments %j",
   async ({ args }) => {
     for (const flags of [["--format=jsonl"], ["--json"]]) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["scan", ".", "--dry-run", "--full-output", ...flags, ...args],
-          dependencies(),
-        ),
-      ).toBe(2);
-      const result = JSON.parse(stdout.text());
-      expect(stderr.text()).toContain(result.error.message.split("\n")[0]);
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        ["scan", ".", "--dry-run", "--full-output", ...flags, ...args],
+        dependencies(),
+      );
+      const result = JSON.parse(stdout);
+      expect(stderr).toContain(result.error.message.split("\n")[0]);
       expect(result).toMatchObject({
         ok: false,
         error: { code: expect.any(String), message: expect.any(String) },

@@ -8,7 +8,8 @@ import {
   temporaryDirectory,
 } from "./support/temporary-directories.js";
 import { capture, dependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+
 import { importedAdvisory } from "./support/github-import-fixtures.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
@@ -20,47 +21,44 @@ test.each(
   }),
 )("%s commands are discoverable by default", async (group, commands) => {
   const deps = dependencies();
-  const help = createCliTest(main);
-  expect(await help.runCli([group, "--help"], deps)).toBe(0);
-  const helpText = help.stdout.text();
+  const help = await expectCliExit(0, [group, "--help"], deps);
+  const helpText = help.stdout;
   for (const command of commands) {
     expect(helpText).toMatch(new RegExp(`^\\s+${command}\\s`, "m"));
 
-    const schema = createCliTest(main);
-    expect(
-      await schema.runCli([group, command, "--schema", "--json"], deps),
-    ).toBe(0);
-    expect(JSON.parse(schema.stdout.text()).output).toBeDefined();
+    const schema = await expectCliExit(
+      0,
+      [group, command, "--schema", "--json"],
+      deps,
+    );
+    expect(JSON.parse(schema.stdout).output).toBeDefined();
   }
 });
 
 test("a legacy disabled setting still allows reading imported findings", async () => {
-  const cli = createCliTest(main);
   const readLocalExternalFindings = mock(
     async ({ repository }: { repository: string }) => ({
       repository,
       findings: [],
     }),
   );
-  const code = await cli.runCli(["findings", "imported", ".", "--json"], {
+  const cli = await expectCliExit(0, ["findings", "imported", ".", "--json"], {
     ...dependencies({
       environment: { CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS: "0" },
     }),
     readLocalExternalFindings,
   });
-  expect(code).toBe(0);
   expect(readLocalExternalFindings).toHaveBeenCalledTimes(1);
-  expect(JSON.parse(cli.stdout.text()).findings).toEqual([]);
+  expect(JSON.parse(cli.stdout).findings).toEqual([]);
 });
 
 test("Semgrep import advertises its saved report format and native finding JSON strings", async () => {
-  const cli = createCliTest(main);
-  const code = await cli.runCli(
+  const cli = await expectCliExit(
+    0,
     ["import", "semgrep", "--schema", "--json"],
     dependencies(),
   );
-  expect(code).toBe(0);
-  expect(JSON.parse(cli.stdout.text()).output).toMatchObject({
+  expect(JSON.parse(cli.stdout).output).toMatchObject({
     properties: {
       format: { const: "semgrep-platform-findings/v2" },
       project: { properties: { id: { type: "string" } } },
@@ -82,13 +80,10 @@ test("publish validation names the missing CLI options and preserves machine err
     "--dry-run",
   ];
   for (const flags of [[], ["--json"], ["--format=jsonl", "--full-output"]]) {
-    const cli = createCliTest(main);
-    expect(await cli.runCli([...args, ...flags], dependencies())).toBe(2);
-    expect(cli.stderr.text()).toContain(
-      "Missing required option --source-key.",
-    );
+    const cli = await expectCliExit(2, [...args, ...flags], dependencies());
+    expect(cli.stderr).toContain("Missing required option --source-key.");
     if (flags.length === 0) continue;
-    const parsed = JSON.parse(cli.stdout.text());
+    const parsed = JSON.parse(cli.stdout);
     const error = flags.includes("--full-output") ? parsed.error : parsed;
     expect(error.code).toBe("VALIDATION_ERROR");
     expect(error.message).toContain("Missing required option --to.");
@@ -132,18 +127,16 @@ test("rejects unsupported Sonar full-output formats before collecting findings",
   const collectSonarIssues = mock(async (): Promise<never> => {
     throw new Error("Unexpected collection");
   });
-  const cli = createCliTest(main);
   const deps = {
     ...dependencies(),
     collectSonarIssues,
   };
-  expect(
-    await cli.runCli(
-      ["import", "sonar", "--yes", "--full-output", "--format", "yaml"],
-      deps,
-    ),
-  ).toBe(2);
-  expect(cli.stdout.text()).toContain("INVALID_ARGUMENTS");
+  const cli = await expectCliExit(
+    2,
+    ["import", "sonar", "--yes", "--full-output", "--format", "yaml"],
+    deps,
+  );
+  expect(cli.stdout).toContain("INVALID_ARGUMENTS");
   expect(collectSonarIssues).not.toHaveBeenCalled();
 });
 
@@ -172,23 +165,21 @@ test(installedSkills, async () => {
       importGitHubAdvisories: async () => advisories,
     });
     const args = ["import", "github-advisories", "example/project", "--json"];
-    const full = createCliTest(main);
-    expect(await full.runCli([...args, "--full-output"], deps)).toBe(0);
-    expect(JSON.parse(full.stdout.text())).toMatchObject({
+    const full = await expectCliExit(0, [...args, "--full-output"], deps);
+    expect(JSON.parse(full.stdout)).toMatchObject({
       data: advisories,
       meta: { cta: { description: "Skills are out of date:" } },
     });
-    const plain = createCliTest(main);
-    expect(await plain.runCli(args, deps)).toBe(0);
-    expect(JSON.parse(plain.stdout.text())).toEqual(advisories);
-    const yaml = createCliTest(main);
-    expect(await yaml.runCli([...args, "--format=yaml"], deps)).toBe(0);
-    expect(Bun.YAML.parse(yaml.stdout.text())).toEqual(advisories);
-    const scan = createCliTest(main);
-    expect(await scan.runCli(["scan", ".", "--dry-run", "--json"], deps)).toBe(
+    const plain = await expectCliExit(0, args, deps);
+    expect(JSON.parse(plain.stdout)).toEqual(advisories);
+    const yaml = await expectCliExit(0, [...args, "--format=yaml"], deps);
+    expect(Bun.YAML.parse(yaml.stdout)).toEqual(advisories);
+    const scan = await expectCliExit(
       0,
+      ["scan", ".", "--dry-run", "--json"],
+      deps,
     );
-    const preflight = JSON.parse(scan.stdout.text());
+    const preflight = JSON.parse(scan.stdout);
     expect(preflight.dryRun).toBe(true);
     expect(preflight).not.toHaveProperty("cta");
   } finally {

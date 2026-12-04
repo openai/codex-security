@@ -18,7 +18,8 @@ import {
   fakeResult,
 } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest } from "./support/cli-run.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures("verify-fix-");
@@ -61,50 +62,47 @@ const linearClient = () =>
 
 describe("read-only finding verification", () => {
   test("verifies imported Linear issues in a read-only sandbox without exposing credentials", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     let prompt = "";
     let environment: NodeJS.ProcessEnv | undefined;
 
-    expect(
-      await runCli(
-        ["verify-fix", "--linear-issue", "SEC-123", "--json"],
-        dependencies({
-          environment: {
-            CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
-            LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_SECRET",
-            OPENAI_API_KEY: "sk-proj-SYNTHETIC_MODEL_KEY",
-          },
-          linearClient,
-          onCodex: (args, output, processEnvironment, input) => {
-            expect(requestMetadata(args)).toMatchObject({
-              codex_security_command: "verify-fix",
-              codex_security_package_version: VERSION,
-            });
-            expect(args[0]).toBe("app-server");
-            expect(input).toBeUndefined();
-            expect(args).toContain('approval_policy="on-request"');
-            expect(args).toContain('approvals_reviewer="auto_review"');
-            expect(args).not.toContain('approval_policy="never"');
-            expect(output?.command).toBe("verify-fix");
-            expect(output?.appServer?.sandbox).toBe("read-only");
-            prompt = output!.appServer!.prompt;
-            environment = processEnvironment;
-            output?.stdout.write(
-              verdicts({
-                id: "SEC-123",
-                status: "fixed",
-                evidence:
-                  "The authorization check rejects the original request and the legitimate request succeeds.",
-              }),
-            );
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["verify-fix", "--linear-issue", "SEC-123", "--json"],
+      dependencies({
+        environment: {
+          CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
+          LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_SECRET",
+          OPENAI_API_KEY: "sk-proj-SYNTHETIC_MODEL_KEY",
+        },
+        linearClient,
+        onCodex: (args, output, processEnvironment, input) => {
+          expect(requestMetadata(args)).toMatchObject({
+            codex_security_command: "verify-fix",
+            codex_security_package_version: VERSION,
+          });
+          expect(args[0]).toBe("app-server");
+          expect(input).toBeUndefined();
+          expect(args).toContain('approval_policy="on-request"');
+          expect(args).toContain('approvals_reviewer="auto_review"');
+          expect(args).not.toContain('approval_policy="never"');
+          expect(output?.command).toBe("verify-fix");
+          expect(output?.appServer?.sandbox).toBe("read-only");
+          prompt = output!.appServer!.prompt;
+          environment = processEnvironment;
+          output?.stdout.write(
+            verdicts({
+              id: "SEC-123",
+              status: "fixed",
+              evidence:
+                "The authorization check rejects the original request and the legitimate request succeeds.",
+            }),
+          );
+          return 0;
+        },
+      }),
+    );
 
-    expect(JSON.parse(stdout.text())).toEqual({
+    expect(JSON.parse(stdout)).toEqual({
       repository: "/current/repository",
       results: [
         {
@@ -115,7 +113,7 @@ describe("read-only finding verification", () => {
         },
       ],
     });
-    expect(stderr.text()).not.toContain("lin_api_SYNTHETIC_SECRET");
+    expect(stderr).not.toContain("lin_api_SYNTHETIC_SECRET");
     expect(prompt).toContain("standalone verification-only mode");
     expect(prompt).toContain("$codex-security:verify-fix");
     expect(prompt).toContain("Additional verification evidence for SEC-123");
@@ -141,50 +139,94 @@ describe("read-only finding verification", () => {
   });
 
   test("shows live agent progress in the verification dashboard while keeping JSON clean", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["verify-fix", "A previously reported authorization bypass", "--json"],
+      dependencies({
+        onCodex: (_args, output) => {
+          const emit = output?.appServer?.onEvent;
+          emit?.({
+            method: "item/started",
+            params: {
+              item: {
+                id: "command-1",
+                type: "commandExecution",
+                command: "rg authorization src/guard.ts",
+              },
+            },
+          });
+          emit?.({
+            method: "item/reasoning/summaryTextDelta",
+            params: {
+              itemId: "reasoning-1",
+              delta: "Checking the original authorization guard.",
+            },
+          });
+          emit?.({
+            method: "item/started",
+            params: {
+              item: {
+                id: "tool-1",
+                type: "mcpToolCall",
+                tool: "read_file",
+                arguments: { path: "src/guard.ts" },
+              },
+            },
+          });
+          emit?.({
+            method: "item/completed",
+            params: {
+              item: {
+                id: "commentary-1",
+                type: "agentMessage",
+                phase: "commentary",
+                text: "The bypass now reaches the shared guard.",
+              },
+            },
+          });
+          output?.stdout.write(
+            verdicts({
+              id: "finding-1",
+              status: "fixed",
+              evidence: "The original authorization bypass is rejected.",
+            }),
+          );
+          return 0;
+        },
+      }),
+      { stderr: true },
+    );
 
-    expect(
-      await runCli(
+    const activity = stripVTControlCharacters(stderr);
+    expect(activity).toContain("VERIFY-FIX");
+    expect(activity).toContain("rg authorization src/guard.ts");
+    expect(activity).toContain("Checking the original authorization guard.");
+    expect(activity).toContain("read_file");
+    expect(activity).toContain("The bypass now reaches the shared guard.");
+    expect(activity).not.toContain("FILES");
+    expect(stderr).toContain("\u001B[?1049h\u001B[?25l");
+    expect(stderr).toContain("\u001B[?25h\u001B[?1049l");
+    expect(JSON.parse(stdout)).toMatchObject({
+      results: [{ id: "finding-1", status: "fixed" }],
+    });
+    expect(stdout).not.toContain("\u001B");
+  });
+
+  test("uses plain verification progress in CI and dumb terminals", async () => {
+    for (const environment of [{ CI: "1" }, { TERM: "dumb" }]) {
+      const { stdout, stderr } = await expectCliExit(
+        0,
         ["verify-fix", "A previously reported authorization bypass", "--json"],
         dependencies({
+          environment,
           onCodex: (_args, output) => {
-            const emit = output?.appServer?.onEvent;
-            emit?.({
-              method: "item/started",
-              params: {
-                item: {
-                  id: "command-1",
-                  type: "commandExecution",
-                  command: "rg authorization src/guard.ts",
-                },
-              },
-            });
-            emit?.({
-              method: "item/reasoning/summaryTextDelta",
-              params: {
-                itemId: "reasoning-1",
-                delta: "Checking the original authorization guard.",
-              },
-            });
-            emit?.({
-              method: "item/started",
-              params: {
-                item: {
-                  id: "tool-1",
-                  type: "mcpToolCall",
-                  tool: "read_file",
-                  arguments: { path: "src/guard.ts" },
-                },
-              },
-            });
-            emit?.({
+            output?.appServer?.onEvent?.({
               method: "item/completed",
               params: {
                 item: {
-                  id: "commentary-1",
-                  type: "agentMessage",
-                  phase: "commentary",
-                  text: "The bypass now reaches the shared guard.",
+                  id: "reasoning-1",
+                  type: "reasoning",
+                  summary: ["Checking the original authorization guard."],
                 },
               },
             });
@@ -198,120 +240,66 @@ describe("read-only finding verification", () => {
             return 0;
           },
         }),
-      ),
-    ).toBe(0);
+        { stderr: true },
+      );
 
-    const activity = stripVTControlCharacters(stderr.text());
-    expect(activity).toContain("VERIFY-FIX");
-    expect(activity).toContain("rg authorization src/guard.ts");
-    expect(activity).toContain("Checking the original authorization guard.");
-    expect(activity).toContain("read_file");
-    expect(activity).toContain("The bypass now reaches the shared guard.");
-    expect(activity).not.toContain("FILES");
-    expect(stderr.text()).toContain("\u001B[?1049h\u001B[?25l");
-    expect(stderr.text()).toContain("\u001B[?25h\u001B[?1049l");
-    expect(JSON.parse(stdout.text())).toMatchObject({
-      results: [{ id: "finding-1", status: "fixed" }],
-    });
-    expect(stdout.text()).not.toContain("\u001B");
-  });
-
-  test("uses plain verification progress in CI and dumb terminals", async () => {
-    for (const environment of [{ CI: "1" }, { TERM: "dumb" }]) {
-      const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
-
-      expect(
-        await runCli(
-          [
-            "verify-fix",
-            "A previously reported authorization bypass",
-            "--json",
-          ],
-          dependencies({
-            environment,
-            onCodex: (_args, output) => {
-              output?.appServer?.onEvent?.({
-                method: "item/completed",
-                params: {
-                  item: {
-                    id: "reasoning-1",
-                    type: "reasoning",
-                    summary: ["Checking the original authorization guard."],
-                  },
-                },
-              });
-              output?.stdout.write(
-                verdicts({
-                  id: "finding-1",
-                  status: "fixed",
-                  evidence: "The original authorization bypass is rejected.",
-                }),
-              );
-              return 0;
-            },
-          }),
-        ),
-      ).toBe(0);
-
-      expect(stderr.text()).toContain("Verifying");
-      expect(stderr.text()).toContain(
+      expect(stderr).toContain("Verifying");
+      expect(stderr).toContain(
         "Codex: Checking the original authorization guard.",
       );
-      expect(stderr.text()).not.toContain("\u001B");
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(stderr).not.toContain("\u001B");
+      expect(JSON.parse(stdout)).toMatchObject({
         results: [{ id: "finding-1", status: "fixed" }],
       });
     }
   });
 
   test("verifies repeated Linear issues together in one agent invocation", async () => {
-    const stdout = captureCli(main, "stdout");
     let agentCalls = 0;
     let prompt = "";
 
-    expect(
-      await stdout.run(
-        [
-          "verify-fix",
-          "--linear-issue",
-          "SEC-123",
-          "--linear-issue",
-          "SEC-456",
-          "--json",
-        ],
-        dependencies({
-          environment: { LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_TOKEN" },
-          linearClient,
-          onCodex: (_args, output) => {
-            agentCalls += 1;
-            prompt = output!.appServer!.prompt;
-            output?.stdout.write(
-              verdicts(
-                {
-                  id: "SEC-123",
-                  status: "fixed",
-                  evidence: "The original exploit is rejected.",
-                },
-                {
-                  id: "SEC-456",
-                  status: "still_vulnerable",
-                  evidence:
-                    "The original unauthenticated route remains reachable.",
-                },
-              ),
-            );
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(1);
+    const { stdout } = await expectCliExit(
+      1,
+      [
+        "verify-fix",
+        "--linear-issue",
+        "SEC-123",
+        "--linear-issue",
+        "SEC-456",
+        "--json",
+      ],
+      dependencies({
+        environment: { LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_TOKEN" },
+        linearClient,
+        onCodex: (_args, output) => {
+          agentCalls += 1;
+          prompt = output!.appServer!.prompt;
+          output?.stdout.write(
+            verdicts(
+              {
+                id: "SEC-123",
+                status: "fixed",
+                evidence: "The original exploit is rejected.",
+              },
+              {
+                id: "SEC-456",
+                status: "still_vulnerable",
+                evidence:
+                  "The original unauthenticated route remains reachable.",
+              },
+            ),
+          );
+          return 0;
+        },
+      }),
+    );
 
     expect(agentCalls).toBe(1);
     const suppliedFindings = JSON.parse(prompt.split("\n").at(-1)!) as string[];
     expect(suppliedFindings).toHaveLength(2);
     expect(suppliedFindings[0]).toContain("SEC-123");
     expect(suppliedFindings[1]).toContain("SEC-456");
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    expect(JSON.parse(stdout)).toMatchObject({
       results: [
         { id: "SEC-123", status: "fixed" },
         { id: "SEC-456", status: "still_vulnerable" },
@@ -330,58 +318,56 @@ describe("read-only finding verification", () => {
         title: `Finding ${index + 1}`,
       });
     });
-    const stdout = captureCli(main, "stdout");
 
-    expect(
-      await stdout.run(
-        [
-          "verify-fix",
-          "--scan",
-          "scan-1",
-          "--severity",
-          "high",
-          "--verification-mode",
-          "static",
-          "--model",
-          "gpt-6-astra",
-          "--effort",
-          "max",
-          "--json",
-        ],
-        dependencies({
-          result,
-          onWorkbench: (args) => {
-            expect(args).toEqual(["get-scan", "--scan-id", "scan-1"]);
-            return savedScan(result, "scan-1");
-          },
-          onCodex: (args, output) => {
-            expect(args).toContain('model="gpt-6-astra"');
-            expect(args).toContain('model_reasoning_effort="max"');
-            expect(output?.appServer?.directory).toBe("/saved/repository");
-            expect(output?.appServer?.sandbox).toBe("read-only");
-            expect(output?.appServer?.prompt).toContain(
-              "Verification mode: static",
-            );
-            const findings = JSON.parse(
-              output!.appServer!.prompt.split("\n").at(-1)!,
-            ) as Finding[];
-            expect(findings.map(({ occurrenceId }) => occurrenceId)).toEqual([
-              "occ_1",
-            ]);
-            output?.stdout.write(
-              verdicts({
-                id: "occ_1",
-                status: "fixed",
-                evidence,
-              }),
-            );
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(0);
+    const { stdout } = await expectCliExit(
+      0,
+      [
+        "verify-fix",
+        "--scan",
+        "scan-1",
+        "--severity",
+        "high",
+        "--verification-mode",
+        "static",
+        "--model",
+        "gpt-6-astra",
+        "--effort",
+        "max",
+        "--json",
+      ],
+      dependencies({
+        result,
+        onWorkbench: (args) => {
+          expect(args).toEqual(["get-scan", "--scan-id", "scan-1"]);
+          return savedScan(result, "scan-1");
+        },
+        onCodex: (args, output) => {
+          expect(args).toContain('model="gpt-6-astra"');
+          expect(args).toContain('model_reasoning_effort="max"');
+          expect(output?.appServer?.directory).toBe("/saved/repository");
+          expect(output?.appServer?.sandbox).toBe("read-only");
+          expect(output?.appServer?.prompt).toContain(
+            "Verification mode: static",
+          );
+          const findings = JSON.parse(
+            output!.appServer!.prompt.split("\n").at(-1)!,
+          ) as Finding[];
+          expect(findings.map(({ occurrenceId }) => occurrenceId)).toEqual([
+            "occ_1",
+          ]);
+          output?.stdout.write(
+            verdicts({
+              id: "occ_1",
+              status: "fixed",
+              evidence,
+            }),
+          );
+          return 0;
+        },
+      }),
+    );
 
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    expect(JSON.parse(stdout)).toMatchObject({
       repository: "/saved/repository",
       scanId: "scan-1",
       results: [{ id: "occ_1", status: "fixed", evidence }],
@@ -396,21 +382,19 @@ describe("read-only finding verification", () => {
     const result = fakeResult(["high"]);
     result.findings.findings[0]!.occurrenceId = "occ_0";
     const onCodex = mock(() => 0);
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["verify-fix", "--scan", "scan", "--json"],
-        dependencies({
-          result,
-          onWorkbench: () => savedScan(result, "scan"),
-          onCodex,
-        }),
-      ),
-    ).toBe(2);
-    const failure = JSON.parse(stdout.text());
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["verify-fix", "--scan", "scan", "--json"],
+      dependencies({
+        result,
+        onWorkbench: () => savedScan(result, "scan"),
+        onCodex,
+      }),
+    );
+    const failure = JSON.parse(stdout);
     expect(failure.code).toBe("VERIFICATION_FAILED");
     expect(failure.message).toContain("SKILL.md");
-    expect(stderr.text()).toBe(`codex-security: ${failure.message}\n`);
+    expect(stderr).toBe(`codex-security: ${failure.message}\n`);
     expect(plugin).toHaveBeenCalled();
     expect(onCodex).not.toHaveBeenCalled();
   });
@@ -446,11 +430,12 @@ describe("read-only finding verification", () => {
           "1",
         ],
       ]) {
-        const { stdout, stderr, runCli } = createCliTest(main);
-        expect(
-          await runCli(["verify-fix", "--scan", "scan", ...flags], deps),
-        ).toBe(2);
-        const value = JSON.parse(stdout.text());
+        const { stdout, stderr } = await expectCliExit(
+          2,
+          ["verify-fix", "--scan", "scan", ...flags],
+          deps,
+        );
+        const value = JSON.parse(stdout);
         if (flags.includes("--full-output")) {
           expect(value).toMatchObject({ ok: false, error: { message } });
         } else if (flags.includes("--token-count")) {
@@ -460,7 +445,7 @@ describe("read-only finding verification", () => {
           expect(value).toContain("[truncated:");
           expect(value).not.toContain(message);
         }
-        expect(stderr.text().split(message)).toHaveLength(2);
+        expect(stderr.split(message)).toHaveLength(2);
       }
     },
   );
@@ -650,8 +635,8 @@ describe("read-only finding verification", () => {
       status: "fixed",
       evidence: "The guard rejects the original input.",
     };
-    const stdout = captureCli(main, "stdout");
-    const status = await stdout.run(
+    const { stdout } = await expectCliExit(
+      0,
       ["verify-fix", "--scan", "earlier", "occ_earlier", "--json"],
       dependencies({
         result,
@@ -671,8 +656,7 @@ describe("read-only finding verification", () => {
         },
       }),
     );
-    expect(status).toBe(0);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    expect(JSON.parse(stdout)).toMatchObject({
       scanId: "earlier",
       results: [verdict],
     });
@@ -703,21 +687,17 @@ describe("read-only finding verification", () => {
   });
 
   test("rejects an unfinished output slice before starting a verification", async () => {
-    const cli = createCliTest(main);
     const deps = dependencies({
       onCodex: () => {
         throw new Error("Unexpected verification");
       },
     });
-    expect(
-      await cli.runCli(
-        ["verify-fix", "Example", "--filter-output=results[0"],
-        deps,
-      ),
-    ).toBe(2);
-    expect(cli.stderr.text()).toContain(
-      "--filter-output requires matching brackets",
+    const cli = await expectCliExit(
+      2,
+      ["verify-fix", "Example", "--filter-output=results[0"],
+      deps,
     );
+    expect(cli.stderr).toContain("--filter-output requires matching brackets");
   });
 
   test("formats a verification result before applying output controls", async () => {
@@ -732,50 +712,41 @@ describe("read-only finding verification", () => {
         return 0;
       },
     });
-    const yaml = captureCli(main, "stdout");
-    expect(
-      await yaml.run(
-        [
-          "verify-fix",
-          "Example",
-          "--format=yaml",
-          "--filter-output",
-          "results",
-        ],
-        deps,
-      ),
-    ).toBe(0);
+    const { stdout: yaml } = await expectCliExit(
+      0,
+      ["verify-fix", "Example", "--format=yaml", "--filter-output", "results"],
+      deps,
+    );
     const { parse } = await import("yaml");
-    expect(parse(yaml.text())).toEqual({ results: [result] });
+    expect(parse(yaml)).toEqual({ results: [result] });
 
-    const tokens = captureCli(main, "stdout");
-    expect(
-      await tokens.run(["verify-fix", "Example", "--token-count"], deps),
-    ).toBe(0);
-    expect(tokens.text().trim()).toMatch(/^[1-9][0-9]*$/u);
+    const { stdout: tokens } = await expectCliExit(
+      0,
+      ["verify-fix", "Example", "--token-count"],
+      deps,
+    );
+    expect(tokens.trim()).toMatch(/^[1-9][0-9]*$/u);
   });
 
   test("reports inconclusive findings without treating them as fixed", async () => {
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        ["verify-fix", "A previously reported authorization bypass"],
-        dependencies({
-          onCodex: (_args, output) => {
-            output?.stdout.write(
-              verdicts({
-                id: "finding-1",
-                status: "inconclusive",
-                evidence: "The original entrypoint cannot be identified.",
-              }),
-            );
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(2);
+    const { stdout } = await expectCliExit(
+      2,
+      ["verify-fix", "A previously reported authorization bypass"],
+      dependencies({
+        onCodex: (_args, output) => {
+          output?.stdout.write(
+            verdicts({
+              id: "finding-1",
+              status: "inconclusive",
+              evidence: "The original entrypoint cannot be identified.",
+            }),
+          );
+          return 0;
+        },
+      }),
+    );
 
-    expect(stdout.text()).toContain(
+    expect(stdout).toContain(
       "INCONCLUSIVE finding-1: The original entrypoint cannot be identified.",
     );
   });
@@ -837,22 +808,20 @@ describe("read-only finding verification", () => {
         ["--json", "--full-output"],
         ["--format", "jsonl"],
       ]) {
-        const { stdout, stderr, runCli } = createCliTest(main);
-        expect(
-          await runCli(
-            ["verify-fix", "Synthetic finding", "--auth", "chatgpt", ...flags],
-            dependencies({
-              onCodex: (_args, output) => {
-                if (transport === "throw") throw new Error(message);
-                output!.stderr.write(`${message}\n`);
-                return 1;
-              },
-            }),
-          ),
-        ).toBe(2);
-        if (flags.length === 0) expect(stdout.text()).toBe("");
+        const { stdout, stderr } = await expectCliExit(
+          2,
+          ["verify-fix", "Synthetic finding", "--auth", "chatgpt", ...flags],
+          dependencies({
+            onCodex: (_args, output) => {
+              if (transport === "throw") throw new Error(message);
+              output!.stderr.write(`${message}\n`);
+              return 1;
+            },
+          }),
+        );
+        if (flags.length === 0) expect(stdout).toBe("");
         else {
-          const failure = JSON.parse(stdout.text());
+          const failure = JSON.parse(stdout);
           const details = flags.includes("--full-output")
             ? failure.error
             : failure;
@@ -862,8 +831,8 @@ describe("read-only finding verification", () => {
           });
           expect(failure.results).toBeUndefined();
         }
-        expect(stderr.text()).toContain(message);
-        expect(stderr.text().split(message)).toHaveLength(2);
+        expect(stderr).toContain(message);
+        expect(stderr.split(message)).toHaveLength(2);
       }
     },
   );
@@ -877,28 +846,26 @@ lines.once("line", () => process.stdout.write(JSON.stringify({
   id: 1, error: { code: -32001, message: ${JSON.stringify(message)} }
 }) + "\\n"));
 `;
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["verify-fix", "Synthetic finding", "--auth", "chatgpt", "--json"],
-        dependencies({
-          currentDirectory: directory,
-          onCodex: (_args, output) =>
-            runCodexSkillCommand(
-              ["-e", source],
-              { ...output!, auth: undefined },
-              { command: process.execPath },
-              {},
-            ),
-        }),
-      ),
-    ).toBe(2);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["verify-fix", "Synthetic finding", "--auth", "chatgpt", "--json"],
+      dependencies({
+        currentDirectory: directory,
+        onCodex: (_args, output) =>
+          runCodexSkillCommand(
+            ["-e", source],
+            { ...output!, auth: undefined },
+            { command: process.execPath },
+            {},
+          ),
+      }),
+    );
+    expect(JSON.parse(stdout)).toMatchObject({
       status: "failed",
       code: "VERIFICATION_FAILED",
       message: expect.stringContaining(message),
     });
-    expect(stderr.text()).toContain(message);
+    expect(stderr).toContain(message);
   });
 
   test.each([
@@ -951,28 +918,24 @@ lines.once("line", () => process.stdout.write(JSON.stringify({
   );
 
   test("sanitizes model-controlled evidence in human-readable output", async () => {
-    const stdout = captureCli(main, "stdout");
+    const { stdout } = await expectCliExit(
+      0,
+      ["verify-fix", "A previously reported authorization bypass"],
+      dependencies({
+        onCodex: (_args, output) => {
+          output?.stdout.write(
+            verdicts({
+              id: "finding-1",
+              status: "fixed",
+              evidence: "\u001b[31mOriginal exploit rejected.\nForged result.",
+            }),
+          );
+          return 0;
+        },
+      }),
+    );
 
-    expect(
-      await stdout.run(
-        ["verify-fix", "A previously reported authorization bypass"],
-        dependencies({
-          onCodex: (_args, output) => {
-            output?.stdout.write(
-              verdicts({
-                id: "finding-1",
-                status: "fixed",
-                evidence:
-                  "\u001b[31mOriginal exploit rejected.\nForged result.",
-              }),
-            );
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(0);
-
-    expect(stdout.text()).toBe(
+    expect(stdout).toBe(
       "FIXED finding-1: Original exploit rejected. Forged result.\n",
     );
   });
@@ -1091,27 +1054,24 @@ lines.once("line", () => process.stdout.write(JSON.stringify({
   ] as const)(
     "rejects %s instead of reporting an unverified fix",
     async (_name, result) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        ["verify-fix", "--linear-issue", "SEC-123", "--json"],
+        dependencies({
+          environment: { CODEX_SECURITY_LINEAR_API_KEY: "synthetic-key" },
+          linearClient,
+          onCodex: (_args, output) => {
+            output?.stdout.write(JSON.stringify(result));
+            return 0;
+          },
+        }),
+      );
 
-      expect(
-        await runCli(
-          ["verify-fix", "--linear-issue", "SEC-123", "--json"],
-          dependencies({
-            environment: { CODEX_SECURITY_LINEAR_API_KEY: "synthetic-key" },
-            linearClient,
-            onCodex: (_args, output) => {
-              output?.stdout.write(JSON.stringify(result));
-              return 0;
-            },
-          }),
-        ),
-      ).toBe(2);
-
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(JSON.parse(stdout)).toMatchObject({
         status: "failed",
         code: "VERIFICATION_FAILED",
       });
-      expect(stderr.text()).toContain(
+      expect(stderr).toContain(
         "an evidence-backed verification result for every finding",
       );
     },
@@ -1126,19 +1086,17 @@ lines.once("line", () => process.stdout.write(JSON.stringify({
   ] as const)(
     "rejects invalid verification selection %j",
     async (args, expected) => {
-      const stderr = captureCli(main, "stderr");
       const onCodex = mock<() => number>().mockReturnValue(0);
 
-      expect(
-        await stderr.run(
-          args,
-          dependencies({
-            environment: { CODEX_SECURITY_LINEAR_API_KEY: "synthetic-key" },
-            onCodex,
-          }),
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain(expected);
+      const { stderr } = await expectCliExit(
+        2,
+        args,
+        dependencies({
+          environment: { CODEX_SECURITY_LINEAR_API_KEY: "synthetic-key" },
+          onCodex,
+        }),
+      );
+      expect(stderr).toContain(expected);
       expect(onCodex).not.toHaveBeenCalled();
     },
   );
