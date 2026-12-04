@@ -433,18 +433,21 @@ def test_get_scan_uses_count_provenance_from_completion(
     )
     scan_id = scan["scanId"]
     before = get_scan(state_dir, scan_id)["scan"]
-    files_total = inventory_count if inventory_count is not None else 1
+    files_total = inventory_count
     assert before["progress"]["coverage"]["filesTotal"] == files_total
     assert "sourceFileCountEstimated" not in before
 
     def assert_estimated() -> None:
         result = get_scan(state_dir, scan_id, "--include-coverage-details")["scan"]
         assert result["progress"]["coverage"] == before["progress"]["coverage"]
-        assert result["sourceFileCountEstimated"] is (inventory_count is None)
+        if inventory_count is None:
+            assert "sourceFileCountEstimated" not in result
+        else:
+            assert result["sourceFileCountEstimated"] is False
 
     assert_estimated()
     receipt = Path(scan["scanDir"]) / "scoped-source-input.receipt.json"
-    for count in (files_total + 1, files_total):
+    for count in ((files_total or 0) + 1, files_total or 0):
         receipt.write_text(
             json.dumps({"scanId": scan_id, "repository": str(repository), "count": count})
         )

@@ -1602,20 +1602,24 @@ test.each([false, true])(
     const input = await fixture();
     const controller = new AbortController();
     const executor = noExecution();
+    const run = CodexSecurity.prototype.run;
+    using _cancel = spyOn(CodexSecurity.prototype, "run").mockImplementation(
+      function (this: CodexSecurity, repository, options) {
+        return run.call(this, repository, {
+          ...options,
+          onScanRegistered(scan) {
+            options?.onScanRegistered?.(scan);
+            controller.abort(
+              timedOut
+                ? new DOMException("Host deadline exceeded", "TimeoutError")
+                : undefined,
+            );
+          },
+        });
+      },
+    );
     const result = await runHostedScan(input, {
       signal: controller.signal,
-      onEvent(event) {
-        if (
-          event.type === "progress" &&
-          event.progress.phase === "preflight" &&
-          event.progress.filesTotal > 0
-        )
-          controller.abort(
-            timedOut
-              ? new DOMException("Host deadline exceeded", "TimeoutError")
-              : undefined,
-          );
-      },
       executor,
     });
     const status = timedOut ? "failed" : "canceled";

@@ -144,7 +144,12 @@ def test_cli_scan_exclusions_bind_scope_and_file_count(tmp_path: Path) -> None:
         target,
     )
     assert db.requested_exclude_paths({"recipe_json": json.dumps(recipe)}) == ["examples"]
-    assert db.scoped_regular_file_count(target, ["."], recipe["excludePaths"]) == 1
+    assert (
+        load_script("workbench_target").scoped_regular_file_count(
+            target, ["."], recipe["excludePaths"]
+        )
+        == 1
+    )
 
 
 def budget_scan_fixture(
@@ -789,7 +794,7 @@ def test_workbench_persists_progress_and_indexes_completed_findings(tmp_path: Pa
     )
     assert updated["scan"]["progress"]["coverage"] == {
         "closedRows": 22,
-        "filesTotal": 0,
+        "filesTotal": None,
         "worklistRows": 31,
     }
     assert updated["scan"]["progress"]["candidates"] == {"reportable": 1}
@@ -2451,7 +2456,7 @@ def test_workbench_starts_diff_without_presentation_label(tmp_path: Path) -> Non
             "UPDATE workspaces SET target_summary = NULL WHERE id = ?", (workspace_id,)
         )
     started = start_scan_command(state_dir, workspace_id, "--scan-root", str(tmp_path / "scans"))
-    assert started["results"]["progress"]["coverage"]["filesTotal"] == 1
+    assert started["results"]["progress"]["coverage"]["filesTotal"] is None
     assert started["results"]["diffTarget"]["headRevision"] == revision
     assert started["results"]["targetSummary"] == f"Commit {revision[:7]}"
 
@@ -2647,7 +2652,7 @@ def test_workbench_tracks_review_pass_for_deep_scan_only(tmp_path: Path) -> None
     assert updated["scan"]["progress"]["reviewPass"] == 2
     assert updated["scan"]["progress"]["coverage"] == {
         "closedRows": 22,
-        "filesTotal": 0,
+        "filesTotal": None,
         "worklistRows": 31,
     }
 

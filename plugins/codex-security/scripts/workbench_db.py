@@ -131,10 +131,8 @@ from workbench_target import (
     clean_worktree_content_digest,
     copy_directory_excluding,
     copy_git_worktree_files,
-    diff_scope_file_count,
     diff_snapshot_digest,
     directory_content_digest,
-    directory_snapshot_regular_file_count,
     git_command,
     git_output,
     git_revision,
@@ -149,7 +147,6 @@ from workbench_target import (
     restore_directory_junctions,
     scan_target_warning,
     scoped_git_discovery,
-    scoped_regular_file_count,
     worktree_content_digest,
     worktree_content_digest_for_context,
 )
@@ -699,17 +696,6 @@ def scan_target_root(scan_root: str | None, target: Path) -> Path:
     return target_root
 
 
-def scan_scope_file_count(
-    target: Path, paths: list[str], diff_target: dict[str, str] | None
-) -> int | None:
-    if diff_target is not None:
-        return diff_scope_file_count(target, diff_target)
-    return sum(
-        1 if (target / path).is_file() else directory_snapshot_regular_file_count(target / path)
-        for path in paths
-    )
-
-
 def require_working_tree_unchanged(target: Path, diff_target: dict[str, str] | None) -> None:
     if (
         diff_target is not None
@@ -792,7 +778,6 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
         )
         if diff_target is not None and not target_summary:
             target_summary = diff_target_summary(diff_target)
-        scope_file_count = scan_scope_file_count(target, [scope], diff_target)
         target_identity = scan_target_identity(
             target,
             diff_target,
@@ -862,7 +847,6 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             source_scopes=source_scopes,
             target_root=target_root,
             target_summary=target_summary,
-            scope_file_count=scope_file_count,
             timestamp=timestamp,
             model=args.model,
             reasoning_effort=args.reasoning_effort,
@@ -908,9 +892,6 @@ def _start_prompt_driven_scan(
     target_summary = optional_text(args.target_summary, maximum=2400)
     if diff_target is not None and not target_summary:
         target_summary = diff_target_summary(diff_target)
-    scope_file_count = (
-        None if headless_standard else scan_scope_file_count(target, [scope], diff_target)
-    )
     diff_identity = scan_diff_identity(diff_target)
     target_identity = scan_target_identity(target, diff_target)
     source_scopes = capture_source_scopes(
@@ -1047,7 +1028,6 @@ def _start_prompt_driven_scan(
                 source_scopes=source_scopes,
                 target_root=target_root,
                 target_summary=target_summary,
-                scope_file_count=scope_file_count,
                 timestamp=timestamp,
                 handoff_status="delivered",
                 model=args.model,
@@ -1651,20 +1631,6 @@ def register_cli_scan(
         paths or ["."],
         diff_target_kind=diff_target["kind"] if diff_target is not None else None,
     )
-    exclusions = recipe.get("excludePaths", [])
-    scope_file_count = (
-        (
-            diff_scope_file_count(repository, diff_target, exclusions)
-            if diff_target is not None
-            else scoped_regular_file_count(repository, paths or ["."], exclusions)
-        )
-        if exclusions
-        else (
-            scoped_regular_file_count(repository, paths)
-            if mode == "standard" and len(paths) > 1
-            else scan_scope_file_count(repository, paths or ["."], diff_target)
-        )
-    )
     require_working_tree_unchanged(repository, diff_target)
     parent_scan_id = (
         require_uuid(args.parent_scan_id, "parent-scan-id")
@@ -1756,7 +1722,6 @@ def register_cli_scan(
                 source_scopes=source_scopes,
                 target_root=scan_dir.parent,
                 target_summary=None,
-                scope_file_count=scope_file_count,
                 timestamp=timestamp,
                 handoff_status="delivered",
                 scan_dir=scan_dir,
@@ -1805,7 +1770,7 @@ def register_cli_scan(
         ),
         "scanDir": str(scan_dir),
         "scanId": scan_id,
-        "scopeFileCount": scope_file_count,
+        "scopeFileCount": None,
         "targetId": target_id,
         "targetRevision": scan["target_revision"],
     }
