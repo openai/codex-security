@@ -86,7 +86,15 @@ export class ScanProgressTracker {
     if (combined.aborted) return;
     let result: unknown;
     try {
-      result = await this.#options.read(combined, afterCursor);
+      try {
+        result = await this.#options.read(combined, afterCursor);
+      } catch {
+        // A failed combined command may still permit both standalone reads.
+        if (combined.aborted) return;
+        const progress = await this.#options.read(combined);
+        if (!combined.aborted) this.#report(progress);
+        return;
+      }
       if (!combined.aborted) this.#report(result);
     } catch (error) {
       if (!combined.aborted) this.#options.onError?.(error);

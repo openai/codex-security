@@ -55,10 +55,13 @@ export class FindingUpdateTracker {
       signal,
     ) => {
       // A long journal replay can span several progress polling intervals.
-      if (readWithProgress && performance.now() >= nextProgressRead) {
-        nextProgressRead = performance.now() + PROGRESS_POLL_INTERVAL_MS;
-        const page = await readWithProgress(cursor, signal);
-        if (page !== undefined || signal.aborted) return page;
+      if (readWithProgress) {
+        const now = performance.now();
+        if (now >= nextProgressRead) {
+          nextProgressRead = now + PROGRESS_POLL_INTERVAL_MS;
+          const page = await readWithProgress(cursor, signal);
+          if (page !== undefined || signal.aborted) return page;
+        }
       }
       return this.#options.read(cursor, signal);
     };
@@ -80,7 +83,7 @@ export class FindingUpdateTracker {
 
   async #readPages(
     signal: AbortSignal,
-    read = this.#options.read,
+    read: FindingUpdateOptions["read"],
     retryRead = false,
   ): Promise<void> {
     while (!signal.aborted) {

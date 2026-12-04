@@ -1799,6 +1799,7 @@ describe("CodexSecurity orchestration", () => {
     "deep",
     "progress only",
     "legacy",
+    "combined command failure",
     "feed error",
     "malformed feed",
     "malformed progress",
@@ -1866,6 +1867,10 @@ describe("CodexSecurity orchestration", () => {
               },
             };
             if (cursor === undefined) return { scan };
+            if (scenario === "combined command failure")
+              throw new Error(
+                "fixture combined command exited before returning JSON",
+              );
             if (scenario === "feed error")
               return { scan, findingUpdatesError: "fixture feed unavailable" };
             return {
@@ -1926,7 +1931,18 @@ describe("CodexSecurity orchestration", () => {
           expect.stringContaining("finding updates"),
         );
       } else {
-        if (scenario === "legacy") {
+        if (scenario === "combined command failure") {
+          expect(reads).toEqual([
+            "combined 0",
+            "progress",
+            "feed 0",
+            "feed 1",
+            "terminal 2",
+          ]);
+          expect(warning).not.toHaveBeenCalledWith(
+            expect.stringContaining("Could not track scan progress"),
+          );
+        } else if (scenario === "legacy") {
           expect(reads.slice(0, -1).sort()).toEqual([
             "feed 0",
             "feed 1",
