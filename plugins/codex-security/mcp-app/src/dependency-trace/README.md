@@ -42,7 +42,7 @@ An automatic hop without rules is explicitly incomplete rather than a silent lea
 
 The host can ingest a saved observation receipt through `session.recordObservations(observations, receiptId, recordPrefix)`.
 `recordPrefix` defaults to `["observations"]`.
-This host method is not an MCP tool; the model uses the existing `query_codex_security_graph` tool.
+This host method is not an MCP tool; the model uses the existing `query-graph` tool.
 
 Each `TraceObservation` contains a native `id`, `kind: "sampled_stack"`, a JSON-compatible `scope` object, and root-first `TraceEntity` frames (caller before callee).
 The normalized receipt container declares `frame_order: "root_first"`.
