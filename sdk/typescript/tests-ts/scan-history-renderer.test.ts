@@ -526,7 +526,7 @@ describe("scan history renderer", () => {
       ),
     );
     expect(failed).toContain("ERROR  Repository checkout became unavailable.");
-    expect(failed).not.toContain("file review receipt");
+    expect(failed).not.toContain("FILES REVIEWED");
   });
 
   test("shows saved completion warnings without marking a scan failed", () => {

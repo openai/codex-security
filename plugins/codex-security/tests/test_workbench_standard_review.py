@@ -16,7 +16,6 @@ from workbench_test_support import (
     get_scan,
     initialize_git_repository,
     load_script,
-    read_draft_documents,
     run_workbench,
     scan_command,
     write_completed_contract,
@@ -214,7 +213,7 @@ def review_draft(state: Path, repository: Path, scan_dir: Path, path: str, *, de
     scan_id = registered["scanId"]
     template = scan_dir.parent / "contract"
     template.mkdir()
-    write_completed_contract(
+    documents = write_completed_contract(
         template,
         scan_id,
         repository,
@@ -222,7 +221,6 @@ def review_draft(state: Path, repository: Path, scan_dir: Path, path: str, *, de
         target_kind="git_revision",
         target_revision=registered["targetRevision"],
     )
-    documents = read_draft_documents(template)
     findings = documents["findings"]["findings"]
     if deferred is not None:
         findings.clear()
@@ -324,16 +322,29 @@ def test_standard_file_review_receipts_allow_partial_completion(tmp_path: Path, 
 
 
 @pytest.mark.cross_platform
-def test_stopped_scan_retains_finding_after_rejected_file_receipt(tmp_path: Path):
+@pytest.mark.parametrize("failure", ["changed_file", "database_write"])
+def test_stopped_scan_retains_finding_after_rejected_file_receipt(tmp_path: Path, failure: str):
     state, repository, scan_dir = tmp_path / "state", tmp_path / "repository", tmp_path / "scan"
     initialize_git_repository(repository)
+    (repository / "other.py").write_text("pass\n")
+    commit_files(repository)
     registered, findings, submit = review_draft(state, repository, scan_dir, "README.md")
     scan_id = registered["scanId"]
-    (repository / "README.md").write_text("Changed after review.")
+    if failure == "changed_file":
+        (repository / "README.md").write_text("Changed after review.")
+        reason = "registered Git blob: README.md"
+    else:
+        with sqlite3.connect(state / "workbench.sqlite3") as db:
+            db.execute(
+                "CREATE TRIGGER reject_second_review BEFORE INSERT ON standard_reviewed_files "
+                "WHEN EXISTS (SELECT 1 FROM standard_reviewed_files WHERE scan_id = NEW.scan_id) "
+                "BEGIN SELECT RAISE(ABORT, 'fixture could not write receipt'); END"
+            )
+        reason = "fixture could not write receipt"
 
-    result = submit(["README.md"])
+    result = submit(["README.md", "other.py"])
     assert result["status"] == "draft_written"
-    assert "registered Git blob: README.md" in result["warnings"][0]
+    assert reason in result["warnings"][0]
     scan_command(state, "cancel-scan", scan_id)
     detail = get_scan(state, scan_id)["scan"]
     assert detail["progress"]["coverage"].get("filesReviewed", 0) == 0
