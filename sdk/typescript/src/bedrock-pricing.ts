@@ -94,7 +94,7 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
       { regional: ["us-gov-east-1"] },
       [3.3, 0.33, 3.3, 19.8],
       undefined,
-      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261102165015/us-gov-east-1/index.json",
+      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261201175412/us-gov-east-1/index.json",
     ),
   ),
   "openai.gpt-5.5": card(
@@ -150,15 +150,18 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
       [5.4, 0.54, 6.75, 24.3],
     ),
   ),
-  "openai.gpt-5.6-sol": card(
-    "56-sol",
-    offer(
-      { regional: usEast, us: usGeo },
-      [4.4, 0.44, 5.5, 22],
-      [8.8, 0.88, 11, 33],
-    ),
-    offer({ global: gpt56Global }, [4, 0.4, 5, 20], [8, 0.8, 10, 30]),
-  ),
+  "openai.gpt-5.6-sol": {
+    source:
+      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json",
+    offers: [
+      offer(
+        { regional: usEast, us: usGeo },
+        [5.5, 0.55, 6.875, 33],
+        [11, 1.1, 13.75, 49.5],
+      ),
+      offer({ global: gpt56Global }, [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]),
+    ],
+  },
   "openai.gpt-6-astra": card(
     "6-astra",
     offer(
@@ -251,6 +254,6 @@ export function bedrockModelPricing(model: string, region?: string | null) {
     long: rate.long && perToken(rate.long, scale),
     unitsPerUsd: scale * 1_000_000,
     source: rate.source,
-    asOf: "2026-11-05",
+    asOf: "2026-12-04",
   };
 }

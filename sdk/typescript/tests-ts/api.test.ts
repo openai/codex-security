@@ -13527,7 +13527,7 @@ if __name__ == "__main__":
   });
   const prices = [
     { model: "gpt-6-astra", provider: "openai", min: 0.000232, max: 0.000429 },
-    { model: "gpt-6-cyber", provider: "openai", min: 0.000464, max: null },
+    { model: "gpt-6-cyber", provider: "openai", min: 0.000464, max: 0.000858 },
     { model: "gpt-5.6-cyber", provider: "openai", min: 0.0003275, max: null },
     {
       model: "openai/gpt-oss-120b-maas",

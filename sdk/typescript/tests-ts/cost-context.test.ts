@@ -16,6 +16,9 @@ test.each([
   ["gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
   ["gpt-5.6-terra", [2, 0.2, 2.5, 12], [4, 0.4, 5, 18]],
   ["gpt-5.6-luna", [0.2, 0.02, 0.25, 1.2], [0.4, 0.04, 0.5, 1.8]],
+  ["openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
+  ["us.openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
+  ["global.openai.gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
 ] as const)(
   "%s bounds each token category with verified rates",
   (model, short, long) => {
@@ -61,7 +64,7 @@ test("prices the exact Bedrock Daybreak Blue ID with AWS short and long context 
     pricing: {
       source:
         "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html",
-      asOf: "2026-11-05",
+      asOf: "2026-12-04",
       serviceTier: "standard",
       context: "short",
       usdPerMillionTokens: {
@@ -85,18 +88,20 @@ test.each([
   {
     model: "gpt-5.6-cyber",
     estimatedUsd: 18.6875,
-    asOf: "2026-10-06",
+    max: null,
     rates: { input: 12.5, cacheRead: 1.25, cacheWrite: 15.625, output: 75 },
+    longRates: undefined,
   },
   {
     model: "gpt-6-cyber",
     estimatedUsd: 27.9,
-    asOf: "2026-11-05",
+    max: 50.8,
     rates: { input: 20, cacheRead: 2, cacheWrite: 25, output: 100 },
+    longRates: { input: 40, cacheRead: 4, cacheWrite: 50, output: 150 },
   },
 ])(
-  "prices $model without inventing long-context rates",
-  ({ model, estimatedUsd, asOf, rates }) => {
+  "reports the published context bounds for $model",
+  ({ model, estimatedUsd, max, rates, longRates }) => {
     const cost = estimateScanCost(model, {
       input_tokens: 1_000_000,
       cached_input_tokens: 200_000,
@@ -106,16 +111,16 @@ test.each([
     expect(cost).toMatchObject({
       model,
       estimatedUsd,
-      estimatedUsdRange: { min: estimatedUsd, max: null, context: "unknown" },
+      estimatedUsdRange: { min: estimatedUsd, max, context: "unknown" },
       pricing: {
         source: "https://developers.openai.com/api/docs/pricing",
-        asOf,
+        asOf: "2026-12-04",
         serviceTier: "standard",
         context: "short",
         usdPerMillionTokens: rates,
       },
     });
-    expect(cost.pricing).not.toHaveProperty("longContextUsdPerMillionTokens");
+    expect(cost.pricing?.longContextUsdPerMillionTokens).toEqual(longRates);
   },
 );
 
@@ -134,7 +139,7 @@ test("prices the exact Bedrock Daybreak Red ID without inventing long-context ra
     pricing: {
       source:
         "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-cyber.html",
-      asOf: "2026-11-05",
+      asOf: "2026-12-04",
       serviceTier: "standard",
       context: "short",
       usdPerMillionTokens: {

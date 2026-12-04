@@ -22,6 +22,6 @@ export function vertexModelPricing(model: string) {
     long: price,
     unitsPerUsd: 1_000_000_000,
     source: "https://cloud.google.com/model-garden/partner-models/pricing",
-    asOf: "2026-11-05",
+    asOf: "2026-12-04",
   };
 }

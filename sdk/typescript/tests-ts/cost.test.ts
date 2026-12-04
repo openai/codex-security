@@ -1937,7 +1937,7 @@ describe("scan cost", () => {
       estimatedUsdRange: { min: 13.95, max: 25.4, context: "unknown" },
       pricing: {
         source: "https://developers.openai.com/api/docs/pricing",
-        asOf: "2026-09-14",
+        asOf: "2026-12-04",
         serviceTier: "standard",
         context: "short",
         usdPerMillionTokens: {
@@ -1974,7 +1974,7 @@ describe("scan cost", () => {
       estimatedUsdRange: { min: 2.79, max: 5.08, context: "unknown" },
       pricing: {
         source: "https://developers.openai.com/api/docs/models/gpt-6-sol",
-        asOf: "2026-10-10",
+        asOf: "2026-12-04",
         serviceTier: "standard",
         context: "short",
         usdPerMillionTokens: {
