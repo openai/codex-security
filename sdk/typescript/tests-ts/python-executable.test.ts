@@ -6,6 +6,7 @@ import { PLUGIN_PYTHON_PROBE } from "../src/plugin-python-probe.js";
 import * as pythonProbe from "./support/python-probe.js";
 import { useTestPython } from "./support/python.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
+import { preserveEnvironment } from "./support/environment.js";
 
 const pythonExecutable = useTestPython();
 const pythonOnPath = useTestPython(false);
@@ -96,18 +97,14 @@ test.skipIf(process.platform !== "win32")(
 );
 
 test("uses a configured Python executable and discovers one for an empty override", () => {
-  const previous = process.env["PYTHON"];
-  try {
-    const discovered = pythonOnPath();
-    process.env["PYTHON"] = "";
-    expect(pythonExecutable()).toBe(discovered);
-    process.env["PYTHON"] = "  synthetic python  ";
-    expect(pythonExecutable()).toBe("synthetic python");
-    expect(pythonOnPath()).toBe(discovered);
-  } finally {
-    if (previous === undefined) delete process.env["PYTHON"];
-    else process.env["PYTHON"] = previous;
-  }
+  using _environment = preserveEnvironment("PYTHON");
+
+  const discovered = pythonOnPath();
+  process.env["PYTHON"] = "";
+  expect(pythonExecutable()).toBe(discovered);
+  process.env["PYTHON"] = "  synthetic python  ";
+  expect(pythonExecutable()).toBe("synthetic python");
+  expect(pythonOnPath()).toBe(discovered);
 });
 
 test.skipIf(process.platform !== "win32")(

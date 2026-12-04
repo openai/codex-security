@@ -19,6 +19,7 @@ import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
+import { preserveEnvironment } from "./support/environment.js";
 
 function createRepository(repository: string, slug: string) {
   execFileSync("git", ["init", "-q", repository]);
@@ -187,34 +188,30 @@ test("saved validation polls receipts after edits but cannot upload for a replac
   });
   delete current.readSavedFindings;
   const args = ["validate", "--scan", fixture.scanId, "-c", config, "--json"];
-  const previous = process.env["CODEX_SECURITY_STATE_DIR"];
+  using _environment = preserveEnvironment("CODEX_SECURITY_STATE_DIR");
   process.env["CODEX_SECURITY_STATE_DIR"] = state;
-  try {
-    const first = createCliTest(main);
-    expect(await first.runCli(args, current), first.stderr.text()).toBe(0);
-    await writeFile(join(fixture.repository, "changed.txt"), "local edit");
-    const poll = createCliTest(main);
-    expect(await poll.runCli(args, current), poll.stderr.text()).toBe(0);
-    expect(calls).toEqual([
-      "create-code-finding",
-      "get-code-finding",
-      "get-code-finding",
-    ]);
 
-    await rename(fixture.repository, join(fixture.root, "original"));
-    source = "example/replacement";
-    createRepository(fixture.repository, source);
-    calls.length = 0;
-    const swapped = createCliTest(main);
-    expect(await swapped.runCli(args, current), swapped.stderr.text()).toBe(1);
-    expect(JSON.parse(swapped.stdout.text()).items[0].unavailable).toMatch(
-      /checkout path was replaced/,
-    );
-    expect(calls).toEqual([]);
-  } finally {
-    if (previous === undefined) delete process.env["CODEX_SECURITY_STATE_DIR"];
-    else process.env["CODEX_SECURITY_STATE_DIR"] = previous;
-  }
+  const first = createCliTest(main);
+  expect(await first.runCli(args, current), first.stderr.text()).toBe(0);
+  await writeFile(join(fixture.repository, "changed.txt"), "local edit");
+  const poll = createCliTest(main);
+  expect(await poll.runCli(args, current), poll.stderr.text()).toBe(0);
+  expect(calls).toEqual([
+    "create-code-finding",
+    "get-code-finding",
+    "get-code-finding",
+  ]);
+
+  await rename(fixture.repository, join(fixture.root, "original"));
+  source = "example/replacement";
+  createRepository(fixture.repository, source);
+  calls.length = 0;
+  const swapped = createCliTest(main);
+  expect(await swapped.runCli(args, current), swapped.stderr.text()).toBe(1);
+  expect(JSON.parse(swapped.stdout.text()).items[0].unavailable).toMatch(
+    /checkout path was replaced/,
+  );
+  expect(calls).toEqual([]);
 });
 
 test("saved patch and verification tasks receive complete sealed evidence and live workbench state", async () => {

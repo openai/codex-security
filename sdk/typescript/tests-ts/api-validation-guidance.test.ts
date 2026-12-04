@@ -83,35 +83,31 @@ describe("CodexSecurity finding validation", () => {
       "standalone-validation.md",
     );
     const actualReadFile = fsPromises.readFile;
-    const readInstructions = spyOn(fsPromises, "readFile").mockImplementation(
+    using _readInstructions = spyOn(fsPromises, "readFile").mockImplementation(
       (async (...args: Parameters<typeof actualReadFile>) =>
         args[0] === instructionPath
           ? instructions
           : await actualReadFile(...args)) as typeof actualReadFile,
     );
-    try {
-      async function* events() {
-        modelCalls += 1;
-        yield* validationEvents();
-      }
-      const fixture = await persistedValidationClient(events);
-      await using client = fixture.client;
-      const workflowId = await fixture.bindWorkflow("validation-instructions");
-      const request = {
-        ...fixture.options,
-        outputDir: undefined,
-        workflowId,
-      };
-      const first = await client.validate(request);
-      expect(await client.validate(request)).toEqual(first);
-      expect(modelCalls).toBe(1);
-      instructions = "Updated standalone validation instructions.";
-      await client.validate(request);
-      expect(modelCalls).toBe(2);
-      expect(fixture.captured.prompt).toContain(instructions);
-    } finally {
-      readInstructions.mockRestore();
+    async function* events() {
+      modelCalls += 1;
+      yield* validationEvents();
     }
+    const fixture = await persistedValidationClient(events);
+    await using client = fixture.client;
+    const workflowId = await fixture.bindWorkflow("validation-instructions");
+    const request = {
+      ...fixture.options,
+      outputDir: undefined,
+      workflowId,
+    };
+    const first = await client.validate(request);
+    expect(await client.validate(request)).toEqual(first);
+    expect(modelCalls).toBe(1);
+    instructions = "Updated standalone validation instructions.";
+    await client.validate(request);
+    expect(modelCalls).toBe(2);
+    expect(fixture.captured.prompt).toContain(instructions);
   });
 
   test.each([true, false])(
@@ -209,30 +205,26 @@ describe("CodexSecurity finding validation", () => {
         ? join(root, "OpenAI", "Codex", "config.toml")
         : "/etc/codex/config.toml";
     const originalLstat = actualLstat;
-    const nativeLookup = spyOn(fsPromises, "lstat").mockImplementation(((
+    using _nativeLookup = spyOn(fsPromises, "lstat").mockImplementation(((
       ...args: Parameters<typeof originalLstat>
     ) =>
       originalLstat(
         args[0] === nativePath ? nativeConfig : args[0],
         args[1],
       )) as typeof originalLstat);
-    try {
-      const request = {
-        ...fixture.options,
-        outputDir: undefined,
-        workflowId,
-      };
-      const first = await client.validate(request);
-      expect((await client.validate(request)).report).toBe(first.report);
-      expect(modelCalls).toBe(2);
-      await writeFile(instructions, "Updated synthetic system guidance.");
-      expect((await client.validate(request)).report).toBe(
-        "Updated synthetic system guidance.",
-      );
-      expect(modelCalls).toBe(3);
-    } finally {
-      nativeLookup.mockRestore();
-    }
+    const request = {
+      ...fixture.options,
+      outputDir: undefined,
+      workflowId,
+    };
+    const first = await client.validate(request);
+    expect((await client.validate(request)).report).toBe(first.report);
+    expect(modelCalls).toBe(2);
+    await writeFile(instructions, "Updated synthetic system guidance.");
+    expect((await client.validate(request)).report).toBe(
+      "Updated synthetic system guidance.",
+    );
+    expect(modelCalls).toBe(3);
   });
 
   test.each([

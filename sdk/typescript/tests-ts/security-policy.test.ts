@@ -987,7 +987,7 @@ describe("security policy generation", () => {
       const controller = new AbortController();
       const original = artifactExport.writeThreatModel;
       let writes = 0;
-      const writer = spyOn(
+      using _writer = spyOn(
         artifactExport,
         "writeThreatModel",
       ).mockImplementation(async (...args) => {
@@ -998,32 +998,28 @@ describe("security policy generation", () => {
         }
         return "Synthetic final projection failure";
       });
-      try {
-        const generation = f.generate({ signal: controller.signal });
-        if (outcome === "cancellation")
-          await expect(generation).rejects.toThrow(
-            "Synthetic final-save cancellation",
-          );
-        else {
-          const draft = await generation;
-          expect(draft.threatModelPath).toBeNull();
-          expect(draft.threatModel.content).toBe(
-            stageResult("threat_model").markdown,
-          );
-        }
-        expect(writes).toBe(2);
-        expect(
-          await readFile(join(f.outputDir, "threatmodel.md"), "utf8"),
-        ).toContain("provisional");
-        const saved = JSON.parse(
-          await readFile(join(f.outputDir, "policy-draft.json"), "utf8"),
+      const generation = f.generate({ signal: controller.signal });
+      if (outcome === "cancellation")
+        await expect(generation).rejects.toThrow(
+          "Synthetic final-save cancellation",
         );
-        expect(saved.threatModel.content).toBe(
+      else {
+        const draft = await generation;
+        expect(draft.threatModelPath).toBeNull();
+        expect(draft.threatModel.content).toBe(
           stageResult("threat_model").markdown,
         );
-      } finally {
-        writer.mockRestore();
       }
+      expect(writes).toBe(2);
+      expect(
+        await readFile(join(f.outputDir, "threatmodel.md"), "utf8"),
+      ).toContain("provisional");
+      const saved = JSON.parse(
+        await readFile(join(f.outputDir, "policy-draft.json"), "utf8"),
+      );
+      expect(saved.threatModel.content).toBe(
+        stageResult("threat_model").markdown,
+      );
     });
   }
 

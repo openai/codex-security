@@ -9,6 +9,7 @@ import {
   type BulkScanPrompt,
 } from "../src/bulk-scan-discovery.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { preserveEnvironment } from "./support/environment.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "codex-security-bulk-discovery-",
@@ -306,19 +307,12 @@ describe("bulk scan repository discovery", () => {
       const { dependencies, prompt } = discoveryDependencies(currentDirectory);
       prompt.confirms = [true];
       prompt.inputs = ["~\\bulk-results"];
-      const previousUserProfile = process.env["USERPROFILE"];
+      using _environment = preserveEnvironment("USERPROFILE");
       process.env["USERPROFILE"] = home;
-      try {
-        const result = await runBulkScanWizard(dependencies);
 
-        expect(result?.outputDir).toBe(join(home, "bulk-results"));
-      } finally {
-        if (previousUserProfile === undefined) {
-          delete process.env["USERPROFILE"];
-        } else {
-          process.env["USERPROFILE"] = previousUserProfile;
-        }
-      }
+      const result = await runBulkScanWizard(dependencies);
+
+      expect(result?.outputDir).toBe(join(home, "bulk-results"));
     },
   );
 

@@ -197,7 +197,7 @@ database.close();`,
     z: true,
   });
   const encoding = new Tiktoken(cl100kBase);
-  const request = spyOn(globalThis, "fetch").mockResolvedValue(
+  using request = spyOn(globalThis, "fetch").mockResolvedValue(
     Response.json({
       model: EMBEDDING_MODEL,
       data: [
@@ -208,30 +208,26 @@ database.close();`,
       ],
     }),
   );
-  try {
-    const local = new LocalDeduplication(
-      {
-        ...options.environment,
-        CODEX_SECURITY_STATE_DIR: options.stateDirectory,
-        PYTHON: options.python,
-        OPENAI_API_KEY: "synthetic-key",
-      },
-      { repositoryId: prepare.repositoryId },
-      prepare.repositoryPath,
-    );
-    await local.prepare([finding], prepare.repositoryId);
-    expect(request).toHaveBeenCalledTimes(1);
-    const body = JSON.parse(String(request.mock.calls[0]![1]!.body)) as {
-      input: number[][];
-    };
-    expect(body.input).toHaveLength(1);
-    expect(body.input[0]).toEqual(encoding.encode(expectedInput, [], []));
-    expect(encoding.decode(body.input[0]!)).toBe(expectedInput);
-    await local.prepare([finding], prepare.repositoryId);
-    expect(request).toHaveBeenCalledTimes(1);
-  } finally {
-    request.mockRestore();
-  }
+  const local = new LocalDeduplication(
+    {
+      ...options.environment,
+      CODEX_SECURITY_STATE_DIR: options.stateDirectory,
+      PYTHON: options.python,
+      OPENAI_API_KEY: "synthetic-key",
+    },
+    { repositoryId: prepare.repositoryId },
+    prepare.repositoryPath,
+  );
+  await local.prepare([finding], prepare.repositoryId);
+  expect(request).toHaveBeenCalledTimes(1);
+  const body = JSON.parse(String(request.mock.calls[0]![1]!.body)) as {
+    input: number[][];
+  };
+  expect(body.input).toHaveLength(1);
+  expect(body.input[0]).toEqual(encoding.encode(expectedInput, [], []));
+  expect(encoding.decode(body.input[0]!)).toBe(expectedInput);
+  await local.prepare([finding], prepare.repositoryId);
+  expect(request).toHaveBeenCalledTimes(1);
 });
 
 test("pre-aborted native local dedupe does not initialize its database", async () => {

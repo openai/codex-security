@@ -206,7 +206,7 @@ describe("Codex sandbox probe", () => {
       await mkdir(scanDir, { mode: 0o700 });
       await writeFile(join(repository, "app.py"), "print('synthetic')\n");
       const command = await syntheticCodex(root, 1);
-      const client = new TestClient(
+      await using client = new TestClient(
         { pluginPath: await syntheticPlugin(root) },
         {
           environment: {
@@ -220,17 +220,14 @@ describe("Codex sandbox probe", () => {
           repositoryRevision: async () => "deadbeef",
         },
       );
-      try {
-        await expect(client.run(repository)).rejects.toMatchObject({
-          name: SandboxUnavailableError.name,
-          message: expect.stringContaining(SANDBOX_DENIAL),
-        });
-        expect(await readFile(`${command}.args`, "utf8")).toBe(
-          ["sandbox", "--", command, "--version", ""].join("\n"),
-        );
-      } finally {
-        await client.close();
-      }
+
+      await expect(client.run(repository)).rejects.toMatchObject({
+        name: SandboxUnavailableError.name,
+        message: expect.stringContaining(SANDBOX_DENIAL),
+      });
+      expect(await readFile(`${command}.args`, "utf8")).toBe(
+        ["sandbox", "--", command, "--version", ""].join("\n"),
+      );
     },
   );
 });

@@ -1,3 +1,4 @@
+import { fileStatusCommand } from "./support/chatgpt-credentials.js";
 import { readReviewState } from "./support/review-state.js";
 import { once } from "node:events";
 import { jsonLines, readJsonLines } from "./support/json.js";
@@ -512,11 +513,10 @@ describe("CodexSecurity orchestration", () => {
   test.each(["", " ", "a".repeat(65), "id\0suffix"])(
     "rejects invalid safety identifier %j before preparing the runtime",
     async (identifier) => {
-      const client = TestClient.withDependencies({});
+      await using client = TestClient.withDependencies({});
       await expect(
         client.run("/unused", { safetyIdentifier: identifier }),
       ).rejects.toThrow("safetyIdentifier must");
-      await client.close();
     },
   );
 
@@ -675,7 +675,7 @@ describe("CodexSecurity orchestration", () => {
   );
 
   test("validates local inputs before runtime or plugin Python discovery", async () => {
-    const client = new CodexSecurity({
+    await using client = new CodexSecurity({
       pythonPath: "/definitely/missing/python",
     });
     const onScanStarted = mock();
@@ -688,7 +688,6 @@ describe("CodexSecurity orchestration", () => {
     ).rejects.toBeInstanceOf(InvalidTargetError);
     expect(onScanStarted).not.toHaveBeenCalled();
     expect(onScanRegistered).not.toHaveBeenCalled();
-    await client.close();
   });
 
   test.skipIf(process.platform === "win32")(
@@ -899,7 +898,7 @@ describe("CodexSecurity orchestration", () => {
       "openai.gpt-6.1-sol",
       "openai.gpt-6-luna",
     ]) {
-      const configured = new TestClient(
+      await using configured = new TestClient(
         { codexOverrides: { model } },
         {
           prepareRuntime,
@@ -908,7 +907,6 @@ describe("CodexSecurity orchestration", () => {
       await expect(
         configured.preflight(repository, { maxCostUsd: 5 }),
       ).resolves.toMatchObject({ model, maxCostUsd: 5 });
-      await configured.close();
     }
     for (const maxCostUsd of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
       await expect(
@@ -1195,7 +1193,7 @@ describe("CodexSecurity orchestration", () => {
     let pythonEnvironment: Record<string, string | undefined> | undefined;
     const onAuthentication =
       mock<(authentication: ScanAuthentication) => void>();
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment: {
         OPENAI_API_KEY: "synthetic-openai-key",
         Codex_Api_Key: "synthetic-codex-key",
@@ -1237,7 +1235,6 @@ describe("CodexSecurity orchestration", () => {
         ),
       ).toBe(false);
     }
-    await client.close();
   });
 
   test.each(EXTERNAL_PROVIDER_CASES)(
@@ -1245,7 +1242,7 @@ describe("CodexSecurity orchestration", () => {
     async (name, provider, apiKey, model, providerConfig) => {
       const { repository } = await repositoryDirectories();
       const prepareRuntime = mock(rejecting("runtime must not start"));
-      const client = new TestClient(
+      await using client = new TestClient(
         {
           codexOverrides: {
             model,
@@ -1277,7 +1274,6 @@ describe("CodexSecurity orchestration", () => {
         }
       }
       expect(prepareRuntime).not.toHaveBeenCalled();
-      await client.close();
     },
   );
 
@@ -1330,7 +1326,7 @@ describe("CodexSecurity orchestration", () => {
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
         [apiKey]: `synthetic-${provider}-key`,
       };
-      const client = new TestClient(
+      await using client = new TestClient(
         {
           codexOverrides: {
             model,
@@ -1379,7 +1375,6 @@ describe("CodexSecurity orchestration", () => {
         competingApiKey,
       );
       expect(createCodex.mock.lastCall?.[0]?.apiKey).toBeUndefined();
-      await client.close();
     },
   );
 
@@ -1397,7 +1392,7 @@ describe("CodexSecurity orchestration", () => {
         AWS_DEFAULT_REGION: "us-east-2",
         ...credentials,
       };
-      const client = new TestClient(
+      await using client = new TestClient(
         {
           codexOverrides: {
             model: "openai.gpt-5.6-luna",
@@ -1457,7 +1452,6 @@ describe("CodexSecurity orchestration", () => {
         expect(createCodex.mock.lastCall?.[0]?.env).not.toHaveProperty(key);
       }
       expect(createCodex.mock.lastCall?.[0]?.apiKey).toBeUndefined();
-      await client.close();
     },
   );
 
@@ -1621,7 +1615,7 @@ describe("CodexSecurity orchestration", () => {
         join(codexHome, "auth.json"),
         JSON.stringify({ auth_mode: "chatgpt" }),
       );
-      const client = new TestClient(
+      await using client = new TestClient(
         { codexOverrides: { model_provider: "amazon-bedrock" } },
         {
           environment: { AWS_PROFILE: "synthetic-bedrock" },
@@ -1649,7 +1643,6 @@ describe("CodexSecurity orchestration", () => {
       await expect(client.run(repository, { mode })).rejects.toThrow(
         "Bedrock prompt captured",
       );
-      await client.close();
     },
   );
 
@@ -2233,7 +2226,7 @@ describe("CodexSecurity orchestration", () => {
 
   test("does not accept Bedrock credentials for an OpenAI scan", async () => {
     const { repository } = await repositoryDirectories();
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment: {
         AWS_BEARER_TOKEN_BEDROCK: "synthetic-bedrock-bearer",
         AWS_ACCESS_KEY_ID: "synthetic-aws-access-key",
@@ -2245,7 +2238,6 @@ describe("CodexSecurity orchestration", () => {
       method: "stored_credentials",
       verified: false,
     });
-    await client.close();
   });
 
   test.each(["onAuthentication", "onScanRegistered"] as const)(
@@ -2253,7 +2245,7 @@ describe("CodexSecurity orchestration", () => {
     async (observer) => {
       const { root, repository, codexHome } = await runtimeDirectories();
       const observerErrors: Array<[ScanObserverName, string]> = [];
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         prepareRuntime: async () => preparedRuntime(codexHome),
         resolvePluginPython: async () => "/managed/python",
         repositoryRevision: async () => null,
@@ -2268,7 +2260,6 @@ describe("CodexSecurity orchestration", () => {
         }),
       ).rejects.toThrow("scan did not start");
       expect(observerErrors).toEqual([[observer, "observer exploded"]]);
-      await client.close();
     },
   );
 
@@ -2276,7 +2267,7 @@ describe("CodexSecurity orchestration", () => {
     const { root, repository, codexHome } = await runtimeDirectories();
     const onOutputDirReady = mock();
     const onScanRegistered = mock();
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       prepareRuntime: async () => preparedRuntime(codexHome),
       resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => null,
@@ -2294,7 +2285,6 @@ describe("CodexSecurity orchestration", () => {
     ).rejects.toThrow("Output directory already registered");
     expect(onOutputDirReady).toHaveBeenCalled();
     expect(onScanRegistered).not.toHaveBeenCalled();
-    await client.close();
   });
 
   test("retains the registered scan ID when continuation storage becomes unavailable", async () => {
@@ -2414,7 +2404,7 @@ describe("CodexSecurity orchestration", () => {
       );
       const onAuthentication =
         mock<(authentication: ScanAuthentication) => void>();
-      const client = new TestClient(
+      await using client = new TestClient(
         { codexOverrides: { cli_auth_credentials_store: "file" } },
         {
           prepareRuntime: async () => preparedRuntime(codexHome),
@@ -2452,7 +2442,6 @@ describe("CodexSecurity orchestration", () => {
           ? "scan did not start"
           : "safetyIdentifier requires API-key authentication",
       );
-      await client.close();
     }
   });
 
@@ -2953,7 +2942,7 @@ if __name__ == "__main__":
     await mkdir(codexHome);
     let failedCleanupPath: string | undefined;
     const warnings = mock((_warning: string) => {});
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment: { OPENAI_API_KEY: "test-key" },
       prepareRuntime: async () => preparedRuntime(codexHome),
       resolvePluginPython: async () => "/managed/python",
@@ -2985,7 +2974,6 @@ if __name__ == "__main__":
         warning.startsWith("Could not clean up after the Codex Security scan:"),
       ),
     ).toHaveLength(1);
-    await client.close();
   });
 
   test("rejects overlapping scan output before runtime initialization", async () => {
@@ -4365,7 +4353,7 @@ if __name__ == "__main__":
   test("rejects a scan registration without an authoritative target contract", async () => {
     const { repository, codexHome, scanDir } = await scanDirectories();
 
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       runWorkbench: async (_options, args, input): Promise<JsonObject> =>
         args[0] === "register-cli-scan"
@@ -4380,7 +4368,6 @@ if __name__ == "__main__":
     await expect(client.run(repository)).rejects.toThrow(
       "invalid scan registration",
     );
-    await client.close();
   });
 
   test("fails a prepared scan before publishing rejected scan artifacts", async () => {
@@ -4638,7 +4625,7 @@ if __name__ == "__main__":
     async (itemType) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       const updates: ScanProgress[] = [];
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         runWorkbench: workbenchWithFileCount(4_207),
         createCodex: codexFactory(async (prompt: string) => {
@@ -4695,7 +4682,6 @@ if __name__ == "__main__":
         scanProgress("discovery", 250, 4_198),
         scanProgress("validation", 4_198, 4_198),
       ]);
-      await client.close();
     },
   );
 
@@ -12739,7 +12725,7 @@ if __name__ == "__main__":
     await mkdir(pluginRoot);
     const runtime = preparedRuntime(codexHome);
     const commands: string[] = [];
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       prepareRuntime: async () => ({
         ...runtime,
@@ -12762,7 +12748,6 @@ if __name__ == "__main__":
       "Installed plugin is missing scan skill: security-scan",
     );
     expect(commands).toEqual([]);
-    await client.close();
   });
 
   test.each([
@@ -12776,7 +12761,7 @@ if __name__ == "__main__":
       const { repository, codexHome, scanDir } = await scanDirectories();
       const scanId = "123e4567-e89b-12d3-a456-426614174000";
       let prompt = "";
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         runWorkbench: async (_options, args, input): Promise<JsonObject> => {
           if (args[0] === "register-cli-scan") {
@@ -12816,7 +12801,6 @@ if __name__ == "__main__":
       expect(prompt.includes("false_positive_feedback.json")).toBe(
         withFeedback,
       );
-      await client.close();
     },
   );
 
@@ -13453,7 +13437,7 @@ if __name__ == "__main__":
 
     for (const feedback of invalidFeedback) {
       const { repository, codexHome, scanDir } = await scanDirectories();
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         runWorkbench: async (_options, args, input): Promise<JsonObject> => {
           return args[0] === "get-scan-feedback"
@@ -13466,7 +13450,6 @@ if __name__ == "__main__":
       await expect(client.run(repository)).rejects.toThrow(
         "invalid false-positive feedback",
       );
-      await client.close();
     }
   });
 
@@ -13768,7 +13751,7 @@ if __name__ == "__main__":
       const scanFails = outcome === "failed";
       const controller = new AbortController();
 
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         createCodex: codexFactory(async (prompt: string) => {
           prompts.push(prompt);
@@ -13854,7 +13837,6 @@ if __name__ == "__main__":
             ]
           : [],
       );
-      await client.close();
     },
   );
 
@@ -14679,7 +14661,7 @@ if __name__ == "__main__":
       let workbenchGit = "";
       let prompt = "";
       let recipe: unknown;
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         prepareRuntime: runtimePreparer(codexHome, () => ({
           environment: {
@@ -14754,7 +14736,6 @@ if __name__ == "__main__":
         scanInputIdentity(scanPrompt, saved),
       );
       expect(await readdir(scanDir)).not.toContain("knowledge-base");
-      await client.close();
     },
   );
 
@@ -14764,7 +14745,7 @@ if __name__ == "__main__":
     await writeFile(knowledgeBase, "Authorization boundaries are in scope.\n");
     let knowledgeDirectory = "";
     let prompt = "";
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       createCodex: (options: CodexOptions) =>
         codexWithStream(async (input: string) => {
@@ -14783,7 +14764,6 @@ if __name__ == "__main__":
     ).rejects.toThrow("scan failed");
     expect(prompt).toContain("deep-discovery userContext");
     expect(existsSync(knowledgeDirectory)).toBe(false);
-    await client.close();
   });
 
   test("marks a started scan failed without masking its original error", async () => {
@@ -14857,7 +14837,7 @@ if __name__ == "__main__":
         client_secret_value: "SYNTHETIC correct horse battery staple",
       });
       const originalFailure = `--provider-error: token=SYNTHETIC_TOKEN ${quotedCredential}${suffix}`;
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         environment,
         prepareRuntime: runtimePreparer(codexHome, () => ({ environment })),
         resolvePluginPython: async () => python!,
@@ -14895,8 +14875,6 @@ if __name__ == "__main__":
         progress: { status: "failed" },
         failureMessage: Buffer.from(originalFailure).toString("utf8"),
       });
-
-      await client.close();
     },
   );
 
@@ -14943,7 +14921,7 @@ if __name__ == "__main__":
       linkedState,
       join(linkedState, "repository", "missing", "state"),
     ]) {
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         environment: { CODEX_SECURITY_STATE_DIR: stateDirectory },
         prepareRuntime: async () => fail("Runtime must not start"),
         resolvePluginPython: async () => "/managed/python",
@@ -14961,7 +14939,6 @@ if __name__ == "__main__":
       }
       if (stateDirectory !== root && stateDirectory !== linkedState)
         expect(existsSync(stateDirectory)).toBe(false);
-      await client.close();
     }
   });
 
@@ -15253,7 +15230,7 @@ if __name__ == "__main__":
     await mkdir(pluginRoot, { recursive: true });
     await mkdir(scanDir, { mode: 0o700 });
     const createCodex = mock(throwing("Codex should not start"));
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       prepareRuntime: runtimePreparer(codexHome, () => ({
         plugin: {
@@ -15269,7 +15246,6 @@ if __name__ == "__main__":
       "Shell-visible plugin root must be outside CODEX_HOME",
     );
     expect(createCodex).not.toHaveBeenCalled();
-    await client.close();
   });
 
   test("isolates selected native settings in current Deep worker snapshots", async () => {
@@ -16020,7 +15996,7 @@ if __name__ == "__main__":
         throw new Error("prompt captured");
       });
     });
-    const client = new TestClient(
+    await using client = new TestClient(
       {
         codexOverrides: {
           profile: "inherited",
@@ -16297,7 +16273,6 @@ if __name__ == "__main__":
           .sort(),
       );
     }
-    await client.close();
   });
 
   test("uses an existing Python scope generator from a custom plugin", async () => {
@@ -16389,7 +16364,7 @@ if __name__ == "__main__":
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     await writeFile(join(repository, "target.ts"), "export {};\n");
     let targetPathsFile: string | null = null;
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       createCodex: (options: CodexOptions) =>
         codexWithStream(async () => {
@@ -16409,7 +16384,6 @@ if __name__ == "__main__":
     ).rejects.toThrow("Coverage mode must be scoped_path");
     expect(targetPathsFile).not.toBeNull();
     expect(existsSync(targetPathsFile!)).toBe(false);
-    await client.close();
   });
 
   test("encodes valid Unicode Git refs as data before sending the scan prompt", async () => {
@@ -16552,7 +16526,7 @@ if __name__ == "__main__":
     );
     git("checkout", "-q", "main");
 
-    const client = TestClient.withDependencies({});
+    await using client = TestClient.withDependencies({});
     await expect(
       client.run(repository, {
         target: DiffTarget.refs({ base: "main", head: "feature" }),
@@ -16578,14 +16552,13 @@ if __name__ == "__main__":
         target: DiffTarget.refs({ base: "main", head: "feature" }),
       }),
     ).rejects.toThrow("Sparse checkouts are not supported");
-    await client.close();
   });
 
   test("reports effective ambient API-key authentication", async () => {
     const root = await temporaryDirectory();
     const codexHome = join(root, "codex-home");
     await mkdir(codexHome);
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment: { OPENAI_API_KEY: "ambient-key" },
       prepareRuntime: runtimePreparer(codexHome, () => ({
         environment: { CODEX_HOME: codexHome },
@@ -16596,7 +16569,6 @@ if __name__ == "__main__":
       authenticated: true,
       details: "Authenticated with an API key.",
     });
-    await client.close();
   });
 
   test("Windows shim fallback restores bundled tools in the child environment", async () => {
@@ -16696,7 +16668,7 @@ if __name__ == "__main__":
         PATH: tools,
       };
       const createCodex = mock(completedCodex(root));
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         environment,
         prepareRuntime: runtimePreparer(codexHome, () => ({
@@ -16704,27 +16676,24 @@ if __name__ == "__main__":
         })),
         createCodex,
       });
-      try {
-        await withProtectedExecutableRoots([repository], async () => {
-          const refused = `trusted PATH: ${executable}`;
-          const timeout = spyOn(AbortSignal, "timeout");
-          try {
-            await expect(
-              runtime.probeCodexSandbox({ command: executable }, environment),
-            ).rejects.toThrow(refused);
-            expect(timeout).not.toHaveBeenCalled();
-          } finally {
-            timeout.mockRestore();
-          }
-          await expect(client.run(repository)).rejects.toThrow(refused);
-        });
-        expect(existsSync(marker)).toBe(false);
-        expect(createCodex).not.toHaveBeenCalled();
-        await runtime.probeCodexSandbox({ command: executable }, environment);
-        expect(existsSync(marker)).toBe(true);
-      } finally {
-        await client.close();
-      }
+
+      await withProtectedExecutableRoots([repository], async () => {
+        const refused = `trusted PATH: ${executable}`;
+        const timeout = spyOn(AbortSignal, "timeout");
+        try {
+          await expect(
+            runtime.probeCodexSandbox({ command: executable }, environment),
+          ).rejects.toThrow(refused);
+          expect(timeout).not.toHaveBeenCalled();
+        } finally {
+          timeout.mockRestore();
+        }
+        await expect(client.run(repository)).rejects.toThrow(refused);
+      });
+      expect(existsSync(marker)).toBe(false);
+      expect(createCodex).not.toHaveBeenCalled();
+      await runtime.probeCodexSandbox({ command: executable }, environment);
+      expect(existsSync(marker)).toBe(true);
     },
   );
 
@@ -16747,7 +16716,7 @@ if __name__ == "__main__":
           ? resolveCodexCommand({}).command
           : executable;
       const createCodex = mock(completedCodex(root));
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         environment: {
           OPENAI_API_KEY: "ambient-key",
           CODEX_CLI_PATH: ` ${executable} `,
@@ -16784,7 +16753,6 @@ if __name__ == "__main__":
           ? [bundledTools, searchPath].join(delimiter)
           : searchPath,
       );
-      await client.close();
     },
   );
 
@@ -16895,26 +16863,25 @@ if __name__ == "__main__":
     const root = await temporaryDirectory();
     const stateDirectory = join(root, "state");
     const codexHome = join(stateDirectory, "codex-home");
-    const fakeCodex = join(root, "codex.mjs");
-    await writeFile(fakeCodex, "process.exitCode = 1;\n");
-    const fakeCommand = nodeCodex(fakeCodex);
     const client = new TestClient(
       { pluginPath: join(root, "missing-plugin") },
       {
         environment: {
           CODEX_HOME: join(root, "ambient-codex-home"),
           CODEX_SECURITY_STATE_DIR: stateDirectory,
-          ...fakeCommand.environment,
+          HOME: root,
+          USERPROFILE: root,
         },
+        resolveCodexCommand: () => fileStatusCommand(codexHome),
         prepareRuntime: async () =>
           fail("authentication must not initialize the plugin"),
-        resolveCodexCommand: () => fakeCommand.command,
       },
     );
 
     try {
       await expect(client.account()).resolves.toMatchObject({
         authenticated: false,
+        details: expect.stringContaining("Not logged in"),
       });
       expect(existsSync(join(codexHome, "config.toml"))).toBe(false);
       expect(existsSync(join(codexHome, "sdk-marketplace"))).toBe(false);
@@ -16927,23 +16894,13 @@ if __name__ == "__main__":
 
   test("passes environment API keys transiently without native login or keyring persistence", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
-    const fakeCodex = join(root, "codex.mjs");
-    const nativeLoginMarker = join(root, "native-api-key-login");
-    await writeFile(
-      fakeCodex,
-      `
-import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(nativeLoginMarker)}, "native login was invoked");
-process.exit(2);
-`,
-    );
-    const fakeCommand = nodeCodex(fakeCodex);
+    const resolveCommand = mock(throwing("Unexpected native command"));
     const createCodex = mock(completedCodex(root));
     const onAuthentication =
       mock<(authentication: ScanAuthentication) => void>();
     let pythonEnvironment: Record<string, string | undefined> | undefined;
     let pythonProtectedRoot: string | readonly string[] | undefined;
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment: {
         openai_api_key: "stale-key",
         OPENAI_API_KEY: "ambient-key",
@@ -16955,9 +16912,8 @@ process.exit(2);
         OpenAi_Api_Key: "mixed-case-openai-key",
         CODEX_API_KEY: "forwarded-codex-key",
         codex_api_key: "lowercase-codex-key",
-        ...fakeCommand.environment,
       })),
-      resolveCodexCommand: () => fakeCommand.command,
+      resolveCodexCommand: resolveCommand,
       resolvePluginPython: async (options) => {
         pythonEnvironment = options?.environment;
         pythonProtectedRoot = options?.protectedRoot;
@@ -16987,14 +16943,14 @@ process.exit(2);
         ["OPENAI_API_KEY", "CODEX_API_KEY"].includes(name.toUpperCase()),
       ),
     ).toBe(false);
-    expect(existsSync(nativeLoginMarker)).toBe(false);
+    expect(resolveCommand).not.toHaveBeenCalled();
+    expect(existsSync(join(codexHome, "auth.json"))).toBe(false);
     expect(pythonEnvironment).toMatchObject({
       openai_api_key: "stale-key",
       OPENAI_API_KEY: "ambient-key",
       Codex_Api_Key: "secondary-key",
     });
     expect(pythonProtectedRoot).toBe(await realpath(repository));
-    await client.close();
   });
 
   test.each(["ChatGPT", "an API key", "a personal access token"])(
@@ -17142,7 +17098,7 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
       mock<(authentication: ScanAuthentication) => void>();
     const selectedApiKeys: Array<string | undefined> = [];
     const codexEnvironments: Array<Record<string, string> | undefined> = [];
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment: {
         CODEX_HOME: ambientHome,
         OPENAI_API_KEY: "synthetic-openai-key",
@@ -17189,7 +17145,6 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
         ["OPENAI_API_KEY", "CODEX_API_KEY"].includes(name.toUpperCase()),
       ),
     ).toBe(false);
-    await client.close();
   });
 
   test("respects an external logout when reusing an API-key runtime", async () => {
@@ -17201,12 +17156,6 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
       join(ambientHome, "auth.json"),
       '{"auth_mode":"chatgpt"}\n',
     );
-    const fakeCodex = join(root, "logged-out.mjs");
-    await writeFile(
-      fakeCodex,
-      'console.error("Not logged in"); process.exit(1);',
-    );
-    const fake = nodeCodex(fakeCodex);
     const createCodex = mock(throwing("scan reached"));
     await using client = TestClient.withDependencies({
       environment: {
@@ -17214,11 +17163,12 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
         OPENAI_API_KEY: "synthetic-key",
       },
       ...scanRuntimeDependencies(codexHome, scanDir),
+      resolveCodexCommand: () => fileStatusCommand(codexHome),
       prepareRuntime: unauthenticatedRuntime(codexHome, () => ({
         CODEX_HOME: codexHome,
-        ...fake.environment,
+        HOME: root,
+        USERPROFILE: root,
       })),
-      resolveCodexCommand: () => fake.command,
       createCodex,
     });
     await expect(client.run(repository)).rejects.toThrow("scan reached");
@@ -17286,7 +17236,7 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
       OPENAI_API_KEY: "first-key",
     };
     const selectedKeys: Array<string | undefined> = [];
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment,
       ...scanRuntimeDependencies(codexHome, scanDir),
       prepareRuntime: unauthenticatedRuntime(codexHome),
@@ -17301,7 +17251,6 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
     await expect(client.run(repository)).rejects.toThrow("scan reached");
 
     expect(selectedKeys).toEqual(["first-key", "second-key"]);
-    await client.close();
   });
 
   test("revalidates an environment-only key before starting a scan", async () => {
@@ -17309,7 +17258,7 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
     const environment: Record<string, string | undefined> = {
       openai_api_key: "ambient-key",
     };
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment,
       prepareRuntime: unauthenticatedRuntime(codexHome, () => ({
         CODEX_HOME: codexHome,
@@ -17324,7 +17273,6 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
     await expect(client.run(repository)).rejects.toBeInstanceOf(
       AuthenticationRequiredError,
     );
-    await client.close();
   });
 
   test("does not continue a turn when close wins a runtime initialization race", async () => {

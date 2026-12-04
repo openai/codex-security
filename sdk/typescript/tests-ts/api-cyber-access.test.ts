@@ -108,7 +108,7 @@ test.each([
       return { events: deniedEvents() };
     });
     let recipe: JsonObject | undefined;
-    const client = new TestClient(
+    await using client = new TestClient(
       { codexOverrides: overrides as JsonObject },
       {
         environment: { OPENAI_API_KEY: "synthetic-api-key" },
@@ -128,67 +128,64 @@ test.each([
         },
       },
     );
-    try {
-      await expect(
-        client.run(repository, {
-          auth: "api-key",
-          cyberAccessProgram: program,
-        }),
-      ).rejects.toThrow(denied);
-      expect(runStreamed.mock.lastCall?.[1]?.cyberAccessProgram).toBe(program);
-      expect(recipe?.["cyberAccessProgram"]).toBe(program);
-      expect(clientOptions?.apiKey).toBe("synthetic-api-key");
-      const config = parseToml(await readFile(runtime.configPath, "utf8"));
-      const resolved = resolveCodexProfile(overrides as JsonObject);
-      const daybreak = resolved["daybreak"] as boolean | undefined;
-      expect(config["daybreak"]).toBe(daybreak);
-      expect(clientOptions?.config?.["daybreak"]).toBe(daybreak);
-      expect((recipe?.["config"] as JsonObject | undefined)?.["daybreak"]).toBe(
-        daybreak,
+
+    await expect(
+      client.run(repository, {
+        auth: "api-key",
+        cyberAccessProgram: program,
+      }),
+    ).rejects.toThrow(denied);
+    expect(runStreamed.mock.lastCall?.[1]?.cyberAccessProgram).toBe(program);
+    expect(recipe?.["cyberAccessProgram"]).toBe(program);
+    expect(clientOptions?.apiKey).toBe("synthetic-api-key");
+    const config = parseToml(await readFile(runtime.configPath, "utf8"));
+    const resolved = resolveCodexProfile(overrides as JsonObject);
+    const daybreak = resolved["daybreak"] as boolean | undefined;
+    expect(config["daybreak"]).toBe(daybreak);
+    expect(clientOptions?.config?.["daybreak"]).toBe(daybreak);
+    expect((recipe?.["config"] as JsonObject | undefined)?.["daybreak"]).toBe(
+      daybreak,
+    );
+    for (const snapshot of [
+      config,
+      clientOptions?.config,
+      recipe?.["config"] as JsonObject,
+    ]) {
+      expect(
+        (snapshot?.["features"] as JsonObject | undefined)?.["cli_daybreak"],
+      ).toBe(
+        (resolved["features"] as JsonObject | undefined)?.["cli_daybreak"],
       );
-      for (const snapshot of [
-        config,
-        clientOptions?.config,
-        recipe?.["config"] as JsonObject,
-      ]) {
-        expect(
-          (snapshot?.["features"] as JsonObject | undefined)?.["cli_daybreak"],
-        ).toBe(
-          (resolved["features"] as JsonObject | undefined)?.["cli_daybreak"],
-        );
-      }
-      if (program === undefined) {
-        expect(config).not.toHaveProperty("codex_security");
+    }
+    if (program === undefined) {
+      expect(config).not.toHaveProperty("codex_security");
+      expect(config["features"]).not.toHaveProperty(
+        "api_key_cyber_access_programs",
+      );
+      expect(clientOptions?.config?.["features"]).not.toHaveProperty(
+        "api_key_cyber_access_programs",
+      );
+    } else {
+      const expected = {
+        api_key_cyber_access_programs: !(
+          "features" in overrides &&
+          "api_key_cyber_access_programs" in overrides.features
+        ),
+        ...("profile" in overrides ? { api_key_model_discovery: false } : {}),
+      };
+      expect(config["codex_security"]).toEqual({
+        cyber_access_program: program,
+      });
+      expect(config["features"]).toMatchObject(expected);
+      expect(
+        resolveCodexProfile(clientOptions!.config as JsonObject)["features"],
+      ).toMatchObject(expected);
+      if (!("profile" in overrides)) {
         expect(config["features"]).not.toHaveProperty(
-          "api_key_cyber_access_programs",
+          "api_key_model_discovery",
         );
-        expect(clientOptions?.config?.["features"]).not.toHaveProperty(
-          "api_key_cyber_access_programs",
-        );
-      } else {
-        const expected = {
-          api_key_cyber_access_programs: !(
-            "features" in overrides &&
-            "api_key_cyber_access_programs" in overrides.features
-          ),
-          ...("profile" in overrides ? { api_key_model_discovery: false } : {}),
-        };
-        expect(config["codex_security"]).toEqual({
-          cyber_access_program: program,
-        });
-        expect(config["features"]).toMatchObject(expected);
-        expect(
-          resolveCodexProfile(clientOptions!.config as JsonObject)["features"],
-        ).toMatchObject(expected);
-        if (!("profile" in overrides)) {
-          expect(config["features"]).not.toHaveProperty(
-            "api_key_model_discovery",
-          );
-        }
-        expect(recipe?.["config"]).not.toHaveProperty("codex_security");
       }
-    } finally {
-      await client.close();
+      expect(recipe?.["config"]).not.toHaveProperty("codex_security");
     }
   },
 );

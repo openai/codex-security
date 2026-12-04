@@ -137,6 +137,7 @@ async function startPostScan(scenario: PostScanScenario) {
   });
   return {
     client,
+    [Symbol.asyncDispose]: () => client[Symbol.asyncDispose](),
     scan,
     scanDir,
     repository,
@@ -242,7 +243,7 @@ describe("completed scan follow-up instructions", () => {
   test.each(["removed", "rewritten", "updated model", "unchanged"])(
     "refreshes the model path after a successful follow-up leaves the document %s",
     async (change) => {
-      const fixture = await startPostScan({
+      await using fixture = await startPostScan({
         artifact: "threatmodel.md",
         initialContents: "# Saved model\n",
         threatModel: { summary: "Saved component boundaries." },
@@ -275,52 +276,45 @@ describe("completed scan follow-up instructions", () => {
           yield completedTurn({ input_tokens: 1000, output_tokens: 100 });
         },
       });
-      try {
-        const result = await fixture.scan;
-        expect(fixture.turns).toBe(2);
-        expect(result.threatModelPath).toBe(
-          change === "unchanged" ? fixture.artifactPath : null,
-        );
-        expect(result.threatModel).toEqual({
-          summary: "Saved component boundaries.",
-        });
-        expect(result.turnResult.finalResponse).toBe("scan complete");
-        expect(result.turnResult.usage).toMatchObject({ input_tokens: 10 });
-        expect(result.cost?.inputTokens).toBe(10);
-      } finally {
-        await fixture.client.close();
-      }
+
+      const result = await fixture.scan;
+      expect(fixture.turns).toBe(2);
+      expect(result.threatModelPath).toBe(
+        change === "unchanged" ? fixture.artifactPath : null,
+      );
+      expect(result.threatModel).toEqual({
+        summary: "Saved component boundaries.",
+      });
+      expect(result.turnResult.finalResponse).toBe("scan complete");
+      expect(result.turnResult.usage).toMatchObject({ input_tokens: 10 });
+      expect(result.cost?.inputTokens).toBe(10);
     },
   );
 
   test.each(ordinaryRestorationCases)(
     "restores completed scan artifacts after failed post-scan instructions: %s",
     async (_name, scenario) => {
-      const python = spyOn(runtime, "resolvePluginPython");
-      try {
-        const fixture = await startPostScan(scenario);
-        const result = await fixture.scan;
-        expect(result).toMatchObject({ scanDir: fixture.scanDir });
-        if (scenario.artifact === "threatmodel.md")
-          expect(result.threatModelPath).toBe(fixture.artifactPath);
-        expect(fixture.turns).toBe(2);
-        expect(await readFile(fixture.artifactPath)).toEqual(fixture.original);
-        await fixture.client.close();
-        expect(python).toHaveBeenCalled();
-        for (const [options] of python.mock.calls)
-          expect(options).toMatchObject({
-            configuredPath: fixture.python,
-            protectedRoot: fixture.repository,
-          });
-      } finally {
-        python.mockRestore();
-      }
+      using python = spyOn(runtime, "resolvePluginPython");
+      const fixture = await startPostScan(scenario);
+      const result = await fixture.scan;
+      expect(result).toMatchObject({ scanDir: fixture.scanDir });
+      if (scenario.artifact === "threatmodel.md")
+        expect(result.threatModelPath).toBe(fixture.artifactPath);
+      expect(fixture.turns).toBe(2);
+      expect(await readFile(fixture.artifactPath)).toEqual(fixture.original);
+      await fixture.client.close();
+      expect(python).toHaveBeenCalled();
+      for (const [options] of python.mock.calls)
+        expect(options).toMatchObject({
+          configuredPath: fixture.python,
+          protectedRoot: fixture.repository,
+        });
     },
   );
 
   test("does not rewrite artifacts unchanged by a failed follow-up", async () => {
     let before: { dev: number; ino: number; mtimeMs: number } | null = null;
-    const fixture = await startPostScan({
+    await using fixture = await startPostScan({
       artifact: "report.md",
       mutate: async ({ artifactPath }) => {
         const metadata = await stat(artifactPath);
@@ -338,7 +332,6 @@ describe("completed scan follow-up instructions", () => {
     expect(Number(after.dev)).toBe(before!.dev);
     expect(Number(after.ino)).toBe(before!.ino);
     expect(Number(after.mtimeMs)).toBe(before!.mtimeMs);
-    await fixture.client.close();
   });
 
   test.skipIf(process.platform === "win32")(
@@ -445,7 +438,7 @@ describe("completed scan follow-up instructions", () => {
   test.skipIf(process.platform === "win32")(
     "restores a changed artifact that cannot be read for comparison",
     async () => {
-      const fixture = await startPostScan({
+      await using fixture = await startPostScan({
         artifact: "report.md",
         mutate: async ({ artifactPath }) => {
           await writeFile(artifactPath, "# Incomplete draft\n");
@@ -455,12 +448,11 @@ describe("completed scan follow-up instructions", () => {
 
       expect(await fixture.scan).toMatchObject({ scanDir: fixture.scanDir });
       expect(await readFile(fixture.artifactPath)).toEqual(fixture.original);
-      await fixture.client.close();
     },
   );
 
   test("rejects a replaced artifact parent without writing through it", async () => {
-    const fixture = await startPostScan({
+    await using fixture = await startPostScan({
       artifact: "artifacts/worker.json",
       initialContents: '{"complete":true}\n',
       mutate: async ({ artifactPath, outside }) => {
@@ -479,13 +471,12 @@ describe("completed scan follow-up instructions", () => {
     expect(await readFile(join(fixture.outside, "worker.json"), "utf8")).toBe(
       "untouched\n",
     );
-    await fixture.client.close();
   });
 
   test("rejects an artifact parent swapped immediately before the bound write", async () => {
     let swapped = false;
     const artifact = "artifacts/worker.json";
-    const fixture = await startPostScan({
+    await using fixture = await startPostScan({
       artifact,
       initialContents: '{"complete":true}\n',
       mutate: async ({ artifactPath, outside }) => {
@@ -515,11 +506,10 @@ describe("completed scan follow-up instructions", () => {
     expect(await readFile(join(fixture.outside, "worker.json"), "utf8")).toBe(
       "untouched\n",
     );
-    await fixture.client.close();
   });
 
   test("rejects a scan root replaced after restoration setup", async () => {
-    const fixture = await startPostScan({
+    await using fixture = await startPostScan({
       artifact: "report.md",
       mutate: async ({ scanDir }) => {
         await rename(scanDir, `${scanDir}.original`);
@@ -532,7 +522,6 @@ describe("completed scan follow-up instructions", () => {
     expect(
       await readFile(join(fixture.scanDir, "scan-manifest.json"), "utf8"),
     ).toBe("untouched\n");
-    await fixture.client.close();
   });
 
   test.skipIf(process.platform === "win32")(

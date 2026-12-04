@@ -394,31 +394,28 @@ test.each([
         },
       });
     }
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment,
       runWorkbench: async (options, args, input) => {
         if (args[0] === "get-scan") expect(scenario).toBe("lost receipt");
         return runWorkbench(options, args, input);
       },
     });
-    try {
-      const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
-      const options = { workflowId: workflow.id, onLifecycle };
-      const result = await client.run(repository, options);
-      expect(result.cost).toEqual(expected);
-      expect(result.toJSON()["cost"]).toEqual(expected);
-      if (scenario === "lost receipt") {
-        expect(onLifecycle).toHaveBeenCalledWith(
-          expect.objectContaining({ scanId, status: "completed" }),
-        );
-        await client.run(repository, options);
-      }
-      expect(onLifecycle).toHaveBeenCalledTimes(
-        scenario === "lost receipt" ? 1 : 0,
+
+    const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
+    const options = { workflowId: workflow.id, onLifecycle };
+    const result = await client.run(repository, options);
+    expect(result.cost).toEqual(expected);
+    expect(result.toJSON()["cost"]).toEqual(expected);
+    if (scenario === "lost receipt") {
+      expect(onLifecycle).toHaveBeenCalledWith(
+        expect.objectContaining({ scanId, status: "completed" }),
       );
-    } finally {
-      await client.close();
+      await client.run(repository, options);
     }
+    expect(onLifecycle).toHaveBeenCalledTimes(
+      scenario === "lost receipt" ? 1 : 0,
+    );
   },
 );
 
@@ -457,7 +454,7 @@ test.each(["failed", "canceled", "running"] as const)(
     if (status === "canceled")
       await workbench(["cancel-scan", "--scan-id", scanId]);
     const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       environment,
       runWorkbench: async (options, args, input) => {
         if (
@@ -475,13 +472,10 @@ test.each(["failed", "canceled", "running"] as const)(
         return runWorkbench(options, args, input);
       },
     });
-    try {
-      await expect(
-        client.run(repository, { workflowId: workflow.id, onLifecycle }),
-      ).rejects.toThrow("Synthetic stop before retry");
-    } finally {
-      await client.close();
-    }
+
+    await expect(
+      client.run(repository, { workflowId: workflow.id, onLifecycle }),
+    ).rejects.toThrow("Synthetic stop before retry");
   },
 );
 

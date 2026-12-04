@@ -1,5 +1,6 @@
 import { gitText, nodeCommand } from "./support/shell.js";
 import { parseJsonLines } from "./support/json.js";
+import { preserveEnvironment } from "./support/environment.js";
 import {
   access,
   appendFile,
@@ -241,7 +242,7 @@ describe("multiscan", () => {
       const originalRm = filesystem.rm;
       let scanned = false;
       let rejectedCleanup = false;
-      const removeSpy = spyOn(filesystem, "rm").mockImplementation(
+      using _removeSpy = spyOn(filesystem, "rm").mockImplementation(
         async (...args: Parameters<typeof originalRm>) => {
           if (scanned && !rejectedCleanup && String(args[0]) === checkout) {
             rejectedCleanup = true;
@@ -266,33 +267,29 @@ describe("multiscan", () => {
       );
       const configured = options(paths, client(run), { maxAttempts: 1 });
 
-      try {
-        const summary = await runMultiscan(configured);
-        expect(summary).toMatchObject(
-          outcome === "completed"
-            ? { completed: 1, failed: 0 }
-            : { completed: 0, failed: 1 },
-        );
-        const receipts = await results(summary.resultsPath);
-        expect(receipts).toHaveLength(1);
-        expect(receipts[0]).toMatchObject({ status: outcome });
-        expect(receipts[0]?.["cleanupPending"]).toBe(
-          outcome === "completed" ? "checkout" : undefined,
-        );
-        const error = String(receipts[0]?.["error"]);
-        expect(error).toContain("Multiscan checkout cleanup failed");
-        if (outcome === "failed") {
-          expect(error).toContain("ORIGINAL_SCAN_FAILURE");
-        } else {
-          expect((await lstat(checkout)).isDirectory()).toBe(true);
-          expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
-          expect(run).toHaveBeenCalledTimes(1);
-          await expect(lstat(checkout)).rejects.toMatchObject({
-            code: "ENOENT",
-          });
-        }
-      } finally {
-        removeSpy.mockRestore();
+      const summary = await runMultiscan(configured);
+      expect(summary).toMatchObject(
+        outcome === "completed"
+          ? { completed: 1, failed: 0 }
+          : { completed: 0, failed: 1 },
+      );
+      const receipts = await results(summary.resultsPath);
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]).toMatchObject({ status: outcome });
+      expect(receipts[0]?.["cleanupPending"]).toBe(
+        outcome === "completed" ? "checkout" : undefined,
+      );
+      const error = String(receipts[0]?.["error"]);
+      expect(error).toContain("Multiscan checkout cleanup failed");
+      if (outcome === "failed") {
+        expect(error).toContain("ORIGINAL_SCAN_FAILURE");
+      } else {
+        expect((await lstat(checkout)).isDirectory()).toBe(true);
+        expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
+        expect(run).toHaveBeenCalledTimes(1);
+        await expect(lstat(checkout)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
       }
     },
   );
@@ -315,7 +312,7 @@ describe("multiscan", () => {
     const originalRm = filesystem.rm;
     const originalOpen = filesystem.open;
     let diagnosticWrites = 0;
-    const openSpy = spyOn(filesystem, "open").mockImplementation(
+    using _openSpy = spyOn(filesystem, "open").mockImplementation(
       async (...args: Parameters<typeof originalOpen>) => {
         const file = await Reflect.apply(originalOpen, filesystem, args);
         if (String(args[0]) === join(paths.output, "results.jsonl")) {
@@ -339,7 +336,7 @@ describe("multiscan", () => {
     );
     let scanned = false;
     let rejectedCleanup = false;
-    const removeSpy = spyOn(filesystem, "rm").mockImplementation(
+    using _removeSpy = spyOn(filesystem, "rm").mockImplementation(
       async (...args: Parameters<typeof originalRm>) => {
         if (scanned && !rejectedCleanup && String(args[0]) === checkout) {
           rejectedCleanup = true;
@@ -367,49 +364,44 @@ describe("multiscan", () => {
       onProgress: (event) => progress.push(event),
     });
 
-    try {
-      const summary = await runMultiscan(configured);
-      expect(summary).toMatchObject({ completed: 2, failed: 0, skipped: 0 });
-      expect(
-        progress.find(
-          (event) =>
-            event.repository === "stubborn" && event.status === "completed",
-        ),
-      ).toMatchObject({
-        repository: "stubborn",
-        attempt: 2,
-        status: "completed",
-        error: expect.stringContaining("Multiscan checkout cleanup failed"),
-      });
-      const receipts = await results(summary.resultsPath);
-      const recovered = receipts.find(
-        (receipt) =>
-          receipt["id"] === "stubborn" && receipt["status"] === "completed",
-      );
-      expect(recovered).toMatchObject({
-        status: "completed",
-        attempt: 2,
-        cleanupPending: "recovery-checkout",
-      });
-      expect(recovered).not.toHaveProperty("error");
-      expect(receipts.at(-1)).toMatchObject({
-        id: "next",
-        status: "completed",
-      });
-      expect(diagnosticWrites).toBe(0);
-      expect((await lstat(checkout)).isDirectory()).toBe(true);
+    const summary = await runMultiscan(configured);
+    expect(summary).toMatchObject({ completed: 2, failed: 0, skipped: 0 });
+    expect(
+      progress.find(
+        (event) =>
+          event.repository === "stubborn" && event.status === "completed",
+      ),
+    ).toMatchObject({
+      repository: "stubborn",
+      attempt: 2,
+      status: "completed",
+      error: expect.stringContaining("Multiscan checkout cleanup failed"),
+    });
+    const receipts = await results(summary.resultsPath);
+    const recovered = receipts.find(
+      (receipt) =>
+        receipt["id"] === "stubborn" && receipt["status"] === "completed",
+    );
+    expect(recovered).toMatchObject({
+      status: "completed",
+      attempt: 2,
+      cleanupPending: "recovery-checkout",
+    });
+    expect(recovered).not.toHaveProperty("error");
+    expect(receipts.at(-1)).toMatchObject({
+      id: "next",
+      status: "completed",
+    });
+    expect(diagnosticWrites).toBe(0);
+    expect((await lstat(checkout)).isDirectory()).toBe(true);
 
-      expect(await runMultiscan(options(paths, client(run)))).toMatchObject({
-        completed: 2,
-        failed: 0,
-        skipped: 2,
-      });
-      expect(run).toHaveBeenCalledTimes(2);
-      await expect(lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
-    } finally {
-      removeSpy.mockRestore();
-      openSpy.mockRestore();
-    }
+    expect(await runMultiscan(options(paths, client(run)))).toMatchObject({
+      completed: 2,
+      failed: 0,
+      skipped: 2,
+    });
+    expect(run).toHaveBeenCalledTimes(2);
+    await expect(lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("reuses recovered completion saved before checkout removal", async () => {
@@ -1003,7 +995,7 @@ describe("multiscan", () => {
     const lock = join(paths.output, ".lock");
     const ownerPath = join(lock, "owner.json");
     const originalWriteFile = filesystem.writeFile;
-    const writeOwner = spyOn(filesystem, "writeFile").mockImplementation(
+    using writeOwner = spyOn(filesystem, "writeFile").mockImplementation(
       async (path, data, options) => {
         if (String(path) !== ownerPath) {
           return await originalWriteFile(path, data, options);
@@ -1016,17 +1008,13 @@ describe("multiscan", () => {
     );
     const security = client(completeRun);
 
-    try {
-      await expect(runMultiscan(options(paths, security))).rejects.toThrow(
-        "could not publish lock owner",
-      );
-      await expect(access(lock)).rejects.toThrow();
-      await expect(
-        runMultiscan(options(paths, security)),
-      ).resolves.toMatchObject({ completed: 1 });
-    } finally {
-      writeOwner.mockRestore();
-    }
+    await expect(runMultiscan(options(paths, security))).rejects.toThrow(
+      "could not publish lock owner",
+    );
+    await expect(access(lock)).rejects.toThrow();
+    await expect(runMultiscan(options(paths, security))).resolves.toMatchObject(
+      { completed: 1 },
+    );
   });
 
   test.each([false, true])(
@@ -1055,7 +1043,7 @@ describe("multiscan", () => {
       let replaced = false;
       const originalLstat = filesystem.lstat;
       const originalWriteFile = filesystem.writeFile;
-      const readLock = spyOn(filesystem, "lstat").mockImplementation((async (
+      using _readLock = spyOn(filesystem, "lstat").mockImplementation((async (
         ...args: Parameters<typeof filesystem.lstat>
       ) => {
         const metadata = await originalLstat(...args);
@@ -1066,7 +1054,7 @@ describe("multiscan", () => {
         }
         return metadata;
       }) as typeof filesystem.lstat);
-      const writeOwner = spyOn(filesystem, "writeFile").mockImplementation(
+      using writeOwner = spyOn(filesystem, "writeFile").mockImplementation(
         async (path, data, options) => {
           if (String(path) !== ownerPath) {
             return await originalWriteFile(path, data, options);
@@ -1084,17 +1072,12 @@ describe("multiscan", () => {
         },
       );
 
-      try {
-        await expect(
-          runMultiscan(options(paths, client(completeRun))),
-        ).rejects.toThrow("replacement already owns the lock");
-        await access(lock);
-        if (ownerPublished) {
-          expect(await readFile(ownerPath, "utf8")).toBe(replacement);
-        }
-      } finally {
-        writeOwner.mockRestore();
-        readLock.mockRestore();
+      await expect(
+        runMultiscan(options(paths, client(completeRun))),
+      ).rejects.toThrow("replacement already owns the lock");
+      await access(lock);
+      if (ownerPublished) {
+        expect(await readFile(ownerPath, "utf8")).toBe(replacement);
       }
     },
   );
@@ -1244,13 +1227,11 @@ describe("multiscan", () => {
       shimDirectories.push(wrapperBin, operatorBin);
     }
     const previousDirectory = process.cwd();
-    const environment = new Map(
-      [
-        "PATH",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_KEY_0",
-        "GIT_CONFIG_VALUE_0",
-      ].map((name) => [name, process.env[name]] as const),
+    using environment = preserveEnvironment(
+      "PATH",
+      "GIT_CONFIG_COUNT",
+      "GIT_CONFIG_KEY_0",
+      "GIT_CONFIG_VALUE_0",
     );
 
     try {
@@ -1285,10 +1266,6 @@ describe("multiscan", () => {
       expect(summary).toMatchObject({ completed: 2, failed: 0 });
     } finally {
       process.chdir(previousDirectory);
-      for (const [name, value] of environment) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
     }
   });
 
@@ -1313,45 +1290,38 @@ describe("multiscan", () => {
       "gIt_Object_Directory",
       "Git_Alternate_Object_Directories",
     ];
-    const previous = new Map(
-      [...repositoryVariables, "GIT_TRACE2_EVENT", "GIT_TRACE2_ENV_VARS"].map(
-        (name) => [name, process.env[name]] as const,
-      ),
+    using _environment = preserveEnvironment(
+      ...repositoryVariables,
+      "GIT_TRACE2_EVENT",
+      "GIT_TRACE2_ENV_VARS",
     );
 
-    try {
-      for (const name of repositoryVariables) {
-        process.env[name] = join(paths.root, `missing-${name}`);
-      }
-      process.env["GIT_TRACE2_EVENT"] = trace;
-      process.env["GIT_TRACE2_ENV_VARS"] = repositoryVariables.join(",");
-      const inherited = repositoryVariables.map((name) => process.env[name]);
-
-      const summary = await runMultiscan(options(paths, client(completeRun)));
-      expect(summary).toMatchObject({ completed: 1, failed: 0 });
-      const resumed = await runMultiscan(options(paths, client(completeRun)));
-      expect(resumed).toMatchObject({ completed: 1, skipped: 1, failed: 0 });
-      expect(repositoryVariables.map((name) => process.env[name])).toEqual(
-        inherited,
-      );
-
-      const leakedVariables = parseJsonLines<{
-        event: string;
-        param?: string;
-        value?: string;
-      }>(await readFile(trace, "utf8")).filter(
-        (event) =>
-          event.event === "def_param" &&
-          repositoryVariables.includes(event.param ?? "") &&
-          event.value === join(paths.root, `missing-${event.param}`),
-      );
-      expect(leakedVariables).toEqual([]);
-    } finally {
-      for (const [name, value] of previous) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+    for (const name of repositoryVariables) {
+      process.env[name] = join(paths.root, `missing-${name}`);
     }
+    process.env["GIT_TRACE2_EVENT"] = trace;
+    process.env["GIT_TRACE2_ENV_VARS"] = repositoryVariables.join(",");
+    const inherited = repositoryVariables.map((name) => process.env[name]);
+
+    const summary = await runMultiscan(options(paths, client(completeRun)));
+    expect(summary).toMatchObject({ completed: 1, failed: 0 });
+    const resumed = await runMultiscan(options(paths, client(completeRun)));
+    expect(resumed).toMatchObject({ completed: 1, skipped: 1, failed: 0 });
+    expect(repositoryVariables.map((name) => process.env[name])).toEqual(
+      inherited,
+    );
+
+    const leakedVariables = parseJsonLines<{
+      event: string;
+      param?: string;
+      value?: string;
+    }>(await readFile(trace, "utf8")).filter(
+      (event) =>
+        event.event === "def_param" &&
+        repositoryVariables.includes(event.param ?? "") &&
+        event.value === join(paths.root, `missing-${event.param}`),
+    );
+    expect(leakedVariables).toEqual([]);
   });
 
   test("rejects output-directory symlinks before deleting external checkouts", async () => {
@@ -1381,7 +1351,7 @@ describe("multiscan", () => {
     const external = join(paths.root, "external");
     await mkdir(external, { mode: 0o700 });
     const originalLstat = filesystem.lstat;
-    const inspectOutput = spyOn(filesystem, "lstat").mockImplementation(
+    using _inspectOutput = spyOn(filesystem, "lstat").mockImplementation(
       async (path, options) => {
         try {
           return (await originalLstat(path, options as never)) as never;
@@ -1400,14 +1370,10 @@ describe("multiscan", () => {
         }
       },
     );
-    try {
-      await expect(
-        runMultiscan(options(paths, client(completeRun))),
-      ).rejects.toThrow("symbolic links");
-      expect(await readdir(external)).toEqual([]);
-    } finally {
-      inspectOutput.mockRestore();
-    }
+    await expect(
+      runMultiscan(options(paths, client(completeRun))),
+    ).rejects.toThrow("symbolic links");
+    expect(await readdir(external)).toEqual([]);
   });
 
   test("rejects linked task artifact directories without touching external files", async () => {
@@ -1482,7 +1448,7 @@ describe("multiscan", () => {
     const canonicalOutput = await realpath(paths.output);
     const firstExactIdentity = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
     let outputInspections = 0;
-    const inspectOutput = spyOn(filesystem, "lstat").mockImplementation(
+    using _inspectOutput = spyOn(filesystem, "lstat").mockImplementation(
       async (path, options) => {
         const stats = await originalLstat(path, options as never);
         if (String(path) !== paths.output && String(path) !== canonicalOutput) {
@@ -1504,14 +1470,10 @@ describe("multiscan", () => {
     );
     const scans = mock(completeRun);
 
-    try {
-      await expect(runMultiscan(options(paths, client(scans)))).rejects.toThrow(
-        "changed during preparation",
-      );
-      expect(scans.mock.calls.length).toBe(0);
-    } finally {
-      inspectOutput.mockRestore();
-    }
+    await expect(runMultiscan(options(paths, client(scans)))).rejects.toThrow(
+      "changed during preparation",
+    );
+    expect(scans.mock.calls.length).toBe(0);
   });
 
   testPosix(
@@ -1671,17 +1633,13 @@ test.each([
       expect(git(checkout, "rev-parse", "HEAD")).toBe(repo.revision);
       return completeRun(checkout, scanOptions);
     });
-    const previous = process.env["GIT_DEFAULT_HASH"];
+    using _environment = preserveEnvironment("GIT_DEFAULT_HASH");
     process.env["GIT_DEFAULT_HASH"] = defaultFormat;
-    try {
-      const result = await runMultiscan(options(paths, client(run)));
-      expect(result.failed).toBe(0);
-      expect(run).toHaveBeenCalledTimes(1);
-      expect(process.env["GIT_DEFAULT_HASH"]).toBe(defaultFormat);
-    } finally {
-      if (previous === undefined) delete process.env["GIT_DEFAULT_HASH"];
-      else process.env["GIT_DEFAULT_HASH"] = previous;
-    }
+
+    const result = await runMultiscan(options(paths, client(run)));
+    expect(result.failed).toBe(0);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(process.env["GIT_DEFAULT_HASH"]).toBe(defaultFormat);
   },
 );
 
@@ -1720,19 +1678,15 @@ exec '${command!.executable.replaceAll("'", "'\\''")}' "$@"
 `,
       { mode: 0o700 },
     );
-    const previousPath = process.env["PATH"];
-    process.env["PATH"] = `${bin}:${previousPath ?? ""}`;
-    try {
-      const run = mock(async (checkout: string, scanOptions = {}) => {
-        expect(git(checkout, "rev-parse", "HEAD")).toBe(source.revision);
-        return completeRun(checkout, scanOptions);
-      });
-      const result = await runMultiscan(options(paths, client(run)));
-      expect(result.failed).toBe(0);
-      expect(run).toHaveBeenCalledTimes(1);
-    } finally {
-      if (previousPath === undefined) delete process.env["PATH"];
-      else process.env["PATH"] = previousPath;
-    }
+    using previous = preserveEnvironment("PATH");
+    process.env["PATH"] = `${bin}:${previous.get("PATH") ?? ""}`;
+
+    const run = mock(async (checkout: string, scanOptions = {}) => {
+      expect(git(checkout, "rev-parse", "HEAD")).toBe(source.revision);
+      return completeRun(checkout, scanOptions);
+    });
+    const result = await runMultiscan(options(paths, client(run)));
+    expect(result.failed).toBe(0);
+    expect(run).toHaveBeenCalledTimes(1);
   },
 );
