@@ -2707,7 +2707,7 @@ describe("CodexSecurity orchestration", () => {
         ? "register_windows_resume_output"
         : afterRename
           ? "insert_running_scan"
-          : "directory_snapshot_regular_file_count";
+          : "capture_source_scopes";
       const framedArgument = "--fixture-message=出力\0literal\nsecond line";
       const entrypoint = join(pluginRoot, "scripts", "workbench_db.py");
       const controlledScript = guardCreated
@@ -15599,7 +15599,7 @@ if __name__ == "__main__":
         repository,
       ]);
       const scans = history["scans"] as {
-        progress: { coverage: { filesTotal: number } };
+        progress: { coverage: { filesTotal: number | null } };
       }[];
       return scans[0]?.progress.coverage.filesTotal;
     }
@@ -15658,20 +15658,13 @@ if __name__ == "__main__":
           }),
       },
     );
-    const progress: ScanProgress[] = [];
     try {
       process.chdir(caller);
       await expect(
         client.run(repository, {
           target: ["src/a.py", "src/keep.tmp"],
-          onProgress: (update) => {
-            progress.push(update);
-          },
         }),
       ).rejects.toThrow("scoped inventory captured");
-      expect(progress).toContainEqual(
-        expect.objectContaining({ filesTotal: 2 }),
-      );
       expect(await historyTotal()).toBe(2);
     } finally {
       process.chdir(previousDirectory);
@@ -15679,13 +15672,9 @@ if __name__ == "__main__":
     }
   });
 
-  test.each([
-    { registration: 1, parentMarker: true },
-    { registration: 2, parentMarker: true },
-    { registration: 2, parentMarker: false },
-  ])(
-    "saves the selected sandbox inventory count for overlapping paths (registration $registration, parent marker $parentMarker)",
-    async ({ registration, parentMarker }) => {
+  test.each([false, true])(
+    "saves the selected sandbox inventory count for overlapping paths (parent marker %p)",
+    async (parentMarker) => {
       const {
         repository,
         scanDir,
@@ -15695,10 +15684,6 @@ if __name__ == "__main__":
         historyTotal,
         workbench,
       } = await scopedInventoryFixture();
-      if (registration === 1) {
-        for (const file of ["keep.tmp", "skip.tmp", "native-ignore.ts"])
-          await rm(join(repository, "src", file));
-      }
       const progress: ScanProgress[] = [];
       let scanId = "";
       await using client = new TestClient(
@@ -15709,10 +15694,6 @@ if __name__ == "__main__":
             codexWithStream(async () => {
               const env = options.env!;
               scanId = env["CODEX_SECURITY_SCAN_ID"]!;
-              expect(progress[0]).toEqual(
-                scanProgress("threat_model", 0, registration),
-              );
-              expect(await historyTotal()).toBe(registration);
               runSelectedHelper({
                 ...env,
                 CODEX_SECURITY_REPOSITORY:
@@ -15756,7 +15737,7 @@ if __name__ == "__main__":
           },
         }),
       ).rejects.toThrow("sandbox inventory captured");
-      expect(progress.at(-1)?.filesTotal).toBe(parentMarker ? 1 : registration);
+      if (parentMarker) expect(progress.at(-1)?.filesTotal).toBe(1);
       const detail = await runWorkbench(workbench, [
         "get-scan",
         "--scan-id",
@@ -15770,7 +15751,7 @@ if __name__ == "__main__":
   );
 
   test.each(["different scope file", "partial output"])(
-    "retains the registered count for a %s",
+    "keeps the count unknown for a %s",
     async (problem) => {
       const {
         root,
@@ -15787,7 +15768,6 @@ if __name__ == "__main__":
           ...dependencies,
           createCodex: (options) =>
             codexWithStream(async () => {
-              expect(await historyTotal()).toBe(3);
               const env = options.env!;
               const output = join(scanDir, "scoped-source-input.jsonl");
               const receipt = join(scanDir, "scoped-source-input.receipt.json");
@@ -15824,7 +15804,7 @@ if __name__ == "__main__":
       await expect(
         client.run(repository, { target: ["src", "src/keep.tmp"] }),
       ).rejects.toThrow("inventory stopped");
-      expect(await historyTotal()).toBe(3);
+      expect(await historyTotal()).toBeNull();
     },
   );
 

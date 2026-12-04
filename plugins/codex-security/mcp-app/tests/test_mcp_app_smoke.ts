@@ -2467,7 +2467,7 @@ try {
   );
   assert.deepEqual(updated.structuredContent.scan.progress.coverage, {
     closedRows: 22,
-    filesTotal: 1,
+    filesTotal: null,
     worklistRows: 31,
   });
   assert.deepEqual(updated.structuredContent.scan.progress.phaseProgress, {

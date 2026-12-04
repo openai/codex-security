@@ -26,7 +26,6 @@ from workbench.storage import (
 )
 from workbench_constants import PHASES
 from workbench_source_scopes import capture_source_scopes
-from workbench_target import directory_snapshot_regular_file_count
 from workbench_target_state import require_scan_checkout_owner
 from workbench_validation import (
     optional_text,
@@ -851,9 +850,6 @@ def begin_deep_scan_for_target(
     target_metadata = target.stat()
     target_identity = dependencies().scan_target_identity(target, None, metadata=target_metadata)
     revision, target_snapshot_digest, target_device, target_inode = target_identity
-    scope_file_count = directory_snapshot_regular_file_count(
-        target if scope == "." else target / scope
-    )
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         existing = existing_deep_scan_for_target(connection, thread_id, target_path, scope)
@@ -950,7 +946,6 @@ def begin_deep_scan_for_target(
             source_scopes=source_scopes,
             target_root=target_root,
             target_summary=None,
-            scope_file_count=scope_file_count,
             timestamp=timestamp,
             handoff_status="delivered",
             model=model,

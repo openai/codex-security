@@ -502,7 +502,7 @@ with ExitStack() as stack:
             target_identity=("synthetic", None, 7, metadata[str(target)].st_ino),
             repository_generation=registration.repository_generation,
             source_scopes={"version": 1, "revision": "synthetic", "scopes": []},
-            target_root=root / "artifacts", target_summary=None, scope_file_count=0,
+            target_root=root / "artifacts", target_summary=None,
             timestamp=timestamp, scan_dir=root / "artifacts" / "current",
         )
         connection.commit()
@@ -514,7 +514,6 @@ with ExitStack() as stack:
                 "require_scope": ".", "existing_deep_scan_for_target": None,
                 "terminal_deep_scan_for_target_snapshot": None,
                 "scan_target_identity": ("synthetic", "snapshot", 7, metadata[str(target)].st_ino),
-                "directory_snapshot_regular_file_count": 0,
                 "effective_deep_scan_config": {"settings": {}}, "now": timestamp,
                 "state_dir": root,
             }.items():
@@ -587,7 +586,6 @@ with ExitStack() as stack:
                     mocks.enter_context(patch.object(module, "require_uuid", side_effect=lambda value, label: value))
                     owner = deep_workbench.dependencies() if module is deep_workbench else module
                     mocks.enter_context(patch.object(owner, "require_remediation_target", return_value=target))
-                    mocks.enter_context(patch.object(module, "directory_snapshot_regular_file_count", return_value=0))
                 mocks.enter_context(patch.object(workbench, "workspace_state", return_value={}))
                 mocks.enter_context(patch.object(workbench, "scan_context", return_value={}))
                 mocks.enter_context(patch.object(workbench, "inspect_setup_values", return_value={
@@ -961,7 +959,6 @@ with ExitStack() as stack:
                     "require_target": target,
                     "parse_scan_recipe": {"target": {"kind": "repository", "paths": []}, "mode": "standard"},
                     "prepare_cli_scan_target": (("synthetic", None, 7, 8), None),
-                    "directory_snapshot_regular_file_count": 0,
                 }.items():
                     mocks.enter_context(patch.object(workbench, name, return_value=value))
                 mocks.enter_context(patch.object(workbench, "require_scannable_target"))
@@ -1136,7 +1133,6 @@ with ExitStack() as stack:
         stack.enter_context(patch.object(workbench, "require_remediation_target", return_value=target))
         stack.enter_context(patch.object(workbench, "require_scannable_target"))
         stack.enter_context(patch.object(workbench, "require_scope", return_value="."))
-        stack.enter_context(patch.object(workbench, "directory_snapshot_regular_file_count", return_value=0))
         stack.enter_context(patch.object(workbench, "scan_target_identity", return_value=("synthetic", None, 7, metadata[str(target)].st_ino)))
         stack.enter_context(patch.object(workbench, "scan_target_root", return_value=target_root))
         checks = []
@@ -1247,7 +1243,6 @@ with ExitStack() as stack:
         stack.enter_context(patch.object(scan_start, "require_target", return_value=Path(paths["requested"])))
         stack.enter_context(patch.object(workbench, "require_scannable_target"))
         stack.enter_context(patch.object(workbench, "require_canonical_scan_directory", return_value=scan_dir))
-        stack.enter_context(patch.object(workbench, "directory_snapshot_regular_file_count", return_value=0))
         target_identity = ("synthetic", "snapshot", 7, metadata[paths["requested"]].st_ino)
         stack.enter_context(patch.object(workbench, "prepare_cli_scan_target", return_value=(target_identity, None)))
         stack.enter_context(patch.object(workbench, "require_uuid", side_effect=lambda value, label: value))

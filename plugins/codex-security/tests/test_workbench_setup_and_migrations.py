@@ -807,29 +807,29 @@ def test_workbench_does_not_run_fsmonitor_during_scan_start(tmp_path: Path) -> N
     assert not marker.exists()
 
 
-def test_workbench_counts_scope_before_taking_sqlite_writer_lock(tmp_path: Path) -> None:
+def test_workbench_fingerprints_before_taking_sqlite_writer_lock(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     (target / "source.py").write_text("print('fixture')\n")
     workspace = create_saved_workspace(state_dir, target)
     database = state_dir / "workbench.sqlite3"
     namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
     start_scan = namespace["start_scan"]
-    count_files = start_scan.__globals__["directory_snapshot_regular_file_count"]
+    identity = start_scan.__globals__["scan_target_identity"]
 
     with sqlite3.connect(database) as connection:
         connection.row_factory = sqlite3.Row
 
-        def count_without_writer_lock(scope: Path) -> int:
+        def identity_without_writer_lock(*args, **kwargs):
             assert not connection.in_transaction
             with sqlite3.connect(database, timeout=0) as writer:
                 writer.execute("BEGIN IMMEDIATE")
-            return count_files(scope)
+            return identity(*args, **kwargs)
 
         with mock.patch.dict(
             start_scan.__globals__,
-            {"directory_snapshot_regular_file_count": count_without_writer_lock},
+            {"scan_target_identity": identity_without_writer_lock},
         ):
-            started = start_scan(
+            start_scan(
                 connection,
                 argparse.Namespace(
                     model=None,
@@ -838,8 +838,6 @@ def test_workbench_counts_scope_before_taking_sqlite_writer_lock(tmp_path: Path)
                     scan_root=str(tmp_path / "scans"),
                 ),
             )
-
-    assert started["results"]["progress"]["coverage"]["filesTotal"] == 1
 
 
 def initialize_git_repository_with_submodule(target: Path, dependency: Path) -> None:

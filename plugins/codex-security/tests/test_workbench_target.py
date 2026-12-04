@@ -51,7 +51,6 @@ def test_register_local_diff_with_renamed_source(
     selected: tuple[str, str],
     count: int,
 ) -> None:
-    import workbench_db
     import workbench_target
 
     target = tmp_path / "repository"
@@ -70,7 +69,7 @@ def test_register_local_diff_with_renamed_source(
         (target / selected[0], selected[1])
     ]
     diff = {"kind": "working_tree", "baseRevision": "HEAD", "headRevision": "HEAD"}
-    assert workbench_db.scan_scope_file_count(target, ["."], diff) == count
+    assert workbench_target.diff_scope_file_count(target, diff) == count
 
 
 @pytest.fixture(
