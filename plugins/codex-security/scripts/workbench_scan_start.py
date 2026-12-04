@@ -183,7 +183,7 @@ def scan_output_overlaps_target(scan_dir: Path, repository: Path) -> bool:
 
 
 def _archive_owner(
-    connection: sqlite3.Connection, spellings: tuple[Path, ...], *, for_registration: bool = False
+    connection: sqlite3.Connection, spellings: tuple[Path, ...]
 ) -> sqlite3.Row | None:
     name = str(spellings[0])
     if os.name == "nt":
@@ -204,8 +204,9 @@ def _archive_owner(
             name = stored
         if name is None:
             return None
-    columns = "id, status, scan_dir" if for_registration else "id"
-    return connection.execute(f"SELECT {columns} FROM scans WHERE scan_dir = ?", (name,)).fetchone()
+    return connection.execute(
+        "SELECT id, status, scan_dir FROM scans WHERE scan_dir = ?", (name,)
+    ).fetchone()
 
 
 @contextmanager
@@ -231,7 +232,7 @@ def archive_scan(
     ):
         raise SystemExit("The archived scan must be a previous sibling of the scan directory.")
 
-    previous_scan = _archive_owner(connection, spellings, for_registration=True)
+    previous_scan = _archive_owner(connection, spellings)
     if previous_scan is not None:
         if not args.archive_existing:
             raise SystemExit(
@@ -279,10 +280,18 @@ def archive_scan(
                 )
             if before_archive is not None:
                 before_archive()
+            # Reserve through the extended parent so adding the archive suffix can
+            # cross MAX_PATH even when the active scan uses an ordinary spelling.
+            archive_parent = next(
+                (
+                    path
+                    for path in scan_directory_spellings(scan_dir.parent)
+                    if str(path).startswith("\\\\?\\")
+                ),
+                scan_dir.parent,
+            )
             try:
-                reserved = tempfile.mkdtemp(
-                    prefix=f"{scan_dir.name}.previous-", dir=scan_dir.parent
-                )
+                reserved = tempfile.mkdtemp(prefix=f"{scan_dir.name}.previous-", dir=archive_parent)
             except OSError as error:
                 if os.name != "posix" or error.errno != errno.ENAMETOOLONG:
                     raise
@@ -291,6 +300,10 @@ def archive_scan(
                 )
             archived_scan_dir = Path(reserved).resolve()
             archived_scan_dir.rmdir()
+            if archive_parent != scan_dir.parent:
+                archived_scan_dir = Path(
+                    relocate_scan_artifact(scan_dir, archived_scan_dir, str(scan_dir))
+                )
             scan_dir.rename(archived_scan_dir)
             moved = True
             if os.name == "nt":

@@ -630,8 +630,8 @@ def test_archive_follows_the_owner_across_windows_spellings(
 @pytest.mark.skipif(os.name != "nt", reason="requires long Win32 archive paths")
 @pytest.mark.parametrize(
     "root_size, archive_extended",
-    [(232, True), (242, True), (232, False)],
-    ids=["report", "root", "ordinary-report"],
+    [(232, True), (242, True), (232, False), (242, False)],
+    ids=["report", "root", "ordinary-report", "ordinary-root"],
 )
 def test_archive_keeps_extended_access_after_suffix_exceeds_max_path(
     tmp_path, root_size, archive_extended
@@ -649,12 +649,56 @@ def test_archive_keeps_extended_access_after_suffix_exceeds_max_path(
     archived, root, artifact = archive_with_report(
         state, repo, Path(extended(output)) if archive_extended else output, scan_id, report
     )
-    assert root == (extended(archived) if archive_extended else str(archived))
+    if archive_extended or root_size == 242:
+        assert root == extended(archived)
+    else:
+        assert root == str(archived) and not root.startswith("\\\\?\\")
     assert artifact == str(Path(extended(archived)) / report.name)
     assert Path(artifact).read_text() == "Previous report"
     saved = run_workbench(state, "get-scan", "--scan-id", str(scan_id))["scan"]
     assert saved["reportAvailable"] is True
     assert Path(saved["artifacts"]["markdownReport"]).samefile(artifact)
+
+
+@pytest.mark.cross_platform
+def test_archive_reservation_handles_legacy_windows_directory_limit(windows_directory, monkeypatch):
+    import windows_scan_local_files
+    import workbench_scan_start as start
+
+    Directory = windows_directory
+    parent = Directory("C:/scans") / ("a" * 80) / ("b" * 80)
+    output = parent / ("s" * (242 - len(str(parent)) - 1))
+    output.local().mkdir(parents=True)
+    (output / "report.md").local().write_text("Previous report")
+
+    def reserve(prefix, dir):
+        candidate = dir / f"{prefix}abcdefgh"
+        if len(str(candidate)) >= 260 and not str(candidate).startswith("\\\\?\\"):
+            raise OSError(206, "Windows filename too long")
+        candidate.local().mkdir()
+        return str(candidate)
+
+    monkeypatch.setattr(start, "Path", Directory)
+    monkeypatch.setattr(start, "os", SimpleNamespace(name="nt", path=ntpath))
+    monkeypatch.setattr(start, "state_dir", lambda *, canonical: Directory("C:/state"))
+    monkeypatch.setattr(start, "tempfile", SimpleNamespace(mkdtemp=reserve))
+    monkeypatch.setattr(Directory, "rmdir", lambda path: path.local().rmdir(), raising=False)
+    monkeypatch.setattr(
+        Directory, "rename", lambda path, dest: path.local().rename(dest.local()), raising=False
+    )
+    monkeypatch.setattr(
+        windows_scan_local_files,
+        "create_windows_output_directory",
+        lambda path: path.local().mkdir(),
+    )
+    with sqlite3.connect(":memory:") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("CREATE TABLE scans(id, status, scan_dir UNIQUE)")
+        args = argparse.Namespace(archive_existing=True, archived_scan_dir=None)
+        with start.archive_scan(connection, args, output, "now", lambda path: path) as archive:
+            assert str(archive).startswith("\\\\?\\")
+            assert (archive / "report.md").local().read_text() == "Previous report"
+            assert not list(output.iterdir())
 
 
 @pytest.mark.native_windows
@@ -709,6 +753,13 @@ def test_mixed_worker_paths_preserve_file_identity_through_archive(
     normal = ordinary / "result.json"
     normal.local().write_text("ordinary")
     literal.local().write_text("verbatim")
+    with monkeypatch.context() as inaccessible:
+
+        def deny(*paths):
+            raise PermissionError("Cannot read the directory identity.")
+
+        inaccessible.setattr(Directory, "samefile", deny)
+        assert available(ordinary, extended / normal.name) is None
     for path in (
         extended.with_name("run."),
         extended.with_name("RUN"),

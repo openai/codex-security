@@ -122,8 +122,14 @@ def require_worker_path(path: Path, scan_dir: Path) -> None:
     """Corroborate the physical scan root when a resolved worker path uses another spelling."""
     relative = scan_relative_path(path, scan_dir)
     parent = path.parents[len(relative.parts) - 1] if relative.parts else path
-    if str(parent) != str(scan_dir) and not parent.samefile(scan_dir):
-        raise ValueError("Worker artifact does not belong to the scan directory.")
+    if str(parent) == str(scan_dir):
+        return
+    try:
+        if parent.samefile(scan_dir):
+            return
+    except OSError as exc:
+        raise ValueError("Cannot verify the worker artifact's scan directory.") from exc
+    raise ValueError("Worker artifact does not belong to the scan directory.")
 
 
 def relocate_scan_artifact(
