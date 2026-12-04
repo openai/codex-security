@@ -987,12 +987,24 @@ test("replacing an approved premise invalidates transitive users and preserves i
     const leaf = submit("service", [reference(parent)], []);
     approve(leaf, [premiseKey(parent)]);
     const sibling = submit("other-service", [], [evidence]);
-    approve(sibling, [evidence]);
     expect(currentApproval(store, leaf)?.approved).toBe(true);
     const corrected = submit("binding", [], [evidence], base.revision);
     approve(corrected, [evidence]);
     expect(() => approve(base, [evidence])).toThrow("current claim revisions");
     expect(currentApproval(store, corrected)?.approved).toBe(true);
+    expect(currentApproval(store, leaf)).toBeUndefined();
+    expect(() =>
+      approveDependencyClaims(
+        store,
+        [leaf, sibling],
+        [leaf, sibling].map((c) => ({
+          ...reference(c),
+          approved: true,
+          reason: "Verified.",
+          evidenceKeys: [c === leaf ? premiseKey(parent) : evidence],
+        })),
+      ),
+    ).toThrow("currently approved premise");
     expect(currentApproval(store, leaf)).toBeUndefined();
     expect(await queue.query({ ids: [parent.id, leaf.id] })).toMatchObject([
       { state: "rejected" },
@@ -2423,7 +2435,7 @@ test("a reviewed premise retains independently selected rows of the historical m
   expect(html).not.toContain("UNRELATED-GRAPH-PROFILE-BYTES");
 });
 
-test("reviews independent submissions concurrently and uses only the corrected revision", async () => {
+test("a correction during review preserves its batch siblings and uses only the new revision", async () => {
   await using f = await fixture();
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -2446,6 +2458,13 @@ test("reviews independent submissions concurrently and uses only the corrected r
           if (rows.some((c) => c.id === "premise:before" && c.revision === 1)) {
             started.resolve();
             await release.promise;
+            return JSON.stringify({
+              decisions: rows.map((c) =>
+                c.id === "premise:denied"
+                  ? { ...approval(c, "Missing evidence."), approved: false }
+                  : approval(c),
+              ),
+            });
           }
           return approvedReview(rows, "Verified");
         }
@@ -2460,7 +2479,7 @@ test("reviews independent submissions concurrently and uses only the corrected r
           receiptIds: [],
         });
         await call("record-claims", {
-          claims: [submit("before")],
+          claims: [submit("before"), submit("denied"), submit("unchanged")],
         });
         await started.promise;
         try {
@@ -2475,9 +2494,15 @@ test("reviews independent submissions concurrently and uses only the corrected r
         })) as (PremiseRef & { state: string })[];
         expect(claims.map((c) => [c.id, c.revision, c.state])).toEqual([
           ["premise:before", 2, "approved"],
+          ["premise:denied", 1, "rejected"],
           ["premise:sibling", 1, "approved"],
+          ["premise:unchanged", 1, "approved"],
         ]);
-        expect(batches).toEqual([1, 1, 1]);
+        expect(claims[1]).toMatchObject({
+          reason:
+            "Independent review rejected premise:denied: Missing evidence.",
+        });
+        expect(batches).toEqual([3, 1, 1]);
 
         await call("record-claims", {
           claims: [
