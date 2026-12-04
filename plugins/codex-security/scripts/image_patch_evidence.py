@@ -34,13 +34,13 @@ def package_identity(artifact):
     return name
 
 
-def package_distros(artifacts):
-    distros = set()
+def same_package_scope(artifacts):
+    scopes = {"distro": set(), "arch": set()}
     for artifact in artifacts:
         query = parse_qsl(urlsplit(artifact["purl"]).query, keep_blank_values=True)
-        values = {value for key, value in query if key.lower() == "distro"}
-        distros.update(values or {None})
-    return distros
+        for qualifier, values in scopes.items():
+            values.update({value for key, value in query if key.lower() == qualifier} or {None})
+    return all(len(values) == 1 for values in scopes.values())
 
 
 def advisory_ids(match):
@@ -58,39 +58,40 @@ def image_snapshot(sbom, scan, advisories, package, package_type, identity_key=N
     if sbom["descriptor"]["configuration"]["search"]["scope"] != "squashed":
         raise ValueError("Use a squashed SBOM covering the final image filesystem")
 
-    def selected_package(artifact):
+    def selected_package(artifact, identity):
         return (
             artifact["name"] == package
             and artifact["type"] == package_type
-            and (identity_key is None or package_identity(artifact) == identity_key)
+            and (identity is None or package_identity(artifact) == identity)
         )
 
-    def selected(match):
+    def selected(match, identity):
         return not advisory_ids(match).isdisjoint(advisories) and selected_package(
-            match["artifact"]
+            match["artifact"], identity
         )
 
     matches = scan["matches"]
-    active = [m for m in matches if selected(m)]
+    active = [m for m in matches if selected(m, identity_key)]
     if identity_key is None:
         keys = {package_identity(m["artifact"]) for m in active}
         if len(keys) != 1:
             raise ValueError("Select one baseline advisory and package identity")
         identity_key = keys.pop()
-    installed = [a for a in sbom["artifacts"] if selected_package(a)]
+    installed = [a for a in sbom["artifacts"] if selected_package(a, identity_key)]
     versions = sorted({required_text(a["version"], "installed version") for a in installed})
-    distros = package_distros(installed) | package_distros(m["artifact"] for m in active)
     summary = {
         "manifest_digest": identity[0],
         "platform": identity[1],
         "package_identity": identity_key,
         "installed_versions": versions,
         "selected_matches": len(active),
-        "selected_ignored_matches": sum(selected(m) for m in scan.get("ignoredMatches", [])),
+        "selected_ignored_matches": sum(
+            selected(m, identity_key) for m in scan.get("ignoredMatches", [])
+        ),
         "total_matches": len(matches),
         "distinct_advisories": len({m["vulnerability"]["id"] for m in matches}),
     }
-    return summary, active, distros
+    return summary, active, installed
 
 
 def database_identity(scan):
@@ -127,11 +128,11 @@ def compare(before_sbom, before_scan, after_sbom, after_scan, advisory, package,
     if database != database_identity(after_scan):
         raise ValueError("Incomparable Grype databases")
 
-    before, active, before_distros = image_snapshot(
+    before, active, before_packages = image_snapshot(
         before_sbom, before_scan, {advisory}, package, package_type
     )
     advisories = set.union(*(advisory_ids(match) for match in active))
-    after, _, after_distros = image_snapshot(
+    after, _, after_packages = image_snapshot(
         after_sbom, after_scan, advisories, package, package_type, before["package_identity"]
     )
     if before["platform"] != after["platform"]:
@@ -149,11 +150,11 @@ def compare(before_sbom, before_scan, after_sbom, after_scan, advisory, package,
         outcome = "still_reported"
     elif (
         installed
-        and len(before_distros | after_distros) <= 1
         and installed <= fixes
         and set(map(version_key, before["installed_versions"])) != installed
         and before["manifest_digest"] != after["manifest_digest"]
         and not after["selected_ignored_matches"]
+        and same_package_scope(before_packages + after_packages + [m["artifact"] for m in active])
     ):
         outcome = "reported_fix_present"
     else:

@@ -140,7 +140,7 @@ def test_platform_variants_and_removed_layers():
 )
 def test_fixed_version_applies_to_its_distribution(package_type, distro, next_distro):
     items = reports(package_type)
-    items[0]["artifacts"][0]["purl"] += f"?distro={distro}"
+    items[0]["artifacts"][0]["purl"] += f"?distro={distro}&arch=x86_64"
     package = items[2]["artifacts"][0]
     purl = package["purl"]
     assert run(items, package_type)["scanner_evidence"] == "inconclusive"
@@ -149,13 +149,29 @@ def test_fixed_version_applies_to_its_distribution(package_type, distro, next_di
     fixed = dict(package)
     package["purl"] += f"&Distro={next_distro}"
     assert run(items, package_type)["scanner_evidence"] == "inconclusive"
-    package["purl"] = f"{purl}?distro={next_distro}"
+    package["purl"] = f"{purl}?arch=x86_64&distro={next_distro}"
     assert run(items, package_type)["scanner_evidence"] == "inconclusive"
     items[3]["matches"] = [{**items[1]["matches"][0], "artifact": package}]
     assert run(items, package_type)["scanner_evidence"] == "still_reported"
     items[2]["artifacts"].append(fixed)
     package.update(version="1", purl=f"pkg:{package_type}/vendor/example@1?distro={next_distro}")
     assert run(items, package_type)["scanner_evidence"] == "still_reported"
+
+
+@pytest.mark.parametrize("after_arch", ["x86_64", "aarch64", None])
+def test_rpm_fix_evidence_keeps_package_architecture(after_arch):
+    items = reports("rpm")
+    before, scan, after, scanned = items
+    before["artifacts"][0]["purl"] += "?arch=x86_64&distro=oraclelinux-9"
+    package = after["artifacts"][0]
+    package["purl"] += "?distro=oraclelinux-9"
+    if after_arch:
+        package["purl"] += f"&arch={after_arch}"
+
+    expected = "reported_fix_present" if after_arch == "x86_64" else "inconclusive"
+    assert run(items, "rpm")["scanner_evidence"] == expected
+    scanned["matches"] = [{**scan["matches"][0], "artifact": package}]
+    assert run(items, "rpm")["scanner_evidence"] == "still_reported"
 
 
 @pytest.mark.parametrize("status", [0, 2, 1, 3])
