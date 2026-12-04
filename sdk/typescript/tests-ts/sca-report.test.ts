@@ -285,6 +285,20 @@ describe("SCA report", () => {
     );
   });
 
+  test("keeps scanner ecosystem and severity literal in reports and handoffs", () => {
+    const result = fixture();
+    const ecosystem = "unknown<!--";
+    const severity = "HIGH<!--";
+    result.components[0]!.ecosystem = ecosystem;
+    result.matches[0]!.severity = severity;
+    const report = renderScaReport(result);
+    expect(report).toContain("(` " + ecosystem + " `)");
+    expect(report).toContain("Source severity: ` " + severity + " `.");
+    expect(createScaUpdateHandoff(result, ["match-1"]).findingText).toContain(
+      "(` " + ecosystem + " `)",
+    );
+  });
+
   test.each([
     { groups: ["dev", "build"] },
     { groups: ["<!--"] },

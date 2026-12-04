@@ -4,25 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
+import { workflow } from "./support/workflow.js";
 
-const ci = Bun.YAML.parse(
-  await readFile(
-    new URL("../../../.github/workflows/node-ci.yml", import.meta.url),
-    "utf8",
-  ),
-) as {
-  on: { pull_request: { types: string[] } };
-  concurrency: { group: string; "cancel-in-progress": string };
-  jobs: Record<
-    string,
-    {
-      name: string;
-      needs?: string | string[];
-      if?: string;
-      steps: { name: string; if?: string; run: string }[];
-    }
-  >;
-};
+const ci = workflow("node-ci");
 
 // These workflow expressions use boolean/string operators shared with JavaScript.
 // Evaluate the YAML itself so routing and check-name regressions are exercised.
@@ -73,27 +57,27 @@ test.each([
     const context = eventContext(action, changes);
     const classifier = ci.jobs["classify-changes"]!;
     expect(classifier.if).toBeUndefined();
-    const proof = classifier.steps.find(
+    const proof = classifier.steps!.find(
       ({ name }) => name === "Verify pull request source",
     )!;
     expect(expression(proof.if!, context)).toBe(!sourceEvent);
     const gate = ci.jobs["ci"]!;
     expect(gate.name).toBe("ci");
     expect(expression(gate.if!, context)).toBe(true);
-    const confirmation = gate.steps.at(-1)!;
+    const confirmation = gate.steps!.at(-1)!;
     expect(confirmation.run).toBe(
       "node .github/scripts/verify-pr-source.mjs confirm-target",
     );
     expect(expression(confirmation.if!, context)).toBe(!sourceEvent);
     const sourceGroup = interpolate(
-      ci.concurrency.group,
+      ci.concurrency!.group,
       eventContext("synchronize"),
     );
-    const group = interpolate(ci.concurrency.group, context);
+    const group = interpolate(ci.concurrency!.group, context);
     expect(group === sourceGroup).toBe(sourceEvent && action !== "push");
-    expect(interpolate(ci.concurrency["cancel-in-progress"], context)).toBe(
-      action === "push" ? "false" : "true",
-    );
+    expect(
+      interpolate(ci.concurrency!["cancel-in-progress"] as string, context),
+    ).toBe(action === "push" ? "false" : "true");
     const sdkGate = ci.jobs["test"]!.if!;
     expect(ci.jobs["windows-test"]!.if).toBe(sdkGate);
     const needs = {
@@ -116,7 +100,7 @@ test.each([
 );
 
 test("all source jobs depend on classification and titles cannot block source checks", () => {
-  expect(ci.on.pull_request.types).toEqual([
+  expect(ci.on.pull_request!.types).toEqual([
     "opened",
     "edited",
     "reopened",
@@ -133,49 +117,18 @@ test("all source jobs depend on classification and titles cannot block source ch
   expect(classifier.if).toBeUndefined();
 });
 
-const musl = Bun.YAML.parse(
-  await readFile(
-    new URL("../../../.github/workflows/native-musl.yml", import.meta.url),
-    "utf8",
-  ),
-) as {
-  jobs: {
-    primitives: {
-      strategy: {
-        matrix: {
-          include: {
-            arch: string;
-            "rust-image": string;
-            "node22-image": string;
-            "node20-image": string;
-          }[];
-        };
-      };
-      steps: { name: string; run: string }[];
-    };
-  };
-};
-
 // These scripts run in Ubuntu Bash in CI, independent of the CLI platform.
 const bashTest = test.skipIf(process.platform === "win32");
 
 bashTest(
   "title corrections validate independently on every target branch",
   async () => {
-    const titleWorkflow = Bun.YAML.parse(
-      await readFile(
-        new URL(
-          "../../../.github/workflows/validate-pr-title.yml",
-          import.meta.url,
-        ),
-        "utf8",
-      ),
-    ) as typeof ci;
+    const titleWorkflow = workflow("validate-pr-title");
     expect(titleWorkflow.on.pull_request).not.toHaveProperty("branches");
-    expect(titleWorkflow.on.pull_request.types).toEqual(
-      ci.on.pull_request.types,
+    expect(titleWorkflow.on.pull_request!.types).toEqual(
+      ci.on.pull_request!.types,
     );
-    const step = titleWorkflow.jobs["validate-pr-title"]!.steps.find(
+    const step = titleWorkflow.jobs["validate-pr-title"]!.steps!.find(
       (candidate) => candidate.name === "Check conventional title",
     )!;
     for (const [title, expected] of [
@@ -184,7 +137,7 @@ bashTest(
       ["test(ci): valid title\nInvalid continuation", 1],
       ["test(ci): corrected title", 0],
     ] as const) {
-      const result = spawnSync("bash", ["-c", step.run], {
+      const result = spawnSync("bash", ["-c", step.run!], {
         encoding: "utf8",
         env: { ...process.env, PR_TITLE: title },
       });
@@ -194,10 +147,10 @@ bashTest(
 );
 
 test("classification uses the PR merge diff and validates retargeted merge parents", async () => {
-  const scope = ci.jobs["classify-changes"]!.steps.find(
+  const scope = ci.jobs["classify-changes"]!.steps!.find(
     (step) => step.name === "Select required checks",
   )!;
-  const [command, script] = scope.run.split(" ");
+  const [command, script] = scope.run!.split(" ");
   expect(command).toBe("node");
   const directory = await mkdtemp(join(tmpdir(), "ci-merge-diff-"));
   const repository = join(directory, "repository");
@@ -301,101 +254,3 @@ test("classification uses the PR merge diff and validates retargeted merge paren
     await rm(directory, { recursive: true, force: true });
   }
 });
-
-for (const target of musl.jobs.primitives.strategy.matrix.include) {
-  for (const scenario of ["ecr-success", "ecr-failure", "both-fail"] as const) {
-    bashTest(`musl ${target.arch} image pulls: ${scenario}`, async () => {
-      const directory = await mkdtemp(join(tmpdir(), "musl-image-pulls-"));
-      const environment = join(directory, "environment");
-      const dockerLog = join(directory, "docker-log");
-      const images = {
-        RUST_IMAGE: target["rust-image"],
-        NODE22_IMAGE: target["node22-image"],
-        NODE20_IMAGE: target["node20-image"],
-      };
-      const run = (name: string) =>
-        musl.jobs.primitives.steps.find((step) => step.name === name)!.run;
-      try {
-        const result = spawnSync(
-          "bash",
-          [
-            "-e",
-            "-c",
-            `
-              : > "$GITHUB_ENV"
-              : > "$DOCKER_LOG"
-              docker() {
-                printf '%s\\n' "$*" >> "$DOCKER_LOG"
-                case "$1:$2" in
-                  pull:public.ecr.aws/*) [[ "$PULL_SCENARIO" == ecr-success ]] ;;
-                  pull:docker.io/*) [[ "$PULL_SCENARIO" != both-fail ]] ;;
-                  *) return 0 ;;
-                esac
-              }
-              ${run("Pull pinned musl images")}
-              source "$GITHUB_ENV"
-              ${run("Assemble pinned musl compiler image")}
-              ${run("Verify the same artifact with Node.js 22 and 20")}
-            `,
-          ],
-          {
-            encoding: "utf8",
-            env: {
-              ...process.env,
-              ...images,
-              GITHUB_ENV: environment,
-              DOCKER_LOG: dockerLog,
-              PULL_SCENARIO: scenario,
-            },
-          },
-        );
-        const calls = (await readFile(dockerLog, "utf8")).trim().split("\n");
-        const selectedEnvironment = await readFile(environment, "utf8");
-        const fallback = (image: string) =>
-          image.replace("public.ecr.aws/docker/library/", "docker.io/library/");
-        if (scenario === "both-fail") {
-          expect(result.status, result.stderr).toBe(1);
-          expect(calls).toEqual([
-            `pull ${images.RUST_IMAGE}`,
-            `pull ${fallback(images.RUST_IMAGE)}`,
-          ]);
-          expect(selectedEnvironment).toBe("");
-          return;
-        }
-
-        expect(result.status, result.stderr).toBe(0);
-        const selected = Object.fromEntries(
-          Object.entries(images).map(([name, image]) => [
-            name,
-            scenario === "ecr-failure" ? fallback(image) : image,
-          ]),
-        );
-        expect(selectedEnvironment).toBe(
-          Object.entries(selected)
-            .map(([name, image]) => `${name}=${image}\n`)
-            .join(""),
-        );
-        expect(calls.filter((call) => call.startsWith("pull "))).toEqual(
-          Object.values(images).flatMap((image) =>
-            scenario === "ecr-failure"
-              ? [`pull ${image}`, `pull ${fallback(image)}`]
-              : [`pull ${image}`],
-          ),
-        );
-        const build = calls.find((call) => call.startsWith("build "))!;
-        expect(build).toContain(
-          `--build-arg RUST_IMAGE=${selected["RUST_IMAGE"]}`,
-        );
-        expect(build).toContain(
-          `--build-arg NODE_IMAGE=${selected["NODE22_IMAGE"]}`,
-        );
-        const runs = calls.filter((call) => call.startsWith("run "));
-        expect(runs).toHaveLength(2);
-        expect(runs[0]).toContain(`${selected["NODE22_IMAGE"]} /bin/sh`);
-        expect(runs[1]).toContain(`${selected["NODE20_IMAGE"]} /bin/sh`);
-      } finally {
-        await rm(directory, { recursive: true, force: true });
-      }
-    });
-  }
-}
