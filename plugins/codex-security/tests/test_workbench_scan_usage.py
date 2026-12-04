@@ -55,13 +55,30 @@ class ScanFixture:
     mode: str = "standard"
     diff_target: dict[str, Any] | None = None
 
+    def index_rollout(
+        self, thread_id: str, path: Path, *, parent_thread_id: str | None = None
+    ) -> None:
+        edges = [(parent_thread_id, thread_id)] if parent_thread_id is not None else []
+        _state_graph(self.environment, {thread_id: path}, edges)
+
+    def write_rollout(
+        self,
+        thread_id: str,
+        events: list[dict[str, Any]],
+        *,
+        parent_thread_id: str | None = None,
+        **options: Any,
+    ) -> Path:
+        path = _rollout(
+            self.target.parent, thread_id, events, parent_thread_id=parent_thread_id, **options
+        )
+        self.index_rollout(thread_id, path, parent_thread_id=parent_thread_id)
+        return path
+
     def write_parent_rollout(
         self, events: list[dict[str, Any]], *, originator: str | None = None
     ) -> Path:
-        """Write a parent rollout, register it in the fixture state graph, and return its path."""
-        rollout = _rollout(self.target.parent, "scan-parent", events, originator=originator)
-        _state_graph(self.environment, {"scan-parent": rollout}, [])
-        return rollout
+        return self.write_rollout("scan-parent", events, originator=originator)
 
     def command(self, name: str, *arguments: str, check: bool = True) -> dict[str, Any]:
         return scan_command(
@@ -332,15 +349,16 @@ def _state_graph(
     threads: dict[str, Path],
     edges: list[tuple[str, str]],
 ) -> None:
+    """Add thread rows and spawn edges to the native state database."""
     sqlite_home = Path(environment["CODEX_SQLITE_HOME"])
     sqlite_home.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(sqlite_home / "state_5.sqlite")) as connection, connection:
         connection.execute(
-            "CREATE TABLE threads "
+            "CREATE TABLE IF NOT EXISTS threads "
             "(id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, created_at INTEGER)"
         )
         connection.execute(
-            "CREATE TABLE thread_spawn_edges "
+            "CREATE TABLE IF NOT EXISTS thread_spawn_edges "
             "(parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL)"
         )
         connection.executemany(
@@ -1066,16 +1084,8 @@ def test_late_cache_classification_only_excludes_ambiguous_categories(
         for event in (prefix, owned, refined):
             del event["payload"]["info"]["total_token_usage"][absent]
     refined["payload"]["info"]["total_token_usage"][category] = 1000
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(tmp_path, "scan-parent", [prefix, owned, refined]),
-            "child": _rollout(
-                tmp_path, "child", [_token_event(counted, 30, 5)], parent_thread_id="scan-parent"
-            ),
-        },
-        [("scan-parent", "child")],
-    )
+    fixture.write_parent_rollout([prefix, owned, refined])
+    fixture.write_rollout("child", [_token_event(counted, 30, 5)], parent_thread_id="scan-parent")
     usage = fixture.command("read-scan-usage", "--thread-id", "scan-parent")
     ambiguous = missing == "refined"
     assert usage["coverage"] == ("partial" if ambiguous else "complete")
@@ -1157,25 +1167,18 @@ def test_completion_excludes_separately_inherited_worker_snapshots(tmp_path: Pat
     counted = fixture.started_at + timedelta(microseconds=1)
     first_snapshot = _token_event(counted, 120, 10, cached_input_tokens=20)
     second_snapshot = _token_event(counted, 170, 25, cached_input_tokens=40)
-    parent = _rollout(tmp_path, "scan-parent", [first_snapshot, second_snapshot])
-    first = _rollout(
-        tmp_path,
+    fixture.write_parent_rollout([first_snapshot, second_snapshot])
+    fixture.write_rollout(
         "first-worker",
         [_token_event(counted, 150, 17, cached_input_tokens=30)],
         parent_thread_id="scan-parent",
         copied_events=[first_snapshot],
     )
-    second = _rollout(
-        tmp_path,
+    fixture.write_rollout(
         "second-worker",
         [_token_event(counted, 210, 35, cached_input_tokens=55)],
         parent_thread_id="scan-parent",
         copied_events=[second_snapshot],
-    )
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "first-worker": first, "second-worker": second},
-        [("scan-parent", "first-worker"), ("scan-parent", "second-worker")],
     )
     usage = _complete_scan(fixture)["scan"]["usage"]
     assert (
@@ -1193,25 +1196,18 @@ def test_completion_ignores_worker_families_started_before_scan(tmp_path: Path) 
     fixture = _start_scan(tmp_path)
     before = fixture.started_at - timedelta(minutes=30)
     counted = fixture.started_at + timedelta(microseconds=1)
-    parent = _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 0)])
-    worker = _rollout(
-        tmp_path,
+    fixture.write_parent_rollout([_token_event(counted, 10, 0)])
+    fixture.write_rollout(
         "old-worker",
         [_token_event(before, 100, 0), _token_event(counted, 200, 0)],
         parent_thread_id="scan-parent",
         task_started_at=before,
     )
-    descendant = _rollout(
-        tmp_path,
+    fixture.write_rollout(
         "old-descendant",
         [_token_event(before, 50, 0), _token_event(counted, 90, 0)],
         parent_thread_id="old-worker",
         task_started_at=before,
-    )
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "old-worker": worker, "old-descendant": descendant},
-        [("scan-parent", "old-worker"), ("old-worker", "old-descendant")],
     )
     assert (
         _complete_scan(fixture)["scan"]["usage"].items()
@@ -1240,9 +1236,7 @@ def test_completion_marks_unverifiable_workers_partial(
 ) -> None:
     fixture = _start_scan(tmp_path)
     counted = fixture.started_at + timedelta(microseconds=1)
-    parent = _rollout(
-        tmp_path,
-        "scan-parent",
+    fixture.write_parent_rollout(
         [_token_event(counted, 12, 4, cached_input_tokens=3)],
     )
     worker = (
@@ -1258,11 +1252,7 @@ def test_completion_marks_unverifiable_workers_partial(
             include_task_start_timestamp=failure != "missing_timestamp",
         )
     )
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "scan-worker": worker},
-        [("scan-parent", "scan-worker")],
-    )
+    fixture.index_rollout("scan-worker", worker, parent_thread_id="scan-parent")
     usage = _complete_scan(fixture)["scan"]["usage"]
     assert usage["coverage"] == "partial"
     assert usage["threadCount"] == 1
@@ -1329,7 +1319,7 @@ def test_completion_reads_the_literal_usage_database(
     neighbor = tmp_path / "neighbor"
     neighbor.mkdir()
     other_rollout = _rollout(neighbor, "scan-parent", [_token_event(counted, 96, 2)])
-    _state_graph(fixture.environment, {"scan-parent": other_rollout}, [])
+    fixture.index_rollout("scan-parent", other_rollout)
     original.rename(tmp_path / "usage.sqlite")
     monkeypatch.chdir(tmp_path)
     fixture.environment["CODEX_STATE_DB"] = (
@@ -1401,20 +1391,13 @@ def test_missing_usage_preserves_measured_parent_or_descendant(
 ) -> None:
     fixture = _start_scan(tmp_path)
     counted = fixture.started_at + timedelta(microseconds=1)
-    _state_graph(
-        fixture.environment,
-        {
-            thread: _rollout(
-                tmp_path,
-                thread,
-                [] if thread == missing_thread else [_token_event(counted, 10, 2)],
-                parent_thread_id="scan-parent" if thread == "scan-worker" else None,
-                task_started_at=counted,
-            )
-            for thread in ["scan-parent", "scan-worker"]
-        },
-        [("scan-parent", "scan-worker")],
-    )
+    for thread in ["scan-parent", "scan-worker"]:
+        fixture.write_rollout(
+            thread,
+            [] if thread == missing_thread else [_token_event(counted, 10, 2)],
+            parent_thread_id="scan-parent" if thread == "scan-worker" else None,
+            task_started_at=counted,
+        )
 
     expected = {
         "coverage": "partial",
@@ -1450,7 +1433,7 @@ def test_completion_accepts_macos_system_rollout_alias(
         alias = root / "rollouts" / "scan-parent.jsonl"
         assert alias != canonical
         assert alias.resolve() == canonical
-        _state_graph(fixture.environment, {"scan-parent": alias}, [])
+        fixture.index_rollout("scan-parent", alias)
         usage = _complete_scan(fixture)["scan"]["usage"]
     assert usage["coverage"] == "complete"
     assert usage["totalTokens"] == 13
@@ -1463,7 +1446,7 @@ def test_completion_rejects_non_system_rollout_symlink(tmp_path: Path) -> None:
     canonical = _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 3)])
     symlink = canonical.with_name("linked-rollout.jsonl")
     symlink.symlink_to(canonical)
-    _state_graph(fixture.environment, {"scan-parent": symlink}, [])
+    fixture.index_rollout("scan-parent", symlink)
     assert (
         _complete_scan(fixture)["scan"]["usage"].items()
         >= {
@@ -1498,22 +1481,15 @@ def test_completion_counts_deep_worker_retries_and_descendants(tmp_path: Path) -
             thread,
             environment=fixture.environment,
         )
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 3)]),
-            "comparison": _rollout(tmp_path, "comparison", [_token_event(counted, 50, 5)]),
-            "sdk-worker": _rollout(tmp_path, "sdk-worker", [_token_event(counted, 20, 5)]),
-            "sdk-child": _rollout(
-                tmp_path,
-                "sdk-child",
-                [_token_event(counted, 7, 2)],
-                parent_thread_id="sdk-worker",
-            ),
-            "sdk-retry": _rollout(tmp_path, "sdk-retry", [_token_event(counted, 30, 3)]),
-        },
-        [("sdk-worker", "sdk-child")],
+    fixture.write_parent_rollout([_token_event(counted, 10, 3)])
+    fixture.write_rollout("comparison", [_token_event(counted, 50, 5)])
+    fixture.write_rollout("sdk-worker", [_token_event(counted, 20, 5)])
+    fixture.write_rollout(
+        "sdk-child",
+        [_token_event(counted, 7, 2)],
+        parent_thread_id="sdk-worker",
     )
+    fixture.write_rollout("sdk-retry", [_token_event(counted, 30, 3)])
     with sqlite3.connect(Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite") as db:
         db.execute(
             "UPDATE threads SET cwd = ?, created_at = ? WHERE id = 'comparison'",
@@ -1538,30 +1514,20 @@ def test_usage_counts_registered_worker_when_its_parent_rollout_is_missing(
     fixture = _start_scan(tmp_path)
     counted = fixture.started_at + timedelta(microseconds=1)
     inherited = _token_event(counted, 100, 10)
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 3)]),
-            "missing-parent": tmp_path / "missing.jsonl",
-            "registered-worker": _rollout(
-                tmp_path,
-                "registered-worker",
-                [_token_event(counted, 120, 15)],
-                parent_thread_id="missing-parent",
-                copied_events=[inherited],
-            ),
-            "worker-child": _rollout(
-                tmp_path,
-                "worker-child",
-                [_token_event(counted, 7, 2)],
-                parent_thread_id="registered-worker",
-            ),
-        },
-        [
-            ("scan-parent", "missing-parent"),
-            ("missing-parent", "registered-worker"),
-            ("registered-worker", "worker-child"),
-        ],
+    fixture.write_parent_rollout([_token_event(counted, 10, 3)])
+    fixture.index_rollout(
+        "missing-parent", tmp_path / "missing.jsonl", parent_thread_id="scan-parent"
+    )
+    fixture.write_rollout(
+        "registered-worker",
+        [_token_event(counted, 120, 15)],
+        parent_thread_id="missing-parent",
+        copied_events=[inherited],
+    )
+    fixture.write_rollout(
+        "worker-child",
+        [_token_event(counted, 7, 2)],
+        parent_thread_id="registered-worker",
     )
     for key, value in fixture.environment.items():
         monkeypatch.setenv(key, value)
@@ -1870,12 +1836,9 @@ def test_budget_distinguishes_fresh_retry_from_resumed_worker(tmp_path: Path, re
     artifact.mkdir(parents=True)
     prompt = artifact / "prompt.md"
     prompt.write_text("Review the fixture.", encoding="utf-8")
-    parent = _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 0)])
-    earlier = _rollout(tmp_path, "earlier", [_token_event(counted, 100, 0)])
-    later = _rollout(tmp_path, "later", [_token_event(counted, 5, 0)])
-    _state_graph(
-        fixture.environment, {"scan-parent": parent, "earlier": earlier, "later": later}, []
-    )
+    fixture.write_parent_rollout([_token_event(counted, 10, 0)])
+    fixture.write_rollout("earlier", [_token_event(counted, 100, 0)])
+    fixture.write_rollout("later", [_token_event(counted, 5, 0)])
     with sqlite3.connect(Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite") as db:
         db.execute(
             "UPDATE threads SET cwd = ?, created_at = ? WHERE id = 'earlier'",
@@ -1925,17 +1888,13 @@ def test_budget_counts_compressed_comparison_or_reports_partial_usage(
         zstd = pytest.importorskip("backports.zstd")
     fixture = _start_scan(tmp_path, mode="deep")
     counted = fixture.started_at + timedelta(microseconds=1)
-    parent = _rollout(tmp_path, "scan-parent", [_token_event(counted, 100, 10)])
+    fixture.write_parent_rollout([_token_event(counted, 100, 10)])
     comparison = _rollout(tmp_path, "comparison", [_token_event(counted, 10, 5)])
     archive = comparison.with_suffix(".jsonl.zst")
     frames = zstd.compress(comparison.read_bytes()) + zstd.compress(b"")
     archive.write_bytes(frames[:-1] if truncated else frames)
     comparison.unlink()
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "comparison": archive if indexed_archive else comparison},
-        [],
-    )
+    fixture.index_rollout("comparison", archive if indexed_archive else comparison)
     with sqlite3.connect(Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite") as db:
         db.execute(
             "UPDATE threads SET cwd = ?, created_at = ? WHERE id = 'comparison'",
@@ -1953,24 +1912,18 @@ def test_budget_usage_includes_final_receipts_and_validation_after_completion(
     fixture = _start_scan(tmp_path)
     stored = _complete_scan(fixture)["scan"]["usage"]
     after = datetime.now(fixture.started_at.tzinfo)
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(after, 8, 2)]),
-            "validation": _rollout(tmp_path, "validation", [_token_event(after, 40, 10)]),
-            "validation-child": (
-                tmp_path / "missing.jsonl"
-                if missing_child
-                else _rollout(
-                    tmp_path,
-                    "validation-child",
-                    [_token_event(after, 20, 5)],
-                    parent_thread_id="validation",
-                )
-            ),
-        },
-        [("validation", "validation-child")],
-    )
+    fixture.write_parent_rollout([_token_event(after, 8, 2)])
+    fixture.write_rollout("validation", [_token_event(after, 40, 10)])
+    if missing_child:
+        fixture.index_rollout(
+            "validation-child", tmp_path / "missing.jsonl", parent_thread_id="validation"
+        )
+    else:
+        fixture.write_rollout(
+            "validation-child",
+            [_token_event(after, 20, 5)],
+            parent_thread_id="validation",
+        )
     usage = fixture.command(
         "read-scan-usage", "--thread-id", "scan-parent", "--validation-thread-id", "validation"
     )
@@ -2096,9 +2049,7 @@ def test_host_finalizes_exact_completion_turn_without_changing_artifacts(
     fixture = _start_scan(tmp_path)
     counted = fixture.started_at + timedelta(microseconds=1)
     turn_id = "turn-scan-parent"
-    parent = _rollout(
-        tmp_path,
-        "scan-parent",
+    parent = fixture.write_parent_rollout(
         [
             _event(counted, "event_msg", {"type": "task_started", "turn_id": turn_id}),
             _response_event(counted, "scan-parent", "initial", 10, 2)
@@ -2106,16 +2057,10 @@ def test_host_finalizes_exact_completion_turn_without_changing_artifacts(
             else _token_event(counted, 10, 2),
         ],
     )
-    worker = _rollout(
-        tmp_path,
+    fixture.write_rollout(
         "scan-worker",
         [_token_event(counted, 20, 3)],
         parent_thread_id="scan-parent",
-    )
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "scan-worker": worker},
-        [("scan-parent", "scan-worker")],
     )
     arguments = ["--thread-id", "scan-parent", "--turn-id", turn_id]
     if supplied_usage:
@@ -2222,17 +2167,11 @@ def test_host_final_usage_preserves_missing_worker_warning(
     fixture = _start_scan(tmp_path)
     counted = fixture.started_at + timedelta(microseconds=1)
     turn_id = "turn-scan-parent"
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(
-                tmp_path,
-                "scan-parent",
-                [_response_event(counted, "scan-parent", "final-response", 10, 2)],
-            ),
-            "scan-worker": tmp_path / "missing-worker.jsonl",
-        },
-        [("scan-parent", "scan-worker")],
+    fixture.write_parent_rollout(
+        [_response_event(counted, "scan-parent", "final-response", 10, 2)],
+    )
+    fixture.index_rollout(
+        "scan-worker", tmp_path / "missing-worker.jsonl", parent_thread_id="scan-parent"
     )
     _complete_scan(fixture, "--thread-id", "scan-parent", "--turn-id", turn_id)
     usage = fixture.command(
@@ -2437,13 +2376,7 @@ def test_late_missing_worker_invalidates_saved_complete_coverage(
     )
     complete = fixture.fail(*arguments)["scan"]["usage"]
     assert complete["coverage"] == "complete"
-    with sqlite3.connect(
-        Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
-    ) as connection:
-        connection.execute(
-            "INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id) VALUES (?, ?)",
-            ("scan-parent", "late-worker"),
-        )
+    _state_graph(fixture.environment, {}, [("scan-parent", "late-worker")])
     partial = fixture.fail()["scan"]["usage"]
     assert partial["totalTokens"] == complete["totalTokens"] == (45 if runtime_ahead else 29)
     assert partial["coverage"] == "partial"
@@ -2465,12 +2398,7 @@ def test_late_missing_worker_invalidates_saved_complete_coverage(
         [_token_event(counted, 0, 0)],
         parent_thread_id="scan-parent",
     )
-    with sqlite3.connect(
-        Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
-    ) as connection:
-        connection.execute(
-            "INSERT INTO threads (id, rollout_path) VALUES (?, ?)", ("late-worker", str(worker))
-        )
+    fixture.index_rollout("late-worker", worker)
     resolved = fixture.fail()["scan"]["usage"]
     assert resolved["totalTokens"] == partial["totalTokens"]
     assert resolved["coverage"] == "complete"
@@ -2508,13 +2436,7 @@ def test_narrower_observations_preserve_other_thread_gaps(tmp_path: Path) -> Non
     assert partial["totalTokens"] == 45
     assert partial["missingThreadCount"] == 1
     assert partial["coverageScope"] == runtime["coverageScope"]
-    with sqlite3.connect(
-        Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
-    ) as connection:
-        connection.execute(
-            "INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id) VALUES (?, ?)",
-            ("scan-parent", "late-worker"),
-        )
+    _state_graph(fixture.environment, {}, [("scan-parent", "late-worker")])
     narrower_partial = fixture.fail()["scan"]["usage"]
     assert narrower_partial["coverage"] == "partial"
     assert narrower_partial["coverageScope"] == [
@@ -2527,12 +2449,7 @@ def test_narrower_observations_preserve_other_thread_gaps(tmp_path: Path) -> Non
         [_token_event(counted, 0, 0)],
         parent_thread_id="scan-parent",
     )
-    with sqlite3.connect(
-        Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
-    ) as connection:
-        connection.execute(
-            "INSERT INTO threads (id, rollout_path) VALUES (?, ?)", ("late-worker", str(worker))
-        )
+    fixture.index_rollout("late-worker", worker)
     narrower_complete = fixture.fail()["scan"]["usage"]
     assert narrower_complete["coverage"] == "partial"
     assert narrower_complete["coverageScope"] == narrower_partial["coverageScope"]
@@ -2541,22 +2458,11 @@ def test_narrower_observations_preserve_other_thread_gaps(tmp_path: Path) -> Non
     # Complete evidence must include every retained branch before it can clear
     # the gap, even when its native subtotal is behind the SDK receipt.
     for thread in ["validation", "validation-child"]:
-        path = _rollout(
-            tmp_path,
+        fixture.write_rollout(
             thread,
             [_token_event(counted, 0, 0)],
             parent_thread_id="scan-parent" if thread == "validation" else "validation",
         )
-        with sqlite3.connect(
-            Path(fixture.environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
-        ) as connection:
-            connection.execute(
-                "INSERT INTO threads (id, rollout_path) VALUES (?, ?)", (thread, str(path))
-            )
-            connection.execute(
-                "INSERT INTO thread_spawn_edges (parent_thread_id, child_thread_id) VALUES (?, ?)",
-                ("scan-parent" if thread == "validation" else "validation", thread),
-            )
     complete = fixture.fail()["scan"]["usage"]
     assert complete["coverage"] == "complete"
     assert complete["totalTokens"] == 45
@@ -2576,18 +2482,11 @@ def test_narrower_observations_preserve_other_thread_gaps(tmp_path: Path) -> Non
 def test_stopped_scan_preserves_incomparable_scope_uncertainty(tmp_path: Path) -> None:
     fixture = _start_scan(tmp_path)
     counted = fixture.started_at + timedelta(microseconds=1)
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(counted, 800, 0)]),
-            "late-worker": _rollout(
-                tmp_path,
-                "late-worker",
-                [_token_event(counted, 400, 0)],
-                parent_thread_id="scan-parent",
-            ),
-        },
-        [("scan-parent", "late-worker")],
+    fixture.write_parent_rollout([_token_event(counted, 800, 0)])
+    fixture.write_rollout(
+        "late-worker",
+        [_token_event(counted, 400, 0)],
+        parent_thread_id="scan-parent",
     )
     # SDK usage includes 800 parent + 200 independent validation tokens, while
     # native collection sees 800 parent + 400 late-worker tokens. Neither
@@ -2699,16 +2598,8 @@ def test_model_artifact_worker_receipts_do_not_affect_saved_usage(
             ),
             encoding="utf-8",
         )
-    _state_graph(
-        fixture.environment,
-        {
-            "scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(counted, 10, 2)]),
-            "unrelated-worker": _rollout(
-                tmp_path, "unrelated-worker", [_token_event(counted, 1_000_000, 0)]
-            ),
-        },
-        [],
-    )
+    fixture.write_parent_rollout([_token_event(counted, 10, 2)])
+    fixture.write_rollout("unrelated-worker", [_token_event(counted, 1_000_000, 0)])
     measurement = fixture.fail()["scan"]["usage"]
     assert measurement["coverage"] == "complete"
     assert measurement["totalTokens"] == 12
@@ -2865,17 +2756,12 @@ def test_worker_receipts_preserve_cumulative_totals_and_known_cache_writes(
             ),
             encoding="utf-8",
         )
-    paths = {"scan-parent": _rollout(tmp_path, "scan-parent", [_token_event(counted, 0, 0)])}
-    edges = []
+    fixture.write_parent_rollout([_token_event(counted, 0, 0)])
     if native_workers:
         for thread_id, amount in (("first-worker", 150), ("second-worker", 40)):
             event = _token_event(counted, amount, 0)
             event["payload"]["info"]["total_token_usage"].pop("cache_write_input_tokens")
-            paths[thread_id] = _rollout(
-                tmp_path, thread_id, [event], parent_thread_id="scan-parent"
-            )
-            edges.append(("scan-parent", thread_id))
-    _state_graph(fixture.environment, paths, edges)
+            fixture.write_rollout(thread_id, [event], parent_thread_id="scan-parent")
     for _ in range(2):
         measurement = fixture.fail()["scan"]["usage"]
         assert measurement["totalTokens"] == 190
@@ -2929,13 +2815,9 @@ def test_stopped_deep_scan_reconciles_missing_sdk_receipts_with_native_usage(
             ),
             encoding="utf-8",
         )
-    parent = _rollout(tmp_path, "scan-parent", [_token_event(counted, 0, 0)])
+    parent = fixture.write_parent_rollout([_token_event(counted, 0, 0)])
     worker = parent.with_name("receipt-worker.jsonl")
-    _state_graph(
-        fixture.environment,
-        {"scan-parent": parent, "receipt-worker": worker},
-        [("scan-parent", "receipt-worker")],
-    )
+    fixture.index_rollout("receipt-worker", worker, parent_thread_id="scan-parent")
     initial = fixture.fail()["scan"]["usage"]
     assert initial["coverage"] == "partial"
     assert "worker_usage_unavailable" in initial["warnings"]
