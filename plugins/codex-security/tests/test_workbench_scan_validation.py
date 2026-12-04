@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import subprocess
 from contextlib import closing
 from pathlib import Path
 
@@ -14,6 +13,7 @@ from workbench_test_support import (
     configure_git_command,
     get_scan,
     git_in,
+    git_stdout,
     initialize_git_repository,
 )
 
@@ -161,7 +161,7 @@ def test_check_committed_diff_target_rechecks_assume_unchanged_files(tmp_path: P
     assert changed["returncode"] != 0
     assert "changed" in changed["stderr"]
     assert clean_filter.with_suffix(".result").read_text() == "isolated"
-    tracked = subprocess.check_output(["git", "ls-files", "-v", "--", source.name], cwd=repository)
+    tracked = git_stdout(repository, "ls-files", "-v", "--", source.name)
     assert tracked.split(maxsplit=1)[0] == b"h"
     source.write_bytes(original)
     assert get_scan(state_dir, scan_id, "--check-target")["scan"]["scanId"] == scan_id

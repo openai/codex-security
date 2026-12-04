@@ -22,6 +22,7 @@ from workbench_test_support import (
     empty_target_scan,
     fail_scan,
     get_scan,
+    git_head,
     git_in,
     initialize_git_repository,
     load_script,
@@ -304,9 +305,7 @@ def _start_diff_scan_with_draft(tmp_path: Path, kind: str) -> tuple[Path, Path, 
     base = initialize_git_repository(target)
     (target / "README.md").write_text("changed fixture\n")
     git_in(target, "commit", "-qam", "Update fixture")
-    head = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=target, check=True, capture_output=True, text=True
-    ).stdout.strip()
+    head = git_head(target)
     if kind == "commit":
         workspace_id = str(uuid.uuid4())
         for command in ("create-workspace", "save-workspace"):
@@ -743,13 +742,7 @@ def test_scoped_cli_completion_adopts_registered_revision_kind(tmp_path: Path) -
     (target / "app" / "main.py").write_text("print('fixture')\n")
     git_in(target, "add", "app")
     git_in(target, "commit", "-qm", "Add app")
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=target,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    revision = git_head(target)
     scan_dir = tmp_path / "scan"
     registered = register_cli_scan(
         state_dir, target, scan_dir, scan_target={"kind": "paths", "paths": ["app"]}

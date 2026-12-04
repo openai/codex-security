@@ -30,7 +30,9 @@ from workbench_test_support import (
     empty_target_scan,
     fail_scan,
     get_scan,
+    git_head,
     git_in,
+    git_stdout,
     initialize_git_repository,
     load_script,
     mark_handoff_delivered,
@@ -1400,15 +1402,8 @@ def test_finding_remediation_rejects_apply_after_checkout_changes(tmp_path: Path
     target.mkdir()
     (target / "README.md").write_text("fixture\n")
     git_in(repository, "add", "nested-target/README.md")
-    subprocess.run(
-        ["git", "commit", "-m", "add nested target"],
-        cwd=repository,
-        check=True,
-        capture_output=True,
-    )
-    revision = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=repository, text=True
-    ).strip()
+    git_stdout(repository, "commit", "-m", "add nested target")
+    revision = git_head(repository)
     nested_repository = target / "untracked-repository"
     initialize_git_repository(nested_repository)
     workspace_id = str(create_saved_git_workspace(state_dir, target)["id"])
@@ -2147,9 +2142,7 @@ def test_workbench_warns_after_working_tree_changes(tmp_path: Path) -> None:
     (target / "README.md").write_text("committed source\n" * 50)
     git_in(target, "add", "README.md")
     git_in(target, "commit", "-qm", "Add source fixture")
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=target, check=True, capture_output=True, text=True
-    ).stdout.strip()
+    revision = git_head(target)
     (target / "README.md").write_text("scanned working-tree source\n" * 50)
     (target / "new-file.txt").write_text("selected content\n")
     started = start_working_tree_scan(state_dir, target, revision, tmp_path / "scans")
@@ -2801,13 +2794,7 @@ def test_workbench_populates_clean_git_scan_revision_with_large_source_excerpt(
     )
     git_in(repository, "-c", "core.longpaths=true", "add", ".")
     git_in(repository, "commit", "-qm", "Add source fixture")
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=target,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    revision = git_head(target)
     saved = create_saved_git_workspace(state_dir, target)
     started = start_delivered_scan(state_dir, str(saved["id"]))
     scan_id = str(started["scanId"])
@@ -2856,13 +2843,7 @@ def commit_source_fixture(target: Path, source: bytes) -> str:
     # Stage the bytes verbatim so hosts that enable core.autocrlf keep the fixture line endings.
     git_in(target, "-c", "core.autocrlf=false", "add", "README.md")
     git_in(target, "commit", "-qm", "Add source fixture")
-    return subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=target,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    return git_head(target)
 
 
 def test_source_excerpt_breaks_lines_only_at_newlines(tmp_path: Path, workbench_api) -> None:

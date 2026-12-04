@@ -6,20 +6,24 @@ import difflib
 import errno
 import hashlib
 import io
-import json
 import os
 import runpy
 import shutil
 import sqlite3
 import stat
 import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, cast
 
 import pytest
-from workbench_test_support import git_in, initialize_git_repository
+from workbench_test_support import (
+    git_head,
+    git_in,
+    git_stdout,
+    initialize_git_repository,
+    run_workbench,
+)
 
 WORKBENCH_TARGET = runpy.run_path(
     str(Path(__file__).resolve().parents[1] / "scripts" / "workbench_target.py")
@@ -1280,18 +1284,14 @@ def test_git_metadata_preserves_unicode_commit_subject(
 def test_git_metadata_ignores_signature_output_in_commit_subject(tmp_path: Path) -> None:
     target = tmp_path / "target"
     initialize_git_repository(target)
-    headers = subprocess.check_output(["git", "cat-file", "commit", "HEAD"], cwd=target).split(
-        b"\n\n", 1
-    )[0]
+    headers = git_stdout(target, "cat-file", "commit", "HEAD").split(b"\n\n", 1)[0]
     # A synthetic signature reproduces Git's extra output without a signing tool.
     commit = headers + (
         b"\ngpgsig -----BEGIN SSH SIGNATURE-----\n synthetic\n -----END SSH SIGNATURE-----"
         b"\n\nSigned subject\n"
     )
     revision = (
-        subprocess.check_output(
-            ["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=target, input=commit
-        )
+        git_stdout(target, "hash-object", "-t", "commit", "-w", "--stdin", input=commit)
         .decode()
         .strip()
     )
@@ -1740,23 +1740,18 @@ def test_worktree_content_digest_streams_tracked_binary_patch(
     git_in(target, "commit", "-qm", "Add binary fixture")
     binary.write_bytes(hashlib.shake_256(b"changed binary fixture").digest(fixture_size))
 
-    tracked = subprocess.run(
-        [
-            "git",
-            "diff",
-            "--binary",
-            "--full-index",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-            "HEAD",
-            "--",
-            ".",
-        ],
-        cwd=target,
-        check=True,
-        capture_output=True,
-    ).stdout
+    tracked = git_stdout(
+        target,
+        "diff",
+        "--binary",
+        "--full-index",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "HEAD",
+        "--",
+        ".",
+    )
     assert b"GIT binary patch" in tracked
     assert len(tracked) > 1024 * 1024
     expected = hashlib.sha256()
@@ -1813,6 +1808,22 @@ def test_windows_git_candidates_reject_batch_targets(
         assert trusted_git_executable(repository) == (str(expected) if expected else None)
 
 
+def configure_git_discovery(monkeypatch: pytest.MonkeyPatch, windows: bool, *path: Path) -> str:
+    monkeypatch.setitem(
+        trusted_git_executable.__globals__,
+        "sys",
+        SimpleNamespace(platform="win32" if windows else "linux"),
+    )
+    monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, path)))
+    return "git.exe" if windows else "git"
+
+
+def write_executable(path: Path, content: str = "synthetic executable fixture\n") -> None:
+    path.write_text(content)
+    path.chmod(0o700)
+
+
 @pytest.mark.parametrize("windows", [False, True])
 def test_git_discovery_continues_past_repository_tools_and_batch_shims(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
@@ -1825,18 +1836,10 @@ def test_git_discovery_continues_past_repository_tools_and_batch_shims(
     host_bin = tmp_path / "host-bin"
     batch_bin.mkdir()
     host_bin.mkdir()
-    name = "git.exe" if windows else "git"
+    name = configure_git_discovery(monkeypatch, windows, repository_bin, batch_bin, host_bin)
     host_git = host_bin / name
     for executable in (repository_bin / name, batch_bin / "git.cmd", host_git):
-        executable.write_text("synthetic executable fixture\n")
-        executable.chmod(0o700)
-    monkeypatch.setitem(
-        trusted_git_executable.__globals__,
-        "sys",
-        SimpleNamespace(platform="win32" if windows else "linux"),
-    )
-    monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
-    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (repository_bin, batch_bin, host_bin))))
+        write_executable(executable)
     assert trusted_git_executable(repository) == str(host_git)
 
     # An explicit unavailable binding must not fall back to a different Git.
@@ -1858,17 +1861,9 @@ def test_scoped_git_discovery_pins_all_target_roots_and_restores_discovery(
         root.mkdir()
     for repository in (first, second):
         (repository / ".git").mkdir()
-    name = "git.exe" if windows else "git"
+    name = configure_git_discovery(monkeypatch, windows, second, host)
     for root in (second, host):
-        (root / name).write_text("synthetic executable fixture\n")
-        (root / name).chmod(0o700)
-    monkeypatch.setitem(
-        trusted_git_executable.__globals__,
-        "sys",
-        SimpleNamespace(platform="win32" if windows else "linux"),
-    )
-    monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
-    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (second, host))))
+        write_executable(root / name)
     with WORKBENCH_TARGET["scoped_git_discovery"](lambda: (first, second)):
         assert trusted_git_executable(first) == str(host / name)
         monkeypatch.setenv("PATH", str(second))
@@ -1884,21 +1879,12 @@ def test_unvalidated_workspace_paths_exclude_tools_without_blocking_host_git(
     repository, candidate, host = (tmp_path / name for name in ("repository", "candidate", "host"))
     (repository / ".git").mkdir(parents=True)
     host.mkdir()
-    name = "git.exe" if windows else "git"
-    (host / name).write_text("synthetic executable fixture\n")
-    (host / name).chmod(0o700)
-    monkeypatch.setitem(
-        trusted_git_executable.__globals__,
-        "sys",
-        SimpleNamespace(platform="win32" if windows else "linux"),
-    )
-    monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
-    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (candidate, host))))
+    name = configure_git_discovery(monkeypatch, windows, candidate, host)
+    write_executable(host / name)
     for exists in (False, True):
         if exists:
             candidate.mkdir()
-            (candidate / name).write_text("synthetic repository executable fixture\n")
-            (candidate / name).chmod(0o700)
+            write_executable(candidate / name, "synthetic repository executable fixture\n")
         with WORKBENCH_TARGET["scoped_git_discovery"](
             lambda: (repository,), recorded_git_roots=lambda: (candidate,)
         ):
@@ -1918,17 +1904,9 @@ def test_scoped_git_discovery_excludes_unavailable_target_ancestor_tools(
     surviving = historical / "surviving"
     surviving.mkdir(parents=True)
     host.mkdir()
-    name = "git.exe" if windows else "git"
+    name = configure_git_discovery(monkeypatch, windows, historical, host)
     for root in (historical, host):
-        (root / name).write_text("synthetic executable fixture\n")
-        (root / name).chmod(0o700)
-    monkeypatch.setitem(
-        trusted_git_executable.__globals__,
-        "sys",
-        SimpleNamespace(platform="win32" if windows else "linux"),
-    )
-    monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
-    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (historical, host))))
+        write_executable(root / name)
     saved = surviving if recorded else surviving / "missing"
     with WORKBENCH_TARGET["scoped_git_discovery"](
         lambda: (repository, saved),
@@ -1951,13 +1929,49 @@ def test_scoped_git_discovery_excludes_unavailable_target_ancestor_tools(
         assert trusted_git_executable(repository) == str(historical / name)
 
 
+def initialize_target_schema(
+    connection: sqlite3.Connection, workbench_api: dict[str, Any], *, through: int | None
+) -> None:
+    connection.row_factory = sqlite3.Row
+    migrations = workbench_api["MIGRATIONS"]
+    if through is not None:
+        migrations = tuple(step for step in migrations if step[0] <= through)
+    workbench_api["apply_schema_migrations"](
+        connection, migrations, workbench_api["now"], workbench_api["backfill_security_targets"]
+    )
+
+
+def install_git_shim(executable: Path, host_git: str, marker: Path | None = None) -> dict[str, str]:
+    environment = {
+        "PATH": str(executable.parent) + os.pathsep + os.environ.get("PATH", ""),
+        "WORKBENCH_HOST_GIT": host_git,
+    }
+    destination = "$0.ran"
+    if marker is not None:
+        destination = "$WORKBENCH_GIT_MARKER"
+        environment["WORKBENCH_GIT_MARKER"] = str(marker)
+    write_executable(
+        executable,
+        f'#!/bin/sh\nprintf invoked > "{destination}"\nexec "$WORKBENCH_HOST_GIT" "$@"\n',
+    )
+    return environment
+
+
+def run_workbench_with_git(
+    state: Path, cwd: Path, environment: dict[str, str], *args: str
+) -> dict[str, object]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(cwd)
+        patch.delenv("CODEX_SECURITY_GIT", raising=False)
+        return run_workbench(state, *args, environment=environment)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable shim")
 @pytest.mark.parametrize("operation", ["current-query", "missing-query", "missing-migration"])
 @pytest.mark.parametrize("shim_directory", [".", "bin"])
 @pytest.mark.parametrize("configured", [False, True])
 def test_workbench_commands_exclude_saved_checkout_git(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     workbench_api: dict[str, Any],
     operation: str,
     shim_directory: str,
@@ -1976,19 +1990,9 @@ def test_workbench_commands_exclude_saved_checkout_git(
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.row_factory = sqlite3.Row
-        apply_migrations = workbench_api["apply_migrations"]
-        with monkeypatch.context() as migration_patch:
-            if operation == "missing-migration":
-                # Reproduce a database written before repository identities were recorded.
-                migration_patch.setitem(
-                    apply_migrations.__globals__,
-                    "MIGRATIONS",
-                    tuple(
-                        migration for migration in workbench_api["MIGRATIONS"] if migration[0] < 53
-                    ),
-                )
-            apply_migrations(connection)
+        # Reproduce a database written before repository identities were recorded.
+        through = 52 if operation == "missing-migration" else None
+        initialize_target_schema(connection, workbench_api, through=through)
         connection.executemany(
             "INSERT INTO security_targets(id, current_path, display_name, created_at, updated_at) "
             "VALUES (?, ?, 'Saved checkout', 'created', 'updated')",
@@ -1997,18 +2001,7 @@ def test_workbench_commands_exclude_saved_checkout_git(
     marker = tmp_path / "repository-git-ran"
     tools = historical / shim_directory
     tools.mkdir(exist_ok=True)
-    executable = tools / "git"
-    executable.write_text(
-        '#!/bin/sh\nprintf invoked > "$WORKBENCH_GIT_MARKER"\nexec "$WORKBENCH_HOST_GIT" "$@"\n'
-    )
-    executable.chmod(0o700)
-    environment = {key: value for key, value in os.environ.items() if key != "CODEX_SECURITY_GIT"}
-    environment.update(
-        CODEX_SECURITY_STATE_DIR=str(state),
-        PATH=str(tools) + os.pathsep + os.environ.get("PATH", ""),
-        WORKBENCH_GIT_MARKER=str(marker),
-        WORKBENCH_HOST_GIT=host_git,
-    )
+    environment = install_git_shim(tools / "git", host_git, marker)
     if configured:
         environment["CODEX_SECURITY_GIT"] = host_git
     arguments = (
@@ -2016,17 +2009,9 @@ def test_workbench_commands_exclude_saved_checkout_git(
         if operation == "missing-migration"
         else ["list-global-findings", "--repository", str(requested)]
     )
-    script = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
-    completed = subprocess.run(
-        [sys.executable, str(script), *arguments],
-        cwd=requested,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    result = run_workbench_with_git(state, requested, environment, *arguments)
     key = "scans" if operation == "missing-migration" else "findings"
-    assert json.loads(completed.stdout)[key] == []
+    assert result[key] == []
     assert not marker.exists()
     if operation == "missing-migration":
         with sqlite3.connect(state / "workbench.sqlite3") as connection:
@@ -2054,7 +2039,6 @@ def test_workbench_commands_exclude_saved_checkout_git(
 @pytest.mark.parametrize("configured", [False, True])
 def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     workbench_api: dict[str, Any],
     evidence: str,
     configured: bool,
@@ -2082,17 +2066,10 @@ def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.row_factory = sqlite3.Row
-        apply_migrations = workbench_api["apply_migrations"]
-        with monkeypatch.context() as migration_patch:
-            if evidence.startswith("legacy-"):
-                last_version = 52 if evidence == "legacy-revision" else 60
-                migration_patch.setitem(
-                    apply_migrations.__globals__,
-                    "MIGRATIONS",
-                    tuple(item for item in workbench_api["MIGRATIONS"] if item[0] <= last_version),
-                )
-            apply_migrations(connection)
+        through = None
+        if evidence.startswith("legacy-"):
+            through = 52 if evidence == "legacy-revision" else 60
+        initialize_target_schema(connection, workbench_api, through=through)
         register = workbench_api["register_security_target"]
         historical_id = register(connection, str(saved)).target_id
         if not evidence.startswith("legacy-") or evidence == "legacy-revision":
@@ -2134,28 +2111,15 @@ def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
     )
     tools.mkdir()
     executable = tools / "git"
-    executable.write_text('#!/bin/sh\nprintf invoked > "$0.ran"\nexec "$WORKBENCH_HOST_GIT" "$@"\n')
-    executable.chmod(0o700)
-    environment = {key: value for key, value in os.environ.items() if key != "CODEX_SECURITY_GIT"}
-    environment.update(
-        CODEX_SECURITY_STATE_DIR=str(state),
-        PATH=str(tools) + os.pathsep + os.environ.get("PATH", ""),
-        WORKBENCH_HOST_GIT=host_git,
-    )
+    environment = install_git_shim(executable, host_git)
     pinned = tmp_path / "trusted-git"
     if configured:
         shutil.copy(executable, pinned)
         environment["CODEX_SECURITY_GIT"] = str(pinned)
-    script = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
-    completed = subprocess.run(
-        [sys.executable, str(script), "list-scans", "--repository", str(requested)],
-        cwd=requested,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=True,
+    result = run_workbench_with_git(
+        state, requested, environment, "list-scans", "--repository", str(requested)
     )
-    assert json.loads(completed.stdout)["scans"] == []
+    assert result["scans"] == []
     assert executable.with_suffix(".ran").exists() is (evidence == "directory" and not configured)
     assert pinned.with_suffix(".ran").exists() is configured
     if evidence == "legacy-directory":
@@ -2182,7 +2146,6 @@ def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
 @pytest.mark.parametrize("spelling", ["absolute", "tilde"])
 def test_new_workspace_skips_git_in_its_unregistered_checkout(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     workbench_api: dict[str, Any],
     migrate: bool,
     configured: bool,
@@ -2195,26 +2158,14 @@ def test_new_workspace_skips_git_in_its_unregistered_checkout(
     tools = repository / "bin"
     tools.mkdir()
     marker = tmp_path / "repository-git-ran"
-    executable = tools / "git"
-    executable.write_text(
-        '#!/bin/sh\nprintf invoked > "$WORKBENCH_GIT_MARKER"\nexec "$WORKBENCH_HOST_GIT" "$@"\n'
-    )
-    executable.chmod(0o700)
+    environment = install_git_shim(tools / "git", host_git, marker)
     state = tmp_path / "state"
     if migrate:
         saved = tmp_path / "saved"
         initialize_git_repository(saved)
         state.mkdir(mode=0o700)
         with sqlite3.connect(state / "workbench.sqlite3") as connection:
-            connection.row_factory = sqlite3.Row
-            apply_migrations = workbench_api["apply_migrations"]
-            with monkeypatch.context() as migration_patch:
-                migration_patch.setitem(
-                    apply_migrations.__globals__,
-                    "MIGRATIONS",
-                    tuple(item for item in workbench_api["MIGRATIONS"] if item[0] < 54),
-                )
-                apply_migrations(connection)
+            initialize_target_schema(connection, workbench_api, through=53)
             connection.execute(
                 "INSERT INTO security_targets(id, current_path, display_name, created_at, updated_at) "
                 "VALUES ('saved', ?, 'Saved checkout', '2099-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
@@ -2222,38 +2173,24 @@ def test_new_workspace_skips_git_in_its_unregistered_checkout(
             )
     caller = tmp_path / "caller"
     caller.mkdir()
-    environment = {key: value for key, value in os.environ.items() if key != "CODEX_SECURITY_GIT"}
-    environment.update(
-        CODEX_SECURITY_STATE_DIR=str(state),
-        PATH=str(tools) + os.pathsep + os.environ.get("PATH", ""),
-        WORKBENCH_GIT_MARKER=str(marker),
-        WORKBENCH_HOST_GIT=host_git,
-    )
     if configured:
         environment["CODEX_SECURITY_GIT"] = host_git
-    script = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
     requested_path = (
         str(repository)
         if spelling == "absolute"
         else "~/" + os.path.relpath(repository, Path.home())
     )
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "create-workspace",
-            "--workspace-id",
-            "00000000-0000-4000-8000-000000000001",
-            "--target-path",
-            requested_path,
-        ],
-        cwd=caller,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=True,
+    result = run_workbench_with_git(
+        state,
+        caller,
+        environment,
+        "create-workspace",
+        "--workspace-id",
+        "00000000-0000-4000-8000-000000000001",
+        "--target-path",
+        requested_path,
     )
-    assert json.loads(completed.stdout)["targetPath"] == str(repository)
+    assert result["targetPath"] == str(repository)
     assert not marker.exists()
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         identities = dict(
@@ -2277,8 +2214,7 @@ def test_git_discovery_does_not_invoke_through_repository_directory_alias(
     host_bin.mkdir()
     name = "git.exe" if os.name == "nt" else "git"
     host_git = host_bin / name
-    host_git.write_text("synthetic host executable\n")
-    host_git.chmod(0o700)
+    write_executable(host_git, "synthetic host executable\n")
     (repository_bin / name).symlink_to(host_git)
     alias = tmp_path / "directory-alias"
     alias.symlink_to(repository_bin, target_is_directory=True)
@@ -2310,8 +2246,7 @@ def test_git_discovery_preserves_symlink_parent_traversal(
     name = "git.exe" if os.name == "nt" else "git"
     host_git = version / "bin" / name
     for executable in (tools / "bin" / name, host_git):
-        executable.write_text("synthetic executable fixture\n")
-        executable.chmod(0o700)
+        write_executable(executable)
     path_entry = tools / "current" / ".." / "bin"
     monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
     monkeypatch.setenv("PATH", str(path_entry))
@@ -2796,7 +2731,7 @@ def test_deleted_candidate_sources_keep_base_blob_when_path_is_recreated(
     source.write_bytes(b"one\rtwo\r\nthree\nfour")
     git_in(target, "add", "deleted.ts")
     git_in(target, "commit", "-qm", "selected source")
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+    revision = git_head(target)
     git_in(target, "rm", "-q", "deleted.ts")
     (target / ".git" / "info" / "exclude").write_text("deleted.ts\n")
     if replacement == "directory":
@@ -2844,23 +2779,17 @@ def test_candidate_aliases_use_selected_tree_and_preserve_ambiguity(
     support.write_text("support\nsecond\n")
     git_in(target, "add", "Support.ts")
     git_in(target, "commit", "-qm", "support source")
-    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+    base = git_head(target)
     for name, mode, content in (
         ("Foo.ts", "100644", b"upper\n"),
         ("foo.ts", "100644", b"lower\nsecond\nthird\n"),
         ("folder/file.ts", "100644", b"nested\n"),
         ("link.ts", "120000", b"Support.ts"),
     ):
-        blob = (
-            subprocess.check_output(
-                ["git", "hash-object", "-w", "--stdin"], cwd=target, input=content
-            )
-            .decode()
-            .strip()
-        )
+        blob = git_stdout(target, "hash-object", "-w", "--stdin", input=content).decode().strip()
         git_in(target, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}")
     git_in(target, "commit", "-qm", "selected tree")
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+    head = git_head(target)
     support.unlink()
     git_in(target, "update-index", "--force-remove", "Support.ts", "Foo.ts")
     git_in(target, "commit", "-qm", "later tree")

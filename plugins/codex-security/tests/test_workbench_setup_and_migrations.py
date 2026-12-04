@@ -31,7 +31,9 @@ from workbench_test_support import (
     empty_target_scan,
     fail_scan,
     get_scan,
+    git_head,
     git_in,
+    git_stdout,
     initialize_git_repository,
     load_script,
     mark_deep_coordinator_succeeded,
@@ -758,12 +760,7 @@ def test_workbench_does_not_run_textconv_during_diff_setup(tmp_path: Path) -> No
     git_in(target, "commit", "-qm", "Add attributes")
     (target / "README.md").write_text("changed fixture\n")
 
-    subprocess.run(
-        ["git", "diff", "--binary", "--full-index", "--no-ext-diff", "HEAD", "--"],
-        cwd=target,
-        check=True,
-        capture_output=True,
-    )
+    git_stdout(target, "diff", "--binary", "--full-index", "--no-ext-diff", "HEAD", "--")
     assert marker.exists()
     marker.unlink()
 
@@ -793,12 +790,7 @@ def test_workbench_does_not_run_fsmonitor_during_scan_start(tmp_path: Path) -> N
     )
     configure_git_command(target, "core.fsmonitor", helper)
 
-    subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-        cwd=target,
-        check=True,
-        capture_output=True,
-    )
+    git_stdout(target, "ls-files", "--others", "--exclude-standard", "-z")
     assert marker.exists()
     marker.unlink()
 
@@ -931,9 +923,7 @@ def test_nested_target_name_is_a_literal_git_pathspec(
     outside.write_text("outside = 1\n")
     git_in(repository, "add", ".")
     git_in(repository, "commit", "-qm", "Add selected target")
-    revision = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=repository, text=True
-    ).strip()
+    revision = git_head(repository)
     workspace_id = str(create_saved_git_workspace(state_dir, target)["id"])
     scan_id, scan_dir = start_workspace_scan(state_dir, workspace_id, tmp_path / "scans")
     outside.write_text("outside = 2\n")
