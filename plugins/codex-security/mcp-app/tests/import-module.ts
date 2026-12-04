@@ -6,6 +6,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// Resolve packaged schemas when a source fixture runs from a temporary bundle.
+export const bundledMcpServerUrl = pathToFileURL(
+  join(
+    process.env["CODEX_SECURITY_TEST_PLUGIN_ROOT"] ??
+      fileURLToPath(
+        new URL("../../../../sdk/typescript/_bundled_plugin", import.meta.url),
+      ),
+    "mcp/server.mjs",
+  ),
+).href;
+
+const applicationRoot = fileURLToPath(new URL("../", import.meta.url));
 const moduleDirectory = mkdtempSync(
   join(tmpdir(), "codex-security-test-modules-"),
 );
@@ -38,11 +50,14 @@ export async function importModule(options: BuildOptions) {
 }
 
 export function importSource(entryPoint: string, options: BuildOptions = {}) {
-  return importModule({ entryPoints: [entryPoint], ...options });
+  return importModule({
+    absWorkingDir: applicationRoot,
+    entryPoints: [entryPoint],
+    ...options,
+  });
 }
 
 export async function importCoordinatorServer(fixture: string) {
-  const applicationRoot = fileURLToPath(new URL("../", import.meta.url));
   const server = new URL("../server.ts", import.meta.url);
   const source = await readFile(server, "utf8");
   return importModule({
@@ -65,4 +80,15 @@ export async function importCoordinatorServer(fixture: string) {
     },
     loader: { ".md": "text" },
   });
+}
+
+export function bundledMcpUrl(entry: "helpers" | "server") {
+  return new URL(
+    `../../../../sdk/typescript/_bundled_plugin/mcp/${entry}.mjs`,
+    import.meta.url,
+  );
+}
+
+export function bundledMcpDefine(entry: "helpers" | "server") {
+  return { "import.meta.url": JSON.stringify(bundledMcpUrl(entry).href) };
 }
