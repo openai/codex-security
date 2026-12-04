@@ -45,10 +45,6 @@ export type {
   ProjectConfigInput,
   ProjectScope,
 } from "./project-config-schema.js";
-export type {
-  DependencyEndpointConfiguration,
-  DependencyRuntimeSelector,
-} from "./dependency-caller-scope.js";
 export type { ScanSettings } from "./scan-settings.js";
 export type { SeverityRubricSnapshot } from "./severity-rubric.js";
 export { classifySeverity } from "./classify-severity.js";
@@ -403,6 +399,7 @@ export {
 } from "./stored-findings-publication.js";
 export { readTenableFindings } from "./tenable-findings.js";
 export { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
+export { readTenzaiFindings } from "./tenzai-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,

@@ -854,7 +854,7 @@ async function requireGitRepository(
   }
 }
 
-async function resolveGitRef(
+export async function resolveGitRef(
   repository: string,
   ref: string,
   signal?: AbortSignal,

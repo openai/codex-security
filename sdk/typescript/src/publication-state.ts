@@ -4,11 +4,7 @@ import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CodexSecurityError } from "./errors.js";
-import {
-  createWindowsOutputDirectory,
-  validatePreparedOutputDir,
-  sqliteDatabaseOpener,
-} from "./runtime.js";
+import { validatePreparedOutputDir, sqliteDatabaseOpener } from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
 
 export async function writeAtomicJson(
@@ -36,9 +32,7 @@ export async function withPublicationLock<T>(
   signal: AbortSignal | undefined,
   operation: () => Promise<T>,
 ): Promise<T> {
-  if (process.platform === "win32")
-    await createWindowsOutputDirectory(state, true);
-  else await mkdir(state, { recursive: true, mode: 0o700 });
+  await mkdir(state, { recursive: true, mode: 0o700 });
   await validatePreparedOutputDir(state, undefined, true);
   const path = join(state, key + ".lock.sqlite");
   const metadata = await lstat(path).catch(nullIfMissingFile);

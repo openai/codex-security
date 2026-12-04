@@ -8,7 +8,7 @@ The suite uses the Promptfoo Codex SDK provider because it only needs final assi
 
 ## Set up the runner
 
-Use Node.js 22.22.0 or newer and install the [native build prerequisites](../../plugins/codex-security/native/README.md). From the repository root, install the SDK dependencies and set up the eval. Setup installs the eval and MCP app dependencies, type-checks the eval sources, and builds the host policy helper.
+Use Node.js 22.22.0 or newer. From the repository root, install the SDK dependencies and set up the eval. Setup installs the eval and MCP app dependencies and type-checks the eval sources.
 
 ```bash
 pnpm --dir sdk/typescript install --frozen-lockfile
