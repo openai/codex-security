@@ -84,7 +84,10 @@ def finding_result(
     locations = []
     excerpt_locations = []
     try:
-        target = require_scan_target_identity(scan)
+        target = require_scan_target_identity(
+            scan,
+            target_path=scan["target_path"] if scan["target_device"] is not None else None,
+        )
     except SystemExit:
         current_target = connection.execute(
             "SELECT current_path FROM security_targets WHERE id = ?", (scan["target_id"],)

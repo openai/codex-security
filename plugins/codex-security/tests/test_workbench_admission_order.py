@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from test_workbench_scan_history import compare_scan_pair
+from test_workbench_scan_history import compare_scan_pair, confirmed_match, save_scan_matches
 from test_workbench_setup_and_migrations import (
     EXPECTED_MIGRATIONS,
     SCHEMA,
@@ -105,6 +105,28 @@ def test_comparison_reopens_finding_admitted_after_dismissal(tmp_path: Path):
     close_finding(state, occurrence, "false_positive", "Synthetic dismissal.")
     complete_pending(state, repository, pending)
     assert compare_scan_pair(state, completed, pending)["summary"]["reopened"] == 1
+
+
+def test_historical_triage_excludes_matches_to_later_results(tmp_path: Path, workbench_api):
+    state, scans, repository = tmp_path / "state", tmp_path / "scans", tmp_path / "repository"
+    repository.mkdir()
+    first, second = (
+        create_cli_scan(state, scans, repository, identity_anchor=anchor)
+        for anchor in ("synthetic-first", "synthetic-second")
+    )
+    first_id = scan_finding(state, first)["occurrenceId"]
+    second_id = scan_finding(state, second)["occurrenceId"]
+    close_finding(state, first_id, "false_positive", "Synthetic dismissal.")
+    later = create_cli_scan(state, scans, repository, identity_anchor="synthetic-later")
+    later_id = scan_finding(state, later)["occurrenceId"]
+    save_scan_matches(state, first, later, confirmed_match(first_id, later_id))
+    save_scan_matches(state, second, later, confirmed_match(second_id, later_id))
+
+    with closing(sqlite3.connect(state / "workbench.sqlite3")) as connection:
+        connection.row_factory = sqlite3.Row
+        selected = workbench_api["require_scan"](connection, second["scanId"])
+        triage = workbench_api["scan_finding_triage"](connection, selected, through_scan=selected)
+    assert triage[second_id]["status"] == "open"
 
 
 @pytest.mark.parametrize("failed", [False, True])

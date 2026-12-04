@@ -614,5 +614,18 @@
       "CREATE TRIGGER record_scan_admission_insert\nAFTER INSERT ON scans\nWHEN NEW.status = 'complete' OR (NEW.status = 'failed' AND NEW.seal_manifest_digest IS NOT NULL)\nBEGIN\n    INSERT OR IGNORE INTO scan_admissions (scan_id) VALUES (NEW.id);\nEND;",
       "CREATE TRIGGER record_scan_admission_update\nAFTER UPDATE OF status, seal_manifest_digest ON scans\nWHEN NEW.status = 'complete' OR (NEW.status = 'failed' AND NEW.seal_manifest_digest IS NOT NULL)\nBEGIN\n    INSERT OR IGNORE INTO scan_admissions (scan_id) VALUES (NEW.id);\nEND;"
     ]
+  },
+  {
+    "version": 81,
+    "name": "retain native investigation time allowances",
+    "statements": ["ALTER TABLE scans ADD COLUMN investigation_policy TEXT;"]
+  },
+  {
+    "version": 82,
+    "name": "retain completed scan history evidence",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;",
+      "ALTER TABLE scans ADD COLUMN completed_scope_file_count INTEGER CHECK (completed_scope_file_count >= 0);"
+    ]
   }
 ]
