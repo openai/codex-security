@@ -45,6 +45,7 @@ import {
   ConcurrentDeepScanConfirmation,
   WorkbenchDeepScanStore,
 } from "./src/deep-scan/store.js";
+import { deepRoleDigests } from "./src/deep-scan/templates.js";
 import {
   readDeepScanProjectConfig,
   readSelectedProjectConfig,
@@ -571,7 +572,11 @@ export function createCodexSecurityServer(): McpServer {
   >();
   // Serialize start-or-join so a scan creates only one coordinator.
   const deepScanStartLock = new AsyncLock();
-  const deepScanStore = new WorkbenchDeepScanStore(runWorkbench);
+  const deepScanStore = new WorkbenchDeepScanStore(runWorkbench, {
+    pluginRoot: PLUGIN_ROOT,
+    roleDigests: deepRoleDigests(),
+    signal: deepScanHost.signal,
+  });
   const authenticatedArtifactClaims = new Map<
     string,
     {

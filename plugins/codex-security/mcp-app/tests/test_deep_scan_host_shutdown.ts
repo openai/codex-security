@@ -28,8 +28,8 @@ const { createCodexSecurityServer } = await importModule({
     contents: source
       .replace("new DeepScanCoordinatorRegistry()", `${fixtureAccess}.registry`)
       .replace(
-        "new WorkbenchDeepScanStore(runWorkbench)",
-        `${fixtureAccess}.store`,
+        "new WorkbenchDeepScanStore(runWorkbench, {",
+        `${fixtureAccess}.getStore({`,
       )
       .replace(
         'import { resolvePythonCommand } from "./src/python_command.js";',
@@ -70,6 +70,7 @@ try {
       const fixture = await fixtureRun();
       const registry = new DeepScanCoordinatorRegistry();
       const store = new FakeStore(fixture.run);
+      let measurementSignal: AbortSignal | undefined;
       const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
       const shutdown = pausePoint();
       const secondStarted = Promise.withResolvers<void>();
@@ -83,6 +84,10 @@ try {
         [fixtureKey]: {
           registry,
           executor,
+          getStore({ signal }: { signal: AbortSignal }) {
+            measurementSignal = signal;
+            return store;
+          },
           store: Object.assign(store, {
             begin: async () => {
               if (stage === "begin" || stage === "queued") await hold();
@@ -160,6 +165,7 @@ try {
           await secondStarted.promise;
         }
         await client.close();
+        assert.equal(measurementSignal?.aborted, true);
         assert.ok(signals.every((signal) => signal.aborted));
         shutdown.release();
         // Client rejection precedes handler completion when the transport closes.

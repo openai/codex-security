@@ -616,6 +616,15 @@
     ]
   },
   {
+    "version": 76,
+    "name": "record scan and worker instruction digests",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN instruction_digest TEXT;",
+      "ALTER TABLE scans ADD COLUMN prepared_instruction_digests_json TEXT;",
+      "ALTER TABLE deep_scan_workers ADD COLUMN instruction_digest TEXT;"
+    ]
+  },
+  {
     "version": 81,
     "name": "retain native investigation time allowances",
     "statements": ["ALTER TABLE scans ADD COLUMN investigation_policy TEXT;"]
