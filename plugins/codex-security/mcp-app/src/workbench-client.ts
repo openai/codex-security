@@ -90,6 +90,7 @@ function workbenchTimeout(args: string[]): number {
     "get-workspace",
     "inspect-setup",
     "list-findings",
+    "prepare-scan-draft",
     "preserve-scan-results",
     "recover-scan-results",
     "request-finding-remediation",
@@ -123,7 +124,6 @@ async function executeWorkbench(
     ],
     {
       cwd: PLUGIN_ROOT,
-      signal: options.signal,
       windowsHide: true,
       env: {
         ...process.env,
@@ -140,6 +140,7 @@ async function executeWorkbench(
       encoding: "utf8" as const,
       maxBuffer: Infinity,
       timeout,
+      signal: options.signal,
     },
   );
   execution.child.stdin!.on("error", () => {

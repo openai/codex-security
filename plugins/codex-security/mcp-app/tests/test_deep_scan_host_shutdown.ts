@@ -28,8 +28,8 @@ const { createCodexSecurityServer } = await importModule({
     contents: source
       .replace("new DeepScanCoordinatorRegistry()", `${fixtureAccess}.registry`)
       .replace(
-        'import { WorkbenchDeepScanStore } from "./src/deep-scan/store.js";',
-        `class WorkbenchDeepScanStore { constructor() { return ${fixtureAccess}.store; } }`,
+        "new WorkbenchDeepScanStore(runWorkbench, {",
+        `${fixtureAccess}.getStore({`,
       )
       .replace(
         'import { resolvePythonCommand } from "./src/python_command.js";',
@@ -70,7 +70,7 @@ try {
       const fixture = await fixtureRun();
       const registry = new DeepScanCoordinatorRegistry();
       const store = new FakeStore(fixture.run);
-      const stopInstructionMeasurements = mock.fn();
+      let measurementSignal: AbortSignal | undefined;
       const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
       const shutdown = pausePoint();
       const secondStarted = Promise.withResolvers<void>();
@@ -84,8 +84,11 @@ try {
         [fixtureKey]: {
           registry,
           executor,
+          getStore({ signal }: { signal: AbortSignal }) {
+            measurementSignal = signal;
+            return store;
+          },
           store: Object.assign(store, {
-            stopInstructionMeasurements,
             begin: async () => {
               if (stage === "begin" || stage === "queued") await hold();
               return structuredClone(store.run);
@@ -162,7 +165,7 @@ try {
           await secondStarted.promise;
         }
         await client.close();
-        assert.equal(stopInstructionMeasurements.mock.callCount(), 1);
+        assert.equal(measurementSignal?.aborted, true);
         assert.ok(signals.every((signal) => signal.aborted));
         shutdown.release();
         // Client rejection precedes handler completion when the transport closes.

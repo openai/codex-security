@@ -70,7 +70,11 @@ def test_feedback_cites_the_selected_occurrence_of_an_existing_match(tmp_path):
     save_scan_matches(state, *scans, confirmed_match(*(row["occurrenceId"] for row in findings)))
     current = create_cli_scan(state, root, repository, complete=False)
     note = "Reviewed this synthetic occurrence."
-    for index, expected_decisions in ((0, 2), (1, 3), (1, 3)):
+    for index, expected_decisions, retry in ((0, 2, False), (1, 3, False), (1, 3, True)):
+        if retry:
+            unrelated = tmp_path / "unrelated"
+            unrelated.mkdir()
+            create_cli_scan(state, root, unrelated)
         reviewed = findings[index]
         close_finding(state, reviewed["occurrenceId"], "false_positive", note)
         (feedback,) = run_workbench(state, "get-scan-feedback", "--scan-id", current["scanId"])[

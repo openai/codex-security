@@ -12,12 +12,13 @@ from fractions import Fraction
 from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from filesystem_identity import serialize_filesystem_identity
 from finalize_scan_contract import (
+    PRODUCER_NAME,
     ContractError,
     _prepare_scan_finalization,
     _read_scan_local_json_bytes,
@@ -28,9 +29,11 @@ from report_projection import SEVERITY_ORDER
 from review_state import review_state
 from workbench_constants import ARTIFACTS, DEFAULT_PAGE_SIZE, PRIMARY_FINDING_LOCATION_SQL
 from workbench_instruction_digest import scan_instruction_digests, verify_sealed_instruction_digests
+from workbench_scan_start import loaded_plugin_version
 from workbench_scan_usage import stored_scan_cost_fields
-from workbench_source_scopes import public_scan_recipe
+from workbench_source_scopes import public_scan_recipe, requested_scan_paths
 from workbench_target import (
+    diff_snapshot_digest,
     has_windows_checkout_binding,
     require_remediation_target,
     require_scan_target_identity,
@@ -103,15 +106,49 @@ def expected_coverage_mode(scan: sqlite3.Row) -> str:
     return "deep_repository" if scan["mode"] == "deep" else "repository"
 
 
-def bind_completion_provenance(
+def completion_binding(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
-    binding: dict[str, Any],
+    completed_at: str,
     manifest: dict[str, Any] | None,
+    contract: dict[str, Any],
 ) -> dict[str, Any]:
-    """Use the sealed timestamps and producer on replay, or bind the registered measurements."""
+    """Build the scan ID, timestamps, producer, target, and scope used to bind output artifacts at completion."""
+    target_contract = contract["target"]
+    plugin_version = loaded_plugin_version()
+    target: dict[str, Any] = {
+        "targetId": target_contract["targetId"],
+        "displayName": target_contract["displayName"],
+    }
+    if scan["mode"] == "diff":
+        target["baseRevision"] = scan["diff_base_revision"]
+        target["headRevision"] = scan["diff_head_revision"]
+        if snapshot_digest := diff_snapshot_digest(scan, manifest):
+            target["snapshotDigest"] = snapshot_digest
+    else:
+        if scan["target_revision"] != "unversioned":
+            target["revision"] = scan["target_revision"]
+        if "requiredSnapshotDigest" in target_contract:
+            target["snapshotDigest"] = target_contract["requiredSnapshotDigest"]
+
+    scope: dict[str, Any] = {
+        "includePaths": requested_scan_paths(scan),
+        "excludePaths": contract["scope"]["requiredExcludePaths"],
+    }
+
+    binding: dict[str, Any] = {
+        "scanId": scan["id"],
+        "startedAt": scan["started_at"],
+        "completedAt": completed_at,
+        "producer": {"name": PRODUCER_NAME, "version": plugin_version},
+        "target": target,
+        "allowedTargetKinds": target_contract["allowedKinds"],
+        "scope": scope,
+        "coverageMode": expected_coverage_mode(scan),
+    }
     manifest_scan = manifest.get("scan") if manifest is not None else None
-    if isinstance(manifest_scan, dict) and manifest_scan.get("sealedAt") is not None:
+    if isinstance(manifest_scan, dict) and manifest_is_sealed(manifest_scan):
+        # Keep the original producer; finalization still validates schema, seal and owner.
         binding["startedAt"] = manifest_scan.get("startedAt")
         binding["completedAt"] = manifest_scan.get("completedAt")
         producer = manifest_scan.get("producer")
@@ -260,8 +297,10 @@ def coverage_summary_for_history(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
     canonical_scan_directory: Callable[[Path], Path],
+    *,
+    include_deferred: bool = False,
 ) -> dict[str, Any]:
-    """Return the coverage mode and path filters for history after verifying the sealed scan data."""
+    """Return verified coverage scope and, on request, saved deferred review."""
     scan_dir = canonical_scan_directory(Path(scan["scan_dir"]))
     coverage_ref = "coverage.json"
     try:
@@ -283,35 +322,32 @@ def coverage_summary_for_history(
             ):
                 raise ContractError("The sealed scan manifest changed after completion.")
             sealed_scan = manifest["scan"]
-            if sealed_scan["id"] != scan["id"] or not sealed_scan.get("sealedAt"):
+            if sealed_scan["id"] != scan["id"] or not manifest_is_sealed(sealed_scan):
                 raise ContractError("The sealed coverage does not belong to this scan.")
             if "coverageRef" not in sealed_scan:
                 coverage = review_state(sealed_scan)
-                return {
-                    key: coverage[key]
-                    for key in ("mode", "includePaths", "excludePaths", "explicitExclusions")
-                }
-            if sealed_scan["coverageRef"] != coverage_ref:
-                raise ContractError("The sealed coverage does not belong to this scan.")
-            coverage, coverage_bytes = _read_scan_local_json_bytes(
-                scan_dir, coverage_ref, coverage_ref
-            )
-            expected = next(
-                (
-                    artifact["sha256"]
-                    for artifact in sealed_scan["artifacts"]
-                    if artifact["path"] == coverage_ref
-                ),
-                None,
-            )
-            if (
-                hashlib.sha256(coverage_bytes).hexdigest() != expected
-                or coverage.get("scanId") != scan["id"]
-            ):
-                raise ContractError("The sealed coverage changed after completion.")
+            else:
+                if sealed_scan["coverageRef"] != coverage_ref:
+                    raise ContractError("The sealed coverage does not belong to this scan.")
+                coverage, coverage_bytes = _read_scan_local_json_bytes(
+                    scan_dir, coverage_ref, coverage_ref
+                )
+                expected = next(
+                    (
+                        artifact["sha256"]
+                        for artifact in sealed_scan["artifacts"]
+                        if artifact["path"] == coverage_ref
+                    ),
+                    None,
+                )
+                if (
+                    hashlib.sha256(coverage_bytes).hexdigest() != expected
+                    or coverage.get("scanId") != scan["id"]
+                ):
+                    raise ContractError("The sealed coverage changed after completion.")
     except ContractError as exc:
         raise SystemExit(str(exc)) from exc
-    return {
+    summary = {
         key: coverage[key]
         for key in (
             "mode",
@@ -320,6 +356,35 @@ def coverage_summary_for_history(
             "explicitExclusions",
         )
     }
+    if include_deferred:
+        saved_scan = manifest["scan"]
+        state = None
+        if "coverageRef" in saved_scan:
+            state = coverage
+        elif scan["seal_manifest_digest"] is not None:
+            # A preserved checkpoint is a finalization input, even if its digest is sealed.
+            state = saved_scan.get("reviewState")
+            try:
+                finalized = json.loads(scan["finalized_review_json"] or "null")
+            except (ValueError, RecursionError):
+                finalized = None
+            if (
+                isinstance(finalized, dict)
+                and finalized.get("manifestDigest") == scan["seal_manifest_digest"]
+            ):
+                state = finalized
+        deferred = state.get("deferred") if isinstance(state, dict) else None
+        if isinstance(deferred, list) and all(
+            isinstance(row, dict)
+            and isinstance(row.get("reason"), str)
+            and isinstance(row.get("paths", []), list)
+            and all(isinstance(path, str) for path in row.get("paths", []))
+            for row in deferred
+        ):
+            summary["deferredReview"] = [
+                {"reason": row["reason"], "paths": row.get("paths", [])} for row in deferred
+            ]
+    return summary
 
 
 def _windows_path_key(value: str) -> str:
@@ -1050,10 +1115,15 @@ def _saved_finding_links(connection: sqlite3.Connection, scan_ids: set[str]) -> 
     ]
 
 
-def _finding_aliases(links: Iterable[tuple[str, str]]) -> dict[str, str]:
-    parents: dict[str, str] = {}
+_FindingKey = TypeVar("_FindingKey")
 
-    def root(value: str) -> str:
+
+def _finding_aliases(
+    links: Iterable[tuple[_FindingKey, _FindingKey]],
+) -> dict[_FindingKey, _FindingKey]:
+    parents: dict[_FindingKey, _FindingKey] = {}
+
+    def root(value: _FindingKey) -> _FindingKey:
         parents.setdefault(value, value)
         while parents[value] != value:
             parents[value] = parents[parents[value]]
@@ -1062,7 +1132,9 @@ def _finding_aliases(links: Iterable[tuple[str, str]]) -> dict[str, str]:
 
     for before_id, after_id in links:
         parents[root(after_id)] = root(before_id)
-    return {finding_id: root(finding_id) for finding_id in parents}
+    for finding in parents:
+        parents[finding] = root(finding)
+    return parents
 
 
 def _known_finding_groups(links: list[sqlite3.Row], scan_ids: set[str]) -> list[list[str]]:

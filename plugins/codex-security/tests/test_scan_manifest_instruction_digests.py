@@ -273,7 +273,7 @@ def test_completed_legacy_row_checks_restored_draft_before_writing(
     result = scan_command(state, command, scan_id, check=False)
     if claim != "forged":
         assert result["returncode"] == 0, result["stderr"]
-        assert json.loads(path.read_bytes())["scan"]["sealedAt"]
+        assert json.loads(path.read_bytes())["scan"]["artifacts"]
         return
     if command == "list-findings":
         assert result["returncode"] == 0  # Finding history tolerates unavailable canonical details.
@@ -389,17 +389,16 @@ def test_completion_rejects_changed_prepared_instruction_digests(
 ) -> None:
     state, _, output, scan_id = register_draft(tmp_path, monkeypatch, measured=edit != "add")
     if interrupted_command:
-        from test_workbench_standard_deep_results import run_workbench_with_fault
+        from test_workbench_standard_deep_results import workbench_with_fault
 
-        interrupted = run_workbench_with_fault(
+        run = workbench_with_fault(
             tmp_path / "interrupt_after_seal.py",
             state,
             tmp_path / "codex-home",
-            "import os\nworkbench_db.published_manifest_digest = lambda *_: os._exit(75)\n",
-            interrupted_command,
-            "--scan-id",
             scan_id,
+            "import os\nworkbench_db.published_manifest_digest = lambda *_: os._exit(75)\n",
         )
+        interrupted = run(interrupted_command)
         assert interrupted.returncode == 75, interrupted.stderr
     else:
         scan_command(state, "prepare-scan-completion", scan_id)

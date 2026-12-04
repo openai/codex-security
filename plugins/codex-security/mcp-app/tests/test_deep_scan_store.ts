@@ -377,6 +377,7 @@ async function testWorkerInstructionMeasurement() {
     "failed",
     "closed",
   ]) {
+    const shutdown = new AbortController();
     const claimGate = Promise.withResolvers<void>();
     const precedingWrite = Promise.withResolvers<void>();
     let claimStarted = false;
@@ -436,7 +437,7 @@ async function testWorkerInstructionMeasurement() {
         };
         return stateResult(scanId, { deepScan: { workers: [worker] } });
       },
-      instructions,
+      { ...instructions, signal: shutdown.signal },
     );
     const lease = { scanId, threadId: "fixture" };
     const claim = store.claimCoordinator(lease);
@@ -462,7 +463,7 @@ async function testWorkerInstructionMeasurement() {
       continue;
     }
     if (scenario === "closed") {
-      store.stopInstructionMeasurements();
+      shutdown.abort();
       assert.equal(signals[0].aborted, true);
       continue;
     }

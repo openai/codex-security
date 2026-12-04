@@ -13,7 +13,6 @@ import {
 } from "node:fs/promises";
 import { basename, delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { brotliDecompressSync } from "node:zlib";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, test } from "bun:test";
 import { buildBundledPlugin } from "../scripts/build-plugin.mjs";
@@ -125,12 +124,13 @@ describe("bundled plugin build", () => {
     }
   });
 
-  test("builds the MCP runtime from source with missing and stale native wrappers and no npm launcher", async () => {
+  test("builds the MCP runtime from source without an npm launcher", async () => {
     const root = await temporaryDirectory();
     const plugin = fileURLToPath(
       new URL("../../../plugins/codex-security/", import.meta.url),
     );
-    const ordinarySource = join(root, "plugin");
+    const sourceRepository = join(root, "repository");
+    const ordinarySource = join(sourceRepository, "plugins", "codex-security");
     const manifestLength = join(
       ordinarySource,
       "mcp-app",
@@ -140,6 +140,25 @@ describe("bundled plugin build", () => {
       process.platform === "win32"
         ? ordinarySource + "p".repeat(Math.max(0, 263 - manifestLength))
         : ordinarySource;
+    // The source build shares the host validation adapters with the SDK;
+    // the installed plugin still contains only self-contained runtime bundles.
+    const sdk = fileURLToPath(new URL("../", import.meta.url));
+    const sharedSdk = join(sourceRepository, "sdk", "typescript");
+    for (const directory of ["src", "schemas"]) {
+      await cp(join(sdk, directory), join(sharedSdk, directory), {
+        recursive: true,
+      });
+    }
+    await writeFixture(
+      sharedSdk,
+      "package.json",
+      await readFile(join(sdk, "package.json"), "utf8"),
+    );
+    await symlink(
+      join(sdk, "node_modules"),
+      join(sharedSdk, "node_modules"),
+      "junction",
+    );
     await cp(join(plugin, "mcp-app"), join(source, "mcp-app"), {
       recursive: true,
       filter: (path) => !["node_modules", ".preview"].includes(basename(path)),
@@ -155,6 +174,8 @@ describe("bundled plugin build", () => {
       "codex_profile.d.mts",
       "codex_session.mjs",
       "codex_session.d.mts",
+      "skill_instructions.mjs",
+      "skill_instructions.d.mts",
     ]) {
       await writeFixture(
         source,
@@ -166,37 +187,6 @@ describe("bundled plugin build", () => {
       join(plugin, "mcp-app", "node_modules"),
       join(source, "mcp-app", "node_modules"),
       "junction",
-    );
-    for (const name of await readdir(join(plugin, "native"))) {
-      if (name.endsWith(".mts")) {
-        await writeFixture(
-          source,
-          `native/${name}`,
-          await readFile(join(plugin, "native", name), "utf8"),
-        );
-      }
-    }
-    await symlink(
-      join(plugin, "native", "prebuilt"),
-      join(source, "native", "prebuilt"),
-      "junction",
-    );
-    await writeFixture(
-      source,
-      "plugin-files.json",
-      await readFile(join(plugin, "plugin-files.json"), "utf8"),
-    );
-    for (const name of ["platform", "windows-files"]) {
-      const path = join(source, "native", name + ".mts");
-      await writeFile(
-        path,
-        `Object.defineProperty(globalThis, "${name}-marker", { value: "${name}-source-marker" });\n${await readFile(path, "utf8")}`,
-      );
-    }
-    await writeFixture(
-      source,
-      "native/platform.mjs",
-      'throw new Error("stale-wrapper-output");\n',
     );
     const bin = join(root, "bin");
     const launcher = process.platform === "win32" ? "npm.cmd" : "npm";
@@ -271,19 +261,6 @@ describe("bundled plugin build", () => {
         .map((path) => path.slice(4))
         .sort(),
     );
-    const runtime = brotliDecompressSync(
-      await readFile(join(destination, "helpers.mjs.br")),
-    ).toString("utf8");
-    for (const marker of [
-      "platform-source-marker",
-      "windows-files-source-marker",
-    ]) {
-      expect(runtime.includes(marker), marker).toBe(true);
-    }
-    expect(
-      runtime.includes("stale-wrapper-output"),
-      "stale-wrapper-output",
-    ).toBe(false);
     const helper = await execFileAsync("node", [
       join(destination, "helpers.mjs"),
       "resolve-security-md",
@@ -484,56 +461,6 @@ describe("bundled plugin build", () => {
         "_bundled_plugin",
         "source",
       ]);
-    },
-  );
-
-  test.skipIf(process.platform !== "win32").each(["released", "held"])(
-    "publishes the bundle while the previous Windows addon is %s",
-    async (mode) => {
-      const root = await temporaryDirectory();
-      const source = join(root, "source");
-      const destination = join(root, "_bundled_plugin");
-      const manifest = ".codex-plugin/plugin.json";
-      const otherStage = ".plugin-build-other";
-      await writeFixture(root, `${otherStage}/keep.txt`, "other build");
-      await writeFixture(source, manifest, "replacement");
-      await writeFixture(destination, manifest, "previous");
-      await writeFixture(
-        source,
-        "contract.json",
-        JSON.stringify({ externalOwnedExact: [manifest], shippedExact: [] }),
-      );
-      const fixture = fileURLToPath(
-        new URL("./fixtures/loaded-bundle-build.mjs", import.meta.url),
-      );
-      const { stdout, stderr } = await execFileAsync("node", [
-        fixture,
-        root,
-        mode,
-      ]);
-      const outcome = JSON.parse(stdout);
-      expect(["EPERM", "EACCES", "EBUSY"]).toContain(outcome.lockCode);
-      expect(outcome.files).toEqual([manifest]);
-      expect(await files(destination)).toEqual([manifest]);
-      expect(await readFile(join(destination, manifest), "utf8")).toBe(
-        "replacement",
-      );
-      expect(await readFile(join(root, otherStage, "keep.txt"), "utf8")).toBe(
-        "other build",
-      );
-      const stages = (await readdir(root)).filter(
-        (name) => name.startsWith(".plugin-build-") && name !== otherStage,
-      );
-      if (mode === "released") {
-        expect(stages).toEqual([]);
-        expect(stderr).toBe("");
-      } else {
-        expect(stages).toHaveLength(1);
-        const stage = join(root, stages[0]!);
-        expect(await files(stage)).toEqual([`previous/${outcome.nativePath}`]);
-        expect(stderr).toContain(stage);
-        expect(stderr).toContain(outcome.lockCode);
-      }
     },
   );
 

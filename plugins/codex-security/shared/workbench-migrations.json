@@ -623,5 +623,18 @@
       "ALTER TABLE scans ADD COLUMN prepared_instruction_digests_json TEXT;",
       "ALTER TABLE deep_scan_workers ADD COLUMN instruction_digest TEXT;"
     ]
+  },
+  {
+    "version": 81,
+    "name": "retain native investigation time allowances",
+    "statements": ["ALTER TABLE scans ADD COLUMN investigation_policy TEXT;"]
+  },
+  {
+    "version": 82,
+    "name": "retain completed scan history evidence",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;",
+      "ALTER TABLE scans ADD COLUMN completed_scope_file_count INTEGER CHECK (completed_scope_file_count >= 0);"
+    ]
   }
 ]

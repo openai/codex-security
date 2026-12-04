@@ -3,14 +3,21 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from workbench_test_support import scan_command, start_saved_scan, write_completed_contract
+from workbench_test_support import (
+    create_cli_scan,
+    scan_command,
+    start_saved_scan,
+    write_completed_contract,
+)
 
 
 @pytest.mark.parametrize("location", ["findings", "finding", "poc", "descendant", "cycle"])
@@ -137,3 +144,38 @@ def test_finding_details_do_not_walk_linked_artifact_directories(
             link.rmdir()
         elif link_kind == "symlink":
             link.unlink()
+
+
+def test_finding_location_ignores_reused_inode_on_another_device(
+    tmp_path, monkeypatch, workbench_api
+):
+    state = tmp_path / "state"
+    original = tmp_path / "original"
+    source = Path("src/extract.py")
+    (original / source.parent).mkdir(parents=True)
+    (original / source).write_text("# synthetic original source\n")
+    saved = create_cli_scan(state, tmp_path / "scans", original)
+    relocated = original.rename(tmp_path / "relocated")
+    (original / source.parent).mkdir(parents=True)
+    (original / source).write_text("# synthetic replacement source\n")
+
+    with closing(sqlite3.connect(state / "workbench.sqlite3")) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("UPDATE security_targets SET current_path = ?", (str(relocated),))
+        scan = workbench_api["require_scan"](connection, saved["scanId"])
+        occurrence = connection.execute("SELECT * FROM finding_occurrences").fetchone()
+        original_stat = Path.stat
+        relocated_stat = original_stat(relocated)
+
+        def stat_with_reused_inode(path, *args, **kwargs):
+            metadata = original_stat(path, *args, **kwargs)
+            if path == original:
+                values = list(metadata)
+                values[1] = relocated_stat.st_ino
+                values[2] = relocated_stat.st_dev + 1
+                return os.stat_result(values)
+            return metadata
+
+        monkeypatch.setattr(Path, "stat", stat_with_reused_inode)
+        finding = workbench_api["finding_result"](connection, scan, occurrence)
+        assert finding["locations"][0]["absolutePath"] == str(relocated / source)

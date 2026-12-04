@@ -20,11 +20,7 @@ from workbench_constants import (
     FINDING_TITLE_BYTES,
     PRIMARY_FINDING_LOCATION_SQL,
 )
-from workbench_target_state import (
-    RepositoryIdentityCache,
-    RepositoryScanScope,
-    scan_repository_group,
-)
+from workbench_target_state import RepositoryIdentityCache, RepositoryScanScope
 from workbench_validation import bounded_output_text, timestamp_key
 
 
@@ -162,11 +158,12 @@ def _indexed_findings(
 ) -> Iterator[dict[str, Any]]:
     identities = identities or RepositoryIdentityCache(connection)
 
-    selected_filter, selected_values = (
-        scan_scope.sql("scans", supports_generation=identities.supports_generation)
-        if scan_scope is not None
-        else ("1", ())
-    )
+    def repository_filter(alias: str) -> tuple[str, tuple]:
+        if scan_scope is None:
+            return "1", ()
+        return scan_scope.sql(alias, supports_generation=identities.supports_generation)
+
+    selected_filter, selected_values = repository_filter("scans")
     if allowed_scan_ids is not None:
         selected_filter += " AND scans.id IN (SELECT value FROM json_each(?))"
         selected_values = (*selected_values, json.dumps(sorted(allowed_scan_ids)))
@@ -191,13 +188,13 @@ def _indexed_findings(
         ]
     )
 
-    def scope_sql(alias: str) -> tuple[str, tuple]:
-        clause, values = (
-            scan_scope.sql(alias, supports_generation=identities.supports_generation)
-            if scan_scope is not None
-            else ("1", ())
-        )
+    def admitted_filter(alias: str) -> tuple[str, tuple]:
+        clause, values = repository_filter(alias)
         return f"{clause} AND {alias}.id IN (SELECT value FROM json_each(?))", (*values, admitted)
+
+    target_filter, target_values = admitted_filter("scans")
+    before_filter, before_values = admitted_filter("before_scans")
+    after_filter, after_values = admitted_filter("after_scans")
 
     def generation_sql(alias: str) -> str:
         return f"{alias}.repository_generation" if identities.supports_generation else "NULL"
@@ -205,38 +202,29 @@ def _indexed_findings(
     if legacy_generations is None:
         legacy_generations = _legacy_generations(connection, identities)
 
-    def repository_group(scan: sqlite3.Row | dict) -> tuple[str, str]:
-        identity = scan_repository_group(scan)
-        if identity == ("target", None):
-            return ("path", scan["target_path"])
-        generation = legacy_generations.get(scan["target_id"])
-        return (
-            ("repository", generation)
-            if identity[0] == "target" and generation is not None
-            else identity
-        )
+    def repository_group(
+        row: sqlite3.Row, prefix: str = "", *, infer_legacy: bool = True
+    ) -> tuple[str, str]:
+        target_id = row[prefix + "target_id"]
+        generation = row[prefix + "repository_generation"]
+        if target_id is None:
+            return ("path", row[prefix + "target_path"])
+        if generation is None and infer_legacy:
+            generation = legacy_generations.get(target_id)
+        return ("repository", generation) if generation is not None else ("target", target_id)
 
-    target_filter, target_values = scope_sql("scans")
-    if through_admission_sequence is not None:
-        target_filter += (
-            " AND scans.id IN (SELECT scan_id FROM scan_admissions WHERE sequence <= ?)"
-        )
-        target_values = (*target_values, through_admission_sequence)
-    parents: dict[tuple[tuple[str, str], str], tuple[tuple[str, str], str]] = {}
-
-    def group(identity: tuple[tuple[str, str], str]) -> tuple[tuple[str, str], str]:
-        while identity in parents:
-            identity = parents[identity]
-        return identity
-
-    before_filter, before_values = scope_sql("before_scans")
-    after_filter, after_values = scope_sql("after_scans")
-    for match in connection.execute(
+    before_generation = generation_sql("before_scans")
+    after_generation = generation_sql("after_scans")
+    # Check the saved generations before inferring groups for legacy scans.
+    # If either generation is missing, only the same target can share a match.
+    matches = connection.execute(
         f"""
-        SELECT before_scans.target_id AS before_target_id, before_scans.target_path AS before_path,
-            after_scans.target_id AS after_target_id, after_scans.target_path AS after_path,
-            {generation_sql("before_scans")} AS before_generation,
-            {generation_sql("after_scans")} AS after_generation,
+        SELECT before_scans.target_id AS before_target_id,
+            before_scans.target_path AS before_target_path,
+            after_scans.target_id AS after_target_id,
+            after_scans.target_path AS after_target_path,
+            {before_generation} AS before_repository_generation,
+            {after_generation} AS after_repository_generation,
             before.finding_id AS before_finding_id,
             after.finding_id AS after_finding_id
         FROM scan_comparison_matches AS matches
@@ -245,39 +233,21 @@ def _indexed_findings(
         JOIN finding_occurrences AS after ON after.id = matches.after_occurrence_id
         JOIN scans AS after_scans ON after_scans.id = after.scan_id
         WHERE {before_filter} AND {after_filter}
+            AND COALESCE({before_generation} = {after_generation},
+                         before_scans.target_id = after_scans.target_id,
+                         before_scans.target_id IS NULL AND after_scans.target_id IS NULL
+                             AND before_scans.target_path = after_scans.target_path)
         """,
         (*before_values, *after_values),
-    ):
-        if match["before_target_id"] != match["after_target_id"] and (
-            match["before_generation"] is None or match["after_generation"] is None
-        ):
-            continue
-        before_repository = repository_group(
-            {
-                "target_id": match["before_target_id"],
-                "target_path": match["before_path"],
-                "repository_generation": match["before_generation"],
-            }
-        )
-        after_repository = repository_group(
-            {
-                "target_id": match["after_target_id"],
-                "target_path": match["after_path"],
-                "repository_generation": match["after_generation"],
-            }
-        )
-        if before_repository != after_repository and (
-            match["before_target_id"] is None
-            or match["before_target_id"] != match["after_target_id"]
-            or match["before_generation"] is not None
-            and match["after_generation"] is not None
-        ):
-            continue
-        before = group((before_repository, match["before_finding_id"]))
-        after = group((after_repository, match["after_finding_id"]))
-        if before != after:
-            parents[after] = before
+    )
 
+    aliases = scan_history._finding_aliases(
+        (
+            (repository_group(match, "before_"), match["before_finding_id"]),
+            (repository_group(match, "after_"), match["after_finding_id"]),
+        )
+        for match in matches
+    )
     completion_column = (
         "scans.completion_sequence" if "completion_sequence" in identities.scan_columns else "NULL"
     )
@@ -309,6 +279,11 @@ def _indexed_findings(
         if query
         else "0"
     )
+    # Saved links establish identity even when a later scan proved the match.
+    # The comparison boundary limits the evidence used to determine triage.
+    if through_admission_sequence is not None:
+        target_filter += " AND admissions.sequence <= ?"
+        target_values = (*target_values, through_admission_sequence)
     grouped: dict[tuple[tuple[str, str], str], list[sqlite3.Row]] = {}
     for row in connection.execute(
         f"""
@@ -349,8 +324,8 @@ def _indexed_findings(
         """,
         ((query,) if query else ()) + target_values,
     ):
-        key = group((repository_group(row), row["finding_id"]))
-        grouped.setdefault(key, []).append(row)
+        key = (repository_group(row), row["finding_id"])
+        grouped.setdefault(aliases.get(key, key), []).append(row)
 
     # When a match group spans current targets, keep decisions within each verified
     # generation or legacy target in that group. Scoped queries already select their history.
@@ -364,7 +339,7 @@ def _indexed_findings(
             continue
         partitions: dict[tuple[str, str], list[sqlite3.Row]] = {}
         for row in occurrences:
-            partitions.setdefault(scan_repository_group(row), []).append(row)
+            partitions.setdefault(repository_group(row, infer_legacy=False), []).append(row)
         finding_groups.extend(partitions.values())
 
     findings = []

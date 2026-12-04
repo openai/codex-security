@@ -309,7 +309,7 @@ for (const command of ["import", "owners"] as const) {
 }
 
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-  "preserves native artifact failures through the SDK and CLI",
+  "preserves artifact permission failures through the SDK and CLI",
   async () => {
     const root = await temporaryDirectory(
       "artifact-permission-diagnostic-",

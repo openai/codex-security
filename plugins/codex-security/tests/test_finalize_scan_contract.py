@@ -18,7 +18,7 @@ from unittest import main, mock, skipIf
 
 import pytest
 from finalize_sarif_cases import FINALIZER, FinalizerSarifCases
-from workbench_test_support import ScanFixtureTestCase, windows_file_backend
+from workbench_test_support import ScanFixtureTestCase, review_surface, windows_file_backend
 
 EXAMPLE_DIR = Path(__file__).resolve().parent.parent / "examples" / "legacy-completed-scan"
 CANONICAL_FILES = ("scan-manifest.json", "findings.json", "coverage.json")
@@ -146,6 +146,14 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.write_json("findings.json", self.findings)
         self.write_json("coverage.json", self.coverage)
         (self.scan_dir / "report.md").write_text("# Existing report\n", encoding="utf-8")
+
+    def prepare_recovery(self, status: str):
+        self.write_scan()
+        return FINALIZER._prepare_scan_finalization(
+            self.scan_dir,
+            completion_binding={**self.completion_binding(), "status": status},
+            recover_unsealed=True,
+        )
 
     def completion_binding(self) -> dict[str, object]:
         return {
@@ -278,7 +286,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(first_sarif, (self.scan_dir / "exports" / "results.sarif").read_bytes())
 
         manifest = self.read_json("scan-manifest.json")
-        self.assertEqual(manifest["scan"]["sealedAt"], "2026-05-31T18:09:00Z")
+        self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:09:00Z")
         self.assertEqual(
             [artifact["path"] for artifact in manifest["scan"]["artifacts"]],
             [
@@ -744,7 +752,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 FINALIZER.write_sarif_projection(self.scan_dir)
             self.assertFalse((Path(external_dir) / "results.sarif").exists())
             manifest = self.read_json("scan-manifest.json")
-            self.assertEqual(manifest["scan"]["sealedAt"], "2026-05-31T18:09:00Z")
+            self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:09:00Z")
 
     def test_sarif_cli_alias_exports_to_stdout_or_external_file_from_read_only_scan(self) -> None:
         self.write_sealed_scan()
@@ -1397,7 +1405,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
         self.assert_finalization_fails("safe repository-relative")
 
-        self.assertNotIn("sealedAt", self.read_json("scan-manifest.json")["scan"])
+        self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
 
     def test_sarif_rejects_nul_location_before_sealing(self) -> None:
         self.findings["findings"][0]["locations"][0]["path"] = "src/bad\0.py"
@@ -1406,7 +1414,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         with self.assertRaisesRegex(FINALIZER.ContractError, "safe repository-relative"):
             FINALIZER.finalize_scan(self.scan_dir, source_root=self.scan_dir)
 
-        self.assertNotIn("sealedAt", self.read_json("scan-manifest.json")["scan"])
+        self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
 
     @pytest.mark.cross_platform
     def test_optional_sarif_failure_does_not_abort_first_or_repeated_finalization(self) -> None:
@@ -1462,7 +1470,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
         self.assertEqual(self.read_json("findings.json")["findings"], [])
         self.assertEqual(
-            self.read_json("scan-manifest.json")["scan"]["sealedAt"],
+            self.read_json("scan-manifest.json")["scan"]["completedAt"],
             "2026-05-31T18:09:00Z",
         )
         self.assertTrue((self.scan_dir / "report.md").is_file())
@@ -1637,7 +1645,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         manifest = self.read_json("scan-manifest.json")
         report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
         self.assertEqual(manifest["scan"]["status"], "completed")
-        self.assertEqual(manifest["scan"]["sealedAt"], "2026-05-31T18:09:00Z")
+        self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:09:00Z")
         self.assertNotIn(stale_status, report)
         self.assertNotIn("Runtime or test status", report)
 
@@ -1932,7 +1940,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         )
         FINALIZER._write_prepared_scan_finalization(prepared)
         manifest = self.read_json("scan-manifest.json")
-        self.assertIn("sealedAt", manifest["scan"])
+        self.assertIn("artifacts", manifest["scan"])
 
     def test_report_projection_rejects_symlink_output_without_sealing(self) -> None:
         self.write_scan()
@@ -1946,7 +1954,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
             self.assertEqual(external_report.read_text(encoding="utf-8"), "unchanged\n")
             manifest = self.read_json("scan-manifest.json")
-            self.assertNotIn("sealedAt", manifest["scan"])
+            self.assertNotIn("artifacts", manifest["scan"])
             self.assertNotIn("artifacts", manifest["scan"])
 
     def test_report_semantics_are_schema_validated_before_projection(self) -> None:
@@ -1958,7 +1966,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
         self.assertEqual(report_markdown, (self.scan_dir / "report.md").read_bytes())
         manifest = self.read_json("scan-manifest.json")
-        self.assertNotIn("sealedAt", manifest["scan"])
+        self.assertNotIn("artifacts", manifest["scan"])
         self.assertNotIn("artifacts", manifest["scan"])
 
     def test_rerun_preserves_additional_sealed_artifact_records(self) -> None:
@@ -2003,14 +2011,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                     self.findings["findings"] = []
 
                     self.coverage["surfaces"] = (
-                        [
-                            {
-                                "id": "import",
-                                "label": "import",
-                                "disposition": "reported",
-                                "receiptRefs": [source_ref],
-                            }
-                        ]
+                        [review_surface("import", "import", "reported", receipts=[source_ref])]
                         if with_surface
                         else []
                     )
@@ -2203,13 +2204,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             " Raise if the vulnerable path becomes internet-reachable. ",
             "Lower if the input is constrained before parsing.",
         ]
-        self.write_scan()
-
-        prepared = FINALIZER._prepare_scan_finalization(
-            self.scan_dir,
-            completion_binding={**self.completion_binding(), "status": "interrupted"},
-            recover_unsealed=True,
-        )
+        prepared = self.prepare_recovery("interrupted")
 
         finding = prepared.findings["findings"][0]
         self.assertEqual(
@@ -2244,13 +2239,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 second[evidence_field] = [copy.deepcopy(evidence)]
                 second["root_cause"] = None
                 self.findings["findings"] = [first, second]
-                self.write_scan()
-
-                prepared = FINALIZER._prepare_scan_finalization(
-                    self.scan_dir,
-                    completion_binding={**self.completion_binding(), "status": "interrupted"},
-                    recover_unsealed=True,
-                )
+                prepared = self.prepare_recovery("interrupted")
 
                 self.assertEqual(prepared.findings["findings"][0]["summary"], "SECOND")
                 self.assertIsNone(prepared.findings["findings"][0]["root_cause"])
@@ -2283,13 +2272,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 second["summary"] = "SECOND"
                 second["rootCause"] = root_cause
                 self.findings["findings"] = [first, second]
-                self.write_scan()
-
-                prepared = FINALIZER._prepare_scan_finalization(
-                    self.scan_dir,
-                    completion_binding={**self.completion_binding(), "status": "interrupted"},
-                    recover_unsealed=True,
-                )
+                prepared = self.prepare_recovery("interrupted")
 
                 self.assertEqual(prepared.findings["findings"][0]["summary"], "SECOND")
                 self.assertEqual(
@@ -2313,13 +2296,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         finding["rootCause"] = {"summary": "Source review.", "evidenceRefs": refs}
         finding["validation"] = {"evidence_refs": refs}
         finding["attackPath"] = {"dataFlow": {"evidenceRefs": refs}}
-        self.write_scan()
-
-        prepared = FINALIZER._prepare_scan_finalization(
-            self.scan_dir,
-            completion_binding={**self.completion_binding(), "status": "interrupted"},
-            recover_unsealed=True,
-        )
+        prepared = self.prepare_recovery("interrupted")
         FINALIZER._write_prepared_scan_finalization(prepared)
         (saved,) = self.read_json("findings.json")["findings"]
         self.assertEqual(saved["codeEvidence"], [SOURCE_EVIDENCE])
@@ -2360,13 +2337,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         del missing_rationale["confidence"]["rationale"]
         missing_rationale["codeEvidence"] = "A source excerpt."
         self.findings["findings"] = [missing_cwe, invalid_cwe, missing_identity, missing_rationale]
-        self.write_scan()
-
-        prepared = FINALIZER._prepare_scan_finalization(
-            self.scan_dir,
-            completion_binding={**self.completion_binding(), "status": "canceled"},
-            recover_unsealed=True,
-        )
+        prepared = self.prepare_recovery("canceled")
         FINALIZER._write_prepared_scan_finalization(prepared)
         (saved,) = self.read_json("findings.json")["findings"]
         self.assertEqual(saved["title"], missing_cwe["title"])
@@ -2398,13 +2369,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         ):
             with self.subTest(field=field, value=value):
                 self.findings["findings"] = [{**self.finding, field: value}]
-                self.write_scan()
-
-                prepared = FINALIZER._prepare_scan_finalization(
-                    self.scan_dir,
-                    completion_binding={**self.completion_binding(), "status": "interrupted"},
-                    recover_unsealed=True,
-                )
+                prepared = self.prepare_recovery("interrupted")
 
                 self.assertEqual(len(prepared.findings["findings"]), 1)
                 self.assertNotIn(field, prepared.findings["findings"][0])
@@ -2424,11 +2389,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         ]
         for status in ("completed", "interrupted"):
             with self.subTest(status=status):
-                self.write_scan()
-                binding = {**self.completion_binding(), "status": status}
-                prepared = FINALIZER._prepare_scan_finalization(
-                    self.scan_dir, completion_binding=binding, recover_unsealed=True
-                )
+                prepared = self.prepare_recovery(status)
                 manifest, findings, coverage = FINALIZER._write_prepared_scan_finalization(prepared)
 
                 self.assertEqual(manifest["scan"]["status"], status)
@@ -2770,7 +2731,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         )
         self.assertEqual(manifest["scan"]["startedAt"], "2026-05-31T18:00:00Z")
         self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:10:00Z")
-        self.assertEqual(manifest["scan"]["sealedAt"], "2026-05-31T18:10:00Z")
+        self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:10:00Z")
         self.assertEqual(manifest["scan"]["coverageRef"], "coverage.json")
         self.assertEqual(manifest["scan"]["findingsRef"], "findings.json")
         self.assertEqual(manifest["scan"]["target"]["targetId"], "target_sha256_example")
@@ -2945,11 +2906,15 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         sarif = self.read_json("exports/results.sarif")
         self.assertEqual(sarif["runs"][0]["results"], [])
 
-    def test_rejects_empty_artifacts_with_existing_seal(self) -> None:
-        self.manifest["scan"]["sealedAt"] = self.manifest["scan"]["completedAt"]
+    def test_obsolete_timestamp_does_not_seal_a_draft(self) -> None:
+        self.manifest["scan"]["sealedAt"] = "legacy timestamp"
         self.manifest["scan"]["artifacts"] = []
         self.write_scan()
-        self.assert_finalization_fails("requires artifact records")
+        with self.assertRaisesRegex(FINALIZER.ContractError, "requires a sealed scan"):
+            FINALIZER.build_sarif_projection(self.scan_dir)
+        manifest, _, _ = FINALIZER.finalize_scan(self.scan_dir)
+        self.assertNotIn("sealedAt", manifest["scan"])
+        self.assertTrue(manifest["scan"]["artifacts"])
 
 
 if __name__ == "__main__":

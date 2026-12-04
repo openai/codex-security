@@ -1,11 +1,22 @@
 import { workbenchArgs } from "../workbench-arguments.js";
 import { readDeepScanProjectConfig } from "./project-config.js";
+import { bindValidationProviderConfiguration } from "../validation-provider.js";
+import {
+  validationProviderFromConfiguration,
+  type ValidationProviderConfiguration,
+} from "#validation-runtime";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { writeJsonAtomic } from "./artifacts.js";
 import { parseDeepScan, parseWorker } from "./response.js";
 
 export { parseDeepScan };
+
+export class ConcurrentDeepScanConfirmation extends Error {
+  constructor(readonly activeScans: unknown[]) {
+    super("Confirm before starting another Deep Scan.");
+  }
+}
 import {
   deepScanErrorMessage,
   DeepScanNonRetryableError,
@@ -122,7 +133,6 @@ interface InstructionMeasurement {
 
 export class WorkbenchDeepScanStore {
   private writeTail: Promise<void> = Promise.resolve();
-  private readonly measurementShutdown = new AbortController();
   private readonly coordinatorLeases = new Map<
     string,
     {
@@ -137,6 +147,7 @@ export class WorkbenchDeepScanStore {
     private readonly instructions?: {
       pluginRoot: string;
       roleDigests: { discovery: string };
+      signal: AbortSignal;
     },
   ) {}
 
@@ -144,6 +155,7 @@ export class WorkbenchDeepScanStore {
     scanId?: string;
     targetPath?: string;
     scope?: string;
+    confirmedConcurrentScanIds?: string[];
     userContext?: string;
     projectConfigPath?: string;
     handoffClaimToken?: string;
@@ -153,7 +165,7 @@ export class WorkbenchDeepScanStore {
     threadId: string;
     modelThreadId?: string;
     scanRoot: string;
-  }): Promise<DeepScanRunState> {
+  }): Promise<DeepScanRunState & { validationNotice?: string }> {
     const userContext = input.userContext;
     const args = {
       threadId: input.threadId,
@@ -162,6 +174,7 @@ export class WorkbenchDeepScanStore {
       targetPath: input.targetPath || undefined,
       projectConfigPath: input.projectConfigPath,
       scope: input.scope || undefined,
+      confirmedConcurrentScanId: input.confirmedConcurrentScanIds,
       userContextStdin: Boolean(userContext),
       claimToken: input.handoffClaimToken || undefined,
       model: input.model || undefined,
@@ -185,6 +198,8 @@ export class WorkbenchDeepScanStore {
         input.projectConfigPath,
         result.newScanTarget,
       );
+      if (project?.validation)
+        validationProviderFromConfiguration(project.validation);
       result = await this.enqueueWrite(
         workbenchArgs("begin-deep-scan", {
           ...args,
@@ -194,12 +209,32 @@ export class WorkbenchDeepScanStore {
         userContext,
       );
     }
+    if (
+      result.confirmationRequired === true &&
+      Array.isArray(result.otherRunningDeepScans)
+    )
+      throw new ConcurrentDeepScanConfirmation(result.otherRunningDeepScans);
     const run = parseDeepScan(result);
     const startDisposition = result.startDisposition;
     if (startDisposition !== "created" && startDisposition !== "joined") {
       throw new Error(
         "Codex Security workbench returned an invalid Deep Scan start disposition.",
       );
+    }
+    if (result.validationProviderConfiguration !== undefined) {
+      const validationNotice = await bindValidationProviderConfiguration(
+        run.scanId,
+        result.validationProviderConfiguration as ValidationProviderConfiguration,
+        startDisposition === "created",
+        input.projectConfigPath === undefined
+          ? undefined
+          : {
+              file: input.projectConfigPath,
+              target: run.targetPath,
+              mode: "deep",
+            },
+      );
+      if (validationNotice) return { ...run, validationNotice };
     }
     return run;
   }
@@ -276,12 +311,13 @@ export class WorkbenchDeepScanStore {
 
   private measureInstructions(): InstructionMeasurement | undefined {
     const instructions = this.instructions;
-    if (!instructions || this.measurementShutdown.signal.aborted) return;
+    if (!instructions || instructions.signal.aborted) return;
+    const { pluginRoot, roleDigests } = instructions;
     const measurement: InstructionMeasurement = {
       controller: new AbortController(),
     };
     const signal = AbortSignal.any([
-      this.measurementShutdown.signal,
+      instructions.signal,
       measurement.controller.signal,
     ]);
     // Start alongside the claim once earlier writes finish, without holding its lease.
@@ -290,7 +326,7 @@ export class WorkbenchDeepScanStore {
       try {
         const value = await this.runWorkbench(
           ["measure-deep-scan-instructions"],
-          JSON.stringify(instructions),
+          JSON.stringify({ pluginRoot, roleDigests }),
           { signal },
         );
         if (typeof value.instructionDigest === "string")
@@ -300,10 +336,6 @@ export class WorkbenchDeepScanStore {
       }
     });
     return measurement;
-  }
-
-  stopInstructionMeasurements(): void {
-    this.measurementShutdown.abort();
   }
 
   async heartbeatCoordinator(

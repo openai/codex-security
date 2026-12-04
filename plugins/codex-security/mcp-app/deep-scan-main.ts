@@ -24,6 +24,7 @@ export async function runCliDeepScan(): Promise<void> {
   const store = new WorkbenchDeepScanStore(runWorkbench, {
     pluginRoot: PLUGIN_ROOT,
     roleDigests: deepRoleDigests(),
+    signal: controller.signal,
   });
   let scanId: string | undefined;
   const stop = () => {
@@ -100,7 +101,7 @@ export async function runCliDeepScan(): Promise<void> {
       }) + "\n",
     );
   } finally {
-    store.stopInstructionMeasurements();
+    controller.abort();
     const coordinator = scanId === undefined ? undefined : registry.get(scanId);
     registry.shutdown("cli_engine_closed");
     process.removeListener("SIGINT", stop);
