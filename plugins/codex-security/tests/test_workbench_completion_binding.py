@@ -97,33 +97,6 @@ def test_cli_registration_returns_stored_phase(
     assert registration["phase"] == context["scan"]["progress"]["phase"] == phase
 
 
-@pytest.mark.cross_platform
-@pytest.mark.parametrize(
-    "paths",
-    [
-        ["src/code.py", "src/code.py", "src/explicit.log", "src/tracked.log"],
-        ["src", "src/code.py", "src/explicit.log"],
-    ],
-    ids=["repeated-file", "overlapping-directory-and-file"],
-)
-def test_cli_registration_saves_deduplicated_scope_estimate(
-    tmp_path: Path, paths: list[str]
-) -> None:
-    state, repo, scan = tmp_path / "state", tmp_path / "repo", tmp_path / "scan"
-    initialize_git_repository(repo)
-    (repo / ".gitignore").write_text("*.log\n")
-    src = repo / "src"
-    src.mkdir()
-    for name in ("code.py", "explicit.log", "tracked.log", "ignored.log"):
-        (src / name).touch()
-    git_in(repo, "add", "-f", "--", "src/tracked.log")
-
-    registered = register_cli_scan(state, repo, scan, scan_target={"kind": "paths", "paths": paths})
-    assert registered["scopeFileCount"] == 3
-    saved = get_scan(state, registered["scanId"])["scan"]
-    assert saved["progress"]["coverage"]["filesTotal"] == 3
-
-
 @pytest.fixture
 def running_directory_scope(tmp_path: Path) -> tuple[Path, str, Path]:
     state, repo, scan = tmp_path / "state", tmp_path / "repo", tmp_path / "scan"
@@ -135,7 +108,6 @@ def running_directory_scope(tmp_path: Path) -> tuple[Path, str, Path]:
     registered = register_cli_scan(
         state, repo, scan, scan_target={"kind": "paths", "paths": ["src"]}
     )
-    assert registered["scopeFileCount"] == 3
     return state, registered["scanId"], scan / "scoped-source-input.receipt.json"
 
 
@@ -160,10 +132,14 @@ def test_refresh_scope_count_retries_after_writer_releases_lock(
     assert get_scan(state, scan_id)["scan"]["progress"]["coverage"]["filesTotal"] == 0
 
 
-def test_refresh_scope_count_preserves_estimate_for_invalid_reports(
+def test_refresh_scope_count_preserves_reported_count_for_invalid_reports(
     running_directory_scope, tmp_path: Path
 ) -> None:
     state, scan_id, report = running_directory_scope
+    write_scoped_count(report, scan_id, tmp_path / "repo", 3)
+    assert scan_command(state, "update-progress", scan_id, "--refresh-scope-file-count") == {
+        "scopeFileCount": 3
+    }
 
     def assert_ignored() -> None:
         assert scan_command(state, "update-progress", scan_id, "--refresh-scope-file-count") == {
@@ -210,21 +186,6 @@ def test_scan_transition_records_reported_scope_count(
     assert get_scan(state, scan_id)["scan"]["progress"]["coverage"]["filesTotal"] == reported_count
 
 
-def test_completion_retains_registration_estimate_without_a_report(
-    running_directory_scope, tmp_path: Path
-) -> None:
-    state, scan_id, report = running_directory_scope
-    write_completed_contract(
-        report.parent,
-        scan_id,
-        tmp_path / "repo",
-        include_paths=["src"],
-        coverage_mode="scoped_path",
-    )
-    result = scan_command(state, "complete-scan", scan_id)
-    assert result["scan"]["progress"]["coverage"]["filesTotal"] == 3
-
-
 def test_cancel_succeeds_when_scoped_scan_directory_is_a_link_loop(running_directory_scope) -> None:
     state, scan_id, report = running_directory_scope
     scan_dir = report.parent
@@ -237,52 +198,9 @@ def test_cancel_succeeds_when_scoped_scan_directory_is_a_link_loop(running_direc
     assert result["canceledScanId"] == scan_id
 
 
-def test_cli_registration_counts_empty_git_directory_scope(tmp_path: Path) -> None:
-    repo, scan = tmp_path / "repo", tmp_path / "scan"
-    initialize_git_repository(repo)
-    (repo / "src").mkdir()
-    registered = register_cli_scan(
-        tmp_path / "state",
-        repo,
-        scan,
-        scan_target={"kind": "paths", "paths": ["src"]},
-    )
-    assert registered["scopeFileCount"] == 0
-
-
-@pytest.mark.parametrize(
-    ("kind", "expected"), [("repository", 4), ("refs", 2), ("working_tree", 3)]
-)
-def test_cli_registration_counts_the_selected_target(
-    tmp_path: Path, kind: str, expected: int
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    base = initialize_git_repository(target)
-    (target / "README.md").write_text("updated fixture\n")
-    (target / "new.py").write_text("new = True\n")
-    (target / "binary.dat").write_bytes(b"\0")
-    git_in(target, "add", ".")
-    git_in(target, "commit", "-qm", "Update fixture")
-
-    (target / "README.md").unlink()
-    (target / "new.py").write_bytes(b"\0")
-    (target / "staged.py").write_text("staged = True\n")
-    git_in(target, "add", "staged.py")
-    (target / "untracked.py").write_text("untracked = True\n")
-
-    scan_target = {"kind": kind, "paths": []}
-    if kind != "repository":
-        scan_target.update(base=base if kind == "refs" else "HEAD", head="HEAD")
-    registered = register_cli_scan(state_dir, target, tmp_path / "scan", scan_target=scan_target)
-    assert registered["scopeFileCount"] == expected
-    saved = get_scan(state_dir, registered["scanId"])["scan"]
-    assert saved["progress"]["coverage"]["filesTotal"] == expected
-
-
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("missing_object", ["head_blob", "base_blob", "base_tree"])
-def test_diff_registration_keeps_unknown_total_for_missing_local_objects(
+def test_diff_registration_does_not_fetch_missing_local_objects(
     tmp_path: Path, missing_object: str
 ) -> None:
     target = tmp_path / "target"
@@ -313,16 +231,12 @@ def test_diff_registration_keeps_unknown_total_for_missing_local_objects(
     missing.chmod(0o600)  # Git marks loose objects read-only on Windows.
     missing.unlink()
 
-    state_dir = tmp_path / "state"
-    registered = register_cli_scan(
-        state_dir,
+    register_cli_scan(
+        tmp_path / "state",
         target,
         tmp_path / "scan",
         scan_target={"kind": "refs", "paths": [], "base": base, "head": "HEAD"},
     )
-    assert registered["scopeFileCount"] is None
-    saved = get_scan(state_dir, registered["scanId"])["scan"]
-    assert saved["progress"]["coverage"]["filesTotal"] is None
     assert (
         subprocess.run(
             ["git", "-C", str(target), "cat-file", "-e", oid],
@@ -334,7 +248,7 @@ def test_diff_registration_keeps_unknown_total_for_missing_local_objects(
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("entry_point", ["register-cli-scan", "start-scan"])
-def test_working_tree_change_during_count_prevents_registration(
+def test_working_tree_change_during_preparation_prevents_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_point: str
 ) -> None:
     state_dir, target = tmp_path / "state", tmp_path / "target"
@@ -343,14 +257,14 @@ def test_working_tree_change_during_count_prevents_registration(
     source.write_text("selected version\n")
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state_dir))
     db = load_script("workbench_db")
-    count = db.scan_scope_file_count
+    capture_scopes = db.capture_source_scopes
 
-    def count_then_change(*args):
-        total = count(*args)
+    def capture_then_change(*args, **kwargs):
+        scopes = capture_scopes(*args, **kwargs)
         source.write_text("changed during registration\n")
-        return total
+        return scopes
 
-    monkeypatch.setattr(db, "scan_scope_file_count", count_then_change)
+    monkeypatch.setattr(db, "capture_source_scopes", capture_then_change)
     if entry_point == "register-cli-scan":
         scan_dir = tmp_path / "scan"
         scan_dir.mkdir(mode=0o700)

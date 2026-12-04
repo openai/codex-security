@@ -105,8 +105,6 @@ def test_pending_consent_skips_new_checkout_walks(competing_workspace, monkeypat
         raise AssertionError("Walked the checkout before concurrent launch consent")
 
     monkeypatch.setattr(wb, "scan_target_identity", unexpected_walk)
-    monkeypatch.setattr(wb, "scan_scope_file_count", unexpected_walk)
-    monkeypatch.setattr(wb.deep_scan, "directory_snapshot_regular_file_count", unexpected_walk)
     with closing(wb.connect()) as connection:
         app = wb.start_scan(connection, Namespace(workspace_id=workspace_id))
         assert app["confirmationRequired"] and app["workspaceVersion"]
@@ -125,18 +123,18 @@ def test_pending_consent_skips_new_checkout_walks(competing_workspace, monkeypat
 def test_stale_confirmation_cannot_rejoin_a_changed_workspace(competing_workspace, monkeypatch):
     wb, state, target, workspace_id = competing_workspace
     args = Namespace(workspace_id=workspace_id, scan_root=None, model=None, reasoning_effort=None)
-    original_count = wb.scan_scope_file_count
+    original_scopes = wb.capture_source_scopes
 
-    def start_changed_scan(*args):
+    def start_changed_scan(*args, **kwargs):
         save_workspace(state, workspace_id, str(target), ".", "standard")
         start_scan_command(state, workspace_id)
-        return original_count(*args)
+        return original_scopes(*args, **kwargs)
 
     with closing(wb.connect()) as connection:
         pending = wb.start_scan(connection, args)
         args.workspace_version = pending["workspaceVersion"]
         args.confirmed_concurrent_scan_id = [pending["otherRunningDeepScans"][0]["scanId"]]
-        monkeypatch.setattr(wb, "scan_scope_file_count", start_changed_scan)
+        monkeypatch.setattr(wb, "capture_source_scopes", start_changed_scan)
         # The competing scan arrives during preparation, then already exists on the retry.
         for _ in range(2):
             with pytest.raises(SystemExit, match="current workspace setup"):

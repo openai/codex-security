@@ -347,18 +347,18 @@ def test_registration_restores_output_when_checkout_is_replaced_before_commit(
             connection.execute("UPDATE scans SET status = 'failed' WHERE id = ?", (previous_id,))
             connection.commit()
             previous_file.write_bytes(b"previous result")
-        count_files = workbench_db.scan_scope_file_count
+        capture_scopes = workbench_db.capture_source_scopes
 
-        def replace_target(*args):
-            count = count_files(*args)
+        def replace_target(*args, **kwargs):
+            scopes = capture_scopes(*args, **kwargs)
             original = target.with_name("original checkout")
             target.rename(original)
             target.mkdir()
             (target / "source.py").write_bytes((original / "source.py").read_bytes())
-            return count
+            return scopes
 
         with monkeypatch.context() as patch:
-            patch.setattr(workbench_db, "scan_scope_file_count", replace_target)
+            patch.setattr(workbench_db, "capture_source_scopes", replace_target)
             if not full_ids:
                 patch.setattr(windows_scan_local_files, "_full_directory_id", lambda *args: None)
             # An archived scan already owns the registered target. Its ownership check
