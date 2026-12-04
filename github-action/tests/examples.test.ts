@@ -1,11 +1,11 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parse } from 'yaml';
+import { temporaryDirectory } from './fixtures.ts';
 
 const workflow = parse(readFileSync(new URL('../examples/pull-request.yml', import.meta.url), 'utf8'));
 const scan = workflow.jobs.security;
@@ -101,8 +101,7 @@ for (const [jobResult, scanStatus, skipReason, accepted] of [
 
 
 async function prBindingFixture(t: TestContext) {
-  const directory = await mkdtemp(join(tmpdir(), 'action-pr-binding-'));
-  t.after(() => rm(directory, {recursive:true, force:true}));
+  const directory = await temporaryDirectory(t, 'action-pr-binding-');
   const gh = join(directory, 'gh');
   await writeFile(gh, `#!${process.execPath}
     const assert = require('node:assert/strict');

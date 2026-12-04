@@ -8,15 +8,11 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { captureRunnerPath, checkPython, checkSandbox, ensureSandbox, cleanupRuntime, resolveTool, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeRuntimeLauncher } from '../src/runtime.ts';
 import { runProcess } from '../src/process.ts';
+import { preserveEnvironment, temporaryDirectory } from './fixtures.ts';
 
 test('tool discovery preserves the selected PATH launcher spelling', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-tools-')));
-  const previousPath = process.env.PATH;
-  t.after(async () => {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
-    await rm(root, { recursive: true, force: true });
-  });
+  preserveEnvironment(t);
+  const root = await temporaryDirectory(t, 'runtime-tools-');
   const bin = join(root, 'custom-tools');
   await mkdir(bin);
   const npm = join(root, 'npm-cli.js');
@@ -45,23 +41,9 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
 });
 
 test('runtime installation accepts npm shell shims and uses the Action Node executable', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-npm-shim-')));
+  preserveEnvironment(t);
+  const root = await temporaryDirectory(t, 'runtime-npm-shim-');
   const python = await resolveTool('python3');
-  const previousPath = process.env.PATH;
-  const previousTrackingId = process.env.RUNNER_TRACKING_ID;
-  const previousLibraryPath = process.env.LD_LIBRARY_PATH;
-  const previousRunnerEnvironment = process.env.RUNNER_ENVIRONMENT;
-  t.after(async () => {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
-    if (previousTrackingId === undefined) delete process.env.RUNNER_TRACKING_ID;
-    else process.env.RUNNER_TRACKING_ID = previousTrackingId;
-    if (previousLibraryPath === undefined) delete process.env.LD_LIBRARY_PATH;
-    else process.env.LD_LIBRARY_PATH = previousLibraryPath;
-    if (previousRunnerEnvironment === undefined) delete process.env.RUNNER_ENVIRONMENT;
-    else process.env.RUNNER_ENVIRONMENT = previousRunnerEnvironment;
-    await rm(root, { recursive: true, force: true });
-  });
   const bin = join(root, 'tools');
   const repository = join(root, 'checkout');
   await mkdir(repository);
@@ -94,7 +76,7 @@ NODE
   process.env.RUNNER_ENVIRONMENT = 'self-hosted';
   process.env.PATH = `${relative(process.cwd(), bin)}:`;
   process.env.RUNNER_TRACKING_ID = 'synthetic-first-job';
-  const libraryPath = (previousLibraryPath === undefined ? '' : previousLibraryPath + ':') + '/synthetic-first-library';
+  const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + '/synthetic-first-library';
   process.env.LD_LIBRARY_PATH = libraryPath;
   const captured = captureRunnerPath();
   const runtime = await setupRuntime({actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository, provider:'openrouter', model:'example/model'});
@@ -195,8 +177,7 @@ test('sandbox setup skips Docker job containers with inherited hosted Ubuntu lab
 });
 
 test('hosted setup propagates provider errors without provisioning', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-sandbox-failure-')));
-  t.after(() => rm(root, {recursive:true,force:true}));
+  const root = await temporaryDirectory(t, 'runtime-sandbox-failure-');
   const existsSync = fs.existsSync;
   t.mock.method(fs, 'existsSync', (path: fs.PathLike) => path === '/.dockerenv' ? false : existsSync(path));
   const probe = join(root, 'probe');
@@ -209,8 +190,7 @@ test('hosted setup propagates provider errors without provisioning', async t => 
 });
 
 test('Python launcher selection and preflight preserve virtualenv context', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-venv-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await temporaryDirectory(t, 'runtime-venv-');
   const venv = join(root, 'venv');
   execFileSync(await resolveTool('python3'), ['-m', 'venv', '--without-pip', venv], {stdio:['ignore','pipe','pipe']});
   const bin = join(venv, 'bin');
@@ -229,8 +209,7 @@ test('Python launcher selection and preflight preserve virtualenv context', asyn
 });
 
 test('private Python launcher restores loader settings and preserves virtualenv and literal arguments', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-python-loader-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await temporaryDirectory(t, 'runtime-python-loader-');
   const venv = join(root, "venv 'quoted' $literal");
   execFileSync(await resolveTool('python3'), ['-m', 'venv', '--without-pip', venv], {stdio:['ignore','pipe','pipe']});
   await mkdir(join(root, 'bin'));
@@ -249,8 +228,7 @@ test('private Python launcher restores loader settings and preserves virtualenv 
 });
 
 test('private Node launchers restore per-scan runner tracking and preserve literal arguments', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-node-tracking-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await temporaryDirectory(t, 'runtime-node-tracking-');
   const arguments_ = ["literal 'quotes'", '$literal; argument', '--option', '', 'two\nlines'];
   const markers = ["synthetic-first 'quoted' $literal;\njob", 'synthetic-second-job'];
   const launchers = await Promise.all(markers.map(async (marker, index) => {
@@ -271,14 +249,9 @@ test('private Node launchers restore per-scan runner tracking and preserve liter
 });
 
 test('Python preflight checks the required version and modules in an isolated process', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-python-')));
-  const previousSecret = process.env.RUNTIME_TEST_SECRET;
+  preserveEnvironment(t);
+  const root = await temporaryDirectory(t, 'runtime-python-');
   process.env.RUNTIME_TEST_SECRET = 'must-not-inherit';
-  t.after(async () => {
-    if (previousSecret === undefined) delete process.env.RUNTIME_TEST_SECRET;
-    else process.env.RUNTIME_TEST_SECRET = previousSecret;
-    await rm(root, { recursive: true, force: true });
-  });
   const python = join(root, 'python3');
   await writeFile(python, `#!${process.execPath}
     require('node:fs').writeFileSync('invocation.json', JSON.stringify({
@@ -295,8 +268,7 @@ test('Python preflight checks the required version and modules in an isolated pr
 });
 
 test('Python preflight reports a failed or terminated prerequisite check', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-python-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await temporaryDirectory(t, 'runtime-python-');
   const python = join(root, 'python3');
   for (const script of ['process.exit(1)', 'process.kill(process.pid, "SIGTERM")']) {
     await writeFile(python, `#!${process.execPath}\n${script}\n`, { mode: 0o755 });
@@ -321,8 +293,7 @@ test('scan environment excludes all inherited credential/config channels', () =>
 });
 
 test('each scan retains its runner tool path while keeping its environment isolated', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-path-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await temporaryDirectory(t, 'runtime-path-');
   const tools = join(root, 'runner-tools');
   await mkdir(tools);
   const tool = join(tools, 'synthetic-tool');
@@ -348,8 +319,7 @@ test('each scan retains its runner tool path while keeping its environment isola
 });
 
 test('Bedrock credentials reach child processes without unrelated runner credentials', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-bedrock-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await temporaryDirectory(t, 'runtime-bedrock-');
   const paths = {root, home:join(root, 'home'), codexHome:join(root, 'codex'), stateDirectory:join(root, 'state')};
   const sources = [
     {AWS_ACCESS_KEY_ID:'synthetic-access-key', AWS_SECRET_ACCESS_KEY:'synthetic-secret-key', AWS_SESSION_TOKEN:'synthetic-session-token', AWS_REGION:'us-east-2'},
@@ -377,8 +347,7 @@ test('Bedrock credentials reach child processes without unrelated runner credent
 });
 
 test('API providers forward only their own captured key to child processes', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-provider-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await temporaryDirectory(t, 'runtime-provider-');
   const paths = {root, home:root, codexHome:root, stateDirectory:root};
   const source = {OPENAI_API_KEY:'synthetic-openai', CODEX_API_KEY:'synthetic-alias',
     OPENROUTER_API_KEY:'synthetic-openrouter', FIREWORKS_API_KEY:'synthetic-fireworks',
@@ -397,8 +366,7 @@ test('API providers forward only their own captured key to child processes', asy
 });
 
 test('Bedrock credential snapshots stay isolated when the caller changes credentials', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-bedrock-snapshot-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await temporaryDirectory(t, 'runtime-bedrock-snapshot-');
   const paths = {root, home:root, codexHome:root, stateDirectory:root};
   const source = {AWS_BEARER_TOKEN_BEDROCK:'synthetic-first-token', AWS_REGION:'us-east-2'};
   const first = scanCredentials('amazon-bedrock', source);
@@ -422,30 +390,26 @@ test('shipped runtime lock matches the manifest and records dependency integrity
   }
 });
 
-test('cleanup preserves reports and rejects arbitrary or symlink roots', async () => {
-  const temp = await mkdtemp(join(tmpdir(), 'runtime-test-'));
-  const base = await import('node:fs/promises').then((fs) => fs.realpath(temp));
+test('cleanup preserves reports and rejects arbitrary or symlink roots', async t => {
+  const base = await temporaryDirectory(t, 'runtime-test-');
   const owned = join(base, 'codex-security-runtime-abc');
   const reports = join(base, 'codex-security-reports-abc');
-  try {
-    await mkdir(owned); await mkdir(reports);
-    await writeFile(join(owned, '.codex-security-action-owned'), 'codex-security-action-v1\n');
-    await writeFile(join(reports, 'report.sarif'), '{}');
-    const link = join(base, 'codex-security-runtime-link');
-    await symlink(owned, link);
-    await assert.rejects(cleanupRuntime(link, base), /Refusing/);
-    await assert.rejects(cleanupRuntime(reports, base), /Refusing/);
-    await cleanupRuntime(owned, base);
-    assert.ok((await stat(join(reports, 'report.sarif'))).isFile());
-    await cleanupRuntime(owned, base);
-  } finally { await rm(base, { recursive: true, force: true }); }
+  await mkdir(owned); await mkdir(reports);
+  await writeFile(join(owned, '.codex-security-action-owned'), 'codex-security-action-v1\n');
+  await writeFile(join(reports, 'report.sarif'), '{}');
+  const link = join(base, 'codex-security-runtime-link');
+  await symlink(owned, link);
+  await assert.rejects(cleanupRuntime(link, base), /Refusing/);
+  await assert.rejects(cleanupRuntime(reports, base), /Refusing/);
+  await cleanupRuntime(owned, base);
+  assert.ok((await stat(join(reports, 'report.sarif'))).isFile());
+  await cleanupRuntime(owned, base);
 });
 
 
 for (const hasNeedrestart of [true, false])
 for (const aptExit of [0, 17]) test(`hosted install with needrestart=${hasNeedrestart} cleans its PHP override after exit ${aptExit}`, async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-needrestart-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await temporaryDirectory(t, 'runtime-needrestart-');
   const existsSync = fs.existsSync;
   t.mock.method(fs, 'existsSync', (path: fs.PathLike) => path === '/.dockerenv' ? false : existsSync(path));
   const conf = join(root, 'conf.d');

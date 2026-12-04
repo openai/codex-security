@@ -1,9 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { once } from 'node:events';
-import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { chmod, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import * as core from '@actions/core';
@@ -14,7 +11,7 @@ import { parse } from 'yaml';
 import { gitEnvironment } from '../src/targets.ts';
 import { runtimeEnvironment, type Runtime } from '../src/runtime.ts';
 import type { ProcessResult } from '../src/process.ts';
-import { copyCompletedScan } from './fixtures.ts';
+import { artifactService, copyCompletedScan, preserveEnvironment, temporaryDirectory } from './fixtures.ts';
 
 type Scenario = 'schedule' | 'pr' | 'policy-pr' | 'empty-pr';
 const inputNames = Object.keys(parse(await readFile(new URL('../../action.yml', import.meta.url), 'utf8')).inputs);
@@ -45,7 +42,10 @@ function outputValues(text: string): Record<string, string> {
 }
 
 async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUrl = 'https://github.com') {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'codex-main-test-')));
+  preserveEnvironment(t);
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const root = await temporaryDirectory(t, 'codex-main-test-');
   const repository = join(root, 'repo');
   await mkdir(repository);
   const git = (...args: string[]): string => execFileSync('/usr/bin/git', [
@@ -62,14 +62,6 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     git('add', '.'); git('commit', '-qm', 'PR change');
     sha = git('rev-parse', 'HEAD');
   }
-  const previousEnv = { ...process.env };
-  const previousExitCode = process.exitCode;
-  t.after(async () => {
-    for (const key of Object.keys(process.env)) if (!(key in previousEnv)) delete process.env[key];
-    Object.assign(process.env, previousEnv);
-    process.exitCode = previousExitCode;
-    await rm(root, { recursive: true, force: true });
-  });
   for (const name of inputNames) delete process.env[inputKey(name)];
   const eventPath = join(root, 'event.json');
   const outputPath = join(root, 'outputs');
@@ -109,12 +101,8 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   let capturedArgs: readonly string[] = [];
   let capturedEnvironment: NodeJS.ProcessEnv = {};
   async function reports(): Promise<void> {
-    await copyCompletedScan(runtime.resultsDirectory);
-    const manifestPath = join(runtime.resultsDirectory, 'scan-manifest.json');
-    const coveragePath = join(runtime.resultsDirectory, 'coverage.json');
-    const sarifPath = join(runtime.resultsDirectory, 'exports/results.sarif');
-    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-    const coverage = JSON.parse(await readFile(coveragePath, 'utf8'));
+    const report = await copyCompletedScan(runtime.resultsDirectory);
+    const { manifest, coverage, sarifPath } = report;
     const sarif = JSON.parse(await readFile(sarifPath, 'utf8'));
     const scanSha = git('rev-parse', 'HEAD');
     manifest.scan.target.revision = scanSha;
@@ -128,11 +116,10 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     sarif.runs[0].versionControlProvenance[0].repositoryUri = `${serverUrl}/example/repo`;
     await writeFile(sarifPath, JSON.stringify(sarif));
     if (configuration.missingSarif) await rm(sarifPath);
-    const value = {manifest, coverage, findings: JSON.parse(await readFile(join(runtime.resultsDirectory, 'findings.json'), 'utf8')),
-      scanDir: runtime.resultsDirectory, sarifPath: configuration.missingSarif ? null : sarifPath, cost: {estimatedUsd: 0.125}};
+    const value = {...report, sarifPath: configuration.missingSarif ? null : sarifPath, cost: {estimatedUsd: 0.125}};
     configuration.scanResult?.(value);
-    await writeFile(coveragePath, JSON.stringify(coverage));
-    await writeFile(manifestPath, JSON.stringify(manifest));
+    await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(coverage));
+    await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
     scanOutput = JSON.stringify(value);
     if (configuration.missingReport) await rm(join(runtime.resultsDirectory, configuration.missingReport));
   }
@@ -719,25 +706,10 @@ test('requested artifact upload failure remains fatal without SARIF', async (t) 
 test('archive read failure preserves scan reports, summary and cleanup', {
   skip: process.platform === 'win32' || process.getuid?.() === 0,
 }, async t => {
+  const service = await artifactService(t, { ok: true, signed_upload_url: 'https://example.invalid/artifact' });
   const app = await harness(t);
   app.setInput('upload-artifacts', 'true');
-  const requests: string[] = [];
-  const server = createServer(async (request, response) => {
-    for await (const _chunk of request) { /* Read the artifact creation request. */ }
-    requests.push(request.url ?? '');
-    response.writeHead(200, {'Content-Type': 'application/json'});
-    response.end(JSON.stringify({ok: true, signed_upload_url: 'https://example.invalid/artifact'}));
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const payload = Buffer.from(JSON.stringify({scp: 'Actions.Results:synthetic-run:synthetic-job'})).toString('base64url');
-  Object.assign(process.env, {
-    ACTIONS_RESULTS_URL: `http://127.0.0.1:${address.port}`,
-    ACTIONS_RUNTIME_TOKEN: `e30.${payload}.synthetic-signature`,
-  });
+  Object.assign(process.env, service.environment);
   let signal: AbortSignal | undefined;
   t.mock.method(BlobClient.prototype, 'getBlockBlobClient', () => ({
     uploadStream: async (input: AsyncIterable<Buffer>, _bufferSize: number, _concurrency: number, options: {abortSignal: AbortSignal}) => {
@@ -768,7 +740,7 @@ test('archive read failure preserves scan reports, summary and cleanup', {
   const displayedSummary = result.summary.replace(/&#(\d+);/g, (_entity, value: string) => String.fromCodePoint(Number(value)));
   assert.ok(displayedSummary.includes(unreadable));
   assert.match(result.logs, /::error::Scan completed, but required reporting failed\./);
-  assert.deepEqual(requests, ['/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact']);
+  assert.deepEqual(service.requests.map(request => request.url), ['/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact']);
   assert.equal(signal?.aborted, true);
   await assert.rejects(stat(staging), {code: 'ENOENT'});
 });

@@ -1,26 +1,18 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, rm, realpath, symlink, link } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile, rm, symlink, link } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { analyzeResults, readReportFile, type ResultOptions } from '../src/results.ts';
 import { collectReports } from '../src/artifacts.ts';
-import { copyCompletedScan } from './fixtures.ts';
+import { copyCompletedScan, temporaryDirectory } from './fixtures.ts';
 
-async function fixture(t: { after(fn: () => Promise<void>): void }): Promise<ResultOptions> {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'codex-results-test-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  await copyCompletedScan(root);
-  const document = async (name: string) => JSON.parse(await readFile(join(root, name), 'utf8'));
+async function fixture(t: TestContext): Promise<ResultOptions> {
+  const root = await temporaryDirectory(t, 'codex-results-test-');
   return {
     resultsDirectory: root, scannedSha: 'a'.repeat(40), exitCode: 0, publishable: true,
     stdout: JSON.stringify({
-      manifest: await document('scan-manifest.json'),
-      findings: await document('findings.json'),
-      coverage: await document('coverage.json'),
-      scanDir: root,
-      sarifPath: join(root, 'exports/results.sarif'),
+      ...await copyCompletedScan(root),
       turn: { usage: { input_tokens: 1200, cached_input_tokens: 200, output_tokens: 50 } },
       cost: { estimatedUsd: 0.125, estimatedUsdRange: { min: 0.125, max: 0.25, context: 'unknown' } },
     }),

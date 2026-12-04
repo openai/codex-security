@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { temporaryDirectory } from './fixtures.ts';
 
 const post = fileURLToPath(new URL('../dist/post.cjs', import.meta.url));
 
 test('packaged post action removes only its owned runtime and is safe to repeat', async (t) => {
-  const tempRoot = await realpath(await mkdtemp(join(tmpdir(), 'action-post-')));
-  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const tempRoot = await temporaryDirectory(t, 'action-post-');
   const root = join(tempRoot, 'codex-security-runtime-test');
   await mkdir(root);
   await writeFile(join(root, '.codex-security-action-owned'), 'codex-security-action-v1\n');
@@ -30,8 +29,7 @@ test('packaged post action removes only its owned runtime and is safe to repeat'
 });
 
 test('packaged post action skips absent state and reports refused cleanup', async (t) => {
-  const tempRoot = await realpath(await mkdtemp(join(tmpdir(), 'action-post-')));
-  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const tempRoot = await temporaryDirectory(t, 'action-post-');
   const root = join(tempRoot, 'codex-security-runtime-unowned');
   await mkdir(root);
   for (const state of [

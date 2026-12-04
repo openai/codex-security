@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { runProcess, safeLogLines } from '../src/process.ts';
+import { preserveEnvironment, temporaryDirectory } from './fixtures.ts';
 
-test('child receives only supplied environment and literal arguments', async () => {
+test('child receives only supplied environment and literal arguments', async t => {
+  preserveEnvironment(t);
   process.env.ACTION_TEST_SECRET = 'must-not-inherit';
   const value = '$(touch /tmp/not-a-shell); --anything';
   const result = await runProcess(process.execPath, ['-e', 'console.log(JSON.stringify({value: process.argv[1], secret: process.env.ACTION_TEST_SECRET}))', value], { cwd: tmpdir(), env: {} });
   assert.equal(result.exitCode, 0);
   assert.deepEqual(JSON.parse(result.stdout), { value });
-  delete process.env.ACTION_TEST_SECRET;
 });
 
 test('every untrusted physical log line is prefixed and diagnostic text is preserved', () => {
@@ -52,8 +53,7 @@ test('process output and long diagnostics are preserved while workflow commands 
 });
 
 test('stderr streams before exit with split diagnostic text and UTF-8 safely reassembled', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'codex-log-test-'));
-  t.after(() => rm(root, {recursive: true, force: true}));
+  const root = await temporaryDirectory(t, 'codex-log-test-');
   const ack = join(root, 'ack');
   const logs: string[] = [];
   let acknowledged: Promise<void> | undefined;

@@ -1,11 +1,11 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, realpath, writeFile, mkdir, rm, symlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { realpath, writeFile, mkdir, symlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseInputs } from '../src/inputs.ts';
 import { resolveTarget, validateEvent, originMatches, git, gitEnvironment, type EventContext } from '../src/targets.ts';
+import { preserveEnvironment, temporaryDirectory } from './fixtures.ts';
 
 function eventContext(head = 'a'.repeat(40), eventName = 'pull_request', base = head): EventContext {
   const repository = 'example/repo';
@@ -19,9 +19,8 @@ function eventContext(head = 'a'.repeat(40), eventName = 'pull_request', base = 
   };
 }
 
-async function fixture(t: any) {
-  const path = await realpath(await mkdtemp(join(tmpdir(),'action-target-')));
-  t.after(() => rm(path,{recursive:true,force:true}));
+async function fixture(t: TestContext) {
+  const path = await temporaryDirectory(t, 'action-target-');
   const run = (...args: string[]) => execFileSync('/usr/bin/git', ['-c','user.name=Test','-c','user.email=test@example.invalid',...args], {cwd:path,env:gitEnvironment(),encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
   run('init','-b','main'); run('remote','add','origin','https://github.com/example/repo.git');
   await mkdir(join(path,'src')); await writeFile(join(path,'src/app.ts'),'export const n = 1;\n');
@@ -35,12 +34,8 @@ async function fixture(t: any) {
   return {path,run,base,change,event,inputs};
 }
 test('Git children retain the runner process-tracking marker', async t => {
+  preserveEnvironment(t);
   const f = await fixture(t);
-  const previous = process.env.RUNNER_TRACKING_ID;
-  t.after(() => {
-    if (previous === undefined) delete process.env.RUNNER_TRACKING_ID;
-    else process.env.RUNNER_TRACKING_ID = previous;
-  });
   process.env.RUNNER_TRACKING_ID = 'synthetic-git-runner-tracking';
   f.run('config', 'alias.capture-tracking', '!printf "%s" "$RUNNER_TRACKING_ID"');
   assert.equal(await git(f.path, ['capture-tracking']), 'synthetic-git-runner-tracking');
@@ -213,8 +208,7 @@ test('worktree configuration is optional and clean linked checkouts are accepted
   const f = await fixture(t);
   f.run('config', 'extensions.worktreeConfig', 'true');
   assert.equal((await resolveTarget(f.inputs(), f.event(f.base))).scannedSha, f.base);
-  const root = await mkdtemp(join(tmpdir(), 'action-linked-worktree-'));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await temporaryDirectory(t, 'action-linked-worktree-');
   const checkout = join(root, 'checkout');
   f.run('worktree', 'add', '--detach', checkout, f.base);
   f.run('-C', checkout, 'config', '--worktree', 'core.editor', 'synthetic-editor');
