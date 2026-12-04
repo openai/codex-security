@@ -315,7 +315,7 @@ export function renderScaReport(result: ScaResult): string {
     sections.push(
       `## ${code(component.name)} ${code(component.version ?? "unresolved version")}`,
       `Match: ${code(match.id)}. Source dependency file: ${code(component.sourcePath)}.`,
-      `Advisories and aliases: ${identifiers(match).map(code).join(", ")}. Source severity: ${match.severity ?? "not supplied"}.`,
+      `Advisories and aliases: ${identifiers(match).map(code).join(", ")}. Source severity: ${code(match.severity ?? "not supplied")}.`,
       `Candidate fixed versions from advisories: ${match.fixedVersions.length ? match.fixedVersions.map(code).join(", ") : "none supplied"}. Compatibility and resolution are not verified.`,
       context?.dependencyChain.length
         ? `Observed local introduction chain: ${context.dependencyChain.map((entry) => `${code(entry.name)} ${code(entry.version)}`).join(" → ")}. This is not deployment or reachability proof.`

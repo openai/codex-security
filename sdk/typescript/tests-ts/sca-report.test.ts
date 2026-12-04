@@ -570,7 +570,7 @@ describe("SCA report", () => {
   });
 
   test.each(["\n", "\r\n", "\r"])(
-    "renders affected-package values as literal text with %p line breaks",
+    "renders package and advisory values as literal text with %p line breaks",
     (newline) => {
       const result = fixture();
       const value = `synthetic\`one\`\`two${newline}\`\`\`${newline}${newline}# Fabricated summary${newline}${newline}[synthetic](https://example.test/package) <img src="https://example.test/image.png">`;
@@ -596,6 +596,7 @@ describe("SCA report", () => {
           limitations: [],
         },
       ];
+      result.diagnostics = ["Synthetic scanner diagnostic"];
       const evidence = structuredClone(result);
       expect(dependencyInventorySummary(result)).toEqual([
         "Matching: 1 dependency files checked; 1 advisory matches across 1 package occurrences.",
@@ -603,12 +604,14 @@ describe("SCA report", () => {
         `  Local chain: ${value}@${value}`,
         `  ${value} · severity ${value} · candidate fixes: ${value}`,
       ]);
-      const summary = renderScaReport(result)
-        .split("## Affected packages\n\n")[1]!
-        .split("\n\n## ")[0]!;
-      expect(summary).toContain(JSON.stringify(value));
-      const rendered = Bun.markdown.html(summary);
-      expect(rendered).not.toMatch(/<(?:a|img|h[1-6])\b/u);
+      const report = renderScaReport(result);
+      expect(report).toContain(JSON.stringify(value));
+      const rendered = Bun.markdown.html(report);
+      expect(rendered).not.toMatch(/<(?:a|img)\b/u);
+      expect(rendered).not.toMatch(/<h[1-6]\b[^>]*>Fabricated summary/u);
+      expect(rendered).toContain("<h2>Coverage</h2>");
+      expect(rendered).toContain("<h2>Diagnostics</h2>");
+      expect(rendered).toContain("<h2>Retained evidence</h2>");
       expect(rendered).toContain("<code>");
       expect(rendered).toContain("synthetic`one``two");
       expect(rendered).toContain("[synthetic](https://example.test/package)");
