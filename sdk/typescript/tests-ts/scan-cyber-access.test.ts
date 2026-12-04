@@ -75,7 +75,7 @@ function keyEnvironment() {
 
 type SelectorOptions = Pick<
   Parameters<typeof resolveScanCyberAccessProgram>[0],
-  "command" | "environment"
+  "command" | "environment" | "nativeProfile"
 >;
 function select(
   model: string,
@@ -86,6 +86,7 @@ function select(
     cwd: home,
     command: options.command ?? { command: resolveBundledCodexExecutable() },
     environment: { ...keyEnvironment(), ...options.environment },
+    nativeProfile: options.nativeProfile,
     model,
     config: resolveCodexProfile({
       model_catalog_json: catalog,
@@ -207,6 +208,39 @@ test("the remote catalog subprocess uses only the project key and its private ro
     ),
   ).toBe("daybreak_blue");
   expect(probe).toHaveBeenCalledTimes(1);
+});
+
+test("provider table overrides retain an inherited OpenAI catalog URL", async () => {
+  const route = "https://chatgpt.com/inherited/models";
+  await writeFile(
+    join(home, "config.toml"),
+    homeSettings + `[model_providers.openai]\nmodel_catalog_url="${route}"\n`,
+  );
+  using probe = spyOn(runtime, "runCodexCommand").mockImplementation(
+    async (_command, _args, env) => {
+      const config = Bun.TOML.parse(
+        await Bun.file(join(env["CODEX_HOME"]!, "config.toml")).text(),
+      );
+      expect(config).toMatchObject({
+        model_providers: { openai: { model_catalog_url: route } },
+      });
+      return {
+        success: true,
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify(catalogFixture),
+      };
+    },
+  );
+  for (const nativeProfile of [false, true])
+    expect(
+      await select(
+        "gpt-test",
+        { model_catalog_json: null, "model_providers.openai": {} },
+        { nativeProfile },
+      ),
+    ).toBe("daybreak_blue");
+  expect(probe).toHaveBeenCalledTimes(2);
 });
 
 test("catalog reads and component planning use the saved login for workspace policy", async () => {

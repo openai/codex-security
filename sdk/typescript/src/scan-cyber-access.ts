@@ -109,16 +109,11 @@ function openAiProvider(providers: unknown) {
   return asRecord(asRecord(providers)?.["openai"]);
 }
 
-// Catalog URLs use private provider files. A remaining whole-table override
-// can clear an inherited URL when Codex replaces the provider table.
-function catalogRoute(
-  config: JsonObject,
-  nativeProfile = false,
-): { url?: string } | undefined {
-  const table = asRecord(config["model_providers.openai"]);
-  if (table && (nativeProfile || !Object.keys(table).length)) return {};
+// Explicit catalog URLs are normalized into the private provider table.
+// Native Codex merges provider fields across layers, retaining inherited URLs.
+function explicitCatalogUrl(config: JsonObject): string | undefined {
   const url = openAiProvider(config["model_providers"])?.["model_catalog_url"];
-  return typeof url === "string" ? { url } : undefined;
+  return typeof url === "string" ? url : undefined;
 }
 
 type ConfigLayer = {
@@ -306,9 +301,10 @@ export async function resolveScanCyberAccessProgram({
       cwd,
       expandHome(projected["model_catalog_json"], env),
     );
-  const route = catalogRoute(resolved, nativeProfile);
+  const scanCatalogUrl = explicitCatalogUrl(resolved);
   const maskCatalog =
-    Boolean(apiKey || route) && !projected["model_catalog_json"];
+    (Boolean(apiKey) || scanCatalogUrl !== undefined) &&
+    !projected["model_catalog_json"];
   const scratch = await prepareOutputDir(
     undefined,
     "catalog",
@@ -375,7 +371,9 @@ export async function resolveScanCyberAccessProgram({
         : undefined;
     const nativeUrl = (requiredProvider ??
       openAiProvider(settings["model_providers"]))?.["model_catalog_url"];
-    const catalogUrl = requiredProvider || !route ? nativeUrl : route.url;
+    const catalogUrl = requiredProvider
+      ? nativeUrl
+      : (scanCatalogUrl ?? nativeUrl);
     if (!apiKey) {
       if (catalogFile)
         policyOverrides.push(`model_catalog_json=${inlineToml(catalogFile)}`);
