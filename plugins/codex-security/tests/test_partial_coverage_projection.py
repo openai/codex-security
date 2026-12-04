@@ -37,7 +37,10 @@ def stop_scan(workbench_api, monkeypatch):
     return stop
 
 
-@pytest.mark.parametrize("attempt", [1, 2])
+@pytest.mark.parametrize(
+    ("attempt", "provenance_attempt", "owns_candidate"),
+    [(1, 1, True), (2, 2, True), (1, True, False), (1, 1.0, False)],
+)
 @pytest.mark.parametrize("has_head", [False, True])
 @pytest.mark.parametrize("newer_parent", [False, True])
 @pytest.mark.parametrize("retry_publication", [False, True])
@@ -46,6 +49,8 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     publication_scan,
     stop_scan,
     attempt,
+    provenance_attempt,
+    owns_candidate,
     has_head,
     newer_parent,
     retry_publication,
@@ -81,13 +86,19 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
                         "disposition": "rejected",
                         "provenance": {
                             "workerId": worker_id,
-                            "attempt": attempt,
+                            "attempt": provenance_attempt,
                             "candidateId": candidate,
                             "sourceId": surface["id"],
                         },
                     }
                 ],
-                "reviews": [{"workerId": worker_id, "attempt": attempt, "completeness": "partial"}],
+                "reviews": [
+                    {
+                        "workerId": worker_id,
+                        "attempt": provenance_attempt,
+                        "completeness": "partial" if owns_candidate else "complete",
+                    }
+                ],
             }
         )
     )
@@ -97,11 +108,22 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
     scan.recover()
     coverage = read_review_state(workbench_db, scan.scan_dir)
     pending = [row for row in coverage["deferred"] if row.get("reason") == task["reason"]]
-    assert len(pending) == int(not newer_parent)
-    assert any(
-        row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
-        for row in coverage["surfaces"]
-    ) is (not newer_parent)
+    assert [
+        row["completeness"]
+        for row in coverage["reviews"]
+        if row.get("workerId") == worker_id
+        and type(row.get("attempt")) is int
+        and row["attempt"] == attempt
+    ] == ["partial"]
+    needs_follow_up = not (newer_parent and owns_candidate)
+    assert len(pending) == int(needs_follow_up)
+    assert (
+        any(
+            row.get("label") == surface["label"] and row.get("disposition") == "needs_follow_up"
+            for row in coverage["surfaces"]
+        )
+        is needs_follow_up
+    )
     assert all(path.read_bytes() == contents for path, contents in originals.items())
 
 
@@ -240,6 +262,51 @@ def test_missing_deferred_projection_links_first_duplicate_surface(
     assert read_review_state(workbench_db, scan.scan_dir) == coverage
     assert result.read_bytes() == original
     assert late.read_bytes() == original_late
+
+
+@pytest.mark.parametrize(
+    ("provenance_attempt", "expected_surface"),
+    [(1, "saved-surface"), (True, "source-surface"), (1.0, "source-surface")],
+    ids=["integer", "boolean", "float"],
+)
+def test_recovery_links_deferred_to_saved_surface_only_for_integer_attempt(
+    workbench_db, publication_scan, provenance_attempt, expected_surface
+):
+    scan = publication_scan()
+    result = scan.add_worker()
+    worker_id = result.parent.name
+    deferred = pending_review("pending", "Verify saved boundary.", "source-surface")
+    # The worker has no surface row of its own; only the saved parent can link it.
+    draft = scan.worker_draft(completeness="partial", surfaces=[], deferred=[deferred])
+    write_result_draft(result, draft, mtime_ns=300)
+    original = result.read_bytes()
+    surface = {
+        **review_surface("saved-surface", "Saved boundary"),
+        "provenance": {
+            "workerId": worker_id,
+            "attempt": provenance_attempt,
+            "sourceId": "source-surface",
+        },
+    }
+    parent = scan.scan_dir / "coverage.json"
+    parent.write_text(
+        json.dumps(
+            {
+                **scan.coverage,
+                "surfaces": [surface],
+                "deferred": [],
+                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}],
+            }
+        )
+    )
+    os.utime(parent, ns=(200, 200))
+    scan.fail()
+    assert scan.recover()["resultsRecoveryNeeded"] is False
+    coverage = read_review_state(workbench_db, scan.scan_dir)
+    pending = [row for row in coverage["deferred"] if row.get("reason") == deferred["reason"]]
+    assert len(pending) == 1
+    assert pending[0]["surfaceIds"] == [expected_surface]
+    assert result.read_bytes() == original
 
 
 @pytest.mark.parametrize("parent_review", [False, True])

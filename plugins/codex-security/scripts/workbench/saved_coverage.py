@@ -19,6 +19,16 @@ from finalize_scan_contract import (
 )
 
 
+def _coverage_worker_attempt(record: Any) -> tuple[str, int] | None:
+    if not isinstance(record, dict):
+        return None
+    worker_id, attempt = record.get("workerId"), record.get("attempt")
+    # JSON booleans and floats can compare equal to an integer worker attempt.
+    if isinstance(worker_id, str) and type(attempt) is int:
+        return worker_id, attempt
+    return None
+
+
 def _has_candidate_metadata(row: dict[str, Any]) -> bool:
     return any(key in row for key in ("candidateId", "candidate", "finding"))
 
@@ -329,24 +339,21 @@ class SavedCoverageProjection:
         ):
             return False
         return any(
-            isinstance(review, dict)
-            and review.get("workerId") == worker["id"]
-            and review.get("attempt") == worker["attempt"]
+            _coverage_worker_attempt(review) == (worker["id"], worker["attempt"])
             for review in _coverage_rows(canonical, "reviews")
         )
 
     def repair_reviewed_surface(self, coverage, canonical, worker, source, surface):
         if not self.is_reviewed_worker(canonical, worker):
             return None
+        worker_attempt = (worker["id"], worker["attempt"])
         published = next(
             (
                 row
                 for row in canonical.get("surfaces", [])
                 if isinstance(row, dict)
-                and isinstance(provenance := row.get("provenance"), dict)
-                and provenance.get("workerId") == worker["id"]
-                and provenance.get("attempt") == worker["attempt"]
-                and provenance.get("sourceId") == surface.get("id")
+                and _coverage_worker_attempt(row.get("provenance")) == worker_attempt
+                and row["provenance"].get("sourceId") == surface.get("id")
                 and row.get("disposition") == surface.get("disposition")
             ),
             None,
