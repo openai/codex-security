@@ -142,20 +142,13 @@ def test_deep_worker_keeps_bundle_selected_by_its_owner(
     updated = measure("updated")
     assert initial != updated
     monkeypatch.setenv(marker, updated)
-    for worker_id, prompt, artifacts, result in (known, unknown):
+    for worker in (known, unknown):
+        deep.upsert_worker(worker, coordinator_generation=generation)
+        worker.result.write_text("{}\n")
         deep.upsert_worker(
-            worker_id=worker_id,
-            prompt_path=prompt,
-            artifact_dir=artifacts,
-            coordinator_generation=generation,
-        )
-        result.write_text("{}\n")
-        deep.upsert_worker(
-            worker_id=worker_id,
+            worker,
             status="succeeded",
-            prompt_path=prompt,
-            artifact_dir=artifacts,
-            result_path=result,
+            result_path=worker.result,
             coordinator_generation=generation,
         )
 
@@ -165,23 +158,21 @@ def test_deep_worker_keeps_bundle_selected_by_its_owner(
     replacement = claim_deep_scan_coordinator(deep.state_dir, deep.codex_home, deep.id)
     assert replacement["coordinatorDisposition"] == "adopted"
     stale = deep.upsert_worker(
-        worker_id=known[0],
+        known,
         status="succeeded",
-        prompt_path=known[1],
-        artifact_dir=known[2],
-        result_path=known[3],
+        result_path=known.result,
         coordinator_generation=generation,
         check=False,
     )
     assert stale["returncode"] != 0 and "newer generation" in stale["stderr"]
     generation = replacement["deepScan"]["coordinatorGeneration"]
-    new_worker, *_ = deep.dispatch_discovery_worker(
+    new_worker = deep.dispatch_discovery_worker(
         name="replacement", coordinator_generation=generation
     )
     saved = deep.record_iteration(
         name="iteration-1",
-        input_worker_ids=[known[0], unknown[0], new_worker],
-        new_findings_count=0,
+        input_worker_ids=[known.id, unknown.id, new_worker.id],
+        no_new_streak=3,
         coordinator_generation=generation,
     )
     checkpoint = next(worker["id"] for worker in saved["workers"] if worker["kind"] == "dedup")
@@ -191,7 +182,12 @@ def test_deep_worker_keeps_bundle_selected_by_its_owner(
 
     with sqlite3.connect(deep.state_dir / "workbench.sqlite3") as connection:
         digests = dict(connection.execute("SELECT id, instruction_digest FROM deep_scan_workers"))
-    assert digests == {known[0]: initial, unknown[0]: None, new_worker: updated, checkpoint: None}
+    assert digests == {
+        known.id: initial,
+        unknown.id: None,
+        new_worker.id: updated,
+        checkpoint: None,
+    }
 
 
 @pytest.mark.cross_platform
