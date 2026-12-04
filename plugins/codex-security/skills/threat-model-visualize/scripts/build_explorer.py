@@ -80,12 +80,17 @@ def validate(model, assessment_bytes: bytes):
                 number(v, e["id"])
         for k in ("labelX", "labelY"):
             number(e[k], f"{e['id']}.{k}")
-    if "overviewEdges" in model:
-        values = model["overviewEdges"]
-        require(
+
+    def unique_resolved_ids(values, resolved):
+        return (
             isinstance(values, list)
-            and all(isinstance(i, str) and i in edges for i in values)
-            and len(values) == len(set(values)),
+            and all(isinstance(i, str) and i in resolved for i in values)
+            and len(values) == len(set(values))
+        )
+
+    if "overviewEdges" in model:
+        require(
+            unique_resolved_ids(model["overviewEdges"], edges),
             "overviewEdges must contain unique resolved edge IDs (may be empty)",
         )
 
@@ -158,6 +163,8 @@ def validate(model, assessment_bytes: bytes):
                         f"{label}: source routeIds must resolve to scenario routes",
                     )
 
+        return dict(zip(ids, items))
+
     source_roles(model.get("participants", []), "participants", participant=True)
 
     def chain(item, scenario_id, route_id):
@@ -176,21 +183,23 @@ def validate(model, assessment_bytes: bytes):
         refs(dict(item, id=route_id))
         return ids
 
-    def applicable_routes(control, routes, sources):
-        """Return the routes selected by both the control and any sources it targets."""
-        return [
-            route
-            for route in routes
-            if (not control.get("routeIds") or route["id"] in control["routeIds"])
-            and (
-                not control.get("sourceIds")
-                or any(
-                    source["id"] in control["sourceIds"]
-                    and (not source.get("routeIds") or route["id"] in source["routeIds"])
-                    for source in sources
+    def applicable_routes(control, route_ids, sources):
+        """Return route IDs selected by both the control and any sources it targets."""
+        selected = control.get("routeIds", route_ids)
+        if "sourceIds" in control:
+            scopes = [sources[key].get("routeIds") for key in control["sourceIds"]]
+            if None not in scopes:
+                return set(selected).intersection(
+                    route_id for scope in scopes for route_id in scope
                 )
-            )
-        ]
+        return selected
+
+    def step_number(step, steps, label):
+        require(
+            isinstance(step, int) and not isinstance(step, bool) and 1 <= step <= len(steps),
+            f"{label} must be a one-based scenario step",
+        )
+        return step
 
     for s in scenarios.values():
         refs(s)
@@ -210,27 +219,29 @@ def validate(model, assessment_bytes: bytes):
             )
         routes = s.get("routes", [])
         require(isinstance(routes, list), f"{s['id']}: routes must be an array")
-        require(len({r["id"] for r in routes}) == len(routes), f"{s['id']}: duplicate route ID")
-        source_roles(s.get("sources", []), s["id"], routes={r["id"] for r in routes})
-        if len(s.get("sources", [])) > 1 or "sourceMode" in s:
+        route_edges = {r["id"]: set() for r in routes}
+        require(len(route_edges) == len(routes), f"{s['id']}: duplicate route ID")
+        sources = source_roles(s.get("sources", []), s["id"], routes=route_edges)
+        unordered_alternatives = (
+            s.get("sourceMode") == "alternatives" and not s["steps"] and not routes
+        )
+        if len(sources) > 1 or "sourceMode" in s:
             require(
                 s.get("sourceMode") in {"alternatives", "combined"},
                 f"{s['id']}: multiple sources need explicit sourceMode",
             )
-        for source in s.get("sources", []):
+        for source in sources.values():
             for field, resolved in (("relatedNodes", nodes), ("relatedEdges", edges)):
                 if field in source:
                     require(
-                        s.get("sourceMode") == "alternatives" and not s["steps"] and not routes,
+                        unordered_alternatives,
                         f"{source['id']}: source relationships require alternative unordered views without routes",
                     )
-                    values = source[field]
                     require(
-                        isinstance(values, list)
-                        and all(isinstance(i, str) and i in resolved for i in values)
-                        and len(values) == len(set(values)),
+                        unique_resolved_ids(source[field], resolved),
                         f"{source['id']}: {field} must contain unique resolved IDs (may be empty)",
                     )
+        required_arrivals = set()
         for route in routes:
             require(
                 isinstance(route.get("id"), str) and route["id"] and route.get("label"),
@@ -240,52 +251,44 @@ def validate(model, assessment_bytes: bytes):
                 "focusNodes" in s, f"{s['id']}: routes require explicit focusNodes (may be empty)"
             )
             ids = chain(route, s["id"], route["id"])
-            positions = [ids.index(t["edge"]) if t["edge"] in ids else -1 for t in s["steps"]]
+            main_positions = {key: index for index, key in enumerate(ids)}
+            route_edges[route["id"]].update(main_positions)
+            # One iterator ensures each step matches a later main edge.
+            remaining = iter(ids)
+            step_ids = [t["edge"] for t in s["steps"]]
             require(
-                all(i >= 0 for i in positions) and positions == sorted(set(positions)),
+                all(edge in remaining for edge in step_ids),
                 f"{s['id']}: route must contain the scenario steps in order",
             )
-            attached = {n for i in ids for n in (edges[i]["from"], edges[i]["to"])}
+            first_visit = {edges[ids[0]]["from"]: -1}
+            for key, index in main_positions.items():
+                first_visit.setdefault(edges[key]["to"], index)
+            attached = set(first_visit)
             for branch in route.get("branches", []):
                 branch_ids = chain(branch, s["id"], route["id"])
+                origin = edges[branch_ids[0]]["from"]
+                require(origin in attached, f"{s['id']}: unattached route branch")
                 require(
-                    edges[branch_ids[0]]["from"] in attached, f"{s['id']}: unattached route branch"
-                )
-                require(
-                    not set(branch_ids) & set(ids), f"{s['id']}: branch repeats a main route edge"
+                    main_positions.keys().isdisjoint(branch_ids),
+                    f"{s['id']}: branch repeats a main route edge",
                 )
                 require(
                     not ("beforeStep" in branch and "afterStep" in branch),
                     f"{s['id']}: branch cannot have both beforeStep and afterStep",
                 )
                 if "afterStep" in branch:
-                    step = branch["afterStep"]
-                    require(
-                        isinstance(step, int)
-                        and not isinstance(step, bool)
-                        and 1 <= step <= len(s["steps"]),
-                        f"{s['id']}: afterStep must be a one-based scenario step",
-                    )
+                    step_number(branch["afterStep"], s["steps"], f"{s['id']}: afterStep")
                 if "beforeStep" in branch:
-                    step = branch["beforeStep"]
+                    step = step_number(branch["beforeStep"], s["steps"], f"{s['id']}: beforeStep")
+                    decision = step_ids[step - 1]
                     require(
-                        isinstance(step, int)
-                        and not isinstance(step, bool)
-                        and 1 <= step <= len(s["steps"]),
-                        f"{s['id']}: beforeStep must be a one-based scenario step",
-                    )
-                    decision_edge = edges[s["steps"][step - 1]["edge"]]
-                    decision_index = ids.index(decision_edge["id"])
-                    prefix_nodes = {
-                        n
-                        for i in ids[: decision_index + 1]
-                        for n in (edges[i]["from"], edges[i]["to"])
-                    }
-                    require(
-                        edges[branch_ids[0]]["from"] in prefix_nodes,
+                        origin in first_visit and first_visit[origin] <= main_positions[decision],
                         f"{s['id']}: beforeStep branch must start on the route at or before its decision",
                     )
-                attached.update(n for i in branch_ids for n in (edges[i]["from"], edges[i]["to"]))
+                    if origin == edges[decision]["to"]:
+                        required_arrivals.add((route["id"], step))
+                attached.update(edges[key]["to"] for key in branch_ids)
+                route_edges[route["id"]].update(branch_ids)
         for step in s["steps"]:
             require(
                 step["from"] in nodes and step["to"] in nodes, f"{s['id']}: unresolved step node"
@@ -296,6 +299,9 @@ def validate(model, assessment_bytes: bytes):
                 (edge["from"], edge["to"]) == (step["from"], step["to"]),
                 f"{s['id']}: step edge does not connect stated nodes",
             )
+        step_edges = {step["edge"] for step in s["steps"]}
+        scenario_edges = step_edges.union(s.get("affectedEdges", []), *route_edges.values())
+        continuous = bool(routes) or all(a["to"] == b["from"] for a, b in pairwise(s["steps"]))
         controls = s.get("controls", [])
         require(
             len({c["id"] for c in controls}) == len(controls), f"{s['id']}: duplicate control ID"
@@ -309,17 +315,10 @@ def validate(model, assessment_bytes: bytes):
             require(
                 all(i in edges for i in id_array(c, "edges")), f"{c['id']}: unresolved control edge"
             )
-            for field, resolved in (
-                ("sourceIds", {source["id"] for source in s.get("sources", [])}),
-                ("routeIds", {route["id"] for route in routes}),
-            ):
+            for field, resolved in (("sourceIds", sources), ("routeIds", route_edges)):
                 if field in c:
-                    values = c[field]
                     require(
-                        isinstance(values, list)
-                        and values
-                        and all(isinstance(i, str) and i in resolved for i in values)
-                        and len(values) == len(set(values)),
+                        c[field] and unique_resolved_ids(c[field], resolved),
                         f"{c['id']}: {field} must contain nonempty unique resolved IDs",
                     )
                     if field == "sourceIds":
@@ -355,22 +354,17 @@ def validate(model, assessment_bytes: bytes):
                     effect["outcome"] == "blocks" and effect["traffic"] in ("stops", "continues"),
                     f"{c['id']}: traffic must be stops or continues on a blocking effect",
                 )
+            stopping = effect["outcome"] == "blocks" and effect.get("traffic", "stops") == "stops"
             if "arrival" in effect:
                 require(
-                    effect["outcome"] == "blocks"
-                    and effect.get("traffic", "stops") == "stops"
-                    and isinstance(effect["arrival"], bool),
+                    stopping and isinstance(effect["arrival"], bool),
                     f"{c['id']}: arrival must be a boolean on a traffic-stopping block",
                 )
+            applicable_ids = applicable_routes(c, route_edges, sources)
             if "edge" in effect:
                 require(effect["edge"] in edges, f"{c['id']}: unresolved effect edge")
-                if (
-                    s.get("sourceMode") == "alternatives"
-                    and s.get("sources")
-                    and not s["steps"]
-                    and not routes
-                ):
-                    for source in s["sources"]:
+                if sources and unordered_alternatives:
+                    for source in sources.values():
                         if c.get("sourceIds") and source["id"] not in c["sourceIds"]:
                             continue
                         source_edges = source.get("relatedEdges", s.get("affectedEdges", []))
@@ -379,37 +373,16 @@ def validate(model, assessment_bytes: bytes):
                             f"{c['id']}: effect edge is outside source {source['id']}",
                         )
                 else:
-                    scoped = (
-                        {step["edge"] for step in s["steps"]}
-                        | set(s.get("affectedEdges", []))
-                        | {edge for route in routes for edge in route["edges"]}
-                        | {
-                            edge
-                            for route in routes
-                            for branch in route.get("branches", [])
-                            for edge in branch["edges"]
-                        }
-                    )
                     require(
-                        effect["edge"] in scoped,
+                        effect["edge"] in scenario_edges,
                         f"{c['id']}: effect edge is outside this scenario",
                     )
-                for route in applicable_routes(c, routes, s.get("sources", [])):
-                    route_edges = set(route["edges"]) | {
-                        edge for branch in route.get("branches", []) for edge in branch["edges"]
-                    }
-                    require(
-                        effect["edge"] in route_edges,
-                        f"{c['id']}: effect edge must occur in each applicable route",
-                    )
-            if "step" in effect:
-                step = effect["step"]
                 require(
-                    isinstance(step, int)
-                    and not isinstance(step, bool)
-                    and 1 <= step <= len(s["steps"]),
-                    f"{c['id']}: effect.step must be a one-based scenario step",
+                    all(effect["edge"] in route_edges[key] for key in applicable_ids),
+                    f"{c['id']}: effect edge must occur in each applicable route",
                 )
+            if "step" in effect:
+                step = step_number(effect["step"], s["steps"], f"{c['id']}: effect.step")
                 require(
                     s["steps"][step - 1]["edge"] == effect.get("edge"),
                     f"{c['id']}: effect edge must match its scenario step",
@@ -419,31 +392,26 @@ def validate(model, assessment_bytes: bytes):
                     effect["basis"] != "unverified", f"{c['id']}: unverified effect cannot block"
                 )
             marker = effect.get("marker")
-            if effect["outcome"] == "blocks" and effect.get("traffic", "stops") == "stops":
+            if stopping:
                 require(
                     "step" in effect and marker is not None,
                     f"{c['id']}: blocking needs a step and marker",
                 )
                 require(
-                    routes or all(a["to"] == b["from"] for a, b in zip(s["steps"], s["steps"][1:])),
+                    continuous,
                     f"{c['id']}: blocking needs a continuous ordered path; separate independent branches",
                 )
-                route = [step["edge"] for step in s["steps"]]
                 require(
-                    len(route) == len(set(route)),
+                    len(s["steps"]) == len(step_edges),
                     f"{c['id']}: blocking cannot reuse an edge; separate repeated traversals",
                 )
-                if not effect.get("arrival", False):
-                    for route in applicable_routes(c, routes, s.get("sources", [])):
-                        for branch in route.get("branches", []):
-                            require(
-                                not (
-                                    branch.get("beforeStep") == effect["step"]
-                                    and edges[branch["edges"][0]]["from"]
-                                    == edges[effect["edge"]]["to"]
-                                ),
-                                f"{c['id']}: beforeStep branch at the stopping decision destination requires arrival:true",
-                            )
+                require(
+                    effect.get("arrival")
+                    or all(
+                        (key, effect["step"]) not in required_arrivals for key in applicable_ids
+                    ),
+                    f"{c['id']}: beforeStep branch at the stopping decision destination requires arrival:true",
+                )
             if marker is not None:
                 require(isinstance(marker, dict), f"{c['id']}: marker must be an object")
                 require("edge" in effect, f"{c['id']}: marker needs an effect edge")

@@ -207,7 +207,7 @@ test('later branch stays unreached behind a denied action and is restored with e
   assert.match(output,/data-edge="work" data-path-state="unreached"/);
  }
  r.run("state.proposal=null;state.control=null;render()");
- assert.equal(r.run("ControlEffects.resolve(M.scenarios[0],null,{sourceId:'one',routeId:'r'}).controls[0].id"),'scoped');
+ assert.equal(r.run("ControlEffects.resolve(M.scenarios[0],{source:'one',route:'r'}).controls[0].id"),'scoped');
  for (const output of r.outputs())
   assert.match(output,/data-edge="work" data-path-state="active"/);
 });
