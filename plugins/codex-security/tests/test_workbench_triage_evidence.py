@@ -79,7 +79,7 @@ def test_legacy_decisions_do_not_reuse_superseded_fix_evidence(
         connection.execute("UPDATE finding_decisions SET id = 'z-original'")
         if before_upgrade:
             connection.execute("DROP TRIGGER IF EXISTS retain_finding_decision_revision")
-            connection.execute("DELETE FROM schema_migrations WHERE version = 81")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 84")
     if change == "reopen":
         write_legacy_triage(state, occurrence, "open", None, timestamp)
     elif change == "rationale":

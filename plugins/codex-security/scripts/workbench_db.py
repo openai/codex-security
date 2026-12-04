@@ -79,7 +79,7 @@ from workbench_constants import (
     FINDINGS_RESULT_LIMIT,
     SQLITE_RETRY_ATTEMPTS,
 )
-from workbench_feedback import get_scan_feedback
+from workbench_feedback import FALSE_POSITIVE_FEEDBACK_PATH, get_scan_feedback
 from workbench_finding_index import index_findings
 from workbench_finding_workflows import finding_workflow, register_workflow_scan
 from workbench_scan_start import (
@@ -94,6 +94,8 @@ from workbench_scan_start import (
     scan_diff_identity,
     scan_target_identity,
     stored_diff_target,
+    workspace_confirmation_version,
+    workspace_setup_digest,
 )
 from workbench_schema import (
     MIGRATIONS,
@@ -113,6 +115,7 @@ from workbench_setup import (
     require_scope,
     require_target,
     resolve_git_commit,
+    validation_selection,
 )
 from workbench_source_excerpt import finding_source_excerpt
 from workbench_source_scopes import (
@@ -673,7 +676,9 @@ def save_workspace(connection: sqlite3.Connection, args: argparse.Namespace) -> 
                 args.mode,
                 user_context_argument(args),
                 *scan_diff_identity(diff_target or None),
-                json.dumps(inspected["deepScanConfig"]) if "deepScanConfig" in inspected else None,
+                json.dumps(inspected["deepScanConfig"])
+                if "deepScanConfig" in inspected
+                else getattr(args, "validation_project_json", None),
                 timestamp,
                 workspace["id"],
             ),
@@ -722,10 +727,9 @@ def require_working_tree_unchanged(target: Path, diff_target: dict[str, str] | N
 def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     workspace_id = require_uuid(args.workspace_id, "workspace-id")
     manages_transaction = not connection.in_transaction
-    try:
-        workspace = require_workspace(connection, workspace_id)
-        if not workspace["submitted"] or not workspace["target_path"]:
-            raise SystemExit("Save the Codex Security setup before starting the scan.")
+    confirmed = getattr(args, "confirmed_concurrent_scan_id", [])
+
+    def current_scan() -> sqlite3.Row | None:
         active = connection.execute(
             """
             SELECT *
@@ -734,6 +738,30 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             """,
             (workspace["id"],),
         ).fetchone()
+        if confirmed:
+            version = getattr(args, "workspace_version", None) or ""
+            if active is not None:
+                # Registration changes updated_at. Rejoins must still match the confirmed setup.
+                current = require_workspace(connection, workspace_id)
+                matches = version.partition(".")[0] == workspace_setup_digest(current)
+            else:
+                matches = version == workspace_confirmation_version(workspace)
+            if not matches:
+                raise SystemExit(
+                    "Concurrent scan confirmation requires the current workspace setup. Try again."
+                )
+        return active
+
+    try:
+        workspace = require_workspace(connection, workspace_id)
+        if not workspace["submitted"] or not workspace["target_path"]:
+            raise SystemExit("Save the Codex Security setup before starting the scan.")
+        pending = (
+            deep_scan.concurrent_launch_confirmation(connection, confirmed)
+            if workspace["default_mode"] == "deep"
+            else None
+        )
+        active = current_scan()
         if active is not None:
             require_scan_checkout_owner(connection, active)
             return workspace_state(connection, workspace["id"], result_scan_id=active["id"])
@@ -744,6 +772,13 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
         require_scannable_target(target)
         target_metadata = target.stat()
         scope = require_scope(workspace["default_scope"], workspace["default_mode"], target)
+        if pending and not (
+            workspace["thread_id"] is not None
+            and deep_scan.existing_deep_scan_for_target(
+                connection, workspace["thread_id"], str(target), scope
+            )
+        ):
+            return {**pending, "workspaceVersion": workspace_confirmation_version(workspace)}
         diff_target = None
         if workspace["default_mode"] == "diff":
             diff_target = require_diff_target(
@@ -771,19 +806,11 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             diff_target_kind=diff_target["kind"] if diff_target is not None else None,
         )
         target_root = scan_target_root(args.scan_root, target)
-        create_private_directory(target_root, scan_output=True)
         require_working_tree_unchanged(target, diff_target)
         if manages_transaction:
             connection.execute("BEGIN IMMEDIATE")
         workspace = require_workspace(connection, workspace_id)
-        active = connection.execute(
-            """
-            SELECT *
-            FROM scans
-            WHERE workspace_id = ? AND status = 'running' AND canceled_at IS NULL
-            """,
-            (workspace["id"],),
-        ).fetchone()
+        active = current_scan()
         if active is not None:
             require_scan_checkout_owner(connection, active)
             if manages_transaction:
@@ -812,11 +839,18 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
                     "This Codex thread already has an active Deep Scan for the selected "
                     "target and scope. Rejoin that scan instead of starting another one."
                 )
+        if workspace["default_mode"] == "deep":
+            pending = deep_scan.concurrent_launch_confirmation(connection, confirmed)
+            if pending:
+                if manages_transaction:
+                    connection.commit()
+                return {**pending, "workspaceVersion": workspace_confirmation_version(workspace)}
         registration = register_security_target(connection, str(current_target))
         if registration.target_id != workspace["target_id"]:
             raise SystemExit(
                 "The saved workspace no longer matches the selected repository target."
             )
+        create_private_directory(target_root, scan_output=True)
         insert_running_scan(
             connection,
             scan_id=scan_id,
@@ -849,6 +883,15 @@ def _start_prompt_driven_scan(
     thread_id = optional_text(args.thread_id, maximum=512)
     if thread_id is None:
         raise SystemExit("thread-id is required.")
+    join_only = getattr(args, "join_only", False)
+    if join_only:
+        # A fresh selection needs its configuration before we hash the checkout.
+        target_path = str(require_target(args.target_path))
+        if not connection.execute(
+            "SELECT 1 FROM scans WHERE target_path = ? AND status = 'running' LIMIT 1",
+            (target_path,),
+        ).fetchone():
+            return {"newScanTarget": target_path}
     inspected = inspect_setup_values(
         args.target_path,
         args.scope,
@@ -948,9 +991,17 @@ def _start_prompt_driven_scan(
                 require_scan_checkout_owner(connection, existing)
                 connection.commit()
                 return {
-                    **scan_context(connection, existing["id"], model_thread_id=thread_id),
+                    **scan_context(
+                        connection,
+                        existing["id"],
+                        model_thread_id=thread_id,
+                        include_investigation_policy=True,
+                    ),
                     "startDisposition": "joined",
                 }
+            if join_only:
+                connection.rollback()
+                return {"newScanTarget": target_path}
             create_private_directory(target_root, scan_output=True)
             workspace_id = str(uuid.uuid4())
             scan_id = str(uuid.uuid4())
@@ -962,8 +1013,9 @@ def _start_prompt_driven_scan(
                 INSERT INTO workspaces (
                     id, thread_id, target_id, target_path, target_title, target_summary, default_scope,
                     default_mode, user_context, diff_target_kind, diff_base_revision,
-                    diff_head_revision, diff_content_digest, submitted, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    diff_head_revision, diff_content_digest, submitted, created_at, updated_at,
+                    deep_scan_config_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
                     workspace_id,
@@ -978,6 +1030,7 @@ def _start_prompt_driven_scan(
                     *diff_identity,
                     timestamp,
                     timestamp,
+                    getattr(args, "validation_project_json", None),
                 ),
             )
             workspace = require_workspace(connection, workspace_id)
@@ -1023,7 +1076,10 @@ def _start_prompt_driven_scan(
         except BaseException:
             connection.rollback()
             raise
-    return {**scan_context(connection, scan_id), "startDisposition": "created"}
+    return {
+        **scan_context(connection, scan_id, include_investigation_policy=True),
+        "startDisposition": "created",
+    }
 
 
 def scan_local_file_digest(scan_dir: Path, relative_path: str) -> str:
@@ -1190,7 +1246,7 @@ def complete_budget_exhausted_scan(
         candidates = (
             []
             if run["manifest_path"] == str(scan_dir / "scan-manifest.json")
-            else budget_exhausted_candidates(scan, scan_dir)
+            else deep_scan.budget_exhausted_candidates(scan, scan_dir)
         )
         warning = optional_text(args.message)
         if warning is None:
@@ -1207,78 +1263,6 @@ def complete_budget_exhausted_scan(
             )
             connection.commit()
         return complete_scan_locked(connection, scan_id, None, cost_json)
-
-
-def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[str, Any]]:
-    artifacts = deep_scan.canonical_discovery_artifacts(scan)
-    ledger = Path(artifacts["candidateLedgerPath"])
-    try:
-        inventory = Path(artifacts["inScopeFilesPath"])
-        inventory_descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            inventory.relative_to(scan_dir).as_posix(),
-            "Canonical Deep Scan in-scope inventory",
-        )
-        with os.fdopen(inventory_descriptor, "rb") as source:
-            lines = re.split(r"\r?\n", source.read().decode("utf-8"))
-            in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
-        descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            ledger.relative_to(scan_dir).as_posix(),
-            "Canonical Deep Scan candidate ledger",
-        )
-        with os.fdopen(descriptor, "r", encoding="utf-8") as source:
-            candidates = [
-                json.loads(line, parse_constant=reject_non_finite_json)
-                for line in source
-                if line.strip()
-            ]
-    except (ContractError, OSError, UnicodeError, ValueError) as exc:
-        raise SystemExit(f"Canonical Deep Scan candidate ledger is invalid: {exc}") from exc
-
-    candidate_ids: set[str] = set()
-    for candidate in candidates:
-        if not isinstance(candidate, dict):
-            raise SystemExit("Canonical Deep Scan candidate ledger rows must be objects.")
-        candidate_id = candidate.get("candidate_id")
-        locations = candidate.get("locations")
-        if (
-            not isinstance(candidate_id, str)
-            or not candidate_id.strip()
-            or candidate_id in {".", ".."}
-            or "/" in candidate_id
-            or "\\" in candidate_id
-            or candidate_id in candidate_ids
-            or not isinstance(candidate.get("summary"), str)
-            or not candidate["summary"].strip()
-            or not isinstance(candidate.get("evidence"), str)
-            or not candidate["evidence"].strip()
-            or not isinstance(locations, list)
-            or not locations
-        ):
-            raise SystemExit("Canonical Deep Scan candidate ledger contains an invalid candidate.")
-        candidate_ids.add(candidate_id)
-        for location in locations:
-            if not isinstance(location, dict):
-                raise SystemExit("Canonical Deep Scan candidate location must be an object.")
-            path = location.get("path")
-            if (
-                not isinstance(path, str)
-                or not path
-                or "\\" in path
-                or "\x00" in path
-                or re.match(r"^[A-Za-z]:", path)
-                or PurePosixPath(path).is_absolute()
-                or any(part in {".", "..", ""} for part in path.split("/"))
-            ):
-                raise SystemExit(
-                    "Canonical Deep Scan candidate location must be repository-relative."
-                )
-        if not any(location["path"] in in_scope for location in locations):
-            raise SystemExit(
-                "Canonical Deep Scan candidate must include a location in its in-scope inventory."
-            )
-    return candidates
 
 
 def budget_exhausted_draft(
@@ -1439,12 +1423,22 @@ def complete_scan_locked(
     }
     manifest_digest = published_manifest_digest(scan_dir, manifest)
     reported_count = progress.reported_scope_file_count(_WORKBENCH_DB_CONTEXT, scan)
+    finalized_review_json = None
+    if not prepared.was_sealed and "coverageRef" not in manifest["scan"]:
+        finalized_review_json = json.dumps(
+            {"manifestDigest": manifest_digest, "deferred": prepared.coverage["deferred"]},
+            allow_nan=False,
+        )
     if prepare_only:
         connection.execute("BEGIN IMMEDIATE")
         with connection:
             updated = connection.execute(
-                "UPDATE scans SET completion_warnings_json = ? WHERE id = ? AND status = 'running'",
-                (json.dumps(warnings), scan["id"]),
+                """
+                UPDATE scans SET completion_warnings_json = ?,
+                    finalized_review_json = COALESCE(?, finalized_review_json)
+                WHERE id = ? AND status = 'running'
+                """,
+                (json.dumps(warnings), finalized_review_json, scan["id"]),
             )
             if updated.rowcount != 1:
                 raise SystemExit("Only a running scan can be prepared for completion.")
@@ -1540,7 +1534,9 @@ def complete_scan_locked(
             UPDATE scans
             SET status = 'complete', phase = 'reporting', completed_at = ?, updated_at = ?,
                 log_completed_at = ?, seal_manifest_digest = ?, cost_json = ?,
-                completion_warnings_json = ?
+                completion_warnings_json = ?,
+                finalized_review_json = COALESCE(?, finalized_review_json),
+                completed_scope_file_count = ?
             WHERE id = ? AND status = 'running'
             """,
             (
@@ -1550,6 +1546,8 @@ def complete_scan_locked(
                 manifest_digest,
                 cost_json,
                 json.dumps(warnings),
+                finalized_review_json,
+                reported_count,
                 scan["id"],
             ),
         )
@@ -1561,11 +1559,7 @@ def complete_scan_locked(
 
 
 def require_cli_scan_directory(repository: Path, args: argparse.Namespace) -> Path:
-    # Registration uses an empty output, including the replacement created with
-    # the original DACL after archival. Check that ACL before moving any results.
-    scan_dir = require_canonical_scan_directory(
-        Path(args.scan_dir).expanduser(), writable_output=True
-    )
+    scan_dir = require_canonical_scan_directory(Path(args.scan_dir).expanduser())
     if scan_dir == repository or repository in scan_dir.parents or scan_dir in repository.parents:
         raise SystemExit(
             "The scan artifact directory must be outside and not contain the selected target."
@@ -1626,6 +1620,7 @@ def register_cli_scan(
     requested_target = recipe["target"]
     paths = requested_target["paths"]
     recipe.pop("_codexSecurityFileScopes", None)
+    recipe.pop("_codexSecurityHostedScanId", None)
     # Capture host-observed kinds once; resumes and publication use the saved recipe.
     recipe.pop("scopeFilePaths", None)
     if file_paths := [path for path in paths if (repository / path).is_file()]:
@@ -1769,6 +1764,8 @@ def register_cli_scan(
                 launch_kind=launch_kind,
                 hosted=hosted,
             )
+            if hosted and mode == "standard" and launch_kind == "scan":
+                recipe["_codexSecurityHostedScanId"] = scan_id
             connection.execute(
                 "UPDATE scans SET recipe_json = ?, parent_scan_id = ?, user_context = ? WHERE id = ?",
                 (
@@ -1814,16 +1811,7 @@ def register_cli_scan(
 
 
 def set_scan_thread(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
-    scan = require_scan(connection, args.scan_id)
-    with connection:
-        connection.execute(
-            """UPDATE scans SET continuation_thread_id = ?1, updated_at = ?2,
-               recipe_json = CASE WHEN ?3 IS NULL THEN recipe_json
-                   ELSE json_insert(recipe_json, '$.timeBudgetStartedAt', ?3) END
-               WHERE id = ?4""",
-            (args.thread_id, now(), getattr(args, "time_budget_started_at", None), scan["id"]),
-        )
-    return {"scanId": scan["id"], "threadId": args.thread_id}
+    return handoff.set_scan_thread(connection, require_scan(connection, args.scan_id), args, now())
 
 
 def set_scan_cost_limit(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
@@ -1851,9 +1839,14 @@ def set_scan_cost_limit(connection: sqlite3.Connection, args: argparse.Namespace
     return {"scanId": scan["id"], "maxCostUsd": limit}
 
 
-def coverage_summary_for_history(scan: sqlite3.Row) -> dict[str, Any]:
+def coverage_summary_for_history(
+    scan: sqlite3.Row, *, include_deferred: bool = False
+) -> dict[str, Any]:
     return scan_history.coverage_summary_for_history(
-        _WORKBENCH_DB_CONTEXT, scan, require_canonical_scan_directory
+        _WORKBENCH_DB_CONTEXT,
+        scan,
+        require_canonical_scan_directory,
+        include_deferred=include_deferred,
     )
 
 
@@ -2380,6 +2373,11 @@ def assigned_remediation_context(
     ):
         # The next action may already have started since this write committed.
         return {"occurrenceId": occurrence_id, "requestId": request_id, "version": written_version}
+    if state.get("pendingAction") in ("generate", "verify"):
+        # List previews may abbreviate criteria. Assigned workers need every original test.
+        details = read_finding_details(occurrence["details_json"])
+        if "remediationTests" in details:
+            finding["remediationTests"] = details["remediationTests"]
     return {
         "scan": {
             "scanId": scan["id"],
@@ -2567,11 +2565,6 @@ def workspace_state(
         "mode": workspace["default_mode"],
         "scope": workspace["default_scope"],
         "setup": {"submitted": bool(workspace["submitted"])},
-        **(
-            {"deepScanConfig": json.loads(workspace["deep_scan_config_json"])}
-            if workspace["deep_scan_config_json"] is not None
-            else {}
-        ),
         "setupValidation": {"error": None, "valid": bool(workspace["submitted"])},
         "targetPath": workspace["target_path"],
         "targetSummary": workspace["target_summary"],
@@ -2579,6 +2572,11 @@ def workspace_state(
         "updatedAt": workspace["updated_at"],
         "userContext": workspace["user_context"],
     }
+    if workspace["deep_scan_config_json"] is not None:
+        snapshot = json.loads(workspace["deep_scan_config_json"])
+        if workspace["default_mode"] == "deep":
+            result["deepScanConfig"] = snapshot
+        result.update(validation_selection(snapshot))
     selected_scan_id = result_scan_id or workspace["active_scan_id"]
     if selected_scan_id:
         if result_scan is None:
@@ -2626,6 +2624,7 @@ def scan_context(
     scan_id: str,
     occurrence_id: str | None = None,
     *,
+    include_investigation_policy: bool = False,
     model_thread_id: str | None = None,
 ) -> dict[str, Any]:
     scan = require_scan(connection, scan_id)
@@ -2650,6 +2649,19 @@ def scan_context(
         "scan": result,
         "workspace": workspace,
     }
+    scan_dir = Path(scan["scan_dir"])
+    if (
+        scan["status"] == "running"
+        and scan["mode"] != "deep"
+        and scan_local_regular_file(scan_dir, FALSE_POSITIVE_FEEDBACK_PATH)
+    ):
+        context["reviewerFeedbackPath"] = str(scan_dir / FALSE_POSITIVE_FEEDBACK_PATH)
+    if (
+        include_investigation_policy
+        and result["progress"]["status"] == "running"
+        and scan["investigation_policy"] is not None
+    ):
+        context["investigationPolicy"] = scan["investigation_policy"]
     if scan["recipe_json"] is not None:
         context["parentScanId"] = scan["parent_scan_id"]
         context["recipe"] = public_scan_recipe(scan)
@@ -2726,12 +2738,31 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
         ):
             raise SystemExit("This finding was not found in the selected scan.")
     result = scan_context(
-        connection, args.scan_id, args.occurrence_id, model_thread_id=model_thread
+        connection,
+        args.scan_id,
+        args.occurrence_id,
+        model_thread_id=model_thread,
+        include_investigation_policy=True,
     )
     if result["scan"]["progress"]["status"] != "running":
         scan = require_scan(connection, args.scan_id)
+        include_details = (
+            getattr(args, "include_coverage_details", False) and scan["status"] == "complete"
+        )
+        if include_details:
+            files_total = result["scan"]["progress"]["coverage"]["filesTotal"]
+            if files_total is not None:
+                result["scan"]["sourceFileCountEstimated"] = (
+                    scan["completed_scope_file_count"] != files_total
+                )
         try:
-            result["scan"] = dict(result["scan"], coverage=coverage_summary_for_history(scan))
+            result["scan"] = dict(
+                result["scan"],
+                coverage=coverage_summary_for_history(
+                    scan,
+                    include_deferred=include_details,
+                ),
+            )
         except (OSError, RuntimeError, SystemExit):
             pass  # Historical artifacts may no longer be available or verifiable.
     return result
@@ -2847,8 +2878,7 @@ def scan_result(
         **scan_usage.stored_scan_cost_fields(scan["cost_json"]),
         "contract": scan_contract(scan),
         "continuationThreadId": scan["continuation_thread_id"],
-        "threadIds": scan_usage._scan_root_thread_ids(connection, scan, None),
-        "executionThreadIds": scan_usage._scan_execution_thread_ids(connection, scan),
+        **scan_usage.scan_thread_fields(connection, scan),
         "failureMessage": scan["failure_message"],
         "lifecycle": json.loads(scan["lifecycle_json"]),
         "findings": [
@@ -2857,6 +2887,7 @@ def scan_result(
         ],
         "findingCount": finding_count,
         "findingsTruncated": finding_count > len(occurrence_rows),
+        "sealManifestDigest": scan["seal_manifest_digest"],
         "severityCounts": severity_counts,
         "handoffClaimedAt": scan["handoff_claimed_at"],
         "handoffClaimToken": scan["handoff_claim_token"],
@@ -3239,7 +3270,7 @@ def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | N
     return resolved
 
 
-def require_canonical_scan_directory(scan_dir: Path, *, writable_output: bool = False) -> Path:
+def require_canonical_scan_directory(scan_dir: Path) -> Path:
     scan_dir = scan_dir.absolute()
     try:
         metadata = scan_dir.lstat()
@@ -3252,12 +3283,11 @@ def require_canonical_scan_directory(scan_dir: Path, *, writable_output: bool = 
         scan_dir
     ):
         raise SystemExit("Scan directory must be an existing canonical non-symlink directory.")
-    # Re-check ownership and parents so the scan directory cannot be substituted.
     if os.name == "nt":
         from windows_scan_local_files import require_windows_output_path
 
         try:
-            require_windows_output_path(scan_dir, writable_output=writable_output)
+            require_windows_output_path(scan_dir)
         except OSError as exc:
             raise SystemExit(str(exc)) from exc
     else:
@@ -3389,6 +3419,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             "recover-scan-results": partial(
                 saved_results.recover_scan_results, _WORKBENCH_DB_CONTEXT
             ),
+            "prepare-scan-draft": partial(handoff.prepare_scan_draft, command_context),
             "write-scan-draft": partial(saved_results.write_scan_draft, _WORKBENCH_DB_CONTEXT),
             "save-scan-artifact": partial(saved_results.save_scan_artifact, _WORKBENCH_DB_CONTEXT),
             "mark-handoff-delivered": partial(handoff.mark_handoff_delivered, command_context),
@@ -3476,6 +3507,12 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             result = finding_workflow(connection, json.load(sys.stdin), now())
         else:
             raise SystemExit(f"Unknown command: {args.command}")
+        if args.command in {"start-scan", "start-prompt-only-scan", "start-headless-standard-scan"}:
+            workspace = result.get("workspace", result)
+            if "validationProvider" in workspace and workspace["mode"] != "deep":
+                stored = require_workspace(connection, workspace["id"])
+                snapshot = json.loads(stored["deep_scan_config_json"])
+                result["validationProviderConfiguration"] = snapshot["validation"]
     print(json.dumps(result, allow_nan=False, sort_keys=True))
 
 

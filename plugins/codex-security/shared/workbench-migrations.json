@@ -590,7 +590,20 @@
     ]
   },
   {
-    "version": 80,
+    "version": 81,
+    "name": "retain native investigation time allowances",
+    "statements": ["ALTER TABLE scans ADD COLUMN investigation_policy TEXT;"]
+  },
+  {
+    "version": 82,
+    "name": "retain completed scan history evidence",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;",
+      "ALTER TABLE scans ADD COLUMN completed_scope_file_count INTEGER CHECK (completed_scope_file_count >= 0);"
+    ]
+  },
+  {
+    "version": 83,
     "name": "retain fixed revisions for finding triage decisions",
     "statements": [
       "ALTER TABLE finding_triage ADD COLUMN fixed_revision TEXT;",
@@ -598,7 +611,7 @@
     ]
   },
   {
-    "version": 81,
+    "version": 84,
     "name": "keep triage revisions consistent with recorded decisions",
     "statements": [
       "UPDATE finding_triage\nSET fixed_revision = (\n    SELECT fixed_revision FROM finding_decisions\n    WHERE occurrence_id = finding_triage.occurrence_id\n    ORDER BY rowid DESC LIMIT 1\n);",
