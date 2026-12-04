@@ -145,7 +145,7 @@ def test_damaged_checkout_does_not_supply_ignored_content(
 
 
 @pytest.mark.cross_platform
-def test_deinitialized_gitlink_can_supply_ordinary_files(tmp_path, check_targets):
+def test_deinitialized_gitlink_can_supply_ordinary_files(tmp_path, monkeypatch, check_targets):
     git(tmp_path, "init", "-q")
     nested = tmp_path / "nested"
     initialize_git_repository(nested)
@@ -154,7 +154,17 @@ def test_deinitialized_gitlink_can_supply_ordinary_files(tmp_path, check_targets
     child.mkdir()
     source = (nested / "README.md").rename(child / "source")
     (nested / ".git").rename(tmp_path / ".git" / "saved-metadata")
-    check_targets(tmp_path, ["."], [])
+    later = child / "later"
+    later.mkdir()
+    original_scan = os.scandir
+
+    def scandir(path):
+        assert Path(path) != later, "admission should stop before scanning another directory"
+        return original_scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", scandir)
+        check_targets(tmp_path, ["."], [])
     for scope in ("nested", "nested/src"):
         with pytest.raises(ValueError, match="target is empty"):
             check_targets(tmp_path, [scope], [])
@@ -390,6 +400,30 @@ def test_valid_gitfile_alias_in_enumerated_directory(tmp_path, check_targets):
     (selected / ".git").write_text("gitdir: ../missing\n")
     with pytest.raises(OSError, match="git"):
         check_targets(root, ["."], [])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlink fixture")
+def test_damaged_linked_git_metadata_does_not_supply_ignored_content(tmp_path, check_targets):
+    root = tmp_path / "repo"
+    git(tmp_path, "init", "-q", root)
+    nested = root / "nested"
+    git(root, "init", "-q", nested)
+    marker = nested / ".git"
+    metadata = marker.rename(tmp_path / "metadata")
+    marker.symlink_to(metadata, target_is_directory=True)
+    (metadata / "info" / "exclude").write_text("*.ignored\n")
+    (nested / "cache.ignored").touch()
+
+    for scope in (".", "nested"):
+        with pytest.raises(ValueError, match="target is empty"):
+            check_targets(root, [scope], [])
+
+    (metadata / "HEAD").unlink()
+    for scope in (".", "nested"):
+        with pytest.raises(OSError, match="git repository"):
+            check_targets(root, [scope], [])
+    (root / "source.py").touch()
+    check_targets(root, ["."], [])
 
 
 @pytest.mark.cross_platform

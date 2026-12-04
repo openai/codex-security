@@ -1199,14 +1199,12 @@ def _windows_inventory_query(
     return result
 
 
-def _has_checkout_metadata(marker: Path, *, follow_links: bool) -> bool:
+def _has_checkout_metadata(marker: Path) -> bool:
     """Recognize a gitfile or partial checkout, allowing empty .git placeholders."""
-    inspect = Path.stat if follow_links else Path.lstat
+    # Git follows linked metadata directories during checkout discovery.
     try:
-        info = inspect(marker)
+        info = marker.stat()
     except (FileNotFoundError, NotADirectoryError):
-        return False
-    if not follow_links and getattr(info, "st_reparse_tag", 0) & 0x20000000:
         return False
     if stat.S_ISDIR(info.st_mode):
         # config is optional, so the object store also identifies a checkout that lost HEAD.
@@ -1216,7 +1214,7 @@ def _has_checkout_metadata(marker: Path, *, follow_links: bool) -> bool:
             ("objects", stat.S_ISDIR),
         ):
             try:
-                if check(inspect(marker / name).st_mode):
+                if check((marker / name).stat().st_mode):
                     return True
             except FileNotFoundError:
                 continue
@@ -1226,7 +1224,7 @@ def _has_checkout_metadata(marker: Path, *, follow_links: bool) -> bool:
 def _check_nested_worktree(path: Path) -> None:
     """Diagnose a nested marker when Git reported the enclosing checkout."""
     marker = path / ".git"
-    if not _has_checkout_metadata(marker, follow_links=False):
+    if not _has_checkout_metadata(marker):
         return
     probe = git_command(
         path, "rev-parse", "--show-toplevel", git_dir=marker, work_tree=path, text=False
@@ -1268,7 +1266,7 @@ def git_directory_paths(
                 for parent in (target, *target.parents):
                     if parent.stat().st_dev != device:
                         break
-                    if _has_checkout_metadata(parent / ".git", follow_links=True):
+                    if _has_checkout_metadata(parent / ".git"):
                         raise OSError(_git_diagnostic(probe.stderr).rstrip())
             return None
         repository, pathspec = git_worktree_context(target, root=root)
@@ -1419,7 +1417,7 @@ def _iter_git_directory_paths(
                     continue
             if onerror is not None:
                 _check_nested_worktree(path)
-            yield from source_directory_snapshot_paths(path, onerror=onerror)
+            yield from _source_directory_paths(path, onerror=onerror)
         except OSError as exc:
             entry_error(exc)
             nested_worktrees.add(identity)
@@ -1522,7 +1520,20 @@ def source_directory_snapshot_paths(
     include_git_metadata: bool = False,
     onerror: Callable[[OSError], None] | None = None,
 ) -> list[Path]:
-    paths: list[Path] = []
+    return sorted(
+        _source_directory_paths(
+            target, excluded, include_git_metadata=include_git_metadata, onerror=onerror
+        )
+    )
+
+
+def _source_directory_paths(
+    target: Path,
+    excluded: tuple[Path, ...] = (),
+    *,
+    include_git_metadata: bool = False,
+    onerror: Callable[[OSError], None] | None = None,
+) -> Iterator[Path]:
     for directory, directories, files in os.walk(
         target, topdown=True, followlinks=False, onerror=onerror
     ):
@@ -1534,17 +1545,16 @@ def source_directory_snapshot_paths(
             ) or path in excluded:
                 directories.remove(name)
                 continue
-            paths.append(path)
             # Name-surrogate reparse points include Windows directory junctions.
             if getattr(path.lstat(), "st_reparse_tag", 0) & 0x20000000:
                 directories.remove(name)
-        paths.extend(
+            yield path
+        yield from (
             parent / name
             for name in files
             if (name not in SOURCE_METADATA_DIRECTORIES or include_git_metadata)
             and parent / name not in excluded
         )
-    return sorted(paths)
 
 
 def directory_content_digest(
