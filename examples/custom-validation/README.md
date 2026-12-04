@@ -27,10 +27,7 @@ server and work without model access or sign-in.
 ## Run the scan with custom validation
 
 Use a [supported Node.js version](../../sdk/typescript/package.json) and your
-configured Codex Security sign-in or API key. Building the local CLI bundle
-requires the source-matched native payloads for all supported platforms under
-`plugins/codex-security/native/prebuilt`. Obtain them as described in the
-[native build guide](../../plugins/codex-security/native/README.md).
+configured Codex Security sign-in or API key.
 
 From the repository root, with the SDK dependencies installed, run:
 

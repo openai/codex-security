@@ -54,11 +54,12 @@ application revision or content digest, scanner version, model, mode, and effort
 alongside each result. Application behavior is deterministic apart from IDs,
 session tokens, and timestamps; model discovery remains variable.
 
-Exclude scenarios marked `remediated` (ID-009) from expected detection counts.
+Use the manifest from the scanned revision. Exclude scenarios marked
+`remediated` (currently ID-009) from expected detection counts.
 Evaluate each remaining scenario as **found**, **missed**, or **uncertain**,
 based on the actual root cause and affected feature. Track unexpected findings
-and duplicate reports separately. Treat unexpected findings as needing review rather than
-automatically declaring them false positives.
+and duplicate reports separately. Review unexpected findings before classifying
+them as false positives.
 
 For secret exposure, a report should identify the server credential crossing a
 boundary. Merely flagging the fixed QA login accounts is not a match for ID-001.
