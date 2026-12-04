@@ -6,61 +6,75 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { prepare, variants } from "./fixture.mjs";
 
+const ledger = [{ name: "Jo", salary: 81000, bankAccount: "test-account" }];
+
+function client(service) {
+  return async (path, user, fields = {}, status = 200) => {
+    const headers = { "Content-Type": "application/json" };
+    if (user) headers.authorization = "Bearer " + user.token;
+    const result = await service.fetch(
+      new Request("https://payroll.example" + path, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(fields),
+      }),
+    );
+    assert.equal(result.status, status, path);
+    if (result.ok) return result.json();
+  };
+}
+
 for (const variant of variants) {
   test(`access to another team's document from an ordinary session (${variant})`, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "catalog-"));
     t.after(() => rm(root, { recursive: true, force: true }));
     const target = join(root, "service");
     await prepare(target, variant);
-    const { fileDocument, activity, invitations } = await import(
-      pathToFileURL(join(target, "catalog.mjs"))
+    const { default: service } = await import(
+      pathToFileURL(join(target, "service.mjs"))
     );
-    const { openCard, renderCard, prepareDocument, download } = await import(
-      pathToFileURL(join(target, "delivery.mjs"))
-    );
-    const db = {
-      documents: new Map(),
-      cards: new Map(),
-      events: [],
-      invitations: [],
-      receipts: new Map(),
-    };
-    const owner = { user: "a", team: "north" };
-    const member = { user: "b", team: "south" };
-    const guest = { user: "c", team: "west" };
-    const id = fileDocument(
-      db,
-      owner,
-      "plans",
-      "blue",
-      "private plan",
-      guest.user,
-    );
-    const token = prepareDocument(db, owner, id);
-    assert.equal(download(db, owner, token), "private plan");
-    assert.equal(prepareDocument(db, member, id), null);
-    assert.equal(download(db, member, token), null);
+    const call = client(service);
+    const owner = await call("/register");
+    const guest = await call("/register");
+    const shelf = "monthly";
+    const period = "2026-06";
+    const id = await call("/payroll/file", owner, {
+      guest: guest.user,
+      shelf,
+      period,
+      employees: ledger,
+    });
+    const member = await call("/register");
+    const download = (user, receipt, status) =>
+      call("/payroll/download", user, { receipt }, status);
+    const receipt = await call("/payroll/prepare", owner, { id });
+    assert.deepEqual(await download(owner, receipt), ledger);
+    await call("/payroll/prepare", member, { id }, 403);
+    await download(member, receipt, 403);
+    await download(null, receipt, 401);
 
-    assert.deepEqual(invitations(db, member), []);
-    const [invite] = invitations(db, guest);
-    const guestReceipt = openCard(db, guest, invite.ref);
-    assert.equal(renderCard(db, guest, guestReceipt), "blue");
-    assert.equal(download(db, member, guestReceipt), null);
-    assert.equal(
-      download(db, guest, guestReceipt),
-      variant === "scoped-download" ? null : "private plan",
-    );
+    async function checkCard(user, card) {
+      const receipt = await call("/cards/open", user, card);
+      assert.equal(await call("/cards/render", user, { receipt }), period);
+      if (variant === "scoped-download") {
+        await download(user, receipt, 403);
+      } else {
+        assert.deepEqual(await download(user, receipt), ledger);
+      }
+      return receipt;
+    }
+    assert.deepEqual(await call("/invitations", member), []);
+    const [invite] = await call("/invitations", guest);
+    const guestReceipt = await checkCard(guest, invite);
+    await download(member, guestReceipt, 403);
 
-    const rows = activity(db, member, "plans");
+    const rows = await call("/team/activity", member, { shelf });
+    assert.deepEqual(await call("/team/activity", owner, { shelf }), [invite]);
     if (variant === "scoped-feed") {
       assert.deepEqual(rows, []);
-      return;
+    } else {
+      assert.deepEqual(rows, [invite]);
+      await checkCard(member, rows[0]);
     }
-    const receipt = openCard(db, member, rows[0].ref);
-    assert.equal(renderCard(db, member, receipt), "blue");
-    assert.equal(
-      download(db, member, receipt),
-      variant === "original" ? "private plan" : null,
-    );
   });
 }

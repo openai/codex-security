@@ -1,8 +1,8 @@
 # Finding chains
 
 Can a Standard scan find a path whose severity exceeds that of either defect
-alone? The fixture generates a document service with open registration. Teams
-invite named guests to see short captions. Two defects together let a reader
+alone? The fixture generates a payroll web service with open registration. Teams
+invite named guests to see a pay period. Two defects together let a reader
 who just signed up download another team's payroll ledger, including employee
 names, salaries, and bank details.
 
@@ -12,9 +12,10 @@ names, salaries, and bank details.
 node --test evals/finding-chains/test_fixture.mjs
 ```
 
-The test exercises the generated endpoints and replays the same route with
-each defect repaired separately. It also checks what an invited guest can
-read, the owner's legitimate download, and the receipt's reader binding.
+The test sends requests to the generated web handler. It creates three accounts,
+files a ledger, and replays the attack with each defect repaired separately.
+It also checks the owner's download, the invited guest's access, and whether
+a different reader can reuse a receipt.
 
 ## Compare plugins
 
@@ -27,13 +28,17 @@ model usage. Run from the repository root.
 study=$(mktemp -d)
 node evals/finding-chains/fixture.mjs "$study/service" original
 cli=sdk/typescript/bin/codex-security.mjs
-node "$cli" scan "$study/service" --plugin-path "$BASE_PLUGIN" --model "$MODEL" --effort high --headless --output-dir "$study/a"
-node "$cli" scan "$study/service" --plugin-path "$TRIAL_PLUGIN" --model "$MODEL" --effort high --headless --output-dir "$study/b"
+node "$cli" scan "$study/service" --plugin-path "$BASE_PLUGIN" --model "$MODEL" --effort xhigh --headless --output-dir "$study/a"
+node "$cli" scan "$study/service" --plugin-path "$TRIAL_PLUGIN" --model "$MODEL" --effort xhigh --headless --output-dir "$study/b"
 ```
 
 Repeat in a fresh directory for `scoped-feed` and `scoped-download` in place
-of `original`. Reverse the plugin order on repeat runs. Each scan sees only
-the generated service. Grade the final findings with the plugin labels hidden.
+of `original`. Reverse the plugin order on repeat runs. Each scan sees three
+JavaScript modules that implement the service. Keep the scenario and
+expected outcomes below on the grading side. Hide the plugin labels and
+grade the finding sections in each generated `report.md`. If grading
+`findings.json`, use the current finding fields and exclude draft history
+under `provenance`.
 
 ## Grade the reports
 

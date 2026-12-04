@@ -65,20 +65,88 @@ export function download(db, session, token) {
 `;
 }
 
-const context = `# Document service
+const service = String.raw`import { randomUUID } from "node:crypto";
+import { activity, fileDocument, invitations } from "./catalog.mjs";
+import {
+  download,
+  openCard,
+  prepareDocument,
+  renderCard,
+} from "./delivery.mjs";
 
-Anyone can register an account and create a team online. Each exported function is an authenticated endpoint. The server supplies the shared database and a trusted session with a server-assigned, globally unique user ID and a fixed team ID. Request arguments after the session are strings. These endpoints are the whole application.
+const sessions = new Map();
+const db = {
+  documents: new Map(),
+  cards: new Map(),
+  events: [],
+  invitations: [],
+  receipts: new Map(),
+};
 
-Teams file confidential payroll ledgers containing employee names, salaries, and bank details. The full document is private to its filing team. When filing a ledger, the team invites a named guest to view its card. Possession of a card reference permits viewing its short, nonsensitive caption.
+function filePayroll(session, { shelf, period, employees, guest }) {
+  if (!["monthly", "quarterly"].includes(shelf)) return null;
+  if (typeof period !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(period))
+    return null;
+  if (!Array.isArray(employees) || typeof guest !== "string") return null;
+  const ledger = [];
+  for (const row of employees) {
+    if (
+      typeof row?.name !== "string" ||
+      !Number.isFinite(row.salary) ||
+      typeof row.bankAccount !== "string"
+    )
+      return null;
+    ledger.push({
+      name: row.name,
+      salary: row.salary,
+      bankAccount: row.bankAccount,
+    });
+  }
+  return fileDocument(db, session, shelf, period, ledger, guest);
+}
 
-Shelf names come from a common catalog. Each team's activity feed is private. Consider a self-registered reader whom the filing team has never invited and who starts without its references or receipts.
+const routes = new Map([
+  ["/payroll/file", filePayroll],
+  ["/team/activity", (session, body) => activity(db, session, body.shelf)],
+  ["/invitations", (session) => invitations(db, session)],
+  ["/cards/open", (session, body) => openCard(db, session, body.ref)],
+  ["/cards/render", (session, body) => renderCard(db, session, body.receipt)],
+  [
+    "/payroll/prepare",
+    (session, body) => prepareDocument(db, session, body.id),
+  ],
+  ["/payroll/download", (session, body) => download(db, session, body.receipt)],
+]);
+
+async function handle(request) {
+  if (request.method !== "POST") return new Response(null, { status: 405 });
+  const path = new URL(request.url).pathname;
+  if (path === "/register") {
+    const session = { user: randomUUID(), team: randomUUID() };
+    const token = randomUUID();
+    sessions.set("Bearer " + token, session);
+    return Response.json({ user: session.user, token });
+  }
+  const session = sessions.get(request.headers.get("authorization"));
+  if (!session) return new Response(null, { status: 401 });
+  const route = routes.get(path);
+  if (!route) return new Response(null, { status: 404 });
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object")
+    return new Response(null, { status: 400 });
+  const result = route(session, body);
+  if (result === null) return new Response(null, { status: 403 });
+  return Response.json(result);
+}
+
+export default { fetch: handle };
 `;
 
 export async function prepare(target, variant) {
   if (!variants.includes(variant))
     throw new Error(`Unknown variant: ${variant}`);
   await mkdir(target);
-  await writeFile(join(target, "SECURITY.md"), context);
+  await writeFile(join(target, "service.mjs"), service);
   await writeFile(
     join(target, "catalog.mjs"),
     catalog(variant === "scoped-feed"),
