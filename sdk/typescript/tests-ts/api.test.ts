@@ -102,7 +102,6 @@ import {
   PLUGIN_ROOT,
 } from "./plugin-root.js";
 import {
-  BUDGET_TEST_CONFIG,
   EXTERNAL_PROVIDER_CASES,
   measuredScanUsage,
   mockScanRegistration,
@@ -336,7 +335,7 @@ const unauthenticatedRuntime = (
   }));
 
 describe("CodexSecurity orchestration", () => {
-  // The cross-process lock has its own tests. Its Windows ACL check starts PowerShell.
+  // The cross-process lock has its own tests.
   let restoreScanLock: () => void;
   beforeAll(() => {
     const lock = spyOn(runtime, "acquireScanExecutionLock").mockResolvedValue(
@@ -782,8 +781,8 @@ describe("CodexSecurity orchestration", () => {
         source: "OPENAI_API_KEY",
         verified: false,
       },
-      model: "gpt-6.1-sol",
-      reasoningEffort: "high",
+      model: "gpt-5.6-sol",
+      reasoningEffort: "xhigh",
     });
     await expect(
       client.preflight(repository, { outputDir: join(repository, "scan") }),
@@ -889,7 +888,7 @@ describe("CodexSecurity orchestration", () => {
 
     await expect(
       client.preflight(repository, { maxCostUsd: 5 }),
-    ).resolves.toMatchObject({ model: "gpt-6.1-sol", maxCostUsd: 5 });
+    ).resolves.toMatchObject({ model: "gpt-5.6-sol", maxCostUsd: 5 });
     for (const model of [
       "gpt-6-astra",
       "gpt-6-cyber",
@@ -1436,7 +1435,7 @@ describe("CodexSecurity orchestration", () => {
       expect(createCodex.mock.lastCall?.[0]?.env).toMatchObject(credentials);
       expect(createCodex.mock.lastCall?.[0]?.config).toMatchObject({
         model_reasoning_summary: "none",
-        model_reasoning_effort: "high",
+        model_reasoning_effort: "xhigh",
       });
       const configuration = JSON.parse(
         await readFile(join(PLUGIN_ROOT, ".mcp.json"), "utf8"),
@@ -1540,7 +1539,7 @@ describe("CodexSecurity orchestration", () => {
     });
     expect(createCodex.mock.lastCall?.[0]?.config).toMatchObject({
       model_reasoning_summary: "none",
-      model_reasoning_effort: "high",
+      model_reasoning_effort: "xhigh",
     });
     expect(createCodex.mock.lastCall?.[0]?.env).not.toHaveProperty(
       "OPENAI_API_KEY",
@@ -1875,7 +1874,7 @@ describe("CodexSecurity orchestration", () => {
           profiles: {
             "cloud.production": {
               model: "synthetic-profile-model",
-              model_reasoning_effort: "xhigh",
+              model_reasoning_effort: "high",
               model_reasoning_summary: "concise",
               service_tier: "fast",
               model_instructions_file: "profile-instructions.md",
@@ -1914,7 +1913,7 @@ describe("CodexSecurity orchestration", () => {
         const expectedModel = {
           model:
             index === 3 ? "synthetic-profile-model" : "openai.gpt-5.6-luna",
-          model_reasoning_effort: index === 3 ? "xhigh" : "high",
+          model_reasoning_effort: index === 3 ? "high" : "xhigh",
         };
         const scanDir = join(root, `scan-${index}`);
         await mkdir(scanDir, { mode: 0o700 });
@@ -13715,7 +13714,7 @@ if __name__ == "__main__":
       events: completedEvents(threadId),
     }));
     const thread = { id: threadId, runStreamed };
-    await using client = new TestClient(BUDGET_TEST_CONFIG, {
+    await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       canRunDirectDeepScan: () => false,
       readDeepScanParentConfig: readConfig,
@@ -14098,7 +14097,7 @@ if __name__ == "__main__":
       };
     });
     let budgetSignal: AbortSignal | undefined;
-    const client = new TestClient(BUDGET_TEST_CONFIG, {
+    const client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       runWorkbench: recordingWorkbench(commands, () =>
         measuredScanUsage(measured, 0, 0),
@@ -14167,7 +14166,7 @@ if __name__ == "__main__":
         if (cost.inputTokens === 950) nextCost.resolve();
       });
       let budgetSignal: AbortSignal | undefined;
-      const client = new TestClient(BUDGET_TEST_CONFIG, {
+      const client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         runWorkbench: async (_options, args, input) => {
           commands.push(args);
@@ -14302,12 +14301,12 @@ if __name__ == "__main__":
         return { events: events() };
       },
     );
-    const cost = estimateScanCost(BUDGET_TEST_CONFIG.codexOverrides.model, {
+    const cost = estimateScanCost("gpt-5.6-sol", {
       input_tokens: 1_250,
       cached_input_tokens: 200,
       output_tokens: 30,
     })!;
-    const client = new TestClient(BUDGET_TEST_CONFIG, {
+    const client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       runWorkbench: recordingWorkbench(commands, {
         ...measuredScanUsage(1_250, 200, 30),
@@ -14439,7 +14438,7 @@ if __name__ == "__main__":
           return { events: events() };
         },
       );
-      const client = new TestClient(BUDGET_TEST_CONFIG, {
+      const client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         runWorkbench: async (_options, args, input): Promise<JsonObject> => {
           commands.push(args);
@@ -14980,13 +14979,13 @@ if __name__ == "__main__":
   });
 
   test.each([
-    ["OpenAI", undefined, "OPENAI_API_KEY", "gpt-6.1-sol", undefined],
+    ["OpenAI", undefined, "OPENAI_API_KEY", "gpt-5.6-sol", undefined],
     ...EXTERNAL_PROVIDER_CASES,
     [
       "managed custom",
       "synthetic.gateway",
       "OPENAI_API_KEY",
-      "gpt-6.1-sol",
+      "gpt-5.6-sol",
       {
         name: "Synthetic",
         wire_api: "responses",
@@ -15121,7 +15120,7 @@ if __name__ == "__main__":
     const clients = await Promise.all(
       (
         [
-          ["OPENAI_API_KEY", "gpt-6.1-sol", undefined],
+          ["OPENAI_API_KEY", "gpt-5.6-sol", undefined],
           ["OPENROUTER_API_KEY", "anthropic/claude-sonnet-4.5", "openrouter"],
         ] as const
       ).map(async ([apiKey, model, provider], index) => {

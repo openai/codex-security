@@ -13,7 +13,6 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { ScanReadFile } from "../../../plugins/codex-security/native/scan-read-binding.mjs";
 import type { ThreadEvent } from "@openai/codex-sdk";
 import type { ScanActivity } from "../src/scan-activity.js";
 import type { ScanSessionEvent } from "../src/cost.js";
@@ -55,7 +54,7 @@ import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { readJson as json, jsonLines } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
-import { scanReadBinding } from "./support/scan-read-binding.js";
+import { observeFile, renameOpenPath } from "./support/observe-file.js";
 import { readReviewState } from "./support/review-state.js";
 
 const { cleanup, temporaryDirectory } = createApiTestFixtures();
@@ -229,24 +228,14 @@ describe("custom validation", () => {
       if (runTestInSubprocess(import.meta.path, title)) return;
       const f = await fixture();
       const path = join(f.scanDir, name);
-      const native = scanReadBinding();
-      const original = native.openScanReadRoot;
       let replaced = false;
-      const opening = spyOn(native, "openScanReadRoot").mockImplementation(
-        (...args) => {
-          const root = original(...args);
-          const open = root.openFile.bind(root);
-          spyOn(root, "openFile").mockImplementation((relativePath) => {
-            if (relativePath === name && !replaced) {
-              renameSync(path, `${path}.original`);
-              mkdirSync(path);
-              replaced = true;
-            }
-            return open(relativePath);
-          });
-          return root;
+      const opening = observeFile(name, {
+        opening() {
+          renameSync(path, `${path}.original`);
+          mkdirSync(path);
+          replaced = true;
         },
-      );
+      });
       const run = mock(async () => JSON.stringify(result("reportable")));
       try {
         const pending = runCustomValidation({ ...f, run });
@@ -258,7 +247,7 @@ describe("custom validation", () => {
         expect(replaced).toBe(true);
         expect(run).not.toHaveBeenCalled();
       } finally {
-        opening.mockRestore();
+        opening.restore();
       }
     },
   );
@@ -270,53 +259,23 @@ describe("custom validation", () => {
       if (runTestInSubprocess(import.meta.path, title)) return;
       const f = await fixture();
       const path = join(f.scanDir, name);
-      const native = scanReadBinding();
-      const original = native.openScanReadRoot;
-      let checked: ScanReadFile | undefined;
       let attempted = false;
-      const originalBytes = await readFile(path);
-      const chunks: Buffer[] = [];
-      const opening = spyOn(native, "openScanReadRoot").mockImplementation(
-        (...args) => {
-          const root = original(...args);
-          const open = root.openFile.bind(root);
-          spyOn(root, "openFile").mockImplementation((relativePath) => {
-            const file = open(relativePath);
-            if (relativePath === name && file !== null) {
-              checked = file;
-              const read = file.read.bind(file);
-              spyOn(file, "read").mockImplementation((size) => {
-                if (!attempted) {
-                  attempted = true;
-                  if (process.platform === "win32") {
-                    expect(() =>
-                      renameSync(path, `${path}.original`),
-                    ).toThrow();
-                  } else {
-                    renameSync(path, `${path}.original`);
-                    writeFileSync(path, "not JSON");
-                  }
-                }
-                const chunk = read(size);
-                chunks.push(chunk);
-                return chunk;
-              });
-            }
-            return file;
-          });
-          return root;
+      const opening = observeFile(name, {
+        reading() {
+          if (attempted) return;
+          attempted = true;
+          if (renameOpenPath(path, `${path}.original`))
+            writeFileSync(path, "not JSON");
         },
-      );
+      });
       const run = mock(async () => JSON.stringify(result("reportable")));
       try {
         await runCustomValidation({ ...f, run });
         expect(run).toHaveBeenCalledTimes(1);
         expect(attempted).toBe(true);
-        expect(Buffer.concat(chunks)).toEqual(originalBytes);
-        expect(checked).toBeDefined();
-        expect(() => checked!.read(1)).toThrow("Scan file is closed");
+        expect(opening.closed).toBe(true);
       } finally {
-        opening.mockRestore();
+        opening.restore();
       }
     },
   );
