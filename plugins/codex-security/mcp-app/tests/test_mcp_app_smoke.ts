@@ -3223,6 +3223,11 @@ with sqlite3.connect(sys.argv[1]) as connection:
   });
   assert.deepEqual(missingFinding.structuredContent.findings, []);
   assert.equal(missingFinding.structuredContent.nextOffset, null);
+  const invalidDigest = await testServer.callTool(22153, {
+    name: "list_codex_security_global_findings",
+    arguments: { findingIdSha256: "A".repeat(64) },
+  });
+  assertToolError(invalidDigest, /findingIdSha256/);
   const filteredGlobalFindings = await testServer.callSuccessfulTool(94002, {
     name: "list_codex_security_global_findings",
     arguments: {

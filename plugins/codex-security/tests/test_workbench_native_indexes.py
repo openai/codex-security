@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -454,6 +455,16 @@ def test_sealed_legacy_recurrence_match_keeps_linked_scope_status(
     assert any(later_finding["findingId"] in row["matchedFindingIds"] for row in open_rows) == (
         expected == "open"
     )
+    if saved_current_match and not legacy_first:
+        current_id = scoped_b["findingId"]
+        (historical_id,) = set(scoped_b["matchedFindingIds"]) - {current_id}
+        scoped_list = ("list-global-findings", "--repository", str(linked), "--finding-id-sha256")
+        match = run_workbench(state, *scoped_list, hashlib.sha256(current_id.encode()).hexdigest())
+        assert match["findings"] == [scoped_b]
+        stale = run_workbench(
+            state, *scoped_list, hashlib.sha256(historical_id.encode()).hexdigest()
+        )
+        assert stale["findings"] == []
 
 
 @pytest.mark.parametrize("saved_legacy_alias", [False, True])

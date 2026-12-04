@@ -49,7 +49,7 @@ def list_global_findings(
             connection,
             identities=identities,
             scan_scope=scan_scope,
-            finding_id_sha256=getattr(args, "finding_id_sha256", None),
+            finding_id_sha256=args.finding_id_sha256,
         )
         if (args.severity is None or row["severity"] == args.severity)
         and (args.status is None or row["status"] == args.status)
@@ -262,10 +262,12 @@ def _indexed_findings(
             occurrences,
             key=lambda row: (timestamp_key(row["created_at"]), row["occurrence_id"]),
         )
-        if finding_id_sha256 is not None:
-            digest = hashlib.sha256(latest["finding_id"].encode()).hexdigest()
-            if digest != finding_id_sha256:
-                continue
+        finding_id = latest["finding_id"]
+        if (
+            finding_id_sha256 is not None
+            and hashlib.sha256(finding_id.encode("utf-8")).hexdigest() != finding_id_sha256
+        ):
+            continue
         decision = max(
             (row for row in occurrences if row["decision_status"] is not None),
             key=lambda row: (timestamp_key(row["decision_updated_at"]), row["occurrence_id"]),
