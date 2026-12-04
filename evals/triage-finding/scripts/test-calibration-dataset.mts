@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { binaryLabelVerdicts } from "../assertions/triage-io.mts";
 
 const datasetPath = path.join(
   import.meta.dirname,
@@ -21,11 +22,10 @@ assert.ok(
     typeof dataset.shared_evidence_sets === "object",
 );
 assert.ok(Array.isArray(dataset.cases));
+assert.ok(dataset.cases.length > 0, "dataset needs at least one OSS pair");
 
 const caseIds = new Set();
 const evidenceSetIds = new Set(Object.keys(dataset.shared_evidence_sets));
-let confirmedCount = 0;
-let notActionableCount = 0;
 
 for (const testCase of dataset.cases) {
   assert.ok(testCase.case_id, "case_id is required");
@@ -35,10 +35,6 @@ for (const testCase of dataset.cases) {
   );
   caseIds.add(testCase.case_id);
 
-  assert.ok(
-    testCase.case_family,
-    `${testCase.case_id}: case_family is required`,
-  );
   assert.equal(
     testCase.case_family,
     "oss-vuln-fix-pair",
@@ -61,23 +57,12 @@ for (const testCase of dataset.cases) {
     Array.isArray(testCase.variants),
     `${testCase.case_id}: variants must be an array`,
   );
-  assert.ok(
-    testCase.variants.length > 0,
-    `${testCase.case_id}: must have at least one variant`,
-  );
-
-  const labels = testCase.variants
-    .map(
-      (variant: import("../types.ts").CalibrationVariant) =>
-        variant.expected_binary_label,
-    )
-    .sort();
-  assert.deepEqual(
-    labels,
-    ["negative", "positive"],
+  assert.equal(
+    testCase.variants.length,
+    binaryLabelVerdicts.size,
     `${testCase.case_id}: OSS pairs need positive and negative variants`,
   );
-
+  const verdicts = new Map();
   const variantIds = new Set();
   for (const variant of testCase.variants) {
     assert.ok(
@@ -99,29 +84,13 @@ for (const testCase of dataset.cases) {
         `${testCase.case_id}/${variant.variant_id}: unknown required_evidence_set_id ${evidenceSetId}`,
       );
     }
-    assert.ok(
-      ["confirmed", "not_actionable", "needs_review"].includes(
-        variant.expected_verdict,
-      ),
-      `${testCase.case_id}/${variant.variant_id}: invalid expected_verdict`,
-    );
-
-    if (variant.expected_verdict === "confirmed") {
-      confirmedCount += 1;
-      assert.equal(
-        variant.expected_binary_label,
-        "positive",
-        `${testCase.case_id}/${variant.variant_id}: confirmed variants must be positive`,
-      );
-    } else if (variant.expected_verdict === "not_actionable") {
-      notActionableCount += 1;
-      assert.equal(
-        variant.expected_binary_label,
-        "negative",
-        `${testCase.case_id}/${variant.variant_id}: not_actionable variants must be negative`,
-      );
-    }
+    verdicts.set(variant.expected_binary_label, variant.expected_verdict);
   }
+  assert.deepEqual(
+    verdicts,
+    binaryLabelVerdicts,
+    `${testCase.case_id}: incorrect OSS label and verdict pairing`,
+  );
 }
 
 assert.equal(
@@ -131,15 +100,10 @@ assert.equal(
 );
 assert.equal(
   dataset.variant_count,
-  dataset.cases.length * 2,
+  dataset.cases.length * binaryLabelVerdicts.size,
   "variant_count does not match variants.length sum",
-);
-assert.ok(confirmedCount > 0, "dataset needs at least one confirmed variant");
-assert.ok(
-  notActionableCount > 0,
-  "dataset needs at least one not_actionable variant",
 );
 
 console.log(
-  `calibration dataset ok: ${dataset.cases.length} cases, ${dataset.variant_count} variants, ${confirmedCount} confirmed, ${notActionableCount} not_actionable`,
+  `calibration dataset ok: ${dataset.cases.length} cases, ${dataset.variant_count} variants, ${dataset.cases.length} confirmed, ${dataset.cases.length} not_actionable`,
 );

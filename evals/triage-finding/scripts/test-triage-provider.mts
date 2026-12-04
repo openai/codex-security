@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import path from "node:path";
 import test, { after, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import type { ApiProvider } from "promptfoo";
 import { parse } from "yaml";
 import { CODEX_EXECUTABLE_VERSION } from "../../../sdk/typescript/dist/version.js";
 import { beforeAll } from "./triage-provider.mts";
@@ -38,6 +39,19 @@ function temporaryRoot(t: TestContext, prefix: string) {
   return root;
 }
 
+function setEnvironment(t: TestContext, environment: Record<string, string>) {
+  const original = Object.keys(environment).map(
+    (key) => [key, process.env[key]] as const,
+  );
+  t.after(() => {
+    for (const [key, value] of original) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, environment);
+}
+
 function writeFakeCodex(
   filename: string,
   script: string,
@@ -50,13 +64,74 @@ if (process.argv.includes('--version')) {
   console.log('codex-cli-exec ${version}');
   process.exit(0);
 }
+const fs = require('node:fs');
+const path = require('node:path');
+const cwd = process.argv[process.argv.indexOf('--cd') + 1];
+const values = name => process.argv.flatMap((arg, index) => arg === name ? [process.argv[index + 1]] : []);
+const directories = values('--add-dir');
+const overrides = values('--config');
+
+function respond(thread_id, {
+  text = 'ok',
+  failureFile,
+  failureMessage = 'synthetic retryable failure',
+  cached_input_tokens
+} = {}) {
+  const emit = event => console.log(JSON.stringify(event));
+  emit({ type: 'thread.started', thread_id });
+  if (failureFile && fs.existsSync(failureFile)) {
+    emit({ type: 'turn.failed', error: { message: failureMessage } });
+  } else {
+    emit({ type: 'item.completed', item: { id: 'message', type: 'agent_message', text } });
+    emit({ type: 'turn.completed', usage: { input_tokens: 1, cached_input_tokens, output_tokens: 1 } });
+  }
+}
 ${script}`,
     { mode: 0o755 },
   );
 }
 
+function launcherDirectories(
+  codex: string,
+  node?: string,
+  resolvedNode = node,
+) {
+  return [
+    path.dirname(resolvedNode ?? fs.realpathSync(process.execPath)),
+    path.dirname(node ?? process.execPath),
+    path.dirname(codex),
+  ];
+}
+
+async function launch(
+  provider: ApiProvider,
+  ...args: Parameters<ApiProvider["callApi"]>
+) {
+  const result = await provider.callApi(...args);
+  assert.equal(result.error, undefined);
+  return JSON.parse(String(result.output));
+}
+
+function promptContext(
+  vars: Record<string, string>,
+  config?: Record<string, unknown>,
+) {
+  return {
+    vars,
+    prompt: { raw: "synthetic", label: "synthetic", ...(config && { config }) },
+  };
+}
+
 function evalArgs(...args: string[]) {
   return ["eval", ...args, "--no-cache", "--no-share", "--no-progress-bar"];
+}
+
+function readCaptures(capture: string) {
+  return fs
+    .readFileSync(capture, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
 }
 
 function openDatabase(environment: { PROMPTFOO_CONFIG_DIR: string }) {
@@ -223,18 +298,13 @@ test(
   { skip: process.platform === "win32" },
   async (t) => {
     const root = temporaryRoot(t, "triage-auth-");
-    const priorRuntime = process.env.TRIAGE_RUNTIME_ROOT;
-    process.env.TRIAGE_RUNTIME_ROOT = root;
-    t.after(() => {
-      if (priorRuntime === undefined) delete process.env.TRIAGE_RUNTIME_ROOT;
-      else process.env.TRIAGE_RUNTIME_ROOT = priorRuntime;
-    });
+    setEnvironment(t, { TRIAGE_RUNTIME_ROOT: root });
     const fakeCodex = path.join(root, "codex");
     writeFakeCodex(
       fakeCodex,
-      `console.log(JSON.stringify({type:'thread.started',thread_id:'synthetic-auth'}));
-console.log(JSON.stringify({type:'item.completed',item:{id:'message',type:'agent_message',text:JSON.stringify({apiKey:process.env.CODEX_API_KEY,cwd:process.argv[process.argv.indexOf('--cd')+1],directories:process.argv.flatMap((arg,index)=>arg==='--add-dir'?[process.argv[index+1]]:[])})}}));
-console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));
+      `respond('synthetic-auth', {
+  text: JSON.stringify({ apiKey: process.env.CODEX_API_KEY, cwd, directories })
+});
 `,
     );
     await import("./initialize-provider.mts");
@@ -294,30 +364,18 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_t
       const native = await load();
       const adapted = await load(true);
       try {
-        const preloaded = await adapted.callApi("synthetic");
+        const preloaded = await launch(adapted, "synthetic");
         const context = { suite: { providers: [adapted] } };
         beforeAll(context);
         beforeAll(context);
-        const original = await native.callApi("synthetic");
-        const result = await adapted.callApi("synthetic");
-        assert.equal(preloaded.error, undefined);
-        assert.deepEqual(
-          JSON.parse(String(preloaded.output)),
-          JSON.parse(String(result.output)),
-        );
-        assert.equal(original.error, undefined);
-        assert.equal(result.error, undefined);
-        const originalOutput = JSON.parse(String(original.output));
-        const output = JSON.parse(String(result.output));
+        const originalOutput = await launch(native, "synthetic");
+        const output = await launch(adapted, "synthetic");
+        assert.deepEqual(preloaded, output);
         assert.equal(originalOutput.apiKey, entry.expected);
         assert.equal(output.apiKey, originalOutput.apiKey);
         assert.equal(output.cwd, root);
         assert.equal(adapted.id(), native.id());
-        assert.deepEqual(output.directories, [
-          path.dirname(fs.realpathSync(process.execPath)),
-          path.dirname(process.execPath),
-          path.dirname(fakeCodex),
-        ]);
+        assert.deepEqual(output.directories, launcherDirectories(fakeCodex));
       } finally {
         await native.cleanup?.();
         await adapted.cleanup?.();
@@ -335,15 +393,10 @@ test(
     const fakeCodex = path.join(root, "custom-codex");
     writeFakeCodex(
       fakeCodex,
-      `const fs = require('node:fs');
-const path = require('node:path');
-const cwd = process.argv[process.argv.indexOf('--cd') + 1];
-fs.readFileSync(path.join(cwd, 'plugins/codex-security/skills/triage-finding/SKILL.md'));
+      `fs.readFileSync(path.join(cwd, 'plugins/codex-security/skills/triage-finding/SKILL.md'));
 ${probeFixturePolicy}
-fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({cwd,policy,node:process.env.CODEX_MCP_NODE_PATH,directories:process.argv.flatMap((arg,index)=>arg==='--add-dir'?[process.argv[index+1]]:[])}));
-console.log(JSON.stringify({type:'thread.started',thread_id:'synthetic-cli-provider'}));
-console.log(JSON.stringify({type:'item.completed',item:{id:'message',type:'agent_message',text:'ok'}}));
-console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));
+fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({cwd,policy,node:process.env.CODEX_MCP_NODE_PATH,directories}));
+respond('synthetic-cli-provider');
 `,
     );
     const provider = {
@@ -375,11 +428,7 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_t
     assert.match(row.policy, /Synthetic policy/);
     assert.equal(fs.existsSync(row.cwd), false);
     assert.equal(row.node, process.execPath);
-    assert.deepEqual(row.directories, [
-      path.dirname(fs.realpathSync(process.execPath)),
-      path.dirname(process.execPath),
-      path.dirname(fakeCodex),
-    ]);
+    assert.deepEqual(row.directories, launcherDirectories(fakeCodex));
   },
 );
 
@@ -404,26 +453,18 @@ function captureProvider(t: TestContext, mode: "launcher" | "replay") {
   const fail = path.join(root, "fail");
   writeFakeCodex(
     fakeCodex,
-    `const fs = require('node:fs');
-const path = require('node:path');
-const cwd = process.argv[process.argv.indexOf('--cd') + 1];
-fs.readFileSync(path.join(cwd, 'plugins/codex-security/skills/triage-finding/SKILL.md'));
+    `fs.readFileSync(path.join(cwd, 'plugins/codex-security/skills/triage-finding/SKILL.md'));
 // Each replay has a fresh cwd. One concurrent caller claims its helper probe.
 let capturedPolicy = '';
 if (${mode === "launcher"} || (!fs.existsSync(${JSON.stringify(fail)}) && fs.mkdirSync(path.join(cwd, '.policy-probe'), {recursive: true}))) {
   ${probeFixturePolicy}
   capturedPolicy = policy;
 }
-const directories = process.argv.flatMap((arg, index) => arg === '--add-dir' ? [process.argv[index + 1]] : []);
-const overrides = process.argv.flatMap((arg, index) => arg === '--config' ? [process.argv[index + 1]] : []);
 fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({cwd,policy:capturedPolicy,directories,overrides,nodePath:process.env.CODEX_MCP_NODE_PATH,nodeTarget:fs.realpathSync.native(process.env.CODEX_MCP_NODE_PATH), proxies: Object.fromEntries(${JSON.stringify(Object.keys(proxies))}.map(key => [key,process.env[key]]))}) + '\\n');
-console.log(JSON.stringify({type:'thread.started', thread_id:'synthetic-thread'}));
-if (fs.existsSync(${JSON.stringify(fail)})) {
- console.log(JSON.stringify({type:'turn.failed',error:{message:'synthetic retryable failure'}}));
-} else {
- console.log(JSON.stringify({type:'item.completed', item:{id:'message',type:'agent_message',text:'ok'}}));
- console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,cached_input_tokens:0,output_tokens:1}}));
-}
+respond('synthetic-thread', {
+  failureFile: ${JSON.stringify(fail)},
+  cached_input_tokens: 0
+});
 `,
   );
   const ambientNode = providerNode("ambient-node", "bin", "node");
@@ -434,12 +475,7 @@ if (fs.existsSync(${JSON.stringify(fail)})) {
     ...proxies,
     CODEX_MCP_NODE_PATH: ambientNode,
   };
-  const readRows = (): Capture[] =>
-    fs
-      .readFileSync(capture, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Capture);
+  const readRows = (): Capture[] => readCaptures(capture);
   return {
     root,
     fakeCodex,
@@ -557,9 +593,7 @@ case "$0" in */node-alias) exec '${process.execPath.replaceAll("'", "'\\''")}' "
         ...([customNode, selectedNode, nodeDispatcher].includes(row.nodeTarget)
           ? [path.join(root, "case")]
           : []),
-        path.dirname(row.nodeTarget),
-        path.dirname(row.nodePath),
-        path.dirname(fakeCodex),
+        ...launcherDirectories(fakeCodex, row.nodePath, row.nodeTarget),
       ]);
     }
     assert.equal(rows.filter((row) => row.nodeTarget === customNode).length, 4);
@@ -673,9 +707,7 @@ test(
       assert.equal(fs.existsSync(row.cwd), false);
       assert.deepEqual(row.directories, [
         path.dirname(row.nodePath),
-        path.dirname(row.nodePath),
-        path.dirname(row.nodePath),
-        path.dirname(fakeCodex),
+        ...launcherDirectories(fakeCodex, row.nodePath),
       ]);
     }
   },
@@ -700,10 +732,14 @@ test(
     const fakeCodex = path.join(root, "codex");
     writeFakeCodex(
       fakeCodex,
-      `const details = {executable:process.env.CODEX_TEST_EXECUTABLE || require('node:fs').realpathSync(process.argv[1]), path:process.env.PATH, node:process.env.CODEX_MCP_NODE_PATH, marker:process.env.EXTRA_MARKER, directories:process.argv.flatMap((arg,index)=>arg==='--add-dir'?[process.argv[index+1]]:[])};
-console.log(JSON.stringify({type:'thread.started',thread_id:'synthetic-thread'}));
-console.log(JSON.stringify({type:'item.completed',item:{id:'message',type:'agent_message',text:JSON.stringify(details)}}));
-console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,cached_input_tokens:0,output_tokens:1}}));
+      `const details = {
+  executable: process.env.CODEX_TEST_EXECUTABLE || fs.realpathSync(process.argv[1]),
+  path: process.env.PATH,
+  node: process.env.CODEX_MCP_NODE_PATH,
+  marker: process.env.EXTRA_MARKER,
+  directories
+};
+respond('synthetic-thread', { text: JSON.stringify(details), cached_input_tokens: 0 });
 `,
     );
     const environment = {
@@ -713,23 +749,14 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,cached_i
       NODE_BASENAME: "node",
       CODEX_MCP_NODE_PATH: "",
     };
-    const original = new Map(
-      Object.keys(environment).map((key) => [key, process.env[key]]),
-    );
-    t.after(() => {
-      for (const [key, value] of original) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    });
-    Object.assign(process.env, environment);
+    setEnvironment(t, environment);
     const { loadApiProvider } = await import("promptfoo");
-    const load = (
+    function load(
       template: string | undefined,
       command = fakeCodex,
       cliEnvironment: Record<string, string> = {},
-    ) =>
-      loadApiProvider("openai:codex-sdk:gpt-5.5", {
+    ) {
+      return loadApiProvider("openai:codex-sdk:gpt-5.5", {
         basePath: root,
         options: {
           config: {
@@ -747,65 +774,70 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,cached_i
             },
           },
         },
-      }).then((provider) => {
-        beforeAll({ suite: { providers: [provider] } });
-        return provider;
       });
+    }
+    async function withProvider<T>(
+      loading: Promise<ApiProvider>,
+      check: (provider: ApiProvider) => Promise<T>,
+    ) {
+      const provider = await loading;
+      try {
+        beforeAll({ suite: { providers: [provider] } });
+        return await check(provider);
+      } finally {
+        await provider.cleanup?.();
+      }
+    }
+    function launchOnce(
+      loading: Promise<ApiProvider>,
+      ...context: [ReturnType<typeof promptContext>?]
+    ) {
+      return withProvider(loading, (provider) =>
+        launch(provider, "synthetic", ...context),
+      );
+    }
     for (const template of [
       "{{custom_node}}",
       '{{custom_node | replace("second", "second")}}',
       "{{custom_node_json | load}}",
       nodes[0],
     ]) {
-      const provider = await load(template);
-      const overrides = template === nodes[0];
-      const invoke = async (node: string) => {
-        const context = {
-          vars: {
-            custom_node: node,
-            custom_node_json: JSON.stringify(node),
-            marker: node,
-          },
-          prompt: { raw: "synthetic", label: "synthetic" },
-          ...(overrides
-            ? {
-                prompt: {
-                  raw: "synthetic",
-                  label: "synthetic",
-                  config: {
-                    cli_env: {
-                      CODEX_MCP_NODE_PATH: "{{custom_node}}",
-                      EXTRA_MARKER: "{{marker}}",
-                    },
-                    additional_directories: [extra],
+      await withProvider(load(template), async (provider) => {
+        const overrides = template === nodes[0];
+        const invoke = async (node: string) => {
+          const context = promptContext(
+            {
+              custom_node: node,
+              custom_node_json: JSON.stringify(node),
+              marker: node,
+            },
+            overrides
+              ? {
+                  cli_env: {
+                    CODEX_MCP_NODE_PATH: "{{custom_node}}",
+                    EXTRA_MARKER: "{{marker}}",
                   },
-                },
-              }
-            : {}),
+                  additional_directories: [extra],
+                }
+              : undefined,
+          );
+          const saved = structuredClone(context);
+          const captured = await launch(
+            provider,
+            "Return synthetic launch details",
+            context,
+          );
+          assert.equal(captured.node, node);
+          assert.deepEqual(captured.directories, [
+            ...(overrides ? [extra] : []),
+            ...launcherDirectories(fakeCodex, node),
+          ]);
+          if (overrides) assert.equal(captured.marker, node);
+          assert.deepEqual(context, saved);
         };
-        const saved = structuredClone(context);
-        const result = await provider.callApi(
-          "Return synthetic launch details",
-          context as Parameters<typeof provider.callApi>[1],
-        );
-        assert.equal(result.error, undefined);
-        const captured = JSON.parse(String(result.output));
-        assert.equal(captured.node, node);
-        assert.deepEqual(captured.directories, [
-          ...(overrides ? [extra] : []),
-          path.dirname(node),
-          path.dirname(node),
-          path.dirname(fakeCodex),
-        ]);
-        if (overrides) assert.equal(captured.marker, node);
-        assert.deepEqual(context, saved);
-      };
-      try {
         for (const node of nodes.slice(0, 2)) await invoke(node);
         await Promise.all(nodes.slice(0, 2).map(invoke));
-      } finally {
-        await provider.cleanup?.();
-      }
+      });
     }
     for (const sibling of [false, true]) {
       const nodeRoot = path.join(
@@ -830,24 +862,14 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,cached_i
         ],
         [path.join(nodeRoot, "missing"), nodes[0], path.dirname(nodes[0])],
       ] as const) {
-        const provider = await load(command, fakeCodex, { PATH: searchPath! });
-        try {
-          const result = await provider.callApi("synthetic");
-          assert.equal(result.error, undefined);
-          const captured = JSON.parse(String(result.output));
-          assert.equal(
-            fs.realpathSync.native(captured.node),
-            expected,
-            command,
-          );
-          assert.deepEqual(captured.directories, [
-            path.dirname(expected),
-            path.dirname(captured.node),
-            path.dirname(fakeCodex),
-          ]);
-        } finally {
-          await provider.cleanup?.();
-        }
+        const captured = await launchOnce(
+          load(command, fakeCodex, { PATH: searchPath! }),
+        );
+        assert.equal(fs.realpathSync.native(captured.node), expected, command);
+        assert.deepEqual(
+          captured.directories,
+          launcherDirectories(fakeCodex, captured.node, expected),
+        );
       }
     }
     const alias = path.join(root, "codex-alias");
@@ -887,58 +909,46 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,cached_i
       ["test", builtinCodex, relativePath],
       ["test", builtinCodex, `${path.delimiter}${relativePath}`],
     ] as const) {
-      const provider = await load(nodes[0], command, { PATH: searchPath });
-      try {
-        const result = await provider.callApi("synthetic");
-        assert.equal(result.error, undefined);
-        const captured = JSON.parse(String(result.output));
-        assert.equal(captured.executable, executable);
-        assert.equal(captured.path, searchPath);
-        assert.deepEqual(captured.directories, [
-          path.dirname(nodes[0]),
-          path.dirname(nodes[0]),
-          path.dirname(executable),
-        ]);
-      } finally {
-        await provider.cleanup?.();
-      }
+      const captured = await launchOnce(
+        load(nodes[0], command, { PATH: searchPath }),
+      );
+      assert.equal(captured.executable, executable);
+      assert.equal(captured.path, searchPath);
+      assert.deepEqual(
+        captured.directories,
+        launcherDirectories(executable, nodes[0]),
+      );
     }
     const otherCodex = path.join(root, "other", "codex");
     fs.mkdirSync(path.dirname(otherCodex));
     fs.copyFileSync(fakeCodex, otherCodex);
-    const selectedCodex = await load(nodes[0], "{{selected_codex}}");
-    try {
-      await Promise.all(
-        [fakeCodex, otherCodex, fakeCodex].map(async (command) => {
-          const context = {
-            vars: { selected_codex: command },
-            prompt: { raw: "synthetic", label: "synthetic" },
-          };
-          const result = await selectedCodex.callApi("synthetic", context);
-          assert.equal(result.error, undefined);
-          const captured = JSON.parse(String(result.output));
-          assert.equal(captured.executable, command);
-          assert.deepEqual(captured.directories, [
-            path.dirname(nodes[0]),
-            path.dirname(nodes[0]),
-            path.dirname(command),
-          ]);
-          assert.deepEqual(context, {
-            vars: { selected_codex: command },
-            prompt: { raw: "synthetic", label: "synthetic" },
-          });
-        }),
-      );
-      const mismatchedCodex = path.join(root, "mismatched-codex");
-      writeFakeCodex(mismatchedCodex, "", "0.0.0");
-      const mismatch = await selectedCodex.callApi("synthetic", {
-        vars: { selected_codex: mismatchedCodex },
-        prompt: { raw: "synthetic", label: "synthetic" },
-      });
-      assert.match(mismatch.error ?? "", /reports 0\.0\.0/);
-    } finally {
-      await selectedCodex.cleanup?.();
-    }
+    await withProvider(
+      load(nodes[0], "{{selected_codex}}"),
+      async (provider) => {
+        await Promise.all(
+          [fakeCodex, otherCodex, fakeCodex].map(async (command) => {
+            const context = promptContext({ selected_codex: command });
+            const captured = await launch(provider, "synthetic", context);
+            assert.equal(captured.executable, command);
+            assert.deepEqual(
+              captured.directories,
+              launcherDirectories(command, nodes[0]),
+            );
+            assert.deepEqual(
+              context,
+              promptContext({ selected_codex: command }),
+            );
+          }),
+        );
+        const mismatchedCodex = path.join(root, "mismatched-codex");
+        writeFakeCodex(mismatchedCodex, "", "0.0.0");
+        const mismatch = await provider.callApi(
+          "synthetic",
+          promptContext({ selected_codex: mismatchedCodex }),
+        );
+        assert.match(mismatch.error ?? "", /reports 0\.0\.0/);
+      },
+    );
     const packages = ["first", "second", "vendored"].map((name) => {
       const modules = path.join(root, name, "node_modules", "@openai");
       const packageRoot = path.join(modules, "codex");
@@ -978,44 +988,35 @@ process.exit(child.status ?? 1);
         configured: name === "vendored" ? [path.dirname(native), tools] : [],
       };
     });
-    const packaged = await load(nodes[0], "{{selected_codex}}");
-    try {
-      await Promise.all(
-        packages.map(async ({ launcher, native, tools, configured }) => {
-          const result = await packaged.callApi("synthetic", {
-            vars: { selected_codex: launcher },
-            prompt: {
-              raw: "synthetic",
-              label: "synthetic",
-              config: { additional_directories: configured },
-            },
-          });
-          assert.equal(result.error, undefined);
-          const captured = JSON.parse(String(result.output));
-          assert.equal(captured.executable, native);
-          assert.equal(captured.path, process.env.PATH);
-          assert.deepEqual(captured.directories, [
-            ...configured,
-            path.dirname(nodes[0]),
-            path.dirname(nodes[0]),
-            path.dirname(launcher),
-            ...(configured.length ? [] : [path.dirname(native), tools]),
-          ]);
-        }),
-      );
-    } finally {
-      await packaged.cleanup?.();
-    }
-    const mixed = await load("{{prefix}}/{{env.NODE_BASENAME}}");
-    try {
-      const result = await mixed.callApi("synthetic", {
-        vars: { prefix: path.dirname(nodes[1]) },
-        prompt: { raw: "synthetic", label: "synthetic" },
-      });
-      assert.equal(JSON.parse(String(result.output)).node, nodes[1]);
-    } finally {
-      await mixed.cleanup?.();
-    }
+    await withProvider(
+      load(nodes[0], "{{selected_codex}}"),
+      async (provider) => {
+        await Promise.all(
+          packages.map(async ({ launcher, native, tools, configured }) => {
+            const captured = await launch(
+              provider,
+              "synthetic",
+              promptContext(
+                { selected_codex: launcher },
+                { additional_directories: configured },
+              ),
+            );
+            assert.equal(captured.executable, native);
+            assert.equal(captured.path, process.env.PATH);
+            assert.deepEqual(captured.directories, [
+              ...configured,
+              ...launcherDirectories(launcher, nodes[0]),
+              ...(configured.length ? [] : [path.dirname(native), tools]),
+            ]);
+          }),
+        );
+      },
+    );
+    const mixed = await launchOnce(
+      load("{{prefix}}/{{env.NODE_BASENAME}}"),
+      promptContext({ prefix: path.dirname(nodes[1]) }),
+    );
+    assert.equal(mixed.node, nodes[1]);
     for (const [ambient, template, value, expected] of [
       [undefined, undefined, "", process.execPath],
       ["", undefined, "", process.execPath],
@@ -1027,45 +1028,26 @@ process.exit(child.status ?? 1);
     ] as const) {
       if (ambient === undefined) delete process.env.CODEX_MCP_NODE_PATH;
       else process.env.CODEX_MCP_NODE_PATH = ambient;
-      const provider = await load(template);
-      try {
-        const result = await provider.callApi("synthetic", {
-          vars: { custom_node: value },
-          prompt: { raw: "synthetic", label: "synthetic" },
-        });
-        assert.equal(result.error, undefined);
-        const captured = JSON.parse(String(result.output));
-        const selected = fs.realpathSync(expected!);
-        assert.equal(captured.node, selected);
-        assert.deepEqual(captured.directories, [
-          path.dirname(selected),
-          path.dirname(captured.node),
-          path.dirname(fakeCodex),
-        ]);
-      } finally {
-        await provider.cleanup?.();
-      }
+      const captured = await launchOnce(
+        load(template),
+        promptContext({ custom_node: value }),
+      );
+      const selected = fs.realpathSync(expected!);
+      assert.equal(captured.node, selected);
+      assert.deepEqual(
+        captured.directories,
+        launcherDirectories(fakeCodex, captured.node, selected),
+      );
     }
-    const withoutContext = await load(nodes[0]);
-    try {
-      const result = await withoutContext.callApi("synthetic");
-      const captured = JSON.parse(String(result.output));
-      assert.equal(captured.node, nodes[0]);
-      assert.equal(captured.marker, "{{marker}}");
-    } finally {
-      await withoutContext.cleanup?.();
-    }
+    const captured = await launchOnce(load(nodes[0]));
+    assert.equal(captured.node, nodes[0]);
+    assert.equal(captured.marker, "{{marker}}");
     process.env.PROMPTFOO_DISABLE_TEMPLATING = "true";
-    const disabled = await load(nodes[2]!);
-    try {
-      const result = await disabled.callApi("synthetic", {
-        vars: { custom_node: "other" },
-        prompt: { raw: "synthetic", label: "synthetic" },
-      });
-      assert.equal(JSON.parse(String(result.output)).node, nodes[2]);
-    } finally {
-      await disabled.cleanup?.();
-    }
+    const disabled = await launchOnce(
+      load(nodes[2]!),
+      promptContext({ custom_node: "other" }),
+    );
+    assert.equal(disabled.node, nodes[2]);
   },
 );
 
@@ -1115,21 +1097,15 @@ test(
     const fakeCodex = path.join(root, "codex");
     writeFakeCodex(
       fakeCodex,
-      `const fs = require('node:fs');
-const path = require('node:path');
-const cwd = process.argv[process.argv.indexOf('--cd') + 1];
-const prompt = fs.readFileSync(0, 'utf8');
+      `const prompt = fs.readFileSync(0, 'utf8');
 const target = prompt.match(/^TARGET=(.+)$/m)[1];
 const skill = fs.readFileSync(path.join(cwd, 'skills/triage-finding/SKILL.md'), 'utf8');
 fs.readFileSync(path.join(target, 'src/server.js'), 'utf8');
-fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({cwd,target,skillLoaded:skill.length>0,nodePath:process.env.CODEX_MCP_NODE_PATH,directories:process.argv.flatMap((arg,index)=>arg==='--add-dir'?[process.argv[index+1]]:[])})+'\\n');
-console.log(JSON.stringify({type:'thread.started',thread_id:'synthetic-legacy'}));
-if (fs.existsSync(${JSON.stringify(failure)})) {
- console.log(JSON.stringify({type:'turn.failed',error:{message:'synthetic legacy retryable failure'}}));
-} else {
- console.log(JSON.stringify({type:'item.completed',item:{id:'message',type:'agent_message',text:'ok'}}));
- console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));
-}
+fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({cwd,target,skillLoaded:skill.length>0,nodePath:process.env.CODEX_MCP_NODE_PATH,directories})+'\\n');
+respond('synthetic-legacy', {
+  failureFile: ${JSON.stringify(failure)},
+  failureMessage: 'synthetic legacy retryable failure'
+});
 `,
     );
     const configPath = path.join(root, "config.json");
@@ -1204,11 +1180,7 @@ if (fs.existsSync(${JSON.stringify(failure)})) {
         replayVariables.target_repo,
       variables: replayVariables,
     });
-    const rows = fs
-      .readFileSync(capture, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
+    const rows = readCaptures(capture);
     assert.equal(rows.length, 4);
     assert.equal(new Set(rows.map((row) => row.cwd)).size, 1);
     const nodePath = fs.realpathSync(process.execPath);
@@ -1253,19 +1225,10 @@ for (const [suite, legacy] of [
       const fakeCodex = path.join(root, "codex");
       writeFakeCodex(
         fakeCodex,
-        `const fs = require('node:fs');
-const cwd = process.argv[process.argv.indexOf('--cd') + 1];
-const model = process.argv[process.argv.indexOf('--model') + 1];
-const overrides = process.argv.flatMap((arg, index) => arg === '--config' ? [process.argv[index + 1]] : []);
+        `const model = process.argv[process.argv.indexOf('--model') + 1];
 const effort = overrides.find(value => value.startsWith('model_reasoning_effort='));
-fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({ cwd, model, effort, marker: process.env.SAVED_PROVIDER_MARKER, directories: process.argv.flatMap((arg, index) => arg === '--add-dir' ? [process.argv[index + 1]] : []) }) + '\\n');
-console.log(JSON.stringify({ type: 'thread.started', thread_id: 'synthetic-sast-replay' }));
-if (fs.existsSync(${JSON.stringify(failure)})) {
- console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'synthetic retryable failure' } }));
-} else {
- console.log(JSON.stringify({ type: 'item.completed', item: { id: 'message', type: 'agent_message', text: 'ok' } }));
- console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }));
-}
+fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({ cwd, model, effort, marker: process.env.SAVED_PROVIDER_MARKER, directories }) + '\\n');
+respond('synthetic-sast-replay', { failureFile: ${JSON.stringify(failure)} });
 `,
       );
       const environment = {
@@ -1424,11 +1387,7 @@ if (fs.existsSync(${JSON.stringify(failure)})) {
         variables: replayVariables,
       });
       assert.doesNotMatch(viewerOutput, /afterEach extension hook failed/);
-      const rows = fs
-        .readFileSync(capture, "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line));
+      const rows = readCaptures(capture);
       assert.equal(rows.length, 4);
       assert.equal(new Set(rows.map((row) => row.cwd)).size, 4);
       for (const row of rows) {
@@ -1450,9 +1409,7 @@ if (fs.existsSync(${JSON.stringify(failure)})) {
                   "calibration-0123456789abcdef",
                 ),
               ]),
-          path.dirname(fs.realpathSync(process.execPath)),
-          path.dirname(process.execPath),
-          path.dirname(fakeCodex),
+          ...launcherDirectories(fakeCodex),
         ]);
         assert.ok(
           row.directories.every(
