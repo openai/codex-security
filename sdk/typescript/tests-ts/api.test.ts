@@ -14498,6 +14498,9 @@ if __name__ == "__main__":
                     },
                   }
                 : {}),
+              progress: {
+                status: completion === "failed" ? "failed" : "complete",
+              },
               lifecycle: terminal,
               warnings: [
                 args

@@ -694,16 +694,6 @@ def preserve_scan_results_locked(
                 existing_sources = retained["sources"]
                 existing_heads = _retained_checkpoint_state(scan)[0]
             if frozen_source_digests is None:
-                if (
-                    existing_sources is None
-                    and not pending_recovery
-                    and scan["seal_manifest_digest"] is not None
-                    and deep_run is not None
-                    and deep_run["status"] == "succeeded"
-                ):
-                    # A cost stop can directly seal the authoritative parent draft.
-                    # This verified result has no worker source projection to refresh.
-                    return True
                 frozen_source_digests = _source_digests(
                     existing_sources, "Stopped scan source digests could not be frozen."
                 )
@@ -1001,7 +991,11 @@ def save_scan_artifact(db: Any, connection: Any, args: Any) -> dict[str, Any]:
             args.claim_token,
             error_message="Scan artifacts are owned by another continuation.",
         )
-        if scan["status"] != "running" or scan["seal_manifest_digest"] is not None:
+        if (
+            scan["status"] != "running"
+            or scan["seal_manifest_digest"] is not None
+            or budget_stop_receipt(db, scan_id).exists()
+        ):
             raise SystemExit("The scan stopped; its artifacts cannot be modified.")
         scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
         manifest_path = db.artifact_path(scan_dir, "scan-manifest.json", required=False)
@@ -1039,7 +1033,11 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
         db.handoff.require_current_continuation(
             scan, args.claim_token, error_message="Scan draft is owned by another continuation."
         )
-        if scan["status"] != "running" or scan["seal_manifest_digest"] is not None:
+        if (
+            scan["status"] != "running"
+            or scan["seal_manifest_digest"] is not None
+            or budget_stop_receipt(db, scan_id).exists()
+        ):
             raise SystemExit(
                 "The scan stopped; its saved checkpoint was retained without replacing sealed results."
             )
@@ -1330,7 +1328,8 @@ def fail_scan_locked(db: Any, connection: Any, args: Any) -> dict[str, Any]:
             )
         if scan["status"] == "failed":
             connection.commit()
-            record_stopped_scan_usage(db, connection, scan_id, cost_json)
+            if _committed_budget_stop(scan) is None:
+                record_stopped_scan_usage(db, connection, scan_id, cost_json)
             return db.scan_context(connection, scan["id"])
         message = db.optional_text(args.message)
         if not mark_running_scan_failed(connection, scan_id, message, timestamp):
@@ -1504,6 +1503,20 @@ def record_budget_stop(
     )
 
 
+def _read_budget_stop_review(scan_dir: Path, checkpoint: str) -> dict[str, Any]:
+    document, contents = _read_scan_local_json_bytes(
+        scan_dir, f"checkpoints/{checkpoint}", "Budget-stop checkpoint"
+    )
+    if checkpoint != hashlib.sha256(contents).hexdigest() + ".json":
+        raise ContractError("The budget-stop checkpoint changed after the scan stopped.")
+    return document["reviewState"]
+
+
+def _committed_budget_stop(scan: sqlite3.Row) -> dict[str, Any] | None:
+    finalized = json.loads(scan["finalized_review_json"] or "null")
+    return finalized if isinstance(finalized, dict) and "costStopCheckpoint" in finalized else None
+
+
 def pending_budget_stop(
     db: Any, scan: sqlite3.Row, scan_dir: Path, *, restore: bool = False
 ) -> dict[str, Any] | None:
@@ -1518,20 +1531,92 @@ def pending_budget_stop(
         raise SystemExit("The pending cost-stop manifest changed after preparation.")
     checkpoint = intent["checkpoint"]
     head = _read_scan_local_json(scan_dir, "checkpoint-head.json", "Budget-stop checkpoint head")
-    if head.get("checkpoint") != checkpoint or db.scan_local_file_digest(
-        scan_dir, "checkpoints/" + checkpoint
-    ) != "sha256:" + checkpoint.removesuffix(".json"):
+    if head != {"checkpoint": checkpoint}:
         raise SystemExit("The pending cost-stop checkpoint changed after preparation.")
+    review = _read_budget_stop_review(scan_dir, checkpoint)
     if current == intent["draftDigest"]:
         # The host stopped between publishing the receipt and replacing the manifest.
         # Reuse the prepared seal only if its canonical artifacts still match.
         _validate_existing_seal(scan_dir, json.loads(seal)["scan"])
         if restore:
             write_scan_local_bytes(scan_dir, "scan-manifest.json", seal)
-    return dict(intent, manifestDigest=seal_digest)
+    return dict(intent, manifestDigest=seal_digest, reviewState=review)
 
 
-def budget_exhausted_draft(
+def complete_budget_exhausted_scan(
+    db: Any, connection: sqlite3.Connection, args: argparse.Namespace
+) -> dict[str, Any]:
+    """Stop a budget-exhausted Deep Scan."""
+    scan_id = db.require_uuid(args.scan_id, "scan-id")
+    cost_json = db.parse_scan_cost(args.cost_json)
+    if cost_json is None:
+        raise SystemExit("Budget-exhausted scan completion requires the measured scan cost.")
+    with db.scan_completion_lock(scan_id):
+        scan = db.require_scan(connection, scan_id)
+        if scan["status"] == "failed" and _committed_budget_stop(scan) is not None:
+            db.handoff.require_current_continuation(
+                scan, None, error_message="Scan completion is owned by another continuation."
+            )
+            return db.scan_context(connection, scan_id)
+        if scan["status"] != "running" or scan["mode"] != "deep" or scan["recipe_json"] is None:
+            raise SystemExit("Only a running CLI Deep Scan can complete after its cost limit.")
+        recipe = json.loads(scan["recipe_json"], parse_constant=db.reject_non_finite_json)
+        if not isinstance(recipe, dict) or recipe.get("mode") != "deep":
+            raise SystemExit("Budget-exhausted scan completion requires a Deep Scan launch recipe.")
+        cost = json.loads(cost_json)
+        measured = cost.get("cost", cost)
+        limit = recipe.get("maxCostUsd")
+        if (
+            not isinstance(limit, (int, float))
+            or isinstance(limit, bool)
+            or not isinstance(measured, dict)
+            or measured.get("estimatedUsd", 0) <= limit
+        ):
+            raise SystemExit("Deep Scan has not exceeded its configured cost limit.")
+        run = connection.execute(
+            "SELECT status, terminal_reason, manifest_path FROM deep_scan_runs WHERE scan_id = ?",
+            (scan_id,),
+        ).fetchone()
+        if (
+            run is None
+            or run["status"] != "succeeded"
+            or run["terminal_reason"] not in {"saturated", "capped"}
+            or not run["manifest_path"]
+        ):
+            raise SystemExit(
+                "Budget-exhausted scan completion requires successfully completed Deep Scan "
+                "discovery."
+            )
+        db.handoff.require_current_continuation(
+            scan, None, error_message="Scan completion is owned by another continuation."
+        )
+        db.deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
+        scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
+        if budget_stop_receipt(db, scan_id).exists():
+            return db.complete_scan_locked(connection, scan_id, None, cost_json)
+        candidates = (
+            []
+            if run["manifest_path"] == str(scan_dir / "scan-manifest.json")
+            else db.deep_scan.budget_exhausted_candidates(scan, scan_dir)
+        )
+        warning = db.optional_text(args.message)
+        if warning is None:
+            warning = (
+                f"Deep Scan reached its cost limit after an estimated "
+                f"${measured['estimatedUsd']:.6g}; completed discovery was preserved."
+            )
+        _budget_exhausted_draft(db, scan, scan_dir, candidates, warning)
+        warnings = json.loads(scan["completion_warnings_json"])
+        if warning not in warnings:
+            connection.execute(
+                "UPDATE scans SET completion_warnings_json = ? WHERE id = ? AND status = 'running'",
+                (json.dumps([*warnings, warning]), scan_id),
+            )
+            connection.commit()
+        return db.complete_scan_locked(connection, scan_id, None, cost_json, cost_stop=warning)
+
+
+def _budget_exhausted_draft(
     db: Any,
     scan: sqlite3.Row,
     scan_dir: Path,

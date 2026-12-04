@@ -4336,22 +4336,28 @@ export class CodexSecurity {
                 : undefined,
             );
           }
-          return await collectResult(
-            {
-              status: "completed",
-              model: budgetRecovery.model,
-              ...turnPricingMetadata(budgetRecovery.pricingContext),
-              usage: snapshot.usage,
-            },
-            budgetRecovery.threadId,
-            scanDir,
-            budgetRecovery.pluginRoot,
-            budgetRecovery.expectation,
-            callerSignal,
-            true,
-            budgetRecovery.pythonPath,
-            budgetRecovery.protectedRoot,
-          );
+          const progress = isRecord(completedScan)
+            ? completedScan["progress"]
+            : undefined;
+          // Older plugins seal budget stops as completed scans.
+          if (!isRecord(progress) || progress["status"] !== "failed") {
+            return await collectResult(
+              {
+                status: "completed",
+                model: budgetRecovery.model,
+                ...turnPricingMetadata(budgetRecovery.pricingContext),
+                usage: snapshot.usage,
+              },
+              budgetRecovery.threadId,
+              scanDir,
+              budgetRecovery.pluginRoot,
+              budgetRecovery.expectation,
+              callerSignal,
+              true,
+              budgetRecovery.pythonPath,
+              budgetRecovery.protectedRoot,
+            );
+          }
         } catch {}
       }
       if (activeScan !== null && scanTurnStatus !== null) {

@@ -35,7 +35,6 @@ from workbench_test_support import (
     initialize_git_repository,
     load_script,
     mark_handoff_delivered,
-    read_draft_documents,
     read_review_state,
     register_scan,
     repository_recipe,
@@ -431,7 +430,14 @@ def test_budget_exhaustion_recovery_preserves_parent_replacement(
     authored_budget_scan: tuple[Path, Path, str], removed_before_stop: bool
 ) -> None:
     state_dir, scan_dir, scan_id = authored_budget_scan
-    documents = read_draft_documents(scan_dir)
+    documents = {
+        kind: json.loads((scan_dir / name).read_text())
+        for kind, name in (
+            ("manifest", "scan-manifest.json"),
+            ("findings", "findings.json"),
+            ("coverage", "coverage.json"),
+        )
+    }
     original = documents["findings"]["findings"][0]
     documents["manifest"]["scan"]["complete"] = True
     drafts = scan_dir / "drafts"
@@ -571,7 +577,7 @@ def interrupted_budget_stop(authored_budget_scan: tuple[Path, Path, str]) -> tup
     with sqlite3.connect(database) as connection:
         connection.execute("DROP TRIGGER reject_terminal_write")
 
-    assert json.loads((scan_dir / "scan-manifest.json").read_bytes())["scan"]["sealedAt"]
+    assert json.loads((scan_dir / "scan-manifest.json").read_bytes())["scan"]["artifacts"]
     return state_dir, scan_dir, scan_id
 
 
@@ -617,8 +623,32 @@ def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
     assert interrupted.returncode == 91, interrupted.stderr
     manifest = scan_dir / "scan-manifest.json"
     draft = manifest.read_bytes()
-    assert not json.loads(draft)["scan"].get("sealedAt")
-    assert json.loads(expected.read_bytes())["scan"]["sealedAt"]
+    assert not json.loads(draft)["scan"].get("artifacts")
+    assert json.loads(expected.read_bytes())["scan"]["artifacts"]
+
+    staged = scan_dir / "drafts" / f"{uuid.uuid4()}.json"
+    staged.parent.mkdir(exist_ok=True)
+    draft_manifest = json.loads(draft)
+    staged.write_text(
+        json.dumps(
+            {
+                "manifest": draft_manifest,
+                "findings": json.loads((scan_dir / "findings.json").read_bytes()),
+                "reviewState": draft_manifest["scan"]["reviewState"],
+            }
+        )
+    )
+    rejected_draft = scan_command(
+        state_dir, "write-scan-draft", scan_id, "--draft-path", str(staged), check=False
+    )
+    assert rejected_draft["returncode"] != 0
+    assert "The scan stopped" in rejected_draft["stderr"]
+    assert manifest.read_bytes() == draft
+    limit_change = scan_command(
+        state_dir, "set-scan-cost-limit", scan_id, "--max-cost-usd", "1", check=False
+    )
+    assert limit_change["returncode"] != 0
+    assert "already stopped" in limit_change["stderr"]
 
     substituted = json.loads(draft)
     substituted["scan"]["scope"]["limitations"].append("Substituted draft")
@@ -669,27 +699,42 @@ def test_budget_exhaustion_recovers_after_terminal_database_error(
     assert "candidate-1" in {
         item["id"] for item in read_review_state(state_dir, scan_dir)["deferred"]
     }
+    repeated = complete_budget_scan(state_dir, scan_id, warning="A later retry")["scan"]
+    assert repeated["warnings"] == saved["warnings"]
+    fail_scan(
+        state_dir,
+        scan_id,
+        "A later failure",
+        "--cost-json",
+        json.dumps({**BUDGET_COST, "estimatedUsd": 1.0}),
+    )
+    assert get_scan(state_dir, scan_id)["scan"]["cost"] == BUDGET_COST
     for path, original in sealed_artifacts.items():
         assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize("artifact", ["manifest", "checkpoint"])
+@pytest.mark.parametrize("artifact", ["manifest", "checkpoint", "checkpoint-head"])
 def test_budget_exhaustion_rejects_changed_results_after_terminal_database_error(
     interrupted_budget_stop: tuple[Path, Path, str], artifact: str
 ) -> None:
     state_dir, scan_dir, scan_id = interrupted_budget_stop
-    if artifact == "manifest":
-        path = scan_dir / "scan-manifest.json"
+    if artifact == "checkpoint-head":
+        path = scan_dir / "checkpoint-head.json"
+        head = json.loads(path.read_bytes())
+        altered = json.dumps({**head, "inputCheckpoint": head["checkpoint"]}).encode()
     else:
-        head = json.loads((scan_dir / "checkpoint-head.json").read_bytes())
-        path = scan_dir / "checkpoints" / head["checkpoint"]
-    altered = path.read_bytes() + b"\n"
+        if artifact == "manifest":
+            path = scan_dir / "scan-manifest.json"
+        else:
+            head = json.loads((scan_dir / "checkpoint-head.json").read_bytes())
+            path = scan_dir / "checkpoints" / head["checkpoint"]
+        altered = path.read_bytes() + b"\n"
     path.write_bytes(altered)
 
     retry = complete_budget_scan(state_dir, scan_id, check=False)
 
     assert retry["returncode"] != 0
-    assert artifact in retry["stderr"]
+    assert artifact.removesuffix("-head") in retry["stderr"]
     assert path.read_bytes() == altered
     saved = get_scan(state_dir, scan_id)["scan"]
     assert saved["progress"]["status"] == "running"
