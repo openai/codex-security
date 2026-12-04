@@ -3,7 +3,7 @@
   "private": true,
   "description": "Promptfoo evals for the Codex Security triage-finding skill",
   "scripts": {
-    "setup": "pnpm install --frozen-lockfile && pnpm --dir ../../plugins/codex-security/mcp-app install --frozen-lockfile && pnpm --dir ../../sdk/typescript run build:evals && node ../../plugins/codex-security/mcp-app/scripts/build_native.mjs",
+    "setup": "pnpm install --frozen-lockfile && pnpm --dir ../../plugins/codex-security/mcp-app install --frozen-lockfile && pnpm --dir ../../sdk/typescript run build:evals",
     "calibration:generate": "node --experimental-strip-types scripts/generate-calibration-tests.mts",
     "calibration:hydrate": "node --experimental-strip-types scripts/hydrate-calibration-repos.mts",
     "sastbench:install": "node --experimental-strip-types sastbench/scripts/install-sastbench.mts",
@@ -30,7 +30,7 @@
     "pf:view": "PROMPTFOO_CONFIG_DIR=.promptfoo PROMPTFOO_DISABLE_WAL_MODE=true node --experimental-strip-types scripts/run-promptfoo.mts view"
   },
   "dependencies": {
-    "@openai/codex-sdk": "0.171.0",
+    "@openai/codex-sdk": "0.172.0",
     "promptfoo": "0.125.1"
   },
   "devDependencies": {

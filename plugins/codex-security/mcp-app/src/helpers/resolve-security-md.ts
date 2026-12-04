@@ -4,11 +4,13 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   statSync,
   writeFileSync,
   type Stats,
 } from "node:fs";
-import { homedir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { homedir, userInfo } from "node:os";
 import {
   basename,
   dirname,
@@ -19,8 +21,6 @@ import {
   win32,
 } from "node:path";
 import { parseArgs } from "node:util";
-import { unixBinding, windowsBinding } from "../native";
-import { windowsFileSystem } from "../../../native/windows-files.mjs";
 import { decodeGitPath, git } from "./inventory-git";
 import {
   ancestors,
@@ -34,35 +34,28 @@ import {
 } from "./posix-path";
 
 const windows = process.platform === "win32";
-export const windowsFiles = () => windowsFileSystem(windowsBinding());
 const encodePath = (path: string) =>
-  windows ? Buffer.from(path, "utf16le") : encodePosixPath(path);
+  windows ? Buffer.from(path, "utf8") : encodePosixPath(path);
 const decodePath = (path: Buffer) =>
-  windows ? path.toString("utf16le") : decodePosixBytes(path);
-type FileInfo = Pick<Stats, "isDirectory" | "isFile" | "isSymbolicLink"> & {
-  isReparsePoint?: () => boolean;
-};
-const statPath = (path: Buffer): FileInfo =>
-  windows ? windowsFiles().stat(path) : statSync(path);
+  windows ? path.toString("utf8") : decodePosixBytes(path);
 
-export function windowsJoin(left: string, right: string): string {
-  if (right.startsWith("\\\\?\\") || right.startsWith("\\\\.\\")) return right;
-  const namespaced = left.startsWith("\\\\?\\");
-  const base = left.startsWith("\\\\?\\UNC\\")
-    ? `\\\\${left.slice(8)}`
-    : namespaced
-      ? left.slice(4)
-      : left;
-  const drive = win32.parse(right).root;
-  if (
-    drive.endsWith(":") &&
-    drive.toLowerCase() !== base.slice(0, 2).toLowerCase()
-  )
-    return right;
-  const joined = win32.resolve(base, right);
-  return namespaced && !win32.isAbsolute(right)
-    ? win32.toNamespacedPath(joined)
-    : joined;
+// libuv before 1.50 miscalculates the UTF-16 length for U+10000, and
+// before 1.52 asserts on U+10FFFF. Pass the equivalent pair of WTF-8
+// code units at the fs boundary so either filename keeps its exact spelling.
+const [uvMajor, uvMinor = 0] = process.versions.uv.split(".").map(Number);
+const endpoint = uvMinor < 50 ? /([\u{10000}\u{10ffff}])/u : /(\u{10ffff})/u;
+
+export function windowsPathForFs(path: Buffer | string): Buffer | string {
+  if (!windows || uvMajor !== 1 || uvMinor >= 52) return path;
+  const text = path.toString();
+  if (!endpoint.test(text)) return path;
+  return Buffer.concat(
+    text.split(endpoint).map((part) => {
+      if (part === "\u{10000}") return Buffer.from("eda080edb080", "hex");
+      if (part === "\u{10ffff}") return Buffer.from("edafbfedbfbf", "hex");
+      return Buffer.from(part);
+    }),
+  );
 }
 
 export function parsedPath(value: string): string {
@@ -77,9 +70,56 @@ export function parsedPath(value: string): string {
 }
 
 export function resolvedPath(path: Buffer, strict = true): Buffer {
-  return windows
-    ? windowsFiles().realpath(path, strict)
-    : resolvePosixPath(path, strict);
+  if (!windows) return resolvePosixPath(path, strict);
+  const absolute = win32.resolve(decodePath(path));
+  try {
+    return encodePath(realpathSync.native(windowsPathForFs(absolute)));
+  } catch (error) {
+    const parent = dirname(absolute);
+    if (
+      strict ||
+      parent === absolute ||
+      (error as NodeJS.ErrnoException).code !== "ENOENT"
+    )
+      throw error;
+    return appendPath(
+      resolvedPath(encodePath(parent), false),
+      encodePath(basename(absolute)),
+    );
+  }
+}
+
+function namedHome(username: string): string | undefined {
+  try {
+    const account = userInfo({ encoding: "buffer" });
+    if (decodePosixBytes(account.username) === username)
+      return decodePosixBytes(account.homedir);
+  } catch {
+    // The current UID may have no account entry in a container.
+  }
+  // For ~other, query the system account database from outside the repository.
+  const mac = process.platform === "darwin";
+  // Numeric getent keys select a UID instead of the requested login name.
+  if (username.isWellFormed() && (mac || !/^\d+$/u.test(username))) {
+    const options = { cwd: "/", env: { PATH: "/usr/bin:/bin" } };
+    const result = mac
+      ? spawnSync(
+          "/usr/bin/dscacheutil",
+          ["-q", "user", "-a", "name", username],
+          options,
+        )
+      : spawnSync("/usr/bin/getent", ["--", "passwd", username], options);
+    if (result.status === 0) {
+      const record = decodePosixBytes(result.stdout);
+      return mac ? /^dir: (.*)$/mu.exec(record)?.[1] : record.split(":")[5];
+    }
+    if ((result.error as NodeJS.ErrnoException)?.code !== "ENOENT") return;
+  }
+  // Minimal containers can ship a passwd file without getent.
+  return decodePosixBytes(readFileSync("/etc/passwd"))
+    .split("\n")
+    .find((line) => line.split(":", 1)[0] === username)
+    ?.split(":")[5];
 }
 
 export function expandHome(
@@ -94,18 +134,14 @@ export function expandHome(
         home.length === 2 && home[1] === ":" ? `${home}.` : home,
         child,
       );
-    const environment = (name: string) =>
-      windowsBinding()
-        .windowsEnvironment(Buffer.from(name, "utf16le"))
-        ?.toString("utf16le");
     const separator = path.search(/[/\\]/u);
     const end = separator === -1 ? path.length : separator;
     const username = path.slice(1, end);
-    const currentUsername = environment("USERNAME");
-    let home = environment("USERPROFILE");
-    const homePath = environment("HOMEPATH");
+    const currentUsername = process.env.USERNAME;
+    let home = process.env.USERPROFILE;
+    const homePath = process.env.HOMEPATH;
     if (home === undefined && homePath !== undefined) {
-      home = `${environment("HOMEDRIVE") ?? ""}${homePath}`;
+      home = `${process.env.HOMEDRIVE ?? ""}${homePath}`;
     }
     if (home === undefined)
       throw new Error("Could not determine home directory.");
@@ -134,10 +170,10 @@ export function expandHome(
   }
   const separator = path.indexOf("/");
   const end = separator === -1 ? path.length : separator;
-  const result = unixBinding().userHome(encodePosixPath(path.slice(1, end)));
-  if (result.value === null)
+  const directory = namedHome(path.slice(1, end));
+  if (directory === undefined)
     throw new Error("Could not determine home directory.");
-  const home = decodePosixBytes(result.value).replace(/\/+$/u, "");
+  const home = directory.replace(/\/+$/u, "");
   if (home.startsWith("~"))
     throw new Error("Could not determine home directory.");
   return home + path.slice(end) || "/";
@@ -166,16 +202,15 @@ export function windowsRelativePath(
   root: Buffer,
   allowMissing = false,
 ): Buffer | undefined {
-  const files = windowsFiles();
-  const rootIdentity = files.identity(root);
+  const rootIdentity = statSync(windowsPathForFs(root), { bigint: true });
   const parts: string[] = [];
   let current = path;
   while (true) {
     try {
-      const identity = files.identity(current);
+      const identity = statSync(windowsPathForFs(current), { bigint: true });
       if (
-        identity.volume === rootIdentity.volume &&
-        identity.fileId.equals(rootIdentity.fileId)
+        identity.dev === rootIdentity.dev &&
+        identity.ino === rootIdentity.ino
       )
         return encodePath(parts.reverse().join("\\"));
     } catch (error) {
@@ -211,22 +246,20 @@ function resolveRoot(repo: string, posixHome: string | undefined): Buffer {
   } catch {
     throw new Error(`scan root does not exist: ${repo}`);
   }
-  if (!statPath(root).isDirectory()) {
+  if (!statSync(root).isDirectory()) {
     throw new Error(`scan root is not a directory: ${decodePath(root)}`);
   }
   return root;
 }
 
-function fileStat(path: Buffer): FileInfo | undefined {
+function fileStat(path: Buffer): Stats | undefined {
   try {
-    return statPath(path);
+    return statSync(path);
   } catch (error) {
     if (
       ["ENOENT", "ENOTDIR", "ELOOP"].includes(
         (error as NodeJS.ErrnoException).code ?? "",
-      ) ||
-      (windows &&
-        [21, 123].includes((error as { winerror?: number }).winerror ?? 0))
+      )
     ) {
       return undefined;
     }
@@ -243,35 +276,33 @@ function asciiJson(value: string): string {
 }
 
 function directoryEntries(directory: Buffer) {
-  return windows
-    ? windowsFiles().entriesWithTypes(directory)
-    : readdirSync(directory, {
-        encoding: "buffer",
-        withFileTypes: true,
-      }).flatMap((entry) => {
-        // Some Node-compatible runtimes return names without their types.
-        if (!(entry instanceof Uint8Array)) return [entry];
-        const name = Buffer.from(entry);
-        let metadata;
-        try {
-          metadata = lstatSync(appendPath(directory, name));
-        } catch (error) {
-          if (
-            ["ENOENT", "ENOTDIR"].includes(
-              (error as NodeJS.ErrnoException).code ?? "",
-            )
-          )
-            return [];
-          throw error;
-        }
-        return [
-          {
-            name,
-            isDirectory: () => metadata.isDirectory(),
-            isSymbolicLink: () => metadata.isSymbolicLink(),
-          },
-        ];
-      });
+  return readdirSync(directory, {
+    encoding: "buffer",
+    withFileTypes: true,
+  }).flatMap((entry) => {
+    // Some Node-compatible runtimes return names without their types.
+    if (!(entry instanceof Uint8Array)) return [entry];
+    const name = Buffer.from(entry);
+    let metadata;
+    try {
+      metadata = lstatSync(appendPath(directory, name));
+    } catch (error) {
+      if (
+        ["ENOENT", "ENOTDIR"].includes(
+          (error as NodeJS.ErrnoException).code ?? "",
+        )
+      )
+        return [];
+      throw error;
+    }
+    return [
+      {
+        name,
+        isDirectory: () => metadata.isDirectory(),
+        isSymbolicLink: () => metadata.isSymbolicLink(),
+      },
+    ];
+  });
 }
 
 function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
@@ -288,11 +319,9 @@ function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
       const listedDirectory =
         listedEntry.isDirectory() && !listedEntry.isSymbolicLink();
       if (!listedDirectory && name !== "SECURITY.md") continue;
-      let entry: FileInfo | undefined;
+      let entry;
       try {
-        entry = windows
-          ? windowsFiles().stat(path, false)
-          : lstatSync(path, { throwIfNoEntry: listedDirectory });
+        entry = lstatSync(path, { throwIfNoEntry: listedDirectory });
       } catch (error) {
         if (
           listedDirectory ||
@@ -305,7 +334,7 @@ function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
       if (entry === undefined) continue;
       if (listedDirectory && !entry.isDirectory()) continue;
       if (entry.isDirectory()) {
-        if (!entry.isReparsePoint?.()) walk(path, source);
+        walk(path, source);
       } else if (
         name === "SECURITY.md" &&
         (entry.isFile() || entry.isSymbolicLink())
@@ -410,18 +439,7 @@ export function resolveSecurityMd(
   const expandedScope = parsedPath(expandHome(scope, posixHome));
   let requestedScope: Buffer;
   if (windows) {
-    const files = windowsFiles();
-    const requestedRoot = decodePath(
-      files.absolute(encodePath(parsedPath(expandHome(repo, posixHome)))),
-    );
-    // Keep ordinary paths for OS normalization; canonicalize explicit device roots.
-    const scopeRoot =
-      requestedRoot.startsWith("\\\\?\\") || requestedRoot.startsWith("\\\\.\\")
-        ? decodePath(root)
-        : requestedRoot;
-    requestedScope = files.absolute(
-      encodePath(windowsJoin(scopeRoot, expandedScope)),
-    );
+    requestedScope = encodePath(win32.resolve(decodePath(root), expandedScope));
   } else {
     requestedScope = expandedScope.startsWith("/")
       ? encodePosixPath(expandedScope)
@@ -434,7 +452,7 @@ export function resolveSecurityMd(
     throw new Error(`scan scope does not exist: ${decodePath(requestedScope)}`);
   }
   inside(resolvedScope, root, "scan scope");
-  const targetDirectory = statPath(resolvedScope).isDirectory()
+  const targetDirectory = statSync(resolvedScope).isDirectory()
     ? resolvedScope
     : parentDirectory(resolvedScope);
   const directories = [targetDirectory];
@@ -451,11 +469,9 @@ export function resolveSecurityMd(
     if (!metadata && requireResolvedLinks) {
       // A dangling or looping link is present guidance with unknown content.
       // Ordinary policy lookup keeps its existing missing-file behavior.
-      let entry: FileInfo | undefined;
+      let entry;
       try {
-        entry = windows
-          ? windowsFiles().stat(policy, false)
-          : lstatSync(policy, { throwIfNoEntry: false });
+        entry = lstatSync(policy, { throwIfNoEntry: false });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
@@ -465,9 +481,7 @@ export function resolveSecurityMd(
     if (!metadata?.isFile()) continue;
     const resolvedPolicy = resolvedPath(policy);
     inside(resolvedPolicy, root, "SECURITY.md");
-    const bytes = windows
-      ? windowsFiles().readFile(resolvedPolicy)
-      : readFileSync(resolvedPolicy);
+    const bytes = readFileSync(resolvedPolicy);
     const source = decodePath(inside(policy, root, "SECURITY.md"))
       .split(sep)
       .join("/");
@@ -525,16 +539,11 @@ export async function resolveSecurityMdCommand(
       process.stdout.write(Buffer.from(guidance, "utf8"));
     } else {
       const output = encodePath(outputPath);
-      if (windows) {
-        windowsFiles().mkdir(parentDirectory(output));
-        windowsFiles().writeFile(
-          output,
-          Buffer.from(guidance.replace(/\n/g, "\r\n")),
-        );
-      } else {
-        mkdirSync(parentDirectory(output), { recursive: true });
-        writeFileSync(output, guidance, "utf8");
-      }
+      mkdirSync(parentDirectory(output), { recursive: true });
+      writeFileSync(
+        output,
+        windows ? guidance.replace(/\n/g, "\r\n") : guidance,
+      );
     }
   } catch (error) {
     console.error(`resolve-security-md: error: ${(error as Error).message}`);

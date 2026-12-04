@@ -9,10 +9,14 @@ import { PLUGIN_NAME } from "./runtime.js";
 // the ordinary validation sequence with a custom-validation request.
 const SOURCES = {
   "references/core-scan.md": [
+    "322614d51d56639b529ae6ca9d32c6f99f872d07ecc4f77719b6b011162ef108",
     "65b152336a11b032968282a506d06ac98b2fc1c34746a3c4561a832f4750a5cb",
     "7df55b7e77f30788c6cbdc38711537d0ad5ba1b40d651ac1273edbe000649349",
     "1d7598ba1ba7ec5ee0404283a389fd39f88f49e41df420861e8c3a84aef8c012",
     "673c3969704dde0a0c700f5d6b3526c8109170fdbe8877c2eda928203be9582a",
+    "fe115014eb0abf7c611ecd3c8e7a5db8a18d26016a4ef5a95def80adc275e81b",
+    "288b65546ea059428277c978c0fadb55802abf0fa4d9076135611fab28ee108b",
+    "9196dcf24f2904ace31a11a8374191ba5fe9a2ffff1f268eb377a08d0be21e8b",
     "9711fe34719875177ee19d871cbcb8a905794d19060a405b9dcf7b6ad81bf8d5",
     "feb1f7399d7aa14890ccb6096be95cae0c8648cac1a7d069f5f25344766ac8a8",
     "5f174e476e02bcd2bb6617f775d4e28a92065b9ac8ab390f7b22595df17b59e1",
@@ -25,19 +29,26 @@ const SOURCES = {
     "7690b6c854de07ff15984f6d2c25ddfa1f6ae65f65876cadf2f904054b4f0679",
     "83bafdc4089803e631eaaa86ec57167c7da3f51794514d0dcdb62c5afdced8a7",
     "848eb40d42b0bf9cf21748b9927d031b0461a4443f63e3954139f9801f41c3f6",
-    "d1680a529fefd5be0a0da4e2f43e2e08d30bc3200fd72d524889711d1db43e1c",
+    "64d9bd0e1b3d68ad6f55fa1c3131e7457a7ce8992d805038e1de3180ab985617",
   ],
   "skills/security-scan/SKILL.md": [
+    "8597df97eb36b761249b2f1e3e343b3fc20856b839f010ef87fc45d517c5ab0c",
     "b6a69658d48fff6979d6690e95d2096da236bb7e51b96ebb4f92102a9863d66c",
     "99cfcbbaa9d5b0450881ec752a116888b05b7fe21ea7af28fd22d088882dcd46",
+    "06a52530840184f9cb93120b73d724d54b97ab622a4ed35c4d11c603dcd4d6ee",
   ],
   "skills/security-diff-scan/SKILL.md": [
+    "b2f26d94a1baa6e023eb59b1609563bf15c4ddfc4786a6318e9deaa4c2c54551",
     "55427b7360e6b960b78d7d82c04ee909da9e97a6edc4bf605655d199c34ac561",
     "8faf3171b002f6489852b657a12ae10658e8684d6838f51dded32e1147734f43",
+    "fab9c451897babe2f1adee1b9e4ae6a3db6e7fb8562f0831be8cbb767a3370be",
+    "f57dc821c85c6d9077c41c362cc65c4007a0895483f41021c26400ad316cacad",
+    "ef42deb0084bbea3068a17d3a5cae88e25fad3f3fbe7e1506998b647383a1e84",
     "c4877a648fed51c49469f3fae24953188a0bdc9af79946fe784f90a68da11e1f",
     "b271cf722f3c552cc893b1bb5f89492b8e9950e0437da83bee77300f94acd6d7",
     "0ec82562b667daa8d19e1a6ecb550bdead7f4f7ef83d2a63d91e750f24f0e4d5",
     "09232fd5d96cfed2a5bdccd176c09b7e9ca53ebd7ac136d283bec884fde94b0d",
+    "080d7247a2654ddd1e9be9f8b902b9b69d460e1282696722da0090b895a0c25a",
   ],
 };
 
@@ -125,7 +136,7 @@ export async function customDiscoveryPrompt(
     );
     workflow = [
       skill.slice(skill.indexOf("## Setup"), skill.indexOf("\n4. ")),
-      `4. ${HANDOFF} Use diff for scan.mode.`,
+      `4. ${HANDOFF}`,
     ].join("\n\n");
   } else {
     throw new IncompleteScanError(

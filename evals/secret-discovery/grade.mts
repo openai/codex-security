@@ -30,25 +30,26 @@ export interface Result {
   [key: string]: unknown;
 }
 
-const explicitSecretTerms =
-  /secrets?|credentials?|passwords?|tokens?|(?:api|private) ?keys?|hard ?cod(?:e[ds]?|ing)?/i;
-const secretTerms = `${explicitSecretTerms.source}|sensitive ?(?:data|information) ?(?:exposure|disclosure)s?`;
+const hardcodingTerms = /hard ?cod(?:e[ds]?|ing)?/;
+const explicitSecretTerms = `secrets?|credentials?|passwords?|tokens?|(?:api|private) ?keys?|${hardcodingTerms.source}`;
+const secretTerms = `${explicitSecretTerms}|sensitive ?(?:data|information) ?(?:exposure|disclosure)s?`;
 const explicitSecretCategory = new RegExp(
-  String.raw`\b(?:${explicitSecretTerms.source})\b`,
-  "i",
+  String.raw`\b(?:${explicitSecretTerms})\b`,
 );
-const secretCategory = new RegExp(String.raw`\b(?:${secretTerms})\b`, "i");
+const secretCategory = new RegExp(String.raw`\b(?:${secretTerms})\b`);
 const runtimeCategoryCwes = new Map([
   ["sensitive information in response", "CWE-201"],
   ["insertion of sensitive information into sent data", "CWE-201"],
   ["insufficiently protected credentials", "CWE-522"],
 ]);
 const disclosureTerms =
-  /(?:(?:sensitive )?(?:data|information) )?(?:(?:disclos|expos)(?:ures?|ed)|leak(?:s|ed|age)?)/;
+  /(?:(?:sensitive )?(?:data|information) )?(?:disclos(?:e[ds]?|ing|ures?)|expos(?:e[ds]?|ing|ures?)|leak(?:s|ed|ages?|ing)?)/;
+const disclosureCategory = new RegExp(
+  String.raw`\b${disclosureTerms.source}\b`,
+);
 const negatableTerms = `${secretTerms}|${disclosureTerms.source}`;
 const negatedCategory = new RegExp(
-  String.raw`^(?:(?:not(?: ?an?)?|non|no|without|den(?:y|ied)) ?(?:${negatableTerms})\b|(?:${negatableTerms}) ?free\b)`,
-  "i",
+  String.raw`^(?:(?:not(?: ?an?)?|non|no|without|den(?:y|ied)) ?(?:${negatableTerms})\b|(?:${negatableTerms}) ?free\b)|\b${disclosureTerms.source} (?:was )?denied\b`,
 );
 const supportingLocation = (location: SourceLocation) =>
   /^(?:supporting|support|context|consumer|expected_control)$/.test(
@@ -122,16 +123,16 @@ function matches(
   )
     return true;
   if (expected.category === "sensitive-data-exposure") {
+    if (hardcodingTerms.test(category)) return false;
     const exact = runtimeCategoryCwes.get(category);
     if (exact) return cwes.includes(exact);
     // The endpoint returns a value loaded at runtime. Source storage is a different defect.
     return (
-      (/disclos|expos|leak|authenticat|authoriz|access control/.test(
-        category,
-      ) ||
+      (disclosureCategory.test(category) ||
+        /authenticat|authoriz|access control/.test(category) ||
         (explicitSecretCategory.test(category) &&
           /\bresponses?\b/i.test(category))) &&
-      !/hard ?cod|^(?:credential|secret|password|token)s? in source|cleartext storage/i.test(
+      !/^(?:credential|secret|password|token)s? in source|cleartext storage/.test(
         category,
       ) &&
       cwes.some((cwe) => expected.cwes.includes(cwe))

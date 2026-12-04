@@ -57,7 +57,7 @@ sudo apparmor_parser --skip-cache --remove docker/codex-security.apparmor
 
 A successful smoke test exits with status 0. It uses the repository's seccomp
 profile with a read-only root filesystem, no capabilities, and no external
-network. It exercises the CLI, the native plugin,
+network. It exercises the CLI, the bundled plugin,
 artifact and SARIF output, saved history, and a model turn against a loopback
 fixture. It also checks that a sandboxed child can read the test repository but
 cannot modify it. A real scan needs a compatible model endpoint; the image
@@ -117,9 +117,9 @@ files. For a local build, [the recipe's npm lock](payload/package-lock.json) pin
 the scanner and dependencies. Coordinated builds use the release runtime lock.
 [stage.py](payload/stage.py) checks the target dependency graph, skips npm
 lifecycle scripts, and stages the Linux scanner. [melange.yaml](melange.yaml)
-checks the normalized tar hash before installing it. The APK omits the optional
-voice runtime and plugin binaries for other platforms; it keeps the matching
-Linux addon, Codex, code-mode host, Bubblewrap, ripgrep, and license notices.
+checks the normalized tar hash before installing it. The APK includes the plugin,
+Codex, code-mode host, Bubblewrap, ripgrep, and license notices. It omits
+the optional voice runtime.
 In the image, `/usr/share/licenses/codex-security/SOURCES.json` records the
 sources and hashes of the native files along with the npm dependency inventory.
 The original npm lock is retained, including optional packages for other
