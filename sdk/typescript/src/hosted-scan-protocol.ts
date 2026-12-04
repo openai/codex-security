@@ -14,6 +14,7 @@ export async function runHostedScanProtocol(
   input: Readable,
   output: Parameters<typeof runHostProtocol>[1],
   signal?: AbortSignal,
+  diff?: string,
 ): Promise<number> {
   return await runHostProtocol(
     input,
@@ -30,6 +31,7 @@ export async function runHostedScanProtocol(
         await runHostedScanInternal("cli", params as HostedScanInput, {
           signal,
           onEvent,
+          diff,
           executor: {
             run: async (request, options) =>
               ScanExecutionResultSchema.parse(

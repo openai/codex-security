@@ -106,8 +106,8 @@ export function fakePreflight(
     mode: "standard",
     outputDir: null,
     authentication: { method: "stored_credentials", verified: false },
-    model: "gpt-6.1-sol",
-    reasoningEffort: "high",
+    model: "gpt-5.6-sol",
+    reasoningEffort: "xhigh",
   };
 }
 
@@ -138,7 +138,6 @@ export function fakeResult(
       status: "completed",
       startedAt: "2026-01-01T00:00:00Z",
       completedAt: "2026-01-01T00:00:01Z",
-      sealedAt: "2026-01-01T00:00:01Z",
       target: {
         kind: "directory_snapshot",
         targetId: "id",

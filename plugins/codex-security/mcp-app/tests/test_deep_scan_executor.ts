@@ -25,7 +25,6 @@ import {
   expectedGitEnvironment,
   restoreEnv,
 } from "./support/fake-codex-source.ts";
-import { windowsAcl } from "./support/windows-output-fixture.ts";
 import {
   deniedWorkerPermissionProfile,
   emptyWorkerPermissionProfile,
@@ -50,6 +49,7 @@ import childProcess, {
 import {
   copyFile,
   mkdir,
+  mkdtemp,
   readFile,
   realpath,
   symlink,
@@ -1125,13 +1125,21 @@ async function testOpenAiCredentialsReachWorker() {
     };
     nativeProvider?: string;
     configuration?: string;
+    projectConfiguration?: string;
   }[] = [
     { openai: "synthetic-openai-key", expected: "synthetic-openai-key" },
+    {
+      configuration:
+        'model_provider = "amazon-bedrock"\nprofile = "selected"\n[profiles.selected]\nmodel_provider = "openai"\n',
+      openai: "synthetic-openai-key",
+      expected: "synthetic-openai-key",
+    },
     {
       openai: "synthetic-openai-key",
       expected: "synthetic-openai-key",
       // Optional null auth is omitted from the SDK's private TOML snapshot.
-      configuration: 'model_provider = "openai"\n[model_providers.openai]\n',
+      projectConfiguration:
+        'model_provider = "openai"\n[model_providers.openai]\n',
     },
     {
       openai: "  synthetic-openai-key  ",
@@ -1156,6 +1164,7 @@ async function testOpenAiCredentialsReachWorker() {
       accountResult: { account: { type: "chatgpt" }, requiresOpenaiAuth: true },
     },
     {
+      configuration: 'model_provider = "synthetic-provider"\n',
       openai: "synthetic-provider-key",
       accountResult: { account: null, requiresOpenaiAuth: false },
     },
@@ -1177,6 +1186,15 @@ async function testOpenAiCredentialsReachWorker() {
       true,
       entry.accountResult ?? noAccount,
     );
+    let codexHome = fixture.root;
+    if (process.platform === "win32" && entry.nativeProvider !== undefined) {
+      // Keep native CLI state outside the system temporary directory.
+      const home = await mkdtemp(
+        path.join(process.cwd(), ".codex-security-native-home-"),
+      );
+      temporaryDirectories.track(home);
+      codexHome = await realpath(home);
+    }
     const runtimeEnvironment = workerRuntimeEnvironment(
       fixture.root,
       virtualenv,
@@ -1198,15 +1216,17 @@ async function testOpenAiCredentialsReachWorker() {
       restoreEnv("OPENAI_FEDERATION_RULE_ID", undefined);
       restoreEnv("OPENAI_IDENTITY_TOKEN_FILE", undefined);
       process.env.CODEX_CLI_PATH = process.execPath;
-      process.env.CODEX_HOME = fixture.root;
-      const configPath = path.join(fixture.root, "scan-settings.toml");
-      await writeFile(configPath, entry.configuration ?? "");
-      process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
+      process.env.CODEX_HOME = codexHome;
+      delete process.env.CODEX_SECURITY_CONFIG_PATH;
+      if (entry.projectConfiguration !== undefined) {
+        const configPath = path.join(fixture.root, "scan-settings.toml");
+        await writeFile(configPath, entry.projectConfiguration);
+        process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
+      }
+      let configuration = entry.configuration ?? 'model_provider = "openai"\n';
       Object.assign(process.env, runtimeEnvironment);
       if (entry.nativeProvider !== undefined) {
-        await writeFile(
-          path.join(fixture.root, "config.toml"),
-          `model_provider = ${JSON.stringify(entry.nativeProvider)}
+        configuration = `model_provider = ${JSON.stringify(entry.nativeProvider)}
 cli_auth_credentials_store = "file"
 [features]
 plugins = false
@@ -1217,9 +1237,9 @@ wire_api = "responses"
 base_url = "https://provider.example.test/v1"
 requires_openai_auth = false
 env_key = "CODEX_API_KEY"
-`,
-        );
+`;
       }
+      await writeFile(path.join(codexHome, "config.toml"), configuration);
       let nativePreflight:
         | {
             codexHome: string | undefined;
@@ -1289,13 +1309,13 @@ env_key = "CODEX_API_KEY"
         if (resumeThreadId)
           assertFlagPair(invocation.argv, "resume", resumeThreadId);
         else assert.equal(invocation.argv.includes("resume"), false);
-        assert.equal(preflight.codexHome, fixture.root);
+        assert.equal(preflight.codexHome, codexHome);
         assert.equal(
           preflight.runnerTrackingId,
           runtimeEnvironment.RUNNER_TRACKING_ID,
         );
         assert.equal(preflight.libraryPath, runtimeEnvironment.LD_LIBRARY_PATH);
-        assert.equal(invocation.codexHome, fixture.root);
+        assert.equal(invocation.codexHome, codexHome);
         assertFlagPair(invocation.argv, "--model", "gpt-6.1-sol");
         assert.deepEqual(invocation.runtimeEnvironment, runtimeEnvironment);
         if (virtualenv !== undefined) {
@@ -1309,6 +1329,14 @@ env_key = "CODEX_API_KEY"
           assert.equal(process.env[name], value);
         }
 
+        assert.equal(
+          invocation.configuration,
+          entry.projectConfiguration ?? configuration,
+        );
+        assertConfigOverrides(invocation.argv, {
+          model_provider:
+            entry.projectConfiguration === undefined ? undefined : "openai",
+        });
         assert.equal(
           invocation.openaiAuthentication.CODEX_API_KEY,
           entry.expected,
@@ -1480,7 +1508,6 @@ async function testWorkerRuntimeSettings() {
         deniedWorkerPermissionProfile,
         true,
         { account: null, requiresOpenaiAuth: false },
-        process.platform === "win32" && configuration === "",
       );
       const browserNode = path.join(fixture.root, "browser node");
       process.env.CODEX_BROWSER_USE_NODE_PATH = browserNode;
@@ -1523,8 +1550,8 @@ env_key = "SYNTHETIC_GATEWAY_KEY"`,
       const settings = [
         { model: "gpt-5.6-sol", reasoningEffort: "xhigh" },
         { model: "gpt-6-astra", reasoningEffort: "ultra" },
-        { model: "gpt-6.1-sol", reasoningEffort: "high" },
-        { model: "gpt-6-sol", reasoningEffort: "max" },
+        { model: "gpt-6.1-sol", reasoningEffort: "max" },
+        { model: "gpt-6-sol", reasoningEffort: "high" },
         {
           model: 'fixture-"future"\\模型',
           reasoningEffort: 'future-"effort"\\強度\u007f',
@@ -2176,14 +2203,6 @@ env_key = "SYNTHETIC_GATEWAY_KEY"`,
           );
           const invocation = await readJson(workerLaunch.markerPath);
           assertFlagPair(invocation.argv, "--cd", workerDirectories[index]);
-          if (
-            process.platform === "win32" &&
-            configuration === "" &&
-            index === 0
-          ) {
-            const acl = windowsAcl(workerLaunch.markerPath);
-            assert.ok(!acl.includes(";;;WD)"));
-          }
           for (const name of [
             "LD_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",

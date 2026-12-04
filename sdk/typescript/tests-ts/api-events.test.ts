@@ -263,7 +263,6 @@ describe("one-shot scan events", () => {
     for (const source of [
       "OPENROUTER_API_KEY",
       "FIREWORKS_API_KEY",
-      "CHEAPER_INFERENCE_API_KEY",
       "CUSTOM_GATEWAY_TOKEN",
     ] as const) {
       for (const status of ["not_granted", "unknown"] as const) {

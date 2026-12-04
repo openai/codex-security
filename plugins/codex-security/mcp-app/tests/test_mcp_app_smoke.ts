@@ -9,6 +9,7 @@ import { readOnlyParentSandboxState } from "./sandbox-state.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -62,9 +63,14 @@ const continuationQuestion = {
 };
 
 const sourcePluginRoot = path.resolve(import.meta.dirname, "../..");
+const sdkRoot = path.resolve(sourcePluginRoot, "../../sdk/typescript");
+// build_mcp_app.mjs includes the saved assessment reader when the SDK is installed.
+const includesSdkValidation =
+  existsSync(path.join(sdkRoot, "src/plugin-validation.ts")) &&
+  existsSync(path.join(sdkRoot, "node_modules"));
 const pluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
   ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.resolve(sourcePluginRoot, "../../sdk/typescript/_bundled_plugin");
+  : path.join(sdkRoot, "_bundled_plugin");
 const mcpAppRoot = path.join(sourcePluginRoot, "mcp-app");
 const pluginManifest = await readJson(
   pluginRoot,
@@ -102,7 +108,6 @@ assert.deepEqual(
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "FIREWORKS_API_KEY",
-    "CHEAPER_INFERENCE_API_KEY",
     "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_LOCATION",
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -583,6 +588,7 @@ async function assertHeadlessStandardScanWorksWithoutUiCapability() {
     assert.equal(result.scan.model, "gpt-5.6-sol");
     assert.equal(result.scan.reasoningEffort, "high");
     assert.equal(result.scan.userContext, headlessContext);
+    assert.equal(result.investigationPolicy, undefined);
 
     const joined = await headlessServer.callTool(4, {
       name: "start_codex_security_standard_scan",
@@ -593,6 +599,16 @@ async function assertHeadlessStandardScanWorksWithoutUiCapability() {
       _meta: { "openai/threadId": ownerThread },
     });
     assertNoError(joined);
+    for (const empty of [started.result, joined.result]) {
+      assert.equal(
+        Object.hasOwn(empty.structuredContent, "reviewerFeedbackPath"),
+        false,
+      );
+      assert.doesNotMatch(
+        empty.content[0].text,
+        /false_positive_feedback\.json/u,
+      );
+    }
     assert.equal(joined.result.structuredContent.startDisposition, "joined");
     assert.equal(joined.result.structuredContent.scanId, result.scanId);
     assert.match(
@@ -634,6 +650,17 @@ async function assertHeadlessStandardScanWorksWithoutUiCapability() {
     });
     assertToolError(standardInventory, /only available for Deep or diff scans/);
 
+    const allowance = await headlessServer.callSuccessfulTool(80, {
+      name: "update_codex_security_scan_context",
+      arguments: {
+        scanId: result.scanId,
+        handoffClaimToken: result.handoffClaimToken,
+        maxTimeMinutes: 3,
+      },
+      _meta: { "openai/threadId": ownerThread },
+    });
+    const policy = allowance.structuredContent.investigationPolicy;
+    assert.equal(typeof policy, "string");
     await headlessServer.callSuccessfulTool(81, {
       name: "update_codex_security_scan_progress",
       arguments: {
@@ -660,20 +687,55 @@ async function assertHeadlessStandardScanWorksWithoutUiCapability() {
       "discovery",
     );
 
+    assert.equal(
+      rejoinedAfterPreflight.structuredContent.scanId,
+      result.scanId,
+    );
+    assert.equal(
+      rejoinedAfterPreflight.structuredContent.handoffClaimToken,
+      result.handoffClaimToken,
+    );
+    assert.equal(
+      rejoinedAfterPreflight.structuredContent.investigationPolicy,
+      policy,
+    );
+    assert.ok(rejoinedAfterPreflight.content[0].text.includes(policy));
+
     for (const threadSource of [undefined, "security_scan"]) {
       let scan = result;
       if (threadSource) {
-        const usageScan = await headlessServer.callSuccessfulTool(83, {
+        const launch = {
           name: "start_codex_security_standard_scan",
           arguments: {
             targetPath: target,
             userContext: "Check completion usage.",
           },
           _meta: { "openai/threadId": ownerThread },
-        });
+        };
+        const usageScan = await headlessServer.callSuccessfulTool(83, launch);
         scan = usageScan.structuredContent;
         assert.equal(scan.startDisposition, "created");
         assert.notEqual(scan.scanId, result.scanId);
+        const rejoined = await headlessServer.callSuccessfulTool(85, launch);
+        assert.equal(rejoined.structuredContent.startDisposition, "joined");
+        assert.equal(rejoined.structuredContent.scanId, scan.scanId);
+        const feedbackPath = path.join(
+          scan.scanDir,
+          "artifacts",
+          "01_context",
+          "false_positive_feedback.json",
+        );
+        for (const response of [usageScan, rejoined]) {
+          assert.equal(
+            response.structuredContent.reviewerFeedbackPath,
+            feedbackPath,
+          );
+          assert.ok(response.content[0].text.includes(feedbackPath));
+        }
+        assert.equal(
+          (await readJson(feedbackPath))[0].sourceScanId,
+          result.scanId,
+        );
       }
       await writeCompletedContract(
         scan.scanDir,
@@ -730,6 +792,16 @@ async function assertHeadlessStandardScanWorksWithoutUiCapability() {
           completed.structuredContent.scan.usage.completion,
           undefined,
         );
+        await headlessServer.callSuccessfulTool(84, {
+          name: "set_codex_security_finding_triage",
+          arguments: {
+            occurrenceId:
+              completed.structuredContent.scan.findings[0].occurrenceId,
+            status: "closed",
+            closeReason: "false_positive",
+            note: "The fixture checks the path before the write.",
+          },
+        });
       }
     }
   } finally {
@@ -2308,6 +2380,21 @@ try {
   assert.equal(updatedContext.scan.userContext, longUserContext);
   assert.equal(updatedContext.workspace.userContext, longUserContext);
 
+  const budget = await testServer.callSuccessfulTool(92012, {
+    name: "update_codex_security_scan_context",
+    arguments: { handoffClaimToken, scanId, maxTimeMinutes: 2.5 },
+    _meta: { "openai/threadId": "fixture-thread" },
+  });
+  assert.equal(budget.structuredContent.scan.userContext, longUserContext);
+  const policy = budget.structuredContent.investigationPolicy;
+  assert.ok(typeof policy === "string" && policy.includes("2.5"));
+  const resumedBudget = await testServer.callSuccessfulTool(92019, {
+    name: "get_codex_security_scan_context",
+    arguments: { handoffClaimToken, scanId },
+    _meta: { "openai/threadId": "fixture-thread" },
+  });
+  assert.ok(resumedBudget.content[0].text.includes(policy));
+
   const appUserContext = "Focus on account recovery. ".repeat(120).trim();
   const appUpdatedContext = await callStructuredTool(92011, {
     name: "update_codex_security_scan_context_from_app",
@@ -2399,6 +2486,11 @@ try {
     name: "complete_codex_security_scan",
     arguments: { handoffClaimToken, scanId },
   });
+  const historical = await testServer.callSuccessfulTool(92029, {
+    name: "get_codex_security_scan_context",
+    arguments: { handoffClaimToken, scanId },
+  });
+  assert.equal(historical.structuredContent.investigationPolicy, undefined);
   assert.deepEqual(completed.structuredContent.scan.warnings, [
     "Directory contents changed while the scan was running; results were saved for the original snapshot.",
   ]);
@@ -2577,7 +2669,9 @@ try {
   assert.deepEqual(Object.keys(stage.result.structuredContent), ["scan"]);
   const scopedScan = stage.result.structuredContent.scan;
   assert.deepEqual(scopedScan.findings, [
-    { ...original, continuumAssessment: modelAssessment },
+    includesSdkValidation
+      ? { ...original, continuumAssessment: modelAssessment }
+      : original,
   ]);
   assert.deepEqual(Object.keys(scopedScan).sort(), [
     "findings",
@@ -2735,10 +2829,12 @@ try {
   assertNoError(refreshedStage);
   const refreshedFinding =
     refreshedStage.result.structuredContent.scan.findings[0];
-  assert.deepEqual(refreshedFinding.continuumAssessment, {
-    ...modelAssessment,
-    freshness: { stale: true },
-  });
+  assert.deepEqual(
+    refreshedFinding.continuumAssessment,
+    includesSdkValidation
+      ? { ...modelAssessment, freshness: { stale: true } }
+      : undefined,
+  );
   assert.deepEqual(refreshedFinding.remediationTests, remediationCriteria);
   await rm(configFile);
   await rm(configFile + ".result");
