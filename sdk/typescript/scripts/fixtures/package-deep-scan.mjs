@@ -394,7 +394,6 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
     pluginRoot,
     executable,
   );
-  Object.assign(f.env, staleTarget);
   let configPath;
   if (changeInput) {
     f.env.PACKAGE_DEEP_CHANGE_INPUT = join(f.home, "instructions.md");
@@ -420,6 +419,8 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
   );
   const owner = "package-sdk-owner";
   f.env.PACKAGE_DEEP_PARENT_THREAD = owner;
+  // Native MCP does not inherit the SDK's target environment bindings.
+  const sdkEnvironment = { ...f.env, ...staleTarget };
   let scanId;
   const client = new sdk.CodexSecurity(
     {
@@ -431,12 +432,12 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
       }),
     },
     {
-      environment: f.env,
+      environment: sdkEnvironment,
       prepareRuntime: async () => ({
         codexHome: f.home,
         configPath,
         deepScanConfigPath: join(f.home, "deep-scan-config.toml"),
-        environment: f.env,
+        environment: sdkEnvironment,
         credentialsAvailable: true,
         plugin: {
           pluginRoot,
@@ -505,13 +506,14 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
         paused.coordinatorGeneration,
       );
       const rpc = await server(f);
+      let target;
       try {
         const result = await rpc.call(
           "start_codex_security_deep_scan",
           { scanId },
           metadata(f, owner),
         );
-        await assertDraft(result.manifestPath);
+        target = (await assertDraft(result.manifestPath)).scan.target;
       } finally {
         await rpc.close();
       }
@@ -530,18 +532,11 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
         ),
       );
       assert.deepEqual(await readFile(accepted[0].resultManifestPath), receipt);
-      await assertExecutions(f, scanId);
+      await assertExecutions(f, scanId, target, true);
       return;
     }
     const result = await operation;
-    const { targetId, displayName, snapshotDigest } =
-      result.manifest.scan.target;
-    await assertExecutions(f, scanId, {
-      kind: "directory_snapshot",
-      targetId,
-      displayName,
-      snapshotDigest,
-    });
+    await assertExecutions(f, scanId, result.manifest.scan.target);
     assert.equal(result.threadId, owner);
     assert.equal(result.manifest.scan.status, "completed");
     assert.ok(result.manifest.scan.artifacts.length);
@@ -563,6 +558,7 @@ async function assertDraft(path) {
   );
   assert.deepEqual(findings.findings, []);
   assert.ok(document.scan.target);
+  return document;
 }
 
 async function readExecutions(f) {
@@ -578,7 +574,15 @@ async function readExecutions(f) {
   }
 }
 
-async function assertExecutions(f, scanId, expectedTarget = {}) {
+async function assertExecutions(f, scanId, target, resumedInMcp = false) {
+  const expectedTarget = target
+    ? {
+        kind: "directory_snapshot",
+        targetId: target.targetId,
+        displayName: target.displayName,
+        snapshotDigest: target.snapshotDigest,
+      }
+    : {};
   const executions = await readExecutions(f);
   for (const execution of executions) {
     assert.equal(
@@ -596,8 +600,11 @@ async function assertExecutions(f, scanId, expectedTarget = {}) {
     executions.filter((entry) => entry.phase === "preflight").length,
     3 + incomplete,
   );
-  for (const execution of workers) {
-    assert.deepEqual(execution.target, expectedTarget);
+  for (const [index, execution] of workers.entries()) {
+    assert.deepEqual(
+      execution.target,
+      resumedInMcp && index > 0 ? {} : expectedTarget,
+    );
     assert.equal(execution.scanId, scanId);
     assert.equal(execution.home, f.home);
     assert.equal(execution.hasApiKey, true);
