@@ -350,17 +350,27 @@ async function runCampaign(
       knowledgeByMode[mode] = { failure: { error } };
     }
   }
-  await ensureManifest(
+  const saveManifest = await prepareManifest(
     join(output, "manifest.json"),
     tasks,
     options,
     knowledgeByMode,
   );
-  const receipts = await readReceipts(
+  const { receipts, interrupted } = await readReceipts(
     ledger,
     new Map(tasks.map((task) => [task.id.toLowerCase(), task.id])),
-    options.recoverScan !== undefined,
   );
+  await saveManifest?.();
+  if (interrupted !== undefined) {
+    if (options.recoverScan !== undefined) {
+      await writeFile(
+        `${ledger}.interrupted-${randomUUID()}`,
+        interrupted.tail,
+        { flag: "wx", mode: 0o600 },
+      );
+    }
+    await truncate(ledger, interrupted.offset);
+  }
   const pending: MultiscanTask[] = [];
   const rejectedCompleted = new Set<string>();
   let completed = 0;
@@ -738,6 +748,11 @@ async function runCampaign(
           if (options.signal?.aborted && options.recoverScan !== undefined)
             options.signal.throwIfAborted();
           if (pool && !reservation) exhaustedBudget = true;
+          if (attempt === 0) {
+            // Recovery can fail before it selects an existing or fresh attempt.
+            attempt = nextAttempt();
+            scanDir = join(artifactRoot, `attempt-${attempt}`);
+          }
           if (error instanceof ScanCostLimitExceededError) {
             cost = error.cost;
             reservation?.record(cost);
@@ -1121,7 +1136,7 @@ async function recoverLock(
   }
 }
 
-async function ensureManifest(
+async function prepareManifest(
   path: string,
   tasks: MultiscanTask[],
   options: Pick<
@@ -1134,7 +1149,7 @@ async function ensureManifest(
     | "config"
   >,
   knowledgeByMode: MultiscanKnowledge,
-): Promise<void> {
+): Promise<(() => Promise<void>) | undefined> {
   const knowledgeDigests: Partial<Record<ScanMode, string | null>> =
     Object.fromEntries(
       Object.entries(knowledgeByMode).map(([mode, knowledge]) => [
@@ -1170,45 +1185,44 @@ async function ensureManifest(
         }),
   };
   const expected = `${JSON.stringify(manifest, null, 2)}\n`;
-  try {
-    await writeFile(path, expected, { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const existing = await readFile(path, "utf8");
-    if (existing === expected) return;
-    const { knowledgeBaseDigests: savedDigests = {}, ...savedInputs } =
-      JSON.parse(existing) as Record<string, unknown> & {
-        knowledgeBaseDigests?: Partial<Record<ScanMode, string | null>>;
-      };
-    const { knowledgeBaseDigests: _, ...expectedInputs } = manifest;
-    const mismatch = (): never => {
-      throw new Error(
-        "Multiscan manifest does not match existing output directory.",
-      );
+  const existing = await readFile(path, "utf8").catch(undefinedIfMissingFile);
+  if (existing === undefined)
+    return () => writeFile(path, expected, { flag: "wx", mode: 0o600 });
+  if (existing === expected) return;
+  const { knowledgeBaseDigests: savedDigests = {}, ...savedInputs } =
+    JSON.parse(existing) as Record<string, unknown> & {
+      knowledgeBaseDigests?: Partial<Record<ScanMode, string | null>>;
     };
-    if (JSON.stringify(savedInputs) !== JSON.stringify(expectedInputs))
+  const { knowledgeBaseDigests: _, ...expectedInputs } = manifest;
+  const mismatch = (): never => {
+    throw new Error(
+      "Multiscan manifest does not match existing output directory.",
+    );
+  };
+  if (JSON.stringify(savedInputs) !== JSON.stringify(expectedInputs))
+    mismatch();
+  const boundDigests = { ...savedDigests };
+  for (const mode of Object.keys({
+    ...savedDigests,
+    ...knowledgeDigests,
+  }) as ScanMode[]) {
+    const saved = savedDigests[mode];
+    const current = knowledgeDigests[mode];
+    if (
+      saved === undefined ||
+      current === undefined ||
+      (saved !== null && current !== null && saved !== current)
+    ) {
       mismatch();
-    const boundDigests = { ...savedDigests };
-    for (const mode of Object.keys({
-      ...savedDigests,
-      ...knowledgeDigests,
-    }) as ScanMode[]) {
-      const saved = savedDigests[mode];
-      const current = knowledgeDigests[mode];
-      if (
-        saved === undefined ||
-        current === undefined ||
-        (saved !== null && current !== null && saved !== current)
-      ) {
-        mismatch();
-      }
-      boundDigests[mode] = saved ?? current;
     }
-    // Preserve bound modes when their inputs are temporarily unavailable.
-    if (Object.keys(boundDigests).length > 0)
-      manifest.knowledgeBaseDigests = boundDigests;
-    const bound = `${JSON.stringify(manifest, null, 2)}\n`;
-    if (bound !== existing) {
+    boundDigests[mode] = saved ?? current;
+  }
+  // Preserve bound modes when their inputs are temporarily unavailable.
+  if (Object.keys(boundDigests).length > 0)
+    manifest.knowledgeBaseDigests = boundDigests;
+  const bound = `${JSON.stringify(manifest, null, 2)}\n`;
+  if (bound !== existing)
+    return async () => {
       const temporary = `${path}.${randomUUID()}.tmp`;
       try {
         await writeFile(temporary, bound, { flag: "wx", mode: 0o600 });
@@ -1216,33 +1230,36 @@ async function ensureManifest(
       } finally {
         await rm(temporary, { force: true });
       }
-    }
-  }
+    };
 }
 
 async function readReceipts(
   path: string,
   campaignIds: ReadonlyMap<string, string>,
-  preserveInterrupted = false,
-): Promise<Map<string, MultiscanHistory>> {
+): Promise<{
+  receipts: Map<string, MultiscanHistory>;
+  interrupted?: { offset: number; tail: Buffer };
+}> {
+  const receipts = new Map<string, MultiscanHistory>();
   let contents: Buffer;
   try {
     contents = await readFile(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { receipts };
     throw error;
   }
   const end = contents.lastIndexOf(10) + 1;
   const lines = contents.subarray(0, end).toString("utf8").split("\n");
-  const receipts = new Map<string, MultiscanHistory>();
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
     let saved;
+    let id: string;
     try {
       saved = JSON.parse(line);
       if (!isValidTaskId(saved?.id))
         throw new Error("Expected a receipt with a valid task id");
-      const taskId = campaignIds.get(saved.id.toLowerCase());
+      id = saved.id.toLowerCase();
+      const taskId = campaignIds.get(id);
       if (taskId === undefined)
         throw new Error("Receipt task id is absent from the campaign manifest");
       if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
@@ -1294,7 +1311,6 @@ async function readReceipts(
       ? saved.warnings.filter((warning: unknown) => typeof warning === "string")
       : undefined;
     const receipt = saved as MultiscanReceipt;
-    const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
     receipts.set(id, {
       maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
@@ -1305,17 +1321,11 @@ async function readReceipts(
           : receipt,
     });
   }
-  if (contents.at(-1) !== 10) {
-    const partial = contents.subarray(end);
-    if (preserveInterrupted) {
-      await writeFile(`${path}.interrupted-${randomUUID()}`, partial, {
-        flag: "wx",
-        mode: 0o600,
-      });
-    }
-    await truncate(path, end);
-  }
-  return receipts;
+  if (end === contents.length) return { receipts };
+  return {
+    receipts,
+    interrupted: { offset: end, tail: contents.subarray(end) },
+  };
 }
 
 async function hasArtifacts(path: string): Promise<boolean> {

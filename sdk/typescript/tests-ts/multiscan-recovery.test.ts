@@ -695,6 +695,82 @@ describe("multiscan", () => {
     },
   );
 
+  test("rejects corrupt receipts before binding repaired knowledge inputs", async () => {
+    const { paths } = await repositoryFixture("knowledge-repair");
+    const document = join(paths.root, "context.md");
+    const run = mock(completeRun);
+    const configured = options(paths, client(run), {
+      knowledgeBasePaths: [document],
+      maxAttempts: 1,
+    });
+    const initial = await runMultiscan(configured);
+    expect(initial.failed).toBe(1);
+    const manifest = join(paths.output, "manifest.json");
+    const before = await readFile(manifest);
+    const original = await readFile(initial.resultsPath);
+    const [receipt] = await results(initial.resultsPath);
+    const damaged = `${JSON.stringify({ ...receipt, status: "pending" })}\n`;
+    await writeFile(initial.resultsPath, damaged);
+    await writeFile(document, "Provisional context.");
+
+    for (const recoverScan of [undefined, async () => undefined]) {
+      await expect(
+        runMultiscan({ ...configured, recoverScan }),
+      ).rejects.toThrow(`${initial.resultsPath}:1:`);
+      expect(await readFile(manifest)).toEqual(before);
+      expect(await readFile(initial.resultsPath, "utf8")).toBe(damaged);
+    }
+    expect(run).not.toHaveBeenCalled();
+
+    await writeFile(initial.resultsPath, original);
+    await writeFile(document, "Corrected context.");
+    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+  });
+
+  test("recovery records a valid attempt when the budget runs out before dispatch", async () => {
+    const { paths, source } = await repositoryFixture("recovery-budget");
+    await writeFile(
+      paths.input,
+      `id,repository,revision\nfirst,${source.path},${source.revision}\nsecond,${source.path},${source.revision}\n`,
+    );
+    const document = join(paths.root, "context.md");
+    const run = mock<SecurityClient["run"]>(async (_repo, scan = {}) =>
+      Object.assign(await completedScan(scan.outputDir!), {
+        cost: {
+          model: "synthetic-model",
+          inputTokens: 1,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          outputTokens: 1,
+          estimatedUsd: 2,
+        },
+      }),
+    );
+    const configured = options(paths, client(run), {
+      knowledgeBasePaths: [document],
+      maxAttempts: 1,
+      maxTotalCostUsd: 1,
+    });
+    await runMultiscan(configured);
+    await writeFile(document, "Recovered context.");
+    const recoverScan = async () => undefined;
+    const recovered = await runMultiscan({ ...configured, recoverScan });
+    expect(recovered).toMatchObject({ completed: 1, failed: 1 });
+    const last = (await results(recovered.resultsPath)).at(-1);
+    expect(last).toMatchObject({
+      id: "second",
+      status: "failed",
+      attempt: 2,
+      outputDir: join(paths.output, "artifacts", "second", "attempt-2"),
+    });
+    expect(last?.["error"]).toContain("invocation cost limit is exhausted");
+    expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
+      completed: 2,
+      skipped: 1,
+      failed: 0,
+    });
+  });
+
   test.each(["rerun", "recover receipt", "recover directory"])(
     "preserves exhausted attempt numbers on %s",
     async (mode) => {
