@@ -420,6 +420,40 @@ describe("integration command dispatch", () => {
     }
   });
 
+  test.skipIf(process.platform !== "win32")(
+    "MCP registration preserves relative Windows launchers and their arguments",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("cli-mcp-relative-");
+      const { home, project, run } = await isolatedCli(temp.path);
+      await writeFile(join(project, "server with spaces.exe"), "");
+      await writeFile(join(temp.path, "répertoire server.exe"), "");
+      await writeFile(join(project, "server.exe"), "");
+      const cases = [
+        [".\\server with spaces.exe", ".\\server with spaces.exe", []],
+        ["..\\répertoire server.exe", "..\\répertoire server.exe", []],
+        [
+          '.\\server.exe --label "two words"',
+          ".\\server.exe",
+          ["--label", "two words"],
+        ],
+      ] as const;
+      for (const [launcher, command, args] of cases) {
+        const result = await run(
+          "mcp",
+          "add",
+          "--agent=cursor",
+          `--command=${launcher}`,
+          "--json",
+        );
+        expect(result.status, result.stderr).toBe(0);
+        const config = JSON.parse(
+          await readFile(join(home, ".cursor", "mcp.json"), "utf8"),
+        );
+        expect(config.mcpServers["codex-security"]).toEqual({ command, args });
+      }
+    },
+  );
+
   test("project registration keeps linked configurations inside the project", async () => {
     await using temp = await scopedTemporaryDirectory("cli-project-links-");
     const { home, project, run } = await isolatedCli(temp.path);
