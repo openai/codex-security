@@ -1,5 +1,5 @@
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { readdir, realpath } from "node:fs/promises";
+import { isAbsolute, join, parse, resolve } from "node:path";
 import {
   resolveCodexProfile,
   selectedScanProfile,
@@ -38,16 +38,34 @@ export async function scanSkillConfig(
   if (configured !== undefined && !isRecord(configured)) return config;
   const entries = configured?.["config"];
   if (entries !== undefined && !Array.isArray(entries)) return config;
-  const selection = {
+  const retained = await Promise.all(
+    (entries ?? []).map(async (entry) => {
+      if (
+        !isRecord(entry) ||
+        entry["name"] !== undefined ||
+        typeof entry["enabled"] !== "boolean"
+      )
+        return entry;
+      const path = entry["path"];
+      if (typeof path !== "string" || !isAbsolute(path)) return entry;
+      // A Windows path rooted without a drive still depends on the base path.
+      if (process.platform === "win32" && parse(path).root.length === 1)
+        return entry;
+      const absolute = resolve(path);
+      if (paths.has(absolute)) return undefined;
+      // Codex keeps the normalized spelling when the full path cannot be resolved.
+      const canonical = await realpath(absolute).catch(() => absolute);
+      return paths.has(canonical) ? undefined : entry;
+    }),
+  );
+  const selection: JsonObject = {
     ...configured,
     config: [
-      ...(entries ?? []).filter(
-        (entry) => !isRecord(entry) || !paths.has(String(entry["path"])),
-      ),
+      ...retained.filter((entry) => entry !== undefined),
       // Codex resolves path aliases and applies the last matching rule.
       ...Array.from(paths, (path) => ({ path, enabled: false })),
     ],
-  } as JsonObject;
+  };
   const updated = structuredClone(config);
   updated["skills"] = selection;
   const profile = selectedScanProfile(updated);

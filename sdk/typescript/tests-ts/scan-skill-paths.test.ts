@@ -1,5 +1,5 @@
 import { mkdir, symlink, writeFile } from "node:fs/promises";
-import { join, relative, toNamespacedPath } from "node:path";
+import { dirname, join, relative, toNamespacedPath } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { scanSkillConfig } from "../src/scan-skill-paths.js";
@@ -170,6 +170,79 @@ test.each([false, true])(
     }
   },
 );
+
+test("replaces absolute aliases of cached skills and preserves relative rules", async () => {
+  const { root, home, plugin, blocked } = await fixture();
+  const path = blocked[0]!.path;
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, "Synthetic workflow.");
+  const link = join(root, "linked install");
+  const windows = process.platform === "win32";
+  await symlink(plugin.installedRoot, link, windows ? "junction" : "dir");
+  const aliases = [
+    join(link, relative(plugin.installedRoot, path)),
+    `${dirname(path)}//./SKILL.md`,
+    ...(windows
+      ? [path.replaceAll("\\", "/"), toNamespacedPath(path), path.toLowerCase()]
+      : []),
+  ];
+  const keep = { path: "skills/deep-security-scan/SKILL.md", enabled: true };
+  const rootRelative =
+    windows && /^[a-z]:/iu.test(path)
+      ? [{ path: path.slice(2), enabled: true }]
+      : [];
+  const missing = {
+    path: join(link, relative(plugin.installedRoot, blocked[1]!.path)),
+    enabled: false,
+  };
+  const config = [
+    keep,
+    ...rootRelative,
+    missing,
+    ...aliases.map((path) => ({ path, enabled: true })),
+  ];
+  const actual = await scanSkillConfig({ skills: { config } }, plugin, home);
+  expect(selection(actual)).toEqual(
+    selection({
+      skills: { config: [keep, ...rootRelative, missing, ...blocked] },
+    }),
+  );
+});
+
+test("preserves invalid cached skill rules for Codex to diagnose", async () => {
+  const { home, plugin, blocked } = await fixture();
+  const path = blocked[0]!.path;
+  const alias = `${dirname(path)}//./SKILL.md`;
+  const rules: JsonObject[] = [
+    { path, enabled: "invalid" },
+    { path: alias },
+    { path: alias, name: "ambiguous", enabled: true },
+  ];
+  const config = { skills: { config: rules } };
+  const actual = await scanSkillConfig(config, plugin, home);
+  expect(selection(resolveCodexProfile(actual))).toEqual(
+    selection({ skills: { config: [...rules, ...blocked] } }),
+  );
+});
+
+test("null skill overrides still disable cached skills in the resolved profile", async () => {
+  const { home, plugin, blocked } = await fixture();
+  const configs: JsonObject[] = [
+    { skills: null },
+    { skills: { config: null } },
+    {
+      skills: { config: [{ ...blocked[0]!, enabled: true }] },
+      profile: "active",
+      profiles: { active: { skills: null } },
+    },
+  ];
+  for (const config of configs) {
+    const actual = await scanSkillConfig(config, plugin, home);
+    expect(selection(resolveCodexProfile(actual))).toEqual(
+      selection({ skills: { config: blocked } }),
+    );
+  }
+});
 
 test("inherits root skill rules when the selected profile's rules are null", async () => {
   const { home, plugin, blocked } = await fixture();
