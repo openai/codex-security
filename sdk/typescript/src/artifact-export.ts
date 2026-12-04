@@ -9,8 +9,11 @@ import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
 import { CodexSecurityError } from "./errors.js";
-import { relativePathIsOutside as isOutsidePath } from "./targets.js";
-import { campaignCommandEnvironment } from "./trusted-executable.js";
+import {
+  pathAncestors,
+  relativePathIsOutside as isOutsidePath,
+} from "./targets.js";
+import { campaignCommandEnvironment, isWithin } from "./trusted-executable.js";
 import {
   type PluginPythonOptions,
   bundledPluginRoot,
@@ -328,11 +331,7 @@ export async function resolveArtifactExportOutput(
     );
     let traversedSymlink = false;
     let expectedOutput: string | undefined;
-    for (
-      let directory = dirname(arguments_.output);
-      ;
-      directory = dirname(directory)
-    ) {
+    for (const directory of pathAncestors(dirname(arguments_.output))) {
       const metadata = await lstat(directory).catch(
         (error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return undefined;
@@ -351,9 +350,9 @@ export async function resolveArtifactExportOutput(
           relative(directory, arguments_.output),
         );
         if (
-          !isOutsidePath(relative(canonicalCurrent, canonicalDirectory)) &&
+          isWithin(canonicalCurrent, canonicalDirectory) &&
           (traversedSymlink ||
-            isOutsidePath(relative(canonicalCurrent, outputPath)) ||
+            !isWithin(canonicalCurrent, outputPath) ||
             relative(expectedOutput, outputPath) !== "")
         ) {
           throw new CodexSecurityError(
@@ -364,11 +363,7 @@ export async function resolveArtifactExportOutput(
       // An external alias may select the repository, but links below it are
       // repository-owned. Check ancestors before counting the current link.
       traversedSymlink ||= metadata?.isSymbolicLink() ?? false;
-      if (
-        relative(currentDirectory, directory) === "" ||
-        dirname(directory) === directory
-      )
-        break;
+      if (relative(currentDirectory, directory) === "") break;
     }
   }
   return {

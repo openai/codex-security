@@ -24,6 +24,7 @@ import {
   bindImportedFindings,
   parseImportedFindings,
 } from "./findings-import.js";
+import { pathAncestors } from "./targets.js";
 import { ScanResult } from "./result.js";
 import {
   bundledPluginRoot,
@@ -82,14 +83,13 @@ async function readImportSource(
   if (!selected.isFile()) {
     throw new CodexSecurityError("Import source must be a regular file.");
   }
-  for (let parent = dirname(inputPath); ; parent = dirname(parent)) {
+  for (const parent of pathAncestors(dirname(inputPath))) {
     signal?.throwIfAborted();
     if ((await lstat(parent)).isSymbolicLink()) {
       throw new CodexSecurityError(
         "Import source must not traverse directory links. Use the direct filesystem path.",
       );
     }
-    if (dirname(parent) === parent) break;
   }
   const path = join(await realpath(dirname(inputPath)), basename(inputPath));
   const file = await open(

@@ -8,36 +8,32 @@ import {
   gitMarkerRoot,
   gitProtectionRoots,
   nullIfMissingPath,
+  pathAncestors,
 } from "./targets.js";
+
+function readIfPresent<T>(read: () => Promise<T>, signal?: AbortSignal) {
+  return abortable(() => read().catch(nullIfMissingPath), signal);
+}
 
 async function bareMetadataRoots(
   repository: string,
   signal?: AbortSignal,
 ): Promise<string[]> {
   const roots: string[] = [];
-  let directory = repository;
-  for (;;) {
+  for (const directory of pathAncestors(repository)) {
     signal?.throwIfAborted();
-    const present = async (name: string) =>
-      (await abortable(
-        () => lstat(join(directory, name)).catch(nullIfMissingPath),
-        signal,
-      )) !== null;
+    const entry = (name: string) =>
+      readIfPresent(() => lstat(join(directory, name)), signal);
     // Git also discovers bare repositories and linked metadata without .git.
-    const head = await abortable(
-      () => lstat(join(directory, "HEAD")).catch(nullIfMissingPath),
-      signal,
-    );
+    const head = await entry("HEAD");
     if (
       (head?.isFile() || head?.isSymbolicLink()) &&
-      ((await present("commondir")) ||
-        ((await present("objects")) && (await present("refs"))))
+      ((await entry("commondir")) ||
+        ((await entry("objects")) && (await entry("refs"))))
     )
       roots.push(directory);
-    const parent = dirname(directory);
-    if (parent === directory) return roots;
-    directory = parent;
   }
+  return roots;
 }
 
 async function metadataPointer(
@@ -45,17 +41,14 @@ async function metadataPointer(
   prefix: string,
   context: { directory: string; environment: NodeJS.ProcessEnv },
   signal?: AbortSignal,
-): Promise<string | undefined> {
-  const metadata = await abortable(
-    () => stat(path).catch(nullIfMissingPath),
-    signal,
-  );
-  if (!metadata?.isFile()) return undefined;
+): Promise<string | null> {
+  const metadata = await readIfPresent(() => stat(path), signal);
+  if (!metadata?.isFile()) return null;
   const text = await abortable(() => readFile(path, "utf8"), signal);
   if (!text.startsWith(prefix) || (prefix === "" && text.length === 0))
-    return undefined;
+    return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
-  if (prefix !== "" && payload.length === 0) return undefined;
+  if (prefix !== "" && payload.length === 0) return null;
   // Git checks emptiness before consuming the path as a NUL-terminated string.
   const value = payload.split("\0", 1)[0]!;
   // Preserve filesystem traversal through links before '..'.
@@ -70,64 +63,33 @@ async function metadataPointer(
       target = resolve(directory, value.slice(2));
     } else if (isAbsolute(value)) target = resolve(context.directory, value);
   }
-  return (
-    (await abortable(
-      () => realpath(target).catch(nullIfMissingPath),
-      signal,
-    )) ?? undefined
-  );
+  return await readIfPresent(() => realpath(target), signal);
 }
 
-async function associatedMetadataRoots(
+async function metadataStorage(
   directory: string,
   context: { directory: string; environment: NodeJS.ProcessEnv },
   signal?: AbortSignal,
-  configurationDirectory?: string,
-): Promise<string[]> {
-  const head = await abortable(
-    () => lstat(join(directory, "HEAD")).catch(nullIfMissingPath),
+): Promise<string | null> {
+  const head = await readIfPresent(
+    () => lstat(join(directory, "HEAD")),
     signal,
   );
-  if (!head || (!head.isFile() && !head.isSymbolicLink())) return [];
+  if (!head || (!head.isFile() && !head.isSymbolicLink())) return null;
   const commonMarker = join(directory, "commondir");
-  const hasCommon = await abortable(
-    () => lstat(commonMarker).catch(nullIfMissingPath),
-    signal,
-  );
-  const common = hasCommon
+  const hasCommon = await readIfPresent(() => lstat(commonMarker), signal);
+  const storage = hasCommon
     ? await metadataPointer(commonMarker, "", context, signal)
-    : undefined;
-  if (hasCommon && common === undefined) return [];
-  const storage = common ?? directory;
+    : directory;
+  if (storage === null) return null;
   for (const name of ["objects", "refs"]) {
-    const metadata = await abortable(
-      () => stat(join(storage, name)).catch(nullIfMissingPath),
+    const metadata = await readIfPresent(
+      () => stat(join(storage, name)),
       signal,
     );
-    if (!metadata?.isDirectory()) return [];
+    if (!metadata?.isDirectory()) return null;
   }
-  const roots = common === undefined ? [directory] : [directory, common];
-  if (
-    process.platform === "win32" &&
-    configurationDirectory !== undefined &&
-    configurationDirectory !== context.directory
-  ) {
-    // Git rereads commondir after changing to the discovered repository root.
-    roots.push(
-      ...(await associatedMetadataRoots(
-        directory,
-        {
-          ...context,
-          directory: await abortable(
-            () => canonicalConfigPath(configurationDirectory),
-            signal,
-          ),
-        },
-        signal,
-      )),
-    );
-  }
-  return roots;
+  return storage;
 }
 
 export async function localGitProtectionRoots(
@@ -139,10 +101,20 @@ export async function localGitProtectionRoots(
   const roots = new Set(
     await abortable(() => gitProtectionRoots(repository, signal), signal),
   );
-  const context = {
-    directory: await abortable(() => canonicalConfigPath(repository), signal),
-    environment,
-  };
+  const canonical = (path: string) =>
+    abortable(() => canonicalConfigPath(path), signal);
+  const context = { directory: await canonical(repository), environment };
+  async function protectStorage(directory: string, root: string) {
+    const storage = await metadataStorage(directory, context, signal);
+    if (storage === null) return;
+    roots.add(directory).add(storage);
+    if (process.platform === "win32" && root !== context.directory) {
+      // Git rereads commondir after changing to the discovered repository root.
+      const config = { directory: await canonical(root), environment };
+      const selected = await metadataStorage(directory, config, signal);
+      if (selected !== null) roots.add(selected);
+    }
+  }
   const paths = new Set([
     resolve(repository),
     context.directory,
@@ -151,43 +123,23 @@ export async function localGitProtectionRoots(
   for (const path of paths) {
     for (const root of await bareMetadataRoots(path, signal)) {
       roots.add(root);
-      for (const associated of await associatedMetadataRoots(
-        root,
-        context,
-        signal,
-        root,
-      ))
-        roots.add(associated);
+      await protectStorage(root, root);
     }
-    let directory = path;
-    for (;;) {
+    for (const directory of pathAncestors(path)) {
       signal?.throwIfAborted();
       const marker = join(directory, ".git");
-      const metadata = await abortable(
-        () => stat(marker).catch(nullIfMissingPath),
-        signal,
-      );
+      const metadata = await readIfPresent(() => stat(marker), signal);
       if (metadata !== null) {
         roots.add(directory);
         const gitDirectory = metadata.isDirectory()
           ? await abortable(() => realpath(marker), signal)
           : await metadataPointer(marker, "gitdir: ", context, signal);
-        if (gitDirectory !== undefined)
-          for (const associated of await associatedMetadataRoots(
-            gitDirectory,
-            context,
-            signal,
-            directory,
-          ))
-            roots.add(associated);
+        if (gitDirectory !== null)
+          await protectStorage(gitDirectory, directory);
       }
-      const parent = dirname(directory);
-      if (parent === directory) break;
-      directory = parent;
     }
   }
-  for (const root of [...roots])
-    roots.add(await abortable(() => canonicalConfigPath(root), signal));
+  for (const root of [...roots]) roots.add(await canonical(root));
   return [...roots];
 }
 

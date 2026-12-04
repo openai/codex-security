@@ -22,12 +22,14 @@ import {
   type RuntimeDatabase,
 } from "./runtime.js";
 
+type TargetRelation = "same-target" | "clone" | "shared-ancestor" | "unrelated";
+
 interface ScanTarget {
   id: string;
   target_path: string;
   repository_generation?: string | null;
-  originFallback?: boolean;
-  protectPython?: boolean;
+  /** Only caller-relative latest lookups classify targets. */
+  relation?: TargetRelation;
 }
 
 interface SavedCheckout {
@@ -100,23 +102,13 @@ export async function savedScanWorkbench(
     options.currentDirectory,
     options.signal,
   );
-  const liveTargets = targets.filter(
-    (target) => target.protectPython !== false,
+  const livePaths = targets.flatMap((row) =>
+    row.relation === "unrelated" ? [] : [row.target_path],
   );
   const protectedRoots = [
     ...callerRoots,
-    ...liveTargets.flatMap((row) => {
-      const root = checkouts.byTarget.get(row.target_path);
-      return root ? [root] : [];
-    }),
-    ...liveTargets.map((row) => row.target_path),
-    ...(
-      await Promise.all(
-        liveTargets.map((row) =>
-          gitProtectionRoots(row.target_path, options.signal),
-        ),
-      )
-    ).flat(),
+    ...new Set(livePaths.flatMap((path) => checkouts.byTarget.get(path) || [])),
+    ...(await savedDiscoveryRoots(undefined, livePaths, options.signal)),
   ];
   const discoveryProtectedRoots = await savedDiscoveryRoots(
     checkouts,
@@ -192,7 +184,7 @@ export async function savedScanWorkbench(
         );
         // Dedupe also accepts the same component of an independent same-origin clone.
         // Validate that clone's current ownership before using its saved history.
-        if (selected === undefined && candidate.originFallback) {
+        if (selected === undefined && candidate.relation === "clone") {
           selected = (await scansAt(candidate.target_path)).find(
             (scan) => isRecord(scan) && scan["scanId"] === candidate.id,
           );
@@ -497,11 +489,9 @@ async function latestTargets(
   signal?: AbortSignal,
 ): Promise<ScanTarget[]> {
   const paths = [...new Set(scans.map((scan) => scan.target_path))];
-  const related = new Map<string, { originFallback: boolean }>();
+  const related = new Map<string, TargetRelation>();
   for (const path of paths)
-    if (await sameFile(path, directory))
-      related.set(path, { originFallback: false });
-  const protectedAncestorPaths = new Set<string>();
+    if (await sameFile(path, directory)) related.set(path, "same-target");
   let gitMatchingUnavailable = false;
   const caller = await gitMarkerRoot(directory, signal, "outermost");
   if (caller !== null) {
@@ -536,57 +526,45 @@ async function latestTargets(
         signal?.throwIfAborted();
         if (related.has(path)) continue;
         const candidate = await gitHistoryIdentity(path, git, signal);
-        if (
-          candidate.commonDirectory === null &&
-          identity.commonDirectory !== null
-        ) {
+        if (identity.commonDirectory === null) continue;
+        if (candidate.commonDirectory === null) {
           const enclosing = await gitMarkerRoot(path, signal, "outermost");
-          if (enclosing !== null) {
-            const ancestor = await gitHistoryIdentity(enclosing, git, signal);
-            if (
-              ancestor.commonDirectory !== null &&
-              (await sameFile(
-                identity.commonDirectory,
-                ancestor.commonDirectory,
-              ))
-            )
-              protectedAncestorPaths.add(path);
-          }
+          if (enclosing === null) continue;
+          const ancestor = await gitHistoryIdentity(enclosing, git, signal);
+          if (
+            ancestor.commonDirectory !== null &&
+            (await sameFile(identity.commonDirectory, ancestor.commonDirectory))
+          )
+            related.set(path, "shared-ancestor");
+          continue;
         }
         if (
           identity.relativePath === null ||
           candidate.relativePath !== identity.relativePath
         )
           continue;
-        const common =
-          identity.commonDirectory !== null &&
-          candidate.commonDirectory !== null &&
-          (await sameFile(identity.commonDirectory, candidate.commonDirectory));
-        const clone =
-          !common &&
-          identity.commonDirectory !== null &&
-          candidate.commonDirectory !== null &&
+        if (await sameFile(identity.commonDirectory, candidate.commonDirectory))
+          related.set(path, "same-target");
+        else if (
           origin !== null &&
-          repositoryOrigin(candidate.origin) === origin;
-        if (common || clone) related.set(path, { originFallback: clone });
+          repositoryOrigin(candidate.origin) === origin
+        )
+          related.set(path, "clone");
       }
     }
   }
   const selected: ScanTarget[] = [];
   for (const scan of scans) {
     signal?.throwIfAborted();
-    const match = related.get(scan.target_path);
-    // Scan generations survive legacy unbound registry rows and removed or reused paths.
-    // The caller-scoped workbench query remains authoritative for membership.
-    if (match || (caller !== null && scan.repository_generation != null))
-      selected.push({
-        ...scan,
-        originFallback: match?.originFallback ?? false,
-        // An existing path unrelated to the caller no longer supplies its source.
-        // Keep the historical binding for lookup without trusting it as a live target.
-        protectPython:
-          match !== undefined || protectedAncestorPaths.has(scan.target_path),
-      });
+    const relation = related.get(scan.target_path) ?? "unrelated";
+    // The caller-scoped workbench can recognize a saved generation after its
+    // checkout moves. Related paths also constrain the explicitly selected Python.
+    if (
+      relation === "same-target" ||
+      relation === "clone" ||
+      (caller !== null && scan.repository_generation != null)
+    )
+      selected.push({ ...scan, relation });
   }
   if (related.size === 0 && gitMatchingUnavailable)
     throw new CodexSecurityError(

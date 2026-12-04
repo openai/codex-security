@@ -23,7 +23,7 @@ import {
   resolve,
   sep,
 } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { z } from "zod";
 import type { ScanAuthentication, ScanOptions } from "./api.js";
 import { jsonForPrompt } from "./codex-prompt.js";
@@ -46,8 +46,10 @@ import {
   isGitMetadataDirectory,
   normalizeRepository,
   normalizeTarget,
+  pathAncestors,
   relativePathIsOutside,
 } from "./targets.js";
+import { isWithin } from "./trusted-executable.js";
 
 export type SecurityPolicyStage = "architecture" | "threat_model" | "policy";
 
@@ -79,14 +81,19 @@ export interface SecurityPolicyTarget {
   targetPath: string;
 }
 
-interface SecurityPolicyRepositoryBinding {
-  gitRoot: string | null;
-  metadata: readonly string[];
+async function readRepositoryBinding(repository: string, signal?: AbortSignal) {
+  const root = await enclosingGitWorktreeRoot(repository, signal, {
+    requireIfPresent: true,
+  });
+  // Sample protected storage after checking the worktree registration.
+  return root === null
+    ? null
+    : { root, metadata: await gitMetadataDirectories(root, signal) };
 }
 
 const securityPolicyRepositoryBindings = new WeakMap<
   SecurityPolicyTarget,
-  SecurityPolicyRepositoryBinding
+  { root: string; metadata: readonly string[] } | null
 >();
 
 export async function requireSecurityPolicyRepositoryBinding(
@@ -99,16 +106,8 @@ export async function requireSecurityPolicyRepositoryBinding(
       "Resolve the security-policy target before validating its repository.",
     );
   }
-  const root = await enclosingGitWorktreeRoot(target.repository, signal, {
-    requireIfPresent: true,
-  });
-  const metadata =
-    root === null ? [] : await gitMetadataDirectories(root, signal);
-  if (
-    root !== binding.gitRoot ||
-    metadata.length !== binding.metadata.length ||
-    metadata.some((path, index) => path !== binding.metadata[index])
-  ) {
+  const current = await readRepositoryBinding(target.repository, signal);
+  if (!isDeepStrictEqual(current, binding)) {
     throw new InvalidTargetError(
       "Git metadata changed after the security-policy target was resolved. Retry with a stable checkout.",
     );
@@ -211,20 +210,14 @@ export async function resolveSecurityPolicyTarget(
       "A security policy target must be a directory.",
     );
   }
-  const gitRoot = await enclosingGitWorktreeRoot(directory, signal, {
-    requireIfPresent: true,
-  });
-  const root = gitRoot ?? selectedRoot;
+  const binding = await readRepositoryBinding(directory, signal);
+  const root = binding?.root ?? selectedRoot;
   const target = {
     repository: root,
     scope: relative(root, directory).split(sep).join("/") || ".",
     targetPath: join(directory, "SECURITY.md"),
   };
-  securityPolicyRepositoryBindings.set(target, {
-    gitRoot,
-    metadata:
-      gitRoot === null ? [] : await gitMetadataDirectories(gitRoot, signal),
-  });
+  securityPolicyRepositoryBindings.set(target, binding);
   await requirePolicyOutsideGitMetadata(target.targetPath, signal);
   await readSecurityPolicy(target.targetPath);
   return target;
@@ -434,22 +427,19 @@ async function securityPolicyPaths(
   const reportingPaths = new Set<string>();
   const ignoredPathBytes = new Set<string>();
   const isGitData = (path: string): boolean =>
-    [...gitDirectories].some(
-      (directory) => !relativePathIsOutside(relative(directory, path)),
-    );
+    gitDirectories.values().some((directory) => isWithin(directory, path));
   const isIgnored = (path: string): boolean =>
-    ignoredPathBytes.has(Buffer.from(path).toString("latin1")) ||
-    (dirname(path) !== path && isIgnored(dirname(path)));
+    pathAncestors(path).some((ancestor) =>
+      ignoredPathBytes.has(Buffer.from(ancestor).toString("latin1")),
+    );
   const addRoot = async (repository: string) => {
     if (knownRoots.has(repository)) return;
     knownRoots.add(repository);
-    const gitRoot = await enclosingGitWorktreeRoot(repository, signal, {
-      requireIfPresent: true,
-    });
-    if (gitRoot !== null) {
+    const binding = await readRepositoryBinding(repository, signal);
+    if (binding !== null) {
+      const gitRoot = binding.root;
       gitDirectories.add(join(gitRoot, ".git"));
-      for (const directory of await gitMetadataDirectories(gitRoot, signal))
-        gitDirectories.add(directory);
+      for (const directory of binding.metadata) gitDirectories.add(directory);
       // Like scans, skip Git-ignored files such as installed dependencies.
       const ignoredPaths = await gitOutput(
         gitRoot,
@@ -620,10 +610,10 @@ function requirePolicyEvidenceScope(
   target: SecurityPolicyTarget,
 ): void {
   const component = dirname(target.targetPath);
-  if (!relativePathIsOutside(relative(component, destination))) return;
+  if (isWithin(component, destination)) return;
   // Ancestor and reporting policies are explicit guidance for a component.
   // Their links may share those policy files, but not unrelated source files.
-  if (relativePathIsOutside(relative(component, path))) {
+  if (!isWithin(component, path)) {
     const policies = [
       join(target.repository, ".github", "SECURITY.md"),
       join(target.repository, "docs", "SECURITY.md"),
@@ -645,25 +635,17 @@ async function requirePolicyOutsideGitMetadata(
   signal?: AbortSignal,
   gitMetadataPaths: readonly string[] = [],
 ): Promise<void> {
-  if (
-    gitMetadataPaths.some(
-      (directory) => !relativePathIsOutside(relative(directory, path)),
-    )
-  )
+  if (gitMetadataPaths.some((directory) => isWithin(directory, path)))
     throw new InvalidTargetError(
       "Security-policy links must not point into Git metadata.",
     );
   const parent = dirname(path);
-  let directory = parent;
-  for (;;) {
+  for (const directory of pathAncestors(parent)) {
     signal?.throwIfAborted();
     if (await isGitMetadataDirectory(directory, signal))
       throw new InvalidTargetError(
         "Security-policy links must not point into Git metadata.",
       );
-    const next = dirname(directory);
-    if (next === directory) break;
-    directory = next;
   }
   if (basename(path).toLowerCase() !== ".git") return;
   const root = await enclosingGitWorktreeRoot(parent, signal, {
