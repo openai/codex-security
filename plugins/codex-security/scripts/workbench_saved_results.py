@@ -47,7 +47,6 @@ from workbench.saved_outputs import _restore_published_outputs, _snapshot_publis
 from workbench.saved_sources import (
     _admit_parent_checkpoint,
     _capture_saved_source,
-    _checkpoint_paths,
     _CheckpointSnapshotError,
     _encode_retained_sources,
     _encoded,
@@ -66,6 +65,9 @@ from workbench.saved_sources import (
     _retained_source_state,
     _saved_result_paths,
     _source_digests,
+)
+from workbench.saved_sources import (
+    _checkpoint_paths as _checkpoint_paths,
 )
 from workbench.saved_sources import (
     _digest as _digest,
@@ -371,42 +373,26 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
     return _saved_results_changed(db, connection, scan)
 
 
-@contextmanager
-def preserve_parent_head_on_error(scan_dir: Path) -> Iterator[None]:
-    """Keep rejected completion attempts from becoming accepted parent observations."""
-    head_path = scan_dir / "checkpoint-head.json"
-    previous = None
+def _read_optional_draft_file(scan_dir: Path, filename: str, context: str) -> bytes | None:
     try:
-        head_path.lstat()
+        (scan_dir / filename).lstat()
     except FileNotFoundError:
-        pass
-    else:
-        descriptor = open_scan_local_file_descriptor(
-            scan_dir, "checkpoint-head.json", "Saved parent checkpoint head"
-        )
-        with os.fdopen(descriptor, "rb") as handle:
-            metadata = os.fstat(handle.fileno())
-            previous = (handle.read(), metadata)
-    directories = ("checkpoints", "checkpoint-heads")
-    previous_files = {
-        relative for directory in directories for relative in _checkpoint_paths(scan_dir, directory)
-    }
+        return None
+    descriptor = open_scan_local_file_descriptor(scan_dir, filename, context)
+    with os.fdopen(descriptor, "rb") as handle:
+        return handle.read()
+
+
+@contextmanager
+def discard_rejected_checkpoints(scan_dir: Path) -> Iterator[set[str]]:
+    """Discard captures created for a parent draft when completion rejects it."""
+    # Completion requires a readable live head whenever one is present.
+    _read_optional_draft_file(scan_dir, "checkpoint-head.json", "Saved parent checkpoint head")
+    created_paths: set[str] = set()
     try:
-        yield
+        yield created_paths
     except BaseException:
-        if previous is None:
-            _remove_scan_local_file_if_exists(scan_dir, "checkpoint-head.json")
-        else:
-            payload, metadata = previous
-            write_scan_local_bytes(scan_dir, "checkpoint-head.json", payload)
-            os.utime(head_path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
-        current_files = {
-            relative
-            for directory in directories
-            for relative in _checkpoint_paths(scan_dir, directory)
-        }
-        for relative in current_files - previous_files:
-            _remove_scan_local_file_if_exists(scan_dir, relative)
+        _restore_published_outputs(scan_dir, {}, created_paths)
         raise
 
 
@@ -1209,23 +1195,17 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
     }
 
 
+_DRAFT_FILES = ("scan-manifest.json", "findings.json", "coverage.json")
+
+
 def _scan_draft_digest(scan_dir: Path) -> str:
-    documents: dict[str, bytes | None] = {}
-    for filename in ("scan-manifest.json", "findings.json", "coverage.json"):
-        try:
-            (scan_dir / filename).lstat()
-        except FileNotFoundError:
-            documents[filename] = None
-            continue
-        descriptor = open_scan_local_file_descriptor(scan_dir, filename, filename)
-        with os.fdopen(descriptor, "rb") as handle:
-            documents[filename] = handle.read()
+    documents = {name: _read_optional_draft_file(scan_dir, name, name) for name in _DRAFT_FILES}
     return _scan_draft_contents_digest(documents)
 
 
 def _scan_draft_contents_digest(documents: dict[str, bytes | None]) -> str:
     digest = hashlib.sha256()
-    for filename in ("scan-manifest.json", "findings.json", "coverage.json"):
+    for filename in _DRAFT_FILES:
         digest.update(filename.encode())
         digest.update(b"\0")
         contents = documents.get(filename)

@@ -1090,6 +1090,23 @@ def test_completion_keeps_empty_coverage_defaults(tmp_path: Path) -> None:
     assert coverage["inventoryStrategy"] == "repository"
 
 
+def test_rejected_completion_preserves_independent_checkpoint(publication_scan, monkeypatch):
+    scan = publication_scan(mode="standard")
+    deferred = [{"id": "another-review", "reason": "Independent work."}]
+
+    def reject(*args, **kwargs):
+        scan.checkpoint(scan.scan_dir, deferred=deferred)
+        raise OSError("Preparation failed")
+
+    completion = scan.api["complete_scan_locked"]
+    monkeypatch.setitem(completion.__globals__, "_prepare_scan_finalization", reject)
+    with pytest.raises(OSError, match="Preparation failed"):
+        scan.complete()
+
+    [checkpoint] = (scan.scan_dir / "checkpoints").glob("*.json")
+    assert json.loads(checkpoint.read_text())["coverage"]["deferred"] == deferred
+
+
 @pytest.mark.parametrize(
     ("command", "defect", "existing_head"),
     [
@@ -1135,21 +1152,6 @@ def test_rejected_completion_restores_parent_head_before_corrected_retry(
         os.utime(head_path, ns=(100, 100))
         saved_results._capture_saved_source(scan_dir, "checkpoint-head.json", scan_id)
 
-    def head_state():
-        head = (
-            (head_path.read_bytes(), head_path.stat().st_mtime_ns) if head_path.exists() else None
-        )
-        snapshots = {
-            path.name: (path.read_bytes(), path.stat().st_mtime_ns)
-            for path in (scan_dir / "checkpoint-heads").glob("*.json")
-        }
-        return head, snapshots
-
-    previous_head = head_state()
-    previous_checkpoints = {
-        path.name: (path.read_bytes(), path.stat().st_mtime_ns)
-        for path in (scan_dir / "checkpoints").glob("*.json")
-    }
     if defect == "target":
         # The workbench binding never owns the remote, so this stays a draft error.
         manifest["scan"]["target"]["remote"] = "not-a-url"
@@ -1159,21 +1161,19 @@ def test_rejected_completion_restores_parent_head_before_corrected_retry(
     coverage_path.write_text(json.dumps(coverage))
     for path in (manifest_path, findings_path, coverage_path):
         os.utime(path, ns=(200, 200))
-    original_documents = {
-        path: path.read_bytes() for path in (manifest_path, findings_path, coverage_path)
-    }
 
+    def saved_files():
+        return {
+            path: (path.read_bytes(), path.stat().st_mtime_ns) for path in scan_dir.rglob("*.json")
+        }
+
+    original = saved_files()
     failed = scan_command(state_dir, command, scan_id, check=False)
 
     assert failed["returncode"] != 0
     assert ("target.remote" if defect == "target" else "coverage") in failed["stderr"]
     assert get_scan(state_dir, scan_id)["scan"]["progress"]["status"] == "running"
-    assert head_state() == previous_head
-    assert {
-        path.name: (path.read_bytes(), path.stat().st_mtime_ns)
-        for path in (scan_dir / "checkpoints").glob("*.json")
-    } == previous_checkpoints
-    assert all(path.read_bytes() == contents for path, contents in original_documents.items())
+    assert saved_files() == original
     # Correct the rejected documents without rewriting unchanged findings.
     if defect == "target":
         del manifest["scan"]["target"]["remote"]
