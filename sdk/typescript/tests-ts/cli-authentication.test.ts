@@ -1703,6 +1703,26 @@ describe("skill authentication", () => {
     },
   );
 
+  test.each([0, 1])(
+    "retains the account diagnostic without treating it as the cause of an unexplained worker exit (%i)",
+    async (exitCode) => {
+      const result = await runProviderSkill(stateDirectory, {
+        auth: "chatgpt",
+        overrides: [],
+        storedCredentials: true,
+        environment: {
+          SYNTHETIC_AUTH_ERRORS: JSON.stringify({
+            "account/read": routingFailure,
+          }),
+          SYNTHETIC_EXIT_AT_CONFIG: String(exitCode),
+        },
+      });
+      expect(result.status).toBe(exitCode || 2);
+      expect(result.stderr).toContain(routingFailure);
+      expect(result.stderr).not.toContain("codex-security login");
+    },
+  );
+
   test.each(["patch", "verify-fix"] as const)(
     "%s inherits ambient command authentication through a null optional override",
     async (command) => {

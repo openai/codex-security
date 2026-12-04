@@ -1475,7 +1475,7 @@ type SkillThreadSource = Extract<
 >;
 
 interface SkillCommandOutput {
-  readonly failureOutput?: Writable;
+  readonly onFailure?: (message: string) => void;
   readonly signal?: AbortSignal;
   readonly responseSchema?: ValidateFunction;
   readonly directory?: string;
@@ -1516,7 +1516,7 @@ const SANDBOX_UNAVAILABLE_MESSAGE =
   "The patch sandbox could not start. Check the runner's sandbox permissions and retry. No patch was applied; 0 files changed.";
 
 interface SkillRunOptions {
-  readonly failureOutput?: Writable;
+  readonly onFailure?: (message: string) => void;
   readonly signal?: AbortSignal;
   context?: string;
   contextFile?: string;
@@ -2380,8 +2380,9 @@ async function runCodexSkillProcess(
         if (output === undefined || status === 130 || status === 143)
           return status;
         const fail = async (code: number, message: string): Promise<number> => {
-          if (output.failureOutput)
-            await writeCliOutput(output.failureOutput, message);
+          const account = events?.accountDiagnostic;
+          if (account && !message.includes(account)) message += `\n${account}`;
+          if (output.onFailure) output.onFailure(message);
           else
             await writeCliOutput(
               output.stderr,
@@ -2390,19 +2391,14 @@ async function runCodexSkillProcess(
           return code;
         };
         if (status !== 0) {
-          const account = events?.accountDiagnostic;
-          const detail = (events?.error ?? diagnostic) || account || "";
-          const failure = skillCommandFailure(
-            output.command,
-            status,
-            detail,
-            authentication,
-          );
           return await fail(
             status,
-            account && !detail.includes(account)
-              ? `${failure}\n${account}`
-              : failure,
+            skillCommandFailure(
+              output.command,
+              status,
+              events?.error ?? diagnostic,
+              authentication,
+            ),
           );
         }
         if (
@@ -7922,7 +7918,7 @@ export async function main(
             );
           }
           const report = captureOutput();
-          const workerFailure = captureOutput();
+          let workerFailure: string | undefined;
           exitCode = await runSkill(
             "fix-finding",
             [...positionals, ...imports],
@@ -7931,7 +7927,9 @@ export async function main(
             errorOutput,
             dependencies,
             {
-              failureOutput: workerFailure.stream,
+              onFailure: (message) => {
+                workerFailure = message;
+              },
               environment,
               auth: options.auth,
               externalSandbox: options.externalSandbox,
@@ -7954,8 +7952,7 @@ export async function main(
           if (exitCode !== 0) {
             throw new PatchCommandError(
               "PATCH_FAILED",
-              workerFailure.text() ||
-                `Patch command exited with status ${exitCode}.`,
+              workerFailure ?? `Patch command exited with status ${exitCode}.`,
             );
           }
           if (files.length === 0) {
@@ -8003,7 +8000,7 @@ export async function main(
         } catch (error) {
           if (exitCode === 0) exitCode = 2;
           const message = errorMessage(error);
-          errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
+          errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
           if (!structuredOutput) throw error;
           structuredError = true;
           const failure = {
@@ -10803,7 +10800,7 @@ async function runFindingPatches(
         void writeCliOutput(stderr, chunk).then(() => callback(), callback);
       },
     });
-    const workerFailure = captureOutput();
+    let workerFailure: string | undefined;
     let status: number;
     let changed: boolean;
     let observedTree: string | undefined;
@@ -10819,7 +10816,9 @@ async function runFindingPatches(
         dependencies,
         {
           ...options,
-          failureOutput: workerFailure.stream,
+          onFailure: (message) => {
+            workerFailure = message;
+          },
           directory: selected.repository,
           findings: [finding],
           findingInstructions: instruction?.trim()
@@ -10855,7 +10854,7 @@ async function runFindingPatches(
     let patch: FindingPatch;
     if (status !== 0) {
       patch = failed(
-        workerFailure.text() || `Patch command exited with status ${status}.`,
+        workerFailure ?? `Patch command exited with status ${status}.`,
       );
     } else {
       try {
@@ -11687,7 +11686,7 @@ async function runSkill(
             ]),
       ],
       {
-        failureOutput: options.failureOutput,
+        onFailure: options.onFailure,
         command: verify ? "verify-fix" : patch || assess ? "patch" : "validate",
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
         signal: options.signal,

@@ -40,6 +40,9 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
       const account = message === null ? null : { type: "apiKey" };
       send({ id: request.id, result: { requiresOpenaiAuth: true, account } });
     } else if (request.method === "config/read") {
+      if (process.env.SYNTHETIC_EXIT_AT_CONFIG !== undefined) {
+        process.exit(Number(process.env.SYNTHETIC_EXIT_AT_CONFIG));
+      }
       send({ id: request.id, result: { layers: [] } });
     } else if (request.method === "experimentalFeature/list") {
       send({
