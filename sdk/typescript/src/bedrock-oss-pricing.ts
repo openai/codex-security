@@ -73,7 +73,6 @@ export function bedrockOssPricing(model: string, region?: string | null) {
   return {
     short: tokens,
     long: tokens,
-    asOf: "2026-11-05",
     source:
       origin === "ap-southeast-2" && model.endsWith("-1:0")
         ? "https://aws.amazon.com/bedrock/pricing/#OpenAI"

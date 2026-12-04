@@ -102,6 +102,9 @@ by AWS provisioning through your account team. Red models require separate
 approval. Ask your account team to confirm provisioning for the specific model.
 [OpenAI's Daybreak overview](https://help.openai.com/en/articles/20001258-openai-daybreak-trusted-access-for-cyber-overview)
 
+For GPT-6 Cyber, AWS also requires Private Safety Processing enrollment or the
+`aws_review` data retention mode. See the model card above for details.
+
 After that AWS access is granted, use your AWS credentials:
 
 ```bash
@@ -126,19 +129,19 @@ Bedrock model ID and inference route. For example, `openai.gpt-6.1-sol` and
 `global.openai.gpt-6.1-sol` costs $2.00. All three prices already include any
 applicable AWS fee. See the [AWS model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-openai.html).
 
-Estimates for the three GPT-6 Daybreak models on Mantle use the Standard
-rates for input, cache reads, 30-minute cache writes and output in Northern
-Virginia. AWS prices requests with more than 272,000 input tokens at the
-long-context rates. [AWS regional price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261201164130/us-east-1/index.json)
+Estimates for the three GPT-6 Daybreak models on Mantle use the Northern
+Virginia Standard rates for short- and long-context input, cache reads,
+30-minute cache writes, and output. These rates apply to the unprefixed IDs
+in `us-east-1`. [AWS regional price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261201164130/us-east-1/index.json)
 
 Live scans use the region in an explicit AWS Bedrock endpoint. Without an
 endpoint override, they use the selected provider's `aws.region`, then
 `AWS_REGION`, then `AWS_DEFAULT_REGION`. If the native provider obtains
 its region from an AWS profile or managed credentials, set one of those values
-to that same region for cost estimates and `--max-cost`. For a GPT-5.6 Cyber scan with
-`AWS_REGION=us-gov-east-1`, the short-context input rate is $16.875 per million
-tokens. The same model in Ohio costs $13.75. Open-weight GPT models can also
-have different prices between commercial regions. Each estimate records the
+to that same region for cost estimates and `--max-cost`. GPT-5.6 Cyber in
+`us-gov-east-1` costs $16.875 per million short-context input tokens. The same
+model in Ohio costs $13.75. Open-weight GPT models can also have different
+prices between commercial regions. Each estimate records the
 price source and the rates used. When estimating from token counts in the SDK,
 pass the region as the third argument, for example
 `estimateScanCost("openai.gpt-5.6-cyber", usage, "us-gov-east-1")`.
@@ -157,9 +160,9 @@ groups both regions at $0.71. AWS bills actual usage.
 
 Usage is reported across the scan, so the estimate gives a range where AWS
 publishes both short- and long-context rates. Spending limits use the
-short-context baseline. For GPT-5.6 Cyber, AWS publishes only short-context rates and
-the upper estimate stays unavailable. A model or route without published rates
-has no cost estimate and cannot be used with `--max-cost`. For example, AWS
+short-context baseline. For GPT-5.6 Cyber, AWS publishes only short-context
+rates and the upper estimate stays unavailable. A model or route without rates
+in the SDK has no cost estimate and cannot be used with `--max-cost`. For example, AWS
 lists global inference profiles for GPT-5.4 and GPT-5.5 but gives no exact
 Standard rate for either global profile. The GPT OSS and Safeguard cards also
 list Melbourne, Seoul, and Singapore. The regional price list has no Standard

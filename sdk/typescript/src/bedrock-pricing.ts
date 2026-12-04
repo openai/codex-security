@@ -72,13 +72,11 @@ function offer(
 function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
   return {
     source: `https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-${slug}.html`,
-    asOf: "2026-11-05",
     offers,
   };
 }
 
-// The GPT-6 Daybreak cards list cross-region prices. For Mantle, use the
-// regional price list's Standard SKUs for each model, excluding Global SKUs.
+// Mantle uses the regional price list's Standard SKUs for these models.
 function mantleDaybreak6(short: Prices, long: Prices) {
   return {
     source:
@@ -93,7 +91,12 @@ function mantleDaybreak6(short: Prices, long: Prices) {
 // Their cards publish regional rates. AWS prices geographic inference at the
 // source region's Standard rate, and does not specify the Global rate here:
 // https://docs.aws.amazon.com/bedrock/latest/userguide/models-region-compatibility.html
-const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
+const cards: Readonly<
+  Record<
+    string,
+    { source: string; asOf?: string; offers: ReturnType<typeof offer>[] }
+  >
+> = {
   "openai.gpt-5.4": card(
     "54",
     offer(
@@ -260,8 +263,8 @@ function frontierPricing(model: string, region?: string | null) {
 }
 
 export function bedrockModelPricing(model: string, region?: string | null) {
-  const rate =
-    frontierPricing(model, region) ?? bedrockOssPricing(model, region);
+  const frontierRate = frontierPricing(model, region);
+  const rate = frontierRate ?? bedrockOssPricing(model, region);
   if (!rate) return undefined;
 
   // Keep nanodollar arithmetic where possible. GovCloud Cyber cache writes
@@ -276,6 +279,6 @@ export function bedrockModelPricing(model: string, region?: string | null) {
     long: rate.long && perToken(rate.long, scale),
     unitsPerUsd: scale * 1_000_000,
     source: rate.source,
-    asOf: rate.asOf,
+    asOf: frontierRate?.asOf ?? "2026-11-05",
   };
 }

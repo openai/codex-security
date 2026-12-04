@@ -189,6 +189,7 @@ describe("CodexSecurity preflight configuration", () => {
   test.each([
     ["openai.gpt-daybreak-blue-5.6-sol", "us-east-2"],
     ["openai.gpt-5.6-cyber", "us-east-2"],
+    ["openai.gpt-5.6-cyber", "us-gov-east-1"],
     ["openai.gpt-daybreak-blue-6-sol", "us-east-1"],
     ["openai.gpt-daybreak-blue-6-luna", "us-east-1"],
     ["openai.gpt-6-cyber", "us-east-1"],
