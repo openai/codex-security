@@ -8,6 +8,7 @@ import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
 import { readTenableFindings } from "./tenable-findings.js";
 import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
+import { readTenzaiFindings } from "./tenzai-findings.js";
 import { readPromptfooFindings } from "./promptfoo-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
@@ -43,6 +44,7 @@ import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 export const LOCAL_ONLY_PROVIDERS = {
   tenable: "Tenable",
   crowdstrike: "CrowdStrike",
+  tenzai: "Tenzai",
   promptfoo: "Promptfoo",
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
@@ -68,6 +70,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   checkmarx: "checkmarx",
   tenable: "tenable",
   crowdstrike: "crowdstrike",
+  tenzai: "tenzai",
   promptfoo: "promptfoo",
 } as const satisfies Record<string, LocalFindingProvider>;
 
@@ -203,6 +206,8 @@ export async function readExternalFindings(
     return { findings: await readPromptfooFindings(path) };
   if (provider === "tenable")
     return { findings: await readTenableFindings(path, url) };
+  if (provider === "tenzai")
+    return { findings: await readTenzaiFindings(path, url) };
   if (provider === "crowdstrike") {
     return {
       findings: await readCrowdStrikeFindings(

@@ -58,6 +58,9 @@ function fixture() {
         GITHUB_EVENT_NAME: "workflow_dispatch",
         GITHUB_REF: "refs/heads/main",
         GITHUB_REF_NAME: "main",
+        GITHUB_REF_PROTECTED: "true",
+        TARBALL: "123",
+        CLI_INTEGRITY: "sha512-test",
         RELEASE_SHA: source,
         RELEASE_VERSION: "99.1.2",
         ...env,
@@ -296,32 +299,36 @@ test("passes the same verified npm tarball and runtime lock to both image builde
   );
 });
 
-test("keeps historical native payloads tied to the release checkout", () => {
-  expect(release.jobs["native"]?.with?.["ref"]).toBe(
-    "${{ needs.source.outputs.sha }}",
-  );
-  const native = workflow("native-artifacts");
-  for (const platform of ["unix", "windows", "musl"]) {
-    expect(native.jobs[platform]?.with?.["ref"]).toBe(
-      "${{ inputs.ref || github.sha }}",
+test("stages the verified archive for the package stage in historical Debian Dockerfiles", () => {
+  const job = workflow("container-validate").jobs["validate"]!;
+  const script = job.steps!.find((step) => step.id === "scanner")!.run!;
+  const bytes = Buffer.from("verified npm package");
+  const digest =
+    "sha512-" + createHash("sha512").update(bytes).digest("base64");
+  for (const integrity of [digest, "sha512-mismatch"]) {
+    const directory = directories.create("historical package ");
+    const artifacts = join(directory, "scanner-artifacts");
+    mkdirSync(artifacts);
+    writeFileSync(join(artifacts, "published.tgz"), bytes);
+    const temp = directory.replaceAll("\\", "/");
+    const output = join(directory, "output");
+    const staged = runWorkflowScript(directory, script, {
+      RUNNER_TEMP: temp,
+      RELEASE_INTEGRITY: integrity,
+      GITHUB_OUTPUT: output.replaceAll("\\", "/"),
+    });
+    if (integrity !== digest) {
+      expect(staged.status).not.toBe(0);
+      continue;
+    }
+    expect(staged.status, staged.stderr).toBe(0);
+    expect(readFileSync(output, "utf8").trim()).toBe(
+      "context=package=" + temp + "/release-inputs",
     );
-    const steps = workflow(`native-${platform}`).jobs["primitives"]!.steps!;
-    expect(steps[0]?.with?.["ref"]).toBe("${{ inputs.ref || github.sha }}");
     expect(
-      steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"))
-        ?.with?.["name"],
-    ).toContain("${{ inputs.ref || github.sha }}");
+      readFileSync(join(directory, "release-inputs/build/package/scanner.tgz")),
+    ).toEqual(bytes);
   }
-  expect(
-    native.jobs["bundle"]!.steps!.find(
-      (step) => step.name === "Download verified platform payloads",
-    )?.with?.["pattern"],
-  ).toBe("native-platform-*-${{ inputs.ref || github.sha }}");
-  expect(
-    native.jobs["bundle"]!.steps!.find(
-      (step) => step.name === "Upload universal native payload",
-    )?.with?.["name"],
-  ).toBe("native-universal-${{ inputs.ref || github.sha }}");
 });
 
 const digest = `sha256:${"a".repeat(64)}`;

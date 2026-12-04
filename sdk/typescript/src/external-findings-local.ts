@@ -63,6 +63,10 @@ import {
 } from "./crowdstrike-findings.js";
 import { promptfooReportFormat } from "./promptfoo-findings.js";
 import {
+  tenzaiReportFormat,
+  tenzaiSourceRepository,
+} from "./tenzai-findings.js";
+import {
   guardianFindingRepository,
   guardianSelectionFormat,
 } from "./semgrep-guardian-findings.js";
@@ -1004,6 +1008,7 @@ function checkLocalOnlyProvider(selected: string, current: ExternalFindings) {
   for (const [provider, format] of [
     ["tenable", tenableReportFormat],
     ["crowdstrike", crowdstrikeReportFormat],
+    ["tenzai", tenzaiReportFormat],
     ["promptfoo", promptfooReportFormat],
   ] as const)
     if (
@@ -1025,6 +1030,7 @@ export async function prepareLocalImport(
     (
       | { provider: "tenable" }
       | { provider: "crowdstrike" }
+      | { provider: "tenzai" }
       | { provider: "promptfoo" }
       | { provider: Provider }
     ),
@@ -1105,6 +1111,17 @@ export async function prepareLocalImport(
       [...readerSources, ...parsedSources],
     );
     await requireFetchRemote(source, "tenable");
+    return preparedLocalStorage(current, options, context, dependencies, true, {
+      sourceRepositories: [source],
+    });
+  }
+  if (options.provider === "tenzai") {
+    const source = tenzaiSourceRepository(
+      current,
+      options.sourceRepositoryUrl,
+      [...readerSources, ...parsedSources],
+    );
+    await requireFetchRemote(source, "tenzai");
     return preparedLocalStorage(current, options, context, dependencies, true, {
       sourceRepositories: [source],
     });
