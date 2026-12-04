@@ -88,18 +88,6 @@ updates:
       prefix: chore
       include: scope
 
-  - package-ecosystem: cargo
-    labels: [dependencies]
-    directory: /plugins/codex-security/native
-    schedule:
-      interval: cron
-      cronjob: "0 9 * * *"
-    cooldown:
-      default-days: 7
-    commit-message:
-      prefix: chore
-      include: scope
-
   - package-ecosystem: devcontainers
     labels: [dependencies]
     directory: /
