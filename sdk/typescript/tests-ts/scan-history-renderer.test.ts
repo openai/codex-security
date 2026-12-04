@@ -407,7 +407,7 @@ describe("scan history renderer", () => {
     }
   });
 
-  test("uses the singular for one finding or reviewed file", () => {
+  test("labels a single source file separately from the finding count", () => {
     const scan = {
       scanId: "12345678-abcd-4567-abcd-1234567890ab",
       targetPath: "/demo/service",
@@ -422,9 +422,12 @@ describe("scan history renderer", () => {
     expect(list).toMatch(/1 scan {2}· {2}latest: 1 finding$/mu);
     expect(list).toContain("1 finding  ·  ✓ COMPLETE");
     const show = stripVTControlCharacters(
-      renderScanHistory({ ...scan, findings: [] }, "show"),
+      renderScanHistory(
+        { ...scan, sourceFileCountEstimated: false, findings: [] },
+        "show",
+      ),
     );
-    expect(show).toMatch(/REVIEW {2}1 file$/mu);
+    expect(show).toMatch(/SOURCE FILES {2}1 in scope$/mu);
   });
 
   test("shows bounded findings, saved configuration, and failure reasons", () => {
@@ -434,6 +437,7 @@ describe("scan history renderer", () => {
       parentScanId: "87654321-abcd-4567-abcd-1234567890ab",
       targetPath: "/demo/juice-shop",
       mode: "standard",
+      sourceFileCountEstimated: true,
       progress: {
         status: "complete",
         coverage: {
@@ -442,6 +446,15 @@ describe("scan history renderer", () => {
           filesTotal: 9,
           filesReviewed: 3,
         },
+      },
+      coverage: {
+        mode: "repository",
+        includePaths: ["."],
+        excludePaths: [],
+        deferredReview: [
+          { reason: "Review incomplete", paths: ["src/extract.py"] },
+          { reason: "Waiting for review evidence", paths: [] },
+        ],
       },
       findingCount: 75,
       findingsTruncated: true,
@@ -488,8 +501,13 @@ describe("scan history renderer", () => {
       "model=gpt-5.6-sol",
       'features={"goals":true,"multi_agent_v2":{"enabled":true}}',
       'trusted_paths=["src","packages/core"]',
-      "REVIEW",
-      "12 of 15 reviewed  ·  9 files  ·  3 file review receipts",
+      "SOURCE FILES  9 in scope (estimated)",
+      "SOURCE REVIEW TASKS  12 of 15 closed",
+      "FILES REVIEWED  3",
+      "DEFERRED REVIEW",
+      "Review incomplete",
+      "src/extract.py",
+      "Waiting for review evidence",
       "ARTIFACTS",
       "/demo/results/report.md",
     ]) {

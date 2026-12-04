@@ -595,5 +595,18 @@
     "statements": [
       "CREATE TABLE IF NOT EXISTS standard_reviewed_files (\n    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,\n    relative_path TEXT NOT NULL,\n    content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64),\n    closed_at TEXT NOT NULL,\n    PRIMARY KEY (scan_id, relative_path)\n) WITHOUT ROWID;"
     ]
+  },
+  {
+    "version": 81,
+    "name": "retain native investigation time allowances",
+    "statements": ["ALTER TABLE scans ADD COLUMN investigation_policy TEXT;"]
+  },
+  {
+    "version": 82,
+    "name": "retain completed scan history evidence",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;",
+      "ALTER TABLE scans ADD COLUMN completed_scope_file_count INTEGER CHECK (completed_scope_file_count >= 0);"
+    ]
   }
 ]

@@ -63,9 +63,10 @@ def requested_exclude_paths(scan: sqlite3.Row) -> list[str]:
 
 
 def public_scan_recipe(scan: sqlite3.Row) -> dict[str, Any]:
-    """Return the decoded launch recipe with the internal file-scope metadata removed."""
+    """Return the launch recipe without internal registration metadata."""
     recipe = json.loads(scan["recipe_json"], parse_constant=reject_non_finite_json)
     recipe.pop("_codexSecurityFileScopes", None)
+    recipe.pop("_codexSecurityHostedScanId", None)
     return recipe
 
 
