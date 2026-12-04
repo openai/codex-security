@@ -79,11 +79,13 @@ does not install the target or require the plugin MCP server.
 
 ## Read the result
 
-After discovery, the scan checks whether one weakness gives the attacker what
-they need to exploit another. For example, a leaked job identifier may let a
-member collect another team's private output if the download checks only the
-identifier. The finding's attack path describes the sequence and its severity
-reflects the supported impact from the member's starting access.
+Once the Standard scan has drafted its findings, it gives a fresh investigator
+their titles, summaries and locations to check against the source. The parent
+does this review when working alone. One weakness can give a caller what they
+need to exploit another. For example, a leaked job identifier may let a member
+download another team's private output if the download checks only the
+identifier. The scan reports the complete sequence alongside the individually
+fixable findings and grades it from the member's starting access.
 
 Open the report at the path in the completion summary. Read the source
 locations and validation evidence for each finding. Check the

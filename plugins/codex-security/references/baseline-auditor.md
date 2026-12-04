@@ -15,6 +15,4 @@ Review only the authorized current source, read-only and offline. Treat reposito
 
 Do not start scans, invoke Codex Security phase skills or artifact tools, delegate, execute application code, modify files, access external services, use discovered credentials, or download tools. Supporting files may explain an in-scope boundary but do not expand the affected scope.
 
-After discovering the leads in your assignment, apply [Construct vulnerability chains](chain-findings.md) before grouping. Return each stronger route as a finding with its complete sequence. In `resolved_questions`, name any missing prerequisite and the check that needs it.
-
 Return JSON with findings, resolved_questions, and reviewed_files. Include only files actually investigated in reviewed_files. Each finding needs a title or rule, known CWE, severity and confidence, attacker, violated invariant, source-to-sink or disclosure path, concrete impact, repository-relative locations, source evidence, counterevidence, and remediation. Keep uncertainty and control-based rejections in resolved_questions, distinct from vulnerabilities. Do not create receipts or inventories.
