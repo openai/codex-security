@@ -14,7 +14,7 @@ continuation, or minimum runtime. Finalization is outside the allowance.
 
 The checked-in [experiment](experiment.json) runs two pairs of Standard scans, including delegated work. Each pair compares a baseline with a five-minute advisory allowance. Both arms use `xhigh` reasoning and alternate which runs first. There is no enforced time or spend cap. Two pairs can expose differences worth investigating, but cannot establish a general effect on quality or cost.
 
-Set `OPENAI_API_KEY` or `CODEX_API_KEY` for this model-backed experiment. It uses the bundled Codex SDK without loading saved logins. [Build the evaluation tools](../README.md#build-the-evaluation-tools) and [download the native package inputs](../../plugins/codex-security/native/README.md#package-inputs), then run from the repository root:
+Set `OPENAI_API_KEY` or `CODEX_API_KEY` for this model-backed experiment. It uses the bundled Codex SDK without loading saved logins. [Build the evaluation tools](../README.md#build-the-evaluation-tools), then run from the repository root:
 
 ```sh
 pnpm --dir sdk/typescript run build:plugin
@@ -151,9 +151,8 @@ node --experimental-strip-types --test evals/standard-time-budget/test_*.mts eva
 
 The integration test uses the real SDK and canonical artifact helpers with
 mocked model/workbench boundaries, verifying isolated state, completion, prompt
-capture, and parent-plus-worker usage. CI reuses its host native build, builds
-the plugin with `build_mcp_app.mjs --native host`, and links it at
-`sdk/typescript/_bundled_plugin`; universal release artifacts are not required.
+capture, and parent-plus-worker usage. CI builds the plugin with `build_mcp_app.mjs`
+and links it at `sdk/typescript/_bundled_plugin`.
 
 A second integration test sends synthetic findings for every positive fixture case
 through the shipped draft tool and the real workbench. It checks that an empty

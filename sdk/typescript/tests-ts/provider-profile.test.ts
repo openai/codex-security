@@ -692,8 +692,8 @@ async function inspectHome(home: string) {
   };
 }
 
-test.each(["existing", "new"])(
-  "secures the %s Windows credential home before writing a provider profile",
+test.skipIf(process.platform !== "win32").each(["existing", "new"])(
+  "writes a provider profile in the %s Windows credential home",
   async (kind) => {
     const root = await temporaryDirectory();
     const home = join(root, "credential home");
@@ -704,20 +704,8 @@ test.each(["existing", "new"])(
       await writeFile(join(home, "auth.json"), auth);
       await writeFile(join(home, "config.toml"), originalConfig);
     }
-    let secured = false;
-    const profile = await createProviderProfile(home, config, {
-      platform: "win32",
-      async secureWindowsHome(path) {
-        expect(path).toBe(home);
-        expect(await inspectHome(path)).toEqual({
-          files: kind === "existing" ? ["auth.json", "config.toml"] : [],
-          auth: kind === "existing" ? auth : null,
-        });
-        secured = true;
-      },
-    });
+    const profile = await createProviderProfile(home, config);
     try {
-      expect(secured).toBe(true);
       expect(profile.path).toBe(join(home, `${profile.name}.config.toml`));
       expect(parse(await readFile(profile.path, "utf8"))).toEqual({
         model_providers: { "synthetic.gateway": provider },
@@ -740,26 +728,6 @@ test.each(["existing", "new"])(
     expect(
       (await readdir(home)).some((name) => name.startsWith("codex_security_")),
     ).toBe(false);
-  },
-);
-
-test.each(["rejected", "aborted"])(
-  "leaves no provider file when Windows credential protection is %s",
-  async (kind) => {
-    const root = await temporaryDirectory();
-    const home = join(root, "credential home");
-    const failure = new Error("synthetic ACL failure");
-    if (kind === "aborted") failure.name = "AbortError";
-    await expect(
-      createProviderProfile(home, config, {
-        platform: "win32",
-        async secureWindowsHome(path) {
-          expect((await inspectHome(path)).files).toEqual([]);
-          throw failure;
-        },
-      }),
-    ).rejects.toMatchObject({ cause: failure });
-    expect((await inspectHome(home)).files).toEqual([]);
   },
 );
 

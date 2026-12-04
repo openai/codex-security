@@ -26,7 +26,6 @@ function trace(...evidence: TraceEvidence[]): TraceResult {
     limits: [],
     scopes: [
       {
-        id: 0,
         hops: 1,
         scope: { kind: "file", package: "decoder", path: file.name },
         complete: true,
@@ -45,7 +44,9 @@ function summaryFor(graph: EvidenceGraph) {
 
 function detailFor(graph: EvidenceGraph, node: string) {
   const result = graph.query(node);
-  assert("node" in result);
+  assert(
+    "node" in result && !("witness" in result) && !("witnesses" in result),
+  );
   return result;
 }
 

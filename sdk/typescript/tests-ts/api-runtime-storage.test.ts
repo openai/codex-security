@@ -1,6 +1,5 @@
 import { codexFactory } from "./support/api-events.js";
 import {
-  lstat,
   mkdir,
   readFile,
   readdir,
@@ -310,35 +309,24 @@ test.each(["ready", "denied", "canceled"])(
     const scan = join(root, "scan");
     await mkdir(repository);
     await mkdir(scan, { mode: 0o700 });
-    const original = runtime.requirePrivateCredentialHome;
-    let protectedDirectory: string | undefined;
+    const original = runtime.createIsolatedHome;
+    let runtimeDirectory: string | undefined;
     let workerFile: string | undefined;
     const stagedPlugins: string[] = [];
     let launched = false;
     let operation: "deep" | "standard" | "validation" = "deep";
     const controller = new AbortController();
     const install = stubPluginInstall();
-    const guard = spyOn(
-      runtime,
-      "requirePrivateCredentialHome",
-    ).mockImplementation(async (metadata, path, options) => {
-      if (!basename(path).startsWith("openai-codex-security-home-"))
-        return original(metadata, path, options);
-      await original(metadata, path, {
-        platform: "win32",
-        secureWindowsHome: async (directory) => {
-          expect(await readdir(directory)).toEqual([]);
-          protectedDirectory = directory;
-          expect(dirname(directory)).toBe(
-            process.platform === "win32"
-              ? join(root, "state")
-              : await realpath(os.tmpdir()),
-          );
-          if (preparation === "denied") throw new Error("synthetic ACL denial");
+    const guard = spyOn(runtime, "createIsolatedHome").mockImplementation(
+      (temporaryRoot, validateLocation) =>
+        original(temporaryRoot, (directory) => {
+          validateLocation?.(directory);
+          runtimeDirectory = directory;
+          if (preparation === "denied")
+            throw new Error("synthetic location denial");
           if (preparation === "canceled") controller.abort();
-        },
-      });
-    });
+        }),
+    );
     const client = new TestClient(
       {
         codexOverrides: {
@@ -364,11 +352,11 @@ test.each(["ready", "denied", "canceled"])(
         createCodex: (options) =>
           codexFactory(async function runStreamed() {
             launched = true;
-            const file = join(protectedDirectory!, "config-preflight.toml");
+            const file = join(runtimeDirectory!, "config-preflight.toml");
             expect(options.env!["CODEX_SECURITY_CONFIG_PATH"]).toBe(
               operation === "validation" ? undefined : file,
             );
-            expect(dirname(file)).toBe(protectedDirectory!);
+            expect(dirname(file)).toBe(runtimeDirectory!);
             expect(await readFile(file, "utf8")).not.toContain(
               "synthetic-client-secret",
             );
@@ -407,9 +395,9 @@ test.each(["ready", "denied", "canceled"])(
               });
             if (process.platform === "win32" && operation !== "validation") {
               const staged = options.env!["CODEX_SECURITY_PLUGIN_ROOT"]!;
-              expect(dirname(staged)).toBe(protectedDirectory!);
+              expect(dirname(staged)).toBe(runtimeDirectory!);
               expect(roots[staged]).toEqual({ ".": "read" });
-              expect(roots[protectedDirectory!]).toBeUndefined();
+              expect(roots[runtimeDirectory!]).toBeUndefined();
               expect(roots[await realpath(PLUGIN_ROOT)]).toBeUndefined();
               const skill = join("skills", "security-scan", "SKILL.md");
               expect(await readFile(join(staged, skill))).toEqual(
@@ -438,21 +426,21 @@ test.each(["ready", "denied", "canceled"])(
         }),
       ).rejects.toThrow(
         preparation === "denied"
-          ? "synthetic ACL denial"
+          ? "synthetic location denial"
           : preparation === "canceled"
             ? "interrupted during preparation"
             : "synthetic scan reached",
       );
-      expect(protectedDirectory).toBeDefined();
+      expect(runtimeDirectory).toBeDefined();
       expect(launched).toBe(preparation === "ready");
       if (preparation !== "ready") {
-        expect(existsSync(protectedDirectory!)).toBe(false);
+        expect(existsSync(runtimeDirectory!)).toBe(false);
       } else {
         operation = "standard";
         await expect(client.run(repository)).rejects.toThrow(
           "synthetic scan reached",
         );
-        expect(existsSync(protectedDirectory!)).toBe(true);
+        expect(existsSync(runtimeDirectory!)).toBe(true);
         for (const staged of stagedPlugins)
           expect(existsSync(staged)).toBe(false);
         operation = "validation";
@@ -469,7 +457,7 @@ test.each(["ready", "denied", "canceled"])(
       install.mockRestore();
       await client.close();
     }
-    expect(existsSync(protectedDirectory!)).toBe(false);
+    expect(existsSync(runtimeDirectory!)).toBe(false);
     if (workerFile !== undefined) {
       expect(existsSync(dirname(workerFile))).toBe(false);
     }
@@ -539,14 +527,6 @@ test.each(["directory", "zip"])(
       );
       expect(grant.status, grant.stderr).toBe(0);
       temporaryAcl = snapshotAcl();
-      await expect(runtime.createIsolatedHome(temporary)).rejects.toThrow(
-        "could not be trusted",
-      );
-      const rejected = join(temporary, "credential-home");
-      await mkdir(rejected);
-      await expect(
-        runtime.requirePrivateCredentialHome(await lstat(rejected), rejected),
-      ).rejects.toThrow("allows another identity to replace");
     }
     const processTemporary = {
       TEMP: process.env["TEMP"],
@@ -611,7 +591,9 @@ test.each(["directory", "zip"])(
             ) {
               const input = dirname(plugin);
               expect(dirname(input)).toBe(
-                dirname(environment["CODEX_SECURITY_SCAN_DIR"]!),
+                defaultOutput
+                  ? temporary
+                  : dirname(environment["CODEX_SECURITY_SCAN_DIR"]!),
               );
               expect(zipInputs.has(input)).toBe(false);
               zipInputs.add(input);
@@ -718,11 +700,6 @@ test.each(["directory", "zip"])(
             movedArchive = false;
           }
         }
-        const rejected = createClient(2, join(temporary, "untrusted-state"));
-        await expect(run(rejected, 2)).rejects.toThrow(
-          "allows another identity to replace",
-        );
-        expect(workspaces.has(2)).toBe(false);
         expect(snapshotAcl()).toBe(temporaryAcl!);
         expect(snapshotAcl(pluginPath)).toBe(sourceAcl!);
       }

@@ -20,6 +20,7 @@ interface ResolvedServiceResolution {
   path: string;
   project?: string;
   status?: undefined;
+  complete?: boolean;
   directory?: string;
   services: readonly {
     name: string;
@@ -84,68 +85,6 @@ interface ObservedCall {
   witnesses: Map<string, number[]>;
 }
 
-type WitnessSummary = Omit<Witness, "frames"> & {
-  frame_count: number;
-  frame_order: "root_first";
-};
-interface ObservedCallSummary extends Omit<ObservedCall, "witnesses"> {
-  witness: string;
-  positions: number[];
-  occurrences_found: number;
-  receiptSelections: CatalogReceiptSelection[];
-  truncated?: boolean;
-}
-
-interface NodeGraphQuery {
-  node: GraphNode;
-  paths: Fact[];
-  evidence: Fact[];
-  service_lookup?: ServiceQuestion["status"];
-  service_lookup_detail?: { reason: string; source?: string };
-  witness?: WitnessSummary;
-  witnesses_found?: number;
-  witnesses?: WitnessSummary[];
-  observed_calls_found?: number;
-  observed_calls?: ObservedCallSummary[];
-}
-
-type GraphQueryResult = (
-  | NodeGraphQuery
-  | {
-      matches: GraphNode[];
-      matches_found?: number;
-      witness_found?: boolean;
-      witnesses_found?: number;
-      witnesses?: WitnessSummary[];
-    }
-  | {
-      witness: WitnessSummary;
-      frames: string[];
-      frame_order: "root_first";
-      nodes: GraphNode[];
-      frame_receipts: {
-        position: number;
-        receiptSelections: CatalogReceiptSelection[];
-      }[];
-    }
-  | {
-      code_paths_found: number;
-      services_found: number;
-      services: Pick<
-        GraphNode,
-        "id" | "name" | "scope" | "receiptSelections"
-      >[];
-      witnesses_found?: number;
-      observed_calls_found?: number;
-      observations_omitted?: number;
-      witnesses?: WitnessSummary[];
-    }
-) & {
-  truncated?: boolean;
-  response_omitted_items?: number;
-  response_omitted_fields?: number;
-};
-
 export interface ObservationSummary {
   received: number;
   retained: number;
@@ -165,7 +104,7 @@ function staticEntity(entity: TraceEntity) {
 }
 
 // Keep a single model-visible reply within the same observation count as a trace.
-const MAX_ITEMS = 128;
+export const MAX_ITEMS = 128;
 
 // Native MCP output has truncated large profile replies at about 58 KiB.
 // Leave room for the tool envelope as well as bounding the item count.
@@ -649,7 +588,7 @@ export class EvidenceGraph {
       const { directory, services } = answer;
       if (
         directory !== undefined &&
-        (!services.length ||
+        ((!services.length && answer.complete !== false) ||
           !(directory === "." || path.startsWith(directory + "/")))
       ) {
         throw new Error(
@@ -658,7 +597,12 @@ export class EvidenceGraph {
       }
     }
     for (const answer of answers) {
-      const { path, reason, source = "configured service catalog" } = answer;
+      const { path, source = "configured service catalog" } = answer;
+      const partial =
+        answer.status !== "unresolved" && answer.complete === false;
+      const reason =
+        answer.reason ??
+        (partial ? "Catalog coverage is incomplete." : undefined);
       const question = this.questions.get(path)!;
       // A newer hint may arrive during a lookup. Retain older positive evidence,
       // but only the current context can settle the question or its uncertainty.
@@ -693,6 +637,7 @@ export class EvidenceGraph {
       const beforeMappings = this.directoryMappings.size;
       if (services.length === 0) {
         if (
+          !partial &&
           !this.record(
             { from: target, relation: "no_service_found" },
             source,
@@ -713,14 +658,14 @@ export class EvidenceGraph {
               },
               citation ?? source,
               line,
-              reason,
+              answer.reason,
               receiptSelections,
             ),
         );
         if (!retained.every((fact): fact is Fact => fact !== undefined))
           continue;
         if (directory !== undefined) {
-          this.coveredDirectories.add(directory);
+          if (!partial) this.coveredDirectories.add(directory);
           for (const fact of retained) this.directoryMappings.add(fact);
         }
       }
@@ -732,14 +677,15 @@ export class EvidenceGraph {
           this.revision++;
         continue;
       }
+      const status = partial ? "unresolved" : "checked";
       if (
-        question.status !== "checked" ||
+        question.status !== status ||
         changedExplanation ||
         this.facts.size !== before ||
         this.directoryMappings.size !== beforeMappings
       )
         this.revision++;
-      question.status = "checked";
+      question.status = status;
       if (reason === undefined) delete question.reason;
       else question.reason = reason;
       question.source = source;
@@ -796,10 +742,7 @@ export class EvidenceGraph {
     };
   }
 
-  query(
-    node?: string,
-    options: { witness?: string; search?: string } = {},
-  ): GraphQueryResult {
+  query(node?: string, options: { witness?: string; search?: string } = {}) {
     const witness =
       options.witness === undefined
         ? undefined
@@ -891,7 +834,7 @@ export class EvidenceGraph {
         ...limit(matches.length),
       });
     const subject = matches[0]!;
-    const detail: NodeGraphQuery = { node: subject, paths: [], evidence: [] };
+    const detail = { node: subject, paths: [], evidence: [] };
     if (witness) {
       const calls = [...this.observedCalls.values()]
         .filter(

@@ -1,13 +1,11 @@
-<!-- release-version: 0.10.1 -->
+<!-- release-version: 0.12.1 -->
 
 <!-- release-section: highlights:start -->
 
 ## Highlights
 
-- **Exclude paths from scans.** Run `cs scan . --exclude-path examples/` to exclude a directory from review in Standard, Deep, or diff scans. Repeat the flag for more paths, or set `scan.exclude_paths` in your project configuration. Paths are literal and relative to the repository. The scanner can still read excluded files for context and filters out findings whose locations all fall under excluded paths.
-- **Import scanner findings.** Use `cs import continuum` to collect AWS Continuum code issues with their supporting evidence. Attack-path analysis can use observations from the tested target when assessing reachability and severity. You can also import saved CrowdStrike Falcon Cloud Security IaC reports into your local workbench.
-- **Deep Scan.** When Codex blocks a worker request because of a misalignment policy violation, Deep Scan now stops and reports the refusal without retrying the request.
-- **Threat modeling.** When a route appears in a test or on a deleted line, the threat-modeling instructions now ask the scanner to verify that the application still serves it.
+- New OpenAI scans again default to `gpt-5.6-sol` with `xhigh` reasoning effort in the CLI, SDK, and GitHub Action. To keep the 0.12.0 settings, pass `--model gpt-6.1-sol --effort high` or set the equivalent SDK or Action inputs. [#2928](https://github.com/openai/codex-security/pull/2928)
+- Hosted scans attach to the executor thread before saving draft findings. [#2919](https://github.com/openai/codex-security/pull/2919)
 
 <!-- release-section: highlights:end -->
 
@@ -15,6 +13,7 @@
 
 ## Upgrade notes
 
-If you used the bundled AWS Continuum helper `collect_continuum.py`, switch to `cs import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-root /absolute/checkout --format json`. For environments with multiple Git repositories or an S3 source, supply `--repository-name` with the AWS source name. Existing saved finding exports and patch captures remain compatible. [Collect a finding with patches](https://github.com/openai/codex-security/blob/npm-v0.10.1/docs/scanner-imports/continuum.md#collect-a-finding-with-patches)
+- **Experimental dependency investigations have breaking changes.** Start new investigations from raw v2 stack captures with `cs exploitability run init --analyzer-input stacks=PATH`. The standalone `--dependency-trace` mode, saved stack packets, and old SDK endpoint types have been removed. Use `run record-observations` to add captures and `run draft` to inspect an investigation before finalization. Report readers should use `analyses[].coverage.observations` and match each `assessmentId` to a finding or disposition's `conclusionClaim.id`. [#2925](https://github.com/openai/codex-security/pull/2925) · [Investigation guide](https://github.com/openai/codex-security/blob/npm-v0.12.1/sdk/typescript/docs/dependency-exploitability.md)
+- Check model and effort when resuming a scan launched with a file profile on 0.12.0. The scanner no longer restores the original defaults for settings omitted by the profile.
 
 <!-- release-section: upgrades:end -->
