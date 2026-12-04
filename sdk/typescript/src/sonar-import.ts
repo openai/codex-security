@@ -33,7 +33,7 @@ import {
   canonicalConfigPath,
   codexSecurityStateDirectory,
   preparePersistentOutputRoot,
-  requirePrivateDirectory,
+  requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
   requireOutputOutsideRepositories,
   workbenchEnvironment,
@@ -170,11 +170,7 @@ export async function prepareSonarImport(
   requireOutputOutsideRepositories(protectedRoots, destination, "runtime");
   await requireSecureOutputAncestry(destination);
   const root = await preparePersistentOutputRoot(state, "imports", "sonar");
-  await requirePrivateDirectory(
-    await lstat(root),
-    root,
-    "Sonar capture directory",
-  );
+  requirePrivateOutputDirectory(await lstat(root), root);
   const retainedName = (path: string | undefined) =>
     path && dirname(path) === root
       ? /^([a-f0-9]{64})(?:\.([a-f0-9]{64})(?:\.([a-f0-9]{64}))?)?\.json$/u.exec(
