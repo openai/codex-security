@@ -187,13 +187,15 @@ describe("CodexSecurity preflight configuration", () => {
   );
 
   test.each([
-    ["standard", "openai.gpt-daybreak-blue-5.6-sol"],
-    ["deep", "openai.gpt-daybreak-blue-5.6-sol"],
-    ["standard", "openai.gpt-5.6-cyber"],
-    ["deep", "openai.gpt-5.6-cyber"],
+    ["openai.gpt-daybreak-blue-5.6-sol", "us-east-2"],
+    ["openai.gpt-5.6-cyber", "us-east-2"],
+    ["openai.gpt-5.6-cyber", "us-gov-east-1"],
+    ["openai.gpt-daybreak-blue-6-sol", "us-east-1"],
+    ["openai.gpt-daybreak-blue-6-luna", "us-east-1"],
+    ["openai.gpt-6-cyber", "us-east-1"],
   ] as const)(
-    "accepts a cost limit for a %s Bedrock %s scan without starting inference",
-    async (mode, model) => {
+    "accepts a cost limit for Bedrock %s in %s without starting inference",
+    async (model, region) => {
       const root = await temporaryDirectory();
       const repository = join(root, "repository");
       await mkdir(repository);
@@ -207,7 +209,7 @@ describe("CodexSecurity preflight configuration", () => {
         {
           environment: {
             AWS_PROFILE: "synthetic-bedrock-profile",
-            AWS_REGION: "us-east-2",
+            AWS_REGION: region,
             CODEX_SECURITY_STATE_DIR: join(root, "state"),
           },
           prepareRuntime: async () => {
@@ -215,19 +217,21 @@ describe("CodexSecurity preflight configuration", () => {
           },
         },
       );
-      await expect(
-        client.preflight(repository, { mode, maxCostUsd: 1 }),
-      ).resolves.toMatchObject({
-        mode,
-        modelProvider: "amazon-bedrock",
-        model,
-        maxCostUsd: 1,
-        authentication: {
-          method: "aws_credentials",
-          source: "AWS_PROFILE",
-          verified: false,
-        },
-      });
+      for (const mode of ["standard", "deep"] as const) {
+        await expect(
+          client.preflight(repository, { mode, maxCostUsd: 1 }),
+        ).resolves.toMatchObject({
+          mode,
+          modelProvider: "amazon-bedrock",
+          model,
+          maxCostUsd: 1,
+          authentication: {
+            method: "aws_credentials",
+            source: "AWS_PROFILE",
+            verified: false,
+          },
+        });
+      }
     },
   );
 

@@ -16,6 +16,17 @@ test.each([
   ["gpt-5.6-sol", [4, 0.4, 5, 20], [8, 0.8, 10, 30]],
   ["gpt-5.6-terra", [2, 0.2, 2.5, 12], [4, 0.4, 5, 18]],
   ["gpt-5.6-luna", [0.2, 0.02, 0.25, 1.2], [0.4, 0.04, 0.5, 1.8]],
+  [
+    "openai.gpt-daybreak-blue-6-sol",
+    [2.2, 0.22, 2.75, 11],
+    [4.4, 0.44, 5.5, 16.5],
+  ],
+  [
+    "openai.gpt-daybreak-blue-6-luna",
+    [0.11, 0.011, 0.1375, 0.55],
+    [0.22, 0.022, 0.275, 0.825],
+  ],
+  ["openai.gpt-6-cyber", [22, 2.2, 27.5, 110], [44, 4.4, 55, 165]],
 ] as const)(
   "%s bounds each token category with verified rates",
   (model, short, long) => {
@@ -202,6 +213,9 @@ test("keeps unverified Bedrock IDs, regions, and long-context rates unpriced", (
   for (const [model, region] of [
     ["global.openai.gpt-5.5", "us-east-1"],
     ["openai.gpt-6-cyber", "us-east-2"],
+    ["global.openai.gpt-6-cyber", "us-east-1"],
+    ["us.openai.gpt-daybreak-blue-6-sol", "us-east-1"],
+    ["openai.gpt-daybreak-blue-6-luna", "us-east-2"],
     ["gpt-5.6-cyber", "us-gov-east-1"],
     ["openai.gpt-5.5-2026-04-23", "us-east-1"],
     ["openai.gpt-5.6-cyber", "us-gov-west-1"],
