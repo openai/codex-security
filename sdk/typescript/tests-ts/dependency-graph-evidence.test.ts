@@ -3,12 +3,9 @@ import {
   createDependencyGraphEvidenceTools,
   type DependencyEvidenceGraph,
 } from "../src/exploitability/graph-evidence.js";
-import type {
-  DependencyEvidenceRecord,
-  Sample,
-} from "../src/exploitability/evidence-sources.js";
+import type { DependencyEvidenceRecord } from "../src/exploitability/evidence-sources.js";
 
-function tools(entries?: DependencyEvidenceRecord[], sample?: Sample) {
+function tools(entries?: DependencyEvidenceRecord[]) {
   const graph: DependencyEvidenceGraph = {
     tools: [],
     call: async (name, input) => ({ name, input }),
@@ -24,17 +21,15 @@ function tools(entries?: DependencyEvidenceRecord[], sample?: Sample) {
     createDependencyGraphEvidenceTools(
       graph,
       entries && ((id) => entries.find((r) => r.sha256 === id)),
-      undefined,
-      sample,
     ).map((tool) => [tool.name, tool.run]),
   );
 }
 
-const resolve = "resolve_codex_security_services";
+const resolve = "resolve-services";
 
 test("without external sources the investigator can still search local project references", async () => {
   const local = tools();
-  expect(local["ingest_dependency_graph_evidence"]).toBeUndefined();
+  expect(local["ingest-graph-evidence"]).toBeUndefined();
   const input = { project: "jobs" };
   expect(await local[resolve]!(input)).toEqual({ name: resolve, input });
 });
@@ -62,33 +57,22 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
       },
     ],
   };
-  const proof = JSON.stringify({
-    coverage: "complete",
-    path: ["data", "everyPageRead"],
-    value: true,
-  });
-  let calls = 0;
-  const sample: Sample = async (prompt) => {
-    calls++;
-    expect(prompt).not.toContain("do-not-forward");
-    return proof;
-  };
-  const lookup = (data: object, classify?: Sample) =>
-    tools([make(data)], classify)[resolve]!(input);
-  const run = tools([make({ services: [], everyPageRead: true })], sample)[
-    resolve
-  ]!;
-  expect(await run(input)).toMatchObject({
+  const lookup = (data: object, complete?: boolean) =>
+    tools([
+      {
+        ...make(data),
+        result: { structuredContent: { data, coverage: { complete } } },
+      },
+    ])[resolve]!(input);
+  expect(await lookup({ services: [] }, true)).toMatchObject({
     complete: true,
     services: [],
     receiptSelections: [
       { record: ["data", "services"] },
-      { record: ["data", "everyPageRead"] },
+      { record: ["coverage", "complete"] },
     ],
   });
-  expect(calls).toBe(1);
-  // An invented witness never certifies the result, even with real service rows.
-  expect(await lookup({ services: [row] }, sample)).toMatchObject({
+  expect(await lookup({ services: [row] }, false)).toMatchObject({
     complete: false,
     services: [
       {
@@ -98,7 +82,7 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
       },
     ],
   });
-  expect(await lookup({ services: [] }, async () => "invalid")).toMatchObject({
+  expect(await lookup({ services: [] }, false)).toMatchObject({
     complete: false,
   });
   expect(await lookup({ services: [] })).toMatchObject({ complete: false });
@@ -106,14 +90,13 @@ test("only a cited declaration can settle a catalog lookup; observed rows surviv
     ...make({ services: [], everyPageRead: true }),
     tool: "read_mcp_resource",
   };
-  expect(await tools([linked], sample)[resolve]!(input)).toMatchObject({
+  expect(await tools([linked])[resolve]!(input)).toMatchObject({
     complete: false,
   });
   const wrong = { ...make({ services: [] }), arguments: { project: "other" } };
-  await expect(tools([wrong], sample)[resolve]!(input)).rejects.toThrow(
+  await expect(tools([wrong])[resolve]!(input)).rejects.toThrow(
     /file or its project/,
   );
-  expect(calls).toBe(2);
 });
 
 test("keeps the exact text block and offset path of the original sampled resource", () => {
@@ -148,7 +131,7 @@ test("keeps the exact text block and offset path of the original sampled resourc
     ]);
   const args = { receiptId: "capture", textBlock: 1, document: ["sample"] };
   const ingest = (value: unknown) =>
-    sample(value)["ingest_dependency_graph_evidence"]!(args);
+    sample(value)["ingest-graph-evidence"]!(args);
   expect(ingest(packet)).toEqual({
     id: "capture",
     path: ["sample", "observations"],

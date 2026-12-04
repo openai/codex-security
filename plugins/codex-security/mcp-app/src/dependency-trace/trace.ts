@@ -59,39 +59,20 @@ export async function processTrace(
   const onStop = () => interrupted.resolve(undefined);
   stopped.addEventListener("abort", onStop, { once: true });
   const scopes: TraceResult["scopes"] = [];
-  const ids = new Map<string, number>();
-  const results = new Map<number, TraceScope[]>();
+  const scheduled = new Set<string>();
+  const frontier = new Map<string, TraceScope>();
   const limits = new Set<string>();
-  const atHopLimit = new Set<number>();
 
   function schedule(scope: TraceScope, hops: number) {
     const key = scopeKey(scope);
-    const existing = ids.get(key);
-    if (existing !== undefined) {
-      // An out-of-order completion can reveal a shorter path to a known scope.
-      if (hops < scopes[existing].hops) {
-        scopes[existing].hops = hops;
-        expand(existing);
-      }
+    if (scheduled.has(key)) return;
+    if (hops > request.max_hops) {
+      frontier.set(key, scope);
       return;
     }
-    const id = scopes.length;
-    ids.set(key, id);
-    scopes.push({ id, scope, hops, evidence: [], complete: false });
-  }
-
-  function expand(id: number) {
-    const next = results.get(id);
-    if (!next?.length) return;
-    const { hops: depth, scope } = scopes[id];
-    // The file batches are the structural half of this discovery step.
-    const discovery = scope.kind === "search" && !!scope.source_terms;
-    if (!discovery && depth >= request.max_hops) {
-      atHopLimit.add(id);
-      return;
-    }
-    atHopLimit.delete(id);
-    for (const scope of next) schedule(scope, discovery ? depth : depth + 1);
+    frontier.delete(key);
+    scheduled.add(key);
+    scopes.push({ scope, hops, evidence: [], complete: false });
   }
 
   const running = new Map<
@@ -157,8 +138,10 @@ export async function processTrace(
       if (result.ruleExecution) node.ruleExecution = result.ruleExecution;
       if (result.textMatches?.length) node.textMatches = result.textMatches;
       if (result.omissions?.length) node.omissions = result.omissions;
-      results.set(id, result.next);
-      expand(id);
+      // Scanning a discovered file batch is part of the same search.
+      const discovery = node.scope.kind === "search" && node.scope.source_terms;
+      for (const scope of result.next)
+        schedule(scope, discovery ? node.hops : node.hops + 1);
     }
     signal?.throwIfAborted();
     if (request.source_terms) {
@@ -178,17 +161,9 @@ export async function processTrace(
       }
     }
     if (stopped.aborted) limits.add("time budget");
-    const frontier = new Map<string, TraceScope>();
-    for (const id of atHopLimit) {
-      for (const scope of results.get(id) ?? []) {
-        if (!ids.has(scopeKey(scope))) {
-          limits.add("hop limit");
-          if (frontier.size < 12) frontier.set(scopeKey(scope), scope);
-        }
-      }
-    }
+    if (frontier.size) limits.add("hop limit");
     return {
-      frontier: [...frontier.values()],
+      frontier: [...frontier.values()].slice(0, 12),
       complete: limits.size === 0 && scopes.every((entry) => entry.complete),
       limits: [...limits],
       scopes,

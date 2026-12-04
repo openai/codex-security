@@ -1,5 +1,9 @@
+import {
+  definedEnvironment,
+  nativeCodexLaunch,
+} from "../../sdk/typescript/dist/codex-sdk-environment.js";
 import { cp, mkdir, readFile, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Codex } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
 import * as auth from "../../sdk/typescript/dist/auth.js";
 import {
@@ -10,7 +14,7 @@ import {
   preflightEval,
   runStructuredTurn,
 } from "../secret-discovery/harness.mts";
-import { withEvalState } from "../secret-discovery/runtime.mts";
+import { inlineToml, withEvalState } from "../secret-discovery/runtime.mts";
 import { routingSettings } from "../workflow-routing/harness.mts";
 
 const plugin = join(import.meta.dirname, "../../plugins/codex-security");
@@ -88,4 +92,77 @@ export async function withModel(
       });
     },
   );
+}
+
+export async function runHostedAgent(
+  directory: string,
+  cli: string,
+  repo: string,
+  prompt: string,
+  model: string | undefined,
+  signal: AbortSignal,
+) {
+  const ambientHome = (
+    auth as unknown as typeof import("../../sdk/typescript/src/auth.js")
+  ).configuredCodexHome(process.env);
+  let usage: unknown;
+  await withEvalState(
+    createIsolatedHome,
+    ambientHome,
+    async ({ home, signal: interrupted }) => {
+      const codexPath = await realpath(resolveCodexCommand({}).command);
+      const { command, environment } = await nativeCodexLaunch(
+        codexPath,
+        definedEnvironment({
+          ...process.env,
+          CODEX_HOME: home,
+          CODEX_SQLITE_HOME: home,
+          HOME: home,
+          ...(process.platform === "win32" && { USERPROFILE: home }),
+        }),
+      );
+      const permissions = {
+        filesystem: {
+          ":minimal": "read",
+          [repo]: { ".": "read" },
+          [dirname(process.execPath)]: { ".": "read" },
+          [directory]: { ".": "write" },
+          [home]: { ".": "deny" },
+          [dirname(dirname(codexPath))]: { ".": "read" },
+          [dirname(dirname(cli))]: { ".": "read" },
+        },
+        network: { enabled: false },
+      };
+      const codex = new Codex({
+        codexPathOverride: command,
+        env: environment,
+        configOverrides: [
+          'default_permissions="dependency_investigation"',
+          "permissions.dependency_investigation=" + inlineToml(permissions),
+          "allow_login_shell=false",
+          'shell_environment_policy.inherit="core"',
+          'shell_environment_policy.set.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY="1"',
+          "features.api_key_cyber_access_programs=true",
+          "features.plugins=false",
+          "features.apps=false",
+          "features.memories=false",
+          "features.multi_agent=false",
+        ],
+      });
+      const thread = codex.startThread({
+        workingDirectory: directory,
+        skipGitRepoCheck: true,
+        approvalPolicy: "never",
+        webSearchMode: "disabled",
+        modelReasoningEffort: "high",
+        model,
+      });
+      const turn = await thread.run(prompt, {
+        signal: AbortSignal.any([signal, interrupted]),
+        cyberAccessProgram: "daybreak_blue",
+      });
+      usage = turn.usage;
+    },
+  );
+  return usage;
 }

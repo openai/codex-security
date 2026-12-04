@@ -10,6 +10,7 @@ import type {
   DependencyCoordinatorEvents,
 } from "./exploitability/analyzers/repository/coordinator.js";
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
+import { investigationSkill } from "./exploitability/instructions.js";
 import {
   providerPreflightCommand,
   restoreProviderProfile,
@@ -1493,9 +1494,7 @@ interface SkillCommandOutput {
     readonly prompt: string;
     readonly threadSource: SkillThreadSource;
     readonly linkedEvidence?: DependencyCoordinatorEvents;
-    readonly resumableCoordinator?: boolean;
     readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
-    readonly onAccessProgram?: DependencyAgentRequest["onAccessProgram"];
     readonly sandbox?: "read-only" | "workspace-write";
     readonly externalSandbox?: boolean;
     readonly cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
@@ -2212,7 +2211,7 @@ async function runCodexSkillProcess(
       }
     }
     const recovery: DependencyCoordinatorRecovery | undefined = output
-      ?.appServer?.resumableCoordinator
+      ?.appServer?.linkedEvidence
       ? {
           sent: false,
           terminalError: false,
@@ -9320,41 +9319,11 @@ async function prepareScanArgumentsFromRecipe(
       "This scan used additional instructions. The --scan-prompt-file must not be empty.",
     );
   }
-  const replayConfig = {
-    ...(await restoreProviderProfile(
-      config,
-      recipe["providerProfile"],
-      environment,
-    )),
-  };
-  // File profiles reload on resume. Keep the original default rates for
-  // cumulative usage without restoring settings since removed from the file.
-  if (
-    operation === "resume" &&
-    typeof replayConfig["profile"] === "string" &&
-    !selectedScanProfile(replayConfig)
-  ) {
-    const profile = await readCodexFileProfile(
-      replayConfig,
-      scanCodexHome(environment),
-    );
-    // All file-profile recipes before modelDefaults used these scanner defaults.
-    const defaults = z
-      .object({ model: z.string(), reasoningEffort: z.string() })
-      .parse(
-        recipe["modelDefaults"] ?? {
-          model: "gpt-5.6-sol",
-          reasoningEffort: "xhigh",
-        },
-      );
-    if (!("model" in profile) && !("model" in replayConfig))
-      replayConfig["model"] = defaults.model;
-    if (
-      !("model_reasoning_effort" in profile) &&
-      !("model_reasoning_effort" in replayConfig)
-    )
-      replayConfig["model_reasoning_effort"] = defaults.reasoningEffort;
-  }
+  const replayConfig = await restoreProviderProfile(
+    config,
+    recipe["providerProfile"],
+    environment,
+  );
   return {
     repository,
     auth: auth ?? DEFAULT_SCAN_AUTH,
@@ -11154,8 +11123,6 @@ async function executeDependencyAgent(
             await linked?.(origin, read, invocation);
           },
           usage: request.onUsage,
-          sampler: request.sampler,
-          signal: request.signal,
           startup(name, status, error) {
             if (!Object.hasOwn(servers, name)) return;
             const settings = servers[name];
@@ -11199,6 +11166,7 @@ async function executeDependencyAgent(
   const command = "exploitability";
   const settings: JsonObject = {
     ...overrides,
+    developer_instructions: investigationSkill("Search the checkout"),
     responses_api_metadata: codexSecurityRequestContext(overrides, {
       surface: "cli",
       command,
@@ -11290,29 +11258,21 @@ async function executeDependencyAgent(
           prompt: request.prompt,
           threadSource: CODEX_SECURITY_THREAD_SOURCES.validation,
           linkedEvidence,
-          resumableCoordinator: true,
           onCoordinatorAnswer: request.onCoordinatorAnswer,
-          onAccessProgram: request.onAccessProgram,
           cyberAccessProgram: request.cyberAccessProgram,
         },
       }),
       ...(request.stackTarget && { stackTarget: request.stackTarget }),
       ...(request.readOnly && { readOnly: true }),
-      ...((request.onEvidence ||
-        request.onUsage ||
-        request.onAccessProgram) && {
-        onExecEvent(event) {
-          // The exec turn-start event does not expose the selected program.
-          if (!linkedEvidence && event["type"] === "turn.started")
-            request.onAccessProgram?.(undefined);
-          if (event["type"] === "turn.completed") {
-            const usage = tokenUsage(event["usage"]);
-            if (usage) request.onUsage?.(usage);
-          }
-          const record = captureEvidence?.(event);
-          if (record) request.onEvidence?.(record);
-        },
-      }),
+      ...(!linkedEvidence &&
+        request.onUsage && {
+          onExecEvent(event) {
+            if (event["type"] === "turn.completed") {
+              const usage = tokenUsage(event["usage"]);
+              if (usage) request.onUsage?.(usage);
+            }
+          },
+        }),
       stdout: {
         write(value) {
           chunks.push(String(value));
@@ -11758,9 +11718,7 @@ export async function readSkillCommandOutput(
     readonly prompt: string;
     readonly threadSource: SkillThreadSource;
     readonly linkedEvidence?: DependencyCoordinatorEvents;
-    readonly resumableCoordinator?: boolean;
     readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
-    readonly onAccessProgram?: DependencyAgentRequest["onAccessProgram"];
     readonly recovery?: DependencyCoordinatorRecovery;
     readonly input: NodeJS.WritableStream;
     readonly sandbox?: "read-only" | "workspace-write";
@@ -11807,7 +11765,6 @@ export async function readSkillCommandOutput(
         appServer.linkedEvidence,
         send,
         recovery,
-        () => turnId,
       )
     : undefined;
   let connectionClosed = false;
@@ -11841,11 +11798,6 @@ export async function readSkillCommandOutput(
       (cyberAccessProgram) => {
         if (connectionClosed) return;
         if (recovery) recovery.sent = true;
-        try {
-          appServer?.onAccessProgram?.(cyberAccessProgram);
-        } catch {
-          // Optional progress cannot change the turn.
-        }
         send({
           id: 3,
           method: "turn/start",
@@ -11922,15 +11874,11 @@ export async function readSkillCommandOutput(
                 coordinator.abortTool && {
                   dynamicTools: [coordinator.abortTool as JsonObject],
                 }),
-              ...(resumeId
-                ? {}
-                : { ephemeral: !appServer.resumableCoordinator }),
+              ...(resumeId ? {} : { ephemeral: false }),
               cwd: appServer.directory!,
             }
           : { sandbox: appServer?.sandbox ?? "workspace-write" }),
-        ...(!resumeId &&
-        (!coordinator || appServer.resumableCoordinator) &&
-        config["daybreak"] === true
+        ...(!resumeId && config["daybreak"] === true
           ? { daybreakEnabled: true }
           : {}),
         ...(threadConfig === undefined ? {} : { config: threadConfig }),
@@ -12117,7 +12065,7 @@ export async function readSkillCommandOutput(
             coordinator &&
             (result.activePermissionProfile?.id !==
               "dependency_investigation" ||
-              result.thread.ephemeral !== !appServer.resumableCoordinator ||
+              result.thread.ephemeral !== false ||
               (resumeId && result.thread.id !== resumeId))
           ) {
             error =
