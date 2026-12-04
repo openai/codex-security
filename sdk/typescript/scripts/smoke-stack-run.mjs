@@ -3,13 +3,10 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { runSmokeCommand as run } from "./package-smoke-install.mjs";
+
 /** Exercise the packaged CLI with a frozen advisory and one captured caller. */
-export async function smokeStackRun({
-  installedRoot,
-  launcher,
-  consumer,
-  run,
-}) {
+export async function smokeStackRun({ installedRoot, launcher, consumer }) {
   const root = join(consumer, "investigation");
   const repository = join(root, "target");
   await mkdir(repository, { recursive: true });

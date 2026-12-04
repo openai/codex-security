@@ -14,12 +14,18 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 import { resolveNpm } from "./package-smoke-npm.mjs";
 import { smokeStackRun } from "./smoke-stack-run.mjs";
-import { pluginContractFiles } from "./plugin-contract.mjs";
+import {
+  installedMcpServer,
+  runSmokeCommand as run,
+  verifyInstalledCli,
+  verifyInstalledServer,
+} from "./package-smoke-install.mjs";
+import { bundledPluginFiles, pluginContractFiles } from "./plugin-contract.mjs";
 
 const {
   commandTimeoutMs: PACKAGE_SMOKE_TIMEOUT_MS,
@@ -74,72 +80,6 @@ async function resolveArchive() {
   return join(archiveDirectory, archives[0].name);
 }
 
-function run(
-  command,
-  args,
-  {
-    cwd,
-    env,
-    capture = false,
-    input,
-    windowsVerbatimArguments = false,
-    timeout = PACKAGE_SMOKE_TIMEOUT_MS,
-  } = {},
-) {
-  const result = spawnSync(command, args, {
-    cwd,
-    env,
-    input,
-    encoding: "utf8",
-    stdio: capture ? "pipe" : "inherit",
-    timeout,
-    killSignal: "SIGKILL",
-    windowsVerbatimArguments,
-    windowsHide: true,
-  });
-
-  if (result.error?.code === "ETIMEDOUT") {
-    throw new Error(
-      `Package smoke command timed out after ${timeout} ms: ${command}.`,
-      { cause: result.error },
-    );
-  }
-  if (result.error !== undefined) {
-    throw new Error(`Failed to run ${command}.`, { cause: result.error });
-  }
-  if (result.status !== 0) {
-    const details = capture ? `\n${result.stderr.trim()}` : "";
-    throw new Error(
-      `${command} exited with status ${result.status}.${details}`,
-    );
-  }
-
-  return result.stdout ?? "";
-}
-
-async function pluginFiles(directory) {
-  const files = [];
-  const directories = [directory];
-
-  while (directories.length > 0) {
-    const current = directories.pop();
-    for (const entry of await readdir(current, { withFileTypes: true })) {
-      const path = join(current, entry.name);
-      if (entry.isDirectory()) {
-        directories.push(path);
-      } else if (entry.isFile()) {
-        files.push(relative(directory, path).split(sep).join("/"));
-      } else {
-        throw new Error(
-          `Installed plugin contains a non-regular entry: ${path}.`,
-        );
-      }
-    }
-  }
-
-  return files.sort();
-}
-
 async function smokeNestedDeepScanWorker(installedRoot, consumer) {
   const sdk = await import(
     pathToFileURL(join(installedRoot, "dist", "index.js")).href
@@ -163,16 +103,17 @@ async function smokeNestedDeepScanWorker(installedRoot, consumer) {
       : { SystemRoot: process.env.SystemRoot }),
     ...(process.env.WINDIR === undefined ? {} : { WINDIR: process.env.WINDIR }),
   });
-  const mcpConfiguration = JSON.parse(
-    await readFile(join(installedRoot, "_bundled_plugin", ".mcp.json"), "utf8"),
-  );
+  const pluginRoot = join(installedRoot, "_bundled_plugin");
+  const server = await installedMcpServer(pluginRoot);
+  assert.equal(server.command, "./scripts/launch_codex_security_mcp");
+  assert.deepEqual(server.args, ["--stdio"]);
   const inherited = new Set([
     "PATH",
     "HOME",
     "USERPROFILE",
     "SystemRoot",
     "WINDIR",
-    ...mcpConfiguration.mcpServers["codex-security"].env_vars,
+    ...server.env_vars,
   ]);
   const workerEnvironment = Object.fromEntries(
     Object.entries(parentEnvironment).filter(
@@ -185,49 +126,12 @@ async function smokeNestedDeepScanWorker(installedRoot, consumer) {
     "The installed plugin must propagate the bundled Codex path into nested workers.",
   );
 
-  const pluginRoot = join(installedRoot, "_bundled_plugin");
-  const mcpLauncher = join(pluginRoot, "scripts", "launch_codex_security_mcp");
-  const windows = process.platform === "win32";
-  const initialized = spawnSync(
-    windows
-      ? (process.env.ComSpec ??
-          join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"))
-      : mcpLauncher,
-    windows
-      ? ["/d", "/s", "/c", "call", `${mcpLauncher}.cmd`, "--stdio"]
-      : ["--stdio"],
-    {
-      cwd: pluginRoot,
-      encoding: "utf8",
-      env: { ...workerEnvironment, CODEX_MCP_NODE_PATH: process.execPath },
-      input: `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-11-25",
-          capabilities: {},
-          clientInfo: {
-            name: "codex-security-package-smoke",
-            version: "0.1.0",
-          },
-        },
-      })}\n`,
-      timeout: PACKAGE_SMOKE_TIMEOUT_MS,
-      windowsHide: true,
-    },
-  );
-  if (initialized.error !== undefined) {
-    throw new Error("Installed MCP launcher did not start.", {
-      cause: initialized.error,
-    });
-  }
-  assert.equal(initialized.status, 0, initialized.stderr);
-  assert.equal(
-    JSON.parse(initialized.stdout.trim()).result.serverInfo.name,
-    "codex-security",
-    "The installed MCP launcher must initialize the bundled security server.",
-  );
+  verifyInstalledServer(pluginRoot, server, {
+    env: { ...workerEnvironment, CODEX_MCP_NODE_PATH: process.execPath },
+    comSpec:
+      process.env.ComSpec ??
+      join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"),
+  });
 
   const globalCodex = spawnSync("codex", ["--version"], {
     cwd: consumer,
@@ -345,7 +249,7 @@ try {
   assert.equal(installedManifest.name, packageManifest.name);
   assert.equal(installedManifest.version, packageManifest.version);
 
-  const installedPluginFiles = await pluginFiles(
+  const installedPluginFiles = await bundledPluginFiles(
     join(installedRoot, "_bundled_plugin"),
   );
   assert.deepEqual(
@@ -491,41 +395,12 @@ try {
     NODE_OPTIONS: "--preserve-symlinks-main --no-experimental-detect-module",
     NODE_USE_ENV_PROXY: undefined,
   };
-  function runInstalledCli(shim, argument) {
-    const options = {
-      cwd: consumer,
-      capture: true,
-      env: launchEnvironment,
-    };
-    if (process.platform === "win32") {
-      return run(
-        process.env.ComSpec ?? "cmd.exe",
-        ["/d", "/s", "/c", `""${shim}" ${argument}"`],
-        { ...options, windowsVerbatimArguments: true },
-      );
-    }
-
-    return run(shim, [argument], options);
-  }
-
   for (const name of ["codex-security", "cs"]) {
-    const executable = join(
-      consumer,
-      "node_modules",
-      ".bin",
-      process.platform === "win32" ? `${name}.cmd` : name,
-    );
-    assert.equal(
-      (await stat(executable)).isFile(),
-      true,
-      `npm must create the published ${name} executable shim.`,
-    );
-
-    const version = runInstalledCli(executable, "--version");
-    assert.equal(version.trim(), packageManifest.version);
-
-    const help = runInstalledCli(executable, "--help");
-    assert.match(help, /Usage: codex-security\b/u);
+    const help = await verifyInstalledCli(name, packageManifest.version, {
+      cwd: consumer,
+      env: launchEnvironment,
+      comSpec: process.env.ComSpec ?? "cmd.exe",
+    });
     assert.match(help, /\bpublish\b/u);
     assert.match(help, /\bdedupe\b/u);
     assert.match(help, /\bpolicy\b/u);
@@ -812,7 +687,7 @@ try {
     consumer,
     selectedPlugin,
   ]);
-  await smokeStackRun({ installedRoot, launcher, consumer, run });
+  await smokeStackRun({ installedRoot, launcher, consumer });
   await smokeNestedDeepScanWorker(installedRoot, consumer);
 
   if (process.platform === "darwin" && process.arch === "arm64") {

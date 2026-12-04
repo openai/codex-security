@@ -8,14 +8,13 @@ import {
   mkdir,
   mkdtemp,
   readFile,
-  readdir,
   rename,
   rm,
 } from "node:fs/promises";
 import { dirname, join, posix, resolve } from "node:path";
 import { retryWindowsRename } from "../src/retry-windows-rename.js";
 import { isMain } from "./is-main.mjs";
-import { pluginContractFiles } from "./plugin-contract.mjs";
+import { bundledPluginFiles, pluginContractFiles } from "./plugin-contract.mjs";
 
 const packageRoot = resolve(import.meta.dirname, "..");
 const repositoryRoot = resolve(packageRoot, "../..");
@@ -31,24 +30,6 @@ function validatePath(path) {
       `Plugin projection contract contains an unsafe path: ${path}.`,
     );
   }
-}
-
-export async function bundledPluginFiles(root, prefix = "") {
-  const entries = await readdir(join(root, prefix), {
-    withFileTypes: true,
-  });
-  const files = [];
-  for (const entry of entries) {
-    const path = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
-    if (entry.isDirectory()) {
-      files.push(...(await bundledPluginFiles(root, path)));
-    } else if (entry.isFile()) {
-      files.push(path);
-    } else {
-      throw new Error(`Bundled plugin generated an unsafe path: ${path}.`);
-    }
-  }
-  return files.sort();
 }
 
 /** @returns {Promise<string[]>} */

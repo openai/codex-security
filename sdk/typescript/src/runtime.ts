@@ -99,7 +99,7 @@ import {
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import {
   campaignExecutable,
   inspectTrustedExecutable,
@@ -2338,7 +2338,7 @@ export async function createMarketplace(
     const pluginDestination = join(marketplace, "plugins", PLUGIN_NAME);
     await copyPluginTree(root, pluginDestination, signal);
     const projection = await pluginRuntimeProjection(pluginDestination, signal);
-    for (const [path, file] of projection?.files ?? []) {
+    for (const [path, file] of projection) {
       const destination = join(pluginDestination, path);
       await mkdir(dirname(destination), { recursive: true });
       await writeFile(destination, file.contents, { mode: file.mode, signal });
@@ -2387,10 +2387,7 @@ async function writeMarketplaceManifest(
   }
 }
 
-type PluginRuntimeProjection = {
-  root: string;
-  files: Map<string, { contents: Buffer; mode?: number }>;
-};
+type ProjectedFile = { contents: Buffer; mode?: number };
 
 // Private handoff to the staged SDK launcher and shell-invoked helpers.
 export const SDK_NODE_SEARCH_PATH = "_CODEX_SECURITY_SDK_NODE_SEARCH_PATH";
@@ -2419,38 +2416,36 @@ export async function sdkNodeSearchPath(
 async function pluginRuntimeProjection(
   root: string,
   signal?: AbortSignal,
-): Promise<PluginRuntimeProjection | undefined> {
+): Promise<Map<string, ProjectedFile>> {
+  const files = new Map<string, ProjectedFile>();
   const path = join(root, ".mcp.json");
   // Keep the source link checks ahead of any configuration read.
-  if (!(await lstat(path).catch(nullIfMissingFileError))?.isFile()) return;
+  if (!(await lstat(path).catch(nullIfMissingFileError))?.isFile())
+    return files;
   const configuration: unknown = JSON.parse(
     await readFile(path, { encoding: "utf8", signal }),
   );
-  const servers = isRecord(configuration)
-    ? configuration["mcpServers"]
-    : undefined;
-  const server = isRecord(servers) ? servers[PLUGIN_NAME] : undefined;
+  const servers = asRecord(configuration)?.["mcpServers"];
+  const server = asRecord(servers)?.[PLUGIN_NAME];
   if (
     !isRecord(server) ||
     (server["command"] !== "./scripts/launch_codex_security_mcp" &&
       server["command"] !== "./scripts/launch_codex_security_mcp.cmd")
   ) {
-    return;
+    return files;
   }
+  const launcher = "launch_codex_security_mcp_sdk";
   const environment = server["env_vars"];
-  if (environment !== undefined && !Array.isArray(environment)) return;
+  if (environment !== undefined && !Array.isArray(environment)) return files;
   server["env_vars"] = [
     ...(environment ?? []),
     ...["CODEX_SECURITY_PLUGIN_ROOT", "CODEX_SECURITY_REPOSITORY"].filter(
       (name) => !environment?.includes(name),
     ),
   ];
-  const files: PluginRuntimeProjection["files"] = new Map();
-  server["command"] =
-    server["command"] === "./scripts/launch_codex_security_mcp.cmd"
-      ? "./scripts/launch_codex_security_mcp_sdk.cmd"
-      : "./scripts/launch_codex_security_mcp_sdk";
-  files.set("scripts/launch_codex_security_mcp_sdk", {
+  const extension = server["command"].endsWith(".cmd") ? ".cmd" : "";
+  server["command"] = "./scripts/" + launcher + extension;
+  files.set(join("scripts", launcher), {
     contents: Buffer.from(
       "#!/bin/sh\n" +
         'if [ -n "${CODEX_SECURITY_PLUGIN_ROOT:-}" ]; then\n' +
@@ -2460,7 +2455,7 @@ async function pluginRuntimeProjection(
     ),
     mode: 0o755,
   });
-  files.set("scripts/launch_codex_security_mcp_sdk.cmd", {
+  files.set(join("scripts", launcher + ".cmd"), {
     contents: Buffer.from(
       "@echo off\r\nsetlocal DisableDelayedExpansion\r\n" +
         "if not defined CODEX_SECURITY_PLUGIN_ROOT goto codex_security_sdk_original\r\n" +
@@ -2473,7 +2468,7 @@ async function pluginRuntimeProjection(
   files.set(".mcp.json", {
     contents: Buffer.from(`${JSON.stringify(configuration, null, 2)}\n`),
   });
-  return { root, files };
+  return files;
 }
 
 export function resolveCodexCommand(
@@ -2574,26 +2569,13 @@ export async function bootstrapPlugin(
     );
   }
 
+  const stagedRoot = join(marketplace, "plugins", PLUGIN_NAME);
   const staged =
     existing === null
       ? null
-      : await pluginMetadata(join(marketplace, "plugins", PLUGIN_NAME)).catch(
-          () => null,
-        );
-  const stagedRoot = join(marketplace, "plugins", PLUGIN_NAME);
-  const matchesSelected = (
-    destination: string,
-    allowExtraFiles = false,
-    generatedDirectory?: string,
-  ) =>
-    pluginContentsMatch(
-      root,
-      destination,
-      options.signal,
-      allowExtraFiles,
-      projection,
-      generatedDirectory,
-    );
+      : await pluginMetadata(stagedRoot).catch(() => null);
+  const matchesSelected = (destination: string, policy?: PluginMatchPolicy) =>
+    pluginContentsMatch(root, destination, projection, policy, options.signal);
   const stagedMatches =
     staged?.version === version && (await matchesSelected(stagedRoot));
   const matchesNativeInstall = async (
@@ -2603,12 +2585,9 @@ export async function bootstrapPlugin(
     (await matchesSelected(stagedRoot)) &&
     // Ordinary reuse permits runtime files when all selected bytes are present.
     // The native receipt still verifies the complete generated command output.
-    ((allowRuntimeFiles && (await matchesSelected(installedRoot, true))) ||
-      (await matchesSelected(
-        installedRoot,
-        false,
-        migratedCommands(installedRoot),
-      )));
+    ((allowRuntimeFiles &&
+      (await matchesSelected(installedRoot, "allowRuntimeFiles"))) ||
+      (await matchesSelected(installedRoot, "regeneratedCommands")));
   const nativeMigration = (installedRoot: string, allowRuntimeFiles = false) =>
     verifiedCommandMigration(
       installedRoot,
@@ -2623,7 +2602,7 @@ export async function bootstrapPlugin(
     ) {
       return (await nativeMigration(installedRoot, true)) === migration;
     }
-    return matchesSelected(installedRoot, true);
+    return matchesSelected(installedRoot, "allowRuntimeFiles");
   };
 
   if (!stagedMatches) {
@@ -2641,17 +2620,12 @@ export async function bootstrapPlugin(
   }
 
   const config = await readFile(join(codexHome, "config.toml"), "utf8").catch(
-    (error: unknown) => {
-      if (nodeErrorCode(error) === "ENOENT") return "";
-      throw error;
-    },
+    nullIfMissingFileError,
   );
-  const configuration = parse(config);
-  const marketplaces = configuration["marketplaces"];
-  const registration = isRecord(marketplaces)
-    ? marketplaces[MARKETPLACE_NAME]
-    : undefined;
-
+  const configuration = parse(config ?? "");
+  const registration = asRecord(configuration["marketplaces"])?.[
+    MARKETPLACE_NAME
+  ];
   const registered =
     isRecord(registration) &&
     registration["source_type"] === "local" &&
@@ -2667,9 +2641,30 @@ export async function bootstrapPlugin(
     );
   }
 
+  const installation = (installedRoot: string): PluginInstall => ({
+    pluginRoot: root,
+    marketplaceRoot: marketplace,
+    installedRoot,
+    marketplaceName: MARKETPLACE_NAME,
+    name,
+    version,
+  });
+  function parseReceipt(raw: string) {
+    const data = asRecord(JSON.parse(raw));
+    if (
+      data?.["version"] !== version ||
+      typeof data["installedPath"] !== "string"
+    )
+      return null;
+    return {
+      path: data["installedPath"],
+      migration: data["nativeCommandMigration"],
+    };
+  }
+
   const installRecord = join(marketplace, "installed-plugin.json");
-  const previous: unknown = await readFile(installRecord, "utf8")
-    .then((value) => JSON.parse(value) as unknown)
+  const previous = await readFile(installRecord, "utf8")
+    .then(parseReceipt)
     .catch((error: unknown) => {
       const code = nodeErrorCode(error);
       if (code === "ENOENT" || error instanceof SyntaxError) {
@@ -2688,10 +2683,8 @@ export async function bootstrapPlugin(
       throw error;
     });
 
-  const plugins = configuration["plugins"];
-  const plugin = isRecord(plugins)
-    ? plugins[`${PLUGIN_NAME}@${MARKETPLACE_NAME}`]
-    : undefined;
+  const identifier = `${PLUGIN_NAME}@${MARKETPLACE_NAME}`;
+  const plugin = asRecord(configuration["plugins"])?.[identifier];
 
   // Codex replaces the shared install even at the same version. Reuse it so
   // workers from an earlier scan can keep using their plugin files.
@@ -2700,28 +2693,15 @@ export async function bootstrapPlugin(
     registered &&
     isRecord(plugin) &&
     plugin["enabled"] === true &&
-    isRecord(previous) &&
-    typeof previous["installedPath"] === "string" &&
-    previous["version"] === version &&
-    (await matchesReceipt(
-      previous["installedPath"],
-      previous["nativeCommandMigration"],
-    ))
-  ) {
-    return {
-      pluginRoot: root,
-      marketplaceRoot: marketplace,
-      installedRoot: previous["installedPath"],
-      marketplaceName: MARKETPLACE_NAME,
-      name,
-      version,
-    };
-  }
+    previous &&
+    (await matchesReceipt(previous.path, previous.migration))
+  )
+    return installation(previous.path);
 
   const addPlugin = () =>
     run(
       command,
-      ["plugin", "add", "--json", `${PLUGIN_NAME}@${MARKETPLACE_NAME}`],
+      ["plugin", "add", "--json", identifier],
       environment,
       options.signal,
     );
@@ -2753,9 +2733,9 @@ export async function bootstrapPlugin(
     }
   }
 
-  let installed: unknown;
+  let installedRoot: string | undefined;
   try {
-    installed = JSON.parse(output);
+    installedRoot = parseReceipt(output)?.path;
   } catch (error) {
     throw new PluginBootstrapError(
       "Codex plugin install did not return a valid JSON result.",
@@ -2763,11 +2743,7 @@ export async function bootstrapPlugin(
     );
   }
 
-  if (
-    !isRecord(installed) ||
-    typeof installed["installedPath"] !== "string" ||
-    installed["version"] !== version
-  ) {
+  if (installedRoot === undefined) {
     throw new PluginBootstrapError(
       "Codex plugin install did not return the selected plugin path and version.",
     );
@@ -2784,13 +2760,13 @@ export async function bootstrapPlugin(
       await lstat(migratedCommands(root)).catch(nullIfMissingFileError)
     )?.isDirectory() === true;
   const nativeCommandMigration = hasSourceMigration
-    ? await nativeMigration(installed["installedPath"])
+    ? await nativeMigration(installedRoot)
     : undefined;
   if (
     retried &&
     !(hasSourceMigration
       ? nativeCommandMigration !== undefined
-      : await matchesNativeInstall(installed["installedPath"]))
+      : await matchesNativeInstall(installedRoot))
   ) {
     throw new PluginBootstrapError(
       "The retried Codex plugin install did not install the selected plugin contents.",
@@ -2800,21 +2776,14 @@ export async function bootstrapPlugin(
   await writeFile(
     installRecord,
     JSON.stringify({
-      installedPath: installed["installedPath"],
+      installedPath: installedRoot,
       version,
-      ...(nativeCommandMigration ? { nativeCommandMigration } : {}),
+      nativeCommandMigration,
     }),
     { mode: 0o600, signal: options.signal },
   );
 
-  return {
-    pluginRoot: root,
-    marketplaceRoot: marketplace,
-    installedRoot: installed["installedPath"],
-    marketplaceName: MARKETPLACE_NAME,
-    name,
-    version,
-  };
+  return installation(installedRoot);
 }
 
 async function isBundledPluginInstaller(
@@ -2922,122 +2891,93 @@ async function verifiedCommandMigration(
   }
 }
 
-async function pluginContentsMatch(
-  source: string,
-  destination: string,
+type PluginMatchPolicy = "exact" | "allowRuntimeFiles" | "regeneratedCommands";
+
+function pluginContentsMatch(
+  root: string,
+  installedRoot: string,
+  files: ReadonlyMap<string, ProjectedFile>,
+  policy: PluginMatchPolicy = "exact",
   signal?: AbortSignal,
-  allowExtraFiles = false,
-  projection?: PluginRuntimeProjection,
-  generatedDirectory?: string,
 ): Promise<boolean> {
-  throwIfSignalAborted(signal);
+  const children = Map.groupBy(files.keys(), dirname);
+  const commandDirectory = migratedCommands(installedRoot);
+  const commandParent = dirname(commandDirectory);
 
-  const sourceMetadata = await lstat(source);
-  const destinationMetadata = await lstat(destination).catch(
-    (error: unknown) => {
-      if (["ENOENT", "ENOTDIR"].includes(nodeErrorCode(error) ?? "")) {
-        return null;
-      }
+  async function visit(path: string, added?: ProjectedFile): Promise<boolean> {
+    const source = path === "." ? root : join(root, path);
+    const destination =
+      path === "." ? installedRoot : join(installedRoot, path);
+
+    if (!added) throwIfSignalAborted(signal);
+    const metadata = added ? null : await lstat(source);
+    const installed = await lstat(destination).catch((error: unknown) => {
+      const code = nodeErrorCode(error);
+      if (code === "ENOENT" || (!added && code === "ENOTDIR")) return null;
       throw error;
-    },
-  );
-
-  if (destinationMetadata === null) return false;
-
-  if (sourceMetadata.isFile() && destinationMetadata.isFile()) {
-    const projected = projection?.files.get(
-      relative(projection.root, source).split(sep).join("/"),
-    );
-    if (
-      (projected === undefined &&
-        sourceMetadata.size !== destinationMetadata.size) ||
-      ((projected?.mode === undefined || process.platform !== "win32") &&
-        ((projected?.mode ?? sourceMetadata.mode) & 0o111) !==
-          (destinationMetadata.mode & 0o111))
-    ) {
-      return false;
+    });
+    if (installed?.isFile() && (added || metadata?.isFile())) {
+      const projected = added ?? files.get(path);
+      if (!projected && metadata?.size !== installed.size) return false;
+      const mode = projected?.mode ?? metadata?.mode ?? 0o644;
+      const checkMode =
+        process.platform !== "win32" ||
+        (!added && projected?.mode === undefined);
+      if (checkMode && (mode & 0o111) !== (installed.mode & 0o111))
+        return false;
+      if (added)
+        return added.contents.equals(await readFile(destination, { signal }));
+      // Re-read physical source files even when the SDK projects replacement contents.
+      const [selected, actual] = await Promise.all([
+        readFile(source, { signal }),
+        readFile(destination, { signal }),
+      ]);
+      return (projected?.contents ?? selected).equals(actual);
     }
-    const [sourceBytes, destinationBytes] = await Promise.all([
-      readFile(source, { signal }),
-      readFile(destination, { signal }),
-    ]);
-    return (projected?.contents ?? sourceBytes).equals(destinationBytes);
-  }
+    if (!metadata?.isDirectory() || !installed?.isDirectory()) return false;
 
-  if (!sourceMetadata.isDirectory() || !destinationMetadata.isDirectory()) {
-    return false;
-  }
-
-  let entries = await readdir(source);
-  let nativeOutputs = 0;
-  if (generatedDirectory) {
-    const parent = dirname(generatedDirectory);
+    let entries = await readdir(source);
+    let nativeOutputs = 0;
     if (
-      parent === destination ||
-      (relative(parent, destination) === "" &&
-        (await sameFile(parent, destination)))
+      policy === "regeneratedCommands" &&
+      (commandParent === destination ||
+        (relative(commandParent, destination) === "" &&
+          (await sameFile(commandParent, destination))))
     ) {
       // The installer removes old command output before regenerating it. Resolve
       // its source spelling on volumes that preserve case but ignore it on lookup.
-      const path = join(source, basename(generatedDirectory));
-      const original = await lstat(path).catch(nullIfMissingFileError);
+      const commandsPath = join(source, basename(commandDirectory));
+      const original = await lstat(commandsPath).catch(nullIfMissingFileError);
       if (original?.isSymbolicLink()) return false;
       if (original) {
-        const name = basename(await realpath(path));
+        const name = basename(await realpath(commandsPath));
         entries = entries.filter((entry) => entry !== name);
       }
-      const installed = await lstat(generatedDirectory).catch(
+      const commands = await lstat(commandDirectory).catch(
         nullIfMissingFileError,
       );
-      if (installed) {
-        if (!installed.isDirectory()) return false;
-        nativeOutputs = 1;
-      }
+      if (commands && !commands.isDirectory()) return false;
+      nativeOutputs = commands ? 1 : 0;
     }
-  }
-  const projectedDirectory =
-    projection === undefined
-      ? undefined
-      : relative(projection.root, source).split(sep).join("/") || ".";
-  const generated = [...(projection?.files ?? [])].filter(
-    ([path]) =>
-      dirname(path) === projectedDirectory && !entries.includes(basename(path)),
-  );
-  if (
-    !allowExtraFiles &&
-    entries.length + generated.length + nativeOutputs !==
-      (await readdir(destination)).length
-  )
-    return false;
-  for (const [path, file] of generated) {
-    const generatedPath = join(destination, basename(path));
-    const metadata = await lstat(generatedPath).catch(nullIfMissingFileError);
-    if (
-      !metadata?.isFile() ||
-      (process.platform !== "win32" &&
-        (metadata.mode & 0o111) !== ((file.mode ?? 0o644) & 0o111)) ||
-      !file.contents.equals(await readFile(generatedPath, { signal }))
-    ) {
-      return false;
-    }
-  }
 
-  for (const entry of entries) {
+    const additions =
+      children.get(path)?.filter((name) => !entries.includes(basename(name))) ??
+      [];
     if (
-      !(await pluginContentsMatch(
-        join(source, entry),
-        join(destination, entry),
-        signal,
-        allowExtraFiles,
-        projection,
-        generatedDirectory,
-      ))
-    ) {
+      policy !== "allowRuntimeFiles" &&
+      entries.length + additions.length + nativeOutputs !==
+        (await readdir(destination)).length
+    )
       return false;
+    for (const name of additions) {
+      if (!(await visit(name, files.get(name)))) return false;
     }
+    for (const entry of entries) {
+      if (!(await visit(join(path, entry)))) return false;
+    }
+    return true;
   }
-
-  return true;
+  return visit(".");
 }
 
 export async function pluginMetadata(
