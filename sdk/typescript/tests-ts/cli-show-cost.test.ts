@@ -32,7 +32,7 @@ test.each([false, true])("scan cost visibility with TTY %p", async (tty) => {
     expect(text.includes("COST")).toBe(showCost);
     expect(text).toContain("1,280 total");
     const progress = text.split("REPORT")[0]!;
-    expect(progress.includes("$0.00488")).toBe(showCost);
+    expect(progress.includes("$0.00625")).toBe(showCost);
     if (!tty) expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
   }
 });
@@ -66,7 +66,7 @@ test.each(["resume", "rerun"])(
           }),
         ),
       ).toBe(0);
-      expect(stderr.text().includes("$0.00488")).toBe(showCost);
+      expect(stderr.text().includes("$0.00625")).toBe(showCost);
     }
   },
 );

@@ -9,8 +9,8 @@ const rates = [
   ["gpt-6.1-sol", 2000n, 100n, 2500n, 10000n],
   ["gpt-6-astra", 10000n, 1000n, 12500n, 50000n],
   ["gpt-6-luna", 100n, 10n, 125n, 500n],
-  ["gpt-5.6", 4000n, 400n, 5000n, 20000n],
-  ["gpt-5.6-sol", 4000n, 400n, 5000n, 20000n],
+  ["gpt-5.6", 5000n, 500n, 6250n, 30000n],
+  ["gpt-5.6-sol", 5000n, 500n, 6250n, 30000n],
   ["gpt-5.6-terra", 2000n, 200n, 2500n, 12000n],
   ["gpt-5.6-luna", 200n, 20n, 250n, 1200n],
   ["openai.gpt-6-sol", 2200n, 220n, 2750n, 11000n],
@@ -194,7 +194,7 @@ describe("cost-model invariants", () => {
       fc.property(
         fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }),
         (input) => {
-          const nanos = BigInt(input) * 4000n;
+          const nanos = BigInt(input) * 5000n;
           const result = estimateScanCost("gpt-5.6-sol", {
             input_tokens: input,
             output_tokens: 0,

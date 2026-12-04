@@ -800,7 +800,7 @@ test.each(["standard", "deep"] as const)(
       failureSeverity: "high",
       maxCostUsd: 7,
     });
-    expect(stderr.text()).toContain("Cost: $0.00488");
+    expect(stderr.text()).toContain("Cost: $0.00625");
     if (mode === "deep")
       expect(selected).toMatchObject({ workers: 2, subagents: 0 });
     else

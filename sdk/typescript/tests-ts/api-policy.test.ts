@@ -1512,16 +1512,15 @@ describe("CodexSecurity policy API", () => {
       f.repository,
     );
     expect(f.configuration()?.env?.["CODEX_SECURITY_SCAN_ID"]).toBeUndefined();
-    expect(result.cost?.inputTokens).toBe(300);
-    expect(result.cost?.outputTokens).toBe(30);
-    expect(result.cost?.estimatedUsdRange).toEqual({
-      min: 0.0018,
-      max: 0.0033,
-      context: "unknown",
-    });
-    expect(result.cost?.pricing?.longContextUsdPerMillionTokens?.input).toBe(8);
+    const cost = result.cost;
+    expect(cost?.inputTokens).toBe(300);
+    expect(cost?.outputTokens).toBe(30);
+    expect(cost?.estimatedUsdRange?.min).toBeCloseTo(0.0024, 12);
+    expect(cost?.estimatedUsdRange?.max).toBeCloseTo(0.00435, 12);
+    expect(cost?.estimatedUsdRange?.context).toBe("unknown");
+    expect(cost?.pricing?.longContextUsdPerMillionTokens?.input).toBe(10);
     expect(costs).toHaveLength(3);
-    expect(costs.at(-1)).toBe(result.cost?.estimatedUsd);
+    expect(costs.at(-1)).toBe(cost?.estimatedUsd);
     expect(await readFile(result.draftPath, "utf8")).toBe(POLICY);
     expect(await readFile(result.targetPath, "utf8")).toContain(
       "Keep the reporting channel.",
