@@ -7,10 +7,7 @@ import type { CodexSecurityConfig, JsonObject } from "../src/index.js";
 import { DiffTarget, type ScanOptions } from "../src/index.js";
 import { main } from "../src/cli.js";
 import { normalizeTarget } from "../src/targets.js";
-import {
-  matchScanFindings,
-  type ScanComparisonInput,
-} from "../src/scan-comparison.js";
+import { matchScanFindings } from "../src/scan-comparison.js";
 import {
   capture,
   savedRecipe,
@@ -1175,7 +1172,7 @@ describe("CLI workbench", () => {
     });
   });
 
-  test("unions overlapping confirmed identities before later matching batches", async () => {
+  test("reuses transitive identity links across matching batches without another model call", async () => {
     const first = { occurrenceId: "first", findingId: "identity-a" };
     const second = { occurrenceId: "second", findingId: "identity-b" };
     const third = { occurrenceId: "third", findingId: "identity-c" };
@@ -1184,8 +1181,17 @@ describe("CLI workbench", () => {
       [first.findingId, second.findingId],
       [third.findingId, fourth.findingId],
     ];
-    const matchedInputs: ScanComparisonInput[] = [];
-
+    const review = mock(() => ({
+      matches: [
+        confirmedGroup(
+          [first.occurrenceId],
+          [third.occurrenceId],
+          "These confirmed identities describe one issue.",
+        ),
+      ],
+      uncertain: [],
+    }));
+    const counts: number[] = [];
     expect(
       await runCapturedCli(
         main,
@@ -1218,28 +1224,19 @@ describe("CLI workbench", () => {
                   ],
                 }
               : {},
-          onMatch: async (input) => {
-            matchedInputs.push(input);
-            return matchedInputs.length === 1
-              ? {
-                  matches: [
-                    confirmedGroup(
-                      [first.occurrenceId],
-                      [third.occurrenceId],
-                      "These confirmed identities describe one issue.",
-                    ),
-                  ],
-                  uncertain: [],
-                }
-              : { matches: [], uncertain: [] };
+          onMatch: async (input, options) => {
+            const result = await matchScanFindings(input, {
+              ...options,
+              codex: jsonCodex(review),
+            });
+            counts.push(result.matches.length);
+            return result;
           },
         }),
       ),
     ).toBe(0);
-    expect(matchedInputs).toHaveLength(2);
-    expect(matchedInputs[1]!.knownFindingGroups).toEqual([
-      [first.findingId, second.findingId, third.findingId, fourth.findingId],
-    ]);
+    expect(counts).toEqual([1, 1]);
+    expect(review).toHaveBeenCalledTimes(1);
   });
 
   test("saves empty comparisons without starting Codex", async () => {

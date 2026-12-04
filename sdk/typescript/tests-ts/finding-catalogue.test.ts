@@ -4,7 +4,8 @@ import type { TurnOptions } from "@openai/codex-sdk";
 import { describe, expect, test } from "bun:test";
 import {
   compactFinding,
-  findingCatalogue,
+  findingHistory,
+  catalogueCard,
   type ComparisonFinding,
 } from "../src/finding-catalogue.js";
 import {
@@ -139,20 +140,28 @@ describe("finding catalogue", () => {
         title: "Same identity",
       }),
     ];
-    const catalogue = findingCatalogue(entries, [
-      ["identity-a", "identity-b"],
-      ["identity-b", "identity-c"],
-    ]);
+    const { catalogue } = findingHistory(
+      entries,
+      [],
+      [
+        ["identity-a", "identity-b"],
+        ["identity-b", "identity-c"],
+      ],
+    );
 
     expect([...catalogue.keys()]).toEqual(["renamed", "independent"]);
-    expect(
-      catalogue.get("renamed")?.occurrences.map((item) => item.occurrenceId),
-    ).toEqual(["first", "same", "renamed"]);
-    expect(catalogue.get("renamed")?.card).toMatchObject({
+    const occurrences = catalogue.get("renamed")!;
+    expect(occurrences.map((item) => item.occurrenceId)).toEqual([
+      "first",
+      "same",
+      "renamed",
+    ]);
+    const card = catalogueCard(occurrences);
+    expect(card).toMatchObject({
       issueId: "identity-a",
       occurrenceCount: 3,
     });
-    expect(catalogue.get("renamed")?.card["earlierDescriptions"]).toEqual([
+    expect(card["earlierDescriptions"]).toEqual([
       { title: "First description" },
       { title: "Same identity" },
     ]);
@@ -165,8 +174,9 @@ describe("finding catalogue", () => {
       const after = finding("new", { findingId });
       const observed = conversation(() => empty);
 
-      expect(findingCatalogue([before, after]).size).toBe(2);
-      expect(findingCatalogue([before]).get("old")?.card).not.toHaveProperty(
+      expect(findingHistory([before, after]).catalogue.size).toBe(2);
+      const history = findingHistory([before]);
+      expect(catalogueCard(history.catalogue.get("old")!)).not.toHaveProperty(
         "issueId",
       );
       expect(
