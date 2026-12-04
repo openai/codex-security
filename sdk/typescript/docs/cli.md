@@ -2977,6 +2977,8 @@ candidates.
 
 ### Patch existing findings
 
+When the selected provider requires stored OpenAI credentials, the patch worker checks its account before starting remediation. Codex handles token refresh during normal use. If the session expires, run `codex-security login` and repeat the original patch command from the same checkout. Failed patches include the Codex worker's diagnostic when available.
+
 `--scan latest` uses the current repository's latest completed scan. Patching
 supports JSON for saved findings, literal text, and files. Each finding gets a
 saved Codex desktop task. `--model` and `--effort` control the model.

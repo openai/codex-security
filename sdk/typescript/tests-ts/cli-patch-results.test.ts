@@ -81,6 +81,50 @@ async function repositoryFixture({
 }
 
 describe("patch outcomes", () => {
+  test.each(["direct", "saved"])(
+    "returns the worker diagnostic and changed files after a failed %s patch",
+    async (mode) => {
+      await using fixture = await repositoryFixture();
+      const detail = "Worker could not start.\nSign in again and retry.";
+      const finding = {
+        occurrenceId: "occ_1",
+        findingId: "csf_1",
+        title: "Synthetic finding",
+        severity: { level: "high" },
+        locations: [{ path: "app.ts", startLine: 1 }],
+      };
+      const { result, stderr } = await fixture.patch(
+        mode === "saved" ? ["--scan", "scan-1"] : ["text:Example issue."],
+        {
+          readSavedFindings: async () => [finding as Finding],
+          onWorkbench: () => ({
+            scan: {
+              scanId: "scan-1",
+              targetPath: fixture.directory,
+              findings: [finding],
+            },
+          }),
+          onCodex: async (_args, output) => {
+            await writeFile(
+              join(fixture.directory, "app.ts"),
+              "partially changed\n",
+            );
+            output?.onFailure?.(detail);
+            return 1;
+          },
+        },
+      );
+      if (mode === "saved") {
+        expect(result.patches).toMatchObject([
+          { occurrenceId: "occ_1", status: "failed", reason: detail },
+        ]);
+      } else {
+        expect(result.error.message).toBe(detail);
+      }
+      expect(result.files).toContain("app.ts");
+      expect(stderr.split("Sign in again and retry.")).toHaveLength(2);
+    },
+  );
   test("uses the external sandbox only after explicit opt-in and prints a warning", async () => {
     await using fixture = await repositoryFixture();
     const source = `
