@@ -48,6 +48,14 @@ const handler = {
   remainingQuestions: ["Can an external caller reach the handler?"],
 };
 
+function selectFrames(receiptId: string, indices = [0]) {
+  return indices.map((index) => ({
+    receiptId,
+    textBlock: null,
+    record: ["stack", "frames", index],
+  }));
+}
+
 async function fixture(root: string) {
   const repo = join(root, "repo");
   await mkdir(repo);
@@ -220,6 +228,28 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   });
   expect((await run(init, scope)).observations).toEqual(state.observations);
   expect((await run(["next"])).observations).toEqual(state.observations);
+  const [{ id, receiptId }] = state.observations;
+  const use = {
+    ...handler,
+    verdict: "exploitable",
+    receiptSelections: selectFrames(receiptId),
+    proof: {
+      ...handler.proof,
+      conditions: [
+        {
+          label: "Attacker controls decoder input",
+          status: "met",
+          explanation: handler.reason,
+          citations: [handler.proof.sink.callSite],
+        },
+      ],
+    },
+  };
+  await expect(
+    run(["record-assessments"], {
+      items: [{ id: "handler", observationId: id, use }],
+    }),
+  ).rejects.toThrow(new RegExp(`proof\\.conditions.*${condition}.*missing`));
   expect(lookup).toHaveBeenCalledTimes(1);
 });
 
@@ -292,16 +322,11 @@ test("hosted assessments cite their own observations even when submitted in reve
     observations: [],
     remainingQuestions: ["Which plugin does the job load?"],
   };
-  function assess(use: typeof handler | typeof job) {
+  function assess(use: typeof handler | typeof job, indices = [0]) {
     const { id, receiptId } = observed(use.location);
     return {
       id: use.location,
-      use: {
-        ...use,
-        receiptSelections: [
-          { receiptId, textBlock: null, record: ["stack", "frames", 0] },
-        ],
-      },
+      use: { ...use, receiptSelections: selectFrames(receiptId, indices) },
       observationId: id,
     };
   }
@@ -322,7 +347,7 @@ test("hosted assessments cite their own observations even when submitted in reve
         },
       },
     ]),
-  ).rejects.toThrow(/frame|caller/i);
+  ).rejects.toThrow(/Frame 0: .*cite app\.js:3/i);
   await submit([worker]);
   expect((await run(["next"])).assessments).toMatchObject([
     {
@@ -335,7 +360,10 @@ test("hosted assessments cite their own observations even when submitted in reve
   );
   await expect(run(["finalize"])).rejects.toThrow(/missing observations/i);
   expect((await run(init)).graph).toEqual(graph);
-  await submit([request]);
+  await expect(submit([assess(handler, [1])])).rejects.toThrow(
+    /Frame 1: .*proof\.sink\.function.*handler/i,
+  );
+  await submit([assess(handler, [1, 0])]);
   const { report } = await run(["finalize", "--json"]);
   const detail = await run(["query-graph"], {
     witness: sample.id,
@@ -365,6 +393,57 @@ test("hosted assessments cite their own observations even when submitted in reve
   }
   expect(lookup).toHaveBeenCalledTimes(1);
 });
+
+test.each([
+  { ecosystem: undefined, catalog: "Sample_Codec", frame: "Sample.Codec" },
+  { ecosystem: "npm", catalog: "sample-codec", frame: "sample-codec" },
+])(
+  "checks the PyPI advisory against catalog package $catalog",
+  async ({ ecosystem, catalog, frame }) => {
+    await using dir = await scopedTemporaryDirectory("hosted-pypi-");
+    const { repo, run } = await fixture(dir.path);
+    const pypi = structuredClone(advisory);
+    pypi.affected[0]!.package.ecosystem = "PyPI";
+    using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json(pypi),
+    );
+    const sink = {
+      id: "decoder",
+      function: "decode",
+      ecosystem,
+      package: catalog,
+      versionScheme: "pep440",
+      affectedVersions: ["==1.0.0"],
+      preconditions: [],
+    };
+    await run(["init", cve, "--repo", repo], { sinks: [sink] });
+    await run(["record-trigger-analysis"], {
+      triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
+    });
+    const pkg = { name: frame, version: handler.version, provenance: "stack" };
+    const frames = [{ name: sink.function, package: pkg }];
+    await run(["record-observations"], {
+      format: "codex-security.stacks/v2",
+      captures: [{ stacks: [{ frames }] }],
+    });
+    const [{ id, receiptId, sinkMatches }] = (await run(["next"])).observations;
+    expect(sinkMatches).toEqual([{ sinkId: sink.id, rawIndex: 0 }]);
+    const use = { ...handler, receiptSelections: selectFrames(receiptId) };
+    const record = run(["record-assessments"], {
+      items: [{ id: "handler", observationId: id, use }],
+    });
+    if (ecosystem === "npm") {
+      await expect(record).rejects.toThrow(/expected ecosystem npm, got PyPI/i);
+      return;
+    }
+    await record;
+    const { report } = await run(["finalize"]);
+    expect(report.vulnerabilities[0].findings).toMatchObject([
+      { observationId: id, verdict: handler.verdict },
+    ]);
+    expect(lookup).toHaveBeenCalledTimes(1);
+  },
+);
 
 const hypothesis = [
   "npm:sample-codec",
@@ -478,16 +557,7 @@ test("draft exports stay editable and finalization seals the reviewed revision",
   await run(["init", ...hypothesis, "--repo", repo]);
   await run(["record-observations"], document("handler"));
   const [sample] = (await run(["next"])).observations;
-  const use = {
-    ...handler,
-    receiptSelections: [
-      {
-        receiptId: sample.receiptId,
-        textBlock: null,
-        record: ["stack", "frames", 0],
-      },
-    ],
-  };
+  const use = { ...handler, receiptSelections: selectFrames(sample.receiptId) };
   const submit = (reason: string, expectedRevision: number) =>
     run(["record-assessments"], {
       items: [
