@@ -856,6 +856,7 @@ test("stages and hashes the selected workflow's audit briefs", async (t) => {
     standalone.referenceSha256[brief],
   );
   assert.ok(!("baseline-auditor.md" in selected.referenceSha256));
+  assert.ok(!("chain-findings.md" in selected.referenceSha256));
 });
 
 test("stages production prompt unchanged and no labels; grades only the final SDK response", async (t) => {
@@ -875,7 +876,11 @@ test("stages production prompt unchanged and no labels; grades only the final SD
   );
   assert.ok(prepared.prompt.endsWith(production));
   assert.ok(prepared.prompt.includes("default-severity-rubric.md"));
-  for (const brief of ["baseline-auditor.md", "focused-investigator.md"]) {
+  for (const brief of [
+    "baseline-auditor.md",
+    "chain-findings.md",
+    "focused-investigator.md",
+  ]) {
     const source = new URL(
       `../../plugins/codex-security/references/${brief}`,
       import.meta.url,
