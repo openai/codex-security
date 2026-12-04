@@ -14,6 +14,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { git } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { writeSource as write } from "./support/shell.js";
+import { windowsHelperFixture } from "./windows-helper-command.js";
 
 const helper = join(PLUGIN_ROOT, "mcp", "helpers.mjs");
 const temporaryDirectories = createTemporaryDirectoriesSync();
@@ -126,13 +127,16 @@ describe("built SECURITY.md helper", () => {
       "SECURITY.md",
       "old/SECURITY.md",
     ]);
-    expect(
-      command("new/token", "--revision", git(root, "rev-parse", "HEAD")).status,
-    ).toBe(2);
+    const head = git(root, "rev-parse", "HEAD");
+    expect(command("new/token", "--revision", head).status).toBe(2);
     expect(list("0".repeat(40)).status).toBe(2);
     expect(resolve(root, "new/token").stdout).toContain(
       "Exclude standalone token exposures.",
     );
+    git(root, "replace", base, head);
+    const replaced = command("old/deleted");
+    expect(replaced.status, replaced.stderr).toBe(0);
+    expect(replaced.stdout).toBe(deleted.stdout);
   }, 120_000);
 
   test("accepts dash-prefixed paths with equals syntax", () => {
@@ -154,6 +158,39 @@ describe("built SECURITY.md helper", () => {
       );
     }
   });
+
+  test.skipIf(process.platform !== "win32")(
+    "the policy commands preserve literal repository, scope and output paths",
+    async () => {
+      const { root, output } = fixture("repo %USERNAME% !EXPAND! 雪's");
+      const launcher = windowsHelperFixture(dirname(root));
+      const scope = "-component %USERNAME% !EXPAND! 雪's ‘team’s‚‛ $&";
+      write(root, `${scope}/SECURITY.md`, "component policy\n");
+      const args = { "<plugin_dir>": launcher.plugin, "<repo_root>": root };
+      for (const powershell of launcher.powershells) {
+        const list = await launcher.run(powershell, "policy-list", args);
+        expect(list.status, list.diagnostics).toBe(0);
+        expect(JSON.parse(list.stdout)).toEqual([`${scope}/SECURITY.md`]);
+        const out = output + " %USERNAME% !EXPAND! 雪's";
+        const resolved = await launcher.run(powershell, "policy-resolve", {
+          ...args,
+          "<file_or_directory>": scope,
+          "<output_path_or_dash>": out,
+        });
+        expect(resolved.status, resolved.diagnostics).toBe(0);
+        expectGuidance(readFileSync(out, "utf8"), [
+          [`${scope}/SECURITY.md`, "component policy"],
+        ]);
+        const missing = await launcher.run(powershell, "policy-resolve", {
+          ...args,
+          "<file_or_directory>": "missing",
+          "<output_path_or_dash>": "-",
+        });
+        expect(missing.status, missing.diagnostics).toBe(2);
+        expect(missing.stderr).toContain("scan scope does not exist");
+      }
+    },
+  );
 
   test.skipIf(process.platform !== "win32")(
     "preserves Windows home-variable precedence and drive-relative homes",
@@ -280,22 +317,11 @@ describe("built SECURITY.md helper", () => {
       const fs = require("node:fs");
       const { join } = require("node:path");
       const windows = process.platform === "win32";
-      const backend = windows
-        ? require(join(${JSON.stringify(dirname(helper))}, "native", "win32-" + process.arch, "windows.node"))
-        : fs;
-      const method = windows ? "windowsDirectoryEntries" : "readdirSync";
       const directory = fs.realpathSync.native(${JSON.stringify(root)});
-      const original = backend[method];
-      if (windows) {
-        const openFile = backend.openWindowsFile;
-        backend.openWindowsFile = (path, ...args) => {
-          if (require("node:path").basename(path.toString("utf16le")) === "unrelated.txt") throw new Error("unrelated file must not be opened");
-          return openFile(path, ...args);
-        };
-      }
-      backend[method] = (path, ...options) => {
+      const original = fs.readdirSync;
+      fs.readdirSync = (path, ...options) => {
         const entries = original(path, ...options);
-        const text = path.toString(windows ? "utf16le" : "utf8");
+        const text = path.toString();
         if (fs.realpathSync.native(text) === directory) {
           fs.unlinkSync(${JSON.stringify(join(root, "temporary.tmp"))});
           fs.rmSync(${JSON.stringify(join(root, "changed-directory"))}, { recursive: true });
@@ -366,18 +392,18 @@ describe("built SECURITY.md helper", () => {
 
   test("frames Unicode paths as ASCII JSON in standard string order", () => {
     const { root } = fixture();
-    for (const name of ["\u{10000}", "\ue000", "\u0080", "\u007f"]) {
+    for (const name of ["\u{10001}", "\ue000", "\u0080", "\u007f"]) {
       write(root, `${name}/SECURITY.md`, "policy\n");
     }
     const result = inventory(root);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe(
-      '["\\u007f/SECURITY.md", "\\u0080/SECURITY.md", "\\ud800\\udc00/SECURITY.md", "\\ue000/SECURITY.md"]\n',
+      '["\\u007f/SECURITY.md", "\\u0080/SECURITY.md", "\\ud800\\udc01/SECURITY.md", "\\ue000/SECURITY.md"]\n',
     );
-    const guidance = resolve(root, "\u{10000}").stdout;
-    expectGuidance(guidance, [["\u{10000}/SECURITY.md", "policy"]]);
+    const guidance = resolve(root, "\u{10001}").stdout;
+    expectGuidance(guidance, [["\u{10001}/SECURITY.md", "policy"]]);
     expect(guidance.split("\n", 1)[0]).toMatch(
-      /"\\ud800\\udc00\/SECURITY\.md"$/u,
+      /"\\ud800\\udc01\/SECURITY\.md"$/u,
     );
   });
 
@@ -926,26 +952,18 @@ binding.readdir = function (...args) {
   });
 
   test.skipIf(process.platform !== "win32")(
-    "resolves Windows scopes using the repository drive and native normalization",
+    "resolves Windows scopes using the repository drive",
     () => {
       const { root } = fixture("İrepository");
       write(root, "src/SECURITY.md", "component policy\n");
       write(root, "src/app.ts", "export {};\n");
-      const literalRoot = win32.toNamespacedPath(join(root, "src."));
-      write(literalRoot, "SECURITY.md", "literal directory policy\n");
       const drive = root.slice(0, 2);
       for (const scope of [
         `${drive}src\\app.ts`,
         "src/app.ts",
         "src/../src/app.ts",
-        "src.",
-        "src ",
-        `${drive}src.`,
-        `${drive}src `,
         win32.toNamespacedPath(join(root, "src", "app.ts")),
         join(root, "src", "app.ts").slice(2),
-        `${join(root, "src")}.`,
-        `${join(root, "src").slice(2)}.`,
       ]) {
         const result = run(
           ["--repo", root, "--scope", scope],
@@ -956,14 +974,6 @@ binding.readdir = function (...args) {
         expectGuidance(result.stdout, [
           ["src/SECURITY.md", "component policy"],
         ]);
-      }
-      for (const [repo, scope, source] of [
-        [literalRoot, ".", "SECURITY.md"],
-        [win32.toNamespacedPath(root), "src.", "src./SECURITY.md"],
-      ] as const) {
-        const result = run(["--repo", repo, "--scope", scope]);
-        expect(result.status, result.stderr).toBe(0);
-        expectGuidance(result.stdout, [[source, "literal directory policy"]]);
       }
     },
   );

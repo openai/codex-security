@@ -9,6 +9,9 @@ import { PLUGIN_NAME } from "./runtime.js";
 // the ordinary validation sequence with a custom-validation request.
 const SOURCES = {
   "references/core-scan.md": [
+    "26d8eef3e964ea41d8e295b2dc6099bbde6d70b1fa4425a10e21cfc05526a1c5",
+    "288b65546ea059428277c978c0fadb55802abf0fa4d9076135611fab28ee108b",
+    "9196dcf24f2904ace31a11a8374191ba5fe9a2ffff1f268eb377a08d0be21e8b",
     "9711fe34719875177ee19d871cbcb8a905794d19060a405b9dcf7b6ad81bf8d5",
     "feb1f7399d7aa14890ccb6096be95cae0c8648cac1a7d069f5f25344766ac8a8",
     "5f174e476e02bcd2bb6617f775d4e28a92065b9ac8ab390f7b22595df17b59e1",
@@ -20,17 +23,23 @@ const SOURCES = {
     "7690b6c854de07ff15984f6d2c25ddfa1f6ae65f65876cadf2f904054b4f0679",
     "83bafdc4089803e631eaaa86ec57167c7da3f51794514d0dcdb62c5afdced8a7",
     "848eb40d42b0bf9cf21748b9927d031b0461a4443f63e3954139f9801f41c3f6",
-    "d1680a529fefd5be0a0da4e2f43e2e08d30bc3200fd72d524889711d1db43e1c",
+    "64d9bd0e1b3d68ad6f55fa1c3131e7457a7ce8992d805038e1de3180ab985617",
   ],
   "skills/security-scan/SKILL.md": [
+    "8597df97eb36b761249b2f1e3e343b3fc20856b839f010ef87fc45d517c5ab0c",
     "b6a69658d48fff6979d6690e95d2096da236bb7e51b96ebb4f92102a9863d66c",
     "99cfcbbaa9d5b0450881ec752a116888b05b7fe21ea7af28fd22d088882dcd46",
+    "06a52530840184f9cb93120b73d724d54b97ab622a4ed35c4d11c603dcd4d6ee",
   ],
   "skills/security-diff-scan/SKILL.md": [
+    "fab9c451897babe2f1adee1b9e4ae6a3db6e7fb8562f0831be8cbb767a3370be",
+    "f57dc821c85c6d9077c41c362cc65c4007a0895483f41021c26400ad316cacad",
+    "ef42deb0084bbea3068a17d3a5cae88e25fad3f3fbe7e1506998b647383a1e84",
     "c4877a648fed51c49469f3fae24953188a0bdc9af79946fe784f90a68da11e1f",
     "b271cf722f3c552cc893b1bb5f89492b8e9950e0437da83bee77300f94acd6d7",
     "0ec82562b667daa8d19e1a6ecb550bdead7f4f7ef83d2a63d91e750f24f0e4d5",
     "09232fd5d96cfed2a5bdccd176c09b7e9ca53ebd7ac136d283bec884fde94b0d",
+    "080d7247a2654ddd1e9be9f8b902b9b69d460e1282696722da0090b895a0c25a",
   ],
 };
 
@@ -118,7 +127,7 @@ export async function customDiscoveryPrompt(
     );
     workflow = [
       skill.slice(skill.indexOf("## Setup"), skill.indexOf("\n4. ")),
-      `4. ${HANDOFF} Use diff for scan.mode.`,
+      `4. ${HANDOFF}`,
     ].join("\n\n");
   } else {
     throw new IncompleteScanError(
