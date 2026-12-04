@@ -110,6 +110,14 @@ const {
   define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
   loader: { ".md": "text" },
 })) as FixtureRuntime;
+
+export {
+  createScanArtifactContext,
+  DeepScanCoordinator,
+  recordCodexSecurityScanDraftViaWorkbench,
+  WorkbenchDeepScanStore,
+};
+
 async function writeReceipt(file: string, contents: string) {
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, contents);

@@ -16,8 +16,15 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workbench_saved_results as saved_results
 from deep_scan_config import resolve_deep_scan_setup
-from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
+from finalize_scan_contract import (
+    ContractError,
+    finding_within_scope,
+    manifest_is_sealed,
+    open_scan_local_file_descriptor,
+)
+from scan_contract_fields import finding_evidence_error
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
+from workbench.saved_sources import selected_iteration_result_path
 from workbench.storage import (
     archived_deep_path,
     create_private_directory,
@@ -26,7 +33,7 @@ from workbench.storage import (
 )
 from workbench_constants import PHASES
 from workbench_source_scopes import capture_source_scopes
-from workbench_target import directory_snapshot_regular_file_count
+from workbench_target import directory_snapshot_regular_file_count, require_scan_target_unchanged
 from workbench_target_state import require_scan_checkout_owner
 from workbench_validation import (
     optional_text,
@@ -81,9 +88,10 @@ def require_deep_scan_run(connection: sqlite3.Connection, scan_id: str) -> sqlit
     return row
 
 
-def deep_scan_deadline_reached(run: sqlite3.Row) -> bool:
-    """Return whether the time since run creation has reached its configured limit in hours."""
-    elapsed = _parse_timestamp(dependencies().now()) - _parse_timestamp(str(run["created_at"]))
+def deep_scan_deadline_reached(run: sqlite3.Row, at: str | None = None) -> bool:
+    """Check the deadline at an explicit cutoff or the recorded completion time."""
+    cutoff = at or run["completed_at"] or dependencies().now()
+    elapsed = _parse_timestamp(cutoff) - _parse_timestamp(str(run["created_at"]))
     return elapsed.total_seconds() / 3600 >= run["max_time_hours"]
 
 
@@ -125,9 +133,18 @@ def require_deep_scan_workers_finished(
             AND (? != 'saturated' OR failed.kind != 'discovery')
             AND (
                 failed.kind != 'dedup'
-                OR NOT EXISTS (
-                    SELECT 1 FROM deep_scan_dedup_inputs AS failed_inputs
-                    WHERE failed_inputs.dedup_worker_id = failed.id
+                OR (
+                    NOT EXISTS (
+                        SELECT 1 FROM deep_scan_dedup_inputs AS failed_inputs
+                        WHERE failed_inputs.dedup_worker_id = failed.id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM deep_scan_workers AS replacement
+                        WHERE replacement.scan_id = failed.scan_id
+                            AND replacement.kind = 'dedup'
+                            AND replacement.status = 'succeeded'
+                            AND replacement.rowid > failed.rowid
+                    )
                 )
                 OR EXISTS (
                     SELECT 1 FROM deep_scan_dedup_inputs AS failed_inputs
@@ -305,6 +322,56 @@ def canonical_discovery_artifacts(scan: sqlite3.Row) -> dict[str, str]:
     }
 
 
+def deadline_without_completed_discovery(run: sqlite3.Row) -> bool:
+    return (
+        run["terminal_reason"] == "capped"
+        and run["completion_sequence"] == 0
+        and deep_scan_deadline_reached(run)
+    )
+
+
+def selected_evidence_repair_required(scan: sqlite3.Row, run: sqlite3.Row) -> bool:
+    """An accepted aggregate may predate the evidence gate but still await sealing."""
+    scan_dir = Path(scan["scan_dir"])
+    if (
+        scan["status"] != "running"
+        or scan["canceled_at"] is not None
+        or scan["seal_manifest_digest"] is not None
+        or run["status"] != "succeeded"
+        or run["cancel_requested"]
+        or deadline_without_completed_discovery(run)
+        or run["manifest_path"] != str(scan_dir / "scan-manifest.json")
+    ):
+        return False
+    try:
+        manifest, draft = saved_results._read_saved_parent_result(scan_dir, scan["id"])
+    except (OSError, ValueError):
+        return False
+    if manifest_is_sealed(manifest["scan"]):
+        return False
+    return findings_need_evidence_repair(draft["findings"], scan)
+
+
+def findings_need_evidence_repair(findings: list[dict[str, Any]], scan: sqlite3.Row) -> bool:
+    scope = dependencies().requested_finding_scope(scan)
+    exclusions = dependencies().requested_exclude_paths(scan)
+    return any(
+        finding_within_scope(finding, scope, exclusions) and finding_evidence_error(finding)
+        for finding in findings
+    )
+
+
+def require_selected_repair_target(connection: sqlite3.Connection, scan: sqlite3.Row) -> None:
+    # A complete reducer can republish saved evidence without opening the checkout.
+    if result_path := selected_iteration_result_path(connection, scan["id"]):
+        scan_dir = Path(scan["scan_dir"])
+        reducer, _, _ = saved_results._read_saved_result(
+            scan_dir, Path(result_path).relative_to(scan_dir).as_posix(), scan["id"], kind="dedup"
+        )
+        if findings_need_evidence_repair(reducer["findings"], scan):
+            require_scan_target_unchanged(scan)
+
+
 def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[str, Any]]:
     artifacts = canonical_discovery_artifacts(scan)
     ledger = Path(artifacts["candidateLedgerPath"])
@@ -434,6 +501,9 @@ def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, A
         "scanDir": scan["scan_dir"],
         "workerUsageDirectory": str(worker_usage_directory(run["scan_id"])),
         "schemaVersion": run["schema_version"],
+        **(
+            {"evidenceRepairRequired": True} if selected_evidence_repair_required(scan, run) else {}
+        ),
         "workflowVersion": run["workflow_version"],
         "coordinatorGeneration": run["coordinator_generation"],
         "status": run["status"],
@@ -462,7 +532,7 @@ def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, A
         "error": deep_scan_error(run),
         "createdAt": run["created_at"],
         "updatedAt": run["updated_at"],
-        "completedAt": run["completed_at"],
+        "completedAt": None if run["status"] == "running" else run["completed_at"],
         "workers": [deep_scan_worker_state(row) for row in worker_rows],
         "dedupInputs": [
             {
@@ -615,8 +685,7 @@ def existing_deep_scan_for_target(
         SELECT scans.*
         FROM scans
         JOIN workspaces ON workspaces.id = scans.workspace_id
-        WHERE (workspaces.thread_id = ? OR workspaces.thread_id IS NULL)
-            AND COALESCE(scans.deep_scan_owner_thread_id, workspaces.thread_id) = ?
+        WHERE COALESCE(scans.deep_scan_owner_thread_id, workspaces.thread_id) = ?
             AND scans.target_path = ?
             AND scans.scope = ?
             AND scans.mode = 'deep'
@@ -624,7 +693,7 @@ def existing_deep_scan_for_target(
         ORDER BY scans.updated_at DESC, scans.started_at DESC, scans.id
         LIMIT 1
         """,
-        (thread_id, thread_id, target_path, scope),
+        (thread_id, target_path, scope),
     ).fetchone()
 
 
@@ -870,26 +939,32 @@ def begin_deep_scan_for_target(
             raise SystemExit(
                 "The selected scan target changed while the scan was starting. Try again."
             )
-        terminal = terminal_deep_scan_for_target_snapshot(
-            connection,
+        terminal_lookup = (
             thread_id,
             target_path,
             scope,
             user_context,
             project_path,
-            revision,
-            target_snapshot_digest,
-            target_device,
-            target_inode,
+            *target_identity,
         )
+        terminal = terminal_deep_scan_for_target_snapshot(connection, *terminal_lookup)
         if terminal is not None:
             require_scan_checkout_owner(connection, terminal)
+            terminal_id = terminal["id"]
             connection.commit()
-            return deep_scan_result(
-                connection,
-                terminal["id"],
-                start_disposition="joined",
-            )
+            with dependencies().scan_completion_lock(terminal_id):
+                connection.execute("BEGIN IMMEDIATE")
+                with connection:
+                    selected = terminal_deep_scan_for_target_snapshot(connection, *terminal_lookup)
+                    if selected is not None and selected["id"] == terminal_id:
+                        require_scan_checkout_owner(connection, selected)
+                        run = require_deep_scan_run(connection, terminal_id)
+                        if selected_evidence_repair_required(selected, run):
+                            connection.execute(
+                                "UPDATE scans SET deep_scan_owner_thread_id = ? WHERE id = ?",
+                                (thread_id, terminal_id),
+                            )
+            return deep_scan_result(connection, terminal_id, start_disposition="joined")
         if args.join_only:
             return {"newScanTarget": target_path}
         # Serialize admission with registration, after checking for an existing run to rejoin.
@@ -1083,8 +1158,26 @@ def claim_deep_scan_coordinator_locked(
             error_message="Deep Scan orchestration is owned by another continuation.",
         )
         run = require_deep_scan_run(connection, scan_id)
-        require_running_deep_scan(run, scan)
         timestamp = dependencies().now()
+        if selected_evidence_repair_required(scan, run):
+            if args.coordinator_generation is not None:
+                require_current_coordinator(run, args)
+            require_selected_repair_target(connection, scan)
+            # Keep the selected artifacts, stopping reason and discovery accounting.
+            # The reason preserves saturation omissions across repair and crashes.
+            # A new generation fences the previous publisher before repair can write.
+            connection.execute(
+                "UPDATE deep_scan_runs SET status = 'running', phase = 'reducing', "
+                "coordinator_generation = coordinator_generation + 1, updated_at = ? "
+                "WHERE scan_id = ?",
+                (timestamp, scan_id),
+            )
+            connection.commit()
+            return {
+                **deep_scan_result(connection, scan_id),
+                "coordinatorDisposition": "adopted",
+            }
+        require_running_deep_scan(run, scan)
         if args.coordinator_generation is not None:
             require_current_coordinator(run, args)
             disposition = "claimed"
@@ -1094,11 +1187,15 @@ def claim_deep_scan_coordinator_locked(
                 **deep_scan_result(connection, scan_id),
                 "coordinatorDisposition": "observing",
             }
+        elif run["coordinator_generation"] > 1 or run["phase"] != "setup":
+            disposition = "adopted"
         else:
-            adopted = run["coordinator_generation"] > 1 or run["phase"] != "setup"
-            if adopted:
-                recover_expired_coordinator(connection, run, timestamp)
-            disposition = "adopted" if adopted else "claimed"
+            disposition = "claimed"
+
+        if run["manifest_path"] and run["completed_at"]:
+            require_selected_repair_target(connection, scan)
+        if disposition == "adopted":
+            recover_expired_coordinator(connection, run, timestamp)
 
         connection.execute(
             """
@@ -1534,6 +1631,8 @@ def record_deep_scan_iteration(
                 raise SystemExit("Iteration already belongs to other completed scans.")
             return deep_scan_result(connection, scan_id)
         now = dependencies().now()
+        if not input_ids and not selected_iteration_result_path(connection, scan_id):
+            raise SystemExit("The first Deep Scan iteration requires a completed scan.")
         # Historical scans use the same rows to bind the selected aggregate at publication.
         connection.execute(
             """INSERT INTO deep_scan_workers
@@ -1637,10 +1736,15 @@ def finish_deep_scan_locked(
             raise SystemExit(
                 "Deep Scan cannot finish saturated before reaching its no-new-findings threshold."
             )
+        # Evidence repair keeps the cutoff that selected the original report.
+        selected_at = run["completed_at"] or dependencies().now()
+        discovery_deadline = args.terminal_reason == "capped" and deep_scan_deadline_reached(
+            run, selected_at
+        )
         if (
             args.terminal_reason == "capped"
             and run["discovery_runs_dispatched"] < run["max_discovery_runs"]
-            and not deep_scan_deadline_reached(run)
+            and not discovery_deadline
         ):
             raise SystemExit(
                 "Deep Scan cannot finish capped before reaching its configured maximum."
@@ -1669,7 +1773,6 @@ def finish_deep_scan_locked(
             """,
             (scan_id,),
         ).fetchone()
-        discovery_deadline = args.terminal_reason == "capped" and deep_scan_deadline_reached(run)
         zero_discovery_deadline = (
             discovery_deadline
             and run["completion_sequence"] == 0
@@ -1703,7 +1806,9 @@ def finish_deep_scan_locked(
                 kind="file",
             )
             promotion = promote_staged_file(staged_manifest_path, manifest_path)
-        if zero_discovery_deadline or (discovery_deadline and standard_scan_manifest):
+        if zero_discovery_deadline or (
+            discovery_deadline and standard_scan_manifest and run["completed_at"] is None
+        ):
             deadline_publication = saved_results.preserve_deep_deadline_draft(
                 dependencies(),
                 connection,
@@ -1719,7 +1824,7 @@ def finish_deep_scan_locked(
                 manifest_path = ?, completed_at = ?, updated_at = ?
             WHERE scan_id = ?
             """,
-            (args.terminal_reason, manifest_path, timestamp, timestamp, scan_id),
+            (args.terminal_reason, manifest_path, selected_at, timestamp, scan_id),
         )
         connection.commit()
     except BaseException:

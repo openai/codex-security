@@ -1,7 +1,12 @@
 import { fixturePython } from "./support/python.ts";
 import { readJson, writeJsonLine } from "./support/json.ts";
 import { readFixtureCoverage } from "./deep_scan_coverage_fixture.ts";
-import { apiSurface, finding, reviewSurface } from "./scan-draft-fixture.ts";
+import {
+  apiSurface,
+  completedFinding as finding,
+  finding as checkpointFinding,
+  reviewSurface,
+} from "./scan-draft-fixture.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import { mock } from "node:test";
@@ -1204,7 +1209,7 @@ async function testDeadlinePreservesValidWorkerCheckpoints() {
           "pending-review",
           "Worker did not finish reviewing this source.",
         ),
-        findings: [finding(label, "fixture.py")],
+        findings: [checkpointFinding(label, "fixture.py")],
       };
       if (label === "valid" || label === "second-valid") {
         if (label === "valid") {
@@ -1388,6 +1393,7 @@ async function testDeadlinePreservesValidWorkerCheckpoints() {
       omittedWorkerIds: [],
     });
     assert.equal(finished.status, "succeeded");
+    assert.equal(finished.completionSequence, 0);
     assert.equal(
       finished.persistedWorkers.every(
         (worker: { status: string }) => worker.status === "canceled",
@@ -1469,6 +1475,13 @@ async function testDeadlinePreservesValidWorkerCheckpoints() {
       beforeReplay,
     );
     await runWorkbench(["complete-scan", "--scan-id", run.scanId]);
+    const sealed = await readJson(run.scanDir, "scan-manifest.json");
+    assert.equal(sealed.scan.status, "completed");
+    assert.ok(sealed.scan.artifacts.length);
+    assert.match(
+      await readFile(path.join(run.scanDir, "report.md"), "utf8"),
+      /Unsafe request output valid/,
+    );
     assert.deepEqual(
       (await readFixtureCoverage(run.scanDir)).surfaces,
       coverage.surfaces,
@@ -1477,8 +1490,6 @@ async function testDeadlinePreservesValidWorkerCheckpoints() {
       (await readFixtureCoverage(run.scanDir)).deferred,
       coverage.deferred,
     );
-    const sealed = await readJson(run.scanDir, "scan-manifest.json");
-    assert.ok(sealed.scan.artifacts.length);
     assert.deepEqual(
       (await readJson(run.scanDir, "findings.json")).findings,
       recovered.findings,
