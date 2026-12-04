@@ -3915,6 +3915,38 @@ describe("live scan cost tracking", () => {
     }
   });
 
+  test("saving drive aliases alone preserves the usage boundary at an unreadable log", async () => {
+    const { home } = await workerSessionFixture();
+    const tracker = costTracker(
+      home,
+      driveObservations(home, () => true),
+    );
+    const attempts: string[] = [];
+    let blocked = true;
+    const open = filesystem.open;
+    using _opening = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        if (!blocked) return open(...args);
+        const path = String(args[0]);
+        attempts.push(path);
+        throw Object.assign(new Error("Synthetic session read failure"), {
+          code: "EACCES",
+          syscall: "open",
+          path,
+        });
+      },
+    );
+    tracker.start("scan-thread");
+    try {
+      await expect(tracker.refresh()).rejects.toMatchObject({ code: "EACCES" });
+      expect(attempts.length).toBeGreaterThan(0);
+      expect(new Set(attempts).size).toBe(1);
+    } finally {
+      blocked = false;
+      await tracker.stop();
+    }
+  });
+
   test("observes a worker call when its rollout moves after the first read", async () => {
     const { home, worker } = await workerSessionFixture();
     const tracker = costTracker(

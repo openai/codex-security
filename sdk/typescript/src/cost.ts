@@ -2429,14 +2429,16 @@ export class ScanCostTracker {
         ? undefined
         : this.#options.repository;
     const observations = this.#options.activityObservations;
-    const aliasRepository = observations?.repository;
+    const aliasRepository =
+      repository !== undefined || observations?.verifyDirectory !== undefined
+        ? observations?.repository
+        : undefined;
     const collectionErrors: unknown[] = [];
     const progressThread =
       this.#options.onProgress === undefined ? undefined : this.#threadId;
     const observeHealthySessions =
       this.#options.maxCostUsd === undefined &&
       (this.#options.onActivity !== undefined ||
-        this.#options.activityObservations?.verifyDirectory !== undefined ||
         this.#options.onProgress !== undefined ||
         this.#options.onSessionEvent !== undefined ||
         this.#options.onWorkerEvent !== undefined);

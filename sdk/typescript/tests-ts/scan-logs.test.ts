@@ -98,7 +98,7 @@ describe("saved scan logs", () => {
     await writeSession(home, "parent", [
       commandEvent("type a", "native-call", "2026-08-11T12:00:00Z"),
     ]);
-    await writeSession(home, "worker", [], "parent");
+    await writeSession(home, "worker", [], { parent: "parent" });
     const activity = {
       id: "item_0",
       kind: "tool" as const,
@@ -213,7 +213,7 @@ describe("saved scan logs", () => {
       call.timestamp,
     );
     await writeSession(home, "parent", [call, repeated, changed]);
-    await writeSession(home, "worker", [call], "parent");
+    await writeSession(home, "worker", [call], { parent: "parent" });
     const record = {
       eventKey: observedEventKey("parent", call)!,
       paths: ["Src/A.ts"],

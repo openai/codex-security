@@ -141,11 +141,14 @@ describe("source-host Windows activity", () => {
 
     const cmd = 'type "c:/WORK/REPO/Src/App.ts"';
     const live = commandEvent("item.started", cmd);
-    const saved = sessionEvent({
-      type: "local_shell_call",
-      call_id: "worker",
-      action: { type: "exec", command: ["type", paths[0]] },
-    });
+    const saved = {
+      type: "response_item",
+      payload: {
+        type: "local_shell_call",
+        call_id: "worker",
+        action: { type: "exec", command: ["type", paths[0]] },
+      },
+    };
     expect(scanActivityFromEvent(live, repository, verify)?.paths).toEqual([
       "Src/App.ts",
     ]);

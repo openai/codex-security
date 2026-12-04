@@ -278,14 +278,15 @@ export async function readScanLogs(options: ScanLogOptions) {
   return {
     scanId: options.scanId,
     threadId: options.threadId ?? null,
-    sessions: sessions.map(({ threadId, parentThreadId, path }) => ({
-      threadId,
-      parentThreadId,
-      path,
-      ...(live.has(threadId) && {
-        observedActivities: [...live.get(threadId)!.values()],
-      }),
-    })),
+    sessions: sessions.map(({ threadId, parentThreadId, path }) => {
+      const observed = live.get(threadId);
+      return {
+        threadId,
+        parentThreadId,
+        path,
+        ...(observed && { observedActivities: [...observed.values()] }),
+      };
+    }),
     events,
   };
 }
