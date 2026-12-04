@@ -742,7 +742,7 @@ def preserve_scan_results_locked(
             recovery_source_digests is None
             and frozen_source_digests == {}
             and isinstance(existing_scan, dict)
-            and existing_scan.get("sealedAt") is not None
+            and manifest_is_sealed(existing_scan)
             and "preservedSources" not in existing_scan
         )
     )
@@ -1256,17 +1256,16 @@ def mark_running_scan_failed(
 def record_stopped_phase(
     connection: sqlite3.Connection, scan: sqlite3.Row, args: argparse.Namespace
 ) -> None:
+    if scan["mode"] != "standard" or scan["status"] not in ("running", "failed"):
+        return
     phase = getattr(args, "observed_phase", None)
     observed_at = getattr(args, "phase_observed_at", None)
-    observation = None
-    if scan["mode"] == "standard" and phase and parse_observation_time(observed_at) is not None:
-        observation = json.dumps({"phase": phase, "observedAt": observed_at})
-    # A new stop replaces the previous attempt's observation. A retry may fill a gap.
+    if not phase or parse_observation_time(observed_at) is None:
+        return
     connection.execute(
-        "UPDATE scan_progress SET last_observed_phase_json = :observation "
-        "WHERE scan_id = :id AND last_observed_phase_json IS NOT :observation "
-        "AND (:running OR last_observed_phase_json IS NULL)",
-        {"observation": observation, "id": scan["id"], "running": scan["status"] == "running"},
+        "UPDATE scan_progress SET last_observed_phase_json = ? "
+        "WHERE scan_id = ? AND last_observed_phase_json IS NULL",
+        (json.dumps({"phase": phase, "observedAt": observed_at}), scan["id"]),
     )
 
 

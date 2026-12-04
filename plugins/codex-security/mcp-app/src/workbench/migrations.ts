@@ -14,9 +14,9 @@ export interface Migration {
   statements: readonly string[];
 }
 
-// Python owns the repository-dependent migrations 67–71.
+// Python owns the repository-dependent migrations 67–71 and the scan metadata in 81–82.
 export const migrations: readonly Migration[] = history.filter(
-  (item) => item.version <= 66 || item.version >= 72,
+  (item) => item.version <= 66 || item.version === 72 || item.version === 79,
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;

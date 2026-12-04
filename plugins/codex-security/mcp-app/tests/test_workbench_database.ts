@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
-import { importSource } from "./import-module.ts";
+import { bundledMcpDefine, importSource } from "./import-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
@@ -17,15 +17,7 @@ import type * as Migrations from "../src/workbench/migrations.ts";
 const { openWorkbenchDatabase, databaseInfo } = (await importSource(
   "src/workbench/database.ts",
   {
-    define: {
-      // Native bindings are installed beside the generated server bundle.
-      "import.meta.url": JSON.stringify(
-        new URL(
-          "../../../../sdk/typescript/_bundled_plugin/mcp/server.mjs",
-          import.meta.url,
-        ).href,
-      ),
-    },
+    define: bundledMcpDefine("server"),
   },
 )) as typeof Database;
 const { applyMigrations, migrations } = (await importSource(
@@ -484,6 +476,36 @@ test("the allowance preview keeps its data and receives canonical usage accounti
     storedValue(database, "scans", "investigation_policy"),
     "saved policy",
   );
+});
+
+test("stopped phase migration preserves its preview receipt and the allowance repair", (t) => {
+  const database = memory(t, 72);
+  database.exec(`
+    ALTER TABLE scan_progress ADD COLUMN last_observed_phase_json TEXT;
+    INSERT INTO schema_migrations (version, name, applied_at) VALUES
+      (73, 'retain native investigation time allowances', 'allowance preview'),
+      (74, 'retain the last observed phase of stopped Standard scans', 'phase preview');
+  `);
+
+  applyMigrations(database);
+  assertMigrationNames(database, 79);
+  assert.equal(
+    database
+      .prepare("SELECT applied_at FROM schema_migrations WHERE version = 79")
+      .get()?.applied_at,
+    "phase preview",
+  );
+  assert.deepEqual(
+    database
+      .prepare(
+        "SELECT version FROM schema_migrations WHERE version IN (73, 74, 81, 82)",
+      )
+      .all(),
+    [],
+  );
+  const history = migrationHistory(database);
+  applyMigrations(database);
+  assert.deepEqual(migrationHistory(database), history);
 });
 
 test("worker thread history survives retry, replay, and worker retirement", (t) => {

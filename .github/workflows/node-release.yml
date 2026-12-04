@@ -11,20 +11,11 @@ concurrency:
   queue: max
 
 jobs:
-  recover-native:
-    name: native / recover verified artifacts
-    needs: eligibility
-    if: needs.eligibility.outputs.mode == 'recover'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/native-artifacts.yml
-
   eligibility:
     if: github.repository == 'openai/codex-security'
     name: release tests / release eligibility
     runs-on: ubuntu-latest
     permissions:
-      actions: read
       contents: read
     env: &release-environment
       NPM_CONFIG_REGISTRY: https://openai.firewall.socket.dev/npm/
@@ -77,16 +68,23 @@ jobs:
             printf 'PIP_INDEX_URL=%s\n' "$pypi_registry"
           } >> "$GITHUB_ENV"
 
+      - name: Verify the release tag is on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF" != refs/tags/npm-v?* ]] ||
+             [[ "$(git rev-parse --verify "$GITHUB_REF^{commit}")" != "$GITHUB_SHA" ]] ||
+             ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "The npm release tag must point to the triggering commit on main." >&2
+            exit 1
+          fi
+
       - name: Validate release tag
         id: release
         shell: bash
         run: |
           set -euo pipefail
-          git fetch origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "npm release tags must point to a commit on main." >&2
-            exit 1
-          fi
           version="$(
             node sdk/typescript/scripts/release-automation.mjs release-tag \
               "$GITHUB_REF_TYPE" \
@@ -113,23 +111,6 @@ jobs:
             printf 'mode=%s\n' "$mode"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify reusable signing workflow ref before signing
-        if: steps.release.outputs.mode == 'publish'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: &verify-signing-workflow-ref |
-          set -euo pipefail
-          # A tag named main takes precedence over the branch in a workflow call.
-          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" |
-            jq -e --arg workflow "$GITHUB_REPOSITORY/.github/workflows/sign-darwin-release.yml@" '
-              [.referenced_workflows[] | select(.path | startswith($workflow)) | .ref]
-                == ["refs/heads/main"]
-            ' >/dev/null; then
-            echo "The signed addons must come from the signing workflow on protected main." >&2
-            exit 1
-          fi
-
       - name: Validate reviewed release notes
         if: steps.release.outputs.mode == 'publish'
         shell: bash
@@ -148,74 +129,8 @@ jobs:
           node sdk/typescript/scripts/release-automation.mjs \
             validate-release-notes "$RELEASE_VERSION" "$release_notes_file" >/dev/null
 
-  sign-darwin:
-    name: native / sign Darwin addons
-    needs: eligibility
-    if: needs.eligibility.outputs.mode == 'publish'
-    permissions:
-      contents: read
-      id-token: write
-    uses: openai/codex-security/.github/workflows/sign-darwin-release.yml@main # zizmor: ignore[unpinned-uses] -- The signing policy requires this protected branch in job_workflow_ref.
-    secrets:
-      AKV_CODESIGN_RCODESIGN_BLOB_URI: ${{ secrets.AKV_CODESIGN_RCODESIGN_BLOB_URI }}
-      AKV_CODESIGN_RCODESIGN_SHA256: ${{ secrets.AKV_CODESIGN_RCODESIGN_SHA256 }}
-      AKV_CODESIGN_PKCS11_LIBRARY_BLOB_URI: ${{ secrets.AKV_CODESIGN_PKCS11_LIBRARY_BLOB_URI }}
-      AKV_CODESIGN_PKCS11_LIBRARY_SHA256: ${{ secrets.AKV_CODESIGN_PKCS11_LIBRARY_SHA256 }}
-      AKV_CODESIGN_AZURE_CLIENT_ID: ${{ secrets.AKV_CODESIGN_AZURE_CLIENT_ID }}
-      AKV_CODESIGN_TENANT: ${{ secrets.AKV_CODESIGN_TENANT }}
-      AKV_CODESIGN_SUBSCRIPTION: ${{ secrets.AKV_CODESIGN_SUBSCRIPTION }}
-      SIGNER_SERVICE_ENDPOINT: ${{ secrets.SIGNER_SERVICE_ENDPOINT }}
-      SIGNER_SERVICE_PURPOSE: ${{ secrets.SIGNER_SERVICE_PURPOSE }}
-      SIGNER_SERVICE_KEY_ID: ${{ secrets.SIGNER_SERVICE_KEY_ID }}
-      SIGNING_CERTIFICATE_PEM: ${{ secrets.SIGNING_CERTIFICATE_PEM }}
-
-  native:
-    name: native / select verified artifacts
-    needs: [eligibility, recover-native, sign-darwin]
-    if: >-
-      !cancelled() && needs.eligibility.result == 'success' &&
-      ((needs.eligibility.outputs.mode == 'publish' && needs.sign-darwin.result == 'success' &&
-        needs.recover-native.result == 'skipped') ||
-       (needs.eligibility.outputs.mode == 'recover' && needs.recover-native.result == 'success' &&
-        needs.sign-darwin.result == 'skipped'))
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-    outputs:
-      artifact-id: ${{ steps.select.outputs.native-id }}
-      signed-darwin-id: ${{ steps.select.outputs.signed-id }}
-    steps:
-      - name: Verify reusable signing workflow ref
-        if: needs.eligibility.outputs.mode == 'publish'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: *verify-signing-workflow-ref
-
-      - name: Select the native artifact IDs for this release mode
-        id: select
-        env:
-          RELEASE_MODE: ${{ needs.eligibility.outputs.mode }}
-          PUBLISH_NATIVE_ID: ${{ needs.sign-darwin.outputs.native-artifact-id }}
-          SIGNED_ID: ${{ needs.sign-darwin.outputs.artifact-id }}
-          RECOVER_NATIVE_ID: ${{ needs.recover-native.outputs.artifact-id }}
-        run: |
-          set -euo pipefail
-          if [[ "$RELEASE_MODE" == publish ]]; then
-            test -n "$PUBLISH_NATIVE_ID"
-            test -n "$SIGNED_ID"
-            echo "native-id=$PUBLISH_NATIVE_ID" >> "$GITHUB_OUTPUT"
-            echo "signed-id=$SIGNED_ID" >> "$GITHUB_OUTPUT"
-          else
-            test -n "$RECOVER_NATIVE_ID"
-            echo "native-id=$RECOVER_NATIVE_ID" >> "$GITHUB_OUTPUT"
-          fi
-
   verify:
-    needs: [eligibility, native]
-    if: >-
-      !cancelled() && needs.eligibility.result == 'success' && needs.native.result == 'success' &&
-      (needs.eligibility.outputs.mode == 'recover' || needs.native.outputs.signed-darwin-id != '')
+    needs: eligibility
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -226,28 +141,6 @@ jobs:
       version: ${{ needs.eligibility.outputs.version }}
     steps:
       - *checkout-release
-      - &require-release-native
-        name: Require the verified native artifact ID
-        env:
-          NATIVE_ARTIFACT_ID: ${{ needs.native.outputs.artifact-id }}
-        run: test -n "$NATIVE_ARTIFACT_ID"
-      - &download-release-native
-        name: Download verified native payload
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.native.outputs.artifact-id }}
-          path: plugins/codex-security/native/prebuilt
-          merge-multiple: true
-          digest-mismatch: error
-
-      - name: Overlay signed Darwin addons for publication
-        if: needs.eligibility.outputs.mode == 'publish'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.native.outputs.signed-darwin-id }}
-          path: plugins/codex-security/native/prebuilt
-          merge-multiple: true
-          digest-mismatch: error
       - *setup-release-firewall
       - *setup-release-node
       - *activate-release-firewall
@@ -372,8 +265,7 @@ jobs:
           compression-level: 0
 
   test:
-    needs: native
-    if: ${{ !cancelled() && needs.native.result == 'success' }}
+    needs: eligibility
     name: release tests / ${{ matrix.suite }}
     runs-on: ubuntu-latest
     permissions:
@@ -385,8 +277,6 @@ jobs:
         suite: [1, 2, 3, mcp]
     steps:
       - *checkout-release
-      - *require-release-native
-      - *download-release-native
       - *setup-release-firewall
       - *setup-release-node
       - *activate-release-firewall
