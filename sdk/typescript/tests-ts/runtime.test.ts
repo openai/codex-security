@@ -111,7 +111,6 @@ import {
   readPythonRolloutUsage,
 } from "./support/usage-rollout.js";
 import { throwing } from "./support/errors.js";
-import { mockFs, restoreFs } from "./support/module-mocks.js";
 
 const { temporaryDirectory, cleanup, temporaryDirectories } =
   createApiTestFixtures("codex-security-runtime-");
@@ -1209,15 +1208,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     ).toBe(true);
   });
 
-  test("cancels configured plugin directory discovery", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "cancels configured plugin directory discovery",
-      )
-    ) {
-      return;
-    }
+  const pluginCancellation = "cancels configured plugin directory discovery";
+  test(pluginCancellation, async () => {
+    if (runTestInSubprocess(import.meta.path, pluginCancellation)) return;
+
     const cancellationRoot = await temporaryDirectory();
     const cancellationSource = await plugin(cancellationRoot);
     const cancellationDirectory = join(cancellationSource, "many-files");
@@ -1231,40 +1225,36 @@ for await (const line of createInterface({ input: process.stdin })) {
     const controller = new AbortController();
     const originalLstat = fsPromises.lstat;
     let discovered = 0;
-    mockFs(() => ({
-      lstat: async (...args: Parameters<typeof originalLstat>) => {
-        const metadata = await originalLstat(...args);
-        if (dirname(String(args[0])) === cancellationDirectory) {
-          discovered += 1;
-          if (discovered === 2) {
-            controller.abort(new DOMException("canceled", "AbortError"));
-          }
+    using _lstat = spyOn(fsPromises, "lstat").mockImplementation((async (
+      ...args: Parameters<typeof originalLstat>
+    ) => {
+      const metadata = await originalLstat(...args);
+      if (dirname(String(args[0])) === cancellationDirectory) {
+        discovered += 1;
+        if (discovered === 2) {
+          controller.abort(new DOMException("canceled", "AbortError"));
         }
-        return metadata;
-      },
-    }));
-    try {
-      await expect(
-        createMarketplace(
+      }
+      return metadata;
+    }) as typeof originalLstat);
+    await expect(
+      createMarketplace(
+        cancellationDestination,
+        cancellationSource,
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(discovered).toBe(2);
+    expect(
+      existsSync(
+        join(
           cancellationDestination,
-          cancellationSource,
-          controller.signal,
+          "sdk-marketplace",
+          "plugins",
+          "codex-security",
         ),
-      ).rejects.toMatchObject({ name: "AbortError" });
-      expect(discovered).toBe(2);
-      expect(
-        existsSync(
-          join(
-            cancellationDestination,
-            "sdk-marketplace",
-            "plugins",
-            "codex-security",
-          ),
-        ),
-      ).toBe(false);
-    } finally {
-      restoreFs({ lstat: originalLstat });
-    }
+      ),
+    ).toBe(false);
   });
 
   testPosix(
@@ -1327,58 +1317,47 @@ for await (const line of createInterface({ input: process.stdin })) {
     },
   );
 
-  testPosix(
-    "rejects a queued plugin directory replaced with a symlink",
-    async () => {
-      if (
-        runTestInSubprocess(
-          import.meta.path,
-          "rejects a queued plugin directory replaced with a symlink",
-        )
-      ) {
-        return;
-      }
-      const root = await temporaryDirectory();
-      const selected = await plugin(root);
-      const scripts = join(selected, "scripts");
-      const helper = join(scripts, "helper.py");
-      const outsideScripts = join(root, "outside-scripts");
-      const destination = join(
-        root,
-        "home",
-        "sdk-marketplace",
-        "plugins",
-        "codex-security",
-      );
-      await mkdir(outsideScripts);
-      await writeFile(join(outsideScripts, "helper.py"), "OUTSIDE_SECRET");
-      const originalLstat = fsPromises.lstat;
-      let swapped = false;
-      mockFs(() => ({
-        lstat: async (...args: Parameters<typeof originalLstat>) => {
-          if (!swapped && String(args[0]) === helper) {
-            swapped = true;
-            renameSync(scripts, `${scripts}.real`);
-            symlinkSync(outsideScripts, scripts, "dir");
-          }
-          return await originalLstat(...args);
-        },
-      }));
+  const queuedPlugin =
+    "rejects a queued plugin directory replaced with a symlink";
+  testPosix(queuedPlugin, async () => {
+    if (runTestInSubprocess(import.meta.path, queuedPlugin)) return;
 
-      try {
-        await expect(
-          createMarketplace(join(root, "home"), selected),
-        ).rejects.toThrow(PluginBootstrapError);
-        expect(swapped).toBe(true);
-        expect(existsSync(destination)).toBe(false);
-        expect(await readFile(join(outsideScripts, "helper.py"), "utf8")).toBe(
-          "OUTSIDE_SECRET",
-        );
-      } finally {
-        restoreFs({ lstat: originalLstat });
+    const root = await temporaryDirectory();
+    const selected = await plugin(root);
+    const scripts = join(selected, "scripts");
+    const helper = join(scripts, "helper.py");
+    const outsideScripts = join(root, "outside-scripts");
+    const destination = join(
+      root,
+      "home",
+      "sdk-marketplace",
+      "plugins",
+      "codex-security",
+    );
+    await mkdir(outsideScripts);
+    await writeFile(join(outsideScripts, "helper.py"), "OUTSIDE_SECRET");
+    const originalLstat = fsPromises.lstat;
+    let swapped = false;
+    using _lstat = spyOn(fsPromises, "lstat").mockImplementation((async (
+      ...args: Parameters<typeof originalLstat>
+    ) => {
+      if (!swapped && String(args[0]) === helper) {
+        swapped = true;
+        renameSync(scripts, `${scripts}.real`);
+        symlinkSync(outsideScripts, scripts, "dir");
       }
-    },
-  );
+      return await originalLstat(...args);
+    }) as typeof originalLstat);
+
+    await expect(
+      createMarketplace(join(root, "home"), selected),
+    ).rejects.toThrow(PluginBootstrapError);
+    expect(swapped).toBe(true);
+    expect(existsSync(destination)).toBe(false);
+    expect(await readFile(join(outsideScripts, "helper.py"), "utf8")).toBe(
+      "OUTSIDE_SECRET",
+    );
+  });
 
   testPosix(
     "rejects unsafe configured plugin manifests without hanging",
@@ -1914,38 +1893,26 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
   });
 
-  test("imports ambient auth when credential files do not support hard links", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "imports ambient auth when credential files do not support hard links",
-      )
-    ) {
-      return;
-    }
+  const hardLinkFallback =
+    "imports ambient auth when credential files do not support hard links";
+  test(hardLinkFallback, async () => {
+    if (runTestInSubprocess(import.meta.path, hardLinkFallback)) return;
+
     const root = await temporaryDirectory();
     const ambient = join(root, "ambient");
     const isolated = join(root, "isolated");
     await mkdir(ambient);
     await writeFile(join(ambient, "auth.json"), '{"token":"portable"}\n');
-    const originalLink = fsPromises.link;
-    mockFs(() => ({
-      link: async () => {
-        const error = new Error(
-          "hard links are unsupported",
-        ) as NodeJS.ErrnoException;
-        error.code = "ENOTSUP";
-        throw error;
-      },
-    }));
-    try {
-      expect(await importAmbientAuth(ambient, isolated)).toBe(true);
-      expect(await readFile(join(isolated, "auth.json"), "utf8")).toBe(
-        '{"token":"portable"}\n',
-      );
-    } finally {
-      restoreFs({ link: originalLink });
-    }
+    using link = spyOn(fsPromises, "link").mockRejectedValue(
+      Object.assign(new Error("hard links are unsupported"), {
+        code: "ENOTSUP",
+      }),
+    );
+    expect(await importAmbientAuth(ambient, isolated)).toBe(true);
+    expect(link).toHaveBeenCalled();
+    expect(await readFile(join(isolated, "auth.json"), "utf8")).toBe(
+      '{"token":"portable"}\n',
+    );
   });
 
   test("never replaces an explicitly stored sign-in with ambient credentials", async () => {
@@ -3480,76 +3447,70 @@ describe("runtime directories and plugin Python boundary", () => {
     expect((await stat(database)).ino).toBe(original.ino);
   });
 
-  testPosix(
-    "initializes the credential-lock database without a descriptor or permission race",
-    async () => {
-      if (
-        runTestInSubprocess(
-          import.meta.path,
-          "initializes the credential-lock database without a descriptor or permission race",
-        )
-      ) {
-        return;
+  const credentialLock =
+    "initializes the credential-lock database without a descriptor or permission race";
+  testPosix(credentialLock, async () => {
+    if (runTestInSubprocess(import.meta.path, credentialLock)) return;
+
+    const { home } = await credentialHome(true);
+    const database = join(home, ".codex-security-scan.sqlite3");
+    const originalLstat = fsPromises.lstat;
+    const originalWriteFile = fsPromises.writeFile;
+    let separateDatabaseCreates = 0;
+    let observedMode: number | undefined;
+    let paused = false;
+    const creatorPaused = Promise.withResolvers<void>();
+    const creatorResumed = Promise.withResolvers<void>();
+    using _lstat = spyOn(fsPromises, "lstat").mockImplementation((async (
+      ...args: Parameters<typeof originalLstat>
+    ) => {
+      const metadata = await originalLstat(...args);
+      if (args[0] === database && !paused) {
+        paused = true;
+        observedMode = Number(metadata.mode) & 0o777;
+        creatorPaused.resolve();
+        await creatorResumed.promise;
       }
-      const { home } = await credentialHome(true);
-      const database = join(home, ".codex-security-scan.sqlite3");
-      const originalLstat = fsPromises.lstat;
-      const originalWriteFile = fsPromises.writeFile;
-      let separateDatabaseCreates = 0;
-      let observedMode: number | undefined;
-      let paused = false;
-      const creatorPaused = Promise.withResolvers<void>();
-      const creatorResumed = Promise.withResolvers<void>();
-      mockFs(() => ({
-        lstat: async (...args: Parameters<typeof originalLstat>) => {
-          const metadata = await originalLstat(...args);
-          if (args[0] === database && !paused) {
-            paused = true;
-            observedMode = Number(metadata.mode) & 0o777;
-            creatorPaused.resolve();
-            await creatorResumed.promise;
-          }
-          return metadata;
-        },
-        writeFile: async (...args: Parameters<typeof originalWriteFile>) => {
-          if (args[0] === database) separateDatabaseCreates += 1;
-          return await originalWriteFile(...args);
-        },
-      }));
+      return metadata;
+    }) as typeof originalLstat);
+    using _writeFile = spyOn(fsPromises, "writeFile").mockImplementation(
+      async (...args: Parameters<typeof originalWriteFile>) => {
+        if (args[0] === database) separateDatabaseCreates += 1;
+        return await originalWriteFile(...args);
+      },
+    );
 
-      let first: Promise<() => Promise<void>> | undefined;
-      let releaseSecond: (() => Promise<void>) | undefined;
-      try {
-        first = acquireCredentialHomeLockWithTimeout(home);
-        await Promise.race([
-          creatorPaused.promise,
-          first.then(throwing("Credential-lock initialization did not pause")),
-        ]);
+    let first: Promise<() => Promise<void>> | undefined;
+    let releaseSecond: (() => Promise<void>) | undefined;
+    try {
+      first = acquireCredentialHomeLockWithTimeout(home);
+      await Promise.race([
+        creatorPaused.promise,
+        first.then(throwing("Credential-lock initialization did not pause")),
+      ]);
 
-        // Pause the creator at its first post-open inspection. A contender must
-        // see the final mode and acquire normally instead of rejecting it.
-        releaseSecond = await acquireCredentialHomeLockWithTimeout(home);
-        await releaseSecond();
-        releaseSecond = undefined;
-        creatorResumed.resolve();
-        const releaseFirst = await first;
-        await releaseFirst();
-        first = undefined;
-      } finally {
-        creatorResumed.resolve();
-        await releaseSecond?.();
-        const pendingRelease = await first?.catch(() => undefined);
-        await pendingRelease?.();
-        restoreFs({ lstat: originalLstat, writeFile: originalWriteFile });
-      }
+      // Pause the creator at its first post-open inspection. A contender must
+      // see the final mode and acquire normally instead of rejecting it.
+      releaseSecond = await acquireCredentialHomeLockWithTimeout(home);
+      await releaseSecond();
+      releaseSecond = undefined;
+      creatorResumed.resolve();
+      const releaseFirst = await first;
+      await releaseFirst();
+      first = undefined;
+    } finally {
+      creatorResumed.resolve();
+      await releaseSecond?.();
+      const pendingRelease = await first?.catch(() => undefined);
+      await pendingRelease?.();
+    }
 
-      // Closing another descriptor for this inode can release SQLite's
-      // process-owned POSIX lock, so SQLite must create its own guard file.
-      expect(separateDatabaseCreates).toBe(0);
-      expect(observedMode).toBe(0o600);
-      expect((await stat(database)).mode & 0o777).toBe(0o600);
-    },
-  );
+    // Closing another descriptor for this inode can release SQLite's
+    // process-owned POSIX lock, so SQLite must create its own guard file.
+    expect(separateDatabaseCreates).toBe(0);
+    expect(observedMode).toBe(0o600);
+    expect((await stat(database)).mode & 0o777).toBe(0o600);
+  });
 
   test("keeps a fresh live credential-home lock and cancels the waiter", async () => {
     const { home } = await credentialHome(true);

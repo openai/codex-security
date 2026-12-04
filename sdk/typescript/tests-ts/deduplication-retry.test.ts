@@ -1,35 +1,32 @@
-import { setImmediate } from "node:timers";
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
+import * as timers from "node:timers/promises";
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test";
+import { waitForRetry } from "../src/deduplication/retry.js";
+import { FindingsClient } from "../src/findings-client.js";
 
 const maximumDelay = 2_147_483_647;
-const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
-afterEach(() => mock.restore());
+const now = Date.UTC(2030, 0, 1);
 
-function controlledTimers() {
-  const timers: Array<{
-    delay: number;
-    signal?: AbortSignal;
-    resolve: () => void;
-  }> = [];
-  mock.module("node:timers/promises", () => ({
-    setTimeout: (
-      delay: number,
-      _value: undefined,
-      { signal }: { signal?: AbortSignal },
-    ) => {
-      signal?.throwIfAborted();
-      const pending = Promise.withResolvers<void>();
-      const abort = () =>
-        pending.reject(new DOMException("Timer aborted", "AbortError"));
-      signal?.addEventListener("abort", abort, { once: true });
-      timers.push({ delay, signal, resolve: pending.resolve });
-      return pending.promise.finally(() =>
-        signal?.removeEventListener("abort", abort),
-      );
+afterEach(() => {
+  mock.restore();
+  jest.useRealTimers();
+});
+
+function retryClock(signal?: AbortSignal) {
+  jest.useFakeTimers({ now });
+  const timer = spyOn(timers, "setTimeout");
+  return {
+    expectDelays(delays: readonly number[]) {
+      expect(timer.mock.calls.map(([delay]) => delay)).toEqual([...delays]);
+      for (const [, , options] of timer.mock.calls) {
+        expect(options?.signal).toBe(signal);
+      }
     },
-  }));
-  return timers;
+    async advance(delay: number) {
+      jest.advanceTimersByTime(delay);
+      await timers.setImmediate();
+    },
+  };
 }
 
 for (const [delay, intervals] of [
@@ -43,51 +40,44 @@ for (const [delay, intervals] of [
   const name = `waits for the full ${delay}ms using supported timers`;
   test(name, async () => {
     if (runTestInSubprocess(import.meta.path, name)) return;
-    const timers = controlledTimers();
-    const { waitForRetry } = await import("../src/deduplication/retry.js");
-    let completed = false;
-    const waiting = waitForRetry(delay).then(() => {
-      completed = true;
-    });
+
+    const clock = retryClock();
+    const completed = mock();
+    const waiting = waitForRetry(delay).then(completed);
+    await timers.setImmediate();
     for (const [index, interval] of intervals.entries()) {
-      await flush();
-      expect(completed).toBe(false);
-      expect(timers).toHaveLength(index + 1);
-      expect(timers[index]!.delay).toBe(interval);
-      timers[index]!.resolve();
+      expect(completed).not.toHaveBeenCalled();
+      clock.expectDelays(intervals.slice(0, index + 1));
+      await clock.advance(interval);
     }
+    clock.expectDelays(intervals);
+    expect(completed).toHaveBeenCalledTimes(1);
     await waiting;
-    expect(completed).toBe(true);
-    expect(timers).toHaveLength(intervals.length);
   });
 }
 
-for (const stage of ["before waiting", "first interval", "later interval"]) {
+for (const [stage, intervals] of [
+  ["before waiting", []],
+  ["first interval", [maximumDelay]],
+  ["later interval", [maximumDelay, maximumDelay]],
+] as const) {
   const name = `preserves cancellation during ${stage}`;
   test(name, async () => {
     if (runTestInSubprocess(import.meta.path, name)) return;
-    const timers = controlledTimers();
-    const { waitForRetry } = await import("../src/deduplication/retry.js");
+
     const controller = new AbortController();
+    const clock = retryClock(controller.signal);
     const reason = new Error("Synthetic retry cancellation");
     if (stage === "before waiting") controller.abort(reason);
     const waiting = waitForRetry(
       2 * maximumDelay + 123,
       controller.signal,
     ).catch((error: unknown) => error);
-    if (stage === "later interval") {
-      timers[0]!.resolve();
-      await flush();
-    }
-    const count =
-      stage === "before waiting" ? 0 : stage === "first interval" ? 1 : 2;
-    expect(timers).toHaveLength(count);
-    expect(timers.every((timer) => timer.signal === controller.signal)).toBe(
-      true,
-    );
+    if (stage === "later interval") await clock.advance(maximumDelay);
+    clock.expectDelays(intervals);
     controller.abort(reason);
     expect(await waiting).toBe(reason);
-    expect(timers).toHaveLength(count);
+    clock.expectDelays(intervals);
   });
 }
 
@@ -95,26 +85,23 @@ for (const kind of ["seconds", "HTTP date", "cancelled seconds"]) {
   const name = `honors a long Retry-After in ${kind} before another request`;
   test(name, async () => {
     if (runTestInSubprocess(import.meta.path, name)) return;
-    const timers = controlledTimers();
-    const { FindingsClient } = await import("../src/findings-client.js");
-    const now = Date.UTC(2030, 0, 1);
-    spyOn(Date, "now").mockReturnValue(now);
+
+    const controller = new AbortController();
+    const clock = retryClock(controller.signal);
     const retryAfter =
       kind === "HTTP date"
         ? new Date(now + 2_147_484_000).toUTCString()
         : "2147484";
-    const controller = new AbortController();
-    let requests = 0;
     const request = mock(async () =>
-      ++requests === 1
-        ? new Response("busy", {
-            status: 429,
-            headers: { "Retry-After": retryAfter },
-          })
-        : Response.json({
-            finding: { findingId: "synthetic" },
-            potentialDuplicates: [],
-          }),
+      Response.json({
+        finding: { findingId: "synthetic" },
+        potentialDuplicates: [],
+      }),
+    ).mockResolvedValueOnce(
+      new Response("busy", {
+        status: 429,
+        headers: { "Retry-After": retryAfter },
+      }),
     );
     const client = new FindingsClient(
       "http://synthetic.test",
@@ -127,26 +114,23 @@ for (const kind of ["seconds", "HTTP date", "cancelled seconds"]) {
         repositoryId: "synthetic-repository",
       })
       .catch((error: unknown) => error);
-    await flush();
+    await timers.setImmediate();
     expect(request).toHaveBeenCalledTimes(1);
-    expect(timers).toHaveLength(1);
-    expect(timers[0]!.delay).toBe(maximumDelay);
-    timers[0]!.resolve();
-    await flush();
+    clock.expectDelays([maximumDelay]);
+    await clock.advance(maximumDelay);
     expect(request).toHaveBeenCalledTimes(1);
-    expect(timers).toHaveLength(2);
-    expect(timers[1]!.delay).toBe(353);
+    clock.expectDelays([maximumDelay, 353]);
     if (kind === "cancelled seconds") {
       const reason = new Error("Synthetic request cancellation");
       controller.abort(reason);
       expect(await result).toBe(reason);
       expect(request).toHaveBeenCalledTimes(1);
     } else {
-      timers[1]!.resolve();
+      await clock.advance(353);
+      expect(request).toHaveBeenCalledTimes(2);
       expect(await result).toMatchObject({
         finding: { findingId: "synthetic" },
       });
-      expect(request).toHaveBeenCalledTimes(2);
     }
   });
 }

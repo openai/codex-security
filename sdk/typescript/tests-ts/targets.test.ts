@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync, symlinkSync } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import {
   chmod,
   mkdtemp,
@@ -14,9 +15,10 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { delimiter, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   DiffTarget,
   InvalidTargetError,
@@ -412,79 +414,60 @@ describe("scan target normalization", () => {
     },
   );
 
-  test.each(
-    process.platform === "win32"
-      ? ["removed"]
-      : ["removed", "retargeted", "replaced after resolution"],
-  )("rejects a path %s during canonical resolution", async (change) => {
-    const repo = await repository();
-    const target = join(repo, "src", "app.ts");
-    if (change === "retargeted") {
-      const pending = join(repo, "pending");
-      execFileSync("mkfifo", [pending]);
-      if (process.platform === "linux") {
-        const raw = Buffer.concat([Buffer.from(pending), Buffer.from([0xff])]);
-        await rename(pending, raw);
-        await symlink(raw, pending);
-        await writeFile(raw.toString(), "regular sibling");
+  for (const change of process.platform === "win32"
+    ? ["removed"]
+    : ["removed", "retargeted", "replaced after resolution"]) {
+    const name = `rejects a path ${change} during canonical resolution`;
+    test(name, async () => {
+      if (runTestInSubprocess(import.meta.path, name)) return;
+
+      const repo = await repository();
+      const target = join(repo, "src", "app.ts");
+      if (change === "retargeted") {
+        const pending = join(repo, "pending");
+        execFileSync("mkfifo", [pending]);
+        if (process.platform === "linux") {
+          const raw = Buffer.concat([
+            Buffer.from(pending),
+            Buffer.from([0xff]),
+          ]);
+          await rename(pending, raw);
+          await symlink(raw, pending);
+          await writeFile(raw.toString(), "regular sibling");
+        }
       }
-    }
-    if (change === "replaced after resolution")
-      await writeFile(join(repo, "..", "outside-file"), "outside");
-    const script = `
-      import { mockFs } from ${JSON.stringify(fileURLToPath(new URL("./support/module-mocks.ts", import.meta.url)))};
-      import { rmSync, symlinkSync } from "node:fs";
-      import * as original from "node:fs/promises";
-      import { join } from "node:path";
-      const [repo, targets, target, change] = process.argv.slice(1);
-      const actualRealpath = original.realpath;
-      mockFs(() => ({
-        realpath: async (path, ...args) => {
-          if (path === target && change === "replaced after resolution") {
-            const canonical = await actualRealpath(path, ...args);
-            rmSync(target);
-            symlinkSync(join(repo, "..", "outside-file"), target);
-            return canonical;
-          }
-          if (path === target) {
-            rmSync(target);
-            if (change === "retargeted") symlinkSync(join(repo, "pending"), target);
-          }
-          return await actualRealpath(path, ...args);
-        },
-      }));
-      const { normalizeTarget } = await import(targets);
-      try {
-        await normalizeTarget(repo, [target]);
-        console.log("ACCEPTED");
-        process.exitCode = 2;
-      } catch (error) {
-        console.log(
-          "REJECTED",
-          error instanceof Error && error.name === "InvalidTargetError",
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    `;
-    const result = spawnSync(
-      process.execPath,
-      [
-        "-e",
-        script,
-        repo,
-        fileURLToPath(new URL("../src/targets.ts", import.meta.url)),
-        target,
-        change,
-      ],
-      { encoding: "utf8" },
-    );
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain(
-      change === "removed"
-        ? "REJECTED true Path target does not exist"
-        : "REJECTED true Path target is not a regular file or directory",
-    );
-  });
+      if (change === "replaced after resolution")
+        await writeFile(join(repo, "..", "outside-file"), "outside");
+      const actualRealpath = fsPromises.realpath;
+      using _lookup = spyOn(fsPromises, "realpath").mockImplementation((async (
+        ...args: Parameters<typeof actualRealpath>
+      ) => {
+        const [path] = args;
+        if (path === target && change === "replaced after resolution") {
+          const canonical = await actualRealpath(...args);
+          rmSync(target);
+          symlinkSync(join(repo, "..", "outside-file"), target);
+          return canonical;
+        }
+        if (path === target) {
+          rmSync(target);
+          if (change === "retargeted")
+            symlinkSync(join(repo, "pending"), target);
+        }
+        return await actualRealpath(...args);
+      }) as typeof actualRealpath);
+      const result = normalizeTarget(repo, [target]);
+      await expect(result).rejects.toBeInstanceOf(InvalidTargetError);
+      await expect(result).rejects.toMatchObject({
+        name: "InvalidTargetError",
+        message: expect.stringMatching(
+          change === "removed"
+            ? /^Path target does not exist/
+            : /^Path target is not a regular file or directory/,
+        ),
+      });
+    });
+  }
 
   test("binds ref and working-tree targets to commit IDs", async () => {
     const repo = await repository();

@@ -150,7 +150,6 @@ import { createProviderProfile } from "../src/provider-profile.js";
 import { nodeCommand, gitText } from "./support/shell.js";
 import { useTestPython } from "./support/python.js";
 import { fail, rejecting, throwing } from "./support/errors.js";
-import { mockFs, restoreFs } from "./support/module-mocks.js";
 
 const pythonExecutable = useTestPython();
 
@@ -17666,15 +17665,11 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
     }
   });
 
-  test("attempts all runtime cleanup and preserves failures from close", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "attempts all runtime cleanup and preserves failures from close",
-      )
-    ) {
-      return;
-    }
+  const cleanupTest =
+    "attempts all runtime cleanup and preserves failures from close";
+  test(cleanupTest, async () => {
+    if (runTestInSubprocess(import.meta.path, cleanupTest)) return;
+
     for (const failures of [
       ["profile"],
       ["deep"],
@@ -17719,8 +17714,8 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
         bootstrap: new Error("synthetic raw bootstrap cleanup failure"),
       };
       const attempted: string[] = [];
-      mockFs(() => ({
-        rm: async (...args: Parameters<typeof originalRm>) => {
+      using _remove = spyOn(fsPromises, "rm").mockImplementation(
+        async (...args) => {
           const path = String(args[0]);
           attempted.push(path);
           if (path === profile.path && failures.includes("profile"))
@@ -17731,60 +17726,40 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
             throw cleanupFailures["bootstrap"];
           return await originalRm(...args);
         },
-      }));
-      try {
-        const error = await client.close().catch((error: unknown) => error);
-        if (failures.length === 1) {
-          expect(error).toBe(cleanupFailures[failures[0]!]);
-        } else {
-          expect(error).toBeInstanceOf(AggregateError);
-          expect((error as AggregateError).errors).toEqual(
-            failures.map((name) => cleanupFailures[name]),
-          );
-        }
-        expect(attempted).toEqual([
-          profile.path,
-          deepScanConfigDirectory,
-          bootstrapWorkspace,
-        ]);
-        expect(existsSync(profile.path)).toBe(failures.includes("profile"));
-        expect(existsSync(deepScanConfigDirectory)).toBe(
-          failures.includes("deep"),
+      );
+      const error = await client.close().catch((error: unknown) => error);
+      if (failures.length === 1) {
+        expect(error).toBe(cleanupFailures[failures[0]!]);
+      } else {
+        expect(error).toBeInstanceOf(AggregateError);
+        expect((error as AggregateError).errors).toEqual(
+          failures.map((name) => cleanupFailures[name]),
         );
-        expect(existsSync(bootstrapWorkspace)).toBe(
-          failures.includes("bootstrap"),
-        );
-        expect(existsSync(codexHome)).toBe(true);
-      } finally {
-        restoreFs({ rm: originalRm });
       }
+      expect(attempted).toEqual([
+        profile.path,
+        deepScanConfigDirectory,
+        bootstrapWorkspace,
+      ]);
+      expect(existsSync(profile.path)).toBe(failures.includes("profile"));
+      expect(existsSync(deepScanConfigDirectory)).toBe(
+        failures.includes("deep"),
+      );
+      expect(existsSync(bootstrapWorkspace)).toBe(
+        failures.includes("bootstrap"),
+      );
+      expect(existsSync(codexHome)).toBe(true);
     }
   });
 
-  test("preserves runtime preparation and bootstrap cleanup failures", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "preserves runtime preparation and bootstrap cleanup failures",
-      )
-    ) {
-      return;
-    }
+  const bootstrapFailure =
+    "preserves runtime preparation and bootstrap cleanup failures";
+  test(bootstrapFailure, async () => {
+    if (runTestInSubprocess(import.meta.path, bootstrapFailure)) return;
+
     const { root, repository } = await repositoryDirectories();
     const originalRm = fsPromises.rm;
     const attempted: string[] = [];
-    mockFs(() => ({
-      rm: async (...args: Parameters<typeof originalRm>) => {
-        const path = String(args[0]);
-        if (path.includes("openai-codex-security-home-")) {
-          attempted.push(path);
-          if (attempted.length === 1) {
-            throw new Error("SYNTHETIC_PREPARATION_CLEANUP_FAILED");
-          }
-        }
-        return await originalRm(...args);
-      },
-    }));
     const stateDirectory = join(root, "state");
     const client = new TestClient(
       { pluginPath: join(root, "missing-plugin") },
@@ -17792,6 +17767,18 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
     );
 
     try {
+      using _remove = spyOn(fsPromises, "rm").mockImplementation(
+        async (...args) => {
+          const path = String(args[0]);
+          if (path.includes("openai-codex-security-home-")) {
+            attempted.push(path);
+            if (attempted.length === 1) {
+              throw new Error("SYNTHETIC_PREPARATION_CLEANUP_FAILED");
+            }
+          }
+          return await originalRm(...args);
+        },
+      );
       let failure: unknown;
       try {
         await client.run(repository);
@@ -17814,7 +17801,6 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
       expect(attempted).toHaveLength(1);
       expect(existsSync(join(stateDirectory, "codex-home"))).toBe(true);
     } finally {
-      restoreFs({ rm: originalRm });
       await client.close();
       await Promise.all(
         attempted.map(
