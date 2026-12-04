@@ -2048,7 +2048,7 @@ describe("scan cost", () => {
       cachedInputTokens: 200,
       cacheWriteInputTokens: 0,
       outputTokens: 30,
-      estimatedUsd: 0.00488,
+      estimatedUsd: 0.00625,
     });
   });
 
@@ -2060,7 +2060,7 @@ describe("scan cost", () => {
         cache_write_input_tokens: 200,
         output_tokens: 10,
       })?.estimatedUsd,
-    ).toBe(0.00404);
+    ).toBe(0.0051);
   });
 
   test("preserves legacy cache writes after SDK normalization adds zero", () => {
@@ -2072,7 +2072,7 @@ describe("scan cost", () => {
         cache_write_tokens: 200,
         output_tokens: 10,
       }),
-    ).toMatchObject({ cacheWriteInputTokens: 200, estimatedUsd: 0.00404 });
+    ).toMatchObject({ cacheWriteInputTokens: 200, estimatedUsd: 0.0051 });
   });
 
   test("ignores impossible legacy cache writes while retaining canonical usage", () => {
@@ -2084,7 +2084,7 @@ describe("scan cost", () => {
         cache_write_tokens: 1_001,
         output_tokens: 10,
       }),
-    ).toMatchObject({ cacheWriteInputTokens: 0, estimatedUsd: 0.00384 });
+    ).toMatchObject({ cacheWriteInputTokens: 0, estimatedUsd: 0.00485 });
   });
 
   test("does not double-charge reasoning tokens included in output", () => {
@@ -2094,7 +2094,7 @@ describe("scan cost", () => {
         output_tokens: 10,
         reasoning_output_tokens: 9,
       })?.estimatedUsd,
-    ).toBe(0.0042);
+    ).toBe(0.0053);
   });
 
   test.each(Object.getOwnPropertyNames(Object.prototype))(
@@ -2632,7 +2632,7 @@ describe("live scan cost tracking", () => {
         cachedInputTokens: 200,
         cacheWriteInputTokens: 0,
         outputTokens: 30,
-        estimatedUsd: 0.00488,
+        estimatedUsd: 0.00625,
       });
     } finally {
       await tracker.stop();
@@ -2770,7 +2770,7 @@ describe("live scan cost tracking", () => {
         cachedInputTokens: 150,
         cacheWriteInputTokens: 200,
         outputTokens: 15,
-        estimatedUsd: 0.00496,
+        estimatedUsd: 0.006275,
       },
     });
     expect(
@@ -3572,7 +3572,7 @@ describe("live scan cost tracking", () => {
         input_tokens: 1_250,
         output_tokens: 12,
       });
-      expect(snapshot.cost?.estimatedUsd).toBe(0.00524);
+      expect(snapshot.cost?.estimatedUsd).toBe(0.00661);
       const included = [
         ...new Set(events.map(({ threadId }) => threadId)),
       ].sort();
@@ -3815,7 +3815,7 @@ describe("live scan cost tracking", () => {
       python,
     }).toMatchObject({
       trackedUsage: ownedSdkUsage,
-      estimatedUsd: 0.0006,
+      estimatedUsd: 0.0008,
       python: {
         usage: ownedPythonUsage,
         warnings: [],
@@ -5632,14 +5632,14 @@ describe("live scan cost tracking", () => {
     });
     const updates: number[] = [];
     const tracker = costTracker(home, {
-      maxCostUsd: 0.005,
+      maxCostUsd: 0.007,
       onCost: (cost) => updates.push(cost.estimatedUsd),
     });
     tracker.start("scan-thread");
 
     await tracker.stop();
 
-    expect(updates).toEqual([0.00488]);
+    expect(updates).toEqual([0.00625]);
   });
 
   test.each([undefined, 100, 1_000, 1_500])(
@@ -5701,11 +5701,11 @@ describe("live scan cost tracking", () => {
       onMeasurement: (measurement) => measurements.push(measurement),
     });
     tracker.start("scan-thread");
-    expect((await tracker.refresh()).cost?.estimatedUsd).toBe(6);
+    expect((await tracker.refresh()).cost?.estimatedUsd).toBe(8);
 
     const worker = await writeScanWorker(home, "worker-thread", {});
     expect(await tracker.refresh()).toMatchObject({ usage: null, cost: null });
-    expect(costs.at(-1)).toEqual([6, false]);
+    expect(costs.at(-1)).toEqual([8, false]);
     expect(usages).toHaveLength(1);
     expect(measurements.at(-1)).toMatchObject({
       coverage: "partial",
@@ -5720,7 +5720,7 @@ describe("live scan cost tracking", () => {
       ...parentUsage,
       total_tokens: 1_100_000,
     });
-    expect(costs.at(-1)).toEqual([6, true]);
+    expect(costs.at(-1)).toEqual([8, true]);
     expect(measurements.at(-1)).toMatchObject({
       coverage: "complete",
       threadCount: 2,
@@ -5738,10 +5738,10 @@ describe("live scan cost tracking", () => {
       total_tokens: 1_650_000,
     });
     expect(costs).toEqual([
-      [6, true],
-      [6, false],
-      [6, true],
-      [9, true],
+      [8, true],
+      [8, false],
+      [8, true],
+      [12, true],
     ]);
     expect(usages).toHaveLength(2);
   });
@@ -5904,19 +5904,19 @@ describe("live scan cost tracking", () => {
           if (missing) {
             expect(await stopped).toMatchObject({
               usage: { input_tokens: 500 },
-              cost: { estimatedUsd: 0.002 },
+              cost: { estimatedUsd: 0.0025 },
               measurement: { coverage: "complete" },
             });
             await writeFile(path, encoded);
             expect(await tracker.stop()).toMatchObject({
               usage: { input_tokens: 1_000 },
-              cost: { estimatedUsd: 0.004 },
+              cost: { estimatedUsd: 0.005 },
               measurement: { coverage: "complete" },
             });
-            expect(costs).toEqual([0.002, 0.004]);
+            expect(costs).toEqual([0.0025, 0.005]);
           } else {
             await expect(stopped).rejects.toMatchObject({ code: "EISDIR" });
-            expect(costs).toEqual([0.002]);
+            expect(costs).toEqual([0.0025]);
           }
           expect(changed).toBe(true);
         } finally {
@@ -6162,7 +6162,7 @@ describe("live scan cost tracking", () => {
         threadCount: 2,
         missingThreadCount: 2,
         usage: { total_tokens: 1_111 },
-        cost: { inputTokens: 1_100, outputTokens: 11, estimatedUsd: 0.00462 },
+        cost: { inputTokens: 1_100, outputTokens: 11, estimatedUsd: 0.00583 },
       });
       const latest = join(directory, "latest.json");
       const originalRead = filesystem.readFile;
@@ -6223,7 +6223,7 @@ describe("live scan cost tracking", () => {
             output_tokens: 13,
             total_tokens: 1_313,
           },
-          cost: { inputTokens: 1_300, outputTokens: 13, estimatedUsd: 0.00546 },
+          cost: { inputTokens: 1_300, outputTokens: 13, estimatedUsd: 0.00689 },
           coverageScope: [
             "thread:other-worker",
             "thread:scan-thread",

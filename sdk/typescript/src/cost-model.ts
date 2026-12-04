@@ -71,9 +71,10 @@ const gpt55 = directRate(
   "https://developers.openai.com/api/docs/models/gpt-5.5",
 );
 const gpt56Sol = directRate(
-  "2026-09-14",
-  [4_000, 400, 5_000, 20_000],
-  [8_000, 800, 10_000, 30_000],
+  "2026-12-04",
+  [5_000, 500, 6_250, 30_000],
+  [10_000, 1_000, 12_500, 45_000],
+  "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
 );
 const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-5.5": gpt55,

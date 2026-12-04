@@ -106,7 +106,7 @@ test.each([false, true])(
     const limitSaved = Promise.withResolvers<void>();
     const costs = mock();
     const usages = mock();
-    const approaching = mock(() => 0.008);
+    const approaching = mock(() => 0.01);
     const client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
       runWorkbench: async (_options, args, input) => {
@@ -144,15 +144,15 @@ test.each([false, true])(
     try {
       await expect(
         client.run(repository, {
-          maxCostUsd: 0.004,
+          maxCostUsd: 0.005,
           onCost: costs,
           onUsage: usages,
           ...(raiseLimit ? { onBudgetApproaching: approaching } : {}),
         }),
       ).rejects.toMatchObject({
         name: ScanCostLimitExceededError.name,
-        maxCostUsd: raiseLimit ? 0.008 : 0.004,
-        cost: { inputTokens: 3_000, estimatedUsd: 0.012 },
+        maxCostUsd: raiseLimit ? 0.01 : 0.005,
+        cost: { inputTokens: 3_000, estimatedUsd: 0.015 },
       });
       expect(costs).not.toHaveBeenCalled();
       expect(usages).not.toHaveBeenCalled();

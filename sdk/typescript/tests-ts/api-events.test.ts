@@ -106,7 +106,7 @@ describe("one-shot scan events", () => {
       cachedInputTokens: 2,
       cacheWriteInputTokens: 0,
       outputTokens: 3,
-      estimatedUsd: 0.0000928,
+      estimatedUsd: 0.000131,
     });
   });
 
