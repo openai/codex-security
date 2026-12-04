@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from unittest.mock import patch
 
 import pytest
 from workbench_test_support import load_script
@@ -455,3 +456,10 @@ def test_bounded_json_text_matches_exhaustive_prefix_oracle(value: str) -> None:
         assert preview.bounded_json_text(value, budget) == expected, (repr(value), budget)
         if budget <= 0:
             assert preview.bounded_json_value(value, budget) is None
+
+
+def test_bounded_json_text_sizes_an_exact_fit_once() -> None:
+    text = "Short summary"
+    with patch.object(preview, "json_size", wraps=preview.json_size) as size:
+        assert preview.bounded_json_text(text, len(text) + 2) == text
+        size.assert_called_once_with(text)
