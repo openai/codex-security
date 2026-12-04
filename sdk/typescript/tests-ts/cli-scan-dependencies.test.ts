@@ -468,6 +468,10 @@ describe("scan dependencies CLI", () => {
       const { stdout, stderr, runCli } = createCliTest(main);
       const deps = dependencies({
         onScanDependencies: async (options) => {
+          expect(options.onProgress !== undefined).toBe(verbose);
+          expect(options.onActivity !== undefined).toBe(verbose);
+          expect(options.onOutputDirReady !== undefined).toBe(verbose);
+          expect(options.onCost).toBeUndefined();
           options.onProgress?.({ phase: "discovering" });
           options.onProgress?.({
             phase: "matching",

@@ -1928,6 +1928,39 @@ test("dependency observers report saved assessments, activity, usage, and total 
   expect(usage.at(-1)?.input_tokens).toBe(3000);
 });
 
+test("editing a cost observation leaves the tracked scan cost intact", async () => {
+  await using f = await fixture();
+  let observedCost = 0;
+  const trackedCosts: number[] = [];
+  const originalRefresh = ScanCostTracker.prototype.refresh;
+  const refresh = spyOn(
+    ScanCostTracker.prototype,
+    "refresh",
+  ).mockImplementation(async function (
+    this: ScanCostTracker,
+    polling?: boolean,
+  ) {
+    const snapshot = await originalRefresh.call(this, polling);
+    if (snapshot.cost !== null) trackedCosts.push(snapshot.cost.estimatedUsd);
+    return snapshot;
+  });
+  try {
+    const result = await f.scan({
+      maxCostUsd: 5,
+      onCost(cost) {
+        observedCost = cost.estimatedUsd;
+        Reflect.set(cost, "estimatedUsd", 100);
+      },
+    });
+    expect(observedCost).toBeGreaterThan(0);
+    expect(trackedCosts).not.toContain(100);
+    expect(result.model.costUsd).toBe(observedCost);
+    expect(result.status).toBe("completed");
+  } finally {
+    refresh.mockRestore();
+  }
+});
+
 test("throwing, rejecting, and pending observers do not interrupt dependency work", async () => {
   await using f = await fixture();
   const errors: string[] = [];

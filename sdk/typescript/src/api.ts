@@ -1098,7 +1098,8 @@ export class CodexSecurity {
     const reportProgress = onProgress && notifyObserver(options, "onProgress");
     const onActivity =
       options.onActivity && notifyObserver(options, "onActivity");
-    const onCost = notifyObserver(options, "onCost");
+    const onCost = options.onCost && notifyObserver(options, "onCost");
+    const onUsage = options.onUsage && notifyObserver(options, "onUsage");
     const budgetController = new AbortController();
     const signal = AbortSignal.any([
       this.#abortController.signal,
@@ -1338,12 +1339,11 @@ export class CodexSecurity {
           maxCostUsd: options.maxCostUsd,
           onCost: (cost, complete) => {
             reportCost(cost, complete);
-            if (complete) onCost(cost, options.maxCostUsd);
+            if (complete) onCost?.(structuredClone(cost), options.maxCostUsd);
           },
-          onUsage: notifyObserver(options, "onUsage"),
+          onUsage: onUsage && ((usage) => onUsage({ ...usage })),
           onError: reportTrackingError,
         });
-
         try {
           for (const [index, match] of result.matches.entries()) {
             throwIfAborted(signal, outputDir);

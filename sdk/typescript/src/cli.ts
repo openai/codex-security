@@ -9305,6 +9305,7 @@ async function runDependencyScan(
     dependencies.environment["CI"] === undefined &&
       dependencies.environment["TERM"] !== "dumb",
   );
+  const showProgress = verbose || progress.interactive;
   let description = dependencyProgressDescription({ phase: "preparing" });
   let estimate = "n/a";
   let lastObservedAt = dependencies.now();
@@ -9403,33 +9404,35 @@ async function runDependencyScan(
     result = await security.scanDependencies({
       ...options,
       signal: controller.signal,
-      onProgress: (event) =>
-        observe(() => {
-          description = dependencyProgressDescription(event);
-          const { summary, detail } = description;
-          if (verbose)
-            milestone(
-              detail === undefined ? summary : `${summary} · ${detail}`,
-            );
-        }),
-      onActivity: (event) =>
-        observe(() => {
-          const label =
-            event.kind === "command" || event.kind === "tool"
-              ? "Tool"
-              : "Codex";
-          description.detail = `${label} ${event.status}: ${event.description}`;
-          if (verbose) milestone(description.detail);
-        }),
-      onCost: (cost) =>
-        observe(() => {
-          estimate = formatUsd(cost.estimatedUsd);
-        }),
-      onOutputDirReady: (directory) =>
-        observe(() => {
-          if (verbose || progress.interactive)
-            milestone(`Artifacts: ${directory}`);
-        }),
+      ...(showProgress && {
+        onProgress: (event) =>
+          observe(() => {
+            description = dependencyProgressDescription(event);
+            const { summary, detail } = description;
+            if (verbose)
+              milestone(
+                detail === undefined ? summary : `${summary} · ${detail}`,
+              );
+          }),
+        onActivity: (event) =>
+          observe(() => {
+            const label =
+              event.kind === "command" || event.kind === "tool"
+                ? "Tool"
+                : "Codex";
+            description.detail = `${label} ${event.status}: ${event.description}`;
+            if (verbose) milestone(description.detail);
+          }),
+        onOutputDirReady: (directory) =>
+          observe(() => milestone(`Artifacts: ${directory}`)),
+      }),
+      onCost:
+        progress.interactive && showCost
+          ? (cost) =>
+              observe(() => {
+                estimate = formatUsd(cost.estimatedUsd);
+              })
+          : undefined,
     });
   } catch (error) {
     failure = error;
