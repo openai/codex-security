@@ -103,6 +103,29 @@ async function testDiscoveryCompletionEvidence(root: string) {
       `${field} must be repaired before accepting a completed worker`,
     );
   }
+  // The persisted schema accepts a byte order mark as text.
+  const blank = "\uFEFF";
+  const validation = {
+    method: "Static source inspection",
+    summary: "The output is reachable.",
+    evidence: ["Observed output."],
+  };
+  for (const [index, fields] of [
+    { attackPath: { dataflow: { summary: blank } } },
+    { validation: { ...validation, evidence: [blank] } },
+    { validation: { ...validation, summary: undefined, result: blank } },
+  ].entries()) {
+    const worker = await createWorker(
+      path.join(root, `blank-evidence-${index}`),
+      "first",
+      draft([{ ...finding("evidence", "handler.py"), ...fields }]),
+    );
+    await assert.rejects(
+      validateDiscoveryArtifacts(worker.artifacts, worker.resultPath, scanId),
+      /attackPath\.dataflow|validation/,
+    );
+  }
+
   const supported = {
     ...finding("representations", "handler.py"),
     rootCause: { summary: "The output is not encoded." },

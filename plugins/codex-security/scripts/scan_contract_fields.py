@@ -45,6 +45,16 @@ def _require_str(payload: dict[str, Any], key: str, context: str) -> str:
     return value
 
 
+def _has_evidence_text(value: object) -> bool:
+    return isinstance(value, str) and any(char != "\ufeff" and not char.isspace() for char in value)
+
+
+def _require_evidence_text(payload: dict[str, Any], key: str, context: str) -> None:
+    value = payload.get(key)
+    if not _has_evidence_text(value):
+        raise _required_field_error(value, f"{context}.{key}", "a non-empty string")
+
+
 def _validate_finding_evidence(
     finding: dict[str, Any], index: int = 0, *, source_only: bool = False
 ) -> None:
@@ -53,24 +63,33 @@ def _validate_finding_evidence(
         raise ContractError(f"{context}.codeEvidence: include the source snippets used as proof")
     root_cause = finding.get("rootCause")
     if isinstance(root_cause, dict):
-        _require_str(root_cause, "summary", f"{context}.rootCause")
+        _require_evidence_text(root_cause, "summary", f"{context}.rootCause")
     else:
-        _require_str(finding, "rootCause", context)
+        _require_evidence_text(finding, "rootCause", context)
     attack_path = _require_dict(finding, "attackPath", context)
     dataflow = attack_path.get("dataflow")
     if isinstance(dataflow, dict):
-        if not dataflow.get("summary"):
-            _require_str(dataflow, "source", f"{context}.attackPath.dataflow")
-            _require_str(dataflow, "sink", f"{context}.attackPath.dataflow")
+        if not _has_evidence_text(dataflow.get("summary")):
+            _require_evidence_text(dataflow, "source", f"{context}.attackPath.dataflow")
+            _require_evidence_text(dataflow, "sink", f"{context}.attackPath.dataflow")
     else:
-        _require_str(attack_path, "dataflow", f"{context}.attackPath")
+        _require_evidence_text(attack_path, "dataflow", f"{context}.attackPath")
     if source_only:
         return
     validation = _require_dict(finding, "validation", context)
-    _require_str(validation, "method", f"{context}.validation")
-    if not validation.get("result"):
-        _require_str(validation, "summary", f"{context}.validation")
-    if not any(validation.get(key) for key in ("evidence", "evidenceRefs")):
+    _require_evidence_text(validation, "method", f"{context}.validation")
+    if not _has_evidence_text(validation.get("result")):
+        _require_evidence_text(validation, "summary", f"{context}.validation")
+    evidence = validation.get("evidence")
+    has_evidence = (
+        any(map(_has_evidence_text, evidence))
+        if isinstance(evidence, list)
+        else _has_evidence_text(evidence)
+    )
+    references = validation.get("evidenceRefs")
+    if not (
+        has_evidence or (isinstance(references, list) and any(map(_has_evidence_text, references)))
+    ):
         raise ContractError(
             f"{context}.validation: include observed evidence or evidenceRefs to the source proof"
         )

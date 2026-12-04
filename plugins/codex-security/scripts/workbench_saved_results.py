@@ -36,6 +36,7 @@ from finalize_scan_contract import (
     _validate_finding_evidence,
     _write_prepared_scan_finalization,
     finalize_scan,
+    finding_within_scope,
     manifest_is_sealed,
     open_scan_local_file_descriptor,
     write_scan_local_bytes,
@@ -1403,12 +1404,11 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
                 binding.get("customValidation", False)
                 and checkpoint.get("scope", {}).get("validationMode") == "custom_pending"
             )
+            scope = db.requested_finding_scope(scan) if selected_run is not None else None
+            exclusions = db.requested_exclude_paths(scan) if selected_run is not None else []
             for index, finding in enumerate(findings["findings"]):
-                if selected_run is not None and not db.deep_scan.findings_need_evidence_repair(
-                    [finding], scan
-                ):
-                    continue
-                _validate_finding_evidence(finding, index, source_only=source_only)
+                if selected_run is None or finding_within_scope(finding, scope, exclusions):
+                    _validate_finding_evidence(finding, index, source_only=source_only)
         checkpoint_contents = None
         if args.checkpoint_path is not None:
             try:

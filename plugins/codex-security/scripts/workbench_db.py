@@ -1303,10 +1303,7 @@ def complete_scan_locked(
     if scan["mode"] == "deep":
         run = deep_scan.require_deep_scan_run(connection, scan_id)
         require_complete_evidence = not (
-            run["status"] == "succeeded"
-            and run["terminal_reason"] == "capped"
-            and run["completion_sequence"] == 0
-            and deep_scan.deep_scan_deadline_reached(run)
+            run["status"] == "succeeded" and deep_scan.deadline_without_completed_discovery(run)
         )
     warnings = json.loads(scan["completion_warnings_json"])
     target_warnings: list[str] = []

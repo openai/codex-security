@@ -18,9 +18,9 @@ import workbench_saved_results as saved_results
 from deep_scan_config import resolve_deep_scan_setup
 from finalize_scan_contract import (
     ContractError,
+    finding_within_scope,
     manifest_is_sealed,
     open_scan_local_file_descriptor,
-    path_within_scope,
 )
 from scan_contract_fields import finding_evidence_error
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
@@ -322,6 +322,14 @@ def canonical_discovery_artifacts(scan: sqlite3.Row) -> dict[str, str]:
     }
 
 
+def deadline_without_completed_discovery(run: sqlite3.Row) -> bool:
+    return (
+        run["terminal_reason"] == "capped"
+        and run["completion_sequence"] == 0
+        and deep_scan_deadline_reached(run)
+    )
+
+
 def selected_evidence_repair_required(scan: sqlite3.Row, run: sqlite3.Row) -> bool:
     """An accepted aggregate may predate the evidence gate but still await sealing."""
     scan_dir = Path(scan["scan_dir"])
@@ -331,17 +339,13 @@ def selected_evidence_repair_required(scan: sqlite3.Row, run: sqlite3.Row) -> bo
         or scan["seal_manifest_digest"] is not None
         or run["status"] != "succeeded"
         or run["cancel_requested"]
-        or (
-            run["terminal_reason"] == "capped"
-            and run["completion_sequence"] == 0
-            and deep_scan_deadline_reached(run)
-        )
+        or deadline_without_completed_discovery(run)
         or run["manifest_path"] != str(scan_dir / "scan-manifest.json")
     ):
         return False
     try:
         manifest, draft = saved_results._read_saved_parent_result(scan_dir, scan["id"])
-    except (saved_results.ContractError, OSError, ValueError):
+    except (OSError, ValueError):
         return False
     if manifest_is_sealed(manifest["scan"]):
         return False
@@ -352,17 +356,7 @@ def findings_need_evidence_repair(findings: list[dict[str, Any]], scan: sqlite3.
     scope = dependencies().requested_finding_scope(scan)
     exclusions = dependencies().requested_exclude_paths(scan)
     return any(
-        finding_evidence_error(finding)
-        and any(
-            not any(path_within_scope(location["path"], path) for path in exclusions)
-            and any(
-                PurePosixPath(location["path"]) == PurePosixPath(path)
-                if is_file
-                else path_within_scope(location["path"], path)
-                for path, is_file in scope
-            )
-            for location in finding["locations"]
-        )
+        finding_within_scope(finding, scope, exclusions) and finding_evidence_error(finding)
         for finding in findings
     )
 

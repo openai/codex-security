@@ -1501,10 +1501,23 @@ def _discovery_draft(state_dir: Path, scan_dir: Path) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("field", ["codeEvidence", "rootCause", "attackPath", "validation"])
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("codeEvidence", None),
+        ("rootCause", None),
+        ("rootCause", "\ufeff"),
+        ("attackPath", None),
+        ("validation", None),
+        ("attackPath.dataflow", {"summary": " \t"}),
+        ("validation.evidence", " "),
+        ("validation.evidence", [" "]),
+        ("validation.evidenceRefs", [" "]),
+    ],
+)
 @pytest.mark.parametrize("explicit_complete", [False, True])
 def test_discovery_handoff_requires_evidence_before_acceptance(
-    tmp_path: Path, field: str, explicit_complete: bool
+    tmp_path: Path, field: str, replacement: Any, explicit_complete: bool
 ) -> None:
     state_dir, scan_id, scan_dir = _start_scan_with_draft_findings(tmp_path)
     documents = _discovery_draft(state_dir, scan_dir)
@@ -1512,7 +1525,18 @@ def test_discovery_handoff_requires_evidence_before_acceptance(
     scan["scope"]["validationMode"] = "custom_pending"
     scan["complete"] = False
     finding = documents["findings"]["findings"][0]
-    saved = finding.pop(field)
+    *parents, key = field.split(".")
+    owner = finding
+    for parent in parents:
+        owner = owner[parent]
+    original = owner.copy()
+    owner.pop(key, None)
+    if replacement is not None:
+        owner[key] = replacement
+    if field == "validation.evidence":
+        owner.pop("evidenceRefs", None)
+    elif field == "validation.evidenceRefs":
+        owner.pop("evidence", None)
     drafts = scan_dir / "drafts"
     drafts.mkdir(exist_ok=True)
     staged = drafts / f"{uuid.uuid4()}.json"
@@ -1529,14 +1553,15 @@ def test_discovery_handoff_requires_evidence_before_acceptance(
     staged.write_text(json.dumps(documents))
     rejected = run_workbench(state_dir, *args, check=False)
     assert rejected["returncode"] != 0
-    assert field in rejected["stderr"]
+    assert field.removesuffix(".evidence").removesuffix(".evidenceRefs") in rejected["stderr"]
     assert {name: (scan_dir / name).read_bytes() for name in names} == before
     assert get_scan(state_dir, scan_id)["scan"]["progress"]["status"] == "running"
 
-    finding[field] = saved
+    owner.clear()
+    owner.update(original)
     staged.write_text(json.dumps(documents))
     assert run_workbench(state_dir, *args)["status"] == "draft_written"
-    assert "sealedAt" not in json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]
+    assert "artifacts" not in json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]
 
 
 @pytest.mark.parametrize(

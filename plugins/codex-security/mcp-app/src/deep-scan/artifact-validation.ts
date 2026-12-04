@@ -319,7 +319,7 @@ export function findingEvidenceErrors(finding: JsonObject) {
   const flow = asRecord(dataflow);
   let flowError;
   if (!flow) flowError = requireText(dataflow, "attackPath.dataflow");
-  else if (!flow.summary)
+  else if (!isNonEmptyString(flow.summary))
     flowError =
       requireText(flow.source, "attackPath.dataflow.source") ??
       requireText(flow.sink, "attackPath.dataflow.sink");
@@ -327,7 +327,9 @@ export function findingEvidenceErrors(finding: JsonObject) {
   const validation = asRecord(finding.validation);
   const hasEvidence = [validation?.evidence, validation?.evidenceRefs].some(
     (value) =>
-      Array.isArray(value) ? value.length > 0 : isNonEmptyString(value),
+      Array.isArray(value)
+        ? value.some(isNonEmptyString)
+        : isNonEmptyString(value),
   );
   return {
     codeEvidence:
@@ -340,7 +342,7 @@ export function findingEvidenceErrors(finding: JsonObject) {
     ),
     dataflow: flowError,
     method: requireText(validation?.method, "validation.method"),
-    summary: validation?.result
+    summary: isNonEmptyString(validation?.result)
       ? undefined
       : requireText(validation?.summary, "validation.summary"),
     evidence: hasEvidence
