@@ -2125,7 +2125,13 @@ test("missing session logs do not create another session or fail the original sc
   });
 });
 
-test.each(["failed", "missing-checkout", "missing-session", "standard"])(
+test.each([
+  "failed",
+  "missing-checkout",
+  "missing-session",
+  "standard",
+  "replaced-registration",
+])(
   "bulk recovery retries an unavailable %s scan without overwriting its attempt",
   async (scenario) => {
     const f = await interruptedScan(
@@ -2150,7 +2156,22 @@ test.each(["failed", "missing-checkout", "missing-session", "standard"])(
         ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"],
         {
           ...deps,
-          runWorkbench: f.command,
+          runWorkbench: async (args, input) => {
+            const result = await f.command(args, input);
+            if (
+              scenario === "replaced-registration" &&
+              args[0] === "list-scans" &&
+              args.includes("--scan-root")
+            ) {
+              const scans = result["scans"] as JsonObject[];
+              expect(scans).toHaveLength(1);
+              return {
+                ...result,
+                scans: [{ ...scans[0], scanId: randomUUID() }],
+              };
+            }
+            return result;
+          },
           createSecurity: (config) => ({
             ...deps.createSecurity(config),
             run: async (repository, options = {}) => {

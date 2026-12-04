@@ -6897,7 +6897,9 @@ export async function main(
                       controller.signal,
                     );
                     const scan = (history["scans"] as SavedScan[]).find(
-                      (scan) => resolve(scan.scanDir) === scanDir,
+                      (scan) =>
+                        scan.scanId === prompts.scanId &&
+                        resolve(scan.scanDir) === scanDir,
                     );
                     if (scan === undefined) return undefined;
                     const status = (scan["progress"] as JsonObject)["status"];

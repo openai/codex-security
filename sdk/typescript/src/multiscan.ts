@@ -34,7 +34,6 @@ import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import {
   ContractSchemaError,
-  loadContract,
   loadContractWithScanDirectory,
   readScanFile,
   validatedFileDigests,
@@ -156,6 +155,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
     scanDir: string,
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
+        scanId: string;
         maxTotalCostShareUsd?: number;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -418,7 +418,7 @@ async function runCampaign(
     receipt,
     checkout: join(checkoutRoot, task.id),
     recoveryCheckout: join(
-      dirname(dirname(dirname(scanDir))),
+      output,
       "recovery-checkouts",
       task.id,
       basename(scanDir),
@@ -707,7 +707,7 @@ async function runCampaign(
                     selected,
                   );
                   if (accepted instanceof Error) throw accepted;
-                  if (accepted === undefined) return undefined;
+                  if (accepted?.authority.id !== authority.id) return undefined;
                   const root = await verifiedCampaignCheckout(
                     accepted,
                     selected,
@@ -720,6 +720,7 @@ async function runCampaign(
                 ) {
                   result = await options.recoverScan(scanDir, {
                     ...options,
+                    scanId: authority.id,
                     ...(options.maxTotalCostUsd === undefined
                       ? {}
                       : { maxTotalCostShareUsd: maxCostUsd }),
@@ -875,19 +876,11 @@ async function runCampaign(
           cost = result.cost;
           if (!result.alreadyCompleted) reservation?.record(cost);
           savedUsage = result.usage;
-          if (task.scope !== undefined) {
-            resolvedScope ??= result.manifest?.scan.scope.includePaths[0];
-            if (resolvedScope === undefined) {
-              const saved = await loadContract(scanDir, {
-                pluginRoot: await resolveResumePluginRoot(),
-                signal: options.signal,
-              });
-              resolvedScope = saved.manifest.scan.scope.includePaths[0];
-            }
-          }
-          targetId = result.manifest?.scan.target.targetId;
-          scanId = result.manifest?.scan.id;
-          snapshotDigest = result.manifest?.scan.target.snapshotDigest;
+          if (task.scope !== undefined)
+            resolvedScope ??= result.manifest.scan.scope.includePaths[0];
+          targetId = result.manifest.scan.target.targetId;
+          scanId = result.manifest.scan.id;
+          snapshotDigest = result.manifest.scan.target.snapshotDigest;
           const failureSeverity =
             options.scanOptionsByMode?.[task.mode]?.failureSeverity;
           if (failureSeverity !== undefined) {
