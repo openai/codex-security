@@ -185,7 +185,6 @@ test("build scopes disambiguate runtime frames and source names remain separate"
       frontier: [],
       scopes: [
         {
-          id: 0,
           hops: 0,
           scope: { kind: "file", package: "example", path: "main.ts" },
           complete: true,
@@ -491,15 +490,13 @@ test("host ingestion reuses the existing query tool without exposing a mutation 
     "receipt-host",
   );
   assert.equal(recorded.retained, 1);
-  const summary = await session.call("query_codex_security_graph", {});
+  const summary = await session.call("query-graph", {});
   const [witness] = summary.witnesses as { id: string }[];
-  const reply = await session.call("query_codex_security_graph", {
+  const reply = await session.call("query-graph", {
     witness: witness!.id,
     node: "read",
   });
   assert.equal((reply.observed_calls as unknown[]).length, 1);
   assert.equal(reply.service_resolution.catalog_configured, false);
-  await assert.rejects(
-    session.call("query_codex_security_graph", { observations: [] }),
-  );
+  await assert.rejects(session.call("query-graph", { observations: [] }));
 });

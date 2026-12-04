@@ -139,6 +139,8 @@ def test_target_admission_stops_at_the_first_non_directory_entry(
 
 def restore_v53_schema(state_dir: Path) -> None:
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+        connection.execute("ALTER TABLE scans DROP COLUMN completed_scope_file_count")
+        connection.execute("ALTER TABLE scans DROP COLUMN finalized_review_json")
         connection.execute("ALTER TABLE scans DROP COLUMN investigation_policy")
         connection.execute("DROP TRIGGER retain_unverified_deep_scan_worker_attempt")
         connection.execute("ALTER TABLE deep_scan_runs DROP COLUMN worker_usage_gap")

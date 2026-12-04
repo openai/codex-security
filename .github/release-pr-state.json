@@ -1,14 +1,14 @@
 {
-  "baseVersion": "0.10.1",
-  "baseCommit": "9293f253bb979fd470d91e7ba1117362c0b304a3",
+  "baseVersion": "0.12.0",
+  "baseCommit": "1d4e251dc53cb6a745ee2dc9ab8c3321591f58e7",
   "sections": {
     "highlights": {
-      "generatedHash": "14a1631a5668a6802d4a2cdf483443b58a20a1d72f09f621415d1f727512a5b3",
-      "humanOwned": true
+      "generatedHash": "aba65aed799d396c489e49a07857464cf244bed7e6c1853b11f5f305c9385f91",
+      "humanOwned": false
     },
     "upgrades": {
-      "generatedHash": "86ec81d818a02c3a5dc6cf5728e110253cba86fa1e1e11ca6184266e6211f9c4",
-      "humanOwned": true
+      "generatedHash": "fc9988dd1574cbfc2e2e78362b9fcf728062d87356aa546540673981b17ce855",
+      "humanOwned": false
     }
   }
 }
