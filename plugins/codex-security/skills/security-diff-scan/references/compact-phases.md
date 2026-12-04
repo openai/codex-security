@@ -4,7 +4,11 @@ Use the saved scan ID, per-scan threat model, and authorized diff. Pass each pha
 
 ## Discovery
 
-Use every page of the prepared inventory from `list_codex_security_review_items`. Review every assigned changed text file, including deletions at the baseline. Give workers their assigned files and ask them to return candidate evidence and coverage limitations. Account for unassigned files in the parent. Submit all candidates, including an empty list, through `record_codex_security_discovery_candidates({ scanId, candidates })`. The writer checks assigned paths, merges rows with matching CWE IDs, locations and optional instance, preserves their text, and assigns stable candidate IDs for subsequent phases.
+Use every page of the prepared inventory from `list_codex_security_review_items`. Review every assigned changed text file, including deletions at the baseline. Give workers their assigned files and ask them to return candidate evidence, unmet prerequisites, and coverage limitations. Account for unassigned files in the parent.
+
+Before submitting the batch, the parent reads [Construct vulnerability chains](../../../references/chain-findings.md) and applies it across assignments. Describe each sequence in the candidate’s `summary` and `evidence`. Identify the changed behavior that enables or strengthens the path, using unchanged code as supporting evidence.
+
+Submit all candidates, including an empty list, through `record_codex_security_discovery_candidates({ scanId, candidates })`. The writer checks assigned paths, merges rows with matching CWE IDs, locations and optional instance, preserves their text, and assigns stable candidate IDs for subsequent phases.
 
 ## Validation
 
