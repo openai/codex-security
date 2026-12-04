@@ -522,18 +522,9 @@ def test_zero_accepted_deadline_preserves_worker_checkpoint_links_and_receipts(
     workers = {}
     originals = {}
     for name in ("first", "second"):
-        result = scan.add_worker(status="canceled")
-        worker_id = result.parent.name
-        output = scan.scan_dir / "artifacts" / "deep_discovery" / "workers" / worker_id / "output"
-        output.parent.mkdir(parents=True)
-        result.parent.rename(output)
-        result = output / result.name
-        with workbench_db:
-            workbench_db.execute(
-                "UPDATE deep_scan_workers SET artifact_dir = ?, result_manifest_path = ? "
-                "WHERE id = ?",
-                (str(output), str(result), worker_id),
-            )
+        worker_id, result = scan.add_worker_with_id(
+            status="canceled", nested_under=scan.discovery_workers
+        )
         receipt = result.parent / "artifacts" / "review.md"
         receipt.parent.mkdir()
         receipt.write_text(f"Synthetic {name} source review.\n")

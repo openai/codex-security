@@ -30,7 +30,9 @@ from workbench_test_support import (
     select_checkpoint,
     write_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
+from workbench_transactions import workbench_transaction
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import workbench_db
@@ -59,7 +61,7 @@ def test_stopped_scan_prefers_latest_iteration_over_older_reducer_checkpoint(
     state, home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path)
     finding = archive_finding("app.py")
     # An upgraded scan can contain both a legacy reducer checkpoint and a host iteration.
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with workbench_transaction(state) as connection:
         for label, worker_id in (("dedup-0009", "z"), ("dedup-0010", "a")):
             output = scan_dir / "artifacts" / "deep_discovery" / "dedup" / label / "output"
             output.mkdir(parents=True)
@@ -128,8 +130,7 @@ def test_failed_publication_keeps_order_after_identical_result_rewrite(
     pending, closed = drafts(scan_id)
     old, latest = (closed, pending) if latest_pending else (pending, closed)
     write_result_draft(result, old, mtime_ns=100)
-    checkpoint = write_checkpoint(result.parent / "checkpoints", latest, mtime_ns=200)
-    select_checkpoint(result.parent, checkpoint, mtime_ns=200)
+    write_selected_checkpoint(result.parent, latest, mtime_ns=200, head_mtime_ns=200)
 
     def fail_publication(*args, **kwargs):
         raise OSError("injected publication failure")
@@ -161,7 +162,7 @@ def test_failed_publication_keeps_order_after_identical_result_rewrite(
                 else []
             ),
         )
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with workbench_transaction(state) as connection:
         frozen = json.loads(retained_source_json(connection, scan_id))
     sources = frozen.get("sources", frozen)
     assert result.relative_to(scan_dir).as_posix() in sources
@@ -180,7 +181,7 @@ def test_failed_publication_keeps_order_after_identical_result_rewrite(
                     "--thread-id",
                     "standard-worker-thread",
                 )
-        with sqlite3.connect(state / "workbench.sqlite3") as connection:
+        with workbench_transaction(state) as connection:
             assert json.loads(retained_source_json(connection, scan_id)) == frozen
 
     result.write_bytes(result.read_bytes())
@@ -235,8 +236,7 @@ def test_head_capture_includes_checkpoint_published_after_enumeration(
     pending, closed = drafts(scan_id)
     write_result_draft(result, closed, mtime_ns=100)
     output = scan_dir if layout == "parent" else result.parent
-    original = write_checkpoint(output / "checkpoints", closed, mtime_ns=100)
-    select_checkpoint(output, original, mtime_ns=100)
+    write_selected_checkpoint(output, closed, mtime_ns=100, head_mtime_ns=100)
     if explicit_recovery:
         fail_deep_scan(state, codex_home, scan_id, deep_status="failed")
         result.write_bytes(result.read_bytes())
@@ -248,8 +248,7 @@ def test_head_capture_includes_checkpoint_published_after_enumeration(
     def publish_after_listing(root, relative):
         names = children(root, relative)
         if relative == directory and not published:
-            checkpoint = write_checkpoint(output / "checkpoints", pending, mtime_ns=200)
-            select_checkpoint(output, checkpoint, mtime_ns=200)
+            checkpoint = write_selected_checkpoint(output, pending, mtime_ns=200, head_mtime_ns=200)
             published.append(checkpoint)
         return names
 
@@ -408,8 +407,7 @@ def test_first_stop_freezes_sources_before_report_preparation(
         ],
     )
     write_result_draft(result, reported, mtime_ns=100)
-    checkpoint = write_checkpoint(result.parent / "checkpoints", reported)
-    select_checkpoint(result.parent, checkpoint, mtime_ns=100)
+    write_selected_checkpoint(result.parent, reported, head_mtime_ns=100)
     report = scan_dir / "report.md"
     report.mkdir()
     environment = {"CODEX_HOME": str(codex_home)}
@@ -419,7 +417,7 @@ def test_first_stop_freezes_sources_before_report_preparation(
         fail_deep_scan(state, codex_home, scan_id, deep_status=termination)
     stopped = get_scan(state, scan_id)["scan"]
     assert any("report.md: expected a regular file" in warning for warning in stopped["warnings"])
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with workbench_transaction(state) as connection:
         frozen = retained_source_json(connection, scan_id)
     assert frozen is not None
     report.rmdir()
@@ -430,8 +428,7 @@ def test_first_stop_freezes_sources_before_report_preparation(
         ],
         complete=True,
     )
-    latest = write_checkpoint(result.parent / "checkpoints", rejection)
-    select_checkpoint(result.parent, latest, mtime_ns=300)
+    write_selected_checkpoint(result.parent, rejection, head_mtime_ns=300)
     preserved = preserve_scan_results(
         state, scan_id, "standard-worker-thread", environment=environment
     )["scan"]
@@ -448,8 +445,7 @@ def test_invalid_explicit_recovery_does_not_replace_first_selection(tmp_path: Pa
     _, result = accepted_standard_worker(state, codex_home, scan_dir, scan_id)
     initial = json.loads(result.read_text())
     os.utime(result, ns=(100, 100))
-    checkpoint = write_checkpoint(result.parent / "checkpoints", initial)
-    select_checkpoint(result.parent, checkpoint, mtime_ns=100)
+    checkpoint = write_selected_checkpoint(result.parent, initial, head_mtime_ns=100)
     fail_deep_scan(state, codex_home, scan_id, deep_status="failed")
     artifacts = {
         name: (scan_dir / name).read_bytes()
@@ -459,20 +455,19 @@ def test_invalid_explicit_recovery_does_not_replace_first_selection(tmp_path: Pa
         "SELECT seal_manifest_digest, retained_source_digests_json, retained_checkpoint_heads_json "
         "FROM scans WHERE id = ?"
     )
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with workbench_transaction(state) as connection:
         original = connection.execute(query, (scan_id,)).fetchone()
     original_checkpoint = checkpoint.read_bytes()
     checkpoint.write_text(json.dumps({**initial, "scanId": "other-scan"}))
     valid = {**initial, "complete": True, "threatModel": {"summary": "Completed review."}}
-    later = write_checkpoint(result.parent / "checkpoints", valid)
-    select_checkpoint(result.parent, later, mtime_ns=200)
+    write_selected_checkpoint(result.parent, valid, head_mtime_ns=200)
     environment = {"CODEX_HOME": str(codex_home)}
     failed = scan_command(
         state, "recover-scan-results", scan_id, environment=environment, check=False
     )
     assert failed["returncode"] != 0
     assert "Frozen stopped-scan checkpoint set is incomplete" in failed["stderr"]
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with workbench_transaction(state) as connection:
         assert connection.execute(query, (scan_id,)).fetchone() == original
     assert all((scan_dir / name).read_bytes() == contents for name, contents in artifacts.items())
     checkpoint.write_bytes(original_checkpoint)

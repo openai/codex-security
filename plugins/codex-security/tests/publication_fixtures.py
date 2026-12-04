@@ -13,15 +13,21 @@ from types import SimpleNamespace
 import pytest
 from deep_deadline_crash import interrupt_finish_before_commit
 from workbench_test_support import (
+    FIXTURE_REPORT,
+    make_draft_contract,
     read_review_state,
     repository_recipe,
-    write_completed_contract,
     write_draft_checkpoint,
 )
 
 
 class PublicationScan(SimpleNamespace):
     """Drive publication and recovery against one test scan and its persisted worker records."""
+
+    discovery_workers = Path("artifacts/deep_discovery/workers")
+
+    def context(self):
+        return self.api["scan_context"](self.connection, self.scan_id)["scan"]
 
     def scan_row(self):
         return self.connection.execute(
@@ -37,6 +43,49 @@ class PublicationScan(SimpleNamespace):
         """Write a checkpoint for this scan without selecting it as the head."""
         return write_draft_checkpoint(output, self.scan_id, **draft)
 
+    def replace_publication_writer(self, patch, write):
+        patch.setattr(self.api["saved_results"], "_write_prepared_scan_finalization", write)
+
+    def observe_publication(self, patch, read, *, interrupt=None):
+        """Observe the prepared documents before each publication attempt in this patch scope."""
+        write = self.api["saved_results"]._write_prepared_scan_finalization
+        observed = []
+
+        def publish(prepared, **kwargs):
+            observed.append(copy.deepcopy(read(prepared)))
+            if interrupt is not None:
+                raise OSError(interrupt)
+            return write(prepared, **kwargs)
+
+        self.replace_publication_writer(patch, publish)
+        return observed
+
+    def seed_failed_publication(self, sources, *, heads=None):
+        """Set the source and checkpoint observations retained by an older failed scan."""
+        with self.connection:
+            self.connection.execute(
+                "UPDATE scans SET status = 'failed', completed_at = ?, retained_source_digests_json = ?, "
+                "retained_checkpoint_heads_json = ? WHERE id = ?",
+                (
+                    self.timestamp,
+                    json.dumps(sources),
+                    None if heads is None else json.dumps(heads),
+                    self.scan_id,
+                ),
+            )
+
+    def clear_retained_heads(self):
+        with self.connection:
+            self.connection.execute(
+                "UPDATE scans SET retained_checkpoint_heads_json = NULL WHERE id = ?",
+                (self.scan_id,),
+            )
+
+    def capture_source(self, path: Path):
+        return self.api["saved_results"]._capture_saved_source(
+            self.scan_dir, path.relative_to(self.scan_dir).as_posix(), self.scan_id
+        )
+
     def worker_draft(self, findings=(), **coverage_updates):
         """Build a completed worker result using this scan's coverage as the starting point."""
         return {
@@ -46,47 +95,59 @@ class PublicationScan(SimpleNamespace):
             "coverage": {**self.coverage, **coverage_updates},
         }
 
-    def add_worker(self, connection=None, *, status="succeeded") -> Path:
-        """Register a discovery worker and return the path where the test can write its result manifest."""
-        worker_id = str(uuid.uuid4())
-        output = self.scan_dir / "workers" / worker_id
+    def write_parent_coverage(self, **updates) -> Path:
+        path = self.scan_dir / "coverage.json"
+        path.write_text(json.dumps({**self.coverage, **updates}))
+        return path
+
+    def remove_parent_draft(self) -> None:
+        for name in ("scan-manifest.json", "findings.json", "coverage.json"):
+            (self.scan_dir / name).unlink()
+
+    def _insert_worker(self, connection, worker, output, result, status, attempt=1):
         output.mkdir(parents=True)
-        result = output / "result.json"
         connection = self.connection if connection is None else connection
         with connection:
             connection.execute(
                 "INSERT INTO deep_scan_workers (id, scan_id, kind, status, merge_state, "
                 "prompt_path, artifact_dir, result_manifest_path, attempt, created_at, "
-                "updated_at, completed_at) VALUES (?, ?, 'discovery', ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                "updated_at, completed_at) VALUES (?, ?, 'discovery', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    worker_id,
+                    worker.name,
                     self.scan_id,
                     status,
                     "merged" if status == "succeeded" else "none",
-                    str(output / "prompt.md"),
+                    str(worker / "prompt.md"),
                     str(output),
-                    str(result),
+                    str(result) if result is not None else None,
+                    attempt,
                     self.timestamp,
                     self.timestamp,
                     self.timestamp,
                 ),
             )
+
+    def add_worker_with_id(
+        self, connection=None, *, status="succeeded", nested_under=None
+    ) -> tuple[str, Path]:
+        """Register a worker and return its generated ID and result manifest path."""
+        worker = self.scan_dir / "workers" / str(uuid.uuid4())
+        output = worker
+        if nested_under is not None:
+            output = self.scan_dir / nested_under / worker.name / "output"
+        result = output / "result.json"
+        self._insert_worker(connection, worker, output, result, status)
+        return worker.name, result
+
+    def add_worker(self, connection=None, *, status="succeeded") -> Path:
+        _, result = self.add_worker_with_id(connection, status=status)
         return result
 
     def canceled_discovery_output(self, connection=None, *, attempt=1):
-        connection = self.connection if connection is None else connection
-        result = self.add_worker(connection, status="canceled")
-        worker_id = result.parent.name
-        output = self.scan_dir / "artifacts" / "deep_discovery" / "workers" / worker_id / "output"
-        output.parent.mkdir(parents=True)
-        result.parent.rename(output)
-        with connection:
-            connection.execute(
-                "UPDATE deep_scan_workers SET artifact_dir = ?, prompt_path = ?, "
-                "result_manifest_path = NULL, attempt = ? WHERE id = ?",
-                (str(output), str(output.parent / "prompt.md"), attempt, worker_id),
-            )
-        return worker_id, output
+        worker = self.scan_dir / self.discovery_workers / str(uuid.uuid4())
+        output = worker / "output"
+        self._insert_worker(connection, worker, output, None, "canceled", attempt)
+        return worker.name, output
 
     def finish(self, connection=None, *, terminal_reason="saturated"):
         return self.api["deep_scan"].finish_deep_scan(
@@ -113,6 +174,13 @@ class PublicationScan(SimpleNamespace):
             self.connection,
             Namespace(scan_id=self.scan_id, claim_token=None, cost_json=None, message=message),
         )["scan"]
+
+    def cancel(self):
+        return self.api["saved_results"].cancel_scan(
+            self.api["_WORKBENCH_DB_CONTEXT"],
+            self.connection,
+            Namespace(scan_id=self.scan_id, thread_id=None),
+        )
 
     def preserve(self, connection=None):
         return self.api["saved_results"].preserve_scan_results(
@@ -143,7 +211,7 @@ def publication_scan(workbench_api, workbench_db, tmp_path, monkeypatch):
         ),
     )
 
-    def create(*, mode="deep", scope=".", paths=None):
+    def create(*, mode="deep", scope=".", paths=None, parent_has_findings=True):
         target = tmp_path / "target"
         target.mkdir()
         (target / "subdir").mkdir()
@@ -201,36 +269,33 @@ def publication_scan(workbench_api, workbench_db, tmp_path, monkeypatch):
             if mode == "deep"
             else "repository"
         )
-        write_completed_contract(
+        documents = make_draft_contract(
             scan_dir,
-            scan_id,
             target,
             include_paths=include_paths,
             relative_path="subdir/extract.py",
             coverage_mode=coverage_mode,
             inventory_strategy="scoped_path" if scope != "." else "repository",
         )
-        manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-        findings = json.loads((scan_dir / "findings.json").read_text())["findings"]
-        coverage = json.loads((scan_dir / "coverage.json").read_text())
+        findings = documents["findings"]["findings"]
+        coverage = documents["coverage"]
         if mode == "deep":
-            coverage.update(surfaces=[], explicitExclusions=[], deferred=[])
+            coverage["surfaces"] = []
         else:
             coverage["openQuestions"] = [{"question": "Which deployment controls apply?"}]
-        for field in ("documentType", "schemaVersion", "scanId"):
-            coverage.pop(field)
-        # Use the same draft format as the writer, before finalization adds metadata.
-        manifest = {"scan": {key: manifest["scan"][key] for key in ("target", "scope")}}
         findings[0]["severity"]["changeConditions"] = "Reassess if the upload route is removed."
         findings[0]["provenance"]["sourceFindings"] = [
             {"id": "review-1:candidate-1", "finding": {"summary": "Retained original wording."}}
         ]
-        for name, value in (
-            ("scan-manifest.json", manifest),
-            ("findings.json", {"findings": findings}),
+        (scan_dir / "report.md").write_text(FIXTURE_REPORT)
+        for name, document in (
+            ("scan-manifest.json", documents["manifest"]),
+            ("findings.json", documents["findings"]),
             ("coverage.json", coverage),
         ):
-            (scan_dir / name).write_text(json.dumps(value))
+            (scan_dir / name).write_text(json.dumps(document))
+        if not parent_has_findings:
+            (scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
         return PublicationScan(
             api=workbench_api,
             connection=workbench_db,

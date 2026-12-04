@@ -56,6 +56,7 @@ from workbench_test_support import (
     write_deep_contract,
     write_remediation_patch,
 )
+from workbench_transactions import set_scan_fields, workbench_transaction
 
 HEAD_CHANGED_WARNING = (
     "Repository HEAD changed while the scan was running; "
@@ -599,7 +600,7 @@ def test_completion_normalizes_unsealed_deep_inventory_strategy_alias(
     resume_deep_scan(state_dir, scan_id, "thread-i", environment={"CODEX_HOME": str(codex_home)})
     manifest_path = scan_dir / "coordinator-manifest.json"
     manifest_path.write_text("{}\n")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             """
             UPDATE deep_scan_runs
@@ -697,7 +698,7 @@ def test_workbench_serializes_concurrent_scan_completion(tmp_path: Path) -> None
         )
 
     assert all(result["scan"]["progress"]["status"] == "complete" for result in results)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert (
             connection.execute("SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan_id,))
             .fetchone()[0]
@@ -1494,7 +1495,7 @@ def test_finding_remediation_rejects_delayed_update_after_superseding_patch(tmp_
         first_generation_token, "2", "applied", "--base-revision", "unversioned", check=False
     )
     assert "changed. Refresh it" in str(delayed["stderr"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute(
             "SELECT state, version FROM finding_remediation_attempts WHERE request_id = ?",
             (first_request.id,),
@@ -1547,7 +1548,7 @@ def test_workbench_serializes_concurrent_scan_starts(tmp_path: Path) -> None:
             )
         )
     assert results[0]["results"]["scanId"] == results[1]["results"]["scanId"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM scans WHERE status = 'running'"
         ).fetchone() == (1,)
@@ -1809,7 +1810,7 @@ def test_workspace_checks_retained_literal_path_length(tmp_path: Path, field: st
     )
     assert result["returncode"] != 0
     assert result["stderr"] == "Text value must be no longer than 4096 characters.\n"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 0
 
 
@@ -1836,10 +1837,10 @@ def test_workbench_opens_invalid_target_for_correction(tmp_path: Path) -> None:
     assert workspace["setupValidation"]["valid"] is False
     assert "readable local directory" in workspace["setupValidation"]["error"]
     assert workspace["userContext"] == "Focus on authentication and uploaded archives."
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute("DROP INDEX scans_by_target")
     run_workbench(state_dir, "get-workspace", "--workspace-id", workspace_id)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute(
             "SELECT target_id, target_path_unvalidated FROM workspaces WHERE id = ?",
             (workspace_id,),
@@ -1851,7 +1852,7 @@ def test_workbench_opens_invalid_target_for_correction(tmp_path: Path) -> None:
         state_dir, workspace_id, str(missing), "missing-scope", "standard", check=False
     )
     assert invalid_scope["returncode"] != 0
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute(
             "SELECT target_id, target_path_unvalidated FROM workspaces WHERE id = ?",
             (workspace_id,),
@@ -1859,7 +1860,7 @@ def test_workbench_opens_invalid_target_for_correction(tmp_path: Path) -> None:
 
     saved = save_workspace(state_dir, workspace_id, str(missing), ".", "standard")
     assert saved["setupValidation"]["valid"] is True
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute(
             "SELECT target_id, target_path_unvalidated FROM workspaces WHERE id = ?",
             (workspace_id,),
@@ -1886,7 +1887,7 @@ def test_rejected_workspace_cannot_supply_git_to_later_history(
     assert workspace["setupValidation"]["valid"] is False
 
     if legacy:
-        with sqlite3.connect(state / "workbench.sqlite3") as connection:
+        with workbench_transaction(state) as connection:
             connection.execute("UPDATE workspaces SET rejected_checkout_roots_json = NULL")
     (rejected / ".git").rename(tmp_path / "removed-git")
     monkeypatch.chdir(requested)
@@ -1937,7 +1938,7 @@ def test_workbench_preserves_url_user_context_on_workspace_creation(tmp_path: Pa
         state_dir, str(uuid.uuid4()), "--target-path", str(target), "--user-context", user_context
     )
     assert workspace["userContext"] == user_context
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute("SELECT user_context FROM workspaces").fetchone() == (
             user_context,
         )
@@ -2017,7 +2018,7 @@ def test_workbench_marks_invalid_initial_scope_for_correction(tmp_path: Path, is
     assert workspace["scope"] == "missing"
     assert workspace["setupValidation"]["valid"] is False
     assert "existing directory" in workspace["setupValidation"]["error"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute(
             "SELECT target_id, target_path_unvalidated FROM workspaces WHERE id = ?",
             (workspace["id"],),
@@ -2219,11 +2220,7 @@ def test_workbench_can_validate_legacy_nested_working_tree_scan(tmp_path: Path) 
     nested_target.mkdir()
     started = start_working_tree_scan(state_dir, target, revision, tmp_path / "scans")
     scan_id = str(started["scanId"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET target_path = ? WHERE id = ?",
-            (str(nested_target.resolve()), scan_id),
-        )
+    set_scan_fields(state_dir, scan_id, target_path=str(nested_target.resolve()))
 
     failed = scan_command(state_dir, "complete-scan", scan_id, check=False)
     assert failed["returncode"] != 0
@@ -2398,7 +2395,7 @@ def test_workbench_discards_diff_target_for_non_diff_mode(tmp_path: Path) -> Non
         "digest",
     )
     assert workspace["diffTarget"] is None
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute(
             """
             SELECT diff_target_kind, diff_base_revision, diff_head_revision, diff_content_digest
@@ -2451,7 +2448,7 @@ def test_workbench_starts_diff_without_presentation_label(tmp_path: Path) -> Non
     workspace_id = str(uuid.uuid4())
     create_workspace(state_dir, workspace_id)
     save_commit_diff(state_dir, workspace_id, target, revision, summary="Latest commit")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE workspaces SET target_summary = NULL WHERE id = ?", (workspace_id,)
         )
@@ -2689,7 +2686,7 @@ def test_workbench_preserves_scan_when_git_revision_cannot_be_rechecked(tmp_path
     saved = create_saved_workspace(state_dir, target)
     started = start_delivered_scan(state_dir, str(saved["id"]))
     scan_id = str(started["scanId"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute("UPDATE scans SET target_revision = 'deadbeef' WHERE id = ?", (scan_id,))
         connection.commit()
     scan_dir = Path(str(started["scanDir"]))

@@ -20,6 +20,7 @@ from workbench_test_support import (
     create_saved_workspace,
     fail_deep_scan,
     get_scan,
+    make_completed_contract,
     merge_interrupted,
     pending_review,
     preserve_scan_results,
@@ -35,9 +36,9 @@ from workbench_test_support import (
     start_delivered_scan,
     write_checkpoint,
     write_completed_contract,
-    write_deep_contract,
     write_draft_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -166,8 +167,7 @@ def test_recovery_keeps_one_surface_with_optional_empty_receipts(
     draft = saved_draft(scan_id, surfaces=[surface])
     if has_receipts:
         surface["receiptRefs"] = []
-    checkpoint = write_checkpoint(tmp_path / "checkpoints", draft)
-    select_checkpoint(tmp_path, checkpoint, mtime_ns=50)
+    checkpoint = write_selected_checkpoint(tmp_path, draft, head_mtime_ns=50)
     original = checkpoint.read_bytes()
     if has_canonical:
         canonical = copy.deepcopy(draft)
@@ -286,8 +286,7 @@ def test_recovery_preserves_accepted_generic_surface_closeout(
         closures=[{"id": "review", "reason": "Review completed."}],
         complete=True,
     )
-    completed = write_checkpoint(directory / "checkpoints", closed, mtime_ns=200)
-    select_checkpoint(directory, completed, mtime_ns=300)
+    write_selected_checkpoint(directory, closed, mtime_ns=200, head_mtime_ns=300)
     workers = (
         []
         if layout == "parent"
@@ -360,8 +359,7 @@ def test_recovery_preserves_distinct_legacy_tasks_with_one_id(
     closed = saved_draft(
         scan_id, closures=[{"id": "review", "reason": "API reviewed."}], complete=True
     )
-    completed = write_checkpoint(directory / "checkpoints", closed, mtime_ns=200)
-    select_checkpoint(directory, completed, mtime_ns=300)
+    write_selected_checkpoint(directory, closed, mtime_ns=200, head_mtime_ns=300)
     workers = (
         []
         if layout == "parent"
@@ -423,8 +421,7 @@ def test_recovery_keeps_generic_work_that_collides_with_candidate_aliases(
         finding = archive_finding("app.py")
         finding.setdefault("extensions", {})["candidateId"] = "candidate-a"
         terminal["findings"] = [finding]
-    completed = write_checkpoint(directory / "checkpoints", terminal, mtime_ns=200)
-    select_checkpoint(directory, completed, mtime_ns=300)
+    write_selected_checkpoint(directory, terminal, mtime_ns=200, head_mtime_ns=300)
     workers = (
         []
         if layout == "parent"
@@ -462,8 +459,7 @@ def test_selected_parent_replaces_stale_completion_marker(
     progress = saved_draft(scan_id, deferred=tasks, complete=complete)
     if complete is None:
         progress.pop("complete")
-    checkpoint = write_checkpoint(tmp_path / "checkpoints", progress, mtime_ns=200)
-    select_checkpoint(tmp_path, checkpoint, mtime_ns=300)
+    write_selected_checkpoint(tmp_path, progress, mtime_ns=200, head_mtime_ns=300)
     first = merge_interrupted(saved, tmp_path, scan_id, binding)
     replay = replay_saved_results(saved, first, tmp_path, scan_id, binding)
     for result in (first, replay):
@@ -545,9 +541,10 @@ def test_completion_checks_selected_parent_checkpoint(
     )
     scan_id = str(started["scanId"])
     scan_dir = Path(started["scanDir"])
-    write_completed_contract(scan_dir, scan_id, target, relative_path="app.py")
+    manifest = write_completed_contract(scan_dir, scan_id, target, relative_path="app.py")[
+        "manifest"
+    ]
     manifest_path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_path.read_text())
     manifest["scan"]["complete"] = complete is False
     manifest["scan"]["scope"]["limitations"] = ["The dependency boundary is still unreviewed."]
     manifest["scan"]["threatModel"] = {"summary": "The earlier threat model."}
@@ -567,8 +564,7 @@ def test_completion_checks_selected_parent_checkpoint(
     artifacts = ("scan-manifest.json", "findings.json", "coverage.json")
     for name in artifacts:
         os.utime(scan_dir / name, ns=(100, 100))
-    checkpoint = write_checkpoint(scan_dir / "checkpoints", draft, mtime_ns=200)
-    select_checkpoint(scan_dir, checkpoint, mtime_ns=300)
+    write_selected_checkpoint(scan_dir, draft, mtime_ns=200, head_mtime_ns=300)
     original = {
         name: (scan_dir / name).read_bytes() for name in (*artifacts, "checkpoint-head.json")
     }
@@ -634,8 +630,7 @@ def test_selected_parent_retains_semantic_context_through_frozen_recovery(
     }
     for name in ("scan-manifest.json", "findings.json", "coverage.json"):
         os.utime(tmp_path / name, ns=(100, 100))
-    checkpoint = write_checkpoint(tmp_path / "checkpoints", selected, mtime_ns=200)
-    select_checkpoint(tmp_path, checkpoint, mtime_ns=300)
+    write_selected_checkpoint(tmp_path, selected, mtime_ns=200, head_mtime_ns=300)
     first = merge_interrupted(saved, tmp_path, scan_id, binding, stopped=stopped)
     replay = replay_saved_results(saved, first, tmp_path, scan_id, binding, stopped=stopped)
     repeated = replay_saved_results(saved, replay, tmp_path, scan_id, binding, stopped=stopped)
@@ -747,8 +742,7 @@ def test_legacy_live_head_sources_convert_their_recorded_observation(
     tmp_path: Path, checkpoint_scan
 ) -> None:
     scan_id, pending, closed, binding = checkpoint_scan
-    checkpoint = write_checkpoint(tmp_path / "checkpoints", closed, mtime_ns=100)
-    select_checkpoint(tmp_path, checkpoint, mtime_ns=200)
+    checkpoint = write_selected_checkpoint(tmp_path, closed, mtime_ns=100, head_mtime_ns=200)
     paths = [checkpoint.relative_to(tmp_path).as_posix(), "checkpoint-head.json"]
     frozen = {path: saved._read_saved_result(tmp_path, path, scan_id)[1] for path in paths}
     first = merge_interrupted(saved, tmp_path, scan_id, binding, frozen_source_digests=frozen)
@@ -801,9 +795,9 @@ def test_parent_head_selection_matches_frozen_publication_retry(
     worker["coverage"].update(deferred=[child_work])
     worker_result.write_text(json.dumps(worker))
 
-    contract = tmp_path / "contract"
-    contract.mkdir()
-    initial = write_deep_contract(contract, scan_id, target, relative_path="app.py")
+    initial = make_completed_contract(
+        scan_dir, scan_id, target, relative_path="app.py", coverage_mode="deep_repository"
+    )
     if evidence == "reported":
         finalize_scan_contract._populate_unsealed_finding_identities(
             initial["manifest"], initial["findings"]
@@ -996,8 +990,7 @@ def test_terminal_selected_checkpoint_replaces_result_coverage(tmp_path, head_ti
     output = tmp_path / "worker"
     output.mkdir()
     write_result_draft(output / "result.json", result, mtime_ns=200)
-    checkpoint = write_checkpoint(output / "checkpoints", selected, mtime_ns=head_time)
-    select_checkpoint(output, checkpoint, mtime_ns=head_time)
+    write_selected_checkpoint(output, selected, mtime_ns=head_time, head_mtime_ns=head_time)
     workers = [saved_discovery_worker(output)]
     first = merge_interrupted(saved, tmp_path, scan_id, binding, workers)
     replay = replay_saved_results(saved, first, tmp_path, scan_id, binding, workers, stopped=True)
@@ -1022,13 +1015,11 @@ def test_multiple_selected_terminal_observations(tmp_path, complete):
     write_result_draft(output / "result.json", result, mtime_ns=200)
     intermediate = copy.deepcopy(result)
     intermediate["coverage"]["openQuestions"] = [{"question": "Review question."}]
-    intermediate_checkpoint = write_checkpoint(output / "checkpoints", intermediate, mtime_ns=250)
-    select_checkpoint(output, intermediate_checkpoint, mtime_ns=250)
+    write_selected_checkpoint(output, intermediate, mtime_ns=250, head_mtime_ns=250)
     workers = [saved_discovery_worker(output)]
     merge_interrupted(saved, tmp_path, scan_id, binding, workers)
     terminal = saved_draft(scan_id, surfaces=[after], complete=complete)
-    checkpoint = write_checkpoint(output / "checkpoints", terminal, mtime_ns=300)
-    select_checkpoint(output, checkpoint, mtime_ns=300)
+    write_selected_checkpoint(output, terminal, mtime_ns=300, head_mtime_ns=300)
     first = merge_interrupted(saved, tmp_path, scan_id, binding, workers)
     replay = replay_saved_results(saved, first, tmp_path, scan_id, binding, workers)
     for result in (first, replay):
@@ -1095,8 +1086,7 @@ def test_generic_worker_closeout_preserves_receipt_owners(
         closures=[{"id": "review", "reason": "Review completed."}],
         complete=True,
     )
-    current_checkpoint = write_checkpoint(output / "checkpoints", closed, mtime_ns=200)
-    select_checkpoint(output, current_checkpoint, mtime_ns=300)
+    write_selected_checkpoint(output, closed, mtime_ns=200, head_mtime_ns=300)
     write_result_draft(output / "result.json", closed, mtime_ns=200)
     worker = {
         **saved_discovery_worker(output, "worker", 2),
@@ -1128,10 +1118,9 @@ def test_accepted_head_survives_superseded_terminal_timestamps(
     tmp_path: Path, complete: bool, abandoned_time: int
 ) -> None:
     scan_id = "accepted-publication"
-    write_completed_contract(
+    manifest = write_completed_contract(
         tmp_path, scan_id, tmp_path, target_kind="git_revision", target_revision="head"
-    )
-    manifest = json.loads((tmp_path / "scan-manifest.json").read_text())
+    )["manifest"]
     binding = saved_binding("deep_repository")
     binding["target"] = manifest["scan"]["target"]
     findings = json.loads((tmp_path / "findings.json").read_text())["findings"]

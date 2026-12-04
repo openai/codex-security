@@ -33,7 +33,6 @@ from workbench_test_support import (
     get_scan,
     git_in,
     initialize_git_repository,
-    load_script,
     mark_deep_coordinator_succeeded,
     run_workbench,
     save_commit_diff,
@@ -47,7 +46,10 @@ from workbench_test_support import (
     write_completed_contract,
 )
 
-SCHEMA = load_script("workbench_schema")
+# isort: split
+
+import workbench_db as workbench
+import workbench_schema as SCHEMA
 
 EXPECTED_MIGRATIONS = [
     (1, "initial workbench schema"),
@@ -189,21 +191,33 @@ def test_state_open_or_migration_failure_preserves_original_exception(
         connection.close()
 
 
+def install_historical_prefix(
+    connection: sqlite3.Connection,
+    before_version: int,
+    extra_migrations: tuple[tuple[int, str, str], ...] = (),
+) -> None:
+    migrations = (
+        *(step for step in SCHEMA.MIGRATIONS if step[0] < before_version),
+        *extra_migrations,
+    )
+    workbench.apply_schema_migrations(
+        connection, migrations, workbench.now, workbench.backfill_security_targets
+    )
+
+
 def create_historical_database(
     before_version: int,
     extra_migrations: tuple[tuple[int, str, str], ...] = (),
 ) -> tuple[sqlite3.Connection, Callable[[sqlite3.Connection], None]]:
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    apply_migrations = namespace["apply_migrations"]
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
-    historical_migrations = (
-        *(migration for migration in namespace["MIGRATIONS"] if migration[0] < before_version),
-        *extra_migrations,
-    )
-    with mock.patch.dict(apply_migrations.__globals__, {"MIGRATIONS": historical_migrations}):
-        apply_migrations(connection)
-    return connection, apply_migrations
+    install_historical_prefix(connection, before_version, extra_migrations)
+    return connection, workbench.apply_migrations
+
+
+def preview_migration(version: int, name: str) -> tuple[int, str, str]:
+    sql = next(sql for _, released, sql in SCHEMA.MIGRATIONS if released == name)
+    return version, name, sql
 
 
 @pytest.mark.parametrize("reopened", [False, True])
@@ -391,6 +405,29 @@ def apply_historical_migrations(
         for statement in SCHEMA.sql_statements(sql):
             connection.execute(statement)
         record_migration(connection, version, name, timestamp)
+
+
+def install_unconstrained_profile_history(
+    connection: sqlite3.Connection,
+    timestamp: str,
+    profile_name: str,
+    follow_up: tuple[int, str, str],
+) -> None:
+    create_migration_history(connection)
+    apply_historical_migrations(connection, SCHEMA.MIGRATIONS[:10], timestamp)
+    for table in ("workspaces", "scans"):
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN execution_model TEXT")
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT")
+    record_migration(connection, 11, profile_name, timestamp)
+    apply_historical_migrations(connection, (follow_up,), timestamp)
+
+
+def completion_warning_migration(version: int) -> tuple[int, str, str]:
+    return (
+        version,
+        "persist scan completion warnings",
+        "ALTER TABLE scans ADD COLUMN completion_warnings_json TEXT NOT NULL DEFAULT '[]';",
+    )
 
 
 def add_legacy_profile_columns(connection: sqlite3.Connection, *, dynamic: bool) -> tuple[str, str]:
@@ -972,15 +1009,9 @@ def test_workbench_serializes_concurrent_migrations(tmp_path: Path, upgrade: boo
     state_dir = tmp_path / "state"
     if upgrade:
         state_dir.mkdir()
-        namespace = runpy.run_path(str(SCRIPT), run_name="concurrent_migration_upgrade")
         with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
             connection.row_factory = sqlite3.Row
-            namespace["apply_schema_migrations"](
-                connection,
-                tuple(migration for migration in namespace["MIGRATIONS"] if migration[0] <= 32),
-                namespace["now"],
-                namespace["backfill_security_targets"],
-            )
+            install_historical_prefix(connection, 33)
             connection.execute("PRAGMA journal_mode=WAL")
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(lambda _: run_workbench(state_dir, "database-info"), range(2)))
@@ -1060,22 +1091,14 @@ def test_workbench_retries_writer_admission_and_legacy_backfill(tmp_path: Path) 
 def test_comparison_indexes_upgrade_without_skipping_findings_migrations(
     previous_history: str,
 ) -> None:
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    migrations = namespace["MIGRATIONS"]
-    index_migration = next(item for item in migrations if item[0] == 40)
-    if previous_history == "comparison-preview":
-        previous = tuple(item for item in migrations if item[0] <= 32) + (
-            (33, *index_migration[1:]),
-        )
-    else:
-        previous = tuple(item for item in migrations if item[0] <= 39)
-
     with sqlite3.connect(":memory:") as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
-        namespace["apply_schema_migrations"](
-            connection, previous, namespace["now"], namespace["backfill_security_targets"]
-        )
+        if previous_history == "comparison-preview":
+            index = next(item for item in SCHEMA.MIGRATIONS if item[0] == 40)
+            install_historical_prefix(connection, 33, ((33, *index[1:]),))
+        else:
+            install_historical_prefix(connection, 40)
         connection.execute(
             "INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
@@ -1089,8 +1112,8 @@ def test_comparison_indexes_upgrade_without_skipping_findings_migrations(
             )
         }
 
-        namespace["apply_migrations"](connection)
-        namespace["apply_migrations"](connection)
+        workbench.apply_migrations(connection)
+        workbench.apply_migrations(connection)
 
         assert tuple(connection.execute("SELECT id, details_json FROM findings").fetchone()) == (
             "finding",
@@ -1248,15 +1271,13 @@ def test_severity_migration_scales_with_classified_scans() -> None:
 
 
 def test_workbench_backfills_repository_targets_only_during_migration() -> None:
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    apply_migrations = namespace["apply_migrations"]
-    backfill = mock.Mock(wraps=namespace["backfill_security_targets"])
+    backfill = mock.Mock(wraps=workbench.backfill_security_targets)
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
 
-    with mock.patch.dict(apply_migrations.__globals__, {"backfill_security_targets": backfill}):
-        apply_migrations(connection)
-        apply_migrations(connection)
+    with mock.patch.object(workbench, "backfill_security_targets", backfill):
+        workbench.apply_migrations(connection)
+        workbench.apply_migrations(connection)
 
     backfill.assert_called_once_with(connection)
 
@@ -2661,11 +2682,10 @@ def test_workbench_preserves_both_installed_migration_42_histories(
     state_dir = tmp_path / "state"
     database = state_dir / "workbench.sqlite3"
     database.parent.mkdir()
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_schema")
     timestamp = "2026-08-01T00:00:00Z"
     installed = [
         (42 if name == "persist authorized source excerpt scopes" else version, name, sql)
-        for version, name, sql in namespace["MIGRATIONS"]
+        for version, name, sql in SCHEMA.MIGRATIONS
         if name
         != (
             "persist authorized source excerpt scopes"
@@ -2710,33 +2730,12 @@ def test_workbench_upgrades_pre_release_source_scope_migration(
     state_dir = tmp_path / "state"
     database = state_dir / "workbench.sqlite3"
     database.parent.mkdir()
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_schema")
-    migrations = namespace["MIGRATIONS"]
-    source_scope = next(
-        migration
-        for migration in migrations
-        if migration[1] == "persist authorized source excerpt scopes"
-    )
+    source_scope = preview_migration(preview_version, "persist authorized source excerpt scopes")
+    last_version = 42 if preview_version == 43 else 32
+    history = [step for step in SCHEMA.MIGRATIONS if step[0] <= last_version]
     with sqlite3.connect(database) as connection:
-        connection.execute(
-            "CREATE TABLE schema_migrations ("
-            "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
-        )
-        for version, name, sql in migrations:
-            if version > (42 if preview_version == 43 else 32):
-                continue
-            for statement in SCHEMA.sql_statements(sql):
-                connection.execute(statement)
-            connection.execute(
-                "INSERT INTO schema_migrations VALUES (?, ?, ?)",
-                (version, name, "2026-08-01T00:00:00Z"),
-            )
-        for statement in SCHEMA.sql_statements(source_scope[2]):
-            connection.execute(statement)
-        connection.execute(
-            "INSERT INTO schema_migrations VALUES (?, ?, ?)",
-            (preview_version, source_scope[1], "2026-08-01T00:00:00Z"),
-        )
+        create_migration_history(connection)
+        apply_historical_migrations(connection, [*history, source_scope], "2026-08-01T00:00:00Z")
 
     run_workbench(state_dir, "database-info")
 
@@ -2798,11 +2797,10 @@ def test_workbench_upgrades_pre_release_phase_and_preflight_progress_migration(
     state_dir = tmp_path / "state"
     database = state_dir / "workbench.sqlite3"
     database.parent.mkdir(parents=True)
-    migrations = SCHEMA.MIGRATIONS
-    phase_migration = next(
-        migration for migration in migrations if migration[1] == "phase-specific scan progress"
-    )
-    historical_migrations = [*migrations[:11], (12, *phase_migration[1:])]
+    historical_migrations = [
+        *SCHEMA.MIGRATIONS[:11],
+        preview_migration(12, "phase-specific scan progress"),
+    ]
     expected_progress_columns = {
         "scope_file_count",
         "phase_items_completed",
@@ -2810,10 +2808,7 @@ def test_workbench_upgrades_pre_release_phase_and_preflight_progress_migration(
         "phase_progress_unit",
     }
     if preflight:
-        preflight_migration = next(
-            migration for migration in migrations if migration[1] == "current scan preflight state"
-        )
-        historical_migrations.append((13, *preflight_migration[1:]))
+        historical_migrations.append(preview_migration(13, "current scan preflight state"))
         expected_progress_columns.update(
             ("preflight_checks_completed", "preflight_checks_total", "preflight_issues_json")
         )
@@ -2892,14 +2887,7 @@ def test_workbench_preserves_diff_target_summary_on_scan(tmp_path: Path) -> None
 @pytest.mark.cross_platform
 def test_workbench_upgrades_public_cli_completion_warning_migration() -> None:
     connection, apply_migrations = create_historical_database(
-        25,
-        (
-            (
-                25,
-                "persist scan completion warnings",
-                "ALTER TABLE scans ADD COLUMN completion_warnings_json TEXT NOT NULL DEFAULT '[]';",
-            ),
-        ),
+        25, (completion_warning_migration(25),)
     )
 
     timestamp = "2026-07-01T00:00:00Z"
@@ -2976,9 +2964,9 @@ def test_workbench_upgrades_legacy_execution_profile_migrations(
             connection.execute("ALTER TABLE scans ADD COLUMN model TEXT")
             record_migration(connection, 25, "persist scan model settings", timestamp)
         else:
-            legacy_migrations = [(11, "scan execution profiles", timestamp)]
+            record_migration(connection, 11, "scan execution profiles", timestamp)
             if has_dynamic_profile_migration:
-                legacy_migrations.append((12, "dynamic scan execution profiles", timestamp))
+                record_migration(connection, 12, "dynamic scan execution profiles", timestamp)
             elif migration_history in ("released-continuation", "phase-progress"):
                 migration_name = (
                     "scan continuation threads"
@@ -2989,25 +2977,14 @@ def test_workbench_upgrades_legacy_execution_profile_migrations(
                     migration for migration in migrations if migration[1] == migration_name
                 )
                 assert version in (12, 20)
-                for statement in SCHEMA.sql_statements(sql):
-                    connection.execute(statement)
-                legacy_migrations.append((12, migration_name, timestamp))
-            connection.executemany(
-                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-                legacy_migrations,
-            )
+                apply_historical_migrations(connection, ((12, name, sql),), timestamp)
 
         has_completion_warning = migration_history in ("mixed-public", "canonical-metadata")
         if has_completion_warning:
-            connection.execute(
-                "ALTER TABLE scans ADD COLUMN completion_warnings_json TEXT NOT NULL DEFAULT '[]'"
+            warning = completion_warning_migration(
+                26 if migration_history == "canonical-metadata" else 25
             )
-            record_migration(
-                connection,
-                26 if migration_history == "canonical-metadata" else 25,
-                "persist scan completion warnings",
-                timestamp,
-            )
+            apply_historical_migrations(connection, (warning,), timestamp)
         workspace_id, scan_id = insert_legacy_profile_scan(
             connection, tmp_path, model, reasoning_effort, timestamp
         )
@@ -3060,30 +3037,16 @@ def test_workbench_upgrades_legacy_execution_profile_migrations(
 
 
 def test_workbench_rejects_unknown_execution_profile_migration_without_mutating_history() -> None:
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
-    apply_migrations = namespace["apply_migrations"]
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
-    create_migration_history(connection)
-    timestamp = "2026-07-01T00:00:00Z"
-    apply_historical_migrations(connection, namespace["MIGRATIONS"][:10], timestamp)
-    for table in ("workspaces", "scans"):
-        connection.execute(f"ALTER TABLE {table} ADD COLUMN execution_model TEXT")
-        connection.execute(f"ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT")
-    continuation = next(migration for migration in namespace["MIGRATIONS"] if migration[0] == 12)
-    for statement in SCHEMA.sql_statements(continuation[2]):
-        connection.execute(statement)
-    connection.executemany(
-        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-        (
-            (11, "unknown execution profile migration", timestamp),
-            (12, continuation[1], timestamp),
-        ),
+    continuation = next(migration for migration in SCHEMA.MIGRATIONS if migration[0] == 12)
+    install_unconstrained_profile_history(
+        connection, "2026-07-01T00:00:00Z", "unknown execution profile migration", continuation
     )
     connection.commit()
 
     with pytest.raises(SystemExit, match="unsupported execution-profile migration history"):
-        apply_migrations(connection)
+        workbench.apply_migrations(connection)
 
     assert [
         tuple(row)
@@ -3122,28 +3085,9 @@ def test_workbench_reconciles_profile_and_public_warning_histories(
     database = state_dir / "workbench.sqlite3"
     timestamp = "2026-07-30T00:00:00Z"
     with sqlite3.connect(database) as connection:
-        connection.execute(
-            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, "
-            "name TEXT NOT NULL, applied_at TEXT NOT NULL)"
-        )
-        apply_historical_migrations(connection, SCHEMA.MIGRATIONS[:10], timestamp)
-        for table in ("workspaces", "scans"):
-            connection.execute(f"ALTER TABLE {table} ADD COLUMN execution_model TEXT")
-            connection.execute(f"ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT")
-        follow_up = next(item for item in SCHEMA.MIGRATIONS if item[1] == follow_up_migration)
-        for statement in SCHEMA.sql_statements(follow_up[2]):
-            connection.execute(statement)
-        connection.executemany(
-            "INSERT INTO schema_migrations VALUES (?, ?, ?)",
-            ((11, profile_migration, timestamp), (12, follow_up_migration, timestamp)),
-        )
-        connection.execute(
-            "ALTER TABLE scans ADD COLUMN completion_warnings_json TEXT NOT NULL DEFAULT '[]'"
-        )
-        connection.execute(
-            "INSERT INTO schema_migrations VALUES (?, ?, ?)",
-            (25, "persist scan completion warnings", timestamp),
-        )
+        follow_up = preview_migration(12, follow_up_migration)
+        install_unconstrained_profile_history(connection, timestamp, profile_migration, follow_up)
+        apply_historical_migrations(connection, (completion_warning_migration(25),), timestamp)
 
     upgrade = run_workbench(state_dir, "database-info", check=False)
     assert upgrade["returncode"] == (0 if supported else 1)
@@ -3183,13 +3127,12 @@ def test_workbench_reconciles_profile_and_public_warning_histories(
 
 @pytest.mark.parametrize("installed", ["main", "repository-identities", "fresh"])
 def test_repository_identity_upgrade_keeps_named_scan_history(installed: str) -> None:
-    namespace = runpy.run_path(str(SCRIPT), run_name="codex_security_workbench_db")
     with sqlite3.connect(":memory:") as connection:
         connection.row_factory = sqlite3.Row
         if installed != "fresh":
             create_migration_history(connection)
             historical = []
-            for version, name, sql in namespace["MIGRATIONS"]:
+            for version, name, sql in SCHEMA.MIGRATIONS:
                 if installed == "main" and name == "persist repository identities":
                     continue
                 if installed == "repository-identities" and name == "editable scan names":
@@ -3199,8 +3142,8 @@ def test_repository_identity_upgrade_keeps_named_scan_history(installed: str) ->
                 )
             apply_historical_migrations(connection, historical, "synthetic-original")
         else:
-            namespace["apply_schema_migrations"](
-                connection, namespace["MIGRATIONS"], namespace["now"], lambda _: None
+            workbench.apply_schema_migrations(
+                connection, SCHEMA.MIGRATIONS, workbench.now, lambda _: None
             )
         connection.execute(
             "INSERT INTO workspaces(id,created_at,updated_at) "
@@ -3219,8 +3162,8 @@ def test_repository_identity_upgrade_keeps_named_scan_history(installed: str) ->
             for row in connection.execute("SELECT * FROM schema_migrations")
         }
         for _ in range(2):
-            namespace["apply_schema_migrations"](
-                connection, namespace["MIGRATIONS"], namespace["now"], lambda _: None
+            workbench.apply_schema_migrations(
+                connection, SCHEMA.MIGRATIONS, workbench.now, lambda _: None
             )
             scan = dict(connection.execute("SELECT * FROM scans").fetchone())
             assert saved_scan.items() <= scan.items()
@@ -3320,7 +3263,7 @@ def test_identity_migrations_skip_unavailable_historical_git(
             connection.execute("SELECT id, target_id, target_path FROM scans").fetchone()
         ) == ("historical-scan", target_id, historical)
     with pytest.raises(SystemExit, match="outside the protected repository"):
-        apply_migrations.__globals__["ensure_security_target"](connection, historical)
+        workbench.ensure_security_target(connection, historical)
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     with sqlite3.connect(state / "workbench.sqlite3") as saved:
@@ -3349,7 +3292,7 @@ def test_registration_keeps_a_competing_targets_existing_id(tmp_path: Path) -> N
             SELECT RAISE(IGNORE);
         END;
     """)
-    target = apply_migrations.__globals__["ensure_security_target"](connection, str(repository))
+    target = workbench.ensure_security_target(connection, str(repository))
     assert target == "existing-target"
     assert [
         tuple(row) for row in connection.execute("SELECT id, current_path FROM security_targets")
@@ -3543,7 +3486,7 @@ def test_identity_migrations_respect_git_availability_for_unavailable_history(
     assert identity is not None
     stored_identity = identity.value if migration == "pre-release" else identity.previous_value
     assert stored_identity is not None
-    timestamp = apply_migrations.__globals__["now"]()
+    timestamp = workbench.now()
     if migration == "pre-release":
         connection.execute("ALTER TABLE security_targets ADD COLUMN repository_identity TEXT")
         connection.execute(

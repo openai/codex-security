@@ -117,7 +117,7 @@ def test_context_read_failure_precedes_database_connection(workbench_api, monkey
     monkeypatch.setattr(sys, "stdin", stdin)
     monkeypatch.setattr(sys, "argv", ["workbench_db.py", *CREATE_WORKSPACE, "--user-context-s"])
     connect = Mock()
-    monkeypatch.setitem(workbench_api["main"].__globals__, "connect", connect)
+    monkeypatch.setitem(workbench_api, "connect", connect)
 
     with pytest.raises(ValueError, match="closed file"):
         workbench_api["main"]()

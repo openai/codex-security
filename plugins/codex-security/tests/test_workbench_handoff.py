@@ -16,10 +16,12 @@ from workbench_test_support import (
     empty_target_paths,
     get_scan,
     mark_handoff_delivered,
+    mark_handoff_stale,
     run_workbench,
     save_workspace,
     scan_claim_command,
     scan_command,
+    start_claimed_handoff,
     start_scan_command,
     update_progress,
 )
@@ -31,10 +33,7 @@ def test_running_scan_context_is_owned_by_attached_continuation(tmp_path: Path, 
     original_thread_id = "original-thread"
     continuation_thread_id = "continuation-thread"
     saved = create_saved_workspace(state_dir, target, thread_id=original_thread_id, mode=mode)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
+    scan_id, claim_token = start_claimed_handoff(state_dir, str(saved["id"]))
     attach_continuation(state_dir, scan_id, claim_token, continuation_thread_id)
 
     updated_context = "Prioritize password-reset token validation."
@@ -91,10 +90,7 @@ def test_running_scan_context_is_owned_by_attached_continuation(tmp_path: Path, 
 def test_workbench_serializes_concurrent_handoff_delivery(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
+    scan_id, claim_token = start_claimed_handoff(state_dir, str(saved["id"]))
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(
@@ -125,9 +121,7 @@ def test_standard_context_begins_delivered_scan_once_without_checkout_identity(
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(state_dir, target, thread_id="owner")
-    scan_id = start_scan_command(state_dir, str(saved["id"]))["results"]["scanId"]
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
+    scan_id, claim_token = start_claimed_handoff(state_dir, str(saved["id"]))
     delivered = mark_handoff_delivered(state_dir, scan_id, claim_token)
     assert delivered["results"]["progress"]["phase"] == "preflight"
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
@@ -149,10 +143,7 @@ def test_deep_handoff_leaves_preflight_progress_to_coordinator(tmp_path: Path) -
     workspace_id = str(uuid.uuid4())
     create_workspace(state_dir, workspace_id, "--target-path", str(target))
     save_workspace(state_dir, workspace_id, str(target), ".", "deep")
-    started = start_scan_command(state_dir, workspace_id)
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
+    scan_id, claim_token = start_claimed_handoff(state_dir, workspace_id)
 
     delivered = mark_handoff_delivered(state_dir, scan_id, claim_token)
 
@@ -252,21 +243,14 @@ def test_workbench_handoff_claim_is_owned_by_one_token(tmp_path: Path) -> None:
 def test_workbench_handoff_claim_only_allows_stale_takeover(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    owner = str(uuid.uuid4())
+    scan_id, owner = start_claimed_handoff(state_dir, str(saved["id"]))
     replacement = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, owner)
     attach_continuation(state_dir, scan_id, owner, "stale-continuation")
     live = scan_claim_command(
         state_dir, "claim-handoff-delivery", scan_id, replacement, "--take-over-stale"
     )
     assert live["results"]["handoffClaimToken"] == owner
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET handoff_claimed_at = ? WHERE id = ?",
-            ("2000-01-01T00:00:00Z", scan_id),
-        )
+    mark_handoff_stale(state_dir, scan_id)
     stale = scan_claim_command(
         state_dir, "claim-handoff-delivery", scan_id, replacement, "--take-over-stale"
     )
@@ -295,10 +279,7 @@ def test_workbench_attaches_one_continuation_thread_to_claimed_scan(
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
+    scan_id, claim_token = start_claimed_handoff(state_dir, str(saved["id"]))
 
     attached = attach_continuation(state_dir, scan_id, claim_token, "continuation-thread")
     assert attached["results"]["continuationThreadId"] == "continuation-thread"
@@ -327,10 +308,7 @@ def test_workbench_allows_attached_continuation_thread_to_cancel_scan(
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(state_dir, target, thread_id="workspace-thread")
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
+    scan_id, claim_token = start_claimed_handoff(state_dir, str(saved["id"]))
     attach_continuation(state_dir, scan_id, claim_token, "continuation-thread")
 
     canceled = cancel_scan(state_dir, scan_id, "continuation-thread")
@@ -343,11 +321,8 @@ def test_workbench_releases_attached_continuation_for_a_fresh_handoff(
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    first_token = str(uuid.uuid4())
+    scan_id, first_token = start_claimed_handoff(state_dir, str(saved["id"]))
     second_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, first_token)
     attach_continuation(state_dir, scan_id, first_token, "failed-continuation")
 
     released = scan_claim_command(state_dir, "release-handoff-delivery", scan_id, first_token)
@@ -373,10 +348,7 @@ def test_released_pending_handoff_rejects_tokenless_mutations(
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
+    scan_id, claim_token = start_claimed_handoff(state_dir, str(saved["id"]))
     attach_continuation(state_dir, scan_id, claim_token, "released-continuation")
     scan_claim_command(state_dir, "release-handoff-delivery", scan_id, claim_token)
 

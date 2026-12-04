@@ -25,6 +25,8 @@ from workbench_test_support import (
     git_in,
     initialize_git_repository,
     load_script,
+    make_completed_contract,
+    make_draft_contract,
     mark_deep_coordinator_succeeded,
     read_review_state,
     register_scan,
@@ -40,7 +42,9 @@ from workbench_test_support import (
     workspace_command,
     write_checkpoint,
     write_completed_contract,
+    write_contract,
 )
+from workbench_transactions import read_scan_fields, workbench_transaction
 
 
 def _start_scan_with_draft_findings(tmp_path: Path) -> tuple[Path, str, Path]:
@@ -122,7 +126,7 @@ def test_refresh_scope_count_retries_after_writer_releases_lock(
 ) -> None:
     state, scan_id, report = running_directory_scope
     write_scoped_count(report, scan_id, tmp_path / "repo", 0)
-    with sqlite3.connect(state / "workbench.sqlite3") as writer:
+    with workbench_transaction(state) as writer:
         writer.execute("BEGIN IMMEDIATE")
         pending = scan_command(state, "update-progress", scan_id, "--refresh-scope-file-count")
         assert pending == {"scopeFileCount": None, "retry": True}
@@ -501,11 +505,9 @@ def test_cli_registration_returns_authoritative_target_contract(tmp_path: Path) 
         assert target_contract["displayName"] == name
         assert registered["targetRevision"] == revision
         if dirty:
-            with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-                (snapshot_digest,) = connection.execute(
-                    "SELECT target_snapshot_digest FROM scans WHERE id = ?",
-                    (registered["scanId"],),
-                ).fetchone()
+            (snapshot_digest,) = read_scan_fields(
+                state_dir, registered["scanId"], "target_snapshot_digest"
+            )
             assert target_contract["requiredSnapshotDigest"] == snapshot_digest
         else:
             assert "requiredSnapshotDigest" not in target_contract
@@ -528,14 +530,13 @@ def test_cli_scan_completes_when_draft_omits_registered_target(
     registered = register_cli_scan(state_dir, repository, scan_dir)
     scan_id = registered["scanId"]
     registered_target = registered["contract"]["target"]
-    write_completed_contract(scan_dir, scan_id, repository)
+    documents = make_completed_contract(scan_dir, scan_id, repository)
     manifest_path = scan_dir / "scan-manifest.json"
-    draft = json.loads(manifest_path.read_text())
+    draft = documents["manifest"]
     del draft["scan"]["target"]
     if not omit_target:
         draft["scan"]["target"] = {}
-    manifest_path.write_text(json.dumps(draft))
-    (scan_dir / "report.md").unlink()
+    write_contract(scan_dir, documents, write_report=False)
 
     completed = scan_command(state_dir, "complete-scan", scan_id)
 
@@ -574,14 +575,13 @@ def test_cli_scan_completes_when_draft_omits_registered_scope(
         scan_target={"kind": "paths", "paths": ["src", "tests"]},
     )
     scan_id = registered["scanId"]
-    write_completed_contract(scan_dir, scan_id, repository)
+    documents = make_completed_contract(scan_dir, scan_id, repository)
     manifest_path = scan_dir / "scan-manifest.json"
-    draft = json.loads(manifest_path.read_text())
+    draft = documents["manifest"]
     del draft["scan"]["scope"]
     if not omit_scope:
         draft["scan"]["scope"] = {}
-    manifest_path.write_text(json.dumps(draft))
-    (scan_dir / "report.md").unlink()
+    write_contract(scan_dir, documents, write_report=False)
 
     completed = scan_command(state_dir, "complete-scan", scan_id)
 
@@ -612,18 +612,18 @@ def test_prepared_completion_does_not_publish_scan_before_acceptance(tmp_path: P
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
     assert manifest["scan"]["artifacts"]
     assert (scan_dir / "report.md").is_file()
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT status, seal_manifest_digest FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone() == ("running", None)
+    assert read_scan_fields(state_dir, scan_id, "status", "seal_manifest_digest") == (
+        "running",
+        None,
+    )
 
     completed = scan_command(state_dir, "complete-scan", scan_id)
 
     assert completed["scan"]["progress"]["status"] == "complete"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT status, completed_at FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone() == ("complete", manifest["scan"]["completedAt"])
+    assert read_scan_fields(state_dir, scan_id, "status", "completed_at") == (
+        "complete",
+        manifest["scan"]["completedAt"],
+    )
 
 
 @pytest.mark.parametrize(
@@ -640,15 +640,14 @@ def test_sealed_completion_preserves_original_timestamp_text(
     target.mkdir()
     scan_dir = tmp_path / "scan"
     scan_id = register_cli_scan(state_dir, target, scan_dir)["scanId"]
-    write_completed_contract(scan_dir, scan_id, target)
+    documents = make_completed_contract(scan_dir, scan_id, target)
     manifest_path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["scan"]["completedAt"] = timestamp
-    manifest_path.write_text(json.dumps(manifest))
+    documents["manifest"]["scan"]["completedAt"] = timestamp
+    write_contract(scan_dir, documents)
     _seal_draft(scan_dir, target)
     sealed_manifest_bytes = manifest_path.read_bytes()
     scan_command(state_dir, "complete-scan", scan_id)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert connection.execute("SELECT created_at, updated_at FROM findings").fetchall() == [
             (timestamp, timestamp)
         ]
@@ -668,7 +667,7 @@ def test_incompatible_sealed_deep_scan_remains_recoverable(tmp_path: Path) -> No
         for name in ("scan-manifest.json", "findings.json", "coverage.json", "report.md")
         if (scan_dir / name).is_file()
     }
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         before = connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
 
     rejected = scan_command(state_dir, "complete-scan", scan_id, check=False)
@@ -676,7 +675,7 @@ def test_incompatible_sealed_deep_scan_remains_recoverable(tmp_path: Path) -> No
     assert rejected["returncode"] != 0
     assert "schemaVersion" in str(rejected["stderr"])
     assert {name: (scan_dir / name).read_bytes() for name in artifacts} == artifacts
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         assert (
             connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone() == before
         )
@@ -694,10 +693,7 @@ def test_rejected_prepared_completion_can_be_marked_failed(tmp_path: Path) -> No
     failed = fail_scan(state_dir, scan_id, "Sealed scan could not be accepted.")
 
     assert failed["scan"]["progress"]["status"] == "failed"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT status FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone() == ("failed",)
+    assert read_scan_fields(state_dir, scan_id, "status") == ("failed",)
 
 
 def test_cli_completion_accepts_sealed_clean_git_revision_without_snapshot_digest(
@@ -914,7 +910,7 @@ def test_completion_populates_coverage_mode_from_selected_scan_mode(tmp_path: Pa
             )
             coordinator_manifest = scan_dir / "coordinator-manifest.json"
             coordinator_manifest.write_text("{}\n")
-            with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+            with workbench_transaction(state_dir) as connection:
                 connection.execute(
                     """
                     UPDATE deep_scan_runs
@@ -943,67 +939,47 @@ def test_completion_populates_workbench_owned_unsealed_envelope(
     tmp_path: Path, omit_metadata: bool
 ) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    findings = json.loads((scan_dir / "findings.json").read_text())
-    coverage = read_review_state(state_dir, scan_dir)
-    manifest["documentType"] = "wrong.manifest"
-    manifest["schemaVersion"] = "wrong"
-    manifest["scan"]["id"] = "wrong-scan"
-    manifest["scan"]["status"] = "running"
-    manifest["scan"]["producer"] = {"name": "wrong-producer", "version": "wrong-version"}
-    manifest["scan"]["startedAt"] = "wrong"
-    manifest["scan"]["completedAt"] = "wrong"
-    manifest["scan"]["coverageRef"] = "wrong-coverage.json"
-    manifest["scan"]["findingsRef"] = "wrong-findings.json"
-    manifest["scan"]["target"]["targetId"] = "wrong-target"
-    manifest["scan"]["target"]["displayName"] = "wrong-name"
-    manifest["scan"]["target"]["snapshotDigest"] = (
-        "codex-security-snapshot/v1:sha256:"
-        "1111111111111111111111111111111111111111111111111111111111111111"
-    )
-    manifest["scan"]["target"]["baseRevision"] = "stale-base"
-    manifest["scan"]["target"]["headRevision"] = "stale-head"
-    manifest["scan"]["scope"]["includePaths"] = ["wrong/"]
-    manifest["scan"]["scope"]["excludePaths"] = ["wrong/"]
-    findings["documentType"] = "wrong.findings"
-    findings["schemaVersion"] = "wrong"
-    findings["scanId"] = "wrong-scan"
-    findings["findings"][0]["findingId"] = "csf_wrong"
-    findings["findings"][0]["occurrenceId"] = "occ_wrong"
-    findings["findings"][0]["fingerprints"] = {
-        "algorithm": "codex-security/v0",
-        "primary": "codex-security/v0:sha256:wrong",
-    }
-    coverage["documentType"] = "wrong.coverage"
-    coverage["schemaVersion"] = "wrong"
-    coverage["scanId"] = "wrong-scan"
-    coverage["mode"] = "scoped_path"
-    coverage["includePaths"] = ["wrong/"]
-    coverage["excludePaths"] = ["wrong/"]
     if omit_metadata:
-        for document in (manifest, findings, coverage):
-            for field in ("documentType", "schemaVersion", "scanId"):
-                document.pop(field, None)
-        for field in (
-            "id",
-            "producer",
-            "status",
-            "startedAt",
-            "completedAt",
-            "target",
-            "scope",
-            "coverageRef",
-            "findingsRef",
-        ):
-            del manifest["scan"][field]
-        for field in ("findingId", "occurrenceId", "fingerprints"):
-            del findings["findings"][0][field]
+        documents = make_draft_contract(scan_dir, target)
+        documents["manifest"] = {"scan": {}}
         for field in ("mode", "includePaths", "excludePaths"):
-            del coverage[field]
-    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
-    (scan_dir / "findings.json").write_text(json.dumps(findings))
-    (scan_dir / "coverage.json").write_text(json.dumps(coverage))
+            del documents["coverage"][field]
+    else:
+        documents = make_completed_contract(scan_dir, scan_id, target)
+        for name, document in documents.items():
+            document.update(documentType=f"wrong.{name}", schemaVersion="wrong")
+        manifest = documents["manifest"]
+        findings = documents["findings"]
+        coverage = documents["coverage"]
+        manifest["scan"]["id"] = "wrong-scan"
+        manifest["scan"]["status"] = "running"
+        manifest["scan"]["producer"] = {"name": "wrong-producer", "version": "wrong-version"}
+        manifest["scan"]["startedAt"] = "wrong"
+        manifest["scan"]["completedAt"] = "wrong"
+        manifest["scan"]["coverageRef"] = "wrong-coverage.json"
+        manifest["scan"]["findingsRef"] = "wrong-findings.json"
+        manifest["scan"]["target"]["targetId"] = "wrong-target"
+        manifest["scan"]["target"]["displayName"] = "wrong-name"
+        manifest["scan"]["target"]["snapshotDigest"] = (
+            "codex-security-snapshot/v1:sha256:"
+            "1111111111111111111111111111111111111111111111111111111111111111"
+        )
+        manifest["scan"]["target"]["baseRevision"] = "stale-base"
+        manifest["scan"]["target"]["headRevision"] = "stale-head"
+        manifest["scan"]["scope"]["includePaths"] = ["wrong/"]
+        manifest["scan"]["scope"]["excludePaths"] = ["wrong/"]
+        findings["scanId"] = "wrong-scan"
+        findings["findings"][0]["findingId"] = "csf_wrong"
+        findings["findings"][0]["occurrenceId"] = "occ_wrong"
+        findings["findings"][0]["fingerprints"] = {
+            "algorithm": "codex-security/v0",
+            "primary": "codex-security/v0:sha256:wrong",
+        }
+        coverage["scanId"] = "wrong-scan"
+        coverage["mode"] = "scoped_path"
+        coverage["includePaths"] = ["wrong/"]
+        coverage["excludePaths"] = ["wrong/"]
+    write_contract(scan_dir, documents)
 
     completed = scan_command(state_dir, "complete-scan", scan_id)
 
@@ -1011,10 +987,9 @@ def test_completion_populates_workbench_owned_unsealed_envelope(
     sealed_manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
     sealed_findings = json.loads((scan_dir / "findings.json").read_text())
     sealed_coverage = read_review_state(state_dir, scan_dir)
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        stored_started_at, stored_completed_at = connection.execute(
-            "SELECT started_at, completed_at FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone()
+    stored_started_at, stored_completed_at = read_scan_fields(
+        state_dir, scan_id, "started_at", "completed_at"
+    )
     assert sealed_manifest["documentType"] == "codex-security.scan-manifest"
     assert sealed_manifest["schemaVersion"] == "1.0"
     assert sealed_manifest["scan"]["id"] == scan_id

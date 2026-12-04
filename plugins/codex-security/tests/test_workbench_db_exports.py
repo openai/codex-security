@@ -28,6 +28,7 @@ from workbench_test_support import (
     fail_scan,
     get_scan,
     initialize_git_repository,
+    make_completed_contract,
     mark_deep_coordinator_succeeded,
     merge_interrupted,
     read_review_state,
@@ -44,7 +45,9 @@ from workbench_test_support import (
     workspace_command,
     write_checkpoint,
     write_completed_contract,
+    write_contract,
 )
+from workbench_transactions import read_scan_fields, set_scan_fields, workbench_transaction
 
 
 @pytest.mark.parametrize("termination", ["fail-scan", "cancel-scan"])
@@ -166,10 +169,7 @@ def test_stopped_clean_git_checkpoint_uses_revision_target(tmp_path: Path) -> No
     revision = initialize_git_repository(target)
     saved = create_saved_git_workspace(state_dir, target)
     scan_id, scan_dir = start_workspace_scan(state_dir, str(saved["id"]), tmp_path / "scans")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET target_snapshot_digest = NULL WHERE id = ?", (scan_id,)
-        )
+    set_scan_fields(state_dir, scan_id, target_snapshot_digest=None)
     checkpoint = saved_draft(
         scan_id, deferred=[{"id": "pending-review", "reason": "Review stopped early."}]
     )
@@ -191,17 +191,16 @@ def test_stopped_diff_checkpoint_uses_canonical_snapshot_digest(
 ) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
     base_revision, head_revision = "base-revision", "head-revision"
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            """
-            UPDATE scans
-            SET mode = 'diff', diff_target_kind = ?, diff_base_revision = ?,
-                diff_head_revision = ?, diff_content_digest = NULL,
-                target_snapshot_digest = NULL
-            WHERE id = ?
-            """,
-            (diff_kind, base_revision, head_revision, scan_id),
-        )
+    set_scan_fields(
+        state_dir,
+        scan_id,
+        mode="diff",
+        diff_target_kind=diff_kind,
+        diff_base_revision=base_revision,
+        diff_head_revision=head_revision,
+        diff_content_digest=None,
+        target_snapshot_digest=None,
+    )
     checkpoint = saved_draft(
         scan_id, deferred=[{"id": "pending-review", "reason": "Review stopped early."}]
     )
@@ -314,10 +313,7 @@ def test_frozen_stopped_results_skip_late_checkpoint_reindexing(tmp_path: Path) 
         relative: (scan_dir / relative).read_bytes() if (scan_dir / relative).exists() else None
         for relative in output_paths
     }
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        digest_before = connection.execute(
-            "SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone()[0]
+    digest_before = read_scan_fields(state_dir, scan_id, "seal_manifest_digest")[0]
     scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
     wrapper = tmp_path / "fail_index.py"
     wrapper.write_text(
@@ -342,13 +338,7 @@ def test_frozen_stopped_results_skip_late_checkpoint_reindexing(tmp_path: Path) 
     for relative, contents in before.items():
         path = scan_dir / relative
         assert (path.read_bytes() if path.exists() else None) == contents
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert (
-            connection.execute(
-                "SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan_id,)
-            ).fetchone()[0]
-            == digest_before
-        )
+    assert read_scan_fields(state_dir, scan_id, "seal_manifest_digest")[0] == digest_before
     assert checkpoint_path.exists()
     refreshed = get_scan(state_dir, scan_id)["scan"]
     assert refreshed["findingCount"] == 1
@@ -414,10 +404,9 @@ def test_final_candidate_disposition_supersedes_pending_checkpoint(
 
 def test_incomplete_parent_checkpoint_cannot_complete_scan(tmp_path: Path) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    manifest["scan"]["complete"] = False
-    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
+    documents = make_completed_contract(scan_dir, scan_id, target)
+    documents["manifest"]["scan"]["complete"] = False
+    write_contract(scan_dir, documents)
     rejected = scan_command(state_dir, "complete-scan", scan_id, check=False)
     assert rejected["returncode"] != 0
     assert "incomplete" in str(rejected["stderr"]).lower()
@@ -507,11 +496,11 @@ def test_history_does_not_expose_a_model_from_changed_sealed_artifacts(
     tmp_path: Path, changed_file: str
 ) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
+    documents = make_completed_contract(scan_dir, scan_id, target)
     manifest_path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_path.read_text())
+    manifest = documents["manifest"]
     manifest["scan"]["threatModel"] = {"summary": "Original queue boundaries."}
-    manifest_path.write_text(json.dumps(manifest))
+    write_contract(scan_dir, documents)
     complete = scan_command(state_dir, "complete-scan", scan_id)["scan"]
     assert complete["threatModelAvailable"] is True
     if changed_file == "scan-manifest.json":
@@ -587,8 +576,7 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
     write_completed_contract(scan_dir, scan_id, target)
     scan_command(state_dir, "complete-scan", scan_id)
     artifacts = {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()}
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute("UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (scan_id,))
+    set_scan_fields(state_dir, scan_id, seal_manifest_digest=None)
     args = [
         "export-findings",
         "--scan-id",
@@ -603,10 +591,7 @@ def test_export_validation_checks_binding_without_writing_or_pinning_legacy_arti
         "scan": {"scanId": scan_id, "scanDir": str(scan_dir)}
     }
     assert {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()} == artifacts
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute(
-            "SELECT seal_manifest_digest FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone() == (None,)
+    assert read_scan_fields(state_dir, scan_id, "seal_manifest_digest") == (None,)
     manifest_path = scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["scan"]["id"] = "unrelated-scan"
@@ -719,14 +704,14 @@ def test_deep_csv_export_adds_only_candidate_id_column(
         state_dir, scan_id, "thread-deep-export", environment={"CODEX_HOME": str(codex_home)}
     )
     mark_deep_coordinator_succeeded(state_dir, scan_id, scan_dir)
-    write_completed_contract(
+    documents = make_completed_contract(
         scan_dir,
         scan_id,
         target,
         coverage_mode="deep_repository",
     )
     findings_path = scan_dir / "findings.json"
-    findings_document = json.loads(findings_path.read_text())
+    findings_document = documents["findings"]
     template = findings_document["findings"][0]
     cases = (
         ("candidate", {"candidateId": "DSS-145", "reportId": "DSS-999"}, "DSS-145"),
@@ -743,7 +728,7 @@ def test_deep_csv_export_adds_only_candidate_id_column(
         }
         for name, extensions, _ in cases
     ]
-    findings_path.write_text(json.dumps(findings_document))
+    write_contract(scan_dir, documents)
 
     completed = scan_command(state_dir, "complete-scan", scan_id)["scan"]
     closed_occurrence = completed["findings"][0]["occurrenceId"]
@@ -804,14 +789,12 @@ def test_deep_csv_export_adds_only_candidate_id_column(
 @pytest.mark.cross_platform
 def test_csv_export_escapes_newline_and_full_width_formula_prefixes(tmp_path: Path) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-    findings_path = scan_dir / "findings.json"
-    findings_document = json.loads(findings_path.read_text())
-    finding = findings_document["findings"][0]
+    documents = make_completed_contract(scan_dir, scan_id, target)
+    finding = documents["findings"]["findings"][0]
     finding["title"] = "\n=1+1"
     finding["summary"] = "＝1+1"
     finding["remediation"] = " \t＋1+1"
-    findings_path.write_text(json.dumps(findings_document))
+    write_contract(scan_dir, documents)
 
     scan_command(state_dir, "complete-scan", scan_id)
     exported = scan_command(state_dir, "export-findings", scan_id, "--format", "csv")["export"]
@@ -825,9 +808,8 @@ def test_csv_export_escapes_newline_and_full_width_formula_prefixes(tmp_path: Pa
 
 def test_completed_findings_are_returned_in_bounded_pages(tmp_path: Path) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
-    findings_path = scan_dir / "findings.json"
-    document = json.loads(findings_path.read_text())
+    documents = make_completed_contract(scan_dir, scan_id, target)
+    document = documents["findings"]
     template = document["findings"][0]
     document["findings"] = [
         {
@@ -837,7 +819,7 @@ def test_completed_findings_are_returned_in_bounded_pages(tmp_path: Path) -> Non
         }
         for index in range(75)
     ]
-    findings_path.write_text(json.dumps(document))
+    write_contract(scan_dir, documents)
     completed = scan_command(state_dir, "complete-scan", scan_id)["scan"]
     assert completed["findingCount"] == 75
     assert completed["findingsTruncated"] is True
@@ -885,7 +867,7 @@ def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -
     write_completed_contract(scan_dir, scan_id, target)
     completed = scan_command(state_dir, "complete-scan", scan_id)["scan"]
     occurrence_id = completed["findings"][0]["occurrenceId"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         details = json.loads(
             connection.execute(
                 "SELECT details_json FROM finding_occurrences WHERE id = ?", (occurrence_id,)
@@ -930,7 +912,7 @@ def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -
     assert len(finding["locations"][0]["path"].encode()) <= 2_048
     assert len(finding["locations"][0]["role"].encode()) <= 128
     assert len(finding["locations"][0]["absolutePath"].encode()) <= 4_096
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         connection.execute(
             "UPDATE finding_locations SET role = NULL WHERE occurrence_id = ?", (occurrence_id,)
         )
@@ -942,9 +924,8 @@ def test_embedded_and_paged_findings_normalize_scalar_attack_path_assessments(
     tmp_path: Path,
 ) -> None:
     state_dir, target, scan_id, scan_dir = empty_target_scan(tmp_path)
-    write_completed_contract(scan_dir, scan_id, target)
+    document = write_completed_contract(scan_dir, scan_id, target)["findings"]
     findings_path = scan_dir / "findings.json"
-    document = json.loads(findings_path.read_text())
     template = document["findings"][0]
     document["findings"] = [
         {
@@ -1021,7 +1002,7 @@ def test_embedded_and_paged_findings_normalize_scalar_attack_path_assessments(
     assert "impact" not in returned_findings[absent_finding["title"]]["attackPath"]
     assert "likelihood" not in returned_findings[absent_finding["title"]]["attackPath"]
 
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(state_dir) as connection:
         stored_findings = {
             title: json.loads(details_json)
             for title, details_json in connection.execute(
