@@ -9,6 +9,7 @@
 
 - split duplicate comparison on model input length errors ([#2862](https://github.com/openai/codex-security/pull/2862))
 - match PyPI packages and explain rejected assessments ([#2930](https://github.com/openai/codex-security/pull/2930))
+- show the pinned caller and guide hosted assessments ([#2932](https://github.com/openai/codex-security/pull/2932))
 
 </details>
 
