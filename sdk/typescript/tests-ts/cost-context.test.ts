@@ -12,10 +12,13 @@ test.each([
   ["gpt-6.1-sol", [2, 0.1, 2.5, 10], [4, 0.2, 5, 15]],
   ["gpt-6-astra", [10, 1, 12.5, 50], [20, 2, 25, 75]],
   ["gpt-6-luna", [0.1, 0.01, 0.125, 0.5], [0.2, 0.02, 0.25, 0.75]],
-  ["gpt-5.6", [4, 0.4, 5, 20], [8, 0.8, 10, 30]],
-  ["gpt-5.6-sol", [4, 0.4, 5, 20], [8, 0.8, 10, 30]],
+  ["gpt-5.6", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
+  ["gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
   ["gpt-5.6-terra", [2, 0.2, 2.5, 12], [4, 0.4, 5, 18]],
   ["gpt-5.6-luna", [0.2, 0.02, 0.25, 1.2], [0.4, 0.04, 0.5, 1.8]],
+  ["openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
+  ["us.openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
+  ["global.openai.gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
 ] as const)(
   "%s bounds each token category with verified rates",
   (model, short, long) => {
@@ -61,7 +64,7 @@ test("prices the exact Bedrock Daybreak Blue ID with AWS short and long context 
     pricing: {
       source:
         "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-56-sol.html",
-      asOf: "2026-11-05",
+      asOf: "2026-12-04",
       serviceTier: "standard",
       context: "short",
       usdPerMillionTokens: {
@@ -85,18 +88,20 @@ test.each([
   {
     model: "gpt-5.6-cyber",
     estimatedUsd: 18.6875,
-    asOf: "2026-10-06",
+    max: null,
     rates: { input: 12.5, cacheRead: 1.25, cacheWrite: 15.625, output: 75 },
+    longRates: undefined,
   },
   {
     model: "gpt-6-cyber",
     estimatedUsd: 27.9,
-    asOf: "2026-11-05",
+    max: 50.8,
     rates: { input: 20, cacheRead: 2, cacheWrite: 25, output: 100 },
+    longRates: { input: 40, cacheRead: 4, cacheWrite: 50, output: 150 },
   },
 ])(
-  "prices $model without inventing long-context rates",
-  ({ model, estimatedUsd, asOf, rates }) => {
+  "reports the published context bounds for $model",
+  ({ model, estimatedUsd, max, rates, longRates }) => {
     const cost = estimateScanCost(model, {
       input_tokens: 1_000_000,
       cached_input_tokens: 200_000,
@@ -106,16 +111,16 @@ test.each([
     expect(cost).toMatchObject({
       model,
       estimatedUsd,
-      estimatedUsdRange: { min: estimatedUsd, max: null, context: "unknown" },
+      estimatedUsdRange: { min: estimatedUsd, max, context: "unknown" },
       pricing: {
         source: "https://developers.openai.com/api/docs/pricing",
-        asOf,
+        asOf: "2026-12-04",
         serviceTier: "standard",
         context: "short",
         usdPerMillionTokens: rates,
       },
     });
-    expect(cost.pricing).not.toHaveProperty("longContextUsdPerMillionTokens");
+    expect(cost.pricing?.longContextUsdPerMillionTokens).toEqual(longRates);
   },
 );
 
@@ -134,7 +139,7 @@ test("prices the exact Bedrock Daybreak Red ID without inventing long-context ra
     pricing: {
       source:
         "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-cyber.html",
-      asOf: "2026-11-05",
+      asOf: "2026-12-04",
       serviceTier: "standard",
       context: "short",
       usdPerMillionTokens: {
@@ -230,14 +235,14 @@ test("reports a range for cache-heavy scans without changing the budget baseline
     cache_write_input_tokens: 11_700_000,
     output_tokens: 900_000,
   })!;
-  expect(cost.estimatedUsd).toBe(132.9);
+  expect(cost.estimatedUsd).toBe(170.625);
   expect(cost.estimatedUsdRange).toEqual({
-    min: 132.9,
-    max: 256.8,
+    min: 170.625,
+    max: 327.75,
     context: "unknown",
   });
   expect(formatScanCost(cost)).toBe(
-    "$132.90–$256.80 (standard, context unknown)",
+    "$170.625–$327.75 (standard, context unknown)",
   );
 });
 
@@ -258,10 +263,10 @@ test("widens the maximum for unreported cache writes without changing token coun
     cache_write_input_tokens_reported: false,
   })!;
   expect(missing.cacheWriteInputTokens).toBe(0);
-  expect(missing.estimatedUsdRange).toMatchObject({ min: 3.28, max: 8.16 });
-  expect(zero.estimatedUsdRange).toMatchObject({ min: 3.28, max: 6.56 });
+  expect(missing.estimatedUsdRange).toMatchObject({ min: 4.1, max: 10.2 });
+  expect(zero.estimatedUsdRange).toMatchObject({ min: 4.1, max: 8.2 });
   expect(partial.cacheWriteInputTokens).toBe(300_000);
-  expect(partial.estimatedUsdRange).toMatchObject({ min: 3.58, max: 8.16 });
+  expect(partial.estimatedUsdRange).toMatchObject({ min: 4.475, max: 10.2 });
   expect(formatScanCost(missing)).toContain("cache writes unknown");
 });
 
@@ -298,7 +303,7 @@ test("component totals preserve uncertainty and label legacy records without rep
     output_tokens: 0,
   })!;
   expect(formatScanCosts([cost, cost])).toBe(
-    "$8.00–$16.00 (standard, context unknown)",
+    "$10.00–$20.00 (standard, context unknown)",
   );
   const { estimatedUsdRange: _range, pricing: _pricing, ...legacy } = cost;
   legacy.estimatedUsd = 3;
@@ -306,12 +311,12 @@ test("component totals preserve uncertainty and label legacy records without rep
     "$3.00 (legacy estimate, context unknown)",
   );
   expect(formatScanCosts([legacy, cost])).toBe(
-    "$7.00 (legacy estimate, context unknown)",
+    "$8.00 (legacy estimate, context unknown)",
   );
   expect(
     formatScanCosts([
       cost,
-      { ...cost, estimatedUsdRange: { min: 4, max: null, context: "unknown" } },
+      { ...cost, estimatedUsdRange: { min: 5, max: null, context: "unknown" } },
     ]),
-  ).toContain("at least $8.00");
+  ).toContain("at least $10.00");
 });

@@ -186,17 +186,17 @@ describe("ScanResult", () => {
       },
     });
 
-    expect(result.cost?.estimatedUsd).toBe(0.00488);
+    expect(result.cost?.estimatedUsd).toBe(0.00625);
     const serialized = JSON.parse(JSON.stringify(result));
     expect(serialized.cost).toEqual(result.cost);
     expect(serialized.cost).toMatchObject({
-      estimatedUsdRange: { min: 0.00488, max: 0.01156, context: "unknown" },
+      estimatedUsdRange: { min: 0.00625, max: 0.014675, context: "unknown" },
       pricing: {
         longContextUsdPerMillionTokens: {
-          input: 8,
-          cacheRead: 0.8,
-          cacheWrite: 10,
-          output: 30,
+          input: 10,
+          cacheRead: 1,
+          cacheWrite: 12.5,
+          output: 45,
         },
       },
     });
