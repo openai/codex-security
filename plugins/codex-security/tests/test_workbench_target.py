@@ -968,65 +968,6 @@ def test_directory_snapshots_exclude_svn_metadata(tmp_path: Path, git: bool) -> 
     assert directory_content_digest(target) != original
 
 
-@pytest.mark.parametrize("git", [False, True])
-@pytest.mark.parametrize("expires", [False, True])
-def test_scope_file_count_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git: bool, expires: bool
-) -> None:
-    import workbench_db
-    import workbench_target
-
-    target = tmp_path / "target"
-    if git:
-        initialize_git_repository(target)
-    else:
-        target.mkdir()
-        (target / "README.md").write_text("fixture\n")
-    now = 0.0
-    monkeypatch.setattr(workbench_target, "time", SimpleNamespace(monotonic=lambda: now))
-    original_lstat = Path.lstat
-
-    def inspect(path: Path, *args: Any, **kwargs: Any):
-        nonlocal now
-        if expires and path == target / "README.md":
-            now = 16.0
-        return original_lstat(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "lstat", inspect)
-    assert workbench_db.scan_scope_file_count(target, ["."], None) == (None if expires else 1)
-    # Neither timeout nor success leaves a deadline on later checkout inspection.
-    assert workbench_target.directory_snapshot_regular_file_count(target) == 1
-    assert workbench_db.scan_scope_file_count(target, ["."], None) == 1
-
-
-def test_scope_file_count_limits_git_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import workbench_db
-    import workbench_target
-
-    target = tmp_path / "target"
-    initialize_git_repository(target)
-    now = 0.0
-    monkeypatch.setattr(workbench_target, "time", SimpleNamespace(monotonic=lambda: now))
-    original_run = subprocess.run
-    timeouts: list[float | None] = []
-
-    def run(command, **kwargs):
-        nonlocal now
-        timeout = kwargs["timeout"]
-        timeouts.append(timeout)
-        if len(timeouts) == 1:
-            now = 4.0
-        elif timeout is not None:
-            raise subprocess.TimeoutExpired(command, timeout)
-        return original_run(command, **kwargs)
-
-    monkeypatch.setattr(workbench_target.subprocess, "run", run)
-    assert workbench_db.scan_scope_file_count(target, ["."], None) is None
-    assert timeouts == [15.0, 11.0]
-    assert workbench_target.directory_snapshot_regular_file_count(target) == 1
-    assert all(timeout is None for timeout in timeouts[2:])
-
-
 @pytest.mark.parametrize("tracked", [False, True])
 @pytest.mark.parametrize("scope", [".", "nested[scope]"])
 def test_worktree_snapshots_exclude_svn_metadata(tmp_path: Path, tracked: bool, scope: str) -> None:

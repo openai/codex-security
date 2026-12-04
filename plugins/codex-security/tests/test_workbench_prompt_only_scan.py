@@ -132,57 +132,30 @@ def test_headless_standard_scan_starts_without_setup_opt_out(tmp_path: Path) -> 
     assert workspace["results"]["scanId"] == scan["scanId"]
 
 
-@pytest.mark.parametrize("target_changes", [False, True])
-def test_headless_standard_scan_count_timeout_keeps_revalidation(
-    tmp_path: Path, target_changes: bool
-) -> None:
+def test_headless_standard_scan_skips_scope_file_count(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
-    source = target / "fixture.py"
-    source.write_text("original\n")
-    namespace = runpy.run_path(str(SCRIPT), run_name="headless_count_timeout_test")
+    (target / "fixture.py").write_text("fixture\n")
+    namespace = runpy.run_path(str(SCRIPT), run_name="headless_count_test")
     start = namespace["_start_prompt_driven_scan"]
     globals_ = start.__globals__
-    identity = globals_["scan_target_identity"]
-    calls = 0
-
-    def inspect_identity(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        result = identity(*args, **kwargs)
-        if target_changes and calls == 1:
-            source.write_text("changed after initial fingerprint\n")
-        return result
-
     with (
         mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
         mock.patch.dict(
             globals_,
-            {
-                "directory_snapshot_regular_file_count": mock.Mock(
-                    side_effect=globals_["FileCountTimeout"]
-                ),
-                "scan_target_identity": inspect_identity,
-            },
+            {"scan_scope_file_count": mock.Mock(side_effect=AssertionError("unexpected count"))},
         ),
         closing(globals_["connect"]()) as connection,
     ):
         args = prompt_scan_arguments(target, tmp_path)
-        if target_changes:
-            with pytest.raises(SystemExit, match="target changed"):
-                start(connection, args, headless_standard=True)
-            assert connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 0
-            assert calls == 2
-        else:
-            created = start(connection, args, headless_standard=True)
-            joined = start(connection, args, headless_standard=True)
-            assert created["startDisposition"] == "created"
-            assert joined["startDisposition"] == "joined"
-            assert joined["scan"]["scanId"] == created["scan"]["scanId"]
-            assert created["scan"]["progress"]["coverage"]["filesTotal"] is None
-            assert [
-                row[0] for row in connection.execute("SELECT scope_file_count FROM scan_progress")
-            ] == [None]
-            assert calls == 4
+        created = start(connection, args, headless_standard=True)
+        joined = start(connection, args, headless_standard=True)
+        assert created["startDisposition"] == "created"
+        assert joined["startDisposition"] == "joined"
+        assert joined["scan"]["scanId"] == created["scan"]["scanId"]
+        assert joined["scan"]["progress"]["coverage"]["filesTotal"] is None
+        assert (
+            connection.execute("SELECT scope_file_count FROM scan_progress").fetchone()[0] is None
+        )
 
 
 def test_headless_standard_scan_joins_only_the_owning_thread(tmp_path: Path) -> None:

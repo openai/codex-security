@@ -127,7 +127,6 @@ from workbench_source_scopes import (
     safe_source_path,
 )
 from workbench_target import (
-    FileCountTimeout,
     checked_scan_target,
     clean_worktree_content_digest,
     copy_directory_excluding,
@@ -136,7 +135,6 @@ from workbench_target import (
     diff_snapshot_digest,
     directory_content_digest,
     directory_snapshot_regular_file_count,
-    file_count_budget,
     git_command,
     git_output,
     git_revision,
@@ -706,16 +704,10 @@ def scan_scope_file_count(
 ) -> int | None:
     if diff_target is not None:
         return diff_scope_file_count(target, diff_target)
-    try:
-        with file_count_budget(15):
-            return sum(
-                1
-                if (target / path).is_file()
-                else directory_snapshot_regular_file_count(target / path)
-                for path in paths
-            )
-    except FileCountTimeout:
-        return None
+    return sum(
+        1 if (target / path).is_file() else directory_snapshot_regular_file_count(target / path)
+        for path in paths
+    )
 
 
 def require_working_tree_unchanged(target: Path, diff_target: dict[str, str] | None) -> None:
@@ -916,7 +908,9 @@ def _start_prompt_driven_scan(
     target_summary = optional_text(args.target_summary, maximum=2400)
     if diff_target is not None and not target_summary:
         target_summary = diff_target_summary(diff_target)
-    scope_file_count = scan_scope_file_count(target, [scope], diff_target)
+    scope_file_count = (
+        None if headless_standard else scan_scope_file_count(target, [scope], diff_target)
+    )
     diff_identity = scan_diff_identity(diff_target)
     target_identity = scan_target_identity(target, diff_target)
     source_scopes = capture_source_scopes(

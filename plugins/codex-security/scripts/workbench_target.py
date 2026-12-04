@@ -14,7 +14,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unicodedata
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -32,33 +31,6 @@ from workbench_constants import GIT_REPOSITORY_ENVIRONMENT
 SOURCE_METADATA_DIRECTORIES = {".git", ".svn"}
 _WINDOWS = os.name == "nt"
 _SCOPED_GIT: ContextVar[Callable[[Path], str] | None] = ContextVar("workbench_git", default=None)
-_FILE_COUNT_DEADLINE: ContextVar[float | None] = ContextVar("file_count_deadline", default=None)
-
-
-class FileCountTimeout(Exception):
-    """The optional scope-file count exhausted its time budget."""
-
-
-def _file_count_remaining() -> float | None:
-    deadline = _FILE_COUNT_DEADLINE.get()
-    if deadline is None:
-        return None
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise FileCountTimeout
-    return remaining
-
-
-@contextmanager
-def file_count_budget(seconds: float) -> Iterator[None]:
-    token = _FILE_COUNT_DEADLINE.set(time.monotonic() + seconds)
-    try:
-        yield
-        _file_count_remaining()
-    except subprocess.TimeoutExpired as exc:
-        raise FileCountTimeout from exc
-    finally:
-        _FILE_COUNT_DEADLINE.reset(token)
 
 
 class UnreadableLocalFile(SystemExit):
@@ -476,7 +448,6 @@ def git_command(
             encoding="utf-8" if text else None,
             errors="surrogateescape" if text else None,
             input=input_data,
-            timeout=_file_count_remaining(),
             **output_options,
         )
     except FileNotFoundError:
@@ -1272,7 +1243,6 @@ def git_directory_snapshot_paths(
     junctions: dict[tuple[int, int], Path] = {}
     nested_worktrees: set[tuple[int, int]] = set()
     for entry in (entry for entry in listed.split(b"\0") if entry):
-        _file_count_remaining()
         relative = Path(os.fsdecode(entry[2:]))
         if not SOURCE_METADATA_DIRECTORIES.isdisjoint(relative.parts):
             continue
@@ -1345,10 +1315,8 @@ def git_directory_snapshot_paths(
             raise SystemExit("Could not inspect directories in the selected Git working tree.")
         pending = [target / os.fsdecode(path) for path in directories.stdout.split(b"\0") if path]
         while pending:
-            _file_count_remaining()
             children: list[Path] = []
             for path in pending:
-                _file_count_remaining()
                 if not SOURCE_METADATA_DIRECTORIES.isdisjoint(path.relative_to(target).parts):
                     continue
                 try:
@@ -1371,7 +1339,6 @@ def git_directory_snapshot_paths(
                         continue
             candidates: dict[bytes, Path] = {}
             for path in children:
-                _file_count_remaining()
                 if os.path.normcase(path.name) in SOURCE_METADATA_DIRECTORIES:
                     continue
                 try:
@@ -1403,7 +1370,6 @@ def git_directory_snapshot_paths(
             excluded = set(ignored.stdout.split(b"\0"))
             pending = [path for raw, path in candidates.items() if raw not in excluded]
     paths.extend(junctions.values())
-    _file_count_remaining()
     return sorted({str(path): path for path in paths}.values(), key=str)
 
 
@@ -1418,10 +1384,8 @@ def source_directory_snapshot_paths(
     for directory, directories, files in os.walk(
         target, topdown=True, followlinks=False, onerror=onerror
     ):
-        _file_count_remaining()
         parent = Path(directory)
         for name in directories[:]:
-            _file_count_remaining()
             path = parent / name
             if (
                 name in SOURCE_METADATA_DIRECTORIES and not include_git_metadata
@@ -1432,13 +1396,12 @@ def source_directory_snapshot_paths(
             # Name-surrogate reparse points include Windows directory junctions.
             if getattr(path.lstat(), "st_reparse_tag", 0) & 0x20000000:
                 directories.remove(name)
-        for name in files:
-            _file_count_remaining()
-            if (name not in SOURCE_METADATA_DIRECTORIES or include_git_metadata) and (
-                parent / name not in excluded
-            ):
-                paths.append(parent / name)
-    _file_count_remaining()
+        paths.extend(
+            parent / name
+            for name in files
+            if (name not in SOURCE_METADATA_DIRECTORIES or include_git_metadata)
+            and parent / name not in excluded
+        )
     return sorted(paths)
 
 
@@ -1504,7 +1467,6 @@ def directory_snapshot_regular_files(target: Path) -> Iterator[Path]:
     if paths is None:
         paths = source_directory_snapshot_paths(target)
     for path in paths:
-        _file_count_remaining()
         try:
             metadata = path.lstat()
         except OSError as exc:
