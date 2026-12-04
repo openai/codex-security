@@ -1,6 +1,5 @@
 import {
   chmod,
-  cp,
   mkdir,
   readFile,
   rm,
@@ -19,7 +18,7 @@ import {
   type CheckScanPublicationResult,
 } from "../src/publish.js";
 import { ContractValidationError } from "../src/errors.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { copyCompletedScanFixture } from "./plugin-root.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
@@ -642,9 +641,7 @@ describe("publish scan to custom", () => {
 describe("publish check", () => {
   test("escapes contract property controls at the CLI boundary without changing the SDK error", async () => {
     const scanDir = join(await publicationDirectory(), "scan");
-    await cp(join(PLUGIN_ROOT, "examples", "legacy-completed-scan"), scanDir, {
-      recursive: true,
-    });
+    await copyCompletedScanFixture(scanDir);
     if (process.platform !== "win32") await chmod(scanDir, 0o700);
     const file = join(scanDir, "findings.json");
     const finding = JSON.parse(await readFile(file, "utf8"));

@@ -3,58 +3,37 @@ import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import {
-  readFile,
-  writeFile,
-  mkdir,
-  utimes,
-  readdir,
-  rm,
-} from "node:fs/promises";
+import { readFile, writeFile, utimes, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import {
-  draftFixture,
-  fixture,
-  interruptDraftWrite,
-} from "./scan-draft-recovery-fixture.ts";
-
 import {
   type FixtureFinding,
   type RecoveredFinding,
   type DraftFixture,
   finding,
   recoveryPair,
-  savedWorker,
+  detailedReplay,
+  replayWithProvenance,
   recoverAndFinalize,
   dateDraftFiles,
 } from "./scan-identity-recovery-fixture.ts";
+import { fixture, interruptDraftWrite } from "./scan-draft-recovery-fixture.ts";
 
 const execFileAsync = promisify(execFile);
-
-async function createWorker(parent: DraftFixture, id = "reviewer") {
-  const root = path.join(parent.root, id);
-  await mkdir(root);
-  return draftFixture(root, "worker");
-}
 
 async function recoveryWriters(
   t: Parameters<typeof fixture>[0],
   layout: Parameters<typeof fixture>[1],
 ) {
-  const { normal, recovered, recover } = await recoveryPair(
+  const { normal, recovered, addWorkerPair, recover } = await recoveryPair(
     t,
     layout === "worker" ? "deep" : layout,
   );
-  const normalWriter =
-    layout === "worker" ? await createWorker(normal) : normal;
-  const recoveredWriter =
-    layout === "worker" ? await createWorker(recovered) : recovered;
-  const workers =
-    layout === "worker" ? [savedWorker(recoveredWriter.root)] : [];
-  return { normal, normalWriter, recoveredWriter, workers, recover };
+  const [normalWriter, recoveredWriter] =
+    layout === "worker" ? await addWorkerPair() : [normal, recovered];
+  return { normal, normalWriter, recoveredWriter, recover };
 }
 
 function withWorkerId(rows: FixtureFinding[], workerId: string) {
@@ -79,6 +58,32 @@ async function saveCheckpointAt(
     time,
     time,
   );
+}
+
+async function writeOrderedCheckpoints(
+  worker: DraftFixture,
+  recoveryWorker: DraftFixture,
+  initial: FixtureFinding,
+  revised: FixtureFinding,
+  order: "earlier-first" | "later-first",
+) {
+  const oldDraft = worker.findingsDraft([initial]);
+  let newDraft,
+    suffix = 0;
+  do {
+    newDraft = {
+      ...worker.draft(),
+      findings: [revised],
+      threatModel: { summary: `Synthetic checkpoint ${suffix++}.` },
+    };
+  } while (
+    checkpointName(oldDraft) < checkpointName(newDraft) !==
+    (order === "earlier-first")
+  );
+  for (const [index, draft] of [oldDraft, newDraft].entries()) {
+    await worker.write(draft);
+    await saveCheckpointAt(recoveryWorker, draft, 100 + index * 100);
+  }
 }
 
 const variants = {
@@ -126,11 +131,8 @@ for (const variant of [
 ] as const) {
   for (const reversed of [false, true]) {
     test(`worker ${variant} identity survives recovery (reversed=${reversed})`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
-      const [worker, interrupted] = await Promise.all([
-        createWorker(normal, "worker"),
-        createWorker(recovered, "worker"),
-      ]);
+      const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+      const [worker, interrupted] = await addWorkerPair("worker", "succeeded");
       const locations = [
         { path: "src/first.py", startLine: 1 },
         { path: "src/second.py", startLine: 2 },
@@ -160,12 +162,7 @@ for (const variant of [
       await interrupted.checkpoint(interrupted.findingsDraft([rows[1]]));
       const saved = await readJson(worker.root, "result.json");
       await normal.writeFindings(withWorkerId(saved.findings, "worker"));
-      const result = await recover({
-        workers: [savedWorker(interrupted.root, "worker", "succeeded")],
-        details: true,
-        replay: true,
-        provenanceDetails: true,
-      });
+      const result = await recover(replayWithProvenance);
       const expectedCount = variant === "additional locations" ? 1 : 2;
       assert.equal(result.normal.length, expectedCount);
       assert.equal(result.recovered.length, expectedCount);
@@ -238,11 +235,8 @@ for (const observations of [
   [0, 2],
 ]) {
   test(`worker checkpoints preserve reordered JSON identities ${observations.join("/")}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    const [worker, interrupted] = await Promise.all([
-      createWorker(normal, "worker"),
-      createWorker(recovered, "worker"),
-    ]);
+    const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+    const [worker, interrupted] = await addWorkerPair("worker");
     const findings = observations.map((value) =>
       finding("Synthetic review", {
         extensions: { observations: [{ value }] },
@@ -276,11 +270,7 @@ for (const observations of [
     }
     const saved = await readJson(worker.root, "result.json");
     await normal.writeFindings(withWorkerId(saved.findings, "worker"));
-    const result = await recover({
-      workers: [savedWorker(interrupted.root, "worker")],
-      details: true,
-      replay: true,
-    });
+    const result = await recover(detailedReplay);
     const identitiesByEvidence = (rows: RecoveredFinding[]) =>
       new Map(
         rows.map((row) => [
@@ -352,7 +342,7 @@ for (const [label, metadata, count] of [
       await recovered.checkpoint(recovered.findingsDraft([row]));
       if (index === 0) await dateDraftFiles(recovered.root, 100);
     }
-    const result = await recover({ details: true, replay: true });
+    const result = await recover(detailedReplay);
     const byLocation = (rows: RecoveredFinding[]) =>
       new Map(rows.map((row) => [row.locations[0]!.path, row]));
     assert.equal(result.normal.length, count);
@@ -379,7 +369,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
     );
     await normal.writeFindings(findings);
     await recovered.checkpoint(recovered.findingsDraft(findings));
-    const result = await recover({ details: true, replay: true });
+    const result = await recover(detailedReplay);
     assert.deepEqual(
       result.normal.map((row) => row.title).sort(),
       Object.keys(candidates).sort(),
@@ -426,7 +416,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
           contents,
         );
       }
-      const result = await recover({ details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 2);
       assert.equal(result.recovered.length, 2);
       const byId = (left: RecoveredFinding, right: RecoveredFinding) =>
@@ -475,11 +465,8 @@ const terminalDraftCases: Array<{
 ];
 for (const { variant, expectedCount, observation } of terminalDraftCases) {
   test(`worker: a newer terminal draft reconciles ${variant} observations`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    const [worker, interrupted] = await Promise.all([
-      createWorker(normal, "worker"),
-      createWorker(recovered, "worker"),
-    ]);
+    const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+    const [worker, interrupted] = await addWorkerPair("worker");
     const plain = finding(
       "Synthetic review",
       observation
@@ -542,11 +529,7 @@ for (const { variant, expectedCount, observation } of terminalDraftCases) {
           ),
       ),
     );
-    const finalized = await recover({
-      workers: [savedWorker(interrupted.root, "worker")],
-      details: true,
-      replay: true,
-    });
+    const finalized = await recover(detailedReplay);
     assert.equal(finalized.normal.length, expectedCount);
     assert.equal(finalized.recovered.length, expectedCount);
     const byId = (left: RecoveredFinding, right: RecoveredFinding) =>
@@ -658,11 +641,11 @@ for (const variant of [
   "rejected sibling",
 ]) {
   test(`deep: worker-local candidates match combined publication (${variant})`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    const workers = [];
+    const { normal, addWorker, recover } = await recoveryPair(t, "deep");
+
     const findings = [];
     for (const [index, id] of ["reviewer-a", "reviewer-b"].entries()) {
-      const worker = await createWorker(recovered, id);
+      const worker = await addWorker(id);
       const value = finding(
         variant === "same title" || index === 0
           ? "First review"
@@ -700,10 +683,9 @@ for (const variant of [
       } else {
         findings.push(...withWorkerId(result.findings, id));
       }
-      workers.push(savedWorker(worker.root, id));
     }
     await normal.writeFindings(findings);
-    const result = await recover({ workers });
+    const result = await recover();
     assert.equal(result.normal.length, variant === "rejected sibling" ? 1 : 2);
     assert.deepEqual(result.recovered, result.normal);
     assert.deepEqual(result.warnings, []);
@@ -723,9 +705,8 @@ for (const [kind, metadata, identifier] of [
   ),
 ]) {
   test(`deep: ${kind} via ${metadata}/${identifier ?? "plain"} matches published worker identities`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    const publishedWorker = await createWorker(normal);
-    const interruptedWorker = await createWorker(recovered);
+    const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+    const [publishedWorker, interruptedWorker] = await addWorkerPair();
     const first = finding("First review", {
       ...(kind === "candidate enrichment"
         ? {}
@@ -760,9 +741,7 @@ for (const [kind, metadata, identifier] of [
     );
     const result = await readJson(publishedWorker.root, "result.json");
     await normal.writeFindings(withWorkerId(result.findings, "reviewer"));
-    const comparison = await recover({
-      workers: [savedWorker(interruptedWorker.root)],
-    });
+    const comparison = await recover();
     assert.equal(
       comparison.normal.length,
       kind === "candidate aliases" ? 2 : 1,
@@ -807,9 +786,8 @@ for (const variant of [
 ] as const) {
   for (const reversed of [false, true]) {
     test(`deep: explicit worker identity survives ${variant} revision (reverse=${reversed})`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
-      const nw = await createWorker(normal);
-      const rw = await createWorker(recovered);
+      const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+      const [nw, rw] = await addWorkerPair();
       const first = finding("First review", {
         identity: { anchor: "authored-review" },
       });
@@ -840,7 +818,7 @@ for (const variant of [
       await rw.checkpoint(rw.findingsDraft(ordered(second)));
       const result = await readJson(nw.root, "result.json");
       await normal.writeFindings(withWorkerId(result.findings, "reviewer"));
-      const comparison = await recover({ workers: [savedWorker(rw.root)] });
+      const comparison = await recover();
       assert.equal(comparison.normal.length, withSibling ? 2 : 1);
       assert.deepEqual(comparison.recovered, comparison.normal);
       assert.deepEqual(comparison.warnings, []);
@@ -878,7 +856,7 @@ for (const layout of ["standard", "diff", "worker"] as const) {
     "retained sibling",
   ]) {
     test(`${layout}: checkpoint reconciliation preserves ${variant}`, async (t) => {
-      const { normal, normalWriter, recoveredWriter, workers, recover } =
+      const { normal, normalWriter, recoveredWriter, recover } =
         await recoveryWriters(t, layout);
       const first = finding("First review", {
         provenance: { source: "local_plugin", candidateId: "candidate-1" },
@@ -909,7 +887,6 @@ for (const layout of ["standard", "diff", "worker"] as const) {
         await normal.writeFindings(withWorkerId(saved.findings, "reviewer"));
       }
       const result = await recover({
-        workers,
         details: variant === "metadata enrichment",
       });
       const count = ["metadata enrichment", "authored identity"].includes(
@@ -1036,9 +1013,8 @@ for (const layout of ["standard", "diff", "deep"] as const) {
 }
 for (const field of ["reportId", "ledgerRowId"]) {
   test(`deep: worker blank ${field} enrichment retains publication identity`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    const normalWorker = await createWorker(normal);
-    const recoveredWorker = await createWorker(recovered);
+    const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+    const [normalWorker, recoveredWorker] = await addWorkerPair();
     const first = finding("Synthetic worker review", {
       provenance: { source: "local_plugin", candidateId: "candidate-1" },
       extensions: { [field]: " \t " },
@@ -1050,9 +1026,7 @@ for (const field of ["reportId", "ledgerRowId"]) {
     }
     const saved = await readJson(normalWorker.root, "result.json");
     await normal.writeFindings(withWorkerId(saved.findings, "reviewer"));
-    const result = await recover({
-      workers: [savedWorker(recoveredWorker.root)],
-    });
+    const result = await recover();
     assert.equal(result.normal.length, 1);
     assert.equal(result.recovered.length, 1);
     assert.deepEqual(result.warnings, []);
@@ -1138,9 +1112,8 @@ for (const layout of ["standard", "diff", "deep"] as const) {
 }
 
 test("deep: refined candidate retains independent cross-location report", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const normalWorker = await createWorker(normal);
-  const recoveredWorker = await createWorker(recovered);
+  const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+  const [normalWorker, recoveredWorker] = await addWorkerPair();
   const first = finding("First review", {
     severity: { level: "high" },
     provenance: { source: "local_plugin", candidateId: "candidate-1" },
@@ -1161,10 +1134,7 @@ test("deep: refined candidate retains independent cross-location report", async 
   }
   const saved = await readJson(normalWorker.root, "result.json");
   await normal.writeFindings(withWorkerId(saved.findings, "reviewer"));
-  const result = await recover({
-    workers: [savedWorker(recoveredWorker.root)],
-    details: true,
-  });
+  const result = await recover({ details: true });
 
   assert.ok(result.recovered.some((row) => row.title === "Second review"));
   assert.equal(result.normal.length, 3);
@@ -1279,11 +1249,10 @@ for (const layout of ["standard", "diff", "deep"] as const) {
 }
 for (const authored of [false, true]) {
   test(`deep: ownership enrichment cannot bridge bound workers authored=${authored}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    const workers = [],
-      findings = [];
+    const { normal, addWorker, recover } = await recoveryPair(t, "deep");
+    const findings = [];
     for (const id of ["worker-a", "worker-b"]) {
-      const worker = await createWorker(recovered, id);
+      const worker = await addWorker(id);
       const value = finding("Synthetic bound owner review", {
         provenance: { source: "local_plugin", candidateId: "candidate-1" },
         ...(authored ? { identity: { anchor: "authored-review" } } : {}),
@@ -1298,23 +1267,24 @@ for (const authored of [false, true]) {
         ...value,
         provenance: { ...value.provenance, workerId: id },
       });
-      workers.push(savedWorker(worker.root, id));
     }
     await normal.writeFindings(findings);
-    const result = await recover({ workers });
+    const result = await recover();
 
     assert.equal(result.normal.length, 2);
     assert.deepEqual(result.recovered, result.normal);
   });
 }
 
-for (const order of ["earlier-first", "later-first"]) {
+for (const order of ["earlier-first", "later-first"] as const) {
   for (const metadata of ["extensions", "provenance"] as const) {
     for (const initialLevel of ["low", "high"]) {
       test(`worker revised raw checkpoint retains ${metadata} enrichment (${order}, ${initialLevel} to low)`, async (t) => {
-        const { normal, recovered, recover } = await recoveryPair(t, "deep");
-        const worker = await createWorker(normal);
-        const recoveryWorker = await createWorker(recovered);
+        const { normal, addWorkerPair, recover } = await recoveryPair(
+          t,
+          "deep",
+        );
+        const [worker, recoveryWorker] = await addWorkerPair();
         const initial = {
           ...finding("Synthetic review"),
           summary: "Initial assessment.",
@@ -1326,33 +1296,20 @@ for (const order of ["earlier-first", "later-first"]) {
           severity: { level: "low" },
           [metadata]: { ...initial[metadata], candidateId: "candidate-1" },
         };
-        const oldDraft = worker.findingsDraft([initial]);
-        let newDraft,
-          suffix = 0;
-        do {
-          newDraft = {
-            ...worker.draft(),
-            findings: [revised],
-            threatModel: { summary: `Synthetic checkpoint ${suffix++}.` },
-          };
-        } while (
-          checkpointName(oldDraft) < checkpointName(newDraft) !==
-          (order === "earlier-first")
+        await writeOrderedCheckpoints(
+          worker,
+          recoveryWorker,
+          initial,
+          revised,
+          order,
         );
-        for (const [index, draft] of [oldDraft, newDraft].entries()) {
-          await worker.write(draft);
-          await saveCheckpointAt(recoveryWorker, draft, 100 + index * 100);
-        }
         const saved = await readJson(worker.root, "result.json");
         assert.equal(saved.findings.length, 1);
         assert.equal(saved.findings[0].summary, revised.summary);
         assert.equal(saved.findings[0].severity.level, "low");
         assert.equal(saved.findings[0][metadata].candidateId, "candidate-1");
         await normal.writeFindings(withWorkerId(saved.findings, "reviewer"));
-        const result = await recover({
-          workers: [savedWorker(recoveryWorker.root)],
-          details: true,
-        });
+        const result = await recover({ details: true });
         assert.deepEqual(result.warnings, []);
         assert.equal(result.recovered.length, 1);
         assert.deepEqual(result.recovered, result.normal);
@@ -1418,11 +1375,10 @@ for (const layout of ["standard", "diff", "deep"] as const) {
 
 for (const sameTitle of [false, true]) {
   test(`bound owner overrides shared metadata sameTitle=${sameTitle}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    const workers = [],
-      findings = [];
+    const { normal, addWorker, recover } = await recoveryPair(t, "deep");
+    const findings = [];
     for (const [index, id] of ["worker-a", "worker-b"].entries()) {
-      const worker = await createWorker(recovered, id);
+      const worker = await addWorker(id);
       const value = finding(
         sameTitle
           ? "Synthetic shared review"
@@ -1438,10 +1394,9 @@ for (const sameTitle of [false, true]) {
       await worker.writeFindings([value]);
       const saved = await readJson(worker.root, "result.json");
       findings.push(...saved.findings);
-      workers.push(savedWorker(worker.root, id));
     }
     await normal.writeFindings(findings);
-    const result = await recover({ workers });
+    const result = await recover();
     assert.equal(result.normal.length, 2);
     assert.deepEqual(result.recovered, result.normal);
     assert.deepEqual(result.warnings, []);
@@ -1449,9 +1404,8 @@ for (const sameTitle of [false, true]) {
 }
 for (const authored of [false, true]) {
   test(`bound owner keeps same worker metadata revision authored=${authored}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    const worker = await createWorker(recovered, "worker-a");
-    const normalWorker = await createWorker(normal, "worker-a");
+    const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+    const [normalWorker, worker] = await addWorkerPair("worker-a");
     for (const alias of ["discovery", "refined"]) {
       const value = finding("Synthetic shared review", {
         provenance: {
@@ -1466,9 +1420,7 @@ for (const authored of [false, true]) {
     }
     const saved = await readJson(normalWorker.root, "result.json");
     await normal.writeFindings(saved.findings);
-    const result = await recover({
-      workers: [savedWorker(worker.root, "worker-a")],
-    });
+    const result = await recover();
     assert.equal(result.normal.length, 1);
     assert.deepEqual(result.recovered, result.normal);
     assert.deepEqual(result.warnings, []);
@@ -1478,9 +1430,8 @@ for (const authored of [false, true]) {
 for (const metadata of ["provenance", "extensions"] as const) {
   for (const shape of ["shared siblings", "reportId", "ledgerRowId"]) {
     test(`raw group authority preserves ${shape} with ${metadata} candidates`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
-      const writer = await createWorker(normal);
-      const interrupted = await createWorker(recovered);
+      const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+      const [writer, interrupted] = await addWorkerPair();
       const first = finding("First review");
       first[metadata] = { ...first[metadata], candidateId: "candidate-1" };
       if (shape === "shared siblings")
@@ -1512,11 +1463,7 @@ for (const metadata of ["provenance", "extensions"] as const) {
       const saved = await readJson(writer.root, "result.json");
       assert.equal(saved.findings.length, initial.length);
       await normal.writeFindings(withWorkerId(saved.findings, "reviewer"));
-      const result = await recover({
-        workers: [savedWorker(interrupted.root)],
-        details: true,
-        replay: true,
-      });
+      const result = await recover(detailedReplay);
       const ordered = (rows: RecoveredFinding[]) =>
         [...rows].sort((a, b) => a.findingId.localeCompare(b.findingId));
       assert.equal(result.normal.length, initial.length);
@@ -1544,7 +1491,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
       const update = normal.findingsDraft([revised]);
       await normal.write(update);
       await saveCheckpointAt(recovered, update, 200);
-      const result = await recover({ details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 1);
       assert.deepEqual(result.recovered, result.normal);
       assert.deepEqual(result.warnings, []);
@@ -1578,7 +1525,7 @@ for (const layout of ["standard", "diff"] as const) {
         before.findings.map((row: FixtureFinding) => row.identity),
       );
       await saveCheckpointAt(recovered, update, 200);
-      const result = await recover({ details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 2);
       assert.deepEqual(result.recovered, result.normal);
       assert.deepEqual(result.warnings, []);
@@ -1598,8 +1545,8 @@ const revisionFinding = (level: string, summary: string) =>
   });
 for (const source of ["selected checkpoint", "published result"]) {
   test(`finding precedence retains ${source} at tied timestamps`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    const worker = await createWorker(recovered);
+    const { normal, addWorker, recover } = await recoveryPair(t, "deep");
+    const worker = await addWorker();
     const initial = worker.findingsDraft(
       [revisionFinding("low", "Initial evidence.")],
       { complete: true },
@@ -1626,11 +1573,7 @@ for (const source of ["selected checkpoint", "published result"]) {
       await rm(path.join(worker.root, "checkpoint-head.json"));
     }
     await dateDraftFiles(worker.root, 100);
-    const result = await recover({
-      workers: [savedWorker(worker.root)],
-      details: true,
-      replay: true,
-    });
+    const result = await recover(detailedReplay);
     assert.equal(result.normal[0].severity.level, "high");
     assert.deepEqual(result.recovered, result.normal);
     assert.deepEqual(result.warnings, []);
@@ -1638,20 +1581,12 @@ for (const source of ["selected checkpoint", "published result"]) {
 }
 for (const layout of ["standard", "diff", "worker"] as const) {
   test(`${layout}: finding precedence retains terminal evidence over later progress`, async (t) => {
-    const parentLayout = layout === "worker" ? "deep" : layout;
-    const { normal, recovered, recover } = await recoveryPair(t, parentLayout);
-    const normalRoot =
-      layout === "worker" ? path.join(normal.root, "reviewer") : normal.root;
-    const recoveredRoot =
-      layout === "worker"
-        ? path.join(recovered.root, "reviewer")
-        : recovered.root;
-    if (layout === "worker")
-      for (const root of [normalRoot, recoveredRoot]) await mkdir(root);
-    const writer =
-      layout === "worker" ? draftFixture(normalRoot, "worker") : normal;
-    const interrupted =
-      layout === "worker" ? draftFixture(recoveredRoot, "worker") : recovered;
+    const {
+      normal,
+      normalWriter: writer,
+      recoveredWriter: interrupted,
+      recover,
+    } = await recoveryWriters(t, layout);
     const terminal = writer.findingsDraft(
       [revisionFinding("high", "Completed evidence.")],
       { complete: true },
@@ -1660,19 +1595,15 @@ for (const layout of ["standard", "diff", "worker"] as const) {
       revisionFinding("low", "Incomplete progress."),
     ]);
     for (const f of [writer, interrupted]) await f.write(terminal);
-    await dateDraftFiles(recoveredRoot, 100);
+    await dateDraftFiles(interrupted.root, 100);
     await writer.write(progress);
     await saveCheckpointAt(interrupted, progress, 200);
     if (layout === "worker") {
-      const saved = await readJson(normalRoot, "result.json");
+      const saved = await readJson(writer.root, "result.json");
       assert.equal(saved.findings[0].severity.level, "high");
       await normal.writeFindings(saved.findings, { complete: true });
     }
-    const result = await recover({
-      workers: layout === "worker" ? [savedWorker(recoveredRoot)] : [],
-      details: true,
-      replay: true,
-    });
+    const result = await recover(detailedReplay);
     assert.equal(result.normal[0].severity.level, "high");
     assert.deepEqual(result.recovered, result.normal);
     assert.deepEqual(result.warnings, []);
@@ -1680,8 +1611,11 @@ for (const layout of ["standard", "diff", "worker"] as const) {
   });
 }
 test("finding precedence compares parent and worker observation times", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const worker = await createWorker(recovered);
+  const { normal, recovered, addWorker, recover } = await recoveryPair(
+    t,
+    "deep",
+  );
+  const worker = await addWorker();
   await worker.writeFindings(
     [revisionFinding("low", "Earlier worker evidence.")],
     { complete: true },
@@ -1693,17 +1627,16 @@ test("finding precedence compares parent and worker observation times", async (t
   for (const f of [normal, recovered]) await f.write(latest);
   await dateDraftFiles(recovered.root, 200);
   await dateDraftFiles(worker.root, 100);
-  const result = await recover({
-    workers: [savedWorker(worker.root)],
-    details: true,
-    replay: true,
-  });
+  const result = await recover(detailedReplay);
   assert.deepEqual(result.recovered, result.normal);
   assert.deepEqual(result.warnings, []);
 });
 for (const revised of [false, true]) {
   test(`finding revision retains the published collision identity (revised=${revised})`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const { normal, recovered, addWorker, recover } = await recoveryPair(
+      t,
+      "deep",
+    );
     const findings = [1, 2].map((line) =>
       finding(`Synthetic report ${line}`, {
         identity: { anchor: "shared" },
@@ -1715,7 +1648,7 @@ for (const revised of [false, true]) {
         },
       }),
     );
-    const worker = await createWorker(recovered);
+    const worker = await addWorker();
     await worker.writeFindings(findings, { complete: true });
     for (const f of [normal, recovered])
       await f.writeFindings(findings, { complete: true });
@@ -1730,11 +1663,7 @@ for (const revised of [false, true]) {
       threatModel: { summary: "New context." },
     });
     if (revised) await normal.writeFindings(latest, { complete: true });
-    const result = await recover({
-      workers: [savedWorker(worker.root)],
-      details: true,
-      replay: true,
-    });
+    const result = await recover(detailedReplay);
     assert.equal(result.normal[1].identity.instance, "saved-2");
     assert.deepEqual(result.recovered, result.normal);
     assert.deepEqual(result.warnings, []);
@@ -1742,12 +1671,9 @@ for (const revised of [false, true]) {
 }
 
 test("finding precedence keeps a resumed worker revision despite newer archive timestamps", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const output = path.join(recovered.root, "reviewer"),
-    archive = path.join(output, "attempts", "attempt-1");
-  await mkdir(archive, { recursive: true });
-  const oldWorker = draftFixture(archive, "worker"),
-    currentWorker = draftFixture(output, "worker");
+  const { normal, addResumedWorker, recover } = await recoveryPair(t, "deep");
+  const { current: currentWorker, archived: oldWorker } =
+    await addResumedWorker();
   await oldWorker.writeFindings(
     [revisionFinding("high", "Archived assessment.")],
     { complete: true },
@@ -1758,24 +1684,20 @@ test("finding precedence keeps a resumed worker revision despite newer archive t
   );
   await currentWorker.write(latest);
   await normal.writeFindings(latest.findings, { complete: true });
-  await dateDraftFiles(output, 100);
-  await dateDraftFiles(archive, 200);
-  const result = await recover({
-    workers: [{ ...savedWorker(output), attempt: 2 }],
-    details: true,
-    replay: true,
-  });
+  await dateDraftFiles(currentWorker.root, 100);
+  await dateDraftFiles(oldWorker.root, 200);
+  const result = await recover(detailedReplay);
   assert.deepEqual(result.recovered, result.normal);
   assert.deepEqual(result.warnings, []);
 });
 
 test("finding precedence excludes archived attempts before comparing a parent revision", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const output = path.join(recovered.root, "reviewer"),
-    archive = path.join(output, "attempts", "attempt-1");
-  await mkdir(archive, { recursive: true });
-  const oldWorker = draftFixture(archive, "worker"),
-    currentWorker = draftFixture(output, "worker");
+  const { normal, recovered, addResumedWorker, recover } = await recoveryPair(
+    t,
+    "deep",
+  );
+  const { current: currentWorker, archived: oldWorker } =
+    await addResumedWorker();
   await oldWorker.writeFindings(
     [revisionFinding("low", "Archived assessment.")],
     { complete: true },
@@ -1790,27 +1712,17 @@ test("finding precedence excludes archived attempts before comparing a parent re
   );
   for (const f of [normal, recovered]) await f.write(latest);
   await dateDraftFiles(recovered.root, 150);
-  await dateDraftFiles(output, 100);
-  await dateDraftFiles(archive, 200);
-  const result = await recover({
-    workers: [{ ...savedWorker(output), attempt: 2 }],
-    details: true,
-    replay: true,
-  });
+  await dateDraftFiles(currentWorker.root, 100);
+  await dateDraftFiles(oldWorker.root, 200);
+  const result = await recover(detailedReplay);
   assert.deepEqual(result.recovered, result.normal);
   assert.deepEqual(result.warnings, []);
 });
 
 for (const reverse of [false, true]) {
   test(`worker raw checkpoint retains ambiguous candidate siblings (reverse=${reverse})`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "deep");
-    for (const f of [normal, recovered])
-      await mkdir(path.join(f.root, "reviewer"));
-    const writer = draftFixture(path.join(normal.root, "reviewer"), "worker"),
-      recoveryWriter = draftFixture(
-        path.join(recovered.root, "reviewer"),
-        "worker",
-      );
+    const { normal, addWorkerPair, recover } = await recoveryPair(t, "deep");
+    const [writer, recoveryWriter] = await addWorkerPair();
     const first = finding("First independent review", {
       provenance: { source: "local_plugin", candidateId: "shared-candidate" },
     });
@@ -1843,11 +1755,7 @@ for (const reverse of [false, true]) {
       files.map((name) => readFile(path.join(recoveryWriter.root, name))),
     );
     await normal.writeFindings(withWorkerId(published.findings, "reviewer"));
-    const result = await recover({
-      workers: [savedWorker(recoveryWriter.root)],
-      details: true,
-      replay: true,
-    });
+    const result = await recover(detailedReplay);
     assert.equal(result.normal.length, 3);
     assert.equal(result.recovered.length, 3);
     const byTitle = (rows: RecoveredFinding[]) =>
@@ -1885,7 +1793,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
         await normal.writeFindings(rows);
         const update = recovered.findingsDraft(rows);
         await saveCheckpointAt(recovered, update, 200);
-        const result = await recover({ details: true, replay: true });
+        const result = await recover(detailedReplay);
         assert.equal(result.normal.length, 2);
         assert.equal(result.recovered.length, 2);
         const ordered = (values: RecoveredFinding[]) =>
@@ -1909,7 +1817,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
         const update = recovered.findingsDraft(rows);
         await saveCheckpointAt(recovered, update, (index + 1) * 100);
       }
-      const result = await recover({ details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 2);
       assert.equal(result.recovered.length, 2);
       const ordered = (values: RecoveredFinding[]) =>
@@ -1929,12 +1837,11 @@ for (const [field, value] of Object.entries({
 })) {
   for (const reservedFirst of [false, true]) {
     test(`worker collision reserves semantic ${field} identity (reserved first=${reservedFirst})`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
-      const workers = [],
-        findings = [];
+      const { normal, addWorker, recover } = await recoveryPair(t, "deep");
+      const findings = [];
       for (const index of reservedFirst ? [2, 0, 1] : [0, 1, 2]) {
         const id = `worker-${index}`;
-        const worker = await createWorker(recovered, id);
+        const worker = await addWorker(id);
         const row = finding(`Review ${index}`, {
           identity: {
             anchor: "shared",
@@ -1949,10 +1856,9 @@ for (const [field, value] of Object.entries({
         });
         await worker.writeFindings([row]);
         findings.push(row);
-        workers.push(savedWorker(worker.root, id));
       }
       await normal.writeFindings(findings);
-      const result = await recover({ workers, details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 3);
       assert.equal(result.recovered.length, 3);
       const ordered = (rows: RecoveredFinding[]) =>
@@ -1984,7 +1890,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
         await normal.writeFindings(rows);
         const update = recovered.findingsDraft(rows);
         await saveCheckpointAt(recovered, update, 200);
-        const result = await recover({ details: true, replay: true });
+        const result = await recover(detailedReplay);
         assert.equal(result.normal.length, 2);
         assert.equal(result.recovered.length, 2);
         const ordered = (rows: RecoveredFinding[]) =>
@@ -2022,7 +1928,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
         await normal.writeFindings(rows);
         const update = recovered.findingsDraft(rows);
         await saveCheckpointAt(recovered, update, 200);
-        const result = await recover({ details: true, replay: true });
+        const result = await recover(detailedReplay);
         assert.equal(result.normal.length, 3);
         assert.equal(result.recovered.length, 3);
         const ordered = (rows: RecoveredFinding[]) =>
@@ -2045,7 +1951,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
       await normal.writeFindings([refined]);
       const update = recovered.findingsDraft([refined]);
       await saveCheckpointAt(recovered, update, 200);
-      const result = await recover({ details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 2);
       assert.equal(result.recovered.length, 2);
       const ordered = (rows: RecoveredFinding[]) =>
@@ -2058,8 +1964,8 @@ for (const layout of ["standard", "diff", "deep"] as const) {
 for (const field of ["description", "source", "version"]) {
   for (const candidate of [false, true]) {
     test(`worker identity ${field} annotation revision keeps one report (candidate=${candidate})`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
-      const worker = await createWorker(recovered);
+      const { normal, addWorker, recover } = await recoveryPair(t, "deep");
+      const worker = await addWorker();
       const first = finding("Synthetic review", {
         identity: {
           anchor: "authored",
@@ -2081,8 +1987,8 @@ for (const field of ["description", "source", "version"]) {
       await worker.writeFindings([revised]);
       const saved = await readJson(worker.root, "result.json");
       await normal.writeFindings(saved.findings);
-      const workers = [savedWorker(worker.root)];
-      const result = await recover({ workers, details: true, replay: true });
+
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 1);
       assert.equal(result.recovered.length, 1);
       assert.deepEqual(result.recovered, result.normal);
@@ -2094,8 +2000,8 @@ for (const field of ["description", "source", "version"]) {
 for (const metadata of ["extensions", "provenance"] as const) {
   for (const malformedFirst of [false, true]) {
     test(`discarded ${metadata} sibling cannot change a valid identity (malformed first=${malformedFirst})`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
-      const worker = await createWorker(recovered);
+      const { normal, addWorker, recover } = await recoveryPair(t, "deep");
+      const worker = await addWorker();
       const row = finding("Synthetic review");
       row[metadata] = { ...row[metadata], candidateId: "candidate-1" };
       row.provenance = { ...row.provenance, workerId: "reviewer" };
@@ -2111,8 +2017,8 @@ for (const metadata of ["extensions", "provenance"] as const) {
       saved.findings = malformedFirst ? [malformed, row] : [row, malformed];
       await writeFile(resultFile, JSON.stringify(saved));
       await utimes(resultFile, 200, 200);
-      const workers = [savedWorker(worker.root)];
-      const result = await recover({ workers, details: true, replay: true });
+
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 1);
       assert.equal(result.recovered.length, 1);
       assert.deepEqual(result.recovered, result.normal);
@@ -2123,11 +2029,13 @@ for (const metadata of ["extensions", "provenance"] as const) {
 
 for (const field of ["description", "source", "version"]) {
   for (const candidate of [false, true]) {
-    for (const order of ["earlier-first", "later-first"]) {
+    for (const order of ["earlier-first", "later-first"] as const) {
       test(`worker identity ${field} annotation revision survives checkpoint order (${order}, candidate=${candidate})`, async (t) => {
-        const { normal, recovered, recover } = await recoveryPair(t, "deep");
-        const worker = await createWorker(normal);
-        const recoveryWorker = await createWorker(recovered);
+        const { normal, addWorkerPair, recover } = await recoveryPair(
+          t,
+          "deep",
+        );
+        const [worker, recoveryWorker] = await addWorkerPair();
         const first = finding("Synthetic review", {
           identity: {
             anchor: "authored",
@@ -2146,29 +2054,19 @@ for (const field of ["description", "source", "version"]) {
           severity: { level: "high" },
           identity: { ...first.identity, [field]: "revised" },
         };
-        const oldDraft = worker.findingsDraft([first]);
-        let newDraft,
-          suffix = 0;
-        do {
-          newDraft = {
-            ...worker.draft(),
-            findings: [revised],
-            threatModel: { summary: `Synthetic checkpoint ${suffix++}.` },
-          };
-        } while (
-          checkpointName(oldDraft) < checkpointName(newDraft) !==
-          (order === "earlier-first")
+        await writeOrderedCheckpoints(
+          worker,
+          recoveryWorker,
+          first,
+          revised,
+          order,
         );
-        for (const [index, draft] of [oldDraft, newDraft].entries()) {
-          await worker.write(draft);
-          await saveCheckpointAt(recoveryWorker, draft, 100 + index * 100);
-        }
         const saved = await readJson(worker.root, "result.json");
         assert.equal(saved.findings.length, 1);
         assert.equal(saved.findings[0].identity[field], "revised");
         await normal.writeFindings(saved.findings);
-        const workers = [savedWorker(recoveryWorker.root)];
-        const result = await recover({ workers, details: true, replay: true });
+
+        const result = await recover(detailedReplay);
         assert.equal(result.normal.length, 1);
         assert.equal(result.recovered.length, 1);
         assert.deepEqual(result.recovered, result.normal);
@@ -2197,7 +2095,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
         recursive: true,
         force: true,
       });
-      const result = await recover({ details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 1);
       assert.deepEqual(result.recovered, result.normal);
       assert.equal(result.warnings.length, 1);
@@ -2208,8 +2106,11 @@ for (const layout of ["standard", "diff", "deep"] as const) {
 for (const sameLocation of [false, true]) {
   for (const level of ["low", "high"]) {
     test(`absorbed worker report keeps independent candidate sibling (same location=${sameLocation}, ${level})`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
-      const worker = await createWorker(recovered);
+      const { normal, recovered, addWorker, recover } = await recoveryPair(
+        t,
+        "deep",
+      );
+      const worker = await addWorker();
       const first = finding("First review", {
         summary: "Original first assessment.",
         severity: { level: "medium" },
@@ -2247,11 +2148,7 @@ for (const sameLocation of [false, true]) {
       const checkpoint = worker.findingsDraft([first, second]);
       await saveCheckpointAt(worker, checkpoint, 300);
       await normal.writeFindings([parent, second], { complete: true });
-      const result = await recover({
-        workers: [savedWorker(worker.root)],
-        details: true,
-        replay: true,
-      });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 2);
       assert.deepEqual(result.recovered, result.normal);
       assert.deepEqual(result.warnings, []);
@@ -2261,7 +2158,7 @@ for (const sameLocation of [false, true]) {
 for (const layout of ["standard", "diff", "deep", "worker"] as const) {
   for (const update of ["omitted", "partial"] as const) {
     test(`${layout}: accepted provenance arrays survive ${update} checkpoint details`, async (t) => {
-      const { normal, normalWriter, recoveredWriter, workers, recover } =
+      const { normal, normalWriter, recoveredWriter, recover } =
         await recoveryWriters(t, layout);
       const raw = finding("Synthetic finding", {
         identity: { anchor: "stable" },
@@ -2326,12 +2223,7 @@ for (const layout of ["standard", "diff", "deep", "worker"] as const) {
         const accepted = await readJson(normalWriter.root, "result.json");
         await normal.writeFindings(accepted.findings);
       }
-      const result = await recover({
-        workers,
-        details: true,
-        replay: true,
-        provenanceDetails: true,
-      });
+      const result = await recover(replayWithProvenance);
       assert.equal(result.normal.length, 1);
       assert.deepEqual(result.recovered, result.normal);
       assert.deepEqual(result.warnings, []);
@@ -2341,7 +2233,7 @@ for (const layout of ["standard", "diff", "deep", "worker"] as const) {
 for (const layout of ["standard", "diff", "deep", "worker"] as const) {
   for (const field of ["reportId", "ledgerRowId"] as const) {
     test(`${layout}: revised sibling keeps identity through ${field} enrichment`, async (t) => {
-      const { normal, normalWriter, recoveredWriter, workers, recover } =
+      const { normal, normalWriter, recoveredWriter, recover } =
         await recoveryWriters(t, layout);
       const first = finding(
         "First review",
@@ -2366,7 +2258,7 @@ for (const layout of ["standard", "diff", "deep", "worker"] as const) {
         const accepted = await readJson(normalWriter.root, "result.json");
         await normal.writeFindings(accepted.findings);
       }
-      const result = await recover({ workers, details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 2);
       const sorted = (rows: RecoveredFinding[]) =>
         [...rows].sort((a, b) => a.title.localeCompare(b.title));
@@ -2457,11 +2349,11 @@ for (const layout of ["standard", "diff", "worker"] as const) {
       const parent = layout === "worker" ? await fixture(t, "deep") : f;
       if (layout === "worker")
         await parent.writeFindings(saved!.findings, { complete: true });
-      const finalized = await recoverAndFinalize(parent, parent, {
-        details: true,
-        replay: true,
-        provenanceDetails: true,
-      });
+      const finalized = await recoverAndFinalize(
+        parent,
+        parent,
+        replayWithProvenance,
+      );
       assert.ok(containsAncestor(finalized.normal));
       assert.ok(containsAncestor(finalized.recovered));
       assert.deepEqual(finalized.warnings, []);
@@ -2511,10 +2403,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
         }
       }
     }
-    const finalized = await recoverAndFinalize(f, f, {
-      details: true,
-      replay: true,
-    });
+    const finalized = await recoverAndFinalize(f, f, detailedReplay);
     for (const rows of [finalized.normal, finalized.recovered]) {
       for (const previous of initial) {
         const retained = rows.filter(
@@ -2557,7 +2446,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
         } else {
           await recovered.checkpoint(recovered.findingsDraft(findings));
         }
-        const result = await recover({ details: true, replay: true });
+        const result = await recover(detailedReplay);
         assert.equal(result.normal.length, 2);
         assert.equal(result.recovered.length, 2);
         const contents = (rows: RecoveredFinding[]) =>
@@ -2594,7 +2483,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
 for (const layout of ["standard", "diff", "deep", "worker"] as const) {
   for (const candidate of [false, true]) {
     test(`${layout}: live revisions inherit the published identity from retained history (candidate=${candidate})`, async (t) => {
-      const { normal, normalWriter, recoveredWriter, workers, recover } =
+      const { normal, normalWriter, recoveredWriter, recover } =
         await recoveryWriters(t, layout);
       const original = finding("Synthetic historical revision", {
         identity: { anchor: "stable-report" },
@@ -2619,7 +2508,7 @@ for (const layout of ["standard", "diff", "deep", "worker"] as const) {
           const saved = await readJson(normalWriter.root, "result.json");
           await normal.writeFindings(saved.findings);
         }
-        const result = await recover({ workers, details: true, replay: true });
+        const result = await recover(detailedReplay);
         assert.equal(result.normal.length, 1);
         assert.deepEqual(result.normal[0]!.identity, original.identity);
         assert.equal(result.normal[0]!.summary, revised.summary);
@@ -2688,8 +2577,8 @@ for (const layout of ["standard", "diff", "deep", "worker"] as const) {
 for (const evidence of ["identical", "distinct", "reordered"] as const) {
   for (const includeResult of [false, true]) {
     test(`unchanged worker batch retains ${evidence} provenance (result=${includeResult})`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
-      const worker = await createWorker(recovered);
+      const { normal, addWorker, recover } = await recoveryPair(t, "deep");
+      const worker = await addWorker();
       const findings = ["first", "second"].map((id) =>
         finding("Synthetic saved review", {
           provenance: {
@@ -2710,12 +2599,7 @@ for (const evidence of ["identical", "distinct", "reordered"] as const) {
         complete: true,
       });
       if (!includeResult) await rm(path.join(worker.root, "result.json"));
-      const result = await recover({
-        workers: [savedWorker(worker.root)],
-        details: true,
-        replay: true,
-        provenanceDetails: true,
-      });
+      const result = await recover(replayWithProvenance);
       const ordered = (rows: RecoveredFinding[]) =>
         [...rows].sort((a, b) => a.findingId.localeCompare(b.findingId));
       assert.equal(result.normal.length, 2);
@@ -2737,7 +2621,7 @@ for (const layout of ["standard", "diff", "worker"] as const) {
       },
     })) {
       test(`${layout}: preserved identity metadata ${metadata} survives ${cut} interruption`, async (t) => {
-        const { normal, normalWriter, recoveredWriter, workers, recover } =
+        const { normal, normalWriter, recoveredWriter, recover } =
           await recoveryWriters(t, layout);
         const initial = finding("Synthetic preserved identity review", {
           identity:
@@ -2775,11 +2659,7 @@ for (const layout of ["standard", "diff", "worker"] as const) {
           preservedIdentity,
         );
         if (layout === "worker") await normal.writeFindings(saved.findings);
-        const result = await recover({
-          workers,
-          details: true,
-          replay: true,
-        });
+        const result = await recover(detailedReplay);
         assert.deepEqual(result.preservedIdentities, [
           [preservedIdentity],
           [preservedIdentity],
@@ -2830,7 +2710,7 @@ for (const layout of ["standard", "diff", "deep"] as const) {
       const result = await recover({ details: true });
       assert.deepEqual(result.recovered, result.normal);
       assert.deepEqual(result.warnings, []);
-      const replay = await recover({ details: true, replay: true });
+      const replay = await recover(detailedReplay);
       assert.deepEqual(replay.recovered, result.recovered);
     });
   }
@@ -2922,7 +2802,7 @@ for (const layout of ["standard", "diff", "deep"] as const)
         rows.find((row: FixtureFinding) => row.title === second.title).identity,
         second.identity,
       );
-      const result = await recover({ details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 4);
       assert.deepEqual(result.recovered, result.normal);
       assert.deepEqual(result.warnings, []);
@@ -2965,7 +2845,10 @@ for (const reversed of [false, true]) {
 
 for (const missing of [false, true]) {
   test(`standard: restored parent absorbs worker with missing identity=${missing}`, async (t) => {
-    const { normal, recovered, recover } = await recoveryPair(t, "standard");
+    const { normal, recovered, addWorker, recover } = await recoveryPair(
+      t,
+      "standard",
+    );
     const source = finding("Synthetic worker review", {
       provenance: { source: "local_plugin", candidateId: "worker-candidate" },
     });
@@ -2986,14 +2869,14 @@ for (const missing of [false, true]) {
       delete saved.findings[0].identity;
       await writeFile(file, JSON.stringify(saved));
     }
-    const worker = await createWorker(recovered);
+    const worker = await addWorker();
     await worker.writeFindings([source], { complete: true });
     for (const name of ["scan-manifest.json", "findings.json", "coverage.json"])
       await utimes(path.join(recovered.root, name), 2, 2);
     for (const name of await readdir(path.join(recovered.root, "checkpoints")))
       await utimes(path.join(recovered.root, "checkpoints", name), 1.5, 1.5);
     await utimes(path.join(worker.root, "result.json"), 1, 1);
-    const result = await recover({ workers: [savedWorker(worker.root)] });
+    const result = await recover();
     assert.equal(result.normal.length, 1);
     assert.deepEqual(result.recovered, result.normal);
     assert.deepEqual(result.warnings, []);

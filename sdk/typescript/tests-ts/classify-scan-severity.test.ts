@@ -1,3 +1,4 @@
+import { reseal } from "./support/sealed-scan.js";
 import { codexWithRun, jsonCodex } from "./support/codex.js";
 import { setFindingIdentity, sha256 } from "./support/finding-identity.js";
 import { spawnSync } from "node:child_process";
@@ -74,14 +75,7 @@ async function writeScanArtifacts(root: string, scanId?: string) {
     join(scanDirectory, "findings.json"),
     JSON.stringify(document),
   );
-  for (const artifact of manifest.scan.artifacts)
-    artifact.sha256 = sha256(
-      await readFile(join(scanDirectory, artifact.path)),
-    );
-  await writeFile(
-    join(scanDirectory, "scan-manifest.json"),
-    JSON.stringify(manifest),
-  );
+  await reseal(scanDirectory, manifest);
   const rubricPath = join(root, "policy.md");
   await writeFile(
     rubricPath,
@@ -602,15 +596,7 @@ test("changed rubric, context, or evidence invalidates matching checkpoints", as
   ) as FindingsDocument;
   document.findings[0]!.summary = "Additional evidence about the same finding.";
   await writeFile(findingPath, JSON.stringify(document));
-  const manifestPath = join(scanDirectory, "scan-manifest.json");
-  const manifest = JSON.parse(
-    await readFile(manifestPath, "utf8"),
-  ) as ScanManifest;
-  for (const artifact of manifest.scan.artifacts)
-    artifact.sha256 = sha256(
-      await readFile(join(scanDirectory, artifact.path)),
-    );
-  await writeFile(manifestPath, JSON.stringify(manifest));
+  await reseal(scanDirectory);
   await expect(preparePublication()).rejects.toThrow("does not match");
   calls.length = 0;
   await classify(withContext);

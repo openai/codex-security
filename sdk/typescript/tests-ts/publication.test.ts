@@ -10,12 +10,11 @@ import type {
   SeverityLevel,
 } from "../src/models.js";
 import { copyCompletedScanFixture } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { createContractTestFixtures } from "./support/contract-fixture.js";
 import { readJson, writeJson } from "./support/json.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const { temporaryDirectory, cleanup, copyExample } = createContractTestFixtures(
   "codex-security-publication-",
-  false,
 );
 function publicationOptions(scanDirectory: string) {
   return {
@@ -31,20 +30,30 @@ function publicationOptions(scanDirectory: string) {
 
 afterEach(cleanup);
 
-async function copyExample(): Promise<string> {
-  const root = await temporaryDirectory();
-  const scanDirectory = join(root, "scan");
-  await copyCompletedScanFixture(scanDirectory);
-  if (process.platform !== "win32") await chmod(scanDirectory, 0o700);
-  return scanDirectory;
-}
-
 async function issueDescription(scanDirectory: string) {
   const { issues } = await prepareScanPublication(
     scanDirectory,
     publicationOptions(scanDirectory),
   );
   return issues[0]!.description;
+}
+
+async function editableFinding() {
+  const scanDirectory = await copyExample();
+  const findingsPath = join(scanDirectory, "findings.json");
+  const findings = await readJson<FindingsDocument>(findingsPath);
+  return {
+    scanDirectory,
+    finding: findings.findings[0]!,
+    async prepareDescription() {
+      await writeJson(findingsPath, findings);
+      await reseal(scanDirectory);
+      const saved = await readFile(findingsPath, "utf8");
+      const description = await issueDescription(scanDirectory);
+      expect(await readFile(findingsPath, "utf8")).toBe(saved);
+      return description;
+    },
+  };
 }
 
 async function useRevisionTarget(scanDirectory: string) {
@@ -148,10 +157,7 @@ describe("scan publication preparation", () => {
   });
 
   test("keeps the reproduction and validation limits ahead of scan metadata", async () => {
-    const scanDirectory = await copyExample();
-    const findingsPath = join(scanDirectory, "findings.json");
-    const findings = await readJson<FindingsDocument>(findingsPath);
-    const finding = findings.findings[0]!;
+    const { finding, prepareDescription } = await editableFinding();
     const reproduction =
       "Import an archive containing ../escape.txt. The importer should reject it; source review shows it writing outside the selected directory. This was not run.";
     const unrun = "No runtime reproduction was run.";
@@ -167,10 +173,8 @@ describe("scan publication preparation", () => {
     };
     finding.attackPath = attackPath;
     finding.validation = validation;
-    await writeJson(findingsPath, findings);
-    await reseal(scanDirectory);
 
-    const description = await issueDescription(scanDirectory);
+    const description = await prepareDescription();
 
     const metadata = description.indexOf("**Scan ID:**");
     for (const text of [
@@ -256,10 +260,7 @@ describe("scan publication preparation", () => {
   });
 
   test("includes every canonical source snippet, location role, and root-cause code", async () => {
-    const scanDirectory = await copyExample();
-    const findingsPath = join(scanDirectory, "findings.json");
-    const findings = await readJson<FindingsDocument>(findingsPath);
-    const finding = findings.findings[0]!;
+    const { finding, prepareDescription } = await editableFinding();
     finding.locations.push({
       path: "src/archive.py",
       startLine: 12,
@@ -302,10 +303,8 @@ describe("scan publication preparation", () => {
       language: "python",
       code: "destination = output / entry.name",
     };
-    await writeJson(findingsPath, findings);
-    await reseal(scanDirectory);
 
-    const description = await issueDescription(scanDirectory);
+    const description = await prepareDescription();
 
     expect(description).toContain("**Root control:** `src/archive.py:12`");
     expect(description).toContain(
@@ -418,26 +417,19 @@ describe("scan publication preparation", () => {
   ] as const)(
     "preserves %s historical root details",
     async (_name, canonical, legacy, present, absent) => {
-      const scanDirectory = await copyExample();
-      const findingsPath = join(scanDirectory, "findings.json");
-      const findings = await readJson<FindingsDocument>(findingsPath);
-      findings.findings[0]!.rootCause = canonical;
-      findings.findings[0]!.root_cause = legacy;
-      await writeJson(findingsPath, findings);
-      await reseal(scanDirectory);
-      const saved = await readFile(findingsPath, "utf8");
-      const description = await issueDescription(scanDirectory);
+      const { finding, prepareDescription } = await editableFinding();
+      finding.rootCause = canonical;
+      finding.root_cause = legacy;
+
+      const description = await prepareDescription();
       for (const text of present) expect(description).toContain(text);
       for (const text of absent) expect(description).not.toContain(text);
-      expect(await readFile(findingsPath, "utf8")).toBe(saved);
     },
   );
 
   test("preserves historical evidence with missing or invalid optional metadata", async () => {
-    const scanDirectory = await copyExample();
-    const findingsPath = join(scanDirectory, "findings.json");
-    const findings = await readJson<FindingsDocument>(findingsPath);
-    const finding = findings.findings[0]!;
+    const { finding, prepareDescription, scanDirectory } =
+      await editableFinding();
     const canonical = {
       id: "shared",
       label: "Canonical source",
@@ -490,11 +482,9 @@ describe("scan publication preparation", () => {
         language: "python",
       },
     ];
-    await writeJson(findingsPath, findings);
     await useRevisionTarget(scanDirectory);
-    await reseal(scanDirectory);
-    const saved = await readFile(findingsPath, "utf8");
-    const description = await issueDescription(scanDirectory);
+
+    const description = await prepareDescription();
     for (const snippet of [
       "canonical_source()",
       "second_canonical_source()",
@@ -530,14 +520,10 @@ describe("scan publication preparation", () => {
     expect(description).toContain("src/range.py#L12)");
     expect(description).not.toContain("#L12-L8");
     expect(description).toContain("Legacy explanation.");
-    expect(await readFile(findingsPath, "utf8")).toBe(saved);
   });
 
   test("preserves embedded root-cause evidence across historical aliases", async () => {
-    const scanDirectory = await copyExample();
-    const findingsPath = join(scanDirectory, "findings.json");
-    const findings = await readJson<FindingsDocument>(findingsPath);
-    const finding = findings.findings[0]!;
+    const { finding, prepareDescription } = await editableFinding();
     const canonical = {
       id: "shared",
       label: "Canonical source",
@@ -572,11 +558,8 @@ describe("scan publication preparation", () => {
       ],
       code_evidence: [{ id: "legacy-alias", code: "embedded_legacy_alias()" }],
     };
-    await writeJson(findingsPath, findings);
-    await reseal(scanDirectory);
-    const saved = await readFile(findingsPath, "utf8");
 
-    const description = await issueDescription(scanDirectory);
+    const description = await prepareDescription();
 
     const snippets = [
       "canonical_source()",
@@ -596,14 +579,11 @@ describe("scan publication preparation", () => {
     expect(description.split("canonical_source()")).toHaveLength(3);
     expect(description.split("embedded_canonical()")).toHaveLength(2);
     expect(description.split("anonymous_first()")).toHaveLength(2);
-    expect(await readFile(findingsPath, "utf8")).toBe(saved);
   });
 
   test("links code and Markdown source lines at nested historical evidence coordinates", async () => {
-    const scanDirectory = await copyExample();
-    const findingsPath = join(scanDirectory, "findings.json");
-    const findings = await readJson<FindingsDocument>(findingsPath);
-    const finding = findings.findings[0]!;
+    const { finding, prepareDescription, scanDirectory } =
+      await editableFinding();
     finding.codeEvidence = [
       {
         id: "canonical-nested",
@@ -657,12 +637,9 @@ describe("scan publication preparation", () => {
         location: { path: "../outside.py", startLine: 10 },
       },
     ];
-    await writeJson(findingsPath, findings);
     await useRevisionTarget(scanDirectory);
-    await reseal(scanDirectory);
-    const saved = await readFile(findingsPath, "utf8");
 
-    const description = await issueDescription(scanDirectory);
+    const description = await prepareDescription();
 
     expect(description).toContain("docs/canonical-nested.md?plain=1#L20-L24)");
     expect(description).toContain("[``app/api/`id`/route.ts:7``]");
@@ -678,14 +655,10 @@ describe("scan publication preparation", () => {
     expect(description).not.toContain("[`src/path-only.py");
     expect(description).toContain("`../outside.py:10`");
     expect(description).not.toContain("/../outside.py#");
-    expect(await readFile(findingsPath, "utf8")).toBe(saved);
   });
 
   test("preserves embedded validation and attack-path evidence catalogs", async () => {
-    const scanDirectory = await copyExample();
-    const findingsPath = join(scanDirectory, "findings.json");
-    const findings = await readJson<FindingsDocument>(findingsPath);
-    const finding = findings.findings[0]!;
+    const { finding, prepareDescription } = await editableFinding();
     const embedded = (name: string) => ({
       codeEvidence: [{ code: `${name}_canonical()` }],
       code_evidence: [{ code: `${name}_legacy()` }],
@@ -698,11 +671,8 @@ describe("scan publication preparation", () => {
       data_flow: embedded("data_flow_snake"),
       reachability: embedded("reachability"),
     };
-    await writeJson(findingsPath, findings);
-    await reseal(scanDirectory);
-    const saved = await readFile(findingsPath, "utf8");
 
-    const description = await issueDescription(scanDirectory);
+    const description = await prepareDescription();
 
     let previous = -1;
     for (const section of [
@@ -720,14 +690,11 @@ describe("scan publication preparation", () => {
         previous = description.indexOf(snippet);
       }
     }
-    expect(await readFile(findingsPath, "utf8")).toBe(saved);
   });
 
   test("preserves string evidence locations as literal labels in both catalogs", async () => {
-    const scanDirectory = await copyExample();
-    const findingsPath = join(scanDirectory, "findings.json");
-    const findings = await readJson<FindingsDocument>(findingsPath);
-    const finding = findings.findings[0]!;
+    const { finding, prepareDescription, scanDirectory } =
+      await editableFinding();
     finding.codeEvidence = [
       {
         id: "canonical-string",
@@ -753,12 +720,9 @@ describe("scan publication preparation", () => {
         location: "src/with``ticks.py:12",
       },
     ];
-    await writeJson(findingsPath, findings);
     await useRevisionTarget(scanDirectory);
-    await reseal(scanDirectory);
-    const saved = await readFile(findingsPath, "utf8");
 
-    const description = await issueDescription(scanDirectory);
+    const description = await prepareDescription();
 
     expect(description).toContain("`src/string.py:12 additional context`");
     expect(description).toContain("`` `src/quoted.py:12` ``");
@@ -766,7 +730,6 @@ describe("scan publication preparation", () => {
     expect(description).not.toContain("src/shadow-");
     for (const path of ["src/string.py", "src/quoted.py", "src/with``ticks.py"])
       expect(description).not.toContain(`${path}#L`);
-    expect(await readFile(findingsPath, "utf8")).toBe(saved);
   });
 
   test("does not turn non-HTTPS repository remotes into source links", async () => {
@@ -812,11 +775,8 @@ describe("scan publication preparation", () => {
   });
 
   test("preserves evidence snippets for valid paths without safe source links", async () => {
-    const scanDirectory = await copyExample();
-    await useRevisionTarget(scanDirectory);
-
-    const findingsPath = join(scanDirectory, "findings.json");
-    const findings = await readJson<FindingsDocument>(findingsPath);
+    const { finding, prepareDescription, scanDirectory } =
+      await editableFinding();
     const paths = [
       "src/./outside.py",
       "src//outside.py",
@@ -824,7 +784,7 @@ describe("scan publication preparation", () => {
       "src/%2foutside.py",
       "src/%5coutside.py",
     ];
-    findings.findings[0]!.codeEvidence = paths.map((path, index) => ({
+    finding.codeEvidence = paths.map((path, index) => ({
       id: `unlinked-path-${index}`,
       label: `Unlinked path ${index}`,
       path,
@@ -834,16 +794,15 @@ describe("scan publication preparation", () => {
       explanation:
         "Preserve canonical evidence even without a safe source link.",
     }));
-    findings.findings[0]!.code_evidence = paths.map((path, index) => ({
+    finding.code_evidence = paths.map((path, index) => ({
       id: `legacy-path-${index}`,
       path,
       startLine: 41,
       code: `legacy_preserved_snippet_${index}()`,
     }));
-    await writeJson(findingsPath, findings);
-    await reseal(scanDirectory);
+    await useRevisionTarget(scanDirectory);
 
-    const description = await issueDescription(scanDirectory);
+    const description = await prepareDescription();
 
     expect(description).toContain(
       "https://github.com/example/repo/blob/0123456789abcdef0123456789abcdef01234567/src/extract.py#L41-L44",

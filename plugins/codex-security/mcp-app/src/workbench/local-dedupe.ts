@@ -9,9 +9,8 @@ import {
 } from "../helpers/json";
 import { decodeUtf8 } from "../helpers/utf8";
 import { requireSqliteText } from "./database";
-import type { Finding } from "./findings";
+import { findingTable, writeFindingState, type Finding } from "./findings";
 import { stableTargetId } from "./migrations";
-import { transaction } from "./transaction";
 
 interface Preparation {
   action: "prepare";
@@ -201,44 +200,28 @@ function prepare(
       findingsToEmbed: [],
     };
 
+  const columns = [
+    "fingerprint",
+    "rule_id",
+    "identity_anchor",
+    "identity_instance",
+    "details_json",
+  ];
   const existing = database.prepare(
-    `SELECT ${["fingerprint", "rule_id", "identity_anchor", "identity_instance", "details_json"].map((name) => column(name, name)).join(", ")}
+    `SELECT ${columns.map((name) => column(name, name)).join(", ")}
       FROM findings WHERE id = ?`,
   );
-  const insert = database.prepare(
-    `INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, identity_instance,
-      details_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET details_json = excluded.details_json,
-      updated_at = excluded.updated_at`,
-  );
-  const link = database.prepare(
-    "INSERT OR IGNORE INTO finding_repositories (repository_id, finding_id) VALUES (?, ?)",
-  );
+  const insert = database.prepare(findingTable.upsert);
+  const link = database.prepare(findingTable.linkRepository);
   for (const finding of payload.findings) {
-    const identity = [
-      finding.fingerprints.primary,
-      finding.ruleId,
-      finding.identity.anchor,
-      finding.identity.instance ?? null,
-    ] as const;
+    const identity = findingTable.identity(finding);
     requireSqliteText([finding.findingId]);
     const current = existing.get(finding.findingId);
-    const values =
-      current &&
-      [
-        "fingerprint",
-        "rule_id",
-        "identity_anchor",
-        "identity_instance",
-        "details_json",
-      ].map((name) => value(current, name));
-    if (
-      values &&
-      values.slice(0, 4).some((value, index) => value !== identity[index])
-    )
+    const values = current && columns.map((name) => value(current, name));
+    if (values && identity.some((field, index) => field !== values[index]))
       throw new LocalDedupeError("finding_conflict");
     // Historical input must never overwrite the current body or its cache key.
-    if (values === undefined || values[4] === null) {
+    if (values === undefined || values.at(-1) === null) {
       requireSqliteText([...identity, timestamp]);
       try {
         requireFiniteNumbers(finding);
@@ -363,7 +346,7 @@ export function localDedupe(
   timestamp: string,
 ) {
   try {
-    const result = transaction(database, "BEGIN IMMEDIATE", () => {
+    const result = writeFindingState(database, () => {
       if (payload.action === "prepare")
         return prepare(database, payload, timestamp);
       if (payload.action === "embed") return embed(database, payload);
@@ -380,12 +363,6 @@ export function localDedupe(
   } catch (error) {
     if (error instanceof LocalDedupeError || error instanceof SyntaxError)
       return { error: error.message };
-    if (
-      error instanceof Error &&
-      "errcode" in error &&
-      (Number(error.errcode) & 0xff) === 19
-    )
-      return { error: "finding_conflict" };
     throw error;
   }
 }

@@ -2,14 +2,14 @@ import { expect, test, mock, onTestFinished, spyOn } from "bun:test";
 import * as records from "../src/deduplication/records.js";
 import Ajv2020 from "ajv/dist/2020.js";
 import { DeduplicationReviewError } from "../src/errors.js";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import type { Finding, FindingsDocument } from "../src/models.js";
+import type { Finding } from "../src/models.js";
 import {
   deduplicateRecords,
   recordsReviewAttribution,
@@ -20,7 +20,7 @@ import type { DeduplicationReviewRequest } from "../src/deduplication/review.js"
 import { runHostRecordsProtocol } from "../src/host-records-protocol.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { readLegacyFindings } from "./plugin-root.js";
 import attributionFixtures from "./fixtures/records-review-attribution.json";
 import { rejecting, throwing } from "./support/errors.js";
 
@@ -58,12 +58,7 @@ test("attribution rejects absent, unknown, and context-only participants", () =>
     ).toThrow();
 });
 
-const document: FindingsDocument = JSON.parse(
-  await readFile(
-    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-    "utf8",
-  ),
-);
+const document = await readLegacyFindings();
 function record(id: string, title = id) {
   const finding = structuredClone(document.findings[0]!);
   finding.title = title;

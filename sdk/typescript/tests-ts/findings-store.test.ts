@@ -1,25 +1,17 @@
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import type { Finding, FindingsDocument } from "../src/models.js";
+import type { Finding } from "../src/models.js";
 import { resolvePluginPython, runCodexCommand } from "../src/runtime.js";
 import * as runtime from "../src/runtime.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { EmbeddedFinding } from "../src/server/storage.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { PLUGIN_ROOT, readLegacyFindings } from "./plugin-root.js";
 
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } =
   createApiTestFixtures("findings-store-");
-const example = (
-  JSON.parse(
-    await readFile(
-      join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-      "utf8",
-    ),
-  ) as FindingsDocument
-).findings[0]!;
+const example = (await readLegacyFindings()).findings[0]!;
 
 function finding(index = 1): Finding {
   return {

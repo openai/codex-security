@@ -1,32 +1,16 @@
 import assert from "node:assert/strict";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { after, test } from "node:test";
 import { importSource } from "./import-module.ts";
+import { migrationsThrough, open } from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import type * as Severity from "../src/workbench/severity.ts";
-import type * as Migrations from "../src/workbench/migrations.ts";
 
 const { assessments, severityCheckpoint, readSeverityClassification } =
   (await importSource("src/workbench/severity.ts")) as typeof Severity;
-const { applyMigrations, migrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
-
-function open(t: TestContext, path = ":memory:", version?: number) {
-  const database = new DatabaseSync(path);
-  t.after(() => database.close());
-  applyMigrations(
-    database,
-    migrations.filter(
-      (item) => version === undefined || item.version <= version,
-    ),
-  );
-  return database;
-}
 
 function save(
   findingId: string,
@@ -191,7 +175,7 @@ test("severity reads retain requested order and scan scope in a larger assessmen
 test("old database reads use legacy assessments without migrating or changing the file", async (t) => {
   const directory = await temporary.create("severity-legacy-");
   const path = join(directory, "workbench.sqlite3");
-  const database = open(t, path, 42);
+  const database = open(t, path, migrationsThrough(42));
   database.exec(`INSERT INTO scan_severity_classifications (scan_id, finding_ids_json, assessed_at)
     VALUES ('scan', '["finding"]', 'started');
     INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at)

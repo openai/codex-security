@@ -15,15 +15,10 @@ import {
   type RecoveredFinding,
   finding,
   recoveryPair,
-  savedWorker,
+  detailedReplay,
+  replayWithProvenance,
   dateDraftFiles,
 } from "./scan-identity-recovery-fixture.ts";
-
-const replayWithProvenance = {
-  details: true,
-  replay: true,
-  provenanceDetails: true,
-};
 
 // Publish independently so a location-dependent identity remains observable.
 async function publishedPair(
@@ -88,16 +83,14 @@ for (const authored of [false, true]) {
           locations: [{ path: "src/example.py", startLine: 2 }],
           provenance: { source: "local_plugin", candidateId: "candidate-b" },
         };
-        const { normal, recovered, recover } = await publishedPair(t, "deep", [
+        const { normal, addWorker, recover } = await publishedPair(t, "deep", [
           first,
         ]);
-        const workerRoot = path.join(recovered.root, "reviewer");
-        await mkdir(workerRoot);
-        const worker = draftFixture(workerRoot, "worker");
+        const worker = await addWorker("reviewer", "succeeded");
         await worker.checkpoint(worker.findingsDraft([first]));
-        await dateDraftFiles(workerRoot, 50);
+        await dateDraftFiles(worker.root, 50);
         await writeFile(
-          path.join(workerRoot, "result.json"),
+          path.join(worker.root, "result.json"),
           JSON.stringify(worker.findingsDraft([revised])),
         );
         await normal.writeFindings(
@@ -110,11 +103,7 @@ for (const authored of [false, true]) {
           ],
           { complete: true },
         );
-        const result = await recover({
-          workers: [savedWorker(workerRoot, "reviewer", "succeeded")],
-          details: true,
-          replay: true,
-        });
+        const result = await recover(detailedReplay);
         const byEvidence = (rows: RecoveredFinding[]) =>
           new Map(rows.map((row) => [row.summary, row]));
         assert.equal(result.normal.length, 2);
@@ -248,15 +237,15 @@ for (const cut of ["raw input", "committed head"] as const) {
 }
 
 test("a later worker attempt survives the terminal parent's clock tie", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const workerRoot = path.join(recovered.root, "reviewer");
-  const archiveRoot = path.join(workerRoot, "attempts", "attempt-1");
-  await mkdir(archiveRoot, { recursive: true });
-  const archived = draftFixture(archiveRoot, "worker");
+  const { normal, recovered, addResumedWorker, recover } = await recoveryPair(
+    t,
+    "deep",
+  );
+  const { current: worker, archived } = await addResumedWorker("succeeded");
   await archived.writeFindings([finding("Archived worker review")], {
     complete: true,
   });
-  await dateDraftFiles(archiveRoot, 99);
+  await dateDraftFiles(archived.root, 99);
   const terminal = finding("Terminal review");
   for (const f of [normal, recovered]) {
     await f.writeFindings([terminal], { complete: true });
@@ -269,14 +258,13 @@ test("a later worker attempt survives the terminal parent's clock tie", async (t
       await utimes(path.join(f.root, name), 100, 100);
     await dateDraftFiles(path.join(f.root, "checkpoints"), 100);
   }
-  const worker = draftFixture(workerRoot, "worker");
   const later = finding("Later worker review", {
     locations: [{ path: "src/later.py", startLine: 2 }],
   });
   await worker.writeFindings([later]);
-  await dateDraftFiles(path.join(workerRoot, "checkpoints"), 100);
+  await dateDraftFiles(path.join(worker.root, "checkpoints"), 100);
   for (const name of ["result.json", "checkpoint-head.json"])
-    await utimes(path.join(workerRoot, name), 100, 100);
+    await utimes(path.join(worker.root, name), 100, 100);
   await normal.writeFindings(
     [
       terminal,
@@ -284,13 +272,7 @@ test("a later worker attempt survives the terminal parent's clock tie", async (t
     ],
     { complete: true },
   );
-  const result = await recover({
-    workers: [
-      { ...savedWorker(workerRoot, "reviewer", "succeeded"), attempt: 2 },
-    ],
-    details: true,
-    replay: true,
-  });
+  const result = await recover(detailedReplay);
   assert.equal(result.normal.length, 2);
   const byId = (rows: RecoveredFinding[]) =>
     new Map(rows.map((row) => [row.findingId, row]));
@@ -323,7 +305,7 @@ for (const reversed of [false, true]) {
     await recovered.checkpoint(recovered.draft({ surfaces, deferred }));
     await recovered.checkpoint(recovered.draft({}, true));
     await dateDraftFiles(recovered.root, 100);
-    const result = await recover({ details: true, replay: true });
+    const result = await recover(detailedReplay);
     const rows = result.recoveredCoverage.surfaces as Array<{
       id: string;
       label: string;
@@ -336,7 +318,7 @@ for (const reversed of [false, true]) {
     assert.deepEqual(result.warnings, []);
     await recovered.checkpoint(recovered.draft());
     await dateDraftFiles(recovered.root, 100);
-    const replay = await recover({ details: true, replay: true });
+    const replay = await recover(detailedReplay);
     assert.deepEqual(replay.recoveredCoverage.surfaces, rows);
   });
 }
@@ -575,7 +557,10 @@ for (const [metadata, preservedIdentity] of Object.entries({
   const preserved = preservedIdentity !== undefined;
   for (const workerUpdate of ["none", "unchanged", "revised"]) {
     test(`interrupted terminal collisions retain authored identity with ${workerUpdate} worker (metadata=${metadata})`, async (t) => {
-      const { normal, recovered, recover } = await recoveryPair(t, "deep");
+      const { normal, recovered, addWorker, recover } = await recoveryPair(
+        t,
+        "deep",
+      );
       const identity = { anchor: "same", description: "Authored identity" };
       const findings = ["First report", "Second report"].map((title, index) =>
         finding(title, {
@@ -594,11 +579,9 @@ for (const [metadata, preservedIdentity] of Object.entries({
         recovered.writeFindings(findings, { complete: true }),
       );
       await dateDraftFiles(recovered.root, 100);
-      const workers = [];
+
       if (workerUpdate !== "none") {
-        const workerRoot = path.join(recovered.root, "reviewer");
-        await mkdir(workerRoot);
-        const worker = draftFixture(workerRoot, "worker");
+        const worker = await addWorker("reviewer", "succeeded");
         const revised = {
           ...findings[1]!,
           ...(workerUpdate === "revised"
@@ -609,11 +592,11 @@ for (const [metadata, preservedIdentity] of Object.entries({
             : {}),
         };
         await worker.writeFindings([revised], { complete: true });
-        await dateDraftFiles(workerRoot, 200);
-        workers.push(savedWorker(workerRoot, "reviewer", "succeeded"));
+        await dateDraftFiles(worker.root, 200);
+
         await normal.writeFindings([findings[0]!, revised], { complete: true });
       }
-      const result = await recover({ workers, details: true, replay: true });
+      const result = await recover(detailedReplay);
       assert.equal(result.normal.length, 2);
       assert.equal(result.recovered.length, 2);
       assert.deepEqual(result.recovered, result.normal);
