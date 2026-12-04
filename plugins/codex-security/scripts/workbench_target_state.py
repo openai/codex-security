@@ -235,8 +235,10 @@ def _identity_digest(material: str, prefix: str = "repository_sha256_") -> str:
 
 def _repository_worktree_location(target: Path) -> tuple[Path, str] | None:
     common_directory = _git_path(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common_directory is None:
+        return None
     worktree = _repository_worktree(target)
-    if common_directory is None or worktree is None:
+    if worktree is None:
         return None
     worktree_root, relative = worktree
     if not _registered_worktree(target, worktree_root, common_directory):
