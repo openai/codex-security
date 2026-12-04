@@ -46,19 +46,21 @@ test("a production-only investigation can close a checkout with a test-only mani
           signal: new AbortController().signal,
         },
         {
-          runAgent: async ({ prompt }) => {
+          runAgent: async ({ prompt, onCoordinatorAnswer }) => {
             const input = JSON.parse(prompt.split("\n\n").at(-1)!);
             if (!input.claims) {
               expect(input.callerScope.toLowerCase()).toContain("production");
               expect(input.scopes).toMatchObject([
                 { component: "fixture-parser" },
               ]);
-              return JSON.stringify({
+              const answer = JSON.stringify({
                 uses: [],
                 limitations: [
                   "The dependency is declared only for independent tests.",
                 ],
               });
+              expect(await onCoordinatorAnswer!(answer)).toBeUndefined();
+              return answer;
             }
             reviewed = true;
             return JSON.stringify({

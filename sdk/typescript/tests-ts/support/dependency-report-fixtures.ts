@@ -1,9 +1,15 @@
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { main } from "../../src/cli.js";
+import { dependencies } from "../cli-fixtures.js";
+import { createCliTest } from "./cli-run.js";
+import type { OnCodex } from "../cli-fixtures.js";
+import { expect } from "bun:test";
 import {
   assembleExploitabilityReport,
-  repositoryVulnerability,
+  completedVulnerability,
   type AnalyzerBatch,
 } from "../../src/exploitability/check-output.js";
-import { repositoryIssueReportSchema } from "../../src/exploitability/reachability.js";
+import { exploitabilityAnalysisSchema } from "../../src/exploitability/report/schema.js";
 import type { DependencyTarget } from "../../src/exploitability/source-identity.js";
 import type {
   DependencyReviewReference,
@@ -71,12 +77,7 @@ export function reviewed(
     ],
     observations: [],
     trace: [],
-    inspections: [],
     services: [],
-    openConditions: [],
-    inputSource: null,
-    runtimeContext: null,
-    tags: [],
     place: place(),
     decidingEvidence: [ref],
     ...override,
@@ -101,12 +102,7 @@ export function unresolved(
     ],
     observations: [],
     trace: [],
-    inspections: [],
     services: [],
-    openConditions: [],
-    inputSource: null,
-    runtimeContext: null,
-    tags: [],
     decidingEvidence: [ref],
     ...override,
   };
@@ -117,7 +113,6 @@ export function report(
 ) {
   return {
     cve: "CVE-2099-44001",
-    advisories: ["https://example.invalid/advisories/CVE-2099-44001"],
     usage: null,
     uses,
     coverage,
@@ -133,14 +128,39 @@ type RepositoryFixture = ReturnType<typeof report> & {
   advisoryDetails?: unknown;
 };
 export function repositoryBatch(input: RepositoryFixture): AnalyzerBatch {
-  const { cve, target, ...issue } = input;
+  const {
+    cve,
+    target,
+    uses,
+    coverage,
+    limitations,
+    assumptions,
+    searches,
+    claims,
+    claimEvidence,
+    usage,
+    advisoryDetails,
+  } = input;
   return {
     status: "complete",
     target,
     vulnerabilities: [
-      repositoryVulnerability(
+      completedVulnerability(
         { kind: "advisory", id: cve },
-        repositoryIssueReportSchema.parse(issue),
+        exploitabilityAnalysisSchema.parse({
+          analyzer: "repository",
+          status: "complete",
+          claims,
+          evidence: claimEvidence,
+          coverage: {
+            dispositions: coverage,
+            limitations,
+            assumptions,
+            searches,
+          },
+          audit: { advisoryDetails, usage },
+        }),
+        uses,
       ),
     ],
   };
@@ -211,11 +231,9 @@ export function withExcerpts(
     return {
       ...ref,
       state: "approved",
-      contextHash: "a".repeat(64),
       payload: { fact: "Source range reviewed." },
-      scope: { location: item.location ?? null },
       dependencies: [],
-      decision: { accepted: true, reason: "Source verified", evidenceKeys: [] },
+      decision: { reason: "Source verified", evidenceKeys: [] },
       evidence: { sourceIds, receiptIds: [] },
     };
   });
@@ -246,26 +264,11 @@ export function zeroReport() {
         verified: "Submitted bytes reach the parser entrypoint.",
         missing: "Dispatch to the affected decoder is not bound.",
       },
-      openConditions: [
-        {
-          question: "Which registered provider handles this field?",
-          target: variant,
-          decidingCheck: "Inspect the registered parser.",
-        },
-      ],
-      place: place({ kind: "job", variant }),
-      runtimeContext: {
-        launch: {
-          command: `parser-worker --variant=${variant}`,
-          basis: "configured",
-        },
-        mitigation: {
-          state: i === 0 ? "enabled" : "disabled",
-          basis: "configured",
-          detail: "Admitted worker configuration.",
-        },
-        evidence: [ref],
-      },
+      place: place({
+        kind: "job",
+        variant,
+        unresolvedQuestions: ["Which registered provider handles this field?"],
+      }),
     });
     lead.decidingEvidence!.push(ref);
     return lead;
@@ -273,8 +276,7 @@ export function zeroReport() {
   return report([], leads);
 }
 export function variantReport() {
-  const index = "sha256:" + "1".repeat(64),
-    amd = "sha256:" + "2".repeat(64),
+  const amd = "sha256:" + "2".repeat(64),
     arm = "sha256:" + "3".repeat(64);
   const stable = reviewed(1, {
     location: "POST /documents → decodeFrame",
@@ -285,8 +287,9 @@ export function variantReport() {
       environment: "prod",
       deploymentBasis: "observed",
       variant: "stable",
-      imageIndex: index,
-      platformManifest: amd,
+      unresolvedQuestions: [
+        "Read the admitted worker setting for this revision.",
+      ],
       platform: "linux/amd64",
       artifact: amd,
       observationWindow: "2026-01-01T00:00Z–01:00Z",
@@ -311,14 +314,6 @@ export function variantReport() {
         },
       ],
     },
-    openConditions: [
-      {
-        question: "Is the affected mode enabled for the stable worker?",
-        target: "Cedar prod stable linux/amd64",
-        decidingCheck: "Read the admitted worker setting for this revision.",
-        ruledOutIf: "The guard rejects the affected mode.",
-      },
-    ],
   });
   stable.services = [
     service("svc:cedar", "Cedar", stable.decidingEvidence[0]!),
@@ -334,8 +329,6 @@ export function variantReport() {
       environment: "prod",
       deploymentBasis: "configured",
       variant: "canary",
-      imageIndex: index,
-      platformManifest: arm,
       platform: "linux/arm64",
       artifact: arm,
       patch: "Vendor backport verified; upstream version label is unchanged.",
@@ -359,15 +352,39 @@ export function variantReport() {
       verified: "Document bytes reach the parser entrypoint.",
       missing: "The enabled implementation has not been linked to decodeFrame.",
     },
-    openConditions: [
-      {
-        question: "Does dispatch select the affected implementation?",
-        target: "Spruce parser",
-        decidingCheck:
-          "Inspect the registered implementation and selected JAR.",
-      },
-    ],
+    place: place({
+      unresolvedQuestions: [
+        "Inspect the registered implementation and selected JAR.",
+      ],
+    }),
   });
   lead.services = [service("svc:spruce", "Spruce", lead.decidingEvidence![0]!)];
   return report([stable, canary, shared], [lead]);
+}
+
+export async function submitDependencyAnswer(
+  output: Parameters<OnCodex>[1],
+  answer: string,
+) {
+  const correction = await output!.appServer?.onCoordinatorAnswer?.(answer);
+  expect(correction).toBeUndefined();
+  output!.stdout.write(answer);
+}
+
+export async function checkReportSchema(report: unknown) {
+  const { stdout, stderr, runCli } = createCliTest(main);
+  expect(
+    await runCli(
+      ["exploitability", "check", "--schema", "--json"],
+      dependencies({
+        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
+      }),
+    ),
+    stderr.text(),
+  ).toBe(0);
+  const validate = new Ajv2020({
+    strict: false,
+    validateFormats: false,
+  }).compile(JSON.parse(stdout.text()).output);
+  expect(validate(report), JSON.stringify(validate.errors)).toBe(true);
 }

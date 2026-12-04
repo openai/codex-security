@@ -1,4 +1,4 @@
-<!-- release-version: 0.12.2 -->
+<!-- release-version: 0.13.0 -->
 
 <!-- release-section: highlights:start -->
 
@@ -17,6 +17,8 @@
 
 ## Upgrade notes
 
-No additional migration steps are documented for this release.
+<!-- Replace each candidate with the affected users and the action they need to take. -->
+
+- simplify investigations and unify the report format ([#2927](https://github.com/openai/codex-security/pull/2927))
 
 <!-- release-section: upgrades:end -->

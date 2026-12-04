@@ -1,3 +1,6 @@
+import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
+import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
+import { hash } from "node:crypto";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -113,7 +116,7 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
     witnesses_found: 0,
     observed_calls_found: 0,
   });
-  const { report, attributions } = await run(["finalize", "--json"]);
+  const { report } = await run(["finalize", "--json"]);
   const [issue] = exploitabilityReportSchema.parse(report).vulnerabilities;
   expect(issue).toMatchObject({
     id: cve,
@@ -126,7 +129,13 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
     ],
     result: { review: { status: "not_reviewed" } },
   });
-  expect(attributions).toEqual([]);
+  expect(issue?.analyses[0]?.coverage?.searches).toMatchObject([
+    {
+      tool: "trace-code",
+      source: "Checkout trace graph",
+      scope: expect.arrayContaining(["package=sample-codec"]),
+    },
+  ]);
   expect(lookup).toHaveBeenCalledTimes(1);
 });
 
@@ -318,8 +327,7 @@ test("hosted assessments cite their own observations even when submitted in reve
   expect((await run(["next"])).assessments).toMatchObject([
     {
       id: worker.id,
-      verdict: "unknown",
-      remainingQuestions: job.remainingQuestions,
+      use: { verdict: "unknown", remainingQuestions: job.remainingQuestions },
     },
   ]);
   await expect(submit([{ ...worker, id: "duplicate" }])).rejects.toThrow(
@@ -328,7 +336,7 @@ test("hosted assessments cite their own observations even when submitted in reve
   await expect(run(["finalize"])).rejects.toThrow(/missing observations/i);
   expect((await run(init)).graph).toEqual(graph);
   await submit([request]);
-  const { report, attributions } = await run(["finalize", "--json"]);
+  const { report } = await run(["finalize", "--json"]);
   const detail = await run(["query-graph"], {
     witness: sample.id,
     node: frames[1],
@@ -339,16 +347,15 @@ test("hosted assessments cite their own observations even when submitted in reve
   await expect(run(["update-graph"], {})).rejects.toThrow(/finalized/i);
   const [issue] = exploitabilityReportSchema.parse(report).vulnerabilities;
   expect(issue?.result?.review.status).toBe("not_reviewed");
-  expect(attributions).toHaveLength(2);
+  expect(issue?.analyses[0]?.coverage?.observations).toEqual({
+    ids: observations.map((o: { id: string }) => o.id),
+    observed: 2,
+    noMatch: 0,
+    noCoverage: 0,
+  });
   for (const use of [handler, job]) {
-    const attribution = attributions.find(
-      (a: { observationId: string }) =>
-        a.observationId === observed(use.location).id,
-    );
     const finding = issue!.findings.find(
-      (f) =>
-        f.analyzer === "stacks" &&
-        f.conclusionClaim?.id === attribution.assessmentId,
+      (f) => f.observationId === observed(use.location).id,
     );
     expect(finding).toMatchObject({
       verdict: use.verdict,
@@ -380,11 +387,11 @@ test("init requires exactly one subject and accepts an initial capture for a pac
     new Error("Unexpected lookup"),
   );
   await expect(run(["init", "--repo", repo])).rejects.toThrow(
-    /CVE or a package hypothesis/,
+    /subject|CVE|required|usage/i,
   );
   await expect(
     run(["init", ...hypothesis, "--repo", repo], { cve }),
-  ).rejects.toThrow(/CVE or a package hypothesis/);
+  ).rejects.toThrow(/cve|unrecognized/i);
   const initial = await run([
     "init",
     ...hypothesis,
@@ -425,7 +432,6 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
     append({ ...pasted, captures: [...pasted.captures, { stacks: [] }] }),
   ).rejects.toThrow(/empty capture/i);
   const request = {
-    kind: "runtime",
     server: "debugger",
     tool: "inspect",
     arguments: { process: "job" },
@@ -497,16 +503,19 @@ test("draft exports stay editable and finalization seals the reviewed revision",
   const reportPath = join(dir.path, "draft.json");
   const draft = await run(["draft", "--json", "--report-file", reportPath]);
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(draft.report);
-  expect(
-    draft.report.vulnerabilities[0].analyses[0].coverage.observations,
-  ).toMatchObject([
-    {
-      observationId: sample.id,
-      assessmentId: "one",
-      capturedFrameCount: 2,
-      frames: [{ rawIndex: 0, frame: { name: "decode" } }],
-    },
-  ]);
+  const issue = draft.report.vulnerabilities[0];
+  expect(issue.findings[0]).toMatchObject({
+    observationId: sample.id,
+    conclusionClaim: { id: "one" },
+  });
+  expect(issue.analyses[0].coverage.observations).toEqual({
+    ids: [sample.id],
+    observed: 1,
+    noMatch: 0,
+    noCoverage: 0,
+  });
+  expect(renderDependencyReport(draft.report)).toContain("decode");
+  expect(renderDependencyReportMarkdown(draft.report)).toContain(sample.id);
   const storedFinal = () => {
     const store = new DependencyAttemptStore(state, { create: false });
     try {
@@ -550,7 +559,6 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
   await run(["init", ...hypothesis, "--repo", repo], { sinks: [sink] });
   const recordQuery = (result: unknown) =>
     run(["record-evidence"], {
-      kind: "runtime",
       server: "profiler",
       tool: "inspect",
       result,
@@ -701,15 +709,41 @@ test("empty searches stay in coverage and require current evidence at export", a
   const revised = await premise(1, reason);
   await expect(run(["draft"])).rejects.toThrow(/stale supporting premise/);
   await assess(1, revised);
-  const { report, attributions } = await run(["finalize"]);
-  expect(attributions).toEqual([
-    { observationId: id, assessmentId: "gap", reason },
-  ]);
+  const { report } = await run(["finalize"]);
   const [issue] = report.vulnerabilities;
   expect(issue.findings).toEqual([]);
   expect(issue.result.verdict).toBe("unknown");
   expect(issue.analyses[0].coverage).toMatchObject({
-    observations: [{ observationId: id, status: "no_coverage", frames: [] }],
-    dispositions: [{ kind: "unresolved", reason, supportingClaims: revised }],
+    observations: { ids: [id], observed: 0, noMatch: 0, noCoverage: 1 },
+    dispositions: [
+      {
+        observationId: id,
+        kind: "unresolved",
+        reason,
+        supportingClaims: revised,
+      },
+    ],
   });
+});
+
+test("a file receipt must match the supplied digest and cannot impersonate a host capture", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-resource-");
+  const { repo, run } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  const path = join(dir.path, "debugger.json");
+  const bytes = JSON.stringify(document("handler"));
+  await writeFile(path, bytes);
+  const request = {
+    server: "debugger",
+    tool: "inspect",
+    resource: { path, sha256: hash("sha256", bytes) },
+  };
+  const { receiptId } = await run(["record-evidence"], request);
+  await run(["record-observations"], { receiptId });
+  expect((await run(["next"])).observations).toHaveLength(1);
+  await writeFile(path, "changed");
+  await expect(run(["record-evidence"], request)).rejects.toThrow(/SHA-256/i);
+  await expect(
+    run(["record-evidence"], { ...request, server: "stack-packet" }),
+  ).rejects.toThrow(/host capture server/i);
 });
