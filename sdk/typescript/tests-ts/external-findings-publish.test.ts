@@ -1791,6 +1791,17 @@ test("CrowdStrike Cloud locations and identities use the Git root across entrypo
     source_finding_id: publishedId,
     expected_version: 1,
   });
+  const renamed = structuredClone(root);
+  renamed.findings[0]!.source_finding_id = "caller-supplied-id";
+  const normalizedFromRoot = await prepareNormalizedExternalPublication(
+    renamed,
+    settings,
+    { ...deps, sourceCheckout: local.repository },
+  );
+  expect(normalizedFromRoot.preview.requests[0]!.items[0]).toMatchObject({
+    source_finding_id: publishedId,
+    expected_version: 1,
+  });
 
   cloud.state.catalogHeaders = {
     [scopeHeader]: "workspace",

@@ -4299,7 +4299,7 @@ export async function main(
         provider: z
           .enum(EXTERNAL_FINDINGS_READERS)
           .describe(
-            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable requires --source-repository-url. For CrowdStrike Cloud imports, run from the scanned checkout and supply its --source-repository-url.",
+            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable requires --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
           ),
         sourceRepositoryUrl: optionValue("--source-repository-url")
           .optional()

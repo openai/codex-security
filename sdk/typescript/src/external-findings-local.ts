@@ -59,7 +59,7 @@ import {
 import {
   crowdstrikeCheckout,
   crowdstrikeReportFormat,
-  rebaseCrowdStrikeFinding,
+  projectCrowdStrikeFinding,
 } from "./crowdstrike-findings.js";
 import {
   guardianFindingRepository,
@@ -1008,17 +1008,6 @@ export async function prepareCrowdStrikeCloudReport(
   localSourceIds = new Map<string, string>(),
 ) {
   const context = await localContext(checkout, dependencies);
-  const source = await crowdstrikeCheckout(
-    input,
-    declared,
-    references,
-    context.repository,
-  );
-  if (!source)
-    throw new CodexSecurityError(
-      "CrowdStrike Cloud imports require a verified source repository URL.",
-    );
-  await requireScannerFetchRemote(source, "crowdstrike", context);
   const root = await boundGitWorktree(
     context.repository,
     context.options.protectedRoot,
@@ -1030,10 +1019,25 @@ export async function prepareCrowdStrikeCloudReport(
       "CrowdStrike Cloud imports require a Git worktree for the selected checkout.",
     );
   const prefix = relative(root, context.repository).split(sep).join("/");
-  if (!prefix) return { source, report: input };
+  const source = await crowdstrikeCheckout(
+    input,
+    declared,
+    references,
+    context.repository,
+    prefix,
+  );
+  if (!source)
+    throw new CodexSecurityError(
+      "CrowdStrike Cloud imports require a verified source repository URL.",
+    );
+  await requireScannerFetchRemote(source, "crowdstrike", context);
   const findings = input.findings.map((finding) => {
-    const projected = rebaseCrowdStrikeFinding(finding, prefix);
-    localSourceIds.set(projected.source_finding_id, finding.source_finding_id);
+    const projected = projectCrowdStrikeFinding(finding, prefix);
+    if (projected.source_finding_id !== finding.source_finding_id)
+      localSourceIds.set(
+        projected.source_finding_id,
+        finding.source_finding_id,
+      );
     return projected;
   });
   return { source, report: { ...input, findings }, localSourceIds };

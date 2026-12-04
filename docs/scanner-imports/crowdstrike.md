@@ -1,6 +1,6 @@
-# Import CrowdStrike findings locally
+# Import CrowdStrike findings
 
-Use a saved JSON report from `fcs scan iac` in the CrowdStrike Falcon Cloud Security (FCS) CLI 4.x. The reader imports each detection in `rule_detections` as one misconfiguration or secret finding. It works offline and does not run the FCS CLI. Reports in the older `violations` format and image scan reports are not supported. For Cloud publication, run from the scanned checkout and provide its verified repository URL. The destination must advertise CrowdStrike support.
+Use a saved JSON report from `fcs scan iac` in the CrowdStrike Falcon Cloud Security (FCS) CLI 4.x. The reader imports each detection in `rule_detections` as one misconfiguration or secret finding. It works offline and does not run the FCS CLI. Reports in the older `violations` format and image scan reports are not supported. For Cloud publication, run from the scanned Git directory and use a destination that supports CrowdStrike. Supply the verified repository URL if the report does not contain an HTTPS Git scan URL.
 
 ## Create the report
 
@@ -33,7 +33,7 @@ git clone --quiet "$repository_url.git" "$checkout"
 git -C "$checkout" checkout --quiet --detach "$commit"
 ```
 
-To scan another branch, replace `HEAD` with `refs/heads/BRANCH`. Paths start at the repository root. If the URL ends with a subdirectory, such as `.git//infra?ref=...`, paths start at that subdirectory. Use `"$checkout/infra"` as `--repository`. If the checkout is at a different commit, the import stops at the first file that changed.
+To scan another branch, replace `HEAD` with `refs/heads/BRANCH`. Paths start at the repository root. If the URL ends with a subdirectory, such as `.git//infra?ref=...`, paths start at that subdirectory. For a local import, pass `"$checkout/infra"` as `--repository`. For Cloud, run the publisher from that directory and pass the connected repository as `--repository`. If the checkout is at a different commit, the import stops at the first file that changed.
 
 For Cloud publication, run from the directory that FCS scanned. If that directory is `infra` and the report lists `main.tf`, Cloud uses `infra/main.tf` for both the location and the finding ID. With the same source key, a scan from the repository root identifies the same detection, and equivalent detections in sibling directories have distinct Cloud IDs. Local findings and the retained FCS detection keep the original `main.tf` path.
 

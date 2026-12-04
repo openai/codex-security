@@ -1153,8 +1153,7 @@ async function preparePublicationInput(
           stored?.localSourceIds,
         )
       : undefined;
-  if (crowdstrike?.localSourceIds)
-    validatePublicationFindings(crowdstrike.report);
+  if (crowdstrike) validatePublicationFindings(crowdstrike.report);
   progress({ phase: "discovering", completed: 0 });
   const apiBaseUrl = cloudBaseUrl(environment);
   const cloudApiUrl = `${apiBaseUrl}/external`;

@@ -570,3 +570,31 @@ test("Cloud verifies the scanned checkout and retained evidence before authentic
   ).rejects.toThrow(/changed after the FCS scan/);
   expect(unexpected).not.toHaveBeenCalled();
 });
+
+test("Cloud binds a git:: report to its scanned subdirectory even when file hashes match", async () => {
+  await using fixture = await checkout();
+  await writeFile(join(fixture.repository, "main.tf"), "");
+  await fixture.writeJson({
+    ...single,
+    path: `${scanned}/net?ref=${revision}`,
+    rule_detections: [
+      { ...misconfiguration, detections: [{ ...detection, file: "/main.tf" }] },
+    ],
+  });
+  const credentials = mock(async () => {
+    throw new Error("Scanned directory verified");
+  });
+  const prepare = (sourceCheckout: string, sourceRepositoryUrl?: string) =>
+    prepareExternalPublication(
+      fixture.file,
+      { ...source, sourceRepositoryUrl, repository: repositoryUrl },
+      { environment: fixture.environment, sourceCheckout, credentials },
+    );
+  await expect(prepare(fixture.repository, repositoryUrl)).rejects.toThrow(
+    /scanned Git directory/,
+  );
+  expect(credentials).not.toHaveBeenCalled();
+  await expect(
+    prepare(join(fixture.repository, "infra", "net")),
+  ).rejects.toThrow("Scanned directory verified");
+});

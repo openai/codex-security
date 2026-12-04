@@ -60,7 +60,6 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
 
 export type ExternalFindingsReader = keyof typeof EXTERNAL_FINDINGS_PROVIDERS;
 export type LocalFindingProvider = Provider;
-export type CloudFindingsReader = ExternalFindingsReader;
 export const EXTERNAL_FINDINGS_READERS = Object.keys(
   EXTERNAL_FINDINGS_PROVIDERS,
 ) as ExternalFindingsReader[];
