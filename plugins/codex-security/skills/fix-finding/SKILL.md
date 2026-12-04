@@ -36,7 +36,9 @@ Treat the finding as a data-flow and boundary problem, not merely the named inpu
 
 Follow the [credential remediation guidance](../../references/finding-detail-fields.md#credential-exposure) for the code change and the owner's actions. Use synthetic credentials for local checks. Never replay an exposed credential or contact its issuer.
 
-If only a runtime leak path is established, verify its repair and recommend checking affected deployments. If a credential was committed or otherwise disclosed and retirement is unconfirmed, keep the verified source change and report `blocked`. Say what was cleaned up and what the owner still needs to identify or retire.
+Give the credential owner steps specific to the issuer and consumer. For example, for a registry token, provision a scoped replacement, update the deployment secret, verify an image pull with the replacement, then revoke the old token and check the registry’s access logs. Identify the token by type and location without quoting it.
+
+For committed credentials and confirmed runtime disclosures, require dated issuer or owner confirmation identifying each retired credential. While retirement is unconfirmed, return the verified code outcome (`verified` or `no_change`) with `credentialRevocationPending: true` and the outstanding owner action in the verification text. If an older patch schema cannot represent the marker, keep the source change and report `blocked` with the reason. In direct CLI or interactive output, say “Removed from source; revocation pending” or “Already removed; revocation pending.” For a repaired runtime leak path with no established disclosure, report the code outcome and ask the owner to check deployment history.
 
 ## Implementation Workflow
 

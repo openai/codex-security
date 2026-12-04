@@ -2,7 +2,11 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { parse } from "smol-toml";
-import { main, runCodexSkillCommand } from "../src/cli.js";
+import {
+  main,
+  runCodexSkillCommand,
+  runRepositoryCommand,
+} from "../src/cli.js";
 import { FIREWORKS_CODEX_PROVIDER, inlineToml } from "../src/config.js";
 import { dependencies, fakePreflight, fakeResult } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -145,6 +149,10 @@ async function patchSettings(
         currentDirectory: repository,
         environment,
         result,
+        // The inline child reports no change. Observe its actual filesystem.
+        ...(options.standalone
+          ? {}
+          : { onRepositoryCommand: runRepositoryCommand }),
         preflight: {
           ...fakePreflight(repository),
           model: "gpt-6.1-sol",
