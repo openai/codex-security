@@ -7,7 +7,7 @@ const STALE_COORDINATOR_GENERATION_MESSAGE =
 // The SDK currently exposes only the message for turn errors. Match known
 // terminal messages exactly so repository output embedded in another error
 // cannot be mistaken for a permanent failure.
-const CYBERSECURITY_POLICY_REFUSAL_MESSAGES = new Set([
+const POLICY_REFUSAL_MESSAGES = new Set([
   "Request blocked by cyberPolicy.",
   "Request blocked by a safety policy violation.",
   "This content was flagged for possible cybersecurity risk.",
@@ -15,6 +15,7 @@ const CYBERSECURITY_POLICY_REFUSAL_MESSAGES = new Set([
   "This content was flagged for potentially high-risk cyber activity.",
   "This request has been flagged for possible cybersecurity risk.",
   "This request has been flagged for potentially high-risk cyber activity.",
+  "The input was rejected by the content policy.",
   "This request was blocked due to a misalignment policy violation.",
 ]);
 
@@ -39,7 +40,7 @@ const USAGE_LIMIT_MESSAGES = new Set([
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
   if (
-    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
+    POLICY_REFUSAL_MESSAGES.has(message) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")
