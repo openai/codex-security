@@ -1,4 +1,4 @@
-"""Exercise workbench state setup and migration across historical schemas and conflicting histories."""
+"""Exercise workbench setup and historical migration compatibility."""
 
 from __future__ import annotations
 
@@ -124,6 +124,8 @@ EXPECTED_MIGRATIONS = [
     (72, "retain external finding import selections and provenance"),
     (81, "retain native investigation time allowances"),
     (82, "retain completed scan history evidence"),
+    (83, "retain fixed revisions for finding triage decisions"),
+    (84, "keep triage revisions consistent with recorded decisions"),
 ]
 
 

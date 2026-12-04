@@ -138,12 +138,16 @@ def empty_history_paths(tmp_path: Path) -> tuple[Path, Path]:
     return tmp_path / "state", repository
 
 
-def mark_incomplete_coverage(scan_dir: Path, path: str = "src/extract.py") -> None:
+def mark_incomplete_coverage(scan_dir: Path, path: str | None = "src/extract.py") -> None:
     coverage_path = scan_dir / "coverage.json"
     coverage = json.loads(coverage_path.read_text())
     coverage["surfaces"][0]["disposition"] = "needs_follow_up"
     coverage["deferred"] = [
-        {"id": "unreviewed-path", "reason": "Review incomplete", "paths": [path]}
+        {
+            "id": "unreviewed-path",
+            "reason": "Review incomplete",
+            **({"paths": [path]} if path else {}),
+        }
     ]
     coverage_path.write_text(json.dumps(coverage))
 
@@ -221,7 +225,7 @@ def create_cli_scan(
     follow_up: bool = False,
     inline_review: bool = False,
     prepare_first: bool = False,
-    deferred_path: str = "src/extract.py",
+    deferred_path: str | None = "src/extract.py",
     inventory_count: int | None = None,
     extra_anchors: tuple[str, ...] = (),
     finding: bool = True,
@@ -269,11 +273,15 @@ def create_cli_scan(
         "scoped_path" if paths else "deep_repository" if mode == "deep" else "repository"
     )
     snapshot_digest = None
+    target_kind = "directory_snapshot"
     if target_revision is not None:
         with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-            snapshot_digest = connection.execute(
-                "SELECT target_snapshot_digest FROM scans WHERE id = ?", (launched["scanId"],)
-            ).fetchone()[0]
+            connection.row_factory = sqlite3.Row
+            scan = connection.execute(
+                "SELECT * FROM scans WHERE id = ?", (launched["scanId"],)
+            ).fetchone()
+            snapshot_digest = scan["target_snapshot_digest"]
+            target_kind = load_script("workbench_source_scopes").expected_target_kinds(scan)[0]
     write_completed_contract(
         scan_dir,
         launched["scanId"],
@@ -282,7 +290,7 @@ def create_cli_scan(
         include_paths=paths,
         coverage_mode=coverage_mode,
         inventory_strategy="scoped_path" if paths else "repository",
-        target_kind="git_revision" if target_revision is not None else "directory_snapshot",
+        target_kind=target_kind,
         target_revision=target_revision,
         snapshot_digest=snapshot_digest,
     )
@@ -487,7 +495,11 @@ def test_get_scan_reads_legacy_sealed_history_coverage_without_writes(
 ) -> None:
     state_dir, repository = empty_history_paths(tmp_path)
     scan = create_cli_scan(
-        state_dir, tmp_path / "results", repository, finding=finding, follow_up=follow_up
+        state_dir,
+        tmp_path / "results",
+        repository,
+        finding=finding,
+        follow_up=follow_up,
     )
     scan_dir = Path(scan["scanDir"])
     artifacts = {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()}
@@ -1079,6 +1091,17 @@ def test_reading_empty_history_leaves_state_uninitialized(tmp_path: Path) -> Non
     for scan_id, message in (("short", "eight characters"), (str(uuid.uuid4()), "scan not found")):
         missing = get_scan(state_dir, scan_id, check=False)
         assert missing["returncode"] != 0 and message in missing["stderr"]
+    missing_pair = run_workbench(
+        state_dir,
+        "compare-scans",
+        "--require-matches",
+        "--before-scan-id",
+        str(uuid.uuid4()),
+        "--after-scan-id",
+        str(uuid.uuid4()),
+        check=False,
+    )
+    assert missing_pair["returncode"] != 0 and "scan not found" in missing_pair["stderr"]
     assert not state_dir.exists()
 
 
@@ -1206,7 +1229,16 @@ def test_cli_scan_comparison_tracks_stable_findings_without_copying_triage(tmp_p
     assert resolved["summary"]["not_observed"] == 1
     after_occurrence = persisted["findings"][0]["afterOccurrenceId"]
     set_triage(state_dir, after_occurrence, "closed", "--close-reason", "already_fixed")
-    assert compare_scan_pair(state_dir, after, fixed)["summary"]["resolved"] == 1
+    legacy = compare_scan_pair(state_dir, after, fixed)
+    assert legacy["summary"]["not_observed"] == 1
+    assert legacy["findings"][0]["beforeTriage"] == [
+        {
+            "occurrenceId": after_occurrence,
+            "closeReason": "already_fixed",
+            "status": "closed",
+            "note": None,
+        }
+    ]
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
         assert connection.execute("SELECT COUNT(*) FROM findings").fetchone() == (1,)
         assert connection.execute("SELECT COUNT(*) FROM finding_occurrences").fetchone() == (2,)

@@ -301,15 +301,17 @@ def load_source_scopes(
     saved = scan["source_scopes_json"] if "source_scopes_json" in scan.keys() else None
     paths = {PurePosixPath(path).as_posix() for path in requested}
     if saved is not None:
-        metadata = json.loads(saved)
+        try:
+            metadata = json.loads(saved)
+        except ValueError:
+            return None
         if (
             not isinstance(metadata, dict)
             or metadata.get("version") != 1
             or metadata.get("revision") != scan["target_revision"]
         ):
             return None
-        tree = metadata.get("targetTree")
-        records = metadata.get("scopes")
+        tree, records = metadata.get("targetTree"), metadata.get("scopes")
         if (
             not isinstance(tree, str)
             or not OBJECT_ID.fullmatch(tree)

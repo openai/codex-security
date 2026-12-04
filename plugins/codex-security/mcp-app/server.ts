@@ -461,6 +461,11 @@ const findingTriageSchema = {
   closeReason: z
     .enum(["already_fixed", "wont_fix", "false_positive"])
     .optional(),
+  fixedRevision: requiredText
+    .optional()
+    .describe(
+      "For an already_fixed decision, the full Git commit OID (40 or 64 hex digits) where the fix was verified. Include the verification evidence in note.",
+    ),
   note: trimmedText.max(2400).optional(),
   occurrenceId: occurrenceIdSchema,
   status: z.enum(["open", "closed"]),
@@ -1418,6 +1423,30 @@ export function createCodexSecurityServer(): McpServer {
         loadedId === scanId.toLowerCase() ? loadedId : undefined,
       );
     },
+  );
+
+  server.registerTool(
+    "get_codex_security_scan_comparison",
+    {
+      title: "Get Codex Security Scan Comparison",
+      description:
+        "App-only. Read the comparison for two completed scans with saved finding matches, including triage and fix evidence for findings absent from the later scan.",
+      inputSchema: {
+        beforeScanId: scanSchema.scanId,
+        afterScanId: scanSchema.scanId,
+      },
+      annotations: readingAnnotations,
+      _meta: appMeta,
+    },
+    async ({ beforeScanId, afterScanId }) =>
+      scanActionResult(
+        await workbench("compare-scans", {
+          beforeScanId,
+          afterScanId,
+          requireMatches: true,
+        }),
+        "Loaded the local Codex Security scan comparison.",
+      ),
   );
 
   server.registerTool(
