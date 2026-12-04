@@ -83,9 +83,13 @@ def finding_result(
     severity = severity if isinstance(severity, dict) else {}
     locations = []
     excerpt_locations = []
-    current_target = connection.execute(
-        "SELECT current_path FROM security_targets WHERE id = ?", (scan["target_id"],)
-    ).fetchone()
+    current_target = (
+        connection.execute(
+            "SELECT current_path FROM security_targets WHERE id = ?", (scan["target_id"],)
+        ).fetchone()
+        if scan["target_id"] is not None
+        else None
+    )
     current_path = current_target["current_path"] if current_target is not None else None
     try:
         target = require_scan_target_identity(
