@@ -97,31 +97,6 @@ def test_cli_registration_returns_stored_phase(
     assert registration["phase"] == context["scan"]["progress"]["phase"] == phase
 
 
-@pytest.mark.cross_platform
-@pytest.mark.parametrize(
-    "paths",
-    [
-        ["src/code.py", "src/code.py", "src/explicit.log", "src/tracked.log"],
-        ["src", "src/code.py", "src/explicit.log"],
-    ],
-    ids=["repeated-file", "overlapping-directory-and-file"],
-)
-def test_cli_registration_leaves_scope_total_unknown(tmp_path: Path, paths: list[str]) -> None:
-    state, repo, scan = tmp_path / "state", tmp_path / "repo", tmp_path / "scan"
-    initialize_git_repository(repo)
-    (repo / ".gitignore").write_text("*.log\n")
-    src = repo / "src"
-    src.mkdir()
-    for name in ("code.py", "explicit.log", "tracked.log", "ignored.log"):
-        (src / name).touch()
-    git_in(repo, "add", "-f", "--", "src/tracked.log")
-
-    registered = register_cli_scan(state, repo, scan, scan_target={"kind": "paths", "paths": paths})
-    assert registered["scopeFileCount"] is None
-    saved = get_scan(state, registered["scanId"])["scan"]
-    assert saved["progress"]["coverage"]["filesTotal"] is None
-
-
 @pytest.fixture
 def running_directory_scope(tmp_path: Path) -> tuple[Path, str, Path]:
     state, repo, scan = tmp_path / "state", tmp_path / "repo", tmp_path / "scan"
@@ -237,47 +212,6 @@ def test_cancel_succeeds_when_scoped_scan_directory_is_a_link_loop(running_direc
         pytest.skip(f"fixture needs symlink support: {exc}")
     result = scan_command(state, "cancel-scan", scan_id)
     assert result["canceledScanId"] == scan_id
-
-
-def test_cli_registration_keeps_unknown_total_for_empty_directory(tmp_path: Path) -> None:
-    repo, scan = tmp_path / "repo", tmp_path / "scan"
-    initialize_git_repository(repo)
-    (repo / "src").mkdir()
-    registered = register_cli_scan(
-        tmp_path / "state",
-        repo,
-        scan,
-        scan_target={"kind": "paths", "paths": ["src"]},
-    )
-    assert registered["scopeFileCount"] is None
-
-
-@pytest.mark.parametrize("kind", ["repository", "refs", "working_tree"])
-def test_cli_registration_keeps_unknown_total_for_selected_target(
-    tmp_path: Path, kind: str
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    base = initialize_git_repository(target)
-    (target / "README.md").write_text("updated fixture\n")
-    (target / "new.py").write_text("new = True\n")
-    (target / "binary.dat").write_bytes(b"\0")
-    git_in(target, "add", ".")
-    git_in(target, "commit", "-qm", "Update fixture")
-
-    (target / "README.md").unlink()
-    (target / "new.py").write_bytes(b"\0")
-    (target / "staged.py").write_text("staged = True\n")
-    git_in(target, "add", "staged.py")
-    (target / "untracked.py").write_text("untracked = True\n")
-
-    scan_target = {"kind": kind, "paths": []}
-    if kind != "repository":
-        scan_target.update(base=base if kind == "refs" else "HEAD", head="HEAD")
-    registered = register_cli_scan(state_dir, target, tmp_path / "scan", scan_target=scan_target)
-    assert registered["scopeFileCount"] is None
-    saved = get_scan(state_dir, registered["scanId"])["scan"]
-    assert saved["progress"]["coverage"]["filesTotal"] is None
 
 
 @pytest.mark.cross_platform

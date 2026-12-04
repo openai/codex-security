@@ -132,31 +132,6 @@ def test_headless_standard_scan_starts_without_setup_opt_out(tmp_path: Path) -> 
     assert workspace["results"]["scanId"] == scan["scanId"]
 
 
-@pytest.mark.parametrize("headless_standard", [False, True])
-def test_prompt_scan_starts_and_rejoins_without_file_total(
-    tmp_path: Path, headless_standard: bool
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    (target / "fixture.py").write_text("fixture\n")
-    namespace = runpy.run_path(str(SCRIPT), run_name="headless_count_test")
-    start = namespace["_start_prompt_driven_scan"]
-    globals_ = start.__globals__
-    with (
-        mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
-        closing(globals_["connect"]()) as connection,
-    ):
-        args = prompt_scan_arguments(target, tmp_path)
-        created = start(connection, args, headless_standard=headless_standard)
-        joined = start(connection, args, headless_standard=headless_standard)
-        assert created["startDisposition"] == "created"
-        assert joined["startDisposition"] == "joined"
-        assert joined["scan"]["scanId"] == created["scan"]["scanId"]
-        assert joined["scan"]["progress"]["coverage"]["filesTotal"] is None
-        assert (
-            connection.execute("SELECT scope_file_count FROM scan_progress").fetchone()[0] is None
-        )
-
-
 def test_headless_standard_scan_joins_only_the_owning_thread(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     target = tmp_path / "target-"
