@@ -452,9 +452,53 @@ def test_prompt_scan_revalidates_target_after_database_lock_wait(
     assert calls == (2 if writer_arrival == "before_hash" else 3)
 
 
-@pytest.mark.parametrize("headless_standard", [False, True])
+@pytest.mark.parametrize("skip_revalidation", [False, True])
+def test_headless_standard_scan_revalidation_after_database_retry(
+    tmp_path: Path, skip_revalidation: bool
+) -> None:
+    state_dir, target = empty_target_paths(tmp_path)
+    (target / "fixture.py").write_text("original\n")
+    namespace = runpy.run_path(str(SCRIPT), run_name="headless_scan_retry_test")
+    start = namespace["_start_prompt_driven_scan"]
+    globals_ = start.__globals__
+    identity = mock.Mock(wraps=globals_["scan_target_identity"])
+    args = prompt_scan_arguments(target, tmp_path)
+    args.skip_revalidation = skip_revalidation
+
+    with (
+        mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
+        mock.patch.dict(globals_, {"scan_target_identity": identity}),
+        closing(globals_["connect"]()) as connection,
+    ):
+
+        class ContendedConnection:
+            begins = 0
+
+            def __getattr__(self, name):
+                return getattr(connection, name)
+
+            def execute(self, sql, *parameters):
+                if sql == "BEGIN IMMEDIATE":
+                    self.begins += 1
+                    if self.begins == 2:
+                        raise sqlite3.OperationalError("database is locked")
+                return connection.execute(sql, *parameters)
+
+        assert (
+            start(ContendedConnection(), args, headless_standard=True)["startDisposition"]
+            == "created"
+        )
+        assert identity.call_count == (1 if skip_revalidation else 3)
+        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 1
+        assert not connection.in_transaction
+        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+
+@pytest.mark.parametrize(
+    ("headless_standard", "skip_revalidation"), [(False, False), (True, False), (True, True)]
+)
 def test_concurrent_prompt_scan_starts_join_the_winner(
-    tmp_path: Path, headless_standard: bool
+    tmp_path: Path, headless_standard: bool, skip_revalidation: bool
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     (target / "fixture.py").write_text("original\n")
@@ -466,11 +510,12 @@ def test_concurrent_prompt_scan_starts_join_the_winner(
     ready = Barrier(2)
     caller = local()
     args = prompt_scan_arguments(target, tmp_path)
+    args.skip_revalidation = skip_revalidation
 
     def synchronized_identity(*args, **kwargs):
         caller.calls = getattr(caller, "calls", 0) + 1
         result = identity(*args, **kwargs)
-        if caller.calls == 2:
+        if caller.calls == (1 if skip_revalidation else 2):
             ready.wait(timeout=10)
         return result
 

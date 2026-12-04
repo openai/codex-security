@@ -922,7 +922,7 @@ def _start_prompt_driven_scan(
     busy_timeout = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
     for attempt in range(SQLITE_RETRY_ATTEMPTS):
         try:
-            # Wait before hashing, then release the writer slot while reading the target.
+            # Wait, then release the writer slot before optional fingerprint revalidation.
             connection.execute("BEGIN IMMEDIATE")
             connection.rollback()
             current_target = require_remediation_target(target_path)
@@ -937,14 +937,14 @@ def _start_prompt_driven_scan(
                 if args.mode == "diff"
                 else None
             )
-            if (
+            if not getattr(args, "skip_revalidation", False) and (
                 scan_target_identity(current_target, current_diff_target) != target_identity
                 or scan_diff_identity(current_diff_target) != diff_identity
             ):
                 raise SystemExit(
                     "The selected scan target changed while the scan was starting. Try again."
                 )
-            # If another writer arrived during hashing, retry without waiting on a stale hash.
+            # Retry on contention; default callers revalidate before trying the writer slot again.
             connection.execute("PRAGMA busy_timeout = 0")
             try:
                 connection.execute("BEGIN IMMEDIATE")
