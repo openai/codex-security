@@ -3130,6 +3130,7 @@ def _prepare_scan_finalization(
     scan_dir: Path,
     schema_dir: Path | None = None,
     *,
+    expected_manifest_digest: str | None = None,
     expected_coverage_mode: str | None = None,
     completion_binding: dict[str, Any] | None = None,
     recover_unsealed: bool = False,
@@ -3142,11 +3143,17 @@ def _prepare_scan_finalization(
     warnings: list[str] = []
     scan_dir = _require_scan_directory(scan_dir)
     schema_dir = schema_dir or Path(__file__).resolve().parent.parent / "schemas"
-    manifest = (
-        copy.deepcopy(draft_documents[0])
-        if draft_documents is not None
-        else _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
-    )
+    if draft_documents is None:
+        manifest, contents = _read_scan_local_json_bytes(
+            scan_dir, "scan-manifest.json", "scan-manifest.json"
+        )
+        if (
+            expected_manifest_digest is not None
+            and f"sha256:{hashlib.sha256(contents).hexdigest()}" != expected_manifest_digest
+        ):
+            raise ContractError("The sealed scan manifest changed after completion.")
+    else:
+        manifest = copy.deepcopy(draft_documents[0])
     scan = _require_dict(manifest, "scan", "manifest")
     if scan.get("artifacts") == []:
         del scan["artifacts"]
@@ -3302,7 +3309,7 @@ def _prepare_scan_finalization(
                 for ref in _supplementary_artifact_refs(scan, coverage)
             ],
         ]
-        if "coverageRef" not in scan:
+        if "coverageRef" not in scan and completion_binding is None:
             checkpoint_path, checkpoint_bytes = _final_review_checkpoint(scan, findings, coverage)
             scan["artifacts"].append(
                 {
@@ -3363,7 +3370,7 @@ def _write_prepared_scan_finalization(
                 scan, prepared.findings, prepared.coverage
             )
             artifact_path = "artifacts/" + checkpoint_path
-            if not (scan_dir / artifact_path).exists():
+            if any(artifact["path"] == artifact_path for artifact in scan["artifacts"]):
                 write_scan_local_bytes(scan_dir, artifact_path, contents)
             if "preservedSources" not in scan and not (scan_dir / "checkpoint-head.json").exists():
                 write_scan_local_bytes(scan_dir, checkpoint_path, contents)

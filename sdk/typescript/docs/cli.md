@@ -2591,12 +2591,15 @@ This explicit evidence can be recorded after committing a verified workbench
 patch, including when the occurrence was closed before the commit.
 Comparison reports a covered absence as resolved when every earlier occurrence
 in the group has that decision for the exact commit scanned. The later scan must
-cover committed contents, such as a clean checkout or a committed diff.
+cover each affected file as committed content, such as in a clean checkout or
+a committed diff. For directory scopes, the saved Git tree must be available
+and contain the affected files.
 Older saved results without the required revision or sealed review evidence
 remain not observed.
 A different revision, local changes, or a legacy closure without revision
 evidence leaves a covered absence not observed. An affected path explicitly
-deferred in the later scan's saved coverage also stays not observed. Excluded
+deferred in the later scan's saved coverage also stays not observed. Deferred
+work without paths can affect any covered finding. Excluded
 paths and uncertain matches remain unknown. For an absent group, `beforeTriage` in the JSON output
 lists the recorded closure decisions and their evidence. The workbench can read
 the same saved pair with `get_codex_security_scan_comparison` using

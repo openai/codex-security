@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -13,7 +15,34 @@ from test_workbench_scan_history import (
     create_cli_scan,
     save_scan_matches,
 )
+from test_workbench_setup_and_migrations import (
+    SCHEMA,
+    apply_historical_migrations,
+    create_historical_database,
+)
 from workbench_test_support import get_scan, initialize_git_repository, run_workbench, set_triage
+
+
+@pytest.mark.parametrize("preview_slot", [73, 80])
+def test_revision_preview_receipts_upgrade_without_colliding_with_main(preview_slot: int) -> None:
+    migrations = {version: (name, sql) for version, name, sql in SCHEMA.MIGRATIONS}
+    history = [(preview_slot, *migrations[83])]
+    if preview_slot == 80:
+        history.append((81, *migrations[84]))
+    connection, migrate = create_historical_database(73)
+    with closing(connection):
+        apply_historical_migrations(connection, history, "preview-time")
+        migrate(connection)
+        migrate(connection)
+        rows = {
+            row["version"]: (row["name"], row["applied_at"])
+            for row in connection.execute("SELECT * FROM schema_migrations WHERE version > 72")
+        }
+        assert {version: name for version, (name, _) in rows.items()} == {
+            version: migrations[version][0] for version in (81, 82, 83, 84)
+        }
+        assert rows[83][1] == "preview-time"
+        assert (rows[84][1] == "preview-time") is (preview_slot == 80)
 
 
 def write_legacy_triage(
@@ -196,3 +225,131 @@ def test_reasserted_triage_controls_matched_findings_and_feedback(
         assert (
             connection.execute("SELECT * FROM finding_decisions ORDER BY rowid").fetchall() == audit
         )
+
+
+@pytest.mark.parametrize("inline_review", [False, True])
+def test_verified_revision_applies_only_to_covered_committed_contents(
+    tmp_path: Path, inline_review: bool
+) -> None:
+    state, root, repo = tmp_path / "state", tmp_path / "results", tmp_path / "repository"
+    initialize_git_repository(repo)
+    (repo / "pages").mkdir()
+    (repo / "pages/i.ts").write_text("export const fixture = true;\n")
+    subprocess.run(["git", "add", "pages/i.ts"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "Add fixture path"], cwd=repo, check=True)
+    original_revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    primary = {"role": "expected_control", "path": "README.md", "startLine": 1}
+    secondary = {"role": "concrete_implementation", "path": "pages/i.ts", "startLine": 2}
+    before = create_cli_scan(
+        state, root, repo, target_revision=original_revision, locations=[primary, secondary]
+    )
+    unchanged = create_cli_scan(state, root, repo, target_revision=original_revision, finding=False)
+    (repo / "README.md").write_text("updated fixture\n")
+    subprocess.run(["git", "commit", "-qam", "Update fixture"], cwd=repo, check=True)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    def scan_revision(**options):
+        return create_cli_scan(
+            state,
+            root,
+            repo,
+            target_revision=revision,
+            finding=False,
+            inline_review=inline_review,
+            **options,
+        )
+
+    corrected = scan_revision()
+    excluded = scan_revision(paths=["README.md"])
+    deferred = scan_revision(follow_up=True, deferred_path="pages")
+    pathless = scan_revision(follow_up=True, deferred_path=None)
+    unrelated = scan_revision(follow_up=True, deferred_path="pages/[id].ts")
+    subprocess.run(["git", "replace", revision, original_revision], cwd=repo, check=True)
+    subprocess.run(["git", "reset", "--hard", revision], cwd=repo, check=True)
+    replacement = scan_revision()
+    subprocess.run(["git", "replace", "-d", revision], cwd=repo, check=True)
+    subprocess.run(["git", "reset", "--hard", revision], cwd=repo, check=True)
+    (repo / "README.md").write_text("local edit\n")
+    dirty = scan_revision()
+    row = compare_scan_pair(state, before, corrected)["findings"][0]
+    assert row["status"] == "not_observed"
+    note = "Confirmed the corrected behavior in a regression test."
+    set_triage(
+        state,
+        row["beforeOccurrenceId"],
+        "closed",
+        "--close-reason",
+        "already_fixed",
+        "--fixed-revision",
+        revision,
+        "--note",
+        note,
+    )
+    for later, status in (
+        (unchanged, "not_observed"),
+        (corrected, "resolved"),
+        (excluded, "unknown"),
+        (deferred, "not_observed"),
+        (pathless, "not_observed"),
+        (unrelated, "resolved"),
+        (replacement, "not_observed"),
+        (dirty, "not_observed"),
+    ):
+        result = compare_scan_pair(state, before, later)
+        finding = result["findings"][0]
+        assert finding["path"] == primary["path"]
+        assert finding["status"] == status
+        assert finding["beforeTriage"] == [
+            {
+                "occurrenceId": row["beforeOccurrenceId"],
+                "status": "closed",
+                "closeReason": "already_fixed",
+                "fixedRevision": revision,
+                "note": note,
+            }
+        ]
+
+
+@pytest.mark.parametrize("affected_path", ["generated/handler.py", "README.md", "./README.md"])
+@pytest.mark.parametrize("whole_repository", [False, True])
+def test_resolution_requires_committed_affected_scopes(
+    tmp_path: Path, affected_path: str, whole_repository: bool
+) -> None:
+    state, root, repo = tmp_path / "state", tmp_path / "results", tmp_path / "repository"
+    initialize_git_repository(repo)
+    (repo / ".gitignore").write_text("generated/\n")
+    subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "Ignore generated fixture"], cwd=repo, check=True)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    (repo / "generated").mkdir()
+    source = repo / "generated/handler.py"
+    source.write_text("local fixture before correction\n")
+    paths = ["."] if whole_repository else ["README.md", "generated/handler.py"]
+    before = create_cli_scan(
+        state,
+        root,
+        repo,
+        target_revision=revision,
+        paths=paths,
+        locations=[{"path": affected_path, "startLine": 1, "role": "sink"}],
+    )
+    source.write_text("local fixture after correction\n")
+    after = create_cli_scan(state, root, repo, target_revision=revision, paths=paths, finding=False)
+    occurrence = get_scan(state, before["scanId"])["scan"]["findings"][0]["occurrenceId"]
+    set_triage(
+        state,
+        occurrence,
+        "closed",
+        "--close-reason",
+        "already_fixed",
+        "--fixed-revision",
+        revision,
+        "--note",
+        "Checked the corrected behavior at the selected revision.",
+    )
+    comparison = compare_scan_pair(state, before, after)
+    assert comparison["findings"][0]["status"] == (
+        "not_observed" if affected_path.startswith("generated/") else "resolved"
+    )

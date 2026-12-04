@@ -138,12 +138,16 @@ def empty_history_paths(tmp_path: Path) -> tuple[Path, Path]:
     return tmp_path / "state", repository
 
 
-def mark_incomplete_coverage(scan_dir: Path, path: str = "src/extract.py") -> None:
+def mark_incomplete_coverage(scan_dir: Path, path: str | None = "src/extract.py") -> None:
     coverage_path = scan_dir / "coverage.json"
     coverage = json.loads(coverage_path.read_text())
     coverage["surfaces"][0]["disposition"] = "needs_follow_up"
     coverage["deferred"] = [
-        {"id": "unreviewed-path", "reason": "Review incomplete", "paths": [path]}
+        {
+            "id": "unreviewed-path",
+            "reason": "Review incomplete",
+            **({"paths": [path]} if path else {}),
+        }
     ]
     coverage_path.write_text(json.dumps(coverage))
 
@@ -221,7 +225,7 @@ def create_cli_scan(
     follow_up: bool = False,
     inline_review: bool = False,
     prepare_first: bool = False,
-    deferred_path: str = "src/extract.py",
+    deferred_path: str | None = "src/extract.py",
     inventory_count: int | None = None,
     extra_anchors: tuple[str, ...] = (),
     finding: bool = True,
@@ -1236,122 +1240,6 @@ def test_cli_scan_comparison_tracks_stable_findings_without_copying_triage(tmp_p
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
         assert connection.execute("SELECT COUNT(*) FROM findings").fetchone() == (1,)
         assert connection.execute("SELECT COUNT(*) FROM finding_occurrences").fetchone() == (2,)
-
-
-@pytest.mark.parametrize("inline_review", [False, True])
-def test_verified_revision_applies_only_to_covered_committed_contents(
-    tmp_path: Path, inline_review: bool
-) -> None:
-    state, root, repo = tmp_path / "state", tmp_path / "results", tmp_path / "repository"
-    original_revision = initialize_git_repository(repo)
-    primary = {"role": "expected_control", "path": "README.md", "startLine": 1}
-    secondary = {"role": "concrete_implementation", "path": "pages/i.ts", "startLine": 2}
-    before = create_cli_scan(
-        state, root, repo, target_revision=original_revision, locations=[primary, secondary]
-    )
-    unchanged = create_cli_scan(state, root, repo, target_revision=original_revision, finding=False)
-    (repo / "README.md").write_text("updated fixture\n")
-    subprocess.run(["git", "commit", "-qam", "Update fixture"], cwd=repo, check=True)
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-
-    def scan_revision(**options):
-        return create_cli_scan(
-            state,
-            root,
-            repo,
-            target_revision=revision,
-            finding=False,
-            inline_review=inline_review,
-            **options,
-        )
-
-    corrected = scan_revision()
-    excluded = scan_revision(paths=["README.md"])
-    deferred = scan_revision(follow_up=True, deferred_path="pages")
-    unrelated = scan_revision(follow_up=True, deferred_path="pages/[id].ts")
-    subprocess.run(["git", "replace", revision, original_revision], cwd=repo, check=True)
-    subprocess.run(["git", "reset", "--hard", revision], cwd=repo, check=True)
-    replacement = scan_revision()
-    subprocess.run(["git", "replace", "-d", revision], cwd=repo, check=True)
-    subprocess.run(["git", "reset", "--hard", revision], cwd=repo, check=True)
-    (repo / "README.md").write_text("local edit\n")
-    dirty = scan_revision()
-    row = compare_scan_pair(state, before, corrected)["findings"][0]
-    assert row["status"] == "not_observed"
-    note = "Confirmed the corrected behavior in a regression test."
-    set_triage(
-        state,
-        row["beforeOccurrenceId"],
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        "--fixed-revision",
-        revision,
-        "--note",
-        note,
-    )
-    for later, status in (
-        (unchanged, "not_observed"),
-        (corrected, "resolved"),
-        (excluded, "unknown"),
-        (deferred, "not_observed"),
-        (unrelated, "resolved"),
-        (replacement, "not_observed"),
-        (dirty, "not_observed"),
-    ):
-        result = compare_scan_pair(state, before, later)
-        finding = result["findings"][0]
-        assert finding["path"] == primary["path"]
-        assert finding["status"] == status
-        assert finding["beforeTriage"] == [
-            {
-                "occurrenceId": row["beforeOccurrenceId"],
-                "status": "closed",
-                "closeReason": "already_fixed",
-                "fixedRevision": revision,
-                "note": note,
-            }
-        ]
-
-
-@pytest.mark.parametrize("affected_path", ["generated/handler.py", "README.md", "./README.md"])
-def test_resolution_requires_committed_affected_scopes(tmp_path: Path, affected_path: str) -> None:
-    state, root, repo = tmp_path / "state", tmp_path / "results", tmp_path / "repository"
-    initialize_git_repository(repo)
-    (repo / ".gitignore").write_text("generated/\n")
-    subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "Ignore generated fixture"], cwd=repo, check=True)
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-    (repo / "generated").mkdir()
-    source = repo / "generated/handler.py"
-    source.write_text("local fixture before correction\n")
-    paths = ["README.md", "generated/handler.py"]
-    before = create_cli_scan(
-        state,
-        root,
-        repo,
-        target_revision=revision,
-        paths=paths,
-        locations=[{"path": affected_path, "startLine": 1, "role": "sink"}],
-    )
-    source.write_text("local fixture after correction\n")
-    after = create_cli_scan(state, root, repo, target_revision=revision, paths=paths, finding=False)
-    occurrence = get_scan(state, before["scanId"])["scan"]["findings"][0]["occurrenceId"]
-    set_triage(
-        state,
-        occurrence,
-        "closed",
-        "--close-reason",
-        "already_fixed",
-        "--fixed-revision",
-        revision,
-        "--note",
-        "Checked the corrected behavior at the selected revision.",
-    )
-    comparison = compare_scan_pair(state, before, after)
-    assert comparison["findings"][0]["status"] == (
-        "not_observed" if affected_path.startswith("generated/") else "resolved"
-    )
 
 
 def create_ordered_history(root: Path, anchors: tuple[str, ...]):

@@ -25,14 +25,14 @@ from finalize_scan_contract import (
     manifest_is_sealed,
 )
 from report_projection import SEVERITY_ORDER
-from review_state import review_state
+from review_state import deferred_review, finalized_deferred_review, review_state
 from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX, PRIMARY_FINDING_LOCATION_SQL
 from workbench_scan_usage import stored_scan_cost_fields
 from workbench_source_scopes import (
-    OBJECT_ID,
+    load_source_scopes,
     public_scan_recipe,
     requested_scan_paths,
-    saved_tree_scopes,
+    source_object_for_path,
 )
 from workbench_target import (
     clean_worktree_content_digest,
@@ -315,29 +315,15 @@ def coverage_summary_for_history(
     }
     if include_deferred:
         saved_scan = manifest["scan"]
-        state = None
         if "coverageRef" in saved_scan:
-            state = coverage
-        elif scan["seal_manifest_digest"] is not None:
-            # A preserved checkpoint is a finalization input, even if its digest is sealed.
-            state = saved_scan.get("reviewState")
-            try:
-                finalized = json.loads(scan["finalized_review_json"] or "null")
-            except (ValueError, RecursionError):
-                finalized = None
-            if (
-                isinstance(finalized, dict)
-                and finalized.get("manifestDigest") == scan["seal_manifest_digest"]
-            ):
-                state = finalized
-        deferred = state.get("deferred") if isinstance(state, dict) else None
-        if isinstance(deferred, list) and all(
-            isinstance(row, dict)
-            and isinstance(row.get("reason"), str)
-            and isinstance(row.get("paths", []), list)
-            and all(isinstance(path, str) for path in row.get("paths", []))
-            for row in deferred
-        ):
+            deferred = deferred_review(coverage)
+        else:
+            deferred = finalized_deferred_review(
+                scan["finalized_review_json"], scan["seal_manifest_digest"]
+            )
+            if deferred is None and scan["seal_manifest_digest"] is not None:
+                deferred = deferred_review(saved_scan.get("reviewState"))
+        if deferred is not None:
             summary["deferredReview"] = [
                 {"reason": row["reason"], "paths": row.get("paths", [])} for row in deferred
             ]
@@ -856,32 +842,44 @@ def compare_scans(
         backfill_finding_details(connection, before)
         backfill_finding_details(connection, after)
     after_coverage = read_coverage(after)
-    tree_scopes = saved_tree_scopes(after)
-    bound_scopes = [
-        record
-        for record in (tree_scopes[1] if tree_scopes is not None else [])
-        if isinstance(record, dict)
-        and isinstance(record.get("path"), str)
-        and record.get("kind") in {"file", "directory"}
-        and isinstance(record.get("objectId"), str)
-        and OBJECT_ID.fullmatch(record["objectId"])
-    ]
-    unbound_scopes = set(map(PurePosixPath, requested_scan_paths(after))) - {
-        PurePosixPath(record["path"]) for record in bound_scopes
-    }
-    after_revision = (
-        after["target_revision"]
-        if tree_scopes is not None
-        and (
-            after["diff_target_kind"] in {"commit", "range"}
-            or after["target_snapshot_digest"] == clean_worktree_content_digest()
+    after_revision = after["target_revision"]
+    target = Path(after["target_path"])
+    requested = requested_scan_paths(after)
+
+    @cache
+    def committed_scopes() -> tuple[Path, str, list[dict[str, str]]] | None:
+        if (
+            not after["source_scopes_json"]
+            or after["diff_target_kind"] not in {"commit", "range"}
+            and after["target_snapshot_digest"] != clean_worktree_content_digest()
+        ):
+            return None
+        try:
+            return load_source_scopes(after, target, requested)
+        except (OSError, SystemExit):
+            # An unavailable checkout cannot verify affected files in the saved tree.
+            return None
+
+    @cache
+    def covers_committed_path(path: str) -> bool:
+        binding = committed_scopes()
+        if binding is None:
+            return False
+        repository, tree, scopes = binding
+        # An explicitly selected path with no binding can contain local-only content.
+        bound = {PurePosixPath(scope["path"]) for scope in scopes}
+        if any(
+            _path_within(path, scope) for scope in requested if PurePosixPath(scope) not in bound
+        ):
+            return False
+        return any(
+            source_object_for_path(repository, tree, target, path, scope) for scope in scopes
         )
-        else None
-    )
+
     deferred_paths = {
         PurePosixPath(path)
         for task in after_coverage.get("deferred", [])
-        for path in task.get("paths", [])
+        for path in task.get("paths") or ["."]
     }
     before_findings = _scan_findings(connection, before["id"])
     before_paths: dict[str, set[str]] = {key: set() for key in before_findings}
@@ -967,24 +965,14 @@ def compare_scans(
             status = "not_observed"
             item["reason"] = "Review of the affected path was deferred in the later scan."
         elif (
-            after_revision
-            and "deferred" in after_coverage
-            and all(
-                any(
-                    PurePosixPath(path) == PurePosixPath(record["path"])
-                    if record["kind"] == "file"
-                    else _path_within(path, record["path"])
-                    for record in bound_scopes
-                )
-                and not any(_path_within(path, str(scope)) for scope in unbound_scopes)
-                for path in paths
-            )
+            "deferred" in after_coverage
             and all(
                 row["triage_status"] == "closed"
                 and row["close_reason"] == "already_fixed"
                 and row["fixed_revision"] == after_revision
                 for row in previous_rows
             )
+            and all(map(covers_committed_path, paths))
         ):
             status = "resolved"
         else:

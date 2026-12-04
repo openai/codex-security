@@ -40,7 +40,13 @@ from finalize_scan_contract import (
     write_threat_model_projection_if_possible,
 )
 from finalize_scan_contract import finding_candidate_id as finding_candidate_id
-from review_state import checkpoint_review_state, review_state, review_summary, uses_legacy_review
+from review_state import (
+    checkpoint_review_state,
+    finalized_deferred_review,
+    review_state,
+    review_summary,
+    uses_legacy_review,
+)
 from workbench.retained_coverage import merge_saved_results as merge_saved_results
 from workbench.saved_coverage import (
     _saved_coverage_id as _saved_coverage_id,
@@ -417,22 +423,30 @@ def coverage_for_comparison(db: Any, scan: Any) -> dict[str, Any]:
     if scan["seal_manifest_digest"] is None:
         raise SystemExit("Only sealed scans can be compared.")
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
-    db.require_recorded_manifest_digest(scan, scan_dir)
     try:
-        prepared = _prepare_scan_finalization(scan_dir)
+        prepared = _prepare_scan_finalization(
+            scan_dir, expected_manifest_digest=scan["seal_manifest_digest"]
+        )
         coverage = prepared.coverage
         sealed_scan = prepared.manifest["scan"]
         if "coverageRef" not in sealed_scan:
             # Older compact seals did not bind their final review bookkeeping.
             # A mutable checkpoint head cannot prove that no affected work was deferred.
             coverage = {key: value for key, value in coverage.items() if key != "deferred"}
+            stored = (
+                scan["finalized_review_json"] if "finalized_review_json" in scan.keys() else None
+            )
+            deferred = finalized_deferred_review(stored, scan["seal_manifest_digest"])
+            if deferred is not None:
+                coverage["deferred"] = deferred
+            # Standalone finalization can bind a review without a workbench receipt.
             checkpoints = [
                 artifact
                 for artifact in sealed_scan["artifacts"]
                 if artifact["mediaType"] == "application/json"
                 and re.fullmatch(r"artifacts/checkpoints/[0-9a-f]{64}\.json", artifact["path"])
             ]
-            if len(checkpoints) == 1:
+            if deferred is None and len(checkpoints) == 1:
                 artifact = checkpoints[0]
                 checkpoint, contents = _read_scan_local_json_bytes(
                     scan_dir, artifact["path"], "Sealed review checkpoint"
