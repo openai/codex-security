@@ -389,39 +389,35 @@ def test_record_worker_and_iteration_require_readable_mixed_namespace_paths(
     tmp_path: Path, manifest_name: str
 ) -> None:
     deep = start_empty_target_scan(tmp_path)
-    prompt, output, result = worker_paths(deep.directory, "worker")
-    result.write_text("{}")
-    extended = Path(load_script("windows_scan_local_files")._extended_path(output))
+    worker = new_worker(deep.directory, "worker")
+    worker.result.write_text("{}")
+    extended = Path(load_script("windows_scan_local_files")._extended_path(worker.artifacts))
+    extended_worker = worker._replace(artifacts=extended)
+    extended_result = extended / worker.result.name
     literal_dir = extended.with_name("worker.")
     literal_result = extended / "result.json."
     literal_dir.mkdir()
     try:
         literal_result.write_text("{}")
-        worker = str(uuid.uuid4())
-        fields = {"worker_id": worker, "prompt_path": prompt}
-        rejected = deep.upsert_worker(**fields, artifact_dir=literal_dir, check=False)
+        rejected = deep.upsert_worker(worker._replace(artifacts=literal_dir), check=False)
         assert "Verbatim-only" in rejected["stderr"]
-        deep.upsert_worker(**fields, artifact_dir=extended)
+        deep.upsert_worker(extended_worker)
         rejected = deep.upsert_worker(
-            **fields,
-            artifact_dir=extended,
+            extended_worker,
             result_path=literal_result,
             status="succeeded",
             check=False,
         )
         assert "Verbatim-only" in rejected["stderr"]
-        deep.upsert_worker(
-            **fields, artifact_dir=extended, result_path=extended / result.name, status="succeeded"
-        )
-
-        deep.upsert_worker(**fields, artifact_dir=output, result_path=result, status="succeeded")
+        deep.upsert_worker(extended_worker, result_path=extended_result, status="succeeded")
+        deep.upsert_worker(worker, result_path=worker.result, status="succeeded")
 
         iteration = str(uuid.uuid4())
         args = (
             "--worker-id",
             iteration,
             "--input-worker-id",
-            worker,
+            worker.id,
             "--no-new-streak",
             "1",
             "--consecutive-errors",
@@ -432,16 +428,16 @@ def test_record_worker_and_iteration_require_readable_mixed_namespace_paths(
             "record-deep-scan-iteration", *args, str(literal_result), check=False
         )
         assert "Verbatim-only" in rejected["stderr"]
-        deep.command("record-deep-scan-iteration", *args, str(extended / result.name))
-        deep.command("record-deep-scan-iteration", *args, str(result))
+        deep.command("record-deep-scan-iteration", *args, str(extended_result))
+        deep.command("record-deep-scan-iteration", *args, str(worker.result))
         with sqlite3.connect(deep.state_dir / "workbench.sqlite3") as connection:
             rows = connection.execute(
                 "SELECT id, result_manifest_path FROM deep_scan_workers WHERE scan_id = ?",
                 (deep.id,),
             )
             assert {identifier: Path(path) for identifier, path in rows} == {
-                worker: extended / result.name,
-                iteration: extended / result.name,
+                worker.id: extended_result,
+                iteration: extended_result,
             }
             connection.execute(
                 "UPDATE deep_scan_runs SET max_discovery_runs = discovery_runs_dispatched WHERE scan_id = ?",
