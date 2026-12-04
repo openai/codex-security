@@ -187,10 +187,41 @@ test("replaces absolute aliases of cached skills and preserves relative rules", 
       : []),
   ];
   const keep = { path: "skills/deep-security-scan/SKILL.md", enabled: true };
-  const config = [keep, ...aliases.map((path) => ({ path, enabled: true }))];
+  const rootRelative =
+    windows && /^[a-z]:/iu.test(path)
+      ? [{ path: path.slice(2), enabled: true }]
+      : [];
+  const missing = {
+    path: join(link, relative(plugin.installedRoot, blocked[1]!.path)),
+    enabled: false,
+  };
+  const config = [
+    keep,
+    ...rootRelative,
+    missing,
+    ...aliases.map((path) => ({ path, enabled: true })),
+  ];
   const actual = await scanSkillConfig({ skills: { config } }, plugin, home);
   expect(selection(actual)).toEqual(
-    selection({ skills: { config: [keep, ...blocked] } }),
+    selection({
+      skills: { config: [keep, ...rootRelative, missing, ...blocked] },
+    }),
+  );
+});
+
+test("preserves invalid cached skill rules for Codex to diagnose", async () => {
+  const { home, plugin, blocked } = await fixture();
+  const path = blocked[0]!.path;
+  const alias = `${dirname(path)}//./SKILL.md`;
+  const rules = [
+    { path, enabled: "invalid" },
+    { path: alias },
+    { path: alias, name: "ambiguous", enabled: true },
+  ];
+  const config = { skills: { config: rules } };
+  const actual = await scanSkillConfig(config, plugin, home);
+  expect(selection(resolveCodexProfile(actual))).toEqual(
+    selection({ skills: { config: [...rules, ...blocked] } }),
   );
 });
 
