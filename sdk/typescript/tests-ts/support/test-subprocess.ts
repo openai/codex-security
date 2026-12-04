@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { expect } from "bun:test";
 
@@ -40,4 +41,42 @@ export async function buildNodeModule(entrypoint: string, outdir: string) {
   });
   expect(built.success).toBe(true);
   return built.outputs[0]!.path;
+}
+
+export async function waitForProcessExit(
+  pid: number,
+  attempts = 250,
+): Promise<void> {
+  if (!Number.isSafeInteger(pid) || pid < 1) {
+    throw new Error(`Invalid test process ID: ${pid}`);
+  }
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+      throw error;
+    }
+    if (process.platform === "linux") {
+      const state = await readFile(`/proc/${pid}/stat`, "utf8").catch(
+        () => undefined,
+      );
+      if (state === undefined || /\) Z /u.test(state)) return;
+    }
+    await Bun.sleep(20);
+  }
+  throw new Error(`Test process ${pid} did not exit.`);
+}
+
+export async function bounded<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  message: string,
+): Promise<T> {
+  const timeout = Promise.withResolvers<never>();
+  using _timer = setTimeout(
+    () => timeout.reject(new Error(message)),
+    timeoutMs,
+  );
+  return await Promise.race([promise, timeout.promise]);
 }

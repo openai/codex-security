@@ -1,3 +1,4 @@
+import { requestNativeResult } from "./support/native-request.js";
 import { execNodePython, runNodePython } from "./support/python-probe.js";
 import { useTestPython } from "./support/python.js";
 import { nodeCommand } from "./support/shell.js";
@@ -44,7 +45,6 @@ import {
   sep,
   win32,
 } from "node:path";
-import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
@@ -1090,40 +1090,14 @@ for await (const line of createInterface({ input: process.stdin })) {
             windowsHide: true,
           },
         );
-        const closed = once(child, "close");
-        const lines = createInterface({ input: child.stdout });
-        let stderr = "";
-        child.stderr.on("data", (chunk) => (stderr += chunk));
-        const send = (id: number, method: string, params: unknown) =>
-          child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
-        try {
-          send(1, "initialize", {
-            clientInfo: { name: "synthetic_legacy_root", version: "1" },
-            capabilities: { experimentalApi: true },
-          });
-          for await (const line of lines) {
-            const response = JSON.parse(line);
-            if (response.error) throw new Error(JSON.stringify(response.error));
-            if (response.id === 1) {
-              child.stdin.write(
-                JSON.stringify({ method: "initialized", params: {} }) + "\n",
-              );
-              send(2, "mcpServerStatus/list", { detail: "full" });
-            }
-            if (response.id === 2) return response.result.data[0];
-          }
-          throw new Error(`Native MCP status did not finish: ${stderr}`);
-        } finally {
-          lines.close();
-          child.stdin.end();
-          child.kill();
-          const timeout = setTimeout(() => child.kill("SIGKILL"), 5_000);
-          try {
-            await closed;
-          } finally {
-            clearTimeout(timeout);
-          }
-        }
+        const result = await requestNativeResult(
+          child,
+          "synthetic_legacy_root",
+          "mcpServerStatus/list",
+          { detail: "full" },
+          "terminate",
+        );
+        return result.data[0];
       };
       // Drain both clients before fixture cleanup, including when one fails.
       const results = await Promise.allSettled([

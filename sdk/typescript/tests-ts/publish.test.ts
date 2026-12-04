@@ -2,7 +2,10 @@ import { sha256 } from "./support/finding-identity.js";
 import { readJsonLines } from "./support/json.js";
 import { cancelInspection } from "./support/workbench-fakes.js";
 import { resolving } from "./support/promises.js";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import {
+  runTestInSubprocess,
+  waitForProcessExit,
+} from "./support/test-subprocess.js";
 import { nodeCommand } from "./support/shell.js";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -533,26 +536,6 @@ async function publicationEventsFile(handoffFile: string): Promise<string> {
   );
   expect(files).toHaveLength(1);
   return join(directory, files[0]!);
-}
-
-async function processHasExited(pid: number): Promise<boolean> {
-  if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    try {
-      process.kill(pid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
-      throw error;
-    }
-    if (process.platform === "linux") {
-      const state = await readFile(`/proc/${pid}/stat`, "utf8").catch(
-        () => undefined,
-      );
-      if (state === undefined || /\) Z /u.test(state)) return true;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  return false;
 }
 
 describe("skip-recorded publication", () => {
@@ -3302,8 +3285,8 @@ describe("connected Linear publication", () => {
           if (process.platform !== "win32")
             expect(posixKill).toEqual([-parent, "SIGKILL"]);
         }
-        expect(await processHasExited(parent)).toBe(true);
-        expect(await processHasExited(descendant)).toBe(true);
+        await waitForProcessExit(parent, 100);
+        await waitForProcessExit(descendant, 100);
         const receipt = join(
           directory,
           "state",
