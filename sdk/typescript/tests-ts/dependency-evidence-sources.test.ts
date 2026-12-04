@@ -56,7 +56,7 @@ test("an investigator can cite only completed calls to its selected evidence too
   );
   expect(servers).toEqual({ deployments });
   const call = {
-    type: "mcp_tool_call",
+    type: "mcpToolCall",
     status: "completed",
     server: "deployments",
     tool: "lookup",
@@ -67,7 +67,8 @@ test("an investigator can cite only completed calls to its selected evidence too
   const capture = createDependencyEvidenceCapture(servers, (failed) =>
     failures.push(failed),
   );
-  const record = (item: unknown) => capture({ type: "item.completed", item });
+  const record = (item: unknown) =>
+    capture({ method: "item/completed", params: { item } });
   const captured = record(call);
   expect(captured).toEqual({
     server: call.server,
@@ -114,7 +115,7 @@ test("captures resource reads linked by a successful lookup on the same server a
   const capture = createDependencyEvidenceCapture(servers);
   const uri = "profile://workloads/example";
   const lookup = {
-    type: "mcp_tool_call",
+    type: "mcpToolCall",
     server: "primary",
     tool: "profiles.lookup",
     arguments: { workload: "example" },
@@ -122,36 +123,41 @@ test("captures resource reads linked by a successful lookup on the same server a
     result: { content: [{ type: "resource_link", uri, name: "samples" }] },
   };
   const resource = (server: string) => ({
-    type: "item.completed",
-    item: {
-      type: "mcp_tool_call",
-      server,
-      tool: "read_mcp_resource",
-      arguments: { server, uri },
-      status: "completed",
-      result: {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              server,
-              uri,
-              contents: [
-                { uri, text: "Observed sample from the example workload." },
-              ],
-            }),
-          },
-        ],
+    method: "item/completed",
+    params: {
+      item: {
+        type: "mcpToolCall",
+        server,
+        tool: "read_mcp_resource",
+        arguments: { server, uri },
+        status: "completed",
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                server,
+                uri,
+                contents: [
+                  { uri, text: "Observed sample from the example workload." },
+                ],
+              }),
+            },
+          ],
+        },
       },
     },
   });
-  capture({ type: "item.completed", item: { ...lookup, status: "failed" } });
+  capture({
+    method: "item/completed",
+    params: { item: { ...lookup, status: "failed" } },
+  });
   expect(capture(resource("primary"))).toBeUndefined();
-  expect(capture({ type: "item.completed", item: lookup })?.tool).toBe(
-    "profiles.lookup",
-  );
+  expect(
+    capture({ method: "item/completed", params: { item: lookup } })?.tool,
+  ).toBe("profiles.lookup");
   expect(capture(resource("primary"))?.result).toEqual(
-    resource("primary").item.result,
+    resource("primary").params.item.result,
   );
   expect(capture(resource("secondary"))).toBeUndefined();
   expect(

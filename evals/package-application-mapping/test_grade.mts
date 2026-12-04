@@ -124,7 +124,7 @@ test("reads only the host graph's tool output from the reviewed report", () => {
   const result = query(shared.expected.applications.map(edge));
   const call = {
     server: "dependency_investigation",
-    tool: "query_codex_security_graph",
+    tool: "query-graph",
     result: { structuredContent: result },
   };
   const report = {

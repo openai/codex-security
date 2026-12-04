@@ -214,8 +214,11 @@ async function contracts(fixture) {
   await jsonFile(join(out, "scripted-report.json"), report);
   const grade = gradeStack(report, fixture, { reviewed: false });
   const tampered = structuredClone(report);
-  tampered.vulnerabilities[0].analyses[0].coverage.observations[0].frames[0].frame.package.version =
-    "0.2.0";
+  const { receipts } = tampered.vulnerabilities[0].analyses[0].evidence;
+  const sink = Object.values(receipts).find(
+    (row) => row.selection?.record.at(-1) === 0,
+  );
+  sink.result.package.version = "0.2.0";
   assert.throws(
     () => gradeStack(tampered, fixture, { reviewed: false }),
     /original capture selection/u,

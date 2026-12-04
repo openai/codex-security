@@ -365,26 +365,9 @@ test("native focus-metavariable supplies the actual candidate range and caller",
   assert.equal(call.line, 2);
   assert.equal(call.step.from.name, "wrapper");
   assert.equal(result.complete, false);
-  assert.deepEqual(result.limits, ["hop limit"]);
-  const followed = await s.tracer.trace({
-    ...input(["wrapper.py"], [rule]),
-    max_hops: 1,
-  });
-  assert.equal(followed.complete, false);
-  assert.ok(
-    followed.scopes.some(({ reason }) =>
-      /model-authored rules/.test(reason ?? ""),
-    ),
-  );
-  assert.ok(
-    followed.scopes.some(
-      ({ scope, hops }) =>
-        scope.kind === "file" &&
-        scope.symbol === "wrapper" &&
-        scope.rules === undefined &&
-        hops === 1,
-    ),
-  );
+  assert.deepEqual(result.limits, []);
+  assert.equal(result.scopes.length, 1);
+  assert.match(result.scopes[0].reason ?? "", /model-authored rules/);
 });
 
 test("missing model rules never invoke OpenGrep, including version probes", async (t) => {
@@ -514,17 +497,14 @@ test("normal graph session accepts rules and retains full host proof before proj
   });
   t.after(() => session.close());
   const rules = [basic("decode(...)", "session-rule")];
-  const raw = await session.call(
-    "trace_codex_security_code",
-    input(["calls.py"], rules),
-  );
+  const raw = await session.call("trace-code", input(["calls.py"], rules));
   assert.ok(Array.isArray(raw.ruleExecutions));
   assert.ok(Array.isArray(raw.trace));
   assert.deepEqual(raw.ruleExecutions[0].config, { rules });
   assert.equal(raw.trace.length, 1);
-  const bounded = session.boundTraceResponse(raw);
+  const bounded = boundTraceResponse(raw);
   assert.equal(JSON.stringify(bounded).includes('"pattern"'), false);
-  const summary = await session.call("query_codex_security_graph", {});
+  const summary = await session.call("query-graph", {});
   assert.equal(summary.code_paths_found, 1);
   assert.ok(Array.isArray(summary.ruleExecutions));
   assert.equal(summary.ruleExecutions.length, 1);
