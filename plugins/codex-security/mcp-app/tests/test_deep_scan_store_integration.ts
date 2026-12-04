@@ -109,11 +109,16 @@ async function testJoiningCallerAdmission(
       await mkdir(historical);
       const name = process.platform === "win32" ? "git.exe" : "git";
       await writeFile(path.join(historical, name), "", { mode: 0o755 });
-      await owner.begin({
+      const previous = await owner.begin({
         targetPath: historical,
         threadId: "other",
         scanRoot,
       });
+      await owner.claimCoordinator({
+        scanId: previous.scanId,
+        threadId: "other",
+      });
+      await owner.fail(previous.scanId, "Historical fixture", "interrupted");
       delete process.env.CODEX_SECURITY_GIT;
       process.env.PATH = historical + path.delimiter + originalPath;
     }
