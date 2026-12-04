@@ -162,14 +162,16 @@ limits, and aggregation and reporting can continue afterward.
 
 ### Worker speed
 
-If the host supplies the launching turn’s speed at scan creation, Deep Scan
-saves it for discovery workers and finding comparisons across resumes. Selecting
-Default overrides a faster tier in the worker’s Codex config. On hosts that omit the
-turn’s speed, each worker uses the Codex configuration it loads. To keep a scan
-at Default on those hosts, leave `service_tier = "default"` in the worker’s
-config for the duration of the scan, including any resumes. Other scans that
-load the same config also use that setting. The usual config file is
-`$CODEX_HOME/config.toml`, or `~/.codex/config.toml` when `$CODEX_HOME` is unset.
+At scan creation, Deep Scan saves the launching turn’s speed if the host
+supplies it. Discovery workers and finding comparisons use the saved speed
+across resumes. A saved Default overrides a faster tier in the worker’s Codex
+config.
+
+When no speed was saved, workers use the effective Codex config they load on
+each launch. For Default across resumes, leave `service_tier = "default"` in
+that config. This setting also applies to other scans that load the same config.
+The usual config file is `$CODEX_HOME/config.toml`, or `~/.codex/config.toml`
+when `$CODEX_HOME` is unset.
 
 ## Settings
 
