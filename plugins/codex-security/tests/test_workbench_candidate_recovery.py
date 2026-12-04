@@ -247,7 +247,7 @@ def test_stopped_reducer_candidates_without_coverage_preserve_scope(
 ) -> None:
     state_dir, codex_home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path)
     worker_id, result_path = accepted_standard_worker(state_dir, codex_home, scan_dir, scan_id)
-    _, reducer_path, _ = committed_standard_reducer(
+    _, reducer_path = committed_standard_reducer(
         state_dir, codex_home, scan_dir, scan_id, worker_id, result_path
     )
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
@@ -455,7 +455,7 @@ def test_recovery_preserves_bound_worker_owner_over_imported_metadata(
     result_b.write_text(json.dumps(draft_b))
     source_paths = [result_a, result_b, checkpoint]
     if source == "legacy-reducer":
-        _, reducer_path, _ = committed_standard_reducer(
+        _, reducer_path = committed_standard_reducer(
             state_dir,
             codex_home,
             scan_dir,
