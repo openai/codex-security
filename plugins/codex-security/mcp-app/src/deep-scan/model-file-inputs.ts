@@ -71,16 +71,15 @@ export async function readModelFileInputs(
 
 export class DeepScanModelInputRecoveryError extends Error {}
 
-/** Include the user and native profile settings Codex loads beneath worker overrides. */
-export async function workerModelInputConfig(
-  environment: Record<string, string>,
-  runtime: { config: Record<string, unknown>; nativeProfile?: string },
+/** Read the user and native profile settings Codex loads beneath worker overrides. */
+export async function* workerConfigDocuments(
+  environment: NodeJS.ProcessEnv,
+  nativeProfile?: string,
   signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
+) {
   const home = environment.CODEX_HOME || join(homedir(), ".codex");
   const files = ["config.toml"];
-  if (runtime.nativeProfile) files.push(runtime.nativeProfile + ".config.toml");
-  const inherited: Record<string, unknown> = {};
+  if (nativeProfile) files.push(nativeProfile + ".config.toml");
   for (const file of files) {
     let config;
     try {
@@ -99,6 +98,21 @@ export async function workerModelInputConfig(
         { cause },
       );
     }
+    yield { home, config };
+  }
+}
+
+export async function workerModelInputConfig(
+  environment: Record<string, string>,
+  runtime: { config: Record<string, unknown>; nativeProfile?: string },
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const inherited: Record<string, unknown> = {};
+  for await (const { home, config } of workerConfigDocuments(
+    environment,
+    runtime.nativeProfile,
+    signal,
+  )) {
     for (const key of modelInputSettings) {
       const value = config[key];
       if (typeof value === "string")

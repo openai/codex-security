@@ -14,6 +14,7 @@ import {
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { stringify as stringifyToml } from "smol-toml";
 import { assertFlagPair } from "./assertions.ts";
 import { readJson } from "./support/json.ts";
 import {
@@ -50,7 +51,8 @@ export async function testExecutorExecutablePinning() {
   }
   try {
     await testWindowsExecutableSuffixes();
-    await testConfigCheckoutExcluded();
+    for (const kind of ["project", "agent", "skill", "tls"] as const)
+      await testConfigCheckoutExcluded(kind);
     await testExecutorRetriesInitialMissingExecutable();
     await testExecutorPinsCodexExecutableAcrossWorkers();
     await testExecutorRejectsChangedPinnedExecutable();
@@ -62,7 +64,9 @@ export async function testExecutorExecutablePinning() {
     syncBuiltinESMExports();
   }
 
-  async function testConfigCheckoutExcluded() {
+  async function testConfigCheckoutExcluded(
+    kind: "project" | "agent" | "skill" | "tls",
+  ) {
     await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
       await writeFile(promptPath, "synthetic executable selection");
       const selected = path.join(fixture.root, "selected-checkout");
@@ -90,14 +94,57 @@ export async function testExecutorExecutablePinning() {
       }
       const name = path.basename(trusted);
       const previousPath = process.env.PATH;
+      const previousConfigPath = process.env.CODEX_SECURITY_CONFIG_PATH;
+      const previousHome = process.env.CODEX_HOME;
       try {
+        if (kind !== "project") {
+          const configs = {
+            agent: {
+              agents: Object.fromEntries(
+                sources.map((file, index) => [
+                  `agent${index}`,
+                  { config_file: file },
+                ]),
+              ),
+            },
+            skill: {
+              skills: { config: sources.map((file) => ({ path: file })) },
+            },
+            tls: {
+              otel: {
+                exporter: {
+                  "otlp-http": {
+                    tls: {
+                      "ca-certificate": sources[0],
+                      "client-certificate": sources[1],
+                    },
+                  },
+                },
+              },
+            },
+          };
+          const text = stringifyToml(configs[kind]);
+          if (kind === "skill") {
+            // A native MCP launch can inherit the Codex home with no SDK snapshot.
+            const home = path.join(fixture.root, "codex-home");
+            await mkdir(home);
+            await writeFile(path.join(home, "config.toml"), text);
+            process.env.CODEX_HOME = home;
+            delete process.env.CODEX_SECURITY_CONFIG_PATH;
+          } else {
+            const snapshot = path.join(fixture.root, "worker.toml");
+            await writeFile(snapshot, text);
+            process.env.CODEX_SECURITY_CONFIG_PATH = snapshot;
+          }
+        }
+        const configSourcePaths = kind === "project" ? sources : undefined;
         for (const checkout of [selected, destination]) {
           const blocked = path.join(checkout, "bin", name);
           await copyFile(trusted, blocked);
           process.env.CODEX_CLI_PATH = blocked;
           const executor = new CodexSdkWorkerExecutor({
             parentSandbox,
-            configSourcePaths: sources,
+            configSourcePaths,
           });
           await assert.rejects(
             executor.run(request),
@@ -115,7 +162,7 @@ export async function testExecutorExecutablePinning() {
         ].join(path.delimiter);
         const executor = new CodexSdkWorkerExecutor({
           parentSandbox,
-          configSourcePaths: sources,
+          configSourcePaths,
         });
         assert.equal(
           (await executor.run(request)).threadId,
@@ -128,6 +175,8 @@ export async function testExecutorExecutablePinning() {
         );
       } finally {
         restoreEnv("PATH", previousPath);
+        restoreEnv("CODEX_SECURITY_CONFIG_PATH", previousConfigPath);
+        restoreEnv("CODEX_HOME", previousHome);
       }
     });
   }

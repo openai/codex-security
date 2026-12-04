@@ -43,19 +43,6 @@ export interface ResolvedDeepScanConfig {
   document: TomlTable;
 }
 
-export function absoluteModelFilePaths(
-  config: JsonObject,
-  environment: ProcessEnvironment,
-): string[] {
-  const selected = resolveCodexProfile(config);
-  return MODEL_FILE_SETTINGS.flatMap((key) => {
-    const value = selected[key];
-    if (typeof value !== "string" || !value) return [];
-    const path = expandHome(value, environment);
-    return isAbsolute(path) ? [path] : [];
-  });
-}
-
 /** File inputs that identify source checkouts during saved interpreter discovery. */
 export function scanConfigSourcePaths(
   config: JsonObject,
@@ -92,20 +79,26 @@ export async function requireDeepScanExecutable(
   command: string,
   paths: readonly string[],
   signal?: AbortSignal,
+  checkoutSources: readonly string[] = [],
 ): Promise<void> {
   const canonical = await realpath(command).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return canonicalConfigPath(command);
   });
-  for (const path of paths) {
-    const roots = await executableSourceRoots(path, signal);
-    if (
-      roots.some((root) => isWithin(root, command) || isWithin(root, canonical))
-    ) {
-      throw new CodexSecurityError(
-        "The selected Codex executable is inside a protected configuration checkout.",
-      );
-    }
+  const roots = await Promise.all([
+    ...paths.map((path) => executableSourceRoots(path, signal)),
+    ...checkoutSources.map((path) => gitProtectionRoots(path, signal)),
+  ]);
+  if (
+    roots.some((paths) =>
+      paths.some(
+        (root) => isWithin(root, command) || isWithin(root, canonical),
+      ),
+    )
+  ) {
+    throw new CodexSecurityError(
+      "The selected Codex executable is inside a protected configuration checkout.",
+    );
   }
 }
 

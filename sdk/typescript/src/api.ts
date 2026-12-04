@@ -136,7 +136,6 @@ import {
   type SeverityRubricSnapshot,
 } from "./severity-rubric.js";
 import {
-  absoluteModelFilePaths,
   scanConfigSourcePaths,
   deepScanOptions,
   requireDeepScanExecutable,
@@ -3007,11 +3006,16 @@ export class CodexSecurity {
               workerProviderEnvironment,
             )
           : undefined;
-      if (configPaths?.model.length && !hosted)
+      if (
+        configPaths &&
+        (configPaths.model.length || configPaths.nested.length) &&
+        !hosted
+      )
         await requireDeepScanExecutable(
           this.#codexCommand().command,
           configPaths.model,
           signal,
+          configPaths.nested,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -5737,15 +5741,17 @@ export class CodexSecurity {
         scanCodexHome(this.#dependencies.environment),
       );
       if (deepScan) {
-        const files = absoluteModelFilePaths(
+        const { model, nested } = scanConfigSourcePaths(
           requestedConfig,
+          undefined,
           this.#dependencies.environment,
         );
-        if (files.length)
+        if (model.length || nested.length)
           await requireDeepScanExecutable(
             this.#codexCommand().command,
-            files,
+            model,
             signal,
+            nested,
           );
       }
       const commandAuth = hasCommandAuth(requestedConfig);
