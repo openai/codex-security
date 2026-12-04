@@ -584,8 +584,8 @@ malformed results reject the promise. Failed, blocked, or interrupted operations
 can leave partial workspace changes for the caller to inspect or discard.
 
 For a committed credential or a confirmed runtime disclosure, `verified` and
-`no_change` describe the current
-source. A result with `credentialRevocationPending: true` needs an owner to
+`no_change` describe the current source. A result with
+`credentialRevocationPending: true` needs an owner to
 revoke the old credential or confirm its retirement. The verification report
 describes that follow-up. Codex never tries the exposed credential.
 

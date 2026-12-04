@@ -95,7 +95,8 @@ result validation finished; it does not imply that a patch fixed the finding:
   still works. If the selected mode cannot establish that, use `inconclusive`
   unless the evidence shows the finding is still vulnerable.
 
-For a credential exposed in source, `patch.status` describes code cleanup.
+For a committed credential or a confirmed runtime disclosure, `patch.status`
+describes code cleanup.
 When `patch.credentialRevocationPending` is `true`, show the owner action in
 `patch.verification` and keep the credential finding open. The owner can revoke
 the old credential or deploy a replacement and disable the old value. A

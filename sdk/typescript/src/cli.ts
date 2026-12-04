@@ -10866,6 +10866,8 @@ async function runFindingPatches(
           );
         } else if (parsed.data.status === "verified" && !changed) {
           patch = failed("No patch was applied; 0 files changed.");
+        } else if (parsed.data.status === "no_change" && changed) {
+          patch = failed("Patch changed files but reported no change.");
         } else {
           patch = parsed.data;
         }
@@ -10890,10 +10892,11 @@ async function runFindingPatches(
     }
     const title = safePatchText(finding.title);
     const label =
-      patch.credentialRevocationPending &&
+      patch.status.toUpperCase() +
+      (patch.credentialRevocationPending &&
       (patch.status === "verified" || patch.status === "no_change")
-        ? "REVOCATION PENDING"
-        : patch.status.toUpperCase();
+        ? " · REVOCATION PENDING"
+        : "");
     stderr.write(
       `  ${label}  ${title}${patch.reason === undefined ? "" : `: ${safePatchText(patch.reason)}`}\n`,
     );

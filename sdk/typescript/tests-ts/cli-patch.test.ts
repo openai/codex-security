@@ -2316,6 +2316,31 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test("rejects an already-fixed report when the patch actually changed source", async () => {
+    const fixtures = await publicationFixtures(initialPatchFiles);
+    const outcome = await runWorkflow(
+      ["scan", "--patch", "--fail-on-severity", "high", "--json"],
+      {
+        ...fixtures,
+        onCodex: async (args, output) => {
+          await writeFile(
+            join(fixtures.currentDirectory, "src/finding-1.ts"),
+            "unverified edit\n",
+          );
+          completePatches(args, output, "no_change");
+          return 0;
+        },
+      },
+    );
+    expect(outcome.exitCode, outcome.stderr).toBe(2);
+    expect(JSON.parse(outcome.stdout).patches).toMatchObject([
+      {
+        status: "failed",
+        reason: "Patch changed files but reported no change.",
+      },
+    ]);
+  });
+
   test("does not publish blocked, unchanged, or repository-external patches", async () => {
     const reason = "Revoke the exposed token with its issuer.";
     const scan = ["scan", "--patch"];
