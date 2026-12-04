@@ -1080,3 +1080,9 @@ def test_projection_normalizes_invalid_legacy_code_evidence_bounds(
         ],
     )
     assert rendered_location in markdown
+
+
+def test_plain_text_skips_markdown_span_processing(monkeypatch) -> None:
+    monkeypatch.setattr(PROJECTION, "MARKDOWN_SPAN_RE", None)
+    for value in ("", "Plain text and /path/file.py", "https://example.com/?a=1&b=2"):
+        assert PROJECTION._escape_markdown(value) == value
