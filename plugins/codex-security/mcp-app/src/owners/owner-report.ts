@@ -2,7 +2,8 @@ import { z } from "zod";
 import {
   collectOwnerEvidence,
   collectGitOwnerEvidence,
-  type ownerRepository,
+  findingsAtScanRevision,
+  ownerRepository,
 } from "./owner-evidence.js";
 import { CodexSecurityError, errorMessage } from "../checkout/errors.js";
 import type {
@@ -12,6 +13,7 @@ import type {
   OwnerEvidence,
   OwnerFinding,
   OwnerPolicy,
+  OwnerResolver,
 } from "./types.js";
 
 const text = z.string().refine((value) => value.trim().length > 0);
@@ -47,6 +49,19 @@ export const decisionSchema = z.strictObject({
   ),
   reason: text,
 });
+
+export const ownerResolver: OwnerResolver = {
+  findingsAtScanRevision,
+  decisionJsonSchema: () => z.toJSONSchema(decisionSchema),
+  async prepare(repository, findings, environment, signal) {
+    const inputs = findingSchema.array().parse(findings);
+    const git = await ownerRepository(repository, environment, signal);
+    return {
+      revision: git.revision,
+      resolve: (policy) => ownerResults(git, inputs, signal, policy),
+    };
+  },
+};
 
 type RankedResult = Pick<
   OwnerSuggestion,

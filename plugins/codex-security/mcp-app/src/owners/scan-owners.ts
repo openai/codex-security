@@ -2,29 +2,10 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { once } from "node:events";
 import { findingsAtScanRevision, ownerRepository } from "./owner-evidence.js";
-import {
-  decisionSchema,
-  findingSchema,
-  ownerResult,
-  ownerResults,
-} from "./owner-report.js";
-
+import { findingSchema, ownerResult } from "./owner-report.js";
 import { pathToFileURL } from "node:url";
-import { z } from "zod";
-import type { OwnerResolver } from "./types.js";
 
-export const ownerResolver: OwnerResolver = {
-  findingsAtScanRevision,
-  decisionJsonSchema: () => z.toJSONSchema(decisionSchema),
-  async prepare(repository, findings, environment, signal) {
-    const inputs = findingSchema.array().parse(findings);
-    const git = await ownerRepository(repository, environment, signal);
-    return {
-      revision: git.revision,
-      resolve: (policy) => ownerResults(git, inputs, signal, policy),
-    };
-  },
-};
+export { ownerResolver } from "./owner-report.js";
 
 async function main() {
   const [, , repository, revision] = process.argv;

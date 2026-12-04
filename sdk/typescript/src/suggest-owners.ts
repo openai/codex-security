@@ -1,6 +1,6 @@
 import { tmpdir } from "node:os";
 import { scanCodexHome } from "./api.js";
-import { ownerPlugin, withOwnerErrors } from "./owner-plugin.js";
+import { ownerPlugin } from "./owner-plugin.js";
 import type {
   OwnerFinding,
   OwnerSuggestion,
@@ -52,13 +52,11 @@ export async function suggestOwnersInternal(
 ): Promise<OwnerSuggestions> {
   options.signal?.throwIfAborted();
   const owners = await ownerPlugin();
-  const session = await withOwnerErrors(() =>
-    owners.prepare(
-      repository,
-      findings,
-      options.environment ?? process.env,
-      options.signal,
-    ),
+  const session = await owners.prepare(
+    repository,
+    findings,
+    options.environment ?? process.env,
+    options.signal,
   );
   const configured = scanModelConfiguration(
     await mergedCodexConfig(

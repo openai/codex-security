@@ -22,10 +22,13 @@ from workbench_test_support import (
     empty_target_scan,
     fail_scan,
     get_scan,
+    git_in,
     initialize_git_repository,
     load_script,
     mark_deep_coordinator_succeeded,
     read_review_state,
+    register_scan,
+    repository_recipe,
     resume_deep_scan,
     run_workbench,
     save_workspace,
@@ -72,24 +75,10 @@ def register_cli_scan(
     recipe_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scan_dir.mkdir(mode=0o700)
-    return run_workbench(
-        state_dir,
-        "register-cli-scan",
-        "--repository",
-        str(target),
-        "--scan-dir",
-        str(scan_dir),
-        "--recipe-json",
-        json.dumps(
-            {
-                **(recipe_fields or {}),
-                "config": {},
-                "mode": "standard",
-                "repository": str(target),
-                "target": scan_target or {"kind": "repository", "paths": []},
-            }
-        ),
-    )
+    recipe = {**(recipe_fields or {}), **repository_recipe(target)}
+    if scan_target:
+        recipe["target"] = scan_target
+    return register_scan(state_dir, target, scan_dir, recipe=recipe)
 
 
 @pytest.mark.parametrize(
@@ -108,33 +97,6 @@ def test_cli_registration_returns_stored_phase(
     assert registration["phase"] == context["scan"]["progress"]["phase"] == phase
 
 
-@pytest.mark.cross_platform
-@pytest.mark.parametrize(
-    "paths",
-    [
-        ["src/code.py", "src/code.py", "src/explicit.log", "src/tracked.log"],
-        ["src", "src/code.py", "src/explicit.log"],
-    ],
-    ids=["repeated-file", "overlapping-directory-and-file"],
-)
-def test_cli_registration_saves_deduplicated_scope_estimate(
-    tmp_path: Path, paths: list[str]
-) -> None:
-    state, repo, scan = tmp_path / "state", tmp_path / "repo", tmp_path / "scan"
-    initialize_git_repository(repo)
-    (repo / ".gitignore").write_text("*.log\n")
-    src = repo / "src"
-    src.mkdir()
-    for name in ("code.py", "explicit.log", "tracked.log", "ignored.log"):
-        (src / name).touch()
-    subprocess.run(["git", "add", "-f", "--", "src/tracked.log"], cwd=repo, check=True)
-
-    registered = register_cli_scan(state, repo, scan, scan_target={"kind": "paths", "paths": paths})
-    assert registered["scopeFileCount"] == 3
-    saved = get_scan(state, registered["scanId"])["scan"]
-    assert saved["progress"]["coverage"]["filesTotal"] == 3
-
-
 @pytest.fixture
 def running_directory_scope(tmp_path: Path) -> tuple[Path, str, Path]:
     state, repo, scan = tmp_path / "state", tmp_path / "repo", tmp_path / "scan"
@@ -146,7 +108,6 @@ def running_directory_scope(tmp_path: Path) -> tuple[Path, str, Path]:
     registered = register_cli_scan(
         state, repo, scan, scan_target={"kind": "paths", "paths": ["src"]}
     )
-    assert registered["scopeFileCount"] == 3
     return state, registered["scanId"], scan / "scoped-source-input.receipt.json"
 
 
@@ -171,10 +132,14 @@ def test_refresh_scope_count_retries_after_writer_releases_lock(
     assert get_scan(state, scan_id)["scan"]["progress"]["coverage"]["filesTotal"] == 0
 
 
-def test_refresh_scope_count_preserves_estimate_for_invalid_reports(
+def test_refresh_scope_count_preserves_reported_count_for_invalid_reports(
     running_directory_scope, tmp_path: Path
 ) -> None:
     state, scan_id, report = running_directory_scope
+    write_scoped_count(report, scan_id, tmp_path / "repo", 3)
+    assert scan_command(state, "update-progress", scan_id, "--refresh-scope-file-count") == {
+        "scopeFileCount": 3
+    }
 
     def assert_ignored() -> None:
         assert scan_command(state, "update-progress", scan_id, "--refresh-scope-file-count") == {
@@ -221,21 +186,6 @@ def test_scan_transition_records_reported_scope_count(
     assert get_scan(state, scan_id)["scan"]["progress"]["coverage"]["filesTotal"] == reported_count
 
 
-def test_completion_retains_registration_estimate_without_a_report(
-    running_directory_scope, tmp_path: Path
-) -> None:
-    state, scan_id, report = running_directory_scope
-    write_completed_contract(
-        report.parent,
-        scan_id,
-        tmp_path / "repo",
-        include_paths=["src"],
-        coverage_mode="scoped_path",
-    )
-    result = scan_command(state, "complete-scan", scan_id)
-    assert result["scan"]["progress"]["coverage"]["filesTotal"] == 3
-
-
 def test_cancel_succeeds_when_scoped_scan_directory_is_a_link_loop(running_directory_scope) -> None:
     state, scan_id, report = running_directory_scope
     scan_dir = report.parent
@@ -248,52 +198,9 @@ def test_cancel_succeeds_when_scoped_scan_directory_is_a_link_loop(running_direc
     assert result["canceledScanId"] == scan_id
 
 
-def test_cli_registration_counts_empty_git_directory_scope(tmp_path: Path) -> None:
-    repo, scan = tmp_path / "repo", tmp_path / "scan"
-    initialize_git_repository(repo)
-    (repo / "src").mkdir()
-    registered = register_cli_scan(
-        tmp_path / "state",
-        repo,
-        scan,
-        scan_target={"kind": "paths", "paths": ["src"]},
-    )
-    assert registered["scopeFileCount"] == 0
-
-
-@pytest.mark.parametrize(
-    ("kind", "expected"), [("repository", 4), ("refs", 2), ("working_tree", 3)]
-)
-def test_cli_registration_counts_the_selected_target(
-    tmp_path: Path, kind: str, expected: int
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target"
-    base = initialize_git_repository(target)
-    (target / "README.md").write_text("updated fixture\n")
-    (target / "new.py").write_text("new = True\n")
-    (target / "binary.dat").write_bytes(b"\0")
-    subprocess.run(["git", "add", "."], cwd=target, check=True)
-    subprocess.run(["git", "commit", "-qm", "Update fixture"], cwd=target, check=True)
-
-    (target / "README.md").unlink()
-    (target / "new.py").write_bytes(b"\0")
-    (target / "staged.py").write_text("staged = True\n")
-    subprocess.run(["git", "add", "staged.py"], cwd=target, check=True)
-    (target / "untracked.py").write_text("untracked = True\n")
-
-    scan_target = {"kind": kind, "paths": []}
-    if kind != "repository":
-        scan_target.update(base=base if kind == "refs" else "HEAD", head="HEAD")
-    registered = register_cli_scan(state_dir, target, tmp_path / "scan", scan_target=scan_target)
-    assert registered["scopeFileCount"] == expected
-    saved = get_scan(state_dir, registered["scanId"])["scan"]
-    assert saved["progress"]["coverage"]["filesTotal"] == expected
-
-
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("missing_object", ["head_blob", "base_blob", "base_tree"])
-def test_diff_registration_keeps_unknown_total_for_missing_local_objects(
+def test_diff_registration_does_not_fetch_missing_local_objects(
     tmp_path: Path, missing_object: str
 ) -> None:
     target = tmp_path / "target"
@@ -324,16 +231,12 @@ def test_diff_registration_keeps_unknown_total_for_missing_local_objects(
     missing.chmod(0o600)  # Git marks loose objects read-only on Windows.
     missing.unlink()
 
-    state_dir = tmp_path / "state"
-    registered = register_cli_scan(
-        state_dir,
+    register_cli_scan(
+        tmp_path / "state",
         target,
         tmp_path / "scan",
         scan_target={"kind": "refs", "paths": [], "base": base, "head": "HEAD"},
     )
-    assert registered["scopeFileCount"] is None
-    saved = get_scan(state_dir, registered["scanId"])["scan"]
-    assert saved["progress"]["coverage"]["filesTotal"] is None
     assert (
         subprocess.run(
             ["git", "-C", str(target), "cat-file", "-e", oid],
@@ -345,7 +248,7 @@ def test_diff_registration_keeps_unknown_total_for_missing_local_objects(
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("entry_point", ["register-cli-scan", "start-scan"])
-def test_working_tree_change_during_count_prevents_registration(
+def test_working_tree_change_during_preparation_prevents_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_point: str
 ) -> None:
     state_dir, target = tmp_path / "state", tmp_path / "target"
@@ -354,14 +257,14 @@ def test_working_tree_change_during_count_prevents_registration(
     source.write_text("selected version\n")
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state_dir))
     db = load_script("workbench_db")
-    count = db.scan_scope_file_count
+    capture_scopes = db.capture_source_scopes
 
-    def count_then_change(*args):
-        total = count(*args)
+    def capture_then_change(*args, **kwargs):
+        scopes = capture_scopes(*args, **kwargs)
         source.write_text("changed during registration\n")
-        return total
+        return scopes
 
-    monkeypatch.setattr(db, "scan_scope_file_count", count_then_change)
+    monkeypatch.setattr(db, "capture_source_scopes", capture_then_change)
     if entry_point == "register-cli-scan":
         scan_dir = tmp_path / "scan"
         scan_dir.mkdir(mode=0o700)
@@ -400,7 +303,7 @@ def _start_diff_scan_with_draft(tmp_path: Path, kind: str) -> tuple[Path, Path, 
     target = tmp_path / "target"
     base = initialize_git_repository(target)
     (target / "README.md").write_text("changed fixture\n")
-    subprocess.run(["git", "commit", "-qam", "Update fixture"], cwd=target, check=True)
+    git_in(target, "commit", "-qam", "Update fixture")
     head = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=target, check=True, capture_output=True, text=True
     ).stdout.strip()
@@ -517,7 +420,7 @@ def test_completion_binds_diff_snapshot_digest(
         expected = f"codex-security-snapshot/v1:sha256:{digest}"
     sealed_manifest = json.loads(manifest_path.read_text())
     assert sealed_manifest["scan"]["target"]["snapshotDigest"] == expected
-    assert sealed_manifest["scan"]["sealedAt"]
+    assert sealed_manifest["scan"]["artifacts"]
     sealed_artifacts = _sealed_artifacts(scan_dir)
     for _ in range(2):
         completed = scan_command(state_dir, "complete-scan", scan_id)
@@ -650,7 +553,7 @@ def test_cli_scan_completes_when_draft_omits_registered_target(
         assert target["snapshotDigest"] == registered_target["requiredSnapshotDigest"]
     if target_kind != "directory_snapshot":
         assert target["revision"] == registered["targetRevision"]
-    assert manifest["scan"]["sealedAt"]
+    assert manifest["scan"]["artifacts"]
     assert (scan_dir / "report.md").is_file()
 
 
@@ -692,7 +595,7 @@ def test_cli_scan_completes_when_draft_omits_registered_scope(
     assert coverage["includePaths"] == expected_scope["includePaths"]
     assert coverage["excludePaths"] == expected_scope["excludePaths"]
     assert coverage["mode"] == "scoped_path"
-    assert manifest["scan"]["sealedAt"]
+    assert manifest["scan"]["artifacts"]
     assert (scan_dir / "report.md").is_file()
 
 
@@ -707,7 +610,7 @@ def test_prepared_completion_does_not_publish_scan_before_acceptance(tmp_path: P
 
     assert prepared["scan"]["progress"]["status"] == "running"
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["sealedAt"]
+    assert manifest["scan"]["artifacts"]
     assert (scan_dir / "report.md").is_file()
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
         assert connection.execute(
@@ -838,8 +741,8 @@ def test_scoped_cli_completion_adopts_registered_revision_kind(tmp_path: Path) -
     initialize_git_repository(target)
     (target / "app").mkdir()
     (target / "app" / "main.py").write_text("print('fixture')\n")
-    subprocess.run(["git", "add", "app"], cwd=target, check=True)
-    subprocess.run(["git", "commit", "-qm", "Add app"], cwd=target, check=True)
+    git_in(target, "add", "app")
+    git_in(target, "commit", "-qm", "Add app")
     revision = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=target,
@@ -883,7 +786,7 @@ def test_full_repository_completion_adopts_registered_revision_kind(tmp_path: Pa
     state_dir = tmp_path / "state"
     target = tmp_path / "target"
     revision = initialize_git_repository(target)
-    subprocess.run(["git", "checkout", "--detach", revision], cwd=target, check=True)
+    git_in(target, "checkout", "--detach", revision)
     scan_dir = tmp_path / "scan"
     registered = register_cli_scan(state_dir, target, scan_dir)
     assert registered["contract"]["target"]["allowedKinds"] == ["git_revision"]
@@ -950,7 +853,7 @@ def test_cli_completion_adopts_diff_kind_with_bound_range_digest(tmp_path: Path)
     target = tmp_path / "target"
     initialize_git_repository(target)
     (target / "README.md").write_text("second fixture\n")
-    subprocess.run(["git", "commit", "-qam", "Second commit"], cwd=target, check=True)
+    git_in(target, "commit", "-qam", "Second commit")
     scan_dir = tmp_path / "scan"
     registered = register_cli_scan(
         state_dir,
@@ -1122,7 +1025,7 @@ def test_completion_populates_workbench_owned_unsealed_envelope(
     }
     assert sealed_manifest["scan"]["startedAt"] == stored_started_at
     assert sealed_manifest["scan"]["completedAt"] == stored_completed_at
-    assert sealed_manifest["scan"]["sealedAt"] == stored_completed_at
+    assert sealed_manifest["scan"]["completedAt"] == stored_completed_at
     assert "coverageRef" not in sealed_manifest["scan"]
     assert not (scan_dir / "coverage.json").exists()
     assert sealed_manifest["scan"]["findingsRef"] == "findings.json"
@@ -1740,7 +1643,7 @@ def test_completion_retry_preserves_missing_writeup_warning(tmp_path: Path, mode
     assert "completion commit failed" in rejected["stderr"]
     pending = get_scan(state_dir, scan_id)["scan"]
     assert pending["progress"]["status"] == "running"
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["sealedAt"]
+    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
     assert "writeup" not in json.loads(path.read_text())["findings"][0]
     sealed_bytes = {
         name: (scan_dir / name).read_bytes()

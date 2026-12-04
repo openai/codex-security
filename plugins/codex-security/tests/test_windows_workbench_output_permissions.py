@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
-import base64
 import ctypes
 import io
 import json
@@ -349,18 +347,18 @@ def test_registration_restores_output_when_checkout_is_replaced_before_commit(
             connection.execute("UPDATE scans SET status = 'failed' WHERE id = ?", (previous_id,))
             connection.commit()
             previous_file.write_bytes(b"previous result")
-        count_files = workbench_db.scan_scope_file_count
+        capture_scopes = workbench_db.capture_source_scopes
 
-        def replace_target(*args):
-            count = count_files(*args)
+        def replace_target(*args, **kwargs):
+            scopes = capture_scopes(*args, **kwargs)
             original = target.with_name("original checkout")
             target.rename(original)
             target.mkdir()
             (target / "source.py").write_bytes((original / "source.py").read_bytes())
-            return count
+            return scopes
 
         with monkeypatch.context() as patch:
-            patch.setattr(workbench_db, "scan_scope_file_count", replace_target)
+            patch.setattr(workbench_db, "capture_source_scopes", replace_target)
             if not full_ids:
                 patch.setattr(windows_scan_local_files, "_full_directory_id", lambda *args: None)
             # An archived scan already owns the registered target. Its ownership check
@@ -427,11 +425,9 @@ def test_deep_resume_reads_both_pinned_directory_identities(
         "replaced child",
         "different recorded volume",
         "missing child",
-        "deletable child",
-        "delete child right",
     ],
 )
-def test_deep_resume_requires_the_registered_protected_directories(
+def test_deep_resume_requires_the_registered_directories(
     deep_registration, tmp_path: Path, change: str
 ) -> None:
     state, output, register = deep_registration
@@ -450,9 +446,7 @@ def test_deep_resume_requires_the_registered_protected_directories(
         (previous / retained.name).rename(retained)
     elif change == "replaced child":
         retained.rename(tmp_path / "original child")
-        windows_scan_local_files.create_private_directory(
-            retained, exist_ok=False, scan_output=True
-        )
+        retained.mkdir()
     elif change == "different recorded volume":
         identity = windows_scan_local_files.deep_resume_output_identity(output)
         identity[0] ^= 1 << 32  # The low 32 bits and both file IDs still match.
@@ -461,12 +455,8 @@ def test_deep_resume_requires_the_registered_protected_directories(
                 "UPDATE scans SET windows_resume_output_identity = ? WHERE id = ?",
                 (json.dumps(identity), scan_id),
             )
-    elif change == "missing child":
-        retained.rmdir()
-    elif change == "deletable child":
-        grant(retained, "(DE)")
     else:
-        grant(output, "(DC)")
+        retained.rmdir()
 
     # Even a populated replacement cannot downgrade a recorded binding to legacy recovery.
     (output / "checkpoint.json").write_text("{}")
@@ -487,7 +477,7 @@ def test_legacy_windows_resume_keeps_populated_output_and_rejects_unbound_empty_
             "UPDATE scans SET windows_resume_output_identity = NULL WHERE id = ?", (scan_id,)
         )
     retained = output / windows_scan_local_files.DEEP_RESUME_DIRECTORY
-    # Neither a private directory nor a lookalike retained child proves legacy ownership.
+    # A lookalike retained child does not establish the legacy directory identity.
     for has_guard in (True, False):
         if not has_guard:
             retained.rmdir()
@@ -539,26 +529,22 @@ def test_resume_verification_failure_rolls_back_the_created_handle(
             connection.execute("UPDATE scans SET status = 'failed' WHERE id = ?", (old_id,))
             connection.commit()
             previous_file.write_bytes(b"original result")
-        original_grants = windows_scan_local_files._output_directory_grants
 
-        def competing_reader(handle, path, **options):
-            if path == retained and "expected_descriptor" in options:
-                # The original handle is already held when verification starts.
-                # Propagate the real sharing error to interrupt this registration.
-                contender = windows_scan_local_files._create_file(
-                    retained,
-                    access=windows_scan_local_files._FILE_TRAVERSE,
-                    share=0,
-                    disposition=windows_scan_local_files._OPEN_EXISTING,
-                    flags=windows_scan_local_files._FILE_FLAG_BACKUP_SEMANTICS
-                    | windows_scan_local_files._FILE_FLAG_OPEN_REPARSE_POINT,
-                )
-                with contender:
-                    pytest.fail("An exclusive reader opened the tentative resume directory")
-            return original_grants(handle, path, **options)
+        def competing_reader(_parent, _child, path):
+            # Propagate the sharing error to interrupt registration during verification.
+            contender = windows_scan_local_files._create_file(
+                path,
+                access=windows_scan_local_files._FILE_TRAVERSE,
+                share=0,
+                disposition=windows_scan_local_files._OPEN_EXISTING,
+                flags=windows_scan_local_files._FILE_FLAG_BACKUP_SEMANTICS
+                | windows_scan_local_files._FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+            with contender:
+                pytest.fail("An exclusive reader opened the tentative resume directory")
 
         with monkeypatch.context() as patch:
-            patch.setattr(windows_scan_local_files, "_output_directory_grants", competing_reader)
+            patch.setattr(windows_scan_local_files, "_pinned_resume_identity", competing_reader)
             with pytest.raises(OSError) as failure:
                 register(archive=archive, connection=connection)
         assert (getattr(failure.value, "winerror", None) or failure.value.errno) == 32
@@ -630,92 +616,31 @@ def test_missing_output_drive_reports_a_filesystem_error() -> None:
     pytest.skip("requires an unavailable drive letter")
 
 
-def test_scan_directory_checks_parent_replacement_rights(tmp_path: Path) -> None:
-    shared = tmp_path / "shared"
-    selected = shared / "selected"
-    selected.mkdir(parents=True)
-    grant(shared, "(AD)")
-    scan = storage.create_private_temporary_directory(selected, prefix="scan_")
-    assert workbench_db.require_canonical_scan_directory(scan) == scan
-    grant(selected, "(DE)")
-    with pytest.raises(OSError, match="can be replaced"):
-        storage.create_private_temporary_directory(selected, prefix="next_")
-    with pytest.raises(SystemExit, match="can be replaced"):
-        workbench_db.require_canonical_scan_directory(scan)
+def test_workbench_storage_inherits_windows_permissions(deep_registration, tmp_path: Path) -> None:
+    state, output, register = deep_registration
+    grant(tmp_path, "(OI)(CI)M")
+    grant(output, "(DC)")
+    (output / "old").write_bytes(b"previous scan")
+    scan_id = register(archive=True)["scanId"]
+    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "original-thread")
+    assert scan_command(state, "get-cli-scan-resume", scan_id)["scanDir"] == str(output)
+    [archived] = tmp_path.glob("output.previous-*")
+    assert (archived / "old").read_bytes() == b"previous scan"
 
+    target = tmp_path / "target"
+    storage.create_private_directory(target, scan_output=True)
+    temporary = storage.create_private_temporary_directory(target, prefix="scan_")
+    retained = output / windows_scan_local_files.DEEP_RESUME_DIRECTORY
 
-@pytest.mark.parametrize("right", ["WA", "WD"])
-def test_registration_checks_reparse_access_before_archiving(tmp_path: Path, right: str) -> None:
-    output = tmp_path / "output"
-    output.mkdir()
-    grant(output, f"({right})")
-    args = argparse.Namespace(scan_dir=output, archive_existing=False, archived_scan_dir=None)
-    with pytest.raises(SystemExit, match="reparse point"):
-        workbench_db.require_cli_scan_directory(tmp_path / "repo", args)
+    def dacl(path: Path) -> str:
+        saved = tmp_path / "permissions.txt"
+        subprocess.run(["icacls.exe", str(path), "/save", str(saved)], check=True)
+        return saved.read_text(encoding="utf-16-le").splitlines()[1]
 
-    saved = output / "result"
-    saved.write_text("synthetic result")
-    assert workbench_db.require_canonical_scan_directory(output) == output
-    args.archive_existing = True
-    with pytest.raises(SystemExit, match="reparse point"):
-        workbench_db.require_cli_scan_directory(tmp_path / "repo", args)
-    assert saved.read_text() == "synthetic result"
-
-
-@pytest.mark.skipif(
-    os.environ.get("GITHUB_ACTIONS") != "true",
-    reason="creates a disposable local account on a hosted Windows runner",
-)
-def test_native_directory_write_rights_for_setting_reparse_data(tmp_path: Path) -> None:
-    grant(tmp_path, "(OI)(CI)RX")
-    target = tmp_path / "synthetic target"
-    target.mkdir()
-    (target / "src").mkdir()
-    make_junction(tmp_path / "source junction", target)
-    leaves = {
-        "write attributes": "(WA)",
-        "write data": "(WD)",
-        "write data and attributes": "(WD,WA)",
-        "writable control": "M",
-    }
-    for name, rights in leaves.items():
-        leaf = tmp_path / name
-        leaf.mkdir()
-        grant(leaf, rights)
-
-    intermediate = tmp_path / "intermediate"
-    child = intermediate / "src"
-    storage.create_private_directory(child)
-    grant(child, "RX")
-    grant(intermediate, "(RD,RA,REA,RC,S,X,DC,WA)")
-    with pytest.raises(SystemExit, match="can be replaced"):
-        workbench_db.require_canonical_scan_directory(child)
-
-    script = Path(__file__).with_name("windows-other-user-access.ps1").read_text(encoding="utf-8")
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    subprocess.run(
-        [
-            str(powershell),
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            base64.b64encode(script.encode("utf-16-le")).decode("ascii"),
-        ],
-        env={**os.environ, "CODEX_SECURITY_TEST_REPARSE_PARENT": str(tmp_path)},
-        check=True,
-    )
-    for name in leaves:
-        assert (tmp_path / name).resolve() == target
-    assert child.resolve() == target / "src"
-
-
-def test_delete_child_and_parent_reparse_rights_require_no_create_grant(tmp_path: Path) -> None:
-    parent = tmp_path / "parent"
-    output = parent / "output"
-    output.mkdir(parents=True)
-    grant(parent, "(DC,WA)")
-    with pytest.raises(SystemExit, match="can be replaced"):
-        workbench_db.require_canonical_scan_directory(output)
+    for directory in (state, output, retained, target, temporary):
+        ordinary = directory.with_name(f"{directory.name}.ordinary")
+        ordinary.mkdir()
+        assert dacl(directory) == dacl(ordinary)
 
 
 @pytest.mark.parametrize("existing", [True, False], ids=["initial-selection", "concurrent-create"])
@@ -734,10 +659,10 @@ def test_generated_target_name_must_be_an_ordinary_directory(
     else:
         open_relative = windows_scan_local_files._relative_output_directory
 
-        def create_competing_directory(parent, basename, descriptor=None):
-            if descriptor is not None and basename == project.name:
+        def create_competing_directory(parent, basename, disposition):
+            if basename == project.name:
                 make_junction(segment, other)
-            return open_relative(parent, basename, descriptor)
+            return open_relative(parent, basename, disposition)
 
         monkeypatch.setattr(
             windows_scan_local_files, "_relative_output_directory", create_competing_directory
@@ -751,54 +676,25 @@ def test_generated_target_name_must_be_an_ordinary_directory(
     assert not list(other.iterdir())
 
 
-@pytest.mark.parametrize("junction", [False, True], ids=["ordinary-directory", "junction"])
-def test_private_temporary_directory_rejects_post_creation_substitution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, junction: bool
-) -> None:
-    parent = tmp_path / "shared"
-    parent.mkdir()
-    grant(parent, "(OI)(CI)R")
-    external = tmp_path / "external"
-    external.mkdir()
-    substituted: list[Path] = []
-    verify = windows_scan_local_files.verify_private_scan_root
-
-    def replace_before_verification(path: Path, descriptor: object) -> Path:
-        path.rmdir()
-        if junction:
-            make_junction(path, external)
-        else:
-            path.mkdir()  # An ordinary replacement inherits its parent's DACL.
-        substituted.append(path)
-        return verify(path, descriptor)
-
-    monkeypatch.setattr(
-        windows_scan_local_files, "verify_private_scan_root", replace_before_verification
-    )
-    try:
-        reason = "canonical and non-reparse" if junction else "private owner or DACL"
-        with pytest.raises(OSError, match=reason):
-            storage.create_private_temporary_directory(parent, prefix="scan_")
-    finally:
-        for path in substituted:
-            path.rmdir()
-
-    assert list(external.iterdir()) == []
-
-
-def test_parent_remains_in_place_while_verifying_new_output(
+def test_new_output_and_parent_remain_pinned_through_verification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     parent = tmp_path / "parent"
     moved = tmp_path / "moved"
     parent.mkdir()
+    verify = windows_scan_local_files._verify_directory
+    verified = []
 
-    def rename_parent(_path: Path, _information: int) -> None:
-        parent.rename(moved)
-        pytest.fail("Renamed the parent during verification")
+    def try_replacement(handle, path):
+        if path.parent == parent:
+            for directory in (parent, path):
+                with pytest.raises(PermissionError) as error:
+                    directory.rename(moved)
+                assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION
+            verified.append(path)
+        verify(handle, path)
 
-    monkeypatch.setattr(windows_scan_local_files, "_directory_security_descriptor", rename_parent)
-    with pytest.raises(PermissionError) as error:
-        storage.create_private_temporary_directory(parent, prefix="scan_")
-    assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION
-    parent.rename(moved)
+    monkeypatch.setattr(windows_scan_local_files, "_verify_directory", try_replacement)
+    created = storage.create_private_temporary_directory(parent, prefix="scan_")
+    assert verified == [created]
+    created.rename(moved)

@@ -2,7 +2,7 @@ import { join } from "node:path";
 import type { ScanResult } from "./result.js";
 import type { ScanArtifactRestorer } from "./runtime.js";
 import type { ReadOnlyCodexOptions } from "./scan-comparison.js";
-import { ownerPlugin, withOwnerErrors } from "./owner-plugin.js";
+import { ownerPlugin } from "./owner-plugin.js";
 import {
   suggestOwnersFromScan,
   type SuggestOwnersOptions,
@@ -31,13 +31,11 @@ export async function writeScanOwnerSuggestions(
   const { findingsAtScanRevision } = await ownerPlugin();
   const report = await suggestOwnersFromScan(
     repository,
-    await withOwnerErrors(() =>
-      findingsAtScanRevision(
-        repository,
-        revision,
-        result.findings.findings,
-        options.signal,
-      ),
+    await findingsAtScanRevision(
+      repository,
+      revision,
+      result.findings.findings,
+      options.signal,
     ),
     options,
   );

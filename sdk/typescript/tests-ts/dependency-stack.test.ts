@@ -1,0 +1,684 @@
+import { expect, spyOn, test } from "bun:test";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { main, runCodexSkillCommand } from "../src/cli.js";
+import { parse as parseToml } from "smol-toml";
+import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import {
+  validateTriggerAnalysis,
+  lookupDependencyAdvisory,
+} from "../src/exploitability/advisory.js";
+import {
+  captureObservations,
+  indexStackPacket,
+  prepareStackInput,
+} from "../src/exploitability/analyzers/stacks/packet.js";
+import { resolveSink } from "../src/exploitability/analyzers/stacks/sinks.js";
+import { capture, dependencies } from "./cli-fixtures.js";
+import { git } from "./git-fixture.js";
+import { createCliTest } from "./support/cli-run.js";
+import {
+  synthesisAnswer,
+  submitDependencyAnswer,
+  checkReportSchema,
+} from "./support/dependency-report-fixtures.js";
+import { requestMetadata } from "./support/request-metadata.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+const cve = "CVE-2099-0001";
+const condition = "Caller controls the decoder input.";
+async function sample(
+  root: string,
+  bindSource: boolean,
+  callerSource = "export function request(bytes) {\n  return decode(bytes);\n}\n",
+) {
+  const repo = join(root, "target");
+  await mkdir(repo);
+  git(repo, "init", "--quiet");
+  await writeFile(join(repo, "app.js"), callerSource);
+  git(repo, "add", "app.js");
+  git(
+    repo,
+    "-c",
+    "commit.gpgSign=false",
+    "commit",
+    "--quiet",
+    "-m",
+    "Add sample caller",
+  );
+  const sha = git(repo, "rev-parse", "HEAD");
+  const source = {
+    id: "input",
+    function: "request",
+  };
+  const sink = {
+    id: "decode",
+    function: "decode",
+    package: "sample-codec",
+    versionScheme: "semver",
+    affectedVersions: ["<2.0.0"],
+    preconditions: [condition],
+  };
+  const stack = {
+    labels: { service: "decoder" },
+    frames: [
+      {
+        name: "decode",
+        offset: "9007199254740993",
+        package: {
+          name: sink.package,
+          version: "1.0.0",
+          provenance: "sample process",
+        },
+        ...(bindSource && { sourceRevision: sha }),
+      },
+      { name: "request", location: "app.js", line: 2 },
+    ],
+  };
+  const documents = {
+    sources: { format: "codex-security.sources/v2", sources: [source] },
+    sinks: {
+      format: "codex-security.sinks/v2",
+      cve,
+      advisory: {
+        url: "https://example.invalid/advisories/decoder",
+        summary: "Sample decoder accepts an invalid length.",
+      },
+      sinks: [sink],
+    },
+    stacks: {
+      format: "codex-security.stacks/v2",
+      captures: [
+        {
+          origin: "debugger backtrace",
+          query: {
+            selectors: { function: sink.function },
+            coverage: "complete",
+            window: {
+              start: "2026-01-01T00:00:00Z",
+              end: "2026-01-02T00:00:00Z",
+            },
+          },
+          stacks: [stack],
+        },
+      ],
+    },
+  };
+  for (const [role, doc] of Object.entries(documents))
+    await writeFile(join(root, role + ".json"), JSON.stringify(doc));
+  return {
+    repo,
+    sourcesPath: join(root, "sources.json"),
+    sinksPath: join(root, "sinks.json"),
+    stacksPath: join(root, "stacks.json"),
+  };
+}
+
+test("only known PyPI sinks normalize package names when matching frames", () => {
+  const sink = {
+    id: "decode",
+    function: "decode",
+    package: "sample-codec",
+    versionScheme: "pep440",
+    affectedVersions: ["==1.0.0"],
+    preconditions: [],
+  };
+  const capture = {
+    stacks: [
+      {
+        frames: [
+          {
+            name: "decode",
+            package: {
+              name: "Sample._Codec",
+              version: "1.0.0",
+              provenance: "loaded module",
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const matches = (extra: { ecosystem?: string }) =>
+    captureObservations(capture, 0, [resolveSink({ ...sink, ...extra })])[0]!
+      .sinkMatches;
+  expect(matches({ ecosystem: "PyPI" })).toEqual([
+    { sinkId: "decode", rawIndex: 0 },
+  ]);
+  expect(matches({ ecosystem: "npm" })).toEqual([]);
+  expect(matches({ ecosystem: " PyPI " })).toEqual([]);
+  expect(matches({})).toEqual([]);
+});
+
+test("trigger analysis checks quotations and addresses each supplied sink", async () => {
+  const quote = "The decoder must accept a caller-supplied length.";
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async () => Response.json({ id: cve, details: quote }),
+  );
+  const sink = {
+    function: "decode",
+    package: "codec",
+    versionScheme: "semver",
+    affectedVersions: ["<2"],
+    preconditions: [],
+  };
+  const input = {
+    cve,
+    advisoryDetails: advisories,
+    sinks: [
+      { ...sink, id: "decode" },
+      { ...sink, id: "another" },
+    ],
+  };
+  const condition = {
+    label: "Caller controls length.",
+    advisoryId: cve,
+    quote,
+  };
+  const first = { sinkId: "decode", conditions: [condition] };
+  const second = { sinkId: "another", conditions: [] };
+  const analyze = async (output: (typeof first)[]) =>
+    validateTriggerAnalysis(input, output);
+  expect(await analyze([first, second])).toEqual([first, second]);
+  await expect(analyze([first])).rejects.toThrow(/Missing trigger analysis/);
+  await expect(analyze([first, first])).rejects.toThrow(/repeated sink/);
+  for (const changed of [
+    { quote: "Only under an invented configuration." },
+    { advisoryId: "other" },
+  ]) {
+    await expect(
+      analyze([
+        { ...first, conditions: [{ ...condition, ...changed }] },
+        second,
+      ]),
+    ).rejects.toThrow(/exact quote/);
+  }
+});
+
+test("the stack process gets a private Codex home and can write only its workspace", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-process-");
+  const home = join(dir.path, "user");
+  const work = join(dir.path, "work");
+  const target = join(dir.path, "target");
+  await Promise.all([home, work, target].map((path) => mkdir(path)));
+  git(target, "init", "--quiet");
+  await writeFile(
+    join(home, "config.toml"),
+    [
+      'model_provider = "sample"',
+      "[model_providers.sample]",
+      'name = "Sample"',
+      'base_url = "https://example.invalid"',
+      'env_key = "SAMPLE_PROVIDER_TOKEN"',
+      "[mcp_servers.ambient]",
+      'command = "unused"',
+    ].join("\n"),
+  );
+  const stdout = capture(),
+    stderr = capture();
+  const script = `
+    const fs = require("node:fs"), path = require("node:path");
+    const home = process.env.CODEX_HOME, cfg = path.join(home, "config.toml");
+    const result = {
+      home, inherited: fs.existsSync(cfg) && fs.readFileSync(cfg, "utf8").includes("mcp_servers.ambient"),
+      policy: process.argv.find(a => a.startsWith("permissions.dependency_investigation=")),
+    };
+    console.log(JSON.stringify({type:"item.completed",item:{id:"r",type:"agent_message",text:JSON.stringify(result)}}));
+    console.log(JSON.stringify({type:"turn.completed"}));
+  `;
+  const status = await runCodexSkillCommand(
+    ["-e", script, "--"],
+    {
+      command: "exploitability",
+      auth: "auto",
+      stackTarget: target,
+      directory: work,
+      stdout: stdout.stream,
+      stderr: stderr.stream,
+    },
+    { command: process.execPath },
+    {
+      PATH: process.env["PATH"],
+      CODEX_HOME: home,
+      SAMPLE_PROVIDER_TOKEN: "test",
+    },
+  );
+  expect(status, stderr.text()).toBe(0);
+  const observed = JSON.parse(stdout.text());
+  expect(observed.home).not.toBe(home);
+  expect(observed.inherited).toBe(false);
+  expect(parseToml(observed.policy)).toMatchObject({
+    permissions: {
+      dependency_investigation: {
+        network: { enabled: false },
+        filesystem: {
+          ":root": "read",
+          [work]: { ".": "write" },
+          [home]: { ".": "deny" },
+          [observed.home]: { ".": "deny" },
+        },
+      },
+    },
+  });
+});
+
+test("invalid captures and catalogs fail before either analyzer starts", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-glob-");
+  const { repo, stacksPath, sinksPath } = await sample(dir.path, false);
+  await writeFile(
+    sinksPath,
+    JSON.stringify({ format: "codex-security.sinks/v2", cve, sinks: [] }),
+  );
+  const folder = join(dir.path, "captures");
+  await mkdir(folder);
+  await writeFile(join(folder, "batch-a.json"), await readFile(stacksPath));
+  await writeFile(join(folder, "batch-broken.json"), "{");
+  await writeFile(
+    join(folder, "legacy.json"),
+    JSON.stringify({ format: "codex-security.sampled-stacks/v1", queries: [] }),
+  );
+  await writeFile(
+    join(folder, "empty.json"),
+    JSON.stringify({
+      format: "codex-security.stacks/v2",
+      captures: [{ stacks: [] }],
+    }),
+  );
+  await symlink(stacksPath, join(folder, "link.json"));
+  using lookup = spyOn(globalThis, "fetch").mockRejectedValue(
+    new Error("unexpected network access"),
+  );
+  let calls = 0;
+  const d = dependencies({
+    currentDirectory: repo,
+    async onCodex() {
+      calls++;
+      return 1;
+    },
+  });
+  d.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
+  for (const [pattern, message] of [
+    ["no-such-*.json", /no stack capture files/i],
+    ["batch-*.json", /batch-broken.json/],
+    ["legacy.json", /stacks\/v2|unsupported/i],
+    ["empty.json", /query|empty/i],
+    ["link.json", /symlink|symbolic link|regular file/i],
+    ["../", /Supply at least one sink/],
+  ] as const) {
+    const io = createCliTest(main);
+    const code = await io.runCli(
+      [
+        "exploitability",
+        "check",
+        cve,
+        "--analyzer-input",
+        "stacks=../captures/" + pattern,
+      ],
+      d,
+    );
+    expect(code).not.toBe(0);
+    expect(io.stderr.text()).toMatch(message);
+  }
+  expect(calls).toBe(0);
+  expect(lookup).not.toHaveBeenCalled();
+});
+
+test("capture parsing preserves input positions, empty searches, and opaque catalog metadata", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-inputs-");
+  const files = await sample(dir.path, true);
+  const load = (path: string) => readFile(path, "utf8").then(JSON.parse);
+  const docs = await load(files.stacksPath);
+  const [capture] = docs.captures;
+  capture.stacks[0].observedAt = "2026-01-02T00:00:00.000001Z";
+  capture.query.selectors.labels = { service: "different" };
+  capture.query.selectors.extra = JSON.parse('{"__proto__":{"value":true}}');
+  docs.captures.push(
+    { query: { coverage: "complete" }, stacks: [] },
+    { query: { coverage: "partial" }, stacks: [] },
+  );
+  await writeFile(files.stacksPath, JSON.stringify(docs));
+  const options = { repository: files.repo, input: dir.path, cve };
+  const packet = await prepareStackInput(options);
+  expect(packet.stacks).toEqual(docs);
+  expect(packet.inputDigest).toMatch(/^[a-f0-9]{64}$/);
+  const { items } = indexStackPacket(packet);
+  expect(items.map((i) => [i.id, i.status])).toEqual([
+    ["captures/0/stacks/0", "observed"],
+    ["captures/1", "no_match"],
+    ["captures/2", "no_coverage"],
+  ]);
+  await expect(
+    prepareStackInput({ ...options, endpointScope: { sinks: ["other"] } }),
+  ).rejects.toThrow(/absent/);
+  const sources = await load(files.sourcesPath);
+  sources.sources[0].id = "decode";
+  await writeFile(files.sourcesPath, JSON.stringify(sources));
+  await expect(prepareStackInput(options)).rejects.toThrow(
+    /duplicate|repeated/i,
+  );
+});
+
+test("a glob preserves identical captures from separate files in lexical order", async () => {
+  await using dir = await scopedTemporaryDirectory("stack-glob-order-");
+  const { repo, stacksPath } = await sample(dir.path, false);
+  const batch = JSON.parse(await readFile(stacksPath, "utf8"));
+  for (const name of ["z", "a", "b"]) {
+    batch.captures[0].origin = name === "z" ? "later" : "first";
+    await writeFile(
+      join(dir.path, "sample-" + name + ".json"),
+      JSON.stringify(batch),
+    );
+  }
+  const packet = await prepareStackInput({
+    repository: repo,
+    cve,
+    input: join(dir.path, "sample-*.json"),
+  });
+  expect(packet.stacks.captures.map((c) => c.origin)).toEqual([
+    "first",
+    "first",
+    "later",
+  ]);
+  expect(indexStackPacket(packet).items.map((i) => i.id)).toEqual([
+    "captures/0/stacks/0",
+    "captures/1/stacks/0",
+    "captures/2/stacks/0",
+  ]);
+});
+
+const gate = "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY";
+
+for (const mode of [
+  "correct",
+  "duplicate",
+  "exhausted",
+  "unchanged",
+  "hypothesis",
+  "combined",
+] as const)
+  test("check reviews the hosted investigation · " + mode, async () => {
+    await using dir = await scopedTemporaryDirectory("captured-check-");
+    const { repo, stacksPath } = await sample(dir.path, false);
+    const raw = JSON.parse(await readFile(stacksPath, "utf8"));
+    const capture = raw.captures[0];
+    capture.stacks.push(structuredClone(capture.stacks[0]));
+    await writeFile(stacksPath, JSON.stringify(raw));
+    const scope = "Check external upload requests.";
+    const configPath = join(dir.path, "project.json");
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        exploitability: {
+          analyzers:
+            mode === "combined"
+              ? undefined
+              : { stacks: { input: "./stacks.json" } },
+          scope: { instructions: scope },
+        },
+      }),
+    );
+    const destination = join(dir.path, "report.json");
+    const advisory = {
+      id: cve,
+      details: condition,
+      affected: [
+        {
+          package: { name: "sample-codec", ecosystem: "npm" },
+          versions: ["1.0.0"],
+        },
+      ],
+    };
+    using lookup = spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json(advisory))
+      .mockResolvedValue(Response.json(advisory));
+    let originalState: string | undefined;
+    let reviews = 0;
+    let investigations = 0;
+    const deps = dependencies({
+      currentDirectory: repo,
+      async onCodex(argv, out, _env, prompt) {
+        const message = (prompt ?? out?.appServer?.prompt)!;
+        const synthesis = synthesisAnswer(message);
+        if (synthesis) {
+          expect(out?.readOnly).toBe(true);
+          out!.stdout.write(JSON.stringify(synthesis));
+          return 0;
+        }
+        if (!out?.stackTarget && mode === "combined") {
+          const payload = JSON.parse(message.split("\n\n").at(-1)!);
+          await submitDependencyAnswer(
+            out,
+            JSON.stringify(
+              payload.claims
+                ? {
+                    decisions: payload.claims.map(
+                      ({
+                        id,
+                        revision,
+                        hash,
+                      }: {
+                        id: string;
+                        revision: number;
+                        hash: string;
+                      }) => ({
+                        id,
+                        revision,
+                        hash,
+                        approved: true,
+                        evidenceKeys: [],
+                        reason: "Checked coverage.",
+                      }),
+                    ),
+                  }
+                : {
+                    uses: [],
+                    limitations: ["No additional source callers."],
+                    outOfScope: [
+                      { scope: "1.1", reason: "No additional callers." },
+                    ],
+                  },
+            ),
+          );
+          return 0;
+        }
+        expect(out?.stackTarget).toBe(repo);
+        expect(requestMetadata(argv)).toMatchObject({
+          codex_security_surface: "cli",
+          codex_security_command: "exploitability",
+        });
+        expect(argv).toContain("--ignore-user-config");
+        expect(argv).toContain("mcp_servers={}");
+        expect(out?.investigationServers).toEqual({});
+        expect(argv.some((arg) => arg.includes(gate))).toBe(true);
+        const session = JSON.parse(message.split("\n").at(-1)!);
+        const { state, command } = session;
+        expect(command.slice(-2)).toEqual(["exploitability", "run"]);
+        expect(session.repo).toBe(repo);
+        originalState ??= state;
+        expect(state).toBe(originalState);
+        const db = new DependencyAttemptStore(state, { create: false });
+        try {
+          expect(db.get("investigation", "final")).toBeUndefined();
+        } finally {
+          db.close();
+        }
+        if (out?.readOnly) {
+          const { report } = JSON.parse(
+            await readFile(session.reportFile, "utf8"),
+          );
+          const [issue] = report.vulnerabilities;
+          expect(issue.findings).toHaveLength(2);
+          expect(issue.findings[0].conclusionClaim.revision).toBe(reviews + 1);
+          expect(issue.findings[1].conclusionClaim.revision).toBe(1);
+          expect(session.assessmentIds).toEqual(["sample-0", "sample-1"]);
+          reviews++;
+          const challenge =
+            mode === "exhausted" ||
+            mode === "unchanged" ||
+            (mode === "correct" && reviews < 3);
+          const decisions = session.assessmentIds.map(
+            (assessmentId: string, i: number) => ({
+              assessmentId: mode === "duplicate" ? "sample-0" : assessmentId,
+              reason: "Reviewed the cited source and captured frames.",
+              followUp:
+                !i && challenge ? "Check the decoder guard again." : null,
+            }),
+          );
+          out.stdout.write(JSON.stringify({ decisions }));
+          return 0;
+        }
+        investigations++;
+        async function child(verb: string, input?: unknown) {
+          const io = createCliTest(main);
+          const deps = dependencies({ currentDirectory: repo });
+          deps.environment[gate] = "1";
+          if (input !== undefined)
+            deps.recordsInput = Readable.from([JSON.stringify(input)]);
+          const code = await io.runCli(
+            [
+              "exploitability",
+              "run",
+              verb,
+              "--state",
+              state,
+              ...(input !== undefined ? ["--json-stdin"] : []),
+            ],
+            deps,
+          );
+          expect(code, io.stderr.text()).toBe(0);
+          return JSON.parse(io.stdout.text());
+        }
+        const next = await child("next");
+        expect(next.callerScope).toBe(scope);
+        expect(next.observations).toHaveLength(2);
+        if (!reviews) {
+          await writeFile(stacksPath, "input changed after initialization");
+          expect(next.assessments).toEqual([]);
+          expect(session.followUps).toEqual([]);
+        } else {
+          expect(session.followUps).toEqual([
+            {
+              assessmentId: "sample-0",
+              expectedRevision: reviews,
+              followUp: "Check the decoder guard again.",
+            },
+          ]);
+        }
+        out!.stdout.write("Assessment recorded.");
+        if (mode === "unchanged" && reviews) return 0;
+        const items = next.observations
+          .slice(0, reviews ? 1 : 2)
+          .map(
+            (
+              { id, receiptId }: { id: string; receiptId: string },
+              i: number,
+            ) => ({
+              id: "sample-" + i,
+              observationId: id,
+              expectedRevision: reviews,
+              use: {
+                scope: "1.1",
+                location: "request",
+                verdict: "unknown",
+                version: "1.0.0",
+                reason:
+                  "The caller passes bytes to decode. The request origin is unresolved after source check " +
+                  investigations +
+                  ".",
+                evidence: [
+                  {
+                    path: "app.js",
+                    startLine: 1,
+                    endLine: 2,
+                    supports: ["context"],
+                  },
+                ],
+                observations: [],
+                remainingQuestions: ["Which inputs reach this caller?"],
+                receiptSelections: [
+                  {
+                    receiptId,
+                    textBlock: null,
+                    record: ["stack", "frames", 0],
+                  },
+                ],
+                proof: {
+                  sink: {
+                    function: "decode",
+                    callSite: { path: "app.js", line: 2 },
+                  },
+                  conditions: [],
+                },
+              },
+            }),
+          );
+        await child("record-assessments", { items });
+        return 0;
+      },
+    });
+    deps.environment[gate] = "1";
+    const io = createCliTest(main);
+    const check = [
+      "exploitability",
+      "check",
+      ...(mode === "hypothesis"
+        ? [
+            "npm:sample-codec",
+            "--vuln-description",
+            "Which inputs reach decode?",
+          ]
+        : [cve]),
+      "--config",
+      configPath,
+      "--report-file",
+      destination,
+      "--json",
+    ];
+    if (mode === "combined")
+      check.push("--analyzer-input", "stacks=" + stacksPath);
+    const code = await io.runCli(check, deps);
+    const diagnostics = io.stderr.text() + io.stdout.text();
+    expect(reviews, diagnostics).toBe(
+      mode === "correct" || mode === "exhausted" ? 3 : 1,
+    );
+    expect(investigations).toBe(reviews + (mode === "unchanged" ? 1 : 0));
+    const output = JSON.parse(io.stdout.text());
+    if (mode === "duplicate" || mode === "exhausted" || mode === "unchanged") {
+      expect(code, diagnostics).toBe(2);
+      expect(output.status).toBe("blocked");
+      expect(output.reason).toMatch(
+        mode === "duplicate"
+          ? /exactly once/
+          : mode === "unchanged"
+            ? /did not document/
+            : /further investigation/,
+      );
+      await expect(readFile(destination)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    } else {
+      expect(code, diagnostics).toBe(0);
+      expect(JSON.parse(await readFile(destination, "utf8"))).toEqual(output);
+      if (mode === "combined") await checkReportSchema(output);
+      const [issue] = output.vulnerabilities;
+      expect(issue.result.review.status).toBe("approved");
+      expect(
+        issue.findings.map(
+          (f: { conclusionClaim: { revision: number } }) =>
+            f.conclusionClaim.revision,
+        ),
+      ).toEqual([reviews, 1]);
+      expect(
+        issue.analyses.map((a: { analyzer: string }) => a.analyzer),
+      ).toEqual(mode === "combined" ? ["repository", "stacks"] : ["stacks"]);
+      expect(issue.analyses.at(-1).audit.reviews).toHaveLength(2);
+      if (mode === "hypothesis") expect(lookup).not.toHaveBeenCalled();
+      else expect(lookup).toHaveBeenCalled();
+    }
+    await expect(readFile(originalState!)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });

@@ -52,7 +52,12 @@ async function nativeRequest(
     [...args, "app-server", "--stdio"],
     {
       cwd,
-      env: { PATH: process.env["PATH"], ...environment },
+      // Keep the background marketplace fetch from holding the temporary Codex home open.
+      env: {
+        PATH: process.env["PATH"],
+        ...environment,
+        GIT_ALLOW_PROTOCOL: "file",
+      },
       windowsHide: true,
     },
   );
@@ -787,6 +792,7 @@ for (const mode of ["standard", "deep"] as const) {
         ? { [inactiveKey]: "synthetic-inactive-key" }
         : {};
       const inheritedEnvironment: Record<string, string> = {
+        CHEAPER_INFERENCE_API_KEY: "synthetic-retired-key",
         ...(_selection === "custom Codex key" ||
         _selection === "other external key" ||
         gatewayHeader
@@ -909,9 +915,11 @@ for (const mode of ["standard", "deep"] as const) {
                     expect(status.data[0].tools).toHaveProperty(
                       "synthetic_environment",
                     );
+                    const child = JSON.parse(await readFile(report, "utf8"));
                     expect(
-                      JSON.parse(await readFile(report, "utf8")).recovered,
-                    ).toEqual(workerEnvironment);
+                      child.inherited.CHEAPER_INFERENCE_API_KEY,
+                    ).toBeNull();
+                    expect(child.recovered).toEqual(workerEnvironment);
                     const snapshot =
                       environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!;
                     if (process.platform !== "win32")
@@ -1281,6 +1289,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       inherited: Object.fromEntries([
         "SYNTHETIC_CUSTOM_API_KEY", "SYNTHETIC_CUSTOM_HEADER",
         "SYNTHETIC_REQUIRED_KEY", "SYNTHETIC_UNUSED_KEY",
+        "CHEAPER_INFERENCE_API_KEY",
       ].map((name) => [name, process.env[name] ?? null])),
       recovered: settings.environment,
     }));
@@ -1411,6 +1420,7 @@ test.each([
                   SYNTHETIC_CUSTOM_HEADER: null,
                   SYNTHETIC_REQUIRED_KEY: null,
                   SYNTHETIC_UNUSED_KEY: null,
+                  CHEAPER_INFERENCE_API_KEY: null,
                 },
                 recovered: {
                   ...providerEnvironment,

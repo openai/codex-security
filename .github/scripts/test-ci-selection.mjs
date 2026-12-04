@@ -224,8 +224,8 @@ test("Action-only changes require Action CI and integration against the built pa
     "static-checks": { result: "success" },
     "action-ci": { result: "success", outputs: { passed: "true" } },
   };
-  assert.deepEqual(failedChecks(needs), ["native", "package", "compatibility"]);
-  for (const name of ["native", "package", "compatibility"])
+  assert.deepEqual(failedChecks(needs), ["package", "compatibility"]);
+  for (const name of ["package", "compatibility"])
     needs[name] = { result: "success" };
   assert.deepEqual(failedChecks(needs), []);
   for (const action of [
@@ -243,9 +243,14 @@ test("Action-only changes require Action CI and integration against the built pa
   });
 });
 
-test("Standard and triage eval changes require all deterministic eval contracts", () => {
+test("Dependency, Standard and triage eval changes require deterministic eval contracts", () => {
   const expected = { ...docs, "eval-contracts": "true" };
   for (const paths of [
+    [
+      "evals/dependency-reachability/grade.mjs",
+      "evals/dependency-reachability/fixtures/mixed-services/notes/package-lock.json",
+    ],
+    ["evals/package-application-mapping/run.mjs"],
     [
       "evals/standard-time-budget/fixtures.mts",
       "evals/standard-time-budget/test_production.mts",
@@ -296,7 +301,7 @@ test("packaged guides keep the archive and installed-package gates", () => {
       "classify-changes": { result: "success", outputs: expected },
       "static-checks": { result: "success" },
     }),
-    ["native", "package", "compatibility"],
+    ["package", "compatibility"],
   );
 });
 
@@ -408,14 +413,12 @@ test("tooling and non-TypeScript product inputs receive full qualification", () 
     ".github/workflows/container-ci.yml",
     ".github/workflows/container-validate.yml",
     ".github/workflows/container-release.yml",
-    ".github/workflows/native-windows.yml",
     "sdk/typescript/scripts/run-ci-tests.mts",
     "plugins/codex-security/skills/example/SKILL.md",
     "package.json",
     "sdk/typescript/pnpm-lock.yaml",
     "sdk/typescript/bunfig.toml",
     "sdk/typescript/tsconfig.json",
-    "plugins/codex-security/native/src/lib.rs",
     "sdk/typescript/scripts/build-plugin.mjs",
     ".github/workflows/node-ci.yml",
     ".github/workflows/action-ci.yml",
@@ -450,7 +453,6 @@ function successfulFullRun() {
       "static-checks",
       "action-ci",
       "eval-contracts",
-      "native",
       "package",
       "test",
       "compatibility",

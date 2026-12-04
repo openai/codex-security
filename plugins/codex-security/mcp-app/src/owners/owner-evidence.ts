@@ -3,12 +3,7 @@ import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { CodexSecurityError, InvalidTargetError } from "../checkout/errors.js";
-import type {
-  OwnerFinding,
-  OwnerContext,
-  OwnerEvidence,
-  CodeownerIdentity,
-} from "./types.js";
+import type { OwnerFinding, OwnerContext, OwnerEvidence } from "./types.js";
 import {
   nullIfMissingFile,
   enclosingGitWorktreeRoot,

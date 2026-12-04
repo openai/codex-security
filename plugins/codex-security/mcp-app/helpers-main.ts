@@ -1,3 +1,4 @@
+export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 export {
@@ -15,11 +16,19 @@ export {
   protectedHostPathResolver,
 } from "./src/helpers/inventory-git.js";
 export { validateTrackingSource } from "./src/helpers/validate-tracking-source.js";
+export async function createDependencyGraphSession(
+  ...args: Parameters<
+    typeof import("./src/dependency-trace/session.js").createDependencyGraphSession
+  >
+) {
+  const { createDependencyGraphSession } =
+    await import("./src/dependency-trace/session.js");
+  return createDependencyGraphSession(...args);
+}
 import { parseArgs } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveSecurityMdCommand } from "./src/helpers/resolve-security-md";
 import { decodePosixBytes } from "./src/helpers/posix-path";
-import { windowsBinding } from "./src/native";
 import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
@@ -51,12 +60,6 @@ if (
 
 function runHelper(): void {
   let commandLine = process.argv.slice(2);
-  if (process.platform === "win32") {
-    const original = windowsBinding().windowsArguments();
-    commandLine = original
-      .slice(original.length - commandLine.length)
-      .map((argument) => argument.toString("utf16le"));
-  }
   let posixHome = process.env.HOME;
   if (commandLine[0] === "--helper") {
     if (process.platform === "win32") {

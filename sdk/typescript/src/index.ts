@@ -98,6 +98,19 @@ export type {
 export type { ScanPricingContext, ScanTokenUsage } from "./cost-model.js";
 export type { DeepScanProgress } from "./scan-progress.js";
 export type { CustomValidationResult } from "./custom-validation.js";
+export type {
+  ValidationProvider,
+  ValidationProviderAssessment,
+  ValidationProviderContext,
+  ValidationProvenance,
+  ValidationItemRecord,
+  ValidationResultScope,
+  ValidationBasis,
+  ValidationClaimMatch,
+} from "./validation-provider.js";
+export { ContinuumValidationProvider } from "./continuum-validation-provider.js";
+export type { ContinuumValidationOptions } from "./continuum-validation-provider.js";
+export type { ValidationProviderSettings } from "./scan-settings.js";
 export type { ScanActivity, ScanActivityStatus } from "./scan-activity.js";
 export { matchScanFindings } from "./scan-comparison.js";
 export type {
@@ -338,6 +351,8 @@ export type {
   ClassifySeverityRecordsResult,
   CanonicalSeverityAssessment,
   SeverityClassificationReviewRequest,
+  SeverityDiagnosticCode,
+  SeverityRecordDiagnosticCode,
 } from "./classify-severity-records.js";
 export { validateRecords } from "./validation-records.js";
 export type {
@@ -366,6 +381,8 @@ export {
   type StoredFindingsPublicationGroup,
 } from "./stored-findings-publication.js";
 export { readTenableFindings } from "./tenable-findings.js";
+export { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
+export { readTenzaiFindings } from "./tenzai-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,
