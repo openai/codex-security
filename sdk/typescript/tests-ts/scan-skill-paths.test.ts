@@ -213,7 +213,7 @@ test("preserves invalid cached skill rules for Codex to diagnose", async () => {
   const { home, plugin, blocked } = await fixture();
   const path = blocked[0]!.path;
   const alias = `${dirname(path)}//./SKILL.md`;
-  const rules = [
+  const rules: JsonObject[] = [
     { path, enabled: "invalid" },
     { path: alias },
     { path: alias, name: "ambiguous", enabled: true },
