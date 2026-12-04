@@ -2915,7 +2915,7 @@ try {
       limit: 50,
     },
   });
-  assert.equal(filteredFindingsPage.structuredContent.findingsPage.limit, 50);
+  assert.equal(filteredFindingsPage.findingsPage.limit, 50);
   assert.deepEqual(
     filteredFindingsPage.findingsPage.findings.map(
       (finding: { occurrenceId: string }) => finding.occurrenceId,

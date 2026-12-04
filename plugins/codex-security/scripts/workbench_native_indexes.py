@@ -158,11 +158,12 @@ def _indexed_findings(
 ) -> Iterator[dict[str, Any]]:
     identities = identities or RepositoryIdentityCache(connection)
 
-    selected_filter, selected_values = (
-        scan_scope.sql("scans", supports_generation=identities.supports_generation)
-        if scan_scope is not None
-        else ("1", ())
-    )
+    def repository_filter(alias: str) -> tuple[str, tuple]:
+        if scan_scope is None:
+            return "1", ()
+        return scan_scope.sql(alias, supports_generation=identities.supports_generation)
+
+    selected_filter, selected_values = repository_filter("scans")
     if allowed_scan_ids is not None:
         selected_filter += " AND scans.id IN (SELECT value FROM json_each(?))"
         selected_values = (*selected_values, json.dumps(sorted(allowed_scan_ids)))
@@ -191,6 +192,14 @@ def _indexed_findings(
             or scan_history.scan_has_current_owner(connection, row, identities)
         ]
     )
+
+    def admitted_filter(alias: str) -> tuple[str, tuple]:
+        clause, values = repository_filter(alias)
+        return f"{clause} AND {alias}.id IN (SELECT value FROM json_each(?))", (*values, admitted)
+
+    target_filter, target_values = admitted_filter("scans")
+    before_filter, before_values = admitted_filter("before_scans")
+    after_filter, after_values = admitted_filter("after_scans")
 
     def generation_sql(alias: str) -> str:
         return f"{alias}.repository_generation" if identities.supports_generation else "NULL"
@@ -228,14 +237,13 @@ def _indexed_findings(
         JOIN scans AS before_scans ON before_scans.id = before.scan_id
         JOIN finding_occurrences AS after ON after.id = matches.after_occurrence_id
         JOIN scans AS after_scans ON after_scans.id = after.scan_id
-        WHERE before_scans.id IN (SELECT value FROM json_each(?))
-            AND after_scans.id IN (SELECT value FROM json_each(?))
+        WHERE {before_filter} AND {after_filter}
             AND COALESCE({before_generation} = {after_generation},
                          before_scans.target_id = after_scans.target_id,
                          before_scans.target_id IS NULL AND after_scans.target_id IS NULL
                              AND before_scans.target_path = after_scans.target_path)
         """,
-        (admitted, admitted),
+        (*before_values, *after_values),
     )
 
     aliases = scan_history._finding_aliases(
@@ -259,9 +267,9 @@ def _indexed_findings(
                 {completed_at_column} AS completed_at,
                 {completion_column} AS completion_sequence
             FROM scans
-            WHERE scans.status = 'complete' AND scans.id IN (SELECT value FROM json_each(?))
+            WHERE scans.status = 'complete' AND {target_filter}
             """,
-            (admitted,),
+            target_values,
         ),
         key=scan_history._scan_completion_order,
     )
@@ -312,9 +320,9 @@ def _indexed_findings(
             SELECT rowid FROM finding_decisions WHERE occurrence_id = occurrences.id
             ORDER BY decision_sequence DESC LIMIT 1
         )
-        WHERE scans.id IN (SELECT value FROM json_each(?))
+        WHERE {target_filter}
         """,
-        (query, admitted) if query else (admitted,),
+        ((query,) if query else ()) + target_values,
     ):
         key = (repository_group(row), row["finding_id"])
         grouped.setdefault(aliases.get(key, key), []).append(row)

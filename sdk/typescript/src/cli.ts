@@ -1550,6 +1550,7 @@ interface SkillRunOptions {
 }
 
 interface SelectedFindings {
+  checkoutUnavailable?: string;
   repository: string;
   scanId: string;
   findings: Finding[];
@@ -7394,6 +7395,34 @@ export async function main(
               dependencies,
               "validation",
             );
+            if (selected.checkoutUnavailable !== undefined) {
+              const unavailable = selected.checkoutUnavailable;
+              exitCode = 1;
+              if (format === "json" || format === "jsonl") {
+                return {
+                  schemaVersion: 1,
+                  scanId: selected.scanId,
+                  status: "incomplete",
+                  items: (positionals.length
+                    ? positionals
+                    : [selected.scanId]
+                  ).map((itemId): ValidationItemRecord => ({
+                    itemId,
+                    provider: provider.name,
+                    verdict: "UNAVAILABLE",
+                    disposition: "deferred",
+                    severityBefore: "unknown",
+                    severityAfter: "unknown",
+                    reasons: [],
+                    claimMatch: "unknown",
+                    freshness: { stale: false, reasons: [] },
+                    unavailable,
+                  })),
+                };
+              }
+              await writeCliOutput(output, `Unavailable: ${unavailable}\n`);
+              return;
+            }
             const openIds = new Set(
               selected.findings.flatMap((f) => [f.occurrenceId, f.findingId]),
             );
@@ -10020,14 +10049,40 @@ async function selectSavedFindings(
     }
   }
 
-  const context = await dependencies.runWorkbench([
-    "get-scan",
-    "--scan-id",
-    scanId,
-    ...(identifiers.length === 1 && identifiers[0]?.startsWith("occ_")
-      ? ["--occurrence-id", identifiers[0]]
-      : []),
-  ]);
+  let context: JsonObject;
+  try {
+    context = await dependencies.runWorkbench([
+      "get-scan",
+      "--scan-id",
+      scanId,
+      ...(identifiers.length === 1 && identifiers[0]?.startsWith("occ_")
+        ? ["--occurrence-id", identifiers[0]]
+        : []),
+    ]);
+  } catch (error) {
+    if (purpose !== "validation") throw error;
+    // Read only the scan identity after an ownership refusal. Validation must
+    // report a blocked submission without using findings from the previous checkout.
+    const metadata = await dependencies
+      .runWorkbench(workbenchArgs("get-scan", { scanId, metadataOnly: true }))
+      .catch(() => undefined);
+    const saved = metadata?.["scan"];
+    if (
+      !isJsonObject(saved) ||
+      saved["checkoutAvailable"] !== false ||
+      typeof saved["scanId"] !== "string" ||
+      typeof saved["targetPath"] !== "string"
+    ) {
+      throw error;
+    }
+    return {
+      scanId: saved["scanId"],
+      repository: saved["targetPath"],
+      findings: [],
+      checkoutUnavailable:
+        "The selected checkout path was replaced or is no longer accessible. Start a new scan before validating its findings.",
+    };
+  }
   const scan = context["scan"] as
     | {
         scanId: string;
