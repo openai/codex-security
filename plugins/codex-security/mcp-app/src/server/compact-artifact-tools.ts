@@ -177,7 +177,7 @@ export function registerCompactArtifactTools(
     readOnly: false,
     handler: async (input, requestContext) => {
       const saved = await recordCodexSecurityScanDraftViaWorkbench(
-        await scanContext(input, options, true, requestContext),
+        await scanContext(input, options, "draft", requestContext),
         input,
         options.runWorkbench,
         requestContext.signal,
@@ -194,7 +194,7 @@ export function registerCompactArtifactTools(
     inputSchema: completedScanInputSchema,
     readOnly: true,
     handler: async (input, requestContext) => {
-      const context = await scanContext(input, options, false, requestContext);
+      const context = await scanContext(input, options, "read", requestContext);
       const completed = await getCodexSecurityCompletedScan(context, input);
       const validation = await readCompletedValidation({
         scanId: input.scanId,
@@ -249,7 +249,7 @@ async function supplementalContext(
     return scanContext(
       { ...input, scanId: input.scanId },
       options,
-      write,
+      write ? "write" : "read",
       requestContext,
     );
   if (input.handoffClaimToken !== undefined)
@@ -358,11 +358,12 @@ function registerCompactTool<Input>(
 async function scanContext(
   input: { scanId: string; handoffClaimToken?: string },
   options: CompactArtifactToolOptions,
-  requireRunning = true,
+  access: "read" | "write" | "draft",
   requestContext?: unknown,
 ): Promise<ArtifactContext> {
   return createScanArtifactContext(input.scanId, options.runWorkbench, {
-    requireRunning,
+    requireRunning: access !== "read",
+    command: access === "draft" ? "prepare-scan-draft" : "get-scan",
     requireClaim: true,
     modelThreadId: options.threadIdFromExtra(requestContext) ?? "",
     handoffClaimToken:
@@ -378,7 +379,7 @@ async function phaseScanContext(
   requestContext?: unknown,
   requiredMode?: "diff",
 ): Promise<ArtifactContext> {
-  const context = await scanContext(input, options, true, requestContext);
+  const context = await scanContext(input, options, "write", requestContext);
   if (context.mode !== "deep" && context.mode !== "diff") {
     throw new Error("This operation is only available for Deep or diff scans.");
   }

@@ -87,13 +87,7 @@ function replayRunnerArgs() {
     const mcpApp = path.join(evalRoot, "../../plugins/codex-security/mcp-app");
     execFileSync(
       process.execPath,
-      [
-        path.join(mcpApp, "scripts/build_mcp_app.mjs"),
-        "--output",
-        output,
-        "--native",
-        "host",
-      ],
+      [path.join(mcpApp, "scripts/build_mcp_app.mjs"), "--output", output],
       { cwd: mcpApp },
     );
     builtMcp = output;
