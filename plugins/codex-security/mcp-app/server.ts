@@ -1939,8 +1939,6 @@ async function startConversationScan(
       targetPath: input.targetPath,
       scope: input.scope ?? ".",
       mode: prompt?.mode,
-      skipRevalidation:
-        !prompt && process.env.CODEX_SECURITY_SKIP_REVALIDATION === "1",
       ...codexModelSettingsFromExtra(extra),
       targetSummary: input.targetSummary || undefined,
       userContextStdin: Boolean(input.userContext),

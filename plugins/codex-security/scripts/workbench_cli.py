@@ -106,7 +106,6 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
         "start-headless-standard-scan", "--thread-id", "--target-path", "--scope"
     )
     start_headless_standard_scan.add_argument("--target-summary")
-    start_headless_standard_scan.add_argument("--skip-revalidation", action="store_true")
     for prompt_parser in (start_prompt_only_scan, start_headless_standard_scan):
         prompt_parser.add_argument("--join-only", action="store_true")
         prompt_parser.add_argument("--validation-project-json")

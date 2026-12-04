@@ -127,6 +127,7 @@ from workbench_source_scopes import (
     safe_source_path,
 )
 from workbench_target import (
+    FileCountTimeout,
     checked_scan_target,
     clean_worktree_content_digest,
     copy_directory_excluding,
@@ -135,6 +136,7 @@ from workbench_target import (
     diff_snapshot_digest,
     directory_content_digest,
     directory_snapshot_regular_file_count,
+    file_count_budget,
     git_command,
     git_output,
     git_revision,
@@ -704,10 +706,16 @@ def scan_scope_file_count(
 ) -> int | None:
     if diff_target is not None:
         return diff_scope_file_count(target, diff_target)
-    return sum(
-        1 if (target / path).is_file() else directory_snapshot_regular_file_count(target / path)
-        for path in paths
-    )
+    try:
+        with file_count_budget(15):
+            return sum(
+                1
+                if (target / path).is_file()
+                else directory_snapshot_regular_file_count(target / path)
+                for path in paths
+            )
+    except FileCountTimeout:
+        return None
 
 
 def require_working_tree_unchanged(target: Path, diff_target: dict[str, str] | None) -> None:
@@ -922,7 +930,7 @@ def _start_prompt_driven_scan(
     busy_timeout = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
     for attempt in range(SQLITE_RETRY_ATTEMPTS):
         try:
-            # Wait, then release the writer slot before optional fingerprint revalidation.
+            # Wait before hashing, then release the writer slot while reading the target.
             connection.execute("BEGIN IMMEDIATE")
             connection.rollback()
             current_target = require_remediation_target(target_path)
@@ -937,14 +945,14 @@ def _start_prompt_driven_scan(
                 if args.mode == "diff"
                 else None
             )
-            if not getattr(args, "skip_revalidation", False) and (
+            if (
                 scan_target_identity(current_target, current_diff_target) != target_identity
                 or scan_diff_identity(current_diff_target) != diff_identity
             ):
                 raise SystemExit(
                     "The selected scan target changed while the scan was starting. Try again."
                 )
-            # Retry on contention; default callers revalidate before trying the writer slot again.
+            # If another writer arrived during hashing, retry without waiting on a stale hash.
             connection.execute("PRAGMA busy_timeout = 0")
             try:
                 connection.execute("BEGIN IMMEDIATE")

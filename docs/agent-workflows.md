@@ -90,10 +90,9 @@ scan directory root. The default is `scans/` under `CODEX_SECURITY_STATE_DIR`,
 which defaults to `$CODEX_HOME/state/plugins/codex-security`. Relative overrides
 resolve from the plugin directory. Existing scans keep their saved paths.
 
-Hosts that expect the checkout to remain stable during registration can set
-`CODEX_SECURITY_SKIP_REVALIDATION=1` on the MCP server. Standard registration
-then reuses its initial checkout fingerprint for creation, rejoining, and
-database retries. By default, registration checks the fingerprint again.
+`start_codex_security_standard_scan` gives the initial scope-file count a 15-second budget.
+If counting times out, the progress total is unknown and no file total is shown.
+Checkout fingerprinting and revalidation still run normally.
 
 A report with zero findings can still list exclusions or unresolved questions.
 Static triage reports what the source supports. An inconclusive fix verification
