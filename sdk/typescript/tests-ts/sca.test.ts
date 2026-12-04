@@ -1,5 +1,6 @@
 import { requestMetadata } from "./support/request-metadata.js";
 import {
+  macOsSandboxUnavailable,
   shouldScheduleNativeSandboxTests,
   waitForWindowsSandboxSetup,
 } from "./support/native-sandbox.js";
@@ -995,7 +996,7 @@ if (args.includes("app-server")) {
 );
 
 async function nativeDependencySandboxAvailable(): Promise<boolean> {
-  if (process.platform === "win32") return false;
+  if (process.platform === "win32" || macOsSandboxUnavailable()) return false;
   const directories = createTemporaryDirectories();
   try {
     const root = await directories.create("sca-sandbox-capability-");
@@ -1956,6 +1957,53 @@ test("dependency observers report saved assessments, activity, usage, and total 
     expect(costs[index]).not.toEqual(costs[index - 1]);
   expect(usage.at(-1)?.input_tokens).toBe(3000);
 });
+
+test.each(["new", "continued", "fully assessed"] as const)(
+  "editing a cost observation leaves a %s scan's cost intact",
+  async (scenario) => {
+    await using f = await fixture({
+      turns: scenario === "new" ? ["completed"] : ["completed", "completed"],
+    });
+    if (scenario !== "new")
+      await expect(
+        f.scan({
+          maxCostUsd: assessmentCost * (scenario === "continued" ? 0.5 : 1.5),
+        }),
+      ).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+    let observedCost: ScanCost | undefined;
+    const trackedCosts: number[] = [];
+    const originalRefresh = ScanCostTracker.prototype.refresh;
+    const refresh = spyOn(
+      ScanCostTracker.prototype,
+      "refresh",
+    ).mockImplementation(async function (
+      this: ScanCostTracker,
+      polling?: boolean,
+    ) {
+      const snapshot = await originalRefresh.call(this, polling);
+      if (snapshot.cost !== null) trackedCosts.push(snapshot.cost.estimatedUsd);
+      return snapshot;
+    });
+    try {
+      const result = await f.scan({
+        maxCostUsd: 5,
+        onCost(cost) {
+          observedCost = structuredClone(cost);
+          Reflect.set(cost, "estimatedUsd", 100);
+          if (cost.estimatedUsdRange)
+            Reflect.set(cost.estimatedUsdRange, "min", 100);
+        },
+      });
+      expect(observedCost?.estimatedUsd).toBeGreaterThan(0);
+      expect(trackedCosts).not.toContain(100);
+      expect(result.model.cost).toEqual({ ...observedCost! });
+      expect(result.model.costUsd).toBe(observedCost!.estimatedUsd);
+      expect(result.status).toBe("completed");
+    } finally {
+      refresh.mockRestore();
+    }
+  },
+);
 
 test("throwing, rejecting, and pending observers do not interrupt dependency work", async () => {
   await using f = await fixture();

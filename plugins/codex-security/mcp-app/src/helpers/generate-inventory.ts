@@ -6,10 +6,18 @@ import {
 } from "./helper-files";
 import { randomBytes } from "node:crypto";
 import { renameSync, unlinkSync } from "node:fs";
-import { basename, dirname, isAbsolute, parse, relative, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  resolve,
+  parse,
+  relative,
+  sep,
+} from "node:path";
 import { parseArgs } from "node:util";
 import { mkdir, readFile, writeFile } from "./helper-files";
-import { expandHome, windowsFiles, windowsJoin } from "./resolve-security-md";
+import { expandHome } from "./resolve-security-md";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { compareCodePoints, stringifyJson } from "./json";
 import { print, reportCommandError, ArgumentError } from "./rank-worklists";
@@ -94,9 +102,7 @@ function scopePath(
   const requestedRoot = parse(requested).root;
   const path = windows
     ? append(
-        windowsFiles()
-          .absolute(Buffer.from(windowsJoin(repo, requestedRoot), "utf16le"))
-          .toString("utf16le"),
+        resolve(repo, requestedRoot),
         requested.slice(requestedRoot.length),
       )
     : isAbsolute(requested)
@@ -117,10 +123,7 @@ function scopePath(
       }
       ancestor = append(ancestor, part);
       const info = lstat(ancestor);
-      if (
-        info.isSymbolicLink() ||
-        ("isNameSurrogate" in info && info.isNameSurrogate())
-      )
+      if (info.isSymbolicLink())
         throw new Error(
           `Requested scope must not contain symbolic links: ${ancestor}`,
         );
@@ -239,16 +242,10 @@ function replaceInventory(output: string, rows: Buffer[]): void {
   );
   try {
     writeFile(temporary, rows, true);
-    if (windows)
-      windowsFiles().rename(
-        Buffer.from(temporary, "utf16le"),
-        Buffer.from(output, "utf16le"),
-      );
-    else renameSync(fsPath(temporary), fsPath(output));
+    renameSync(fsPath(temporary), fsPath(output));
   } finally {
     if (exists(temporary)) {
-      if (windows) windowsFiles().unlink(Buffer.from(temporary, "utf16le"));
-      else unlinkSync(fsPath(temporary));
+      unlinkSync(fsPath(temporary));
     }
   }
 }

@@ -38,7 +38,6 @@ beforeAll(async () => {
     preload,
     `
     import childProcess from "node:child_process";
-    import syncFs from "node:fs";
     import fs from "node:fs/promises";
     import http from "node:http";
     import { syncBuiltinESMExports } from "node:module";
@@ -51,9 +50,6 @@ beforeAll(async () => {
     const readFile = fs.readFile;
     fs.readFile = (path, ...args) => String(path).endsWith("plugin-files.json")
       ? entered() : readFile(path, ...args);
-    const readFileSync = syncFs.readFileSync;
-    syncFs.readFileSync = (path, ...args) => String(path).endsWith(".node")
-      ? entered() : readFileSync(path, ...args);
     syncBuiltinESMExports();
   `,
   );
@@ -66,16 +62,6 @@ beforeAll(async () => {
     },
   );
   expect(build.status, build.stderr).toBe(0);
-  const native = await runCommand(
-    "node",
-    ["--run", "build:ci", "--", "--outDir", compiled],
-    {
-      cwd: join(repository, "sdk", "typescript"),
-      timeout: 30_000,
-    },
-  );
-  expect(native.status, native.stdout + native.stderr).toBe(0);
-  await symlink(compiled, join(root, "linked compiled"), "junction");
   await symlink(
     join(compiled, "app.mjs"),
     join(root, "linked app.mjs"),
@@ -94,7 +80,6 @@ const scripts = {
   "sdk/typescript/scripts/build-plugin.mjs": "buildBundledPlugin",
   "sdk/typescript/scripts/smoke-published-package.mjs": null,
   "plugins/codex-security/mcp-app/scripts/build_mcp_app.mjs": "buildMcpApp",
-  "plugins/codex-security/native/check.mjs": "checkPrivatePaths",
   ".github/scripts/invoice-desk-source.mjs": null,
   ".github/scripts/invoice-desk-target.mjs": null,
   "app.mjs": null,
@@ -102,8 +87,6 @@ const scripts = {
 
 function linkedScript(script: string) {
   if (script === "app.mjs") return join(root, "linked app.mjs");
-  if (script === "plugins/codex-security/native/check.mjs")
-    return join(root, "linked compiled", script);
   return join(linkedRepository, script);
 }
 
@@ -141,12 +124,9 @@ test("imports maintainer scripts and their exports from Node stdin and eval", as
 });
 
 test.each(Object.keys(scripts))("runs %s through symlinks", async (script) => {
-  const native = script === "plugins/codex-security/native/check.mjs";
-  const pluginScript = native || script.endsWith("build_mcp_app.mjs");
+  const pluginScript = script.endsWith("build_mcp_app.mjs");
   const direct =
-    script === "app.mjs" || native
-      ? join(compiled, script)
-      : join(repository, script);
+    script === "app.mjs" ? join(compiled, script) : join(repository, script);
   const linked = linkedScript(script);
   const version = script.endsWith("release-automation.mjs");
   const target = script.endsWith("invoice-desk-target.mjs");

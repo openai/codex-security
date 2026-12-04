@@ -1,4 +1,4 @@
-import { boundGraphResponse } from "./graph.ts";
+import { boundGraphResponse, MAX_ITEMS } from "./graph.ts";
 import { executionSummary, scopeSummary } from "./rule-config.ts";
 import type { DiscoveryOmission } from "./discovery-scope.ts";
 import type {
@@ -38,12 +38,12 @@ export function boundTraceResponse<T extends object>(result: T) {
           : executionSummary(entry as RuleExecution),
       ),
     });
-  for (const key of ["trace", "candidates", "textMatches"] as const) {
+  for (const key of ["trace", "textMatches"] as const) {
     const items = (view as Record<string, unknown>)[key];
-    if (!Array.isArray(items) || items.length <= 128) continue;
+    if (!Array.isArray(items) || items.length <= MAX_ITEMS) continue;
     Object.assign(view, {
-      [key]: items.slice(0, 128),
-      [key + "_omitted"]: items.length - 128,
+      [key]: items.slice(0, MAX_ITEMS),
+      [key + "_omitted"]: items.length - MAX_ITEMS,
       truncated: true,
     });
   }
@@ -183,4 +183,55 @@ export function traceResponse(result: TraceResult) {
       frontier: result.frontier.map(scopeSummary),
     },
   };
+}
+
+// Summarize the original trace before applying the model-facing response bound.
+export function traceSearch(
+  response: Partial<ReturnType<typeof traceResponse>>,
+  input: unknown,
+) {
+  const {
+    coverage,
+    trace = [],
+    textMatches = [],
+    ruleExecutions = [],
+  } = response;
+  const details = [...(coverage?.limits ?? [])];
+  for (const row of coverage?.partial ?? [])
+    details.push("Incomplete: " + JSON.stringify(row));
+  for (const row of coverage?.frontier ?? [])
+    details.push("Not visited: " + JSON.stringify(row));
+  for (const row of coverage?.discovery_omissions ?? [])
+    details.push("Source search omission: " + JSON.stringify(row));
+  if (
+    typeof input === "object" &&
+    input &&
+    "source_only" in input &&
+    input.source_only
+  )
+    details.push(
+      "Service and runtime checks were skipped in this source-only trace.",
+    );
+  details.push(
+    trace.length +
+      " structural trace entries and " +
+      textMatches.length +
+      " text match groups.",
+  );
+  return {
+    source: "Checkout trace graph",
+    scope: [
+      "Checkout search scope",
+      ...(coverage?.searched_paths ?? []).map((path) => "searched=" + path),
+    ],
+    result:
+      trace.length + textMatches.length
+        ? "matches"
+        : coverage?.complete
+          ? "no_match"
+          : "unknown",
+    completeness: coverage?.complete ? "complete" : "partial",
+    details,
+    evidenceReferences: ruleExecutions.map((r) => r.id),
+  } as const;
 }

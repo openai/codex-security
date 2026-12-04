@@ -1059,8 +1059,8 @@ export function normalizeOsvOutput(
   diagnostics: string[];
   unresolvedPackages: number;
 } {
-  const components: ScaComponent[] = [];
-  const matches: ScaMatch[] = [];
+  const components = new Map<string, ScaComponent>();
+  const matches = new Map<string, ScaMatch>();
   const diagnostics: string[] = [];
   let unresolvedPackages = 0;
   if (!record(raw) || !Array.isArray(raw["results"]))
@@ -1125,7 +1125,7 @@ export function normalizeOsvOutput(
         version,
         pkg["commit"] ?? null,
       ]);
-      let component = components.find((candidate) => candidate.id === id);
+      let component = components.get(id);
       if (component === undefined) {
         component = {
           id,
@@ -1135,7 +1135,7 @@ export function normalizeOsvOutput(
           sourcePath,
           dependencyGroups: strings(item["dependency_groups"]),
         };
-        components.push(component);
+        components.set(id, component);
       } else
         component.dependencyGroups = unique([
           ...component.dependencyGroups,
@@ -1258,8 +1258,8 @@ export function normalizeOsvOutput(
               .filter((value): value is string => typeof value === "string"),
           ),
         };
-        const existing = matches.find((candidate) => candidate.id === match.id);
-        if (existing === undefined) matches.push(match);
+        const existing = matches.get(match.id);
+        if (existing === undefined) matches.set(match.id, match);
         else {
           existing.sourceAdvisories.push(...match.sourceAdvisories);
           existing.advisoryIds = unique([
@@ -1284,7 +1284,12 @@ export function normalizeOsvOutput(
       }
     }
   }
-  return { components, matches, diagnostics, unresolvedPackages };
+  return {
+    components: [...components.values()],
+    matches: [...matches.values()],
+    diagnostics,
+    unresolvedPackages,
+  };
 }
 
 /** Keep stream files even if the child is interrupted. No shell or process-global mutation. */
@@ -1467,15 +1472,7 @@ export async function runOsvScan(
     const sources =
       record(raw) && Array.isArray(raw["results"]) ? raw["results"] : [];
     rawSources.push(...sources);
-    return new Set(
-      sources.flatMap((entry) =>
-        record(entry) &&
-        record(entry["source"]) &&
-        typeof entry["source"]["path"] === "string"
-          ? [sourceRelativePath(repository, entry["source"]["path"])]
-          : [],
-      ),
-    );
+    return normalized.components.length > 0;
   };
   const persistAggregate = async () => {
     if (selected.length <= 1) return;
@@ -1612,9 +1609,9 @@ export async function runOsvScan(
       result.diagnostics.push(...osvErrorDiagnostics(output.stderr));
       const matchCount = normalizedMatchCount;
       if (output.stdout.trim() !== "") {
-        let sources: Set<string> | undefined;
+        let hasInventory: boolean | undefined;
         try {
-          sources = consumeOutput(
+          hasInventory = consumeOutput(
             JSON.parse(output.stdout),
             output.stderr,
             input,
@@ -1623,7 +1620,7 @@ export async function runOsvScan(
           options.signal?.throwIfAborted();
           result.diagnostics.push(`${input.path}: ${errorMessage(error)}`);
         }
-        if (sources !== undefined && !sources.has(input.path)) {
+        if (hasInventory === false) {
           if (output.stderr.includes(emptyInputReceipt)) {
             input.reason = "OSV extracted no packages from this lockfile.";
           } else if (packageFilteringReceipts(output.stderr).length > 0) {
@@ -1632,7 +1629,7 @@ export async function runOsvScan(
           } else {
             input.status = "failed";
             input.reason =
-              "The selected lockfile is absent from OSV output without evidence of an empty or excluded inventory.";
+              "Package inventory from the selected lockfile is absent from OSV output without evidence of an empty or excluded inventory.";
             result.diagnostics.push(`${input.path}: ${input.reason}`);
           }
         }
