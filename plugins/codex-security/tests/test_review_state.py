@@ -22,8 +22,7 @@ def test_results_without_coverage_file(tmp_path: Path, unfinished: bool) -> None
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
     scan = manifest["scan"]
     state = finalizer.review_state(scan)
-    for key in ("artifacts", "sealedAt"):
-        scan.pop(key)
+    scan.pop("artifacts")
     state["explicitExclusions"] = [{"pattern": "vendor", "reason": "External code"}]
     state["openQuestions"] = ["Which runtime controls apply?"]
     state["surfaces"] = [
