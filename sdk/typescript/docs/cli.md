@@ -1247,14 +1247,12 @@ resume and rerun do not depend on later changes to legacy defaults.
 ### Runtime configuration and worker limits
 
 Scans use an isolated Codex configuration. The default model and effort are
-`gpt-6.1-sol` and `high`. Multi-agent v2 allows nine concurrent threads: the
+`gpt-5.6-sol` and `xhigh`. Multi-agent v2 allows nine concurrent threads: the
 parent and up to eight delegated workers. That limit is separate from Deep Scan
 and bulk worker counts.
 
-To select a different model and effort for one scan and limit it to four threads, run
-
 ```bash
-codex-security scan . --model gpt-5.6-sol --effort xhigh \
+codex-security scan . --model gpt-6.1-sol --effort high \
   --codex features.multi_agent_v2.max_concurrent_threads_per_session=4
 ```
 
@@ -1301,8 +1299,6 @@ set `codex.profile: review`. The profile file uses top-level Codex TOML keys.
 Its settings override scanner defaults. Explicit scan settings take precedence.
 Relative file paths, including `model_instructions_file`, resolve from the
 profile directory. Saved launches retain the profile name and reload its settings.
-For an omitted model or effort, `scans resume` retains the scanner defaults from
-the original launch. `scans rerun` uses the installed scanner's defaults.
 Include custom provider definitions in the file so the scan
 can use them from its isolated Codex home. An absent file contributes no
 settings. Existing inline `profiles` tables still work.
@@ -1425,6 +1421,12 @@ retry, and worker diagnostics on stderr. Direct Deep Scans include coordinator e
 such as worker retries and duplicate-comparison failures. Diagnostic text is preserved in output,
 saved failures, receipts, and patch-risk summaries. Review it for sensitive
 information before sharing; upstream Codex output may already be redacted.
+
+A Deep Scan `finding_comparison_failed` event can precede a successful retry.
+If a batch exceeds the model's context window or input length limit, Deep Scan
+retries smaller comparisons for findings that cite the same file. This can take
+many more requests. Pairs that still exceed the limit stay separate. See
+`scan.scope.limitations` in the manifest for details.
 
 Keep state and reports when recovering authentication or locking problems.
 Finish older-version operations before upgrading. Never remove
