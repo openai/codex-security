@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { packageEnvironment } from "./package-environment.mjs";
 
 const [installedRoot, consumer, selectedPlugin] = process.argv.slice(2);
 assert.ok(selectedPlugin, "Compatibility fixture requires a selected plugin.");
@@ -32,24 +33,7 @@ await mkdir(repository, { mode: 0o700 });
 await mkdir(home, { mode: 0o700 });
 await writeFile(join(repository, "example.py"), "print('synthetic fixture')\n");
 const environment = {
-  ...Object.fromEntries(
-    [
-      "PATH",
-      "Path",
-      "SystemRoot",
-      "WINDIR",
-      "ComSpec",
-      "PATHEXT",
-      "TMP",
-      "TEMP",
-      "TMPDIR",
-    ]
-      .filter((key) => process.env[key] !== undefined)
-      .map((key) => [key, process.env[key]]),
-  ),
-  HOME: home,
-  USERPROFILE: home,
-  CODEX_HOME: home,
+  ...packageEnvironment(home),
   CODEX_SECURITY_STATE_DIR: join(consumer, "compatibility-state"),
   OPENAI_API_KEY: "synthetic-compatibility-key",
 };
@@ -93,7 +77,6 @@ const client = new CodexSecurity(
                     );
                     manifest.scan.id = env.CODEX_SECURITY_SCAN_ID;
                     manifest.scan.producer.version = metadata.version;
-                    delete manifest.scan.sealedAt;
                     delete manifest.scan.artifacts;
                     manifest.scan.scope.context = "Synthetic archive review.";
                     manifest.scan.threatModel = {
@@ -142,7 +125,7 @@ const client = new CodexSecurity(
                       ),
                     );
                     assert.equal(manifest.scan.status, "completed");
-                    assert.ok(manifest.scan.sealedAt);
+                    assert.ok(manifest.scan.artifacts.length);
                     assert.ok(
                       (
                         await stat(
@@ -179,7 +162,7 @@ try {
   });
   assert.deepEqual(result.review, { excludedPaths: [] });
   assert.equal(result.manifest.scan.status, "completed");
-  assert.ok(result.manifest.scan.sealedAt);
+  assert.ok(result.manifest.scan.artifacts.length);
   assert.equal(result.manifest.scan.coverageRef, undefined);
   assert.equal(result.manifest.scan.reviewState, undefined);
   assert.equal(turns.length, 2);
