@@ -130,19 +130,20 @@ def saved_deep_workers(connection: sqlite3.Connection, scan: sqlite3.Row) -> lis
 
 
 def create_private_directory(path: Path, *, scan_output: bool = False) -> None:
-    """Create missing directories privately without changing existing permissions."""
+    """Create missing directories with owner-only POSIX modes or Windows defaults."""
     if path.parent != path and not path.parent.is_dir():
         create_private_directory(path.parent, scan_output=scan_output)
-    if os.name != "nt":
-        path.mkdir(mode=0o700, exist_ok=True)
-    elif not path.is_dir():
-        windows_files.create_private_directory(path, exist_ok=True, scan_output=scan_output)
-    elif scan_output:
-        windows_files.require_windows_output_path(path)
+    if os.name == "nt" and scan_output:
+        if path.is_dir():
+            windows_files.require_windows_output_path(path)
+        else:
+            windows_files.create_windows_output_directory(path, exist_ok=True)
+    else:
+        path.mkdir(mode=0o777 if os.name == "nt" else 0o700, exist_ok=True)
 
 
 def create_private_temporary_directory(parent: Path, *, prefix: str) -> Path:
-    """Create a unique private child without inheriting a permissive Windows DACL."""
+    """Create a unique scan directory under the selected parent."""
     if os.name != "nt":
         return Path(tempfile.mkdtemp(prefix=prefix, dir=parent)).resolve()
 
@@ -151,7 +152,7 @@ def create_private_temporary_directory(parent: Path, *, prefix: str) -> Path:
     for _ in range(100):
         path = parent / f"{prefix}{secrets.token_hex(4)}"
         try:
-            return windows_files.create_private_directory(path, exist_ok=False, scan_output=True)
+            return windows_files.create_windows_output_directory(path)
         except FileExistsError:
             continue
     raise FileExistsError(f"Could not create a unique directory beneath {parent}.")

@@ -20,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { startRpc } from "./package-rpc.mjs";
 import { packageSmokeTimeouts } from "../package-smoke-timeouts.mjs";
+import { packageEnvironment } from "./package-environment.mjs";
 
 const installedRoot = await realpath(process.argv[2]);
 const { resolvePluginPython } = await import(
@@ -30,6 +31,16 @@ const root = await realpath(
 );
 const installedPlugin = join(installedRoot, "_bundled_plugin");
 const retryMissingResult = process.env.PACKAGE_DEEP_RETRY !== "false";
+const staleTarget = {
+  CODEX_SECURITY_TARGET_ID: "stale-id",
+  CODEX_SECURITY_TARGET_KIND: "git_revision",
+  CODEX_SECURITY_TARGET_DISPLAY_NAME: "stale-name",
+  CODEX_SECURITY_TARGET_REVISION: "stale-revision",
+  CODEX_SECURITY_TARGET_SNAPSHOT_DIGEST: "stale-digest",
+  ...(process.platform === "win32"
+    ? { Codex_Security_Target_Revision: "stale-alias" }
+    : {}),
+};
 let restoreSpawn;
 try {
   const detachedPlugin = join(root, "standalone plugin %", "codex-security");
@@ -131,26 +142,8 @@ async function fixture(name, pluginRoot, executable) {
     join(home, "codex-security", "config.toml"),
     "[deep_scan]\nworkers = 1\nsubagents = 0\nstop_after_no_new = 2\nmax_discovery_runs = 2\n",
   );
-  const env = Object.fromEntries(
-    [
-      "PATH",
-      "Path",
-      "SystemRoot",
-      "WINDIR",
-      "ComSpec",
-      "PATHEXT",
-      "TMP",
-      "TEMP",
-      "TMPDIR",
-      "PYTHON",
-    ]
-      .filter((key) => process.env[key] !== undefined)
-      .map((key) => [key, process.env[key]]),
-  );
-  Object.assign(env, {
-    HOME: home,
-    USERPROFILE: home,
-    CODEX_HOME: home,
+  const env = {
+    ...packageEnvironment(home, ["PYTHON"]),
     CODEX_CLI_PATH: executable,
     CODEX_SECURITY_PLUGIN_ROOT: pluginRoot,
     CODEX_SECURITY_STATE_DIR: join(directory, "state"),
@@ -163,7 +156,7 @@ async function fixture(name, pluginRoot, executable) {
         }
       : {}),
     PACKAGE_DEEP_TRACE: join(directory, "executions.jsonl"),
-  });
+  };
   env.PYTHON = await resolvePluginPython({
     environment: env,
     protectedRoot: target,
@@ -209,6 +202,11 @@ function server(f, env = f.env) {
 
 async function runDetachedPlugin(pluginRoot, executable) {
   const f = await fixture("detached", pluginRoot, executable);
+  // Project the parent bindings as Codex does on MCP launch and restart.
+  const mcp = JSON.parse(await readFile(join(pluginRoot, ".mcp.json"), "utf8"));
+  for (const key of mcp.mcpServers["codex-security"].env_vars) {
+    if (Object.hasOwn(staleTarget, key)) f.env[key] = staleTarget[key];
+  }
   const owner = "package-detached-owner";
   f.env.PACKAGE_DEEP_HOLD = join(f.directory, "hold-second-worker");
   await writeFile(f.env.PACKAGE_DEEP_HOLD, "hold");
@@ -346,7 +344,7 @@ async function runDetachedPlugin(pluginRoot, executable) {
     );
     assert.equal(completed.manifest.scan.id, scanId);
     assert.equal(completed.manifest.scan.status, "completed");
-    assert.ok(completed.manifest.scan.sealedAt);
+    assert.ok(completed.manifest.scan.artifacts.length);
   } finally {
     await rpc.close();
   }
@@ -421,6 +419,8 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
   );
   const owner = "package-sdk-owner";
   f.env.PACKAGE_DEEP_PARENT_THREAD = owner;
+  // Native MCP does not inherit the SDK's target environment bindings.
+  const sdkEnvironment = { ...f.env, ...staleTarget };
   let scanId;
   const client = new sdk.CodexSecurity(
     {
@@ -432,12 +432,12 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
       }),
     },
     {
-      environment: f.env,
+      environment: sdkEnvironment,
       prepareRuntime: async () => ({
         codexHome: f.home,
         configPath,
         deepScanConfigPath: join(f.home, "deep-scan-config.toml"),
-        environment: f.env,
+        environment: sdkEnvironment,
         credentialsAvailable: true,
         plugin: {
           pluginRoot,
@@ -506,13 +506,14 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
         paused.coordinatorGeneration,
       );
       const rpc = await server(f);
+      let target;
       try {
         const result = await rpc.call(
           "start_codex_security_deep_scan",
           { scanId },
           metadata(f, owner),
         );
-        await assertDraft(result.manifestPath);
+        target = (await assertDraft(result.manifestPath)).scan.target;
       } finally {
         await rpc.close();
       }
@@ -531,13 +532,14 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
         ),
       );
       assert.deepEqual(await readFile(accepted[0].resultManifestPath), receipt);
-      await assertExecutions(f, scanId);
+      await assertExecutions(f, scanId, target, true);
       return;
     }
     const result = await operation;
+    await assertExecutions(f, scanId, result.manifest.scan.target);
     assert.equal(result.threadId, owner);
     assert.equal(result.manifest.scan.status, "completed");
-    assert.ok(result.manifest.scan.sealedAt);
+    assert.ok(result.manifest.scan.artifacts.length);
     assert.equal(result.manifest.scan.id, scanId);
     assert.deepEqual(result.findings.findings, []);
     assert.ok(
@@ -547,7 +549,6 @@ async function runInstalledSdk(pluginRoot, executable, changeInput = false) {
   } finally {
     await client.close();
   }
-  await assertExecutions(f, scanId);
 }
 
 async function assertDraft(path) {
@@ -557,6 +558,7 @@ async function assertDraft(path) {
   );
   assert.deepEqual(findings.findings, []);
   assert.ok(document.scan.target);
+  return document;
 }
 
 async function readExecutions(f) {
@@ -572,7 +574,15 @@ async function readExecutions(f) {
   }
 }
 
-async function assertExecutions(f, scanId) {
+async function assertExecutions(f, scanId, target, resumedInMcp = false) {
+  const expectedTarget = target
+    ? {
+        kind: "directory_snapshot",
+        targetId: target.targetId,
+        displayName: target.displayName,
+        snapshotDigest: target.snapshotDigest,
+      }
+    : {};
   const executions = await readExecutions(f);
   for (const execution of executions) {
     assert.equal(
@@ -590,7 +600,11 @@ async function assertExecutions(f, scanId) {
     executions.filter((entry) => entry.phase === "preflight").length,
     3 + incomplete,
   );
-  for (const execution of workers) {
+  for (const [index, execution] of workers.entries()) {
+    assert.deepEqual(
+      execution.target,
+      resumedInMcp && index > 0 ? {} : expectedTarget,
+    );
     assert.equal(execution.scanId, scanId);
     assert.equal(execution.home, f.home);
     assert.equal(execution.hasApiKey, true);

@@ -5,41 +5,38 @@ import Ajv, { type ValidateFunction } from "ajv";
 import { parseDocument } from "yaml";
 import { DEEP_SCAN_SETTINGS, hoursConflict } from "../deep-scan-settings.js";
 import schema from "./project-config.schema.json";
+import type { ValidationProviderConfiguration } from "#validation-runtime";
 
 let validate: ValidateFunction | undefined;
 export interface DeepScanProjectConfig {
   path: string;
   selectedPath?: string;
   settings: Partial<Record<(typeof DEEP_SCAN_SETTINGS)[number][0], number>>;
+  validation?: ValidationProviderConfiguration;
 }
 
-/** Keep POSIX symlink traversal before a subsequent "..". */
-export function selectedProjectConfigPath(
+/** Read only an explicitly selected file; repository configuration is never discovered. */
+export async function readSelectedProjectConfig(
   file: string,
-  target: string,
-): string {
+  canonicalTarget: string,
+  setupMode: "standard" | "deep",
+) {
   const spelling =
     process.platform !== "win32" && file.startsWith("~\\")
       ? file.replaceAll("\\", "/")
       : file;
   const selected = spelling.replace(/^~(?=$|[/\\])/, () => homedir());
-  if (process.platform === "win32") return resolve(target, selected);
-  return isAbsolute(selected) ? selected : `${target}/${selected}`;
-}
-
-/** Read only an explicitly selected file; repository configuration is never discovered. */
-export async function readDeepScanProjectConfig(
-  file: string | undefined,
-  canonicalTarget: string,
-): Promise<DeepScanProjectConfig | undefined> {
-  if (file === undefined) return undefined;
-  const requested = selectedProjectConfigPath(file, canonicalTarget);
-  const extension = extname(requested).toLowerCase();
+  const extension = extname(selected).toLowerCase();
   if (![".json", ".yaml", ".yml"].includes(extension)) {
     throw new Error(
       "Project configuration must be a .yaml, .yml, or .json file.",
     );
   }
+  let requested = selected;
+  if (process.platform === "win32")
+    requested = resolve(canonicalTarget, selected);
+  // Preserve POSIX symlink traversal before a subsequent "..".
+  else if (!isAbsolute(selected)) requested = `${canonicalTarget}/${selected}`;
   const path = await realpath(requested);
   const text = await readFile(path, "utf8");
   let value: unknown;
@@ -65,27 +62,47 @@ export async function readDeepScanProjectConfig(
   const input = value as {
     scan?: {
       mode?: string;
+      validation?: ValidationProviderConfiguration;
       max_time_minutes?: number;
       deep?: Record<(typeof DEEP_SCAN_SETTINGS)[number][2], number>;
     };
     [key: string]: unknown;
   };
+  const supported =
+    setupMode === "deep"
+      ? ["mode", "max_time_minutes", "deep", "validation"]
+      : ["mode", "validation"];
   const unsupported = [
     ...Object.keys(input).filter((key) => !["$schema", "scan"].includes(key)),
     ...Object.keys(input.scan ?? {})
-      .filter((key) => !["mode", "max_time_minutes", "deep"].includes(key))
+      .filter((key) => !supported.includes(key))
       .map((key) => `scan.${key}`),
   ];
   if (unsupported.length > 0) {
     throw new Error(
-      `Unsupported native Deep Scan project settings: ${unsupported.join(", ")}. Only scan.mode, scan.max_time_minutes, and scan.deep are supported.`,
+      setupMode === "deep"
+        ? `Unsupported native Deep Scan project settings: ${unsupported.join(", ")}. Only scan.mode, scan.max_time_minutes, scan.deep, and scan.validation are supported.`
+        : `Unsupported project settings for this scan: ${unsupported.join(", ")}. Only scan.mode and scan.validation are supported.`,
     );
   }
-  if (input.scan?.mode !== undefined && input.scan.mode !== "deep") {
+  if (input.scan?.mode !== undefined && input.scan.mode !== setupMode) {
     throw new Error(
-      "The selected project configuration must use scan.mode: deep or omit scan.mode.",
+      `The selected project configuration must use scan.mode: ${setupMode} or omit scan.mode.`,
     );
   }
+  return { path, requested, input };
+}
+
+export async function readDeepScanProjectConfig(
+  file: string | undefined,
+  canonicalTarget: string,
+): Promise<DeepScanProjectConfig | undefined> {
+  if (file === undefined) return undefined;
+  const { path, requested, input } = await readSelectedProjectConfig(
+    file,
+    canonicalTarget,
+    "deep",
+  );
   const settings: DeepScanProjectConfig["settings"] = {};
   for (const [name, , field] of DEEP_SCAN_SETTINGS) {
     const value = input.scan?.deep?.[field];
@@ -109,5 +126,6 @@ export async function readDeepScanProjectConfig(
     path,
     ...(requested === path ? {} : { selectedPath: requested }),
     settings,
+    ...(input.scan?.validation && { validation: input.scan.validation }),
   };
 }
