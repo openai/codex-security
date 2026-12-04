@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import errno
 import io
 import os
@@ -438,53 +437,39 @@ def test_generated_patch_preserves_deletions_and_uses_target_binary_ids(
 
 
 @pytest.fixture
-def pending_generation(tmp_path, monkeypatch):
+def pending(tmp_path, monkeypatch, workbench_api):
     state, target = tmp_path / "state", tmp_path / "target"
     target.mkdir()
     (target / "source.txt").write_text("before\n")
     scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
     write_completed_contract(scan_dir, scan_id, target, relative_path="source.txt")
-    completed = scan_command(state, "complete-scan", scan_id)["scan"]
-    occurrence = completed["findings"][0]["occurrenceId"]
-    request = RemediationRequest(state, occurrence)
-    token = str(uuid.uuid4())
-    request.start(token)
-    database = state / "workbench.sqlite3"
     patch = b"--- a/source.txt\n+++ b/source.txt\n@@ -1 +1 @@\n-before\n+after\n"
+    with monkeypatch.context() as argv_patch:
+        pending = RemediationRequest.prepare_patch(
+            state, scan_dir, scan_id, patch, workbench_api, argv_patch
+        )
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(patch)))
-    args = argparse.Namespace(
-        occurrence_id=occurrence,
-        request_id=request.id,
-        action_token=token,
-        expected_version=1,
-        state="generated",
-        patch_stdin=True,
-        patch_path=None,
-        patch_digest=None,
-        base_revision=None,
-        summary=None,
-        verification_summary=None,
-    )
-    return database, scan_dir, scan_id, args, patch
+    return pending
 
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("change_manifest", [False, True])
 def test_generate_legacy_patch_validates_seal_before_taking_writer_lock(
-    pending_generation, workbench_api, monkeypatch, change_manifest: bool
+    pending, workbench_api, monkeypatch, change_manifest: bool
 ) -> None:
-    database, scan_dir, scan_id, args, patch = pending_generation
-    with sqlite3.connect(database) as connection:
-        connection.execute("UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (scan_id,))
+    with sqlite3.connect(pending.database) as connection:
+        connection.execute(
+            "UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (pending.scan_id,)
+        )
 
-    manifest = scan_dir / "scan-manifest.json"
+    manifest = pending.scan_dir / "scan-manifest.json"
     manifest.write_bytes(manifest.read_bytes() + b"\n")
     remediation = workbench_api["remediation_state"]
     read_seal = remediation._read_sealed_scan
     validated = []
 
     def read_without_writer_lock(*args):
-        with sqlite3.connect(database, timeout=0) as writer:
+        with sqlite3.connect(pending.database, timeout=0) as writer:
             writer.execute("BEGIN IMMEDIATE")
             result = read_seal(*args)
         validated.append(args[0])
@@ -493,51 +478,43 @@ def test_generate_legacy_patch_validates_seal_before_taking_writer_lock(
         return result
 
     monkeypatch.setattr(remediation, "_read_sealed_scan", read_without_writer_lock)
-    with sqlite3.connect(database) as connection:
+    with sqlite3.connect(pending.database) as connection:
         connection.row_factory = sqlite3.Row
         if change_manifest:
             with pytest.raises(SystemExit, match="sealed scan manifest changed"):
-                workbench_api["set_finding_remediation"](connection, args)
-            row = connection.execute(
-                "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-                (args.request_id,),
-            ).fetchone()
-            assert tuple(row) == ("requested", 1, None)
-            assert not list(scan_dir.rglob("*.patch"))
+                workbench_api["set_finding_remediation"](connection, pending.args)
+            assert pending.attempt(connection) == ("requested", 1, None)
+            assert not list(pending.scan_dir.rglob("*.patch"))
         else:
-            result = workbench_api["set_finding_remediation"](connection, args)
+            result = workbench_api["set_finding_remediation"](connection, pending.args)
             relative = result["scan"]["findings"][0]["remediationState"]["patchPath"]
-            assert (scan_dir / relative).read_bytes() == patch
-    assert validated == [scan_dir]
+            assert (pending.scan_dir / relative).read_bytes() == pending.patch
+    assert validated == [pending.scan_dir]
 
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("scenario", ["new", "existing", "canceled", "canceled-after-publication"])
 def test_generate_keeps_the_database_writer_available_during_patch_io(
-    pending_generation, workbench_api, monkeypatch, scenario
+    pending, workbench_api, monkeypatch, scenario
 ):
-    database, scan_dir, _, args, patch = pending_generation
-    destination = (
-        scan_dir
-        / f"artifacts/remediation/{args.occurrence_id}/{args.request_id}/{args.action_token}.patch"
-    )
+    destination = pending.destination
     remediation = workbench_api["remediation_state"]
     acquired = []
     if scenario == "existing":
         destination.parent.mkdir(parents=True)
-        destination.write_bytes(patch)
+        destination.write_bytes(pending.patch)
     if scenario in {"existing", "canceled-after-publication"}:
         verify = remediation.matching_patch_metadata
 
         def verify_with_writer(*verify_args):
-            with sqlite3.connect(database, timeout=0) as other:
+            with sqlite3.connect(pending.database, timeout=0) as other:
                 other.row_factory = sqlite3.Row
                 other.execute("BEGIN IMMEDIATE")
                 acquired.append(scenario)
                 result = verify(*verify_args)
                 other.commit()
                 if scenario == "canceled-after-publication":
-                    remediation.cancel_finding_remediation_request(other, args)
+                    remediation.cancel_finding_remediation_request(other, pending.args)
                 return result
 
         monkeypatch.setattr(remediation, "matching_patch_metadata", verify_with_writer)
@@ -546,52 +523,42 @@ def test_generate_keeps_the_database_writer_available_during_patch_io(
 
         @contextmanager
         def stage_with_writer(*stage_args, **options):
-            with sqlite3.connect(database, timeout=0) as other:
+            with sqlite3.connect(pending.database, timeout=0) as other:
                 other.row_factory = sqlite3.Row
                 other.execute("BEGIN IMMEDIATE")
                 with stage(*stage_args, **options) as publish:
                     acquired.append(scenario)
                     other.commit()
                     if scenario == "canceled":
-                        remediation.cancel_finding_remediation_request(other, args)
+                        remediation.cancel_finding_remediation_request(other, pending.args)
                     yield publish
 
         monkeypatch.setattr(remediation, "stage_scan_local_bytes", stage_with_writer)
-    with sqlite3.connect(database) as connection:
+    with sqlite3.connect(pending.database) as connection:
         connection.row_factory = sqlite3.Row
         if scenario.startswith("canceled"):
             with pytest.raises(SystemExit, match="remediation request changed"):
-                workbench_api["set_finding_remediation"](connection, args)
+                workbench_api["set_finding_remediation"](connection, pending.args)
             if scenario == "canceled":
                 assert not destination.exists()
             else:
-                assert destination.read_bytes() == patch
+                assert destination.read_bytes() == pending.patch
             assert not list(destination.parent.glob("*.tmp"))
-            assert (
-                connection.execute(
-                    "SELECT 1 FROM finding_remediation_attempts WHERE request_id = ?",
-                    (args.request_id,),
-                ).fetchone()
-                is None
-            )
+            assert pending.attempt(connection) is None
         else:
-            result = workbench_api["set_finding_remediation"](connection, args)
+            result = workbench_api["set_finding_remediation"](connection, pending.args)
             assert result["scan"]["findings"][0]["remediationState"]["state"] == "generated"
-            assert destination.read_bytes() == patch
+            assert destination.read_bytes() == pending.patch
     assert acquired == [scenario]
 
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("matching", [False, True], ids=["different-patch", "identical-patch"])
 def test_generate_preserves_patch_published_by_another_writer(
-    pending_generation, workbench_api, monkeypatch, matching
+    pending, workbench_api, monkeypatch, matching
 ):
-    database, scan_dir, _, args, patch = pending_generation
-    destination = (
-        scan_dir
-        / f"artifacts/remediation/{args.occurrence_id}/{args.request_id}/{args.action_token}.patch"
-    )
-    winner = patch if matching else patch.replace(b"+after", b"+another")
+    destination = pending.destination
+    winner = pending.patch if matching else pending.patch.replace(b"+after", b"+another")
     token_hex = secrets.token_hex
     created = []
 
@@ -603,19 +570,15 @@ def test_generate_preserves_patch_published_by_another_writer(
         return token_hex(size)
 
     monkeypatch.setattr(secrets, "token_hex", publish_before_temp_file)
-    with sqlite3.connect(database) as connection:
+    with sqlite3.connect(pending.database) as connection:
         connection.row_factory = sqlite3.Row
         if matching:
-            result = workbench_api["set_finding_remediation"](connection, args)
+            result = workbench_api["set_finding_remediation"](connection, pending.args)
             assert result["scan"]["findings"][0]["remediationState"]["state"] == "generated"
         else:
             with pytest.raises(SystemExit, match="Patch digest does not match"):
-                workbench_api["set_finding_remediation"](connection, args)
-            row = connection.execute(
-                "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-                (args.request_id,),
-            ).fetchone()
-            assert tuple(row) == ("requested", 1, None)
+                workbench_api["set_finding_remediation"](connection, pending.args)
+            assert pending.attempt(connection) == ("requested", 1, None)
     assert len(created) == 1 and os.path.samestat(created[0], destination.stat())
     assert destination.read_bytes() == winner
     assert list(destination.parent.iterdir()) == [destination]
@@ -624,14 +587,10 @@ def test_generate_preserves_patch_published_by_another_writer(
 @pytest.mark.native_macos
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX hard-link publication")
 def test_generate_rejects_changed_patch_bytes_even_with_the_original_mtime(
-    pending_generation, workbench_api, monkeypatch
+    pending, workbench_api, monkeypatch
 ):
-    database, scan_dir, _, args, patch = pending_generation
-    destination = (
-        scan_dir
-        / f"artifacts/remediation/{args.occurrence_id}/{args.request_id}/{args.action_token}.patch"
-    )
-    changed = patch.replace(b"+after", b"+other")
+    destination = pending.destination
+    changed = pending.patch.replace(b"+after", b"+other")
     link = os.link
 
     def overwrite_after_link(*args, **kwargs):
@@ -641,26 +600,21 @@ def test_generate_rejects_changed_patch_bytes_even_with_the_original_mtime(
         os.utime(destination, ns=(published.st_atime_ns, published.st_mtime_ns))
 
     monkeypatch.setattr(os, "link", overwrite_after_link)
-    with sqlite3.connect(database) as connection:
+    with sqlite3.connect(pending.database) as connection:
         connection.row_factory = sqlite3.Row
         with pytest.raises(SystemExit, match="Patch digest does not match"):
-            workbench_api["set_finding_remediation"](connection, args)
-        row = connection.execute(
-            "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-            (args.request_id,),
-        ).fetchone()
-        assert tuple(row) == ("requested", 1, None)
+            workbench_api["set_finding_remediation"](connection, pending.args)
+        assert pending.attempt(connection) == ("requested", 1, None)
     assert destination.read_bytes() == changed
 
 
 @pytest.mark.native_macos
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory fsync")
 def test_generate_retries_syncing_patch_and_new_directories_before_commit(
-    pending_generation, workbench_api, monkeypatch
+    pending, workbench_api, monkeypatch
 ):
-    database, scan_dir, _, args, patch = pending_generation
-    parent = scan_dir / "artifacts" / "remediation" / args.occurrence_id / args.request_id
-    destination = parent / f"{args.action_token}.patch"
+    destination = pending.destination
+    parent = destination.parent
     fsync = os.fsync
     synced = []
 
@@ -674,36 +628,31 @@ def test_generate_retries_syncing_patch_and_new_directories_before_commit(
         fsync(fd)
         synced.append(os.fstat(fd))
 
-    with sqlite3.connect(database) as connection:
+    with sqlite3.connect(pending.database) as connection:
         connection.row_factory = sqlite3.Row
         monkeypatch.setattr(os, "fsync", fail_directory_sync)
         with pytest.raises(SystemExit, match="patch directory sync failed"):
-            workbench_api["set_finding_remediation"](connection, args)
-        row = connection.execute(
-            "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-            (args.request_id,),
-        ).fetchone()
-        assert tuple(row) == ("requested", 1, None)
-        assert destination.read_bytes() == patch
+            workbench_api["set_finding_remediation"](connection, pending.args)
+        assert pending.attempt(connection) == ("requested", 1, None)
+        assert destination.read_bytes() == pending.patch
 
         monkeypatch.setattr(os, "fsync", record_sync)
-        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(patch)))
-        result = workbench_api["set_finding_remediation"](connection, args)
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(pending.patch)))
+        result = workbench_api["set_finding_remediation"](connection, pending.args)
         assert result["scan"]["findings"][0]["remediationState"]["state"] == "generated"
         entry = destination
-        while entry != scan_dir.parent:
+        while entry != pending.scan_dir.parent:
             assert any(os.path.samestat(entry.stat(), info) for info in synced), entry
             entry = entry.parent
 
 
 @pytest.mark.cross_platform
 def test_generate_requires_the_published_patch_at_its_recorded_path(
-    pending_generation, workbench_api, monkeypatch
+    pending, workbench_api, monkeypatch
 ):
-    database, scan_dir, _, args, patch = pending_generation
     remediation = workbench_api["remediation_state"]
     stage = remediation.stage_scan_local_bytes
-    request_dir = scan_dir / "artifacts" / "remediation" / args.occurrence_id / args.request_id
+    request_dir = pending.destination.parent
     moved = request_dir.with_name("moved-request")
 
     @contextmanager
@@ -713,17 +662,13 @@ def test_generate_requires_the_published_patch_at_its_recorded_path(
         request_dir.rename(moved)
 
     monkeypatch.setattr(remediation, "stage_scan_local_bytes", move_published_patch)
-    with sqlite3.connect(database) as connection:
+    with sqlite3.connect(pending.database) as connection:
         connection.row_factory = sqlite3.Row
         with pytest.raises(SystemExit, match="scan-local regular file"):
-            workbench_api["set_finding_remediation"](connection, args)
-        row = connection.execute(
-            "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-            (args.request_id,),
-        ).fetchone()
-        assert tuple(row) == ("requested", 1, None)
+            workbench_api["set_finding_remediation"](connection, pending.args)
+        assert pending.attempt(connection) == ("requested", 1, None)
     assert not request_dir.exists()
-    assert (moved / f"{args.action_token}.patch").read_bytes() == patch
+    assert (moved / pending.destination.name).read_bytes() == pending.patch
 
 
 @pytest.mark.parametrize("wrote_patch", [False, True], ids=["before-apply", "after-apply"])

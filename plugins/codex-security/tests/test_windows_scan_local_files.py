@@ -16,7 +16,7 @@ from unittest.mock import Mock
 import pytest
 from test_deep_scan_publication_authority import emulate_windows_atomic_write
 from test_workbench_archive import archive_registration_args
-from test_workbench_remediation_retry import pending_generation as pending_generation
+from test_workbench_remediation_retry import pending as pending
 from workbench_test_support import load_script, register_scan
 
 pytestmark = pytest.mark.native_windows
@@ -163,9 +163,8 @@ def test_staged_patch_is_visible_only_after_publication(tmp_path, monkeypatch, o
 
 @pytest.mark.parametrize("other_state", [False, True])
 def test_canceled_generation_removes_its_staged_patch_after_archive(
-    pending_generation, workbench_api, tmp_path, monkeypatch, other_state
+    pending, workbench_api, tmp_path, monkeypatch, other_state
 ):
-    database, scan_dir, _, args, _ = pending_generation
     remediation = workbench_api["remediation_state"]
     stage = remediation.stage_scan_local_bytes
     archived = None
@@ -183,26 +182,26 @@ def test_canceled_generation_removes_its_staged_patch_after_archive(
                 emulation.setattr(backend, "_create_directory", Path.mkdir)
             with stage(*stage_args, **options) as publish:
                 registered = register_scan(
-                    tmp_path / "other-state" if other_state else database.parent,
+                    tmp_path / "other-state" if other_state else pending.database.parent,
                     tmp_path / "target",
-                    scan_dir,
+                    pending.scan_dir,
                     "--archive-existing",
                 )
                 archived = Path(registered["archivedScanDir"])
                 (temp,) = archived.rglob("*.tmp")
-                replacement = scan_dir / temp.relative_to(archived)
+                replacement = pending.scan_dir / temp.relative_to(archived)
                 replacement.parent.mkdir(parents=True)
                 replacement.write_bytes(b"new scan's file")
-                with sqlite3.connect(database) as other:
+                with sqlite3.connect(pending.database) as other:
                     other.row_factory = sqlite3.Row
-                    remediation.cancel_finding_remediation_request(other, args)
+                    remediation.cancel_finding_remediation_request(other, pending.args)
                 yield publish
 
     monkeypatch.setattr(remediation, "stage_scan_local_bytes", archive_and_cancel)
-    with sqlite3.connect(database) as connection:
+    with sqlite3.connect(pending.database) as connection:
         connection.row_factory = sqlite3.Row
         with pytest.raises(SystemExit, match="remediation request changed"):
-            workbench_api["set_finding_remediation"](connection, args)
+            workbench_api["set_finding_remediation"](connection, pending.args)
     assert not list(archived.rglob("*.tmp"))
     assert not list(archived.rglob("*.patch"))
     assert replacement.read_bytes() == b"new scan's file"
@@ -229,9 +228,8 @@ def test_staging_metadata_failure_removes_the_flushed_file(tmp_path, monkeypatch
 @pytest.mark.skipif(os.name != "nt", reason="requires native Win32 archive sharing semantics")
 @pytest.mark.parametrize("timeout", [5, 0], ids=["retry", "no-wait"])
 def test_archive_contention_during_windows_patch_write(
-    pending_generation, workbench_api, tmp_path, monkeypatch, timeout
+    pending, workbench_api, tmp_path, monkeypatch, timeout
 ):
-    database, scan_dir, _, args, patch = pending_generation
     backend = sys.modules["windows_scan_local_files"]
     write_all = backend._write_all
     rename = Path.rename
@@ -241,14 +239,14 @@ def test_archive_contention_during_windows_patch_write(
 
     def write_while_archiving(handle, data):
         nonlocal archive_attempt
-        if data == patch:
+        if data == pending.patch:
             archive_attempt = pool.submit(archive)
             wait((rename_denied, archive_attempt), return_when=FIRST_COMPLETED)
             if not rename_denied.done():
                 archive_attempt.result()
                 pytest.fail("archive succeeded while the patch was open")
             # A different writer can commit before the patch releases its open handles.
-            with sqlite3.connect(database) as other:
+            with sqlite3.connect(pending.database) as other:
                 other.execute("BEGIN IMMEDIATE")
                 other.execute("CREATE TABLE unrelated_write (value INTEGER)")
         return write_all(handle, data)
@@ -257,14 +255,14 @@ def test_archive_contention_during_windows_patch_write(
         try:
             return rename(source, destination)
         except PermissionError as exc:
-            if source == scan_dir and exc.winerror in {5, 32} and not rename_denied.done():
+            if source == pending.scan_dir and exc.winerror in {5, 32} and not rename_denied.done():
                 rename_denied.set_result(None)
             raise
 
     def archive():
         target = tmp_path / "target"
-        registration = archive_registration_args(target, scan_dir)
-        with sqlite3.connect(database, timeout=timeout) as connection:
+        registration = archive_registration_args(target, pending.scan_dir)
+        with sqlite3.connect(pending.database, timeout=timeout) as connection:
             connection.row_factory = sqlite3.Row
             return Path(
                 workbench_api["register_cli_scan"](
@@ -274,9 +272,9 @@ def test_archive_contention_during_windows_patch_write(
 
     monkeypatch.setattr(backend, "_write_all", write_while_archiving)
     monkeypatch.setattr(Path, "rename", observe_rename)
-    with ThreadPoolExecutor(max_workers=1) as pool, sqlite3.connect(database) as connection:
+    with ThreadPoolExecutor(max_workers=1) as pool, sqlite3.connect(pending.database) as connection:
         connection.row_factory = sqlite3.Row
-        result = workbench_api["set_finding_remediation"](connection, args)
+        result = workbench_api["set_finding_remediation"](connection, pending.args)
         assert archive_attempt is not None
         if timeout:
             archived = archive_attempt.result()
@@ -284,13 +282,13 @@ def test_archive_contention_during_windows_patch_write(
             with pytest.raises(PermissionError) as denied:
                 archive_attempt.result()
             assert denied.value.winerror in {5, 32}
-            assert not list(scan_dir.parent.glob(f"{scan_dir.name}.previous-*"))
-            archived = scan_dir
+            assert not list(pending.scan_dir.parent.glob(f"{pending.scan_dir.name}.previous-*"))
+            archived = pending.scan_dir
     before_archive.assert_called_once_with()
     recorded = result["scan"]["findings"][0]["remediationState"]["patchPath"]
-    assert (archived / recorded).read_bytes() == patch
+    assert (archived / recorded).read_bytes() == pending.patch
     if timeout:
-        assert not (scan_dir / recorded).exists()
+        assert not (pending.scan_dir / recorded).exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Win32 reparse-point behavior")
