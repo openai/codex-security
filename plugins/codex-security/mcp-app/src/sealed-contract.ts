@@ -1,7 +1,7 @@
 import { isDeepStrictEqual as sameArray } from "node:util";
 import { createHash, hash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { dirname, join, resolve, win32 } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
@@ -19,12 +19,8 @@ import type {
   FindingsDocument,
   ScanManifest,
 } from "./models.js";
-import { openScanReadRoot, windowsBinding } from "./native.js";
-import { widePath, windowsFileSystem } from "../../native/windows-files.mjs";
-import {
-  filesystemErrorMessage,
-  resolvedPathText,
-} from "./helpers/helper-files.js";
+import { openScanReadRoot } from "./scan-read-root.js";
+import { filesystemErrorMessage, fsPath } from "./helpers/helper-files.js";
 import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path.js";
 import { escapeControls } from "./helpers/json.js";
 import {
@@ -64,6 +60,7 @@ export async function loadSealedContract(
   options: {
     pluginRoot?: string;
     expectedScanId?: string;
+    expectedManifestDigest?: string;
     signal?: AbortSignal;
     // Preserve the existing readers' admission rules without changing public SDK options.
     profile?: ContractProfile;
@@ -102,6 +99,15 @@ export async function loadSealedContract(
       fileDigests,
       options.signal,
     );
+    if (
+      options.expectedManifestDigest !== undefined &&
+      options.expectedManifestDigest !==
+        `sha256:${fileDigests.get(manifestFile)}`
+    ) {
+      throw new ContractValidationError(
+        "The sealed scan manifest changed after completion.",
+      );
+    }
     payloads[manifestFile] = rawManifest;
     const hasCoverage =
       isRecord(rawManifest["scan"]) &&
@@ -118,36 +124,35 @@ export async function loadSealedContract(
     throwIfAborted(options.signal);
 
     for (const { filename, schemaName, validate } of validators) {
-      let payload = payloads[filename];
       if (filename === "coverage.json" && !hasCoverage) {
         if (profile === "sdk") continue;
-        payload = trackingReviewState(
-          (payloads[manifestFile] as ScanManifest).scan,
+        // Inline coverage shares nested data with the returned manifest.
+        payloads[filename] = structuredClone(
+          trackingReviewState((payloads[manifestFile] as ScanManifest).scan),
         );
       }
+      const payload = payloads[filename];
       if (profile === "tracking" && filename === "findings.json") {
         // The tracking reader historically validates the normalized legacy view.
         // Seals continue to bind the original bytes read above.
-        payload = normalizePersistedFindings(payload, profile);
+        normalizePersistedFindings(payload, profile);
         validateParsedJson(payload, filename);
       } else if (profile === "tracking" && filename === "coverage.json") {
-        payload = normalizeTrackingCoverage(payload);
+        normalizeTrackingCoverage(payload);
       }
       let valid: boolean;
       try {
-        const validatePayload = (payload: unknown) => {
-          const result = validate(payload);
-          if (typeof result !== "boolean") {
-            throw new Error(
-              "asynchronous JSON Schema validation is unsupported",
-            );
-          }
-          return result;
-        };
-        valid = validatePayload(payload);
-        if (!valid && filename === "findings.json") {
-          payload = normalizePersistedFindings(payload);
-          valid = validatePayload(payload);
+        valid = validate(payload);
+        if (
+          valid === false &&
+          profile === "sdk" &&
+          filename === "findings.json"
+        ) {
+          normalizePersistedFindings(payload, profile);
+          valid = validate(payload);
+        }
+        if (typeof valid !== "boolean") {
+          throw new Error("asynchronous JSON Schema validation is unsupported");
         }
       } catch {
         throw new ContractSchemaError(`${schemaName}: invalid JSON Schema.`);
@@ -155,7 +160,6 @@ export async function loadSealedContract(
       if (!valid) {
         throw schemaError(filename, validate.errors ?? []);
       }
-      payloads[filename] = payload;
       throwIfAborted(options.signal);
     }
     const manifest = payloads["scan-manifest.json"] as ScanManifest;
@@ -257,29 +261,20 @@ function trackingReviewState(scan: ScanManifest["scan"]) {
   };
 }
 
-/** Normalize optional legacy details on a copy, without changing saved artifacts. */
+/** Normalize freshly parsed legacy details. Seals always cover the original bytes. */
 function normalizePersistedFindings(
   payload: unknown,
-  profile: ContractProfile = "sdk",
-): unknown {
-  const compatible = structuredClone(payload);
-  if (!isRecord(compatible) || !Array.isArray(compatible["findings"])) {
-    return compatible;
+  profile: ContractProfile,
+): void {
+  if (!isRecord(payload) || !Array.isArray(payload["findings"])) return;
+  for (const finding of payload["findings"]) {
+    if (isRecord(finding)) normalizePersistedFindingDetails(finding, profile);
   }
-  for (const finding of compatible["findings"]) {
-    if (!isRecord(finding)) continue;
-    normalizePersistedFindingDetails(finding, profile);
-  }
-  return compatible;
 }
 
-/** Tracking validates normalized receipt references but seals the original bytes. */
-function normalizeTrackingCoverage(payload: unknown): unknown {
-  const compatible = structuredClone(payload);
-  if (!isRecord(compatible) || !Array.isArray(compatible["surfaces"])) {
-    return compatible;
-  }
-  for (const [surfaceIndex, surface] of compatible["surfaces"].entries()) {
+function normalizeTrackingCoverage(payload: unknown): void {
+  if (!isRecord(payload) || !Array.isArray(payload["surfaces"])) return;
+  for (const [surfaceIndex, surface] of payload["surfaces"].entries()) {
     if (!isRecord(surface) || !Array.isArray(surface["receiptRefs"])) continue;
     for (const [refIndex, reference] of surface["receiptRefs"].entries()) {
       if (typeof reference !== "string") continue;
@@ -289,7 +284,6 @@ function normalizeTrackingCoverage(payload: unknown): unknown {
       );
     }
   }
-  return compatible;
 }
 
 function validateCanonicalContract(
@@ -562,9 +556,9 @@ async function validateSeal(
   signal?: AbortSignal,
 ): Promise<void> {
   const scan = manifest.scan;
-  if (scan.sealedAt !== scan.completedAt) {
+  if (scan.status === "completed" && scan["complete"] === false) {
     throw new ContractValidationError(
-      "Manifest sealedAt must match completedAt.",
+      "Cannot validate an incomplete scan as completed.",
     );
   }
 
@@ -697,7 +691,7 @@ async function requireScanRoot(
     const identity = await scanDirectoryIdentity(absolute);
     const path =
       process.platform === "win32"
-        ? resolvedPathText(absolute)
+        ? await realpath(absolute)
         : decodePosixBytes(
             await realpath(encodePosixPath(absolute), { encoding: "buffer" }),
           );
@@ -735,12 +729,7 @@ async function requireScanRoot(
 }
 
 async function scanDirectoryIdentity(path: string) {
-  if (process.platform === "win32") {
-    return windowsFileSystem(windowsBinding()).directoryIdentity(
-      widePath(path),
-    );
-  }
-  const metadata = await lstat(encodePosixPath(path), { bigint: true });
+  const metadata = await lstat(fsPath(path), { bigint: true });
   if (!metadata.isDirectory()) throw new Error("not a directory");
   return { dev: metadata.dev, ino: metadata.ino };
 }
@@ -764,18 +753,7 @@ async function verifyScanRoot(
 }
 
 async function requireOwnedScanRoot(path: string): Promise<void> {
-  if (process.platform === "win32") {
-    const error = windowsBinding().validateWindowsOutputPath(
-      widePath(win32.toNamespacedPath(path)),
-      false,
-    );
-    if (error !== 0) {
-      throw new ContractValidationError(
-        `Scan output directory or its parent could not be trusted (Windows error ${error}): ${path}`,
-      );
-    }
-    return;
-  }
+  if (process.platform === "win32") return;
   const effectiveUid = process.geteuid?.();
   const metadata = await lstat(encodePosixPath(path));
   if (effectiveUid !== undefined && metadata.uid !== effectiveUid)
@@ -934,7 +912,8 @@ function parseJson(
     });
   }
   let payload: unknown;
-  const decimalFields = new WeakMap<object, Set<string>>();
+  // Tracking must distinguish integer line tokens from 41.0 or 41e0.
+  const decimalFields = new Map<object, string>();
   try {
     payload = JSON.parse(
       text,
@@ -948,12 +927,11 @@ function parseJson(
           profile === "tracking" &&
           (key === "startLine" || key === "endLine") &&
           typeof value === "number" &&
-          context?.source !== undefined &&
-          /[.eE]/u.test(context.source)
+          /[.eE]/u.test(context?.source ?? "") &&
+          // Report startLine first regardless of JSON field order.
+          (key === "startLine" || !decimalFields.has(this))
         ) {
-          const fields = decimalFields.get(this) ?? new Set<string>();
-          fields.add(key);
-          decimalFields.set(this, fields);
+          decimalFields.set(this, key);
         }
         return value;
       },
@@ -970,35 +948,24 @@ function parseJson(
   if (!isRecord(payload)) {
     throw new ContractValidationError(`${path}: expected a JSON object.`);
   }
-  validateParsedJson(
-    payload,
-    path,
-    !(
-      profile === "tracking" &&
-      payload["documentType"] === "codex-security.findings"
-    ),
-  );
-  // Canonical line numbers are authored as JSON integers by the producer.
-  // JSON.parse otherwise loses the distinction between 41, 41.0, and 41e0.
-  if (
+  const trackingFindings =
     profile === "tracking" &&
-    payload["documentType"] === "codex-security.findings" &&
-    Array.isArray(payload["findings"])
-  ) {
-    for (const [findingIndex, finding] of payload["findings"].entries()) {
-      if (!isRecord(finding)) continue;
-      for (const field of ["locations", "codeEvidence"]) {
-        const rows = finding[field];
-        if (!Array.isArray(rows)) continue;
-        for (const [rowIndex, row] of rows.entries()) {
-          if (!isRecord(row)) continue;
-          for (const line of ["startLine", "endLine"]) {
-            if (decimalFields.get(row)?.has(line)) {
-              throw new ContractValidationError(
-                `${path}.findings[${findingIndex}].${field}[${rowIndex}].${line}: expected an integer JSON number.`,
-              );
-            }
-          }
+    payload["documentType"] === "codex-security.findings";
+  validateParsedJson(payload, path, !trackingFindings);
+  const findings = payload["findings"];
+  if (!trackingFindings || !decimalFields.size || !Array.isArray(findings))
+    return payload;
+  for (const [findingIndex, finding] of findings.entries()) {
+    if (!isRecord(finding)) continue;
+    for (const field of ["locations", "codeEvidence"]) {
+      const rows = finding[field];
+      if (!Array.isArray(rows)) continue;
+      for (const [rowIndex, row] of rows.entries()) {
+        const line = decimalFields.get(row);
+        if (line) {
+          throw new ContractValidationError(
+            `${path}.findings[${findingIndex}].${field}[${rowIndex}].${line}: expected an integer JSON number.`,
+          );
         }
       }
     }

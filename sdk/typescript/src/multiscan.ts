@@ -38,7 +38,6 @@ import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import {
   ContractSchemaError,
   hasSealedReport,
-  loadContract,
   loadContractWithScanDirectory,
   readScanFile,
   validatedFileDigests,
@@ -64,7 +63,6 @@ import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
   bundledPluginRoot,
   canonicalConfigPath,
-  createWindowsOutputDirectory,
   environmentValue,
   expandHomeForLookup,
   isPythonPathCandidate,
@@ -72,10 +70,9 @@ import {
   pluginHelperEnvironment,
   pluginPythonLookupRoots,
   requireSecureOutputAncestry,
-  requireWindowsOutputPath,
-  validateOutputDir,
   resolvePluginPath,
   resolvePluginPythonCommand,
+  validateOutputDir,
 } from "./runtime.js";
 import {
   DiffTarget,
@@ -182,6 +179,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
     scanDir: string,
     prompts: ScanPromptSettings &
       Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
+        scanId: string;
         maxTotalCostShareUsd?: number;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -305,9 +303,7 @@ export async function runMultiscan(
     if (!manifest?.isFile())
       throw new Error("Bulk recovery requires an existing campaign manifest.");
   }
-  const output = await ensureOutputDirectory(requestedOutput, {
-    retainedDirectory: "artifacts",
-  });
+  const output = await ensureOutputDirectory(requestedOutput);
   if (process.platform !== "win32") await requireSecureOutputAncestry(output);
   const unlock = await acquireLock(output);
   let pluginWorkspace: string | undefined;
@@ -491,7 +487,7 @@ async function runCampaign(
     receipt,
     checkout: join(checkoutRoot, task.id),
     recoveryCheckout: join(
-      dirname(dirname(dirname(scanDir))),
+      output,
       "recovery-checkouts",
       task.id,
       basename(scanDir),
@@ -775,7 +771,7 @@ async function runCampaign(
               ) {
                 protectedRoot = authority.target_path;
                 const loadRegistered = async () => {
-                  const scan = await loadRegisteredCampaignScan(
+                  const accepted = await loadRegisteredCampaignScan(
                     await readCampaignContract(
                       scanDir,
                       await resolveResumePluginRoot(),
@@ -783,10 +779,13 @@ async function runCampaign(
                     ),
                     selected,
                   );
-                  if (scan instanceof Error) throw scan;
-                  if (scan === undefined) return undefined;
-                  const root = await verifiedCampaignCheckout(scan, selected);
-                  return root === undefined ? undefined : scan;
+                  if (accepted instanceof Error) throw accepted;
+                  if (accepted?.authority.id !== authority.id) return undefined;
+                  const root = await verifiedCampaignCheckout(
+                    accepted,
+                    selected,
+                  );
+                  return root === undefined ? undefined : accepted;
                 };
                 if (
                   authority.status !== "complete" ||
@@ -794,6 +793,7 @@ async function runCampaign(
                 ) {
                   result = await options.recoverScan(scanDir, {
                     ...options,
+                    scanId: authority.id,
                     ...(options.maxTotalCostUsd === undefined
                       ? {}
                       : { maxTotalCostShareUsd: maxCostUsd }),
@@ -876,9 +876,13 @@ async function runCampaign(
               const taskRoot = await ensureOutputDirectory(
                 join(isolatedRoot, task.id),
               );
-              const isolatedCheckout = join(taskRoot, `attempt-${attempt}`);
-              if (options.recoverScan !== undefined)
-                await mkdir(scanDir, { mode: 0o700 });
+              const attemptRoot = join(taskRoot, `attempt-${attempt}`);
+              const isolatedCheckout = join(attemptRoot, task.id);
+              await mkdir(scanDir, {
+                mode: 0o700,
+                recursive: options.recoverScan === undefined,
+              });
+              await mkdir(attemptRoot, { mode: 0o700 });
               await mkdir(isolatedCheckout, { mode: 0o700 });
               checkout = isolatedCheckout;
             }
@@ -938,19 +942,11 @@ async function runCampaign(
           cost = result.cost;
           if (!result.alreadyCompleted) reservation?.record(cost);
           savedUsage = result.usage;
-          if (task.scope !== undefined) {
-            resolvedScope ??= result.manifest?.scan.scope.includePaths[0];
-            if (resolvedScope === undefined) {
-              const saved = await loadContract(scanDir, {
-                pluginRoot: await resolveResumePluginRoot(),
-                signal: options.signal,
-              });
-              resolvedScope = saved.manifest.scan.scope.includePaths[0];
-            }
-          }
-          targetId = result.manifest?.scan.target.targetId;
-          scanId = result.manifest?.scan.id;
-          snapshotDigest = result.manifest?.scan.target.snapshotDigest;
+          if (task.scope !== undefined)
+            resolvedScope ??= result.manifest.scan.scope.includePaths[0];
+          targetId = result.manifest.scan.target.targetId;
+          scanId = result.manifest.scan.id;
+          snapshotDigest = result.manifest.scan.target.snapshotDigest;
           const failureSeverity =
             options.scanOptionsByMode?.[task.mode]?.failureSeverity;
           if (failureSeverity !== undefined) {
@@ -1161,29 +1157,13 @@ async function removeCheckout(
 
 async function ensureOutputDirectory(
   path: string,
-  {
-    privateGitMetadata = false,
-    retainedDirectory,
-  }: { privateGitMetadata?: boolean; retainedDirectory?: string } = {},
+  { privateGitMetadata = false }: { privateGitMetadata?: boolean } = {},
 ): Promise<string> {
   let metadata = await lstat(path, { bigint: true }).catch(
     undefinedIfMissingFile,
   );
   if (metadata === undefined) {
-    if (process.platform === "win32") {
-      // Resolve parent aliases while leaving the leaf for lstat to verify.
-      path = await canonicalCreationPath(path);
-      try {
-        await createWindowsOutputDirectory(path, true);
-      } catch (error) {
-        if ((await lstat(path).catch(() => undefined))?.isSymbolicLink()) {
-          throw new LinkedOutputDirectoryError(path, { cause: error });
-        }
-        throw error;
-      }
-    } else {
-      await mkdir(path, { recursive: true, mode: 0o700 });
-    }
+    await mkdir(path, { recursive: true, mode: 0o700 });
     metadata = await lstat(path, { bigint: true });
   }
   if (metadata.isSymbolicLink()) {
@@ -1197,10 +1177,7 @@ async function ensureOutputDirectory(
   if (directory.dev !== metadata.dev || directory.ino !== metadata.ino) {
     throw new Error("Multiscan output directories changed during preparation.");
   }
-  if (process.platform === "win32") {
-    await requireWindowsOutputPath(canonical, true, retainedDirectory);
-    return canonical;
-  }
+  if (process.platform === "win32") return canonical;
   const owner = process.geteuid?.();
   if (owner !== undefined && directory.uid !== BigInt(owner)) {
     throw new Error(
@@ -1747,10 +1724,9 @@ function matchesRegisteredRequest(
     );
   };
   if (matches(scan)) return true;
-  // A batch reservation sets these execution options for just this attempt.
-  const limit = recipe["maxCostUsd"];
+  // Match the original batch reservation after approved budget increases.
+  const limit = recipe["scanRequestMaxCostUsd"] ?? recipe["maxCostUsd"];
   return (
-    options.maxTotalCostUsd !== undefined &&
     typeof limit === "number" &&
     recipe["ownerSuggestions"] === false &&
     (scan.maxCostUsd === undefined || limit <= scan.maxCostUsd) &&
@@ -1784,16 +1760,21 @@ async function campaignCheckoutRoots(
     for (const parent of [
       dirname(dirname(recoveryCheckout)),
       dirname(recoveryCheckout),
+      recoveryCheckout,
     ]) {
       if (await lstat(parent).catch(undefinedIfMissingFile))
         await ensureOutputDirectory(parent);
     }
   }
-  return [
-    checkout,
+  const retainedCheckout =
     process.platform === "win32"
       ? await canonicalCreationPath(recoveryCheckout)
-      : recoveryCheckout,
+      : recoveryCheckout;
+  // Existing registrations use the attempt root; new checkouts retain the task basename.
+  return [
+    checkout,
+    retainedCheckout,
+    join(retainedCheckout, basename(checkout)),
   ];
 }
 
@@ -1877,6 +1858,7 @@ async function loadResumableScan(
     if (root !== checkout) {
       await ensureOutputDirectory(join(campaignRoot, "recovery-checkouts"));
       await ensureOutputDirectory(dirname(recoveryCheckout));
+      await ensureOutputDirectory(dirname(root));
     }
     try {
       await mkdir(root, { mode: 0o700 });
@@ -1982,7 +1964,7 @@ async function loadResumableScan(
       receipt.status === "completed" &&
       receipt.cleanupPending === cleanupKind
     ) {
-      const selected = cleanupKind === "checkout" ? checkout : recoveryCheckout;
+      const selected = matchedRoot;
       try {
         if (await lstat(selected).catch(undefinedIfMissingFile)) {
           if (cleanupKind === "recovery-checkout")

@@ -759,11 +759,6 @@
     "darwin": 449.2,
     "win32": 56.2
   },
-  "native-artifact-cache.test.ts": {
-    "linux": 0.2,
-    "darwin": 0.5,
-    "win32": 3.7
-  },
   "package-provenance.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,

@@ -200,6 +200,7 @@ describe("multiscan", () => {
           "recovery-checkouts",
           "replaced",
           "attempt-2",
+          "replaced",
         );
         await runMultiscan(
           options(paths, client(rejecting("Stopped")), { maxAttempts: 1 }),
@@ -2621,38 +2622,37 @@ describe("multiscan", () => {
     }
   });
 
-  test("rescans corrupt, modified, and mismatched sealed repository artifacts", async () => {
+  test.each([
+    "older producer version",
+    "failed",
+    "canceled",
+    "interrupted",
+    "malformed manifest",
+    "malformed findings",
+    "changed coverage",
+    "revision",
+    "display name",
+    "foreign artifacts",
+    "foreign receipt",
+    "producer name",
+    "snapshot kind",
+    "snapshot digest",
+    "coverage mode",
+    "included scope",
+    "excluded scope",
+  ] as const)("checks saved repository artifacts: %s", async (corruption) => {
     const paths = await fixture();
     const source = await repository(paths.root, "resume-integrity");
     await writeFile(
       paths.input,
       `id,repository,revision\nresume-integrity,${source.path},${source.revision}\n`,
     );
-    let attempts = 0;
-    const security = client(async (_repository, scanOptions = {}) => {
-      attempts += 1;
-      return await completedScan(scanOptions.outputDir!);
-    });
-    const first = await runMultiscan(options(paths, security));
-    const foreignPaths = await fixture();
-    await writeFile(
-      foreignPaths.input,
-      `id,repository,revision\nresume-integrity,${source.path},${source.revision}\n`,
-    );
-    const foreign = await runMultiscan(
-      options(
-        foreignPaths,
-        client(async (_repository, scanOptions = {}) =>
-          completedScan(scanOptions.outputDir!),
-        ),
-      ),
-    );
-    const [foreignReceipt] = await results(foreign.resultsPath);
-    const [firstReceipt] = await results(first.resultsPath);
-    expect(foreignReceipt!["targetId"]).not.toBe(firstReceipt!["targetId"]);
-
+    const run = mock(completeRun);
+    const campaign = options(paths, client(run));
+    const first = await runMultiscan(campaign);
+    const [receipt] = await results(first.resultsPath);
+    const outputDir = receipt!["outputDir"] as string;
     const modify = async (
-      outputDir: string,
       name: string,
       update: (
         document: Record<string, unknown> & {
@@ -2661,56 +2661,24 @@ describe("multiscan", () => {
       ) => void,
     ): Promise<void> => {
       const path = join(outputDir, name);
-      const document = JSON.parse(await readFile(path, "utf8")) as Record<
-        string,
-        unknown
-      > & { scan?: ScanResult["manifest"]["scan"] };
+      const document = JSON.parse(await readFile(path, "utf8"));
       update(document);
       await writeFile(path, `${JSON.stringify(document, null, 2)}\n`);
       await reseal(outputDir);
     };
-    await modify(
-      firstReceipt!["outputDir"] as string,
-      "scan-manifest.json",
-      (manifest) => {
-        manifest.scan!.producer.version = "0.0.1";
-      },
-    );
-    expect(await runMultiscan(options(paths, security))).toMatchObject({
-      completed: 1,
-      skipped: 1,
-    });
-    const corruptions: Array<(outputDir: string) => Promise<void>> = [
-      ...(["failed", "canceled", "interrupted"] as const).map(
-        (status) => async (outputDir: string) => {
-          await modify(outputDir, "scan-manifest.json", (manifest) => {
-            manifest.scan!.status = status;
-          });
-          await loadContract(outputDir, { pluginRoot: PLUGIN_ROOT });
-        },
-      ),
-      async (outputDir) => {
-        await writeFile(
-          join(outputDir, "scan-manifest.json"),
-          "{broken json\n",
-        );
-      },
-      async (outputDir) => {
-        await writeFile(join(outputDir, "findings.json"), "{}\n");
-        await reseal(outputDir);
-      },
-      async (outputDir) => {
-        await appendFile(join(outputDir, "coverage.json"), "\n");
-      },
-      (outputDir) =>
-        modify(outputDir, "scan-manifest.json", (manifest) => {
-          manifest.scan!.target.revision = "0".repeat(40);
-        }),
-      (outputDir) =>
-        modify(outputDir, "scan-manifest.json", (manifest) => {
-          manifest.scan!.target.displayName = "another-repository";
-        }),
-      async (outputDir) => {
+
+    if (
+      corruption === "foreign artifacts" ||
+      corruption === "foreign receipt"
+    ) {
+      const foreignPaths = await fixture();
+      await writeFile(foreignPaths.input, await readFile(paths.input));
+      const foreign = await runMultiscan(
+        options(foreignPaths, client(completeRun)),
+      );
+      const [foreignReceipt] = await results(foreign.resultsPath);
+      expect(foreignReceipt!["targetId"]).not.toBe(receipt!["targetId"]);
+      if (corruption === "foreign artifacts") {
         await cp(foreignReceipt!["outputDir"] as string, outputDir, {
           recursive: true,
           force: true,
@@ -2721,74 +2689,84 @@ describe("multiscan", () => {
         expect(contract.manifest.scan.target.targetId).toBe(
           foreignReceipt!["targetId"] as string,
         );
-      },
-      async (outputDir) => {
-        const receipts = await results(first.resultsPath);
-        receipts.at(-1)!["targetId"] = foreignReceipt!["targetId"];
-        await writeFile(
-          first.resultsPath,
-          `${receipts.map((receipt) => JSON.stringify(receipt)).join("\n")}\n`,
-        );
+      } else {
+        receipt!["targetId"] = foreignReceipt!["targetId"];
+        await writeFile(first.resultsPath, JSON.stringify(receipt) + "\n");
         await loadContract(outputDir, { pluginRoot: PLUGIN_ROOT });
-      },
-      async (outputDir) => {
-        await modify(outputDir, "scan-manifest.json", (manifest) => {
-          manifest.scan!.producer.name = "another-security-plugin";
-        });
-        await loadContract(outputDir, { pluginRoot: PLUGIN_ROOT });
-      },
-      (outputDir) =>
-        modify(outputDir, "scan-manifest.json", (manifest) => {
-          manifest.scan!.target.kind = "directory_snapshot";
-          manifest.scan!.target.snapshotDigest = `codex-security-snapshot/v1:sha256:${"0".repeat(64)}`;
-        }),
-      (outputDir) =>
-        modify(outputDir, "scan-manifest.json", (manifest) => {
-          manifest.scan!.target.snapshotDigest = `codex-security-snapshot/v1:sha256:${"0".repeat(64)}`;
-        }),
-      (outputDir) =>
-        modify(outputDir, "coverage.json", (coverage) => {
-          coverage["mode"] = "deep_repository";
-        }),
-      async (outputDir) => {
-        await modify(outputDir, "scan-manifest.json", (manifest) => {
-          manifest.scan!.scope.includePaths = ["another-scope"];
-        });
-        await modify(outputDir, "coverage.json", (coverage) => {
-          coverage["includePaths"] = ["another-scope"];
-        });
-      },
-      async (outputDir) => {
-        await modify(outputDir, "scan-manifest.json", (manifest) => {
-          manifest.scan!.scope.excludePaths = ["src"];
-        });
-        await modify(outputDir, "coverage.json", (coverage) => {
-          coverage["excludePaths"] = ["src"];
-        });
-        await loadContract(outputDir, { pluginRoot: PLUGIN_ROOT });
-      },
-    ];
-
-    for (const corrupt of corruptions) {
-      const previous = join(
-        paths.output,
-        "artifacts",
-        "resume-integrity",
-        `attempt-${attempts}`,
-      );
-      await corrupt(previous);
-      expect(await runMultiscan(options(paths, security))).toMatchObject({
-        completed: 1,
-        failed: 0,
-        skipped: 0,
+      }
+    } else if (corruption === "malformed manifest") {
+      await writeFile(join(outputDir, "scan-manifest.json"), "{broken json\n");
+    } else if (corruption === "malformed findings") {
+      await writeFile(join(outputDir, "findings.json"), "{}\n");
+      await reseal(outputDir);
+    } else if (corruption === "changed coverage") {
+      await appendFile(join(outputDir, "coverage.json"), "\n");
+    } else if (corruption === "coverage mode") {
+      await modify("coverage.json", (coverage) => {
+        coverage["mode"] = "deep_repository";
       });
-      await access(previous);
+    } else if (
+      corruption === "included scope" ||
+      corruption === "excluded scope"
+    ) {
+      const key =
+        corruption === "included scope" ? "includePaths" : "excludePaths";
+      const scope =
+        corruption === "included scope" ? ["another-scope"] : ["src"];
+      await modify("scan-manifest.json", (manifest) => {
+        manifest.scan!.scope[key] = scope;
+      });
+      await modify("coverage.json", (coverage) => {
+        coverage[key] = scope;
+      });
+      if (corruption === "excluded scope")
+        await loadContract(outputDir, { pluginRoot: PLUGIN_ROOT });
+    } else {
+      await modify("scan-manifest.json", (manifest) => {
+        const scan = manifest.scan!;
+        switch (corruption) {
+          case "older producer version":
+            scan.producer.version = "0.0.1";
+            break;
+          case "failed":
+          case "canceled":
+          case "interrupted":
+            scan.status = corruption;
+            break;
+          case "revision":
+            scan.target.revision = "0".repeat(40);
+            break;
+          case "display name":
+            scan.target.displayName = "another-repository";
+            break;
+          case "producer name":
+            scan.producer.name = "another-security-plugin";
+            break;
+          case "snapshot kind":
+          case "snapshot digest":
+            if (corruption === "snapshot kind")
+              scan.target.kind = "directory_snapshot";
+            scan.target.snapshotDigest = `codex-security-snapshot/v1:sha256:${"0".repeat(64)}`;
+            break;
+        }
+      });
+      if (
+        ["failed", "canceled", "interrupted", "producer name"].includes(
+          corruption,
+        )
+      )
+        await loadContract(outputDir, { pluginRoot: PLUGIN_ROOT });
     }
 
-    expect(attempts).toBe(corruptions.length + 1);
-    expect(await results(join(paths.output, "results.jsonl"))).toHaveLength(
-      corruptions.length + 1,
-    );
+    const reused = corruption === "older producer version";
+    expect(await runMultiscan(campaign)).toMatchObject({
+      completed: 1,
+      failed: 0,
+      skipped: reused ? 1 : 0,
+    });
+    await access(outputDir);
+    expect(run).toHaveBeenCalledTimes(reused ? 1 : 2);
+    expect(await results(first.resultsPath)).toHaveLength(reused ? 1 : 2);
   });
 
   test.each([

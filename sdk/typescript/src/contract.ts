@@ -51,6 +51,7 @@ export class ContractSchemaError extends ContractValidationError {}
 type LoadContractOptions = {
   pluginRoot: string;
   expectedScanId?: string;
+  expectedManifestDigest?: string;
   expectation?: ScanExpectation;
   workbenchValidated?: boolean;
   signal?: AbortSignal;
@@ -101,6 +102,7 @@ export async function loadContractWithScanDirectory(
     const result = (await helper.loadSealedContract(scanDirectory, {
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
+      expectedManifestDigest: options.expectedManifestDigest,
       validateRecoveryCoverage: options.validateRecoveryCoverage,
       signal: options.signal,
     })) as {
@@ -308,7 +310,7 @@ function validateExpectation(
   }
 }
 
-function expectedCoverageMode(
+export function expectedCoverageMode(
   target: NormalizedTarget,
   mode: ScanMode,
 ): CoverageDocument["mode"] {

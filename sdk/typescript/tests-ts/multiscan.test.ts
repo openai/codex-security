@@ -1932,7 +1932,7 @@ async function completedRetry(
 }
 
 function recoveryCheckout(paths: CampaignPaths) {
-  return join(paths.output, "recovery-checkouts", "repo", "attempt-2");
+  return join(paths.output, "recovery-checkouts", "repo", "attempt-2", "repo");
 }
 
 async function pinRecoveryTask(
@@ -2241,21 +2241,6 @@ test("qualified campaign recovers its report from an unrelated Python invocation
 });
 
 testPosix(
-  "resume compatibility retains a tracked scope alias anchored to its checkout basename",
-  async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "scope-layout-source");
-    await symlink("../repo/src", join(source.path, "alias"), "dir");
-    git(source.path, "add", "alias");
-    commitFixture(source.path, "add checkout-relative scope alias");
-    const revision = git(source.path, "rev-parse", "HEAD");
-    await writeRecoveryTask(paths, source, "alias", revision);
-    const campaign = await completedCampaign(paths);
-    await campaign.expectReused();
-  },
-);
-
-testPosix(
   "resume compatibility preserves a recovery checkout reached through a directory link",
   async () => {
     const { paths, source } = await repositoryFixture(
@@ -2268,17 +2253,11 @@ testPosix(
     });
     const taskRoot = join(paths.output, "recovery-checkouts", "repo");
     // Recreate the owned checkout retained by interruption after receipt publication.
-    git(
-      paths.root,
-      "clone",
-      "--quiet",
-      source.path,
-      join(taskRoot, "attempt-2"),
-    );
+    git(paths.root, "clone", "--quiet", source.path, recoveryCheckout(paths));
     const retained = join(paths.root, "retained-recovery");
     await rename(taskRoot, retained);
     await symlink(retained, taskRoot, "dir");
-    const marker = join(retained, "attempt-2", "retained.txt");
+    const marker = join(retained, "attempt-2", "repo", "retained.txt");
     await writeFile(marker, "retained recovery checkout\n");
     await campaign.expectReused();
     expect(await readFile(marker, "utf8")).toBe("retained recovery checkout\n");
@@ -2390,6 +2369,53 @@ for (const spelling of [
     },
   );
 }
+
+testPosix.each(["initial scan", "ordinary retry", "recovery retry"] as const)(
+  "%s retains a tracked scope alias anchored to its checkout basename",
+  async (kind) => {
+    const paths = await fixture();
+    const source = await repository(paths.root, "scope-layout-source");
+    await symlink("../repo/src", join(source.path, "alias"), "dir");
+    git(source.path, "add", "alias");
+    commitFixture(source.path, "add checkout-relative scope alias");
+    const revision = git(source.path, "rev-parse", "HEAD");
+    await writeRecoveryTask(paths, source, "alias", revision);
+    const runs = mock(completeRun);
+    const campaign = options(paths, client(runs), { maxAttempts: 1 });
+    if (kind !== "initial scan") {
+      runs.mockRejectedValueOnce(new Error("Transient scan failure"));
+      expect(await runMultiscan(campaign)).toMatchObject({
+        completed: 0,
+        failed: 1,
+      });
+      if (kind === "ordinary retry")
+        await mkdir(join(paths.output, "artifacts", "repo", "attempt-2"), {
+          mode: 0o700,
+        });
+    }
+    const summary = await runMultiscan({
+      ...campaign,
+      ...(kind === "recovery retry"
+        ? { recoverScan: async () => undefined }
+        : {}),
+    });
+    expect(summary).toMatchObject({ completed: 1, skipped: 0 });
+    const receipt = (await results(summary.resultsPath)).at(-1)!;
+    expect(receipt["attempt"]).toBe(kind === "initial scan" ? 1 : 2);
+    const { manifest } = await loadContract(receipt["outputDir"] as string, {
+      pluginRoot: PLUGIN_ROOT,
+    });
+    expect(manifest.scan.target.displayName).toBe("repo");
+    expect(manifest.scan.scope.includePaths).toEqual(["src"]);
+    if (kind !== "initial scan")
+      expect(runs.mock.calls[1]![0]).not.toBe(runs.mock.calls[0]![0]);
+    expect(await runMultiscan(campaign)).toMatchObject({
+      completed: 1,
+      skipped: 1,
+    });
+    expect(runs).toHaveBeenCalledTimes(kind === "initial scan" ? 1 : 2);
+  },
+);
 
 test("original coordinates reuse an existing pinned scope checkout without refetching", async () => {
   const { paths, source } = await scopedRepository(
@@ -2586,7 +2612,7 @@ for (const complete of [true, false]) {
           ),
         );
       }
-      const parent = dirname(recoveryCheckout(paths));
+      const parent = dirname(dirname(recoveryCheckout(paths)));
       await rm(parent, { recursive: true });
       await symlink(
         outside,
@@ -2820,12 +2846,13 @@ test("retained scope recovery restores a literal tilde CSV path", async () => {
   await pinRecoveryTask(paths, source, "Track literal tilde scope", "~/src");
   const campaign = await completedCampaign(paths);
   const checkout = cloneRetained(paths, source);
+  const expected = await readFile(join(checkout, "~", "src", "app.ts"));
   await rm(join(checkout, "~", "src"), { recursive: true });
 
   await campaign.expectReused();
 
-  expect(await readFile(join(checkout, "~", "src", "app.ts"), "utf8")).toBe(
-    "export {};\n",
+  expect(await readFile(join(checkout, "~", "src", "app.ts"))).toEqual(
+    expected,
   );
 });
 
@@ -4219,7 +4246,6 @@ for (const [kind, prefix, ignoreCase, readOnlyRoot] of [
           });
         }
       }
-      const expected = await readFile(join(source.path, requested, "app.ts"));
       await pinRecoveryTask(
         paths,
         source,
@@ -4229,6 +4255,7 @@ for (const [kind, prefix, ignoreCase, readOnlyRoot] of [
       const campaign = await completedCampaign(paths);
       const checkout = cloneRetained(paths, source);
       if (ignoreCase) git(checkout, "config", "core.ignorecase", "true");
+      const expected = await readFile(join(checkout, requested, "app.ts"));
       for (const name of [composed, requested]) {
         await rm(
           readOnlyRoot ? join(checkout, name, "app.ts") : join(checkout, name),
@@ -4583,6 +4610,12 @@ for (const missingHead of [false, true]) {
       "New pinned revision",
       "src",
     );
+    const expectedCheckout = cloneRetained(
+      paths,
+      source,
+      join(paths.root, "expected-checkout"),
+    );
+    const expected = await readFile(join(expectedCheckout, "src", "later.ts"));
     await writeFile(join(source.path, ".git", "shallow"), originalHead + "\n");
     const campaign = await completedCampaign(paths);
     const checkout = join(paths.output, "checkouts", "repo");
@@ -4590,9 +4623,7 @@ for (const missingHead of [false, true]) {
     await rm(join(checkout, "src"), { recursive: true });
     if (missingHead) await rm(join(checkout, ".git", "HEAD"));
     await campaign.expectReused();
-    expect(await readFile(join(checkout, "src", "later.ts"), "utf8")).toBe(
-      "New pinned content.\n",
-    );
+    expect(await readFile(join(checkout, "src", "later.ts"))).toEqual(expected);
     expect(git(checkout, "rev-parse", "HEAD")).toBe(
       missingHead ? revision : originalHead,
     );
