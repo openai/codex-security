@@ -8,7 +8,11 @@ import {
 } from "../src/exploitability/check-output.js";
 import { synthesizeVulnerabilityResult } from "../src/exploitability/report/synthesis.js";
 import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
-import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
+import {
+  renderDependencyReportMarkdown,
+  summarizeDependencyReport,
+} from "../src/exploitability/report/text.js";
+import { prepareDependencyReport } from "../src/exploitability/report/model.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   repositoryReport,
@@ -19,6 +23,52 @@ import {
 } from "./support/dependency-report-fixtures.js";
 
 const signal = new AbortController().signal;
+
+test("failed synthesis retains completed searches and its reason when another analyzer was skipped", async () => {
+  const batch = repositoryBatch(report([]));
+  const search = {
+    source: "Dependency discovery",
+    tool: "lookup_dependencies",
+    scope: ["sample-codec"],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "unknown" as const,
+    completeness: "partial" as const,
+    details: ["Could not inspect the installed version."],
+    evidenceReferences: ["receipt:lookup"],
+  };
+  batch.vulnerabilities[0]!.analyses[0]!.coverage!.searches.push(search);
+  const reason = "Synthesis unavailable";
+  const output = await runPreparedAnalyzers(
+    [{ name: "repository", run: async () => batch }],
+    "CVE-2099-44001",
+    () => {},
+    signal,
+    {
+      skipped: ["stacks"],
+      async synthesize() {
+        throw new Error(reason);
+      },
+    },
+  );
+  expect(output.status).toBe("blocked");
+  expect(output.reason).toBe(reason);
+  expect(output.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual([
+    search,
+  ]);
+  const model = prepareDependencyReport(output);
+  expect(model.sections[0]!.blocked?.reason).toBe(reason);
+  expect(summarizeDependencyReport(model)).toContain(reason);
+  await using dir = await scopedTemporaryDirectory("blocked-search-");
+  for (const format of ["md", "json"] as const) {
+    const path = join(dir.path, "report." + format);
+    await writeDependencyReportFile(path, output, signal, format);
+    const saved = await readFile(path, "utf8");
+    expect(saved).toContain(reason);
+    expect(saved).toContain(search.details[0]!);
+    expect(saved).toContain(search.evidenceReferences[0]!);
+  }
+});
 
 test("a blocked analyzer preserves completed findings without publishing a complete report", async () => {
   await using dir = await scopedTemporaryDirectory("blocked-analyzer-");

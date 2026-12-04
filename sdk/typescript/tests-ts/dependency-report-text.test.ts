@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  renderDependencyReportMarkdown,
   renderPreparedDependencyReportMarkdown,
   summarizeDependencyReport,
 } from "../src/exploitability/report/text.js";
@@ -29,6 +30,61 @@ test("Markdown attaches the missing check and scoped exclusion to their respecti
     parts.filter((p) => p.includes("Shared document helper")),
   ).toHaveLength(1);
   expect(output).toContain("enabled implementation has not been linked");
+});
+
+test("Markdown retains repository and stack searches separately from report limitations", () => {
+  const detail = "Could not inspect the installed version.";
+  const limitation = "The optional workspace was outside the review scope.";
+  const raw = repositoryReport({ ...report([]), limitations: [limitation] });
+  const issue = raw.vulnerabilities[0]!;
+  const coverage = issue.analyses[0]!.coverage!;
+  const search = {
+    source: "Checkout trace graph",
+    tool: "trace_codex_security_code",
+    scope: ["searched=lib/__init__.py", "C:\\sample\\trace`copy.ts"],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "unknown" as const,
+    completeness: "partial" as const,
+    details: [detail],
+    evidenceReferences: ["receipt:lookup"],
+  };
+  coverage.searches.push(search);
+  const stackDetail = "No scheduled-job stack was captured.";
+  issue.analyses.push({
+    analyzer: "stacks",
+    status: "complete",
+    coverage: {
+      assumptions: [],
+      dispositions: [],
+      limitations: [],
+      searches: [
+        {
+          ...search,
+          source: "Stack capture",
+          tool: "find_stack",
+          scope: [],
+          result: "no_match",
+          completeness: "complete",
+          details: [stackDetail],
+          evidenceReferences: [],
+        },
+      ],
+    },
+  });
+  const markdown = renderDependencyReportMarkdown(raw);
+  const searches = markdown
+    .split(/^#{1,6} /mu)
+    .find((s) => s.includes(stackDetail));
+  expect(searches).toContain(detail);
+  expect(searches).toContain("`trace_codex_security_code`");
+  expect(searches).toContain("`searched=lib/__init__.py`");
+  expect(searches).toContain("``C:\\sample\\trace`copy.ts``");
+  expect(searches).toContain("`receipt:lookup`");
+  expect(searches).toContain(search.result);
+  expect(searches).toContain(search.completeness);
+  expect(searches).not.toContain(limitation);
+  expect(markdown).toContain(limitation);
 });
 
 test("a grouped handoff counts once and keeps both candidate locations in JSON", () => {
