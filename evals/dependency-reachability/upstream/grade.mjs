@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   approvedCitations,
+  hostedCitations,
   assertCheckout,
   repositoryReport,
   sourceReader,
@@ -127,7 +128,7 @@ export function checkSearchAudit(searches, components) {
       packageMatch &&
       fileScope &&
       source === "Checkout trace graph" &&
-      tool === "trace_codex_security_code" &&
+      tool === "trace-code" &&
       ["error", "partial", "complete"].includes(completeness)
     )
       traced = true;
@@ -147,10 +148,18 @@ function namesComponent(label, name) {
   );
 }
 
-export function gradeSnapshot(response, scenario, repo, commit) {
+export function gradeSnapshot(
+  response,
+  scenario,
+  repo,
+  commit,
+  { hosted = false } = {},
+) {
   assert.equal(response.subject.kind, "advisory");
   assertCheckout(response, repo, commit);
-  const report = repositoryReport(response, scenario.cve);
+  const report = repositoryReport(response, scenario.cve, {
+    reviewed: !hosted,
+  });
   const { expected, identity, deciding } = groupsFor(scenario);
   const read = sourceReader(repo, commit);
   const allowedVersions = Object.hasOwn(scenario, "commandVersion")
@@ -181,7 +190,9 @@ export function gradeSnapshot(response, scenario, repo, commit) {
     const check = (ok, issue) => {
       if (!ok) errors.push(issue);
     };
-    const cites = approvedCitations(report, use, read, commit);
+    const cites = hosted
+      ? hostedCitations(report, use, read)
+      : approvedCitations(report, use, read);
     check(
       use.reason?.trim() && use.location?.trim(),
       "missing reason or location",

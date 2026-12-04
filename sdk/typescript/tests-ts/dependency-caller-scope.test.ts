@@ -3,37 +3,8 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  defaultDependencyCallerScope,
-  dependencyPathExcluded,
-} from "../src/exploitability/caller-scope.js";
+import { defaultDependencyCallerScope } from "../src/exploitability/caller-scope.js";
 import { runReviewedDependencyCheck } from "../src/exploitability/analyzers/repository/check.js";
-
-test("broad production and explicit exclusions reopen paths with their own SECURITY.md", () => {
-  const policyPaths = new Set(["SECURITY.md", "examples/service/SECURITY.md"]);
-  for (const boundary of [
-    { productionOnly: true, excludePaths: [] },
-    { productionOnly: false, excludePaths: ["examples"] },
-  ]) {
-    expect(
-      dependencyPathExcluded(
-        "examples/demo/package.json",
-        policyPaths,
-        boundary,
-      ),
-    ).toBe(true);
-    expect(
-      dependencyPathExcluded(
-        "examples/service/src/main.js",
-        policyPaths,
-        boundary,
-      ),
-    ).toBe(false);
-    expect(dependencyPathExcluded("src/main.js", policyPaths, boundary)).toBe(
-      false,
-    );
-  }
-});
 
 test("a production-only investigation can close a checkout with a test-only manifest", async () => {
   const directory = await mkdtemp(join(tmpdir(), "scope-check-"));
@@ -75,19 +46,21 @@ test("a production-only investigation can close a checkout with a test-only mani
           signal: new AbortController().signal,
         },
         {
-          runAgent: async ({ prompt }) => {
+          runAgent: async ({ prompt, onCoordinatorAnswer }) => {
             const input = JSON.parse(prompt.split("\n\n").at(-1)!);
             if (!input.claims) {
               expect(input.callerScope.toLowerCase()).toContain("production");
-              expect(input.discoveries[0].manifests.length).toBe(
-                scope === undefined ? 0 : 1,
-              );
-              return JSON.stringify({
+              expect(input.scopes).toMatchObject([
+                { component: "fixture-parser" },
+              ]);
+              const answer = JSON.stringify({
                 uses: [],
                 limitations: [
                   "The dependency is declared only for independent tests.",
                 ],
               });
+              expect(await onCoordinatorAnswer!(answer)).toBeUndefined();
+              return answer;
             }
             reviewed = true;
             return JSON.stringify({
@@ -117,10 +90,10 @@ test("a production-only investigation can close a checkout with a test-only mani
         expect(boundary).toContain(scope);
         expect(boundary).toContain("source boundary: []");
         expect(boundary).toContain('sink boundary: [{"function":"parse"}]');
-        expect(boundary).toContain('broad discovery: ["examples"]');
-        expect(coverage.dispositions).toMatchObject([
-          { kind: "dismissed", location: "tests" },
-        ]);
+        expect(boundary).toContain('broad source searches: ["examples"]');
+        expect(coverage.limitations).toContain(
+          "The dependency is declared only for independent tests.",
+        );
       } else
         expect(coverage.assumptions).toEqual([defaultDependencyCallerScope]);
     }

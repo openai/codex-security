@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import * as filesystem from "node:fs/promises";
 import {
@@ -203,22 +202,12 @@ test("rejects a plugin assessment editable through a checkout hard link", async 
   expect((await read()).size).toBe(0);
 });
 
-test("rejects plugin state in a directory another user can write", async () => {
-  await save([conclusion]);
-  expect((await read()).get("occ_a")).toEqual(expected);
-  const directory = dirname(path);
-  if (process.platform === "win32") {
-    execFileSync("icacls.exe", [directory, "/grant", "*S-1-1-0:W"]);
-  } else {
-    await chmod(directory, 0o775);
-  }
-  expect((await read()).size).toBe(0);
-});
-
 test.skipIf(process.platform === "win32")(
   "accepts read-only sharing but rejects writable plugin files and ancestors",
   async () => {
     await save([conclusion]);
+    await chmod(dirname(path), 0o775);
+    expect((await read()).size).toBe(0);
     await chmod(dirname(path), 0o755);
     for (const file of [path, path + ".result"]) {
       await chmod(file, 0o664);

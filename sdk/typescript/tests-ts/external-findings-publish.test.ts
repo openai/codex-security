@@ -4941,7 +4941,7 @@ test("lock cancellation does not report a saved receipt for another request", as
 });
 
 test.skipIf(process.platform !== "win32")(
-  "Windows publication checkpoints start private beneath a shared parent",
+  "Windows publication checkpoints inherit permissions from the state directory",
   async () => {
     const f = await fixture();
     const shared = join(f.root, "shared");
@@ -4991,12 +4991,14 @@ test.skipIf(process.platform !== "win32")(
     const name = (await readdir(directory)).find((name) =>
       name.endsWith(".pending.json"),
     )!;
-    for (const path of [f.environment.CODEX_SECURITY_STATE_DIR, directory]) {
-      const acl = await descriptor(path);
-      expect(acl).toContain("D:P");
-      expect(acl).not.toContain(";;;WD)");
+    for (const path of [
+      f.environment.CODEX_SECURITY_STATE_DIR,
+      directory,
+      join(directory, name),
+    ]) {
+      // The parent's read grant for Everyone is inherited (ID) at each level.
+      expect(await descriptor(path)).toMatch(/\(A;[^;]*ID[^;]*;FR;;;WD\)/u);
     }
-    expect(await descriptor(join(directory, name))).not.toContain(";;;WD)");
     expect(await descriptor(shared)).toBe(before);
     f.state.brokenReadback = false;
     expect((await (await f.prepareFile()).publish()).counts.created).toBe(1);

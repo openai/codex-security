@@ -936,8 +936,7 @@ with ExitStack() as stack:
             pass
         for case in ("valid", "owner-refused", "parent-refused", "nonempty", "noncanonical"):
             events = []
-            def canonical(path, *, writable_output):
-                assert writable_output is True
+            def canonical(path):
                 events.append(["canonical", connection.in_transaction])
                 if case == "noncanonical" and connection.in_transaction:
                     raise SystemExit("Synthetic changed output")

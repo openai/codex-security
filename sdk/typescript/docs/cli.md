@@ -52,6 +52,8 @@ cs exploitability check CVE-2019-10744 --format md --report-file review.md
 
 To trace a particular path, add `--sources handle --sinks defaultsDeep`. Repeat either flag for more functions. Omit a flag to discover that end of the path.
 
+If your platform already runs an agent, give it the Markdown from `cs exploitability run skill`. The agent can drive the investigation with `cs exploitability run` without starting another model.
+
 The [dependency exploitability guide](dependency-exploitability.md) covers [source and sink selection](dependency-exploitability.md#trace-an-input-to-a-vulnerable-function), captured stacks, report verdicts and hosted agent integration.
 
 ## Updating the CLI
@@ -307,9 +309,6 @@ codex-security scan . --provider openrouter --model anthropic/claude-sonnet-4.5
 
 export FIREWORKS_API_KEY="<your-fireworks-api-key>"
 codex-security scan . --provider fireworks --model accounts/fireworks/models/qwen3-235b-a22b
-
-export CHEAPER_INFERENCE_API_KEY="<your-cheaper-inference-api-key>"
-codex-security scan . --provider cheaperinference --model gpt-5.4
 ```
 
 When CLI or project settings select an external provider, supply its model
@@ -701,14 +700,10 @@ canonical paths for shared documents and prompt files.
 
 Use `--output-dir DIR` to choose where a scan saves its results. The directory
 must be empty and outside the scanned directory and enclosing Git worktree.
-Existing directories keep their permissions. Newly created directories are
-private to you by default. On Windows, the directory and its parents must be
-owned by your account, Administrators, SYSTEM, or TrustedInstaller. Choose a
-path where another user cannot replace the output directory or one of its
-parents. A parent can allow other users to read it or create sibling directories.
-For an empty write destination, grant content-writing permissions to children
-through inheritance. Other users must not have permission to set reparse data
-on the destination directory itself.
+Existing directories keep their permissions. New output directories on Windows
+inherit permissions from their parent. On Unix, new output directories are
+private to you by default.
+
 `--archive-existing` moves earlier output to a sibling directory with a unique
 suffix, such as `results.previous-ab12cd34` for an output directory named
 `results`. If adding the suffix exceeds the filesystem's filename limit on POSIX,
@@ -944,6 +939,10 @@ Older manifests with `scan.coverageRef` point to a separate `coverage.json`
 with reviewed surfaces, explicit exclusions and deferred work. A saved source
 inventory identifies inputs. Neither that inventory nor session logs establish
 which files the scan reviewed in full.
+
+The manifest records when the scan finished in `scan.completedAt`. A completed
+bundle has a terminal outcome and an artifact index with verified file hashes.
+Older manifests may also contain `sealedAt`. Readers ignore that obsolete field.
 
 For a local plugin scan, ask Codex to open the saved scan and explain its scope,
 exclusions, deferred work, and follow-up questions. CLI history can also locate
@@ -1248,14 +1247,12 @@ resume and rerun do not depend on later changes to legacy defaults.
 ### Runtime configuration and worker limits
 
 Scans use an isolated Codex configuration. The default model and effort are
-`gpt-6.1-sol` and `high`. Multi-agent v2 allows nine concurrent threads: the
+`gpt-5.6-sol` and `xhigh`. Multi-agent v2 allows nine concurrent threads: the
 parent and up to eight delegated workers. That limit is separate from Deep Scan
 and bulk worker counts.
 
-To select a different model and effort for one scan and limit it to four threads, run
-
 ```bash
-codex-security scan . --model gpt-5.6-sol --effort xhigh \
+codex-security scan . --model gpt-6.1-sol --effort high \
   --codex features.multi_agent_v2.max_concurrent_threads_per_session=4
 ```
 
@@ -1302,8 +1299,6 @@ set `codex.profile: review`. The profile file uses top-level Codex TOML keys.
 Its settings override scanner defaults. Explicit scan settings take precedence.
 Relative file paths, including `model_instructions_file`, resolve from the
 profile directory. Saved launches retain the profile name and reload its settings.
-For an omitted model or effort, `scans resume` retains the scanner defaults from
-the original launch. `scans rerun` uses the installed scanner's defaults.
 Include custom provider definitions in the file so the scan
 can use them from its isolated Codex home. An absent file contributes no
 settings. Existing inline `profiles` tables still work.
@@ -1427,6 +1422,12 @@ such as worker retries and duplicate-comparison failures. Diagnostic text is pre
 saved failures, receipts, and patch-risk summaries. Review it for sensitive
 information before sharing; upstream Codex output may already be redacted.
 
+A Deep Scan `finding_comparison_failed` event can precede a successful retry.
+If a batch exceeds the model's context window or input length limit, Deep Scan
+retries smaller comparisons for findings that cite the same file. This can take
+many more requests. Pairs that still exceed the limit stay separate. See
+`scan.scope.limitations` in the manifest for details.
+
 Keep state and reports when recovering authentication or locking problems.
 Finish older-version operations before upgrading. Never remove
 `.codex-security-scan.sqlite3` during an operation. Stop all operations using the
@@ -1447,32 +1448,10 @@ and does not migrate existing credentials or reports.
 Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 
-If Windows Application Control blocks `windows.node` while validating a scan
-output directory, look for the module's block event in Event Viewer under
-Applications and Services Logs → Microsoft → Windows → CodeIntegrity → Operational.
-[Microsoft's App Control event reference](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/operations/event-id-explanations)
-
-On Windows, credential-home checks require trusted ownership and permissions
-through every ancestor, including the volume root. Codex Security can repair
-the credential home and its descendants; it does not change ancestor ownership
-or ACLs. An error identifies the rejected ancestor and its underlying ACL
-problem. A volume root owned by `Everyone` (`S-1-1-0`) is unsupported, even when
-the credential home itself is private.
-
-Preserve existing state, then choose a private `CODEX_SECURITY_STATE_DIR` outside
-the rejected ancestor and the repository, with a full ancestor chain that passes
-the same checks. If the volume root is rejected, another directory on that
-volume cannot resolve it; use a separately provisioned volume with trusted
-ancestry. On Windows, local runtime bootstrap directories are created beside
-`codex-home` in the state directory and removed when the SDK client closes.
-They use the same trusted ancestry checks, so sandbox write permissions on
-`TEMP` do not prevent runtime preparation. `TEMP`, `TMP`, and scan output
-locations are unchanged. Do not change the system volume's owner or ACL to
-make a scan run. If no suitable
-location is available, this layout cannot provision credentials safely under
-the current checks. Sign in again if needed; a new state directory has separate
-scan history and does not migrate credentials or reports from the old state
-directory.
+On Windows, the CLI creates `codex-home` inside its state directory using
+normal filesystem permissions. The state directory controls who can access
+stored credentials. Staged plugin files inherit permissions from their
+containing directory.
 
 ### Progress and cost
 
@@ -2466,6 +2445,13 @@ codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
 
+For a completed local scan, `scans show` labels the source file inventory as
+`SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
+counts were saved. The file count is labeled `(estimated)` unless scan completion
+recorded it from the scoped inventory. `DEFERRED REVIEW` lists paths and reasons
+from verified finalized review evidence. If that evidence is unavailable, the
+command still shows the scan status and saved findings.
+
 Completion summaries include that ID and the saved results directory. Failure
 summaries include the same navigation when the current run was registered, plus
 the last observed phase when available. A failure before registration has no
@@ -3233,7 +3219,7 @@ $env.config.completions.external.completer = {|spans|
 
 ### Hosted Standard scan
 
-`codex-security scan --host` runs one versioned JSON-RPC invocation with an explicit host executor. Use it alone; it never performs local inference. See [the hosted scan protocol](hosted-scans.md) for input, filesystem, artifact, usage, and cancellation requirements.
+`cs scan --host` runs one scan over JSON-RPC with a host executor. Use `cs scan --diff origin/main --host` to review committed changes up to the host's frozen `revision`. Neither command performs local inference. See [the hosted scan protocol](hosted-scans.md) for requirements.
 
 ## Containerized bulk scans
 

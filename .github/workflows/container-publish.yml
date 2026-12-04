@@ -16,8 +16,10 @@ on:
         type: boolean
         default: false
       release-integrity:
+        required: true
         type: string
       release-tarball-artifact:
+        required: true
         type: string
       runtime-lock-artifact:
         type: string
@@ -90,9 +92,10 @@ jobs:
             echo 'Container releases must be built from a commit on the protected main branch.' >&2
             exit 1
           fi
+          test "$GITHUB_REF_PROTECTED" = true
+          [[ ${TARBALL:-} =~ ^[0-9]+$ && ${CLI_INTEGRITY:-} == sha512-* ]] || exit 1
           if git cat-file -e "$RELEASE_SHA:.github/workflows/wolfi-build.yml"; then
-            test "$GITHUB_REF_PROTECTED" = true
-            [[ ${TARBALL:-} =~ ^[0-9]+$ && ${RUNTIME_LOCK:-} =~ ^[0-9]+$ && ${CLI_INTEGRITY:-} == sha512-* ]] || exit 1
+            [[ ${RUNTIME_LOCK:-} =~ ^[0-9]+$ ]] || exit 1
             echo 'wolfi=true' >> "$GITHUB_OUTPUT"
           fi
           owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
@@ -178,18 +181,10 @@ jobs:
           fi
           printf 'digest=%s\ncomplete=%s\n' "$digest" "$complete" >> "$GITHUB_OUTPUT"
 
-  native:
-    needs: source
-    if: needs.source.outputs.wolfi != 'true' && needs.source.outputs.existing-digest == ''
-    uses: ./.github/workflows/native-artifacts.yml
-    with:
-      ref: ${{ needs.source.outputs.sha }}
-
   validate:
-    needs: [source, native]
+    needs: source
     if: >-
-      !cancelled() && needs.source.result == 'success' && needs.source.outputs.existing-digest == '' &&
-      (needs.source.outputs.wolfi == 'true' || needs.native.result == 'success')
+      !cancelled() && needs.source.result == 'success' && needs.source.outputs.existing-digest == ''
     uses: ./.github/workflows/container-validate.yml
     with:
       ref: ${{ needs.source.outputs.sha }}

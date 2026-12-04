@@ -44,15 +44,17 @@ function fixture() {
     status = "completed",
   ) => {
     const r = capture({
-      type: "item.completed",
-      item: {
-        type: "mcp_tool_call",
-        id: "call",
-        server: "builds",
-        tool: "lookup",
-        arguments: args,
-        result: payload,
-        status,
+      method: "item/completed",
+      params: {
+        item: {
+          type: "mcpToolCall",
+          id: "call",
+          server: "builds",
+          tool: "lookup",
+          arguments: args,
+          result: payload,
+          status,
+        },
       },
     });
     if (r) {
@@ -159,11 +161,13 @@ test("observed coverage must enumerate distinct selected requests and the curren
     { structuredContent: { status: "failed" } },
     "failed",
   );
-  expect(
-    verify({
-      checks: [{ ...first, selection: select(failed, "status") }, row("two")],
-    }),
-  ).not.toThrow();
+  const failedChecks = [
+    { ...first, selection: select(failed, "status") },
+    row("two"),
+  ];
+  expect(verify({ checks: failedChecks })).not.toThrow();
+  result({ release: "one" }, { structuredContent: { artifact: "restored" } });
+  expect(verify({ checks: failedChecks })).toThrow(/current original/);
 });
 test("one provider response can block only the requested scope it marks unavailable", () => {
   const { block, result } = fixture();
@@ -357,11 +361,11 @@ test("a validated block stops the advisory even when the investigator returns a 
         calls++;
         req.onEvidenceStartup!("builds", "failed", true, "Unreachable");
         const tools = await req.investigationTools!();
-        const page = (await tools.call("read_dependency_evidence", {
+        const page = (await tools.call("read-evidence", {
           server: "builds",
         })) as { receipts: { id: string }[] };
         const id = page.receipts[0]!.id;
-        const archive = (await tools.call("read_dependency_evidence", {
+        const archive = (await tools.call("read-evidence", {
           id,
         })) as { text: string };
         expect(archive.text).toContain("Unreachable");

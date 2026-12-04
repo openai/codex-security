@@ -244,9 +244,9 @@ def archive_scan(
             scan_dir.rename(archived_scan_dir)
             moved = True
             if os.name == "nt":
-                from windows_scan_local_files import create_directory_with_same_dacl
+                from windows_scan_local_files import create_windows_output_directory
 
-                create_directory_with_same_dacl(scan_dir, archived_scan_dir)
+                create_windows_output_directory(scan_dir)
             else:
                 scan_dir.mkdir(mode=0o700)
                 scan_dir.chmod(0o700)

@@ -60,7 +60,6 @@ import { scanPreflightCodexConfig } from "../src/api.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { CODEX_EXECUTABLE_VERSION, CODEX_SDK_VERSION } from "../src/version.js";
 import {
-  CHEAPERINFERENCE_CODEX_PROVIDER,
   DEFAULT_CODEX_CONFIG,
   FIREWORKS_CODEX_PROVIDER,
   OPENROUTER_CODEX_PROVIDER,
@@ -917,13 +916,7 @@ describe("CLI", () => {
             minLength: 1,
           },
           provider: {
-            enum: [
-              "openai",
-              "openrouter",
-              "fireworks",
-              "cheaperinference",
-              "amazon-bedrock",
-            ],
+            enum: ["openai", "openrouter", "fireworks", "amazon-bedrock"],
           },
           failOnSeverity: { enum: ["critical", "high", "medium", "low"] },
           patch: { type: "boolean" },
@@ -2011,8 +2004,8 @@ describe("CLI", () => {
       cliVersion: VERSION,
       codexVersion: CODEX_EXECUTABLE_VERSION,
       codexSdkVersion: CODEX_SDK_VERSION,
-      model: "gpt-6.1-sol",
-      reasoningEffort: "high",
+      model: "gpt-5.6-sol",
+      reasoningEffort: "xhigh",
       nextStep: "codex-security scan . --dry-run",
     });
   }, 30_000);
@@ -2395,8 +2388,8 @@ describe("CLI", () => {
       ),
     ).toBe(0);
     expect(JSON.parse(stdout.text())).toEqual({
-      model: "gpt-6.1-sol",
-      reasoningEffort: "high",
+      model: "gpt-5.6-sol",
+      reasoningEffort: "xhigh",
       nextStep: "codex-security scan . --dry-run",
     });
     expect(stderr.text()).toBe("");
@@ -3465,13 +3458,6 @@ describe("CLI", () => {
       "accounts/fireworks/models/gpt-oss-120b",
       "accounts/fireworks/models/llama-v3p3-70b-instruct",
       FIREWORKS_CODEX_PROVIDER,
-    ],
-    [
-      "Cheaper Inference",
-      "cheaperinference",
-      "gpt-5.4",
-      "claude-sonnet-5",
-      CHEAPERINFERENCE_CODEX_PROVIDER,
     ],
   ] as const)(
     "routes scans through %s",
@@ -4721,7 +4707,7 @@ describe("CLI", () => {
     ).toBe(0);
     expect(JSON.parse(stdout.text())).toEqual({ dryRun: true, ...preflight });
     expect(stderr.text()).toContain(
-      'codex-security: debug: scan.preflight.completed model="gpt-6.1-sol" reasoning_effort="high" method="api_key" source="OPENAI_API_KEY" verified=false',
+      'codex-security: debug: scan.preflight.completed model="gpt-5.6-sol" reasoning_effort="xhigh" method="api_key" source="OPENAI_API_KEY" verified=false',
     );
     expect(stderr.text()).not.toContain("codex-security: debug: scan.started");
     expect(stderr.text()).not.toContain("SYNTHETIC_DRY_RUN_SECRET");

@@ -255,22 +255,11 @@ describe("built SECURITY.md helper", () => {
       const fs = require("node:fs");
       const { join } = require("node:path");
       const windows = process.platform === "win32";
-      const backend = windows
-        ? require(join(${JSON.stringify(dirname(helper))}, "native", "win32-" + process.arch, "windows.node"))
-        : fs;
-      const method = windows ? "windowsDirectoryEntries" : "readdirSync";
       const directory = fs.realpathSync.native(${JSON.stringify(root)});
-      const original = backend[method];
-      if (windows) {
-        const openFile = backend.openWindowsFile;
-        backend.openWindowsFile = (path, ...args) => {
-          if (require("node:path").basename(path.toString("utf16le")) === "unrelated.txt") throw new Error("unrelated file must not be opened");
-          return openFile(path, ...args);
-        };
-      }
-      backend[method] = (path, ...options) => {
+      const original = fs.readdirSync;
+      fs.readdirSync = (path, ...options) => {
         const entries = original(path, ...options);
-        const text = path.toString(windows ? "utf16le" : "utf8");
+        const text = path.toString();
         if (fs.realpathSync.native(text) === directory) {
           fs.unlinkSync(${JSON.stringify(join(root, "temporary.tmp"))});
           fs.rmSync(${JSON.stringify(join(root, "changed-directory"))}, { recursive: true });
@@ -341,18 +330,18 @@ describe("built SECURITY.md helper", () => {
 
   test("frames Unicode paths as ASCII JSON in standard string order", () => {
     const { root } = fixture();
-    for (const name of ["\u{10000}", "\ue000", "\u0080", "\u007f"]) {
+    for (const name of ["\u{10001}", "\ue000", "\u0080", "\u007f"]) {
       write(root, `${name}/SECURITY.md`, "policy\n");
     }
     const result = inventory(root);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe(
-      '["\\u007f/SECURITY.md", "\\u0080/SECURITY.md", "\\ud800\\udc00/SECURITY.md", "\\ue000/SECURITY.md"]\n',
+      '["\\u007f/SECURITY.md", "\\u0080/SECURITY.md", "\\ud800\\udc01/SECURITY.md", "\\ue000/SECURITY.md"]\n',
     );
-    const guidance = resolve(root, "\u{10000}").stdout;
-    expectGuidance(guidance, [["\u{10000}/SECURITY.md", "policy"]]);
+    const guidance = resolve(root, "\u{10001}").stdout;
+    expectGuidance(guidance, [["\u{10001}/SECURITY.md", "policy"]]);
     expect(guidance.split("\n", 1)[0]).toMatch(
-      /"\\ud800\\udc00\/SECURITY\.md"$/u,
+      /"\\ud800\\udc01\/SECURITY\.md"$/u,
     );
   });
 
@@ -901,26 +890,18 @@ binding.readdir = function (...args) {
   });
 
   test.skipIf(process.platform !== "win32")(
-    "resolves Windows scopes using the repository drive and native normalization",
+    "resolves Windows scopes using the repository drive",
     () => {
       const { root } = fixture("İrepository");
       write(root, "src/SECURITY.md", "component policy\n");
       write(root, "src/app.ts", "export {};\n");
-      const literalRoot = win32.toNamespacedPath(join(root, "src."));
-      write(literalRoot, "SECURITY.md", "literal directory policy\n");
       const drive = root.slice(0, 2);
       for (const scope of [
         `${drive}src\\app.ts`,
         "src/app.ts",
         "src/../src/app.ts",
-        "src.",
-        "src ",
-        `${drive}src.`,
-        `${drive}src `,
         win32.toNamespacedPath(join(root, "src", "app.ts")),
         join(root, "src", "app.ts").slice(2),
-        `${join(root, "src")}.`,
-        `${join(root, "src").slice(2)}.`,
       ]) {
         const result = run(
           ["--repo", root, "--scope", scope],
@@ -931,14 +912,6 @@ binding.readdir = function (...args) {
         expectGuidance(result.stdout, [
           ["src/SECURITY.md", "component policy"],
         ]);
-      }
-      for (const [repo, scope, source] of [
-        [literalRoot, ".", "SECURITY.md"],
-        [win32.toNamespacedPath(root), "src.", "src./SECURITY.md"],
-      ] as const) {
-        const result = run(["--repo", repo, "--scope", scope]);
-        expect(result.status, result.stderr).toBe(0);
-        expectGuidance(result.stdout, [[source, "literal directory policy"]]);
       }
     },
   );

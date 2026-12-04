@@ -155,11 +155,9 @@ export function graphReplies(report: unknown): unknown[] {
     if (
       !isRecord(row) ||
       row.server !== "dependency_investigation" ||
-      ![
-        "query_codex_security_graph",
-        "trace_codex_security_code",
-        "resolve_codex_security_services",
-      ].includes(String(row.tool)) ||
+      !["query-graph", "trace-code", "resolve-services"].includes(
+        String(row.tool),
+      ) ||
       !isRecord(row.result)
     )
       continue;

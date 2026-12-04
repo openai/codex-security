@@ -26,7 +26,6 @@ function trace(...evidence: TraceEvidence[]): TraceResult {
     limits: [],
     scopes: [
       {
-        id: 0,
         hops: 1,
         scope: { kind: "file", package: "decoder", path: file.name },
         complete: true,
