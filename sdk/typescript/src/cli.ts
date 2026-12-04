@@ -823,15 +823,16 @@ function importedPackageAdvisory({
     !evidence.packages?.length
   )
     return null;
-  const ids = evidence.advisory_ids ?? [];
-  if (ids.length < 2) return ids[0] ?? null;
-  // A normalized import may reorder aliases. Use the scanner's primary ID.
+  const ids = evidence.advisory_ids?.filter((id) => id.trim()) ?? [];
+  // A normalized import may reorder or omit the scanner's primary ID.
   const data = evidence.source_data;
   const match = provider === "grype" ? asRecord(data?.["match"]) : undefined;
   const vulnerability = asRecord((match ?? data)?.["vulnerability"]);
   const primary =
     vulnerability?.[provider === "grype" ? "id" : "VulnerabilityID"];
-  return ids.find((id) => id === primary) ?? null;
+  if (typeof primary === "string" && primary.trim())
+    return ids.includes(primary) ? primary : null;
+  return ids.length === 1 ? ids[0]! : null;
 }
 
 function renderImportedFindings(
@@ -863,21 +864,24 @@ function renderImportedFindings(
 
     for (const pkg of evidence.packages ?? []) {
       const parts = [`  Package: ${diagnosticValue(pkg.name)}`];
+      const fixedVersions = pkg.fixed_versions?.filter((version) =>
+        version.trim(),
+      );
       if (pkg.installed_version)
         parts.push(`Installed: ${diagnosticValue(pkg.installed_version)}`);
       if (pkg.vulnerable_version_range)
         parts.push(
           `Affected: ${diagnosticValue(pkg.vulnerable_version_range)}`,
         );
-      if (pkg.fixed_versions?.length)
-        parts.push(`Fixed: ${diagnosticValue(pkg.fixed_versions.join(", "))}`);
+      if (fixedVersions?.length)
+        parts.push(`Fixed: ${diagnosticValue(fixedVersions.join(", "))}`);
       lines.push(parts.join("  "));
       if (!showGuidance) continue;
       lines.push(
         pkg.manifest_path
           ? `  Source to confirm: ${diagnosticValue(pkg.manifest_path)}`
           : "  Next: Identify the consuming repository and build input.",
-        pkg.fixed_versions?.length
+        fixedVersions?.length
           ? "  Once confirmed: Generate a patch for the reported upgrade and test it."
           : "  Once confirmed: Investigate exposure and check for a vendor fix.",
       );
@@ -895,17 +899,18 @@ function renderImportedFindings(
   }
 
   const groups = Map.groupBy(findings, importedPackageAdvisory);
+  const otherFindings = groups.get(null) ?? [];
+  groups.delete(null);
   for (const [advisory, occurrences] of groups) {
-    if (advisory === null && groups.size > 1)
-      lines.push("", "Other imported findings");
-    if (advisory !== null)
-      lines.push(
-        "",
-        `${diagnosticValue(advisory)} · ${formatItemCount(occurrences.length, "package finding")}`,
-      );
-    for (const finding of occurrences)
-      appendFinding(finding, advisory !== null);
+    lines.push(
+      "",
+      `${diagnosticValue(advisory)} · ${formatItemCount(occurrences.length, "package finding")}`,
+    );
+    for (const finding of occurrences) appendFinding(finding, true);
   }
+  if (groups.size && otherFindings.length)
+    lines.push("", "Other imported findings");
+  for (const finding of otherFindings) appendFinding(finding, false);
   if (findings.length)
     lines.push(
       "",

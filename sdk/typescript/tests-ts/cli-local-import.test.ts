@@ -509,52 +509,71 @@ test.each([true, false])(
       ? "https://example.test/project/blob/test-fixture/src/app.ts"
       : reference;
     const advisory = "CVE-2099-1000";
+    const grype = { match: { vulnerability: { id: advisory } } };
+    const rows = [
+      { id: "github", provider: "github", ids: [advisory] },
+      {
+        id: "trivy",
+        provider: "trivy",
+        ids: ["alias", advisory],
+        source: { vulnerability: { VulnerabilityID: advisory } },
+      },
+      {
+        id: "grype",
+        provider: "grype",
+        ids: ["alias", advisory],
+        source: grype,
+      },
+      { id: "alias-only", provider: "grype", ids: ["alias"], source: grype },
+      { id: "single-id", provider: "grype", ids: [advisory] },
+    ];
     deps.readLocalExternalFindings = async () => ({
       repository,
-      findings: ["github", "trivy", "grype"].map((provider) => {
-        const source =
-          provider === "grype"
-            ? { match: { vulnerability: { id: advisory } } }
-            : { vulnerability: { VulnerabilityID: advisory } };
-        return {
-          repository,
-          id: provider,
-          version: 1,
-          provider,
-          sourceKey: "example/project",
-          sourceFindingId: provider,
-          createdAt: "2026-01-01T00:00:00Z",
-          updatedAt: "2026-01-01T00:00:00Z",
-          assessment: { state: "not_assessed" },
-          evidence: {
-            title: "Dependency\nissue",
-            severity: "high",
-            advisory_ids: ["alias", advisory],
-            packages: provider === "grype" ? [pkg, { name: "other" }] : [pkg],
-            locations: hasInstalledVersion
-              ? [{ path: "src/app.ts", line: 12 }]
-              : [],
-            url: reference,
-            details: { kind: "advisory", file_url: fileUrl },
-            source_data: { ...source, vendorField: "raw details" },
-          },
-        };
-      }),
+      findings: rows.map(({ id, provider, ids, source }) => ({
+        repository,
+        id,
+        version: 1,
+        provider,
+        sourceKey: "example/project",
+        sourceFindingId: id,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        assessment: { state: "not_assessed" },
+        evidence: {
+          title: "Dependency\nissue",
+          severity: "high",
+          advisory_ids: ids,
+          packages:
+            id === "grype"
+              ? [pkg, { name: "other", fixed_versions: [" "] }]
+              : [pkg],
+          locations: hasInstalledVersion
+            ? [{ path: "src/app.ts", line: 12 }]
+            : [],
+          url: reference,
+          details: { kind: "advisory", file_url: fileUrl },
+          source_data: { ...source, vendorField: "raw details" },
+        },
+      })),
     });
     const args = ["findings", "imported"];
     const interactive = createCliTest(main, { stdout: true });
     expect(await interactive.runCli(args, deps)).toBe(0);
     const text = interactive.stdout.text();
     expect(text).toContain("[high] Dependency issue");
-    expect(text).toContain(`${advisory} · 2 package findings`);
-    expect(text).toContain("Other imported findings");
-    for (const provider of ["github", "trivy", "grype"])
-      expect(text).toContain(
+    const [grouped, other] = text.split("Other imported findings");
+    expect(grouped).toContain(`${advisory} · 3 package findings`);
+    for (const provider of ["trivy", "grype"])
+      expect(grouped).toContain(
         `${provider} (example/project)  Finding ID: ${provider}`,
       );
-    expect(text).toContain("Package: other");
-    expect(text).toContain("Identify the consuming repository");
-    expect(text).toContain("Investigate exposure");
+    expect(grouped).toContain("Finding ID: single-id");
+    expect(other).toContain("Finding ID: github");
+    expect(other).toContain("Finding ID: alias-only");
+    expect(text).not.toContain("alias ·");
+    const blankFix = grouped?.split("Package: other\n")[1]?.split("\n\n")[0];
+    expect(blankFix).toContain("Identify the consuming repository");
+    expect(blankFix).toContain("Investigate exposure");
     const packageLine = text
       .split("\n")
       .find((line) => line.includes("Package:"));
