@@ -357,10 +357,7 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
     if scan["status"] != "failed" or scan["canceled_at"] is not None:
         return False
     warnings = json.loads(scan["completion_warnings_json"])
-    if any(
-        isinstance(warning, str) and warning.startswith(_PUBLICATION_FOLLOW_UP_WARNING)
-        for warning in warnings
-    ):
+    if any(_is_publication_follow_up(warning) for warning in warnings):
         return True
     publication_error = connection.execute(
         "SELECT publication_error_message FROM deep_scan_runs WHERE scan_id = ?",
@@ -560,6 +557,10 @@ def preserve_deep_deadline_draft(
     return scan_dir, snapshots, created_paths
 
 
+def _is_publication_follow_up(warning: Any) -> bool:
+    return isinstance(warning, str) and warning.startswith(_PUBLICATION_FOLLOW_UP_WARNING)
+
+
 def preserve_scan_results_locked(
     db: Any,
     connection: Any,
@@ -575,6 +576,7 @@ def preserve_scan_results_locked(
     if scan["status"] != "failed":
         return False
     checkpoint_heads, pending_recovery = _retained_checkpoint_state(scan)
+    recovering = recovery_source_digests is not None or pending_recovery is not None
     raw_frozen_sources = scan["retained_source_digests_json"]
     retained = _retained_source_state(raw_frozen_sources)
     frozen_source_digests = retained.get("sources")
@@ -609,14 +611,7 @@ def preserve_scan_results_locked(
         else "failed"
     )
     stored_warnings = json.loads(scan["completion_warnings_json"])
-    publication_follow_up_warnings = [
-        warning
-        for warning in stored_warnings
-        if isinstance(warning, str) and warning.startswith(_PUBLICATION_FOLLOW_UP_WARNING)
-    ]
-    warnings = [
-        warning for warning in stored_warnings if warning not in publication_follow_up_warnings
-    ]
+    warnings = [warning for warning in stored_warnings if not _is_publication_follow_up(warning)]
 
     def record_publication(manifest: dict[str, Any], findings: dict[str, Any]) -> None:
         retained_sources = _source_digests(
@@ -691,11 +686,7 @@ def preserve_scan_results_locked(
                 checkpoint_heads = existing_heads
             unchanged = existing_sources == frozen_source_digests and (
                 existing_heads == checkpoint_heads
-                or (
-                    "preservedCheckpointHeads" not in existing_scan
-                    and recovery_source_digests is None
-                    and not pending_recovery
-                )
+                or ("preservedCheckpointHeads" not in existing_scan and not recovering)
             )
             if unchanged and not any(
                 Path(path).name == "checkpoint-head.json" for path in frozen_source_digests
@@ -703,13 +694,12 @@ def preserve_scan_results_locked(
                 if (
                     raw_frozen_sources is not None
                     and scan["seal_manifest_digest"] is not None
-                    and not publication_follow_up_warnings
                     and warnings == stored_warnings
                 ):
                     return True
                 record_publication(existing, existing_findings)
                 return True
-            if not unchanged and recovery_source_digests is None and not pending_recovery:
+            if not unchanged and not recovering:
                 raise ContractError("Stopped scan sources changed after terminal publication.")
     binding = {
         **db.workbench_completion_binding(scan, scan["completed_at"], existing),
@@ -753,6 +743,31 @@ def preserve_scan_results_locked(
             "legacyParent": legacy_parent,
         }
 
+    def prepare(documents):
+        return _prepare_scan_finalization(
+            scan_dir,
+            expected_coverage_mode=db.expected_coverage_mode(scan),
+            completion_binding=binding,
+            recover_unsealed=True,
+            draft_documents=documents,
+            finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+        )
+
+    def selection_values(encoded_sources: str, heads: dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            encoded_sources,
+            json.dumps(heads, sort_keys=True),
+            json.dumps(list(dict.fromkeys(warnings))),
+        )
+
+    def write_selection(state: tuple[str, str, str]) -> None:
+        connection.execute(
+            "UPDATE scans SET retained_source_digests_json = ?, "
+            "retained_checkpoint_heads_json = ?, completion_warnings_json = ? "
+            "WHERE id = ? AND retained_source_digests_json IS ?",
+            (*state, scan_id, raw_frozen_sources),
+        )
+
     try:
         documents = merge_saved_results(
             scan_dir,
@@ -784,40 +799,21 @@ def preserve_scan_results_locked(
             # The stop has already committed. Keep the source set and times in
             # the database even when auxiliary snapshot files cannot be written.
             # Changed raw heads remain rejected on retry.
-            captured = exc.captured
-            retained_sources = {path: value[0] for path, value in captured.items()}
-            source_times = {path: value[1] for path, value in captured.items()}
+            retained_sources = {path: value[0] for path, value in exc.captured.items()}
+            source_times = {path: value[1] for path, value in exc.captured.items()}
             retained_heads = exc.heads
             if recovery_snapshot_error is not None:
-                _prepare_scan_finalization(
-                    scan_dir,
-                    expected_coverage_mode=db.expected_coverage_mode(scan),
-                    completion_binding=binding,
-                    recover_unsealed=True,
-                    draft_documents=exc.documents,
-                    finding_scope=db.requested_finding_scope(scan)
-                    if scan["mode"] == "deep"
-                    else None,
-                )
+                prepare(exc.documents)
                 retained_heads = pending_selection(retained_heads)
             with connection:
-                connection.execute(
-                    "UPDATE scans SET retained_source_digests_json = ?, "
-                    "retained_checkpoint_heads_json = ?, completion_warnings_json = ? "
-                    "WHERE id = ? AND retained_source_digests_json IS ?",
-                    (
-                        _encode_retained_sources(
-                            retained_sources, exc.model_source, source_times, exc.parent_context
-                        ),
-                        json.dumps(retained_heads, sort_keys=True),
-                        json.dumps(list(dict.fromkeys(warnings))),
-                        scan_id,
-                        raw_frozen_sources,
-                    ),
+                sources = _encode_retained_sources(
+                    retained_sources, exc.model_source, source_times, exc.parent_context
                 )
+                write_selection(selection_values(sources, retained_heads))
         raise
     if documents is None:
-        unpublished_warnings = list(dict.fromkeys([*warnings, *publication_follow_up_warnings]))
+        # Keep previous publication failures until a retry publishes fresh results.
+        unpublished_warnings = list(dict.fromkeys([*warnings, *stored_warnings]))
         if unpublished_warnings != stored_warnings:
             with connection:
                 connection.execute(
@@ -839,43 +835,20 @@ def preserve_scan_results_locked(
             "Stopped scan source digests could not be frozen.",
         )
         retained_heads = documents[0]["scan"]["preservedCheckpointHeads"]
-        if (
-            recovery_source_digests is not None
-            or pending_recovery
-            or (existing is not None and existing_scan.get("status") == outcome)
-        ):
+        if recovering or (existing is not None and existing_scan.get("status") == outcome):
             retained_heads = pending_selection(retained_heads)
-        retained_state = (
-            _encode_retained_sources(retained_sources, model_source),
-            json.dumps(retained_heads, sort_keys=True),
-            json.dumps(list(dict.fromkeys(warnings))),
-            scan_id,
-            raw_frozen_sources,
+        retained_state = selection_values(
+            _encode_retained_sources(retained_sources, model_source), retained_heads
         )
-
-    def retain_sources() -> None:
-        if retained_state is not None:
-            with connection:
-                connection.execute(
-                    "UPDATE scans SET retained_source_digests_json = ?, "
-                    "retained_checkpoint_heads_json = ?, completion_warnings_json = ? "
-                    "WHERE id = ? AND retained_source_digests_json IS ?",
-                    retained_state,
-                )
-
-    first_preservation = recovery_source_digests is None and not pending_recovery
-    if first_preservation:
-        retain_sources()
-    prepared = _prepare_scan_finalization(
-        scan_dir,
-        expected_coverage_mode=db.expected_coverage_mode(scan),
-        completion_binding=binding,
-        recover_unsealed=True,
-        draft_documents=documents,
-        finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
-    )
-    if not first_preservation:
-        retain_sources()
+    # An initial stop freezes its inputs even if validation fails. Validate a
+    # recovery selection before replacing the inputs of an earlier publication.
+    if retained_state is not None and not recovering:
+        with connection:
+            write_selection(retained_state)
+    prepared = prepare(documents)
+    if retained_state is not None and recovering:
+        with connection:
+            write_selection(retained_state)
     warnings.extend(prepared.warnings)
     snapshots = _snapshot_published_outputs(scan_dir)
     try:
@@ -1424,7 +1397,7 @@ def preserve_stopped_results_after_transition(db: Any, connection: Any, scan_id:
     except (ContractError, OSError, SystemExit, ValueError) as exc:
         scan = db.require_scan(connection, scan_id)
         warnings = json.loads(scan["completion_warnings_json"])
-        warning = f"Saved scan evidence remains on disk; result publication needs follow-up: {exc}"
+        warning = f"{_PUBLICATION_FOLLOW_UP_WARNING} {exc}"
         with connection:
             connection.execute(
                 "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",

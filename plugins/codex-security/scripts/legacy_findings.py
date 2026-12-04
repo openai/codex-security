@@ -1,45 +1,68 @@
-"""Normalize legacy finding details for scan contract validation."""
+"""Finding evidence references and compatibility for sealed scan details."""
 
 from __future__ import annotations
 
 import copy
+from collections.abc import Iterator
 from typing import Any
 
 import report_projection
 
-
-def _filter_unknown_legacy_evidence_refs(section: dict[str, Any], evidence_ids: set[str]) -> None:
-    for refs_field in ("evidenceRefs", "evidence_refs"):
-        refs = section.get(refs_field)
-        if isinstance(refs, list):
-            section[refs_field] = [
-                ref for ref in refs if isinstance(ref, str) and ref.strip() and ref in evidence_ids
-            ]
+_ATTACK_PATH_DETAILS = ("dataFlow", "dataflow", "data_flow", "reachability")
 
 
-def _normalize_legacy_string_list_fields(section: dict[str, Any], fields: tuple[str, ...]) -> None:
-    for field in fields:
-        if field not in section:
-            continue
-        value = section[field]
-        if isinstance(value, str):
-            normalized = [value] if value.strip() else []
-        elif isinstance(value, list):
-            normalized = [item for item in value if isinstance(item, str) and item.strip()]
-        else:
-            normalized = []
-        if normalized:
-            section[field] = normalized
-        else:
-            section.pop(field)
+def evidence_reference_fields(
+    finding: dict[str, Any],
+) -> Iterator[tuple[str, dict[str, Any], str]]:
+    sections = [
+        (name, finding.get(name))
+        for name in ("rootCause", "root_cause", "validation", "attackPath")
+    ]
+    attack = finding.get("attackPath")
+    if isinstance(attack, dict):
+        sections.extend((f"attackPath.{name}", attack.get(name)) for name in _ATTACK_PATH_DETAILS)
+    for name, section in sections:
+        if isinstance(section, dict):
+            for key in ("evidenceRefs", "evidence_refs"):
+                if key in section:
+                    yield f"{name}.{key}", section, key
 
 
-def _remove_unsupported_legacy_scalar_fields(
-    section: dict[str, Any], fields: tuple[str, ...]
+def legacy_strings(value: Any) -> list[str]:
+    values = value if isinstance(value, list) else [value]
+    return [item for item in values if isinstance(item, str) and item.strip()]
+
+
+def _normalize_fields(
+    section: dict[str, Any], scalars: tuple[str, ...], lists: tuple[str, ...] = ()
 ) -> None:
-    for field in fields:
-        if field in section and (not isinstance(section[field], str) or section[field] == ""):
-            section.pop(field)
+    for field in scalars:
+        value = section.get(field)
+        if not isinstance(value, str) or not value:
+            section.pop(field, None)
+    for field in lists:
+        values = legacy_strings(section.get(field))
+        if values:
+            section[field] = values
+        else:
+            section.pop(field, None)
+
+
+def _normalize_detail(
+    parent: dict[str, Any],
+    field: str,
+    scalars: tuple[str, ...],
+    lists: tuple[str, ...] = (),
+    *,
+    nullable: bool = False,
+) -> None:
+    detail = parent.get(field)
+    if isinstance(detail, dict):
+        _normalize_fields(detail, scalars, lists)
+    elif detail is None and nullable:
+        return
+    elif not isinstance(detail, str) or not detail:
+        parent.pop(field, None)
 
 
 def _legacy_sealed_findings_for_validation(findings: dict[str, Any]) -> dict[str, Any]:
@@ -71,78 +94,36 @@ def _legacy_sealed_findings_for_validation(findings: dict[str, Any]) -> dict[str
             finding["code_evidence"] = compatible_legacy_evidence
         elif "code_evidence" in finding:
             finding.pop("code_evidence")
-        for section_name, list_fields in (
-            ("rootCause", ("evidenceRefs", "evidence_refs")),
-            ("root_cause", ("evidenceRefs", "evidence_refs")),
-            (
-                "validation",
-                (
-                    "assertions",
-                    "counterEvidence",
-                    "evidence",
-                    "evidenceRefs",
-                    "evidence_refs",
-                    "limitations",
-                ),
-            ),
-            (
-                "attackPath",
-                (
-                    "assumptions",
-                    "blindspots",
-                    "controls",
-                    "evidenceRefs",
-                    "evidence_refs",
-                    "limitations",
-                    "preconditions",
-                    "steps",
-                ),
-            ),
-        ):
-            section = finding.get(section_name)
-            if not isinstance(section, dict):
-                continue
-            _normalize_legacy_string_list_fields(section, list_fields)
-            _filter_unknown_legacy_evidence_refs(section, evidence_ids)
-        legacy_root_cause = finding.get("root_cause")
-        if isinstance(legacy_root_cause, dict):
-            _remove_unsupported_legacy_scalar_fields(
-                legacy_root_cause, ("summary", "code", "language")
-            )
-        elif (
-            "root_cause" in finding
-            and legacy_root_cause is not None
-            and (not isinstance(legacy_root_cause, str) or legacy_root_cause == "")
-        ):
-            finding.pop("root_cause")
+        for _, section, field in evidence_reference_fields(finding):
+            refs = legacy_strings(section[field])
+            if refs:
+                section[field] = [ref for ref in refs if ref in evidence_ids]
+            else:
+                section.pop(field)
+
+        _normalize_detail(finding, "root_cause", ("summary", "code", "language"), nullable=True)
         validation = finding.get("validation")
         if isinstance(validation, dict):
-            _remove_unsupported_legacy_scalar_fields(
-                validation, ("method", "status", "summary", "disposition", "result")
+            _normalize_fields(
+                validation,
+                ("method", "status", "summary", "disposition", "result"),
+                ("assertions", "counterEvidence", "evidence", "limitations"),
             )
         attack_path = finding.get("attackPath")
         if not isinstance(attack_path, dict):
             continue
-        _remove_unsupported_legacy_scalar_fields(attack_path, ("summary",))
-        for field in ("dataFlow", "data_flow", "dataflow", "reachability"):
-            detail = attack_path.get(field)
-            if isinstance(detail, dict):
-                detail_scalar_fields = ("summary", "source", "sink", "outcome")
-                if field == "reachability":
-                    detail_scalar_fields += ("attacker", "entrypoint")
-                _remove_unsupported_legacy_scalar_fields(detail, detail_scalar_fields)
-                _normalize_legacy_string_list_fields(
-                    detail, ("evidenceRefs", "evidence_refs", "transformations")
-                )
-                _filter_unknown_legacy_evidence_refs(detail, evidence_ids)
-                if field == "reachability":
-                    _normalize_legacy_string_list_fields(detail, ("preconditions",))
-            elif not isinstance(detail, str) or detail == "":
-                attack_path.pop(field, None)
+        _normalize_fields(
+            attack_path,
+            ("summary",),
+            ("assumptions", "blindspots", "controls", "limitations", "preconditions", "steps"),
+        )
+        for field in _ATTACK_PATH_DETAILS:
+            scalars = ("summary", "source", "sink", "outcome")
+            lists = ("transformations",)
+            if field == "reachability":
+                scalars += ("attacker", "entrypoint")
+                lists += ("preconditions",)
+            _normalize_detail(attack_path, field, scalars, lists)
         for field in ("impact", "likelihood"):
-            detail = attack_path.get(field)
-            if isinstance(detail, dict):
-                _remove_unsupported_legacy_scalar_fields(detail, ("level", "rationale", "why"))
-            elif detail is not None and (not isinstance(detail, str) or detail == ""):
-                attack_path.pop(field)
+            _normalize_detail(attack_path, field, ("level", "rationale", "why"), nullable=True)
     return compatible
