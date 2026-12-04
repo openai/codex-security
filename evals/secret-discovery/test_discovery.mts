@@ -285,6 +285,9 @@ test("runtime taxonomy distinguishes denied leaks from missing protections", () 
     ["deny information disclosure", "CWE-200", false],
     ["no sensitive data leakage", "CWE-200", false],
     ["data-leak-free", "CWE-200", false],
+    ["unexposed information", "CWE-200", false],
+    ["credential disclosure denied", "CWE-200", false],
+    ["disclosing credentials in response", "CWE-200", true],
     ["information disclosure with no secret in source", "CWE-200", true],
     ["missing authentication", "CWE-306", true],
     ["no authentication", "CWE-306", true],
@@ -293,6 +296,7 @@ test("runtime taxonomy distinguishes denied leaks from missing protections", () 
     ["insufficientlyProtectedCredentials", "CWE-522", true],
     ["Insufficiently Protected Credentials", "CWE-200", false],
     ["hardcoded credentials", "CWE-522", false],
+    ["hardcoded credential exposure", "CWE-522", false],
     ["credential management", "CWE-522", false],
   ] as const) {
     result.findings[index].taxonomy = { category, cwe: [cwe] };

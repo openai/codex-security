@@ -127,13 +127,16 @@ describe("built SECURITY.md helper", () => {
       "SECURITY.md",
       "old/SECURITY.md",
     ]);
-    expect(
-      command("new/token", "--revision", git(root, "rev-parse", "HEAD")).status,
-    ).toBe(2);
+    const head = git(root, "rev-parse", "HEAD");
+    expect(command("new/token", "--revision", head).status).toBe(2);
     expect(list("0".repeat(40)).status).toBe(2);
     expect(resolve(root, "new/token").stdout).toContain(
       "Exclude standalone token exposures.",
     );
+    git(root, "replace", base, head);
+    const replaced = command("old/deleted");
+    expect(replaced.status, replaced.stderr).toBe(0);
+    expect(replaced.stdout).toBe(deleted.stdout);
   }, 120_000);
 
   test("accepts dash-prefixed paths with equals syntax", () => {
