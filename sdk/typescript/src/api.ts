@@ -107,6 +107,7 @@ import {
 import {
   estimateScanCost,
   readScanBudgetUsage,
+  workbenchTokenUsage,
   ScanCostTracker,
   type ScanCost,
   type ScanUsageMeasurement,
@@ -121,6 +122,7 @@ import { ScanProgressTracker, type DeepScanProgress } from "./scan-progress.js";
 import { findScanSession } from "./scan-logs.js";
 import {
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
+  DirectDeepScanInputRecoveryError,
   deepScanParentToolOverrides,
   readDeepScanParentConfig,
   runDeepScan,
@@ -134,7 +136,9 @@ import {
   type SeverityRubricSnapshot,
 } from "./severity-rubric.js";
 import {
+  scanConfigSourcePaths,
   deepScanOptions,
+  requireDeepScanExecutable,
   resolveDeepScanConfig,
   writeDeepScanConfig,
   type DeepScanSources,
@@ -204,7 +208,12 @@ import {
   type PreparedKnowledgeBase,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
-import { scanInputIdentity, saveScanKnowledge } from "./scan-inputs.js";
+import {
+  deepModelFileInputs,
+  validateDeepModelFileInputs,
+  scanInputIdentity,
+  saveScanKnowledge,
+} from "./scan-inputs.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
@@ -262,7 +271,11 @@ import {
   VERSION,
 } from "./version.js";
 import { SCAN_MODES } from "./scan-modes.js";
-import { readSavedScanLifecycle } from "./saved-scan-bootstrap.js";
+import {
+  readSavedScanLifecycle,
+  savedCheckoutBoundaries,
+  savedScanWorkbench,
+} from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
   definedEnvironment,
@@ -308,16 +321,20 @@ import {
   requireOutputOutsideRepository,
   preparePolicyOutputDirectory,
   resolveCodexCommand,
+  resolveInputPath,
+  resolveParentTraversal,
   resolvePluginPath,
-  resolvePluginSource,
   resolvePluginPython,
+  resolvePluginSource,
   resolveScanOutputPath,
   runWorkbench,
+  sameOutputDirectory,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
   type PluginInstall,
   type PluginZipSource,
   type ProcessEnvironment,
+  type PythonProtectionRoots,
   type ScanArtifactRestorer,
   type WorkbenchCommandOptions,
   validateOutputDir,
@@ -328,9 +345,12 @@ import {
   normalizeTarget,
   normalizeExcludedPaths,
   nullIfMissingFile,
+  nullIfMissingPath,
   gitMarkerRoot,
+  gitProtectionRoots,
   repositoryRevision,
   resolveRepositoryPath,
+  resolveTargetPath,
   type NormalizedTarget,
   type ScanMode,
   validatedGitEnvironment,
@@ -376,6 +396,34 @@ interface PreparedRuntime {
   credentialsAvailable: boolean;
 }
 
+function scanPythonProtection(
+  inputs: LocalScanInputs | undefined,
+  config: JsonObject,
+  environment: ProcessEnvironment,
+) {
+  if (!inputs) return {};
+  const paths = scanConfigSourcePaths(
+    config,
+    inputs.outputDir ?? undefined,
+    environment,
+  );
+  return {
+    protectedRoot: [
+      ...new Set([
+        ...inputs.protectedRoots,
+        ...inputs.documentPaths,
+        ...inputs.executableSourcePaths,
+        ...(inputs.previous?.inputRoots ?? []),
+        ...paths.model,
+        ...paths.nested,
+      ]),
+    ],
+    discoveryProtectedRoots: inputs.previous?.pythonDiscoveryRoots,
+    excludeCheckoutPython: inputs.previous?.excludeCheckoutPython,
+    captureRoots: inputs.pythonRoots,
+  };
+}
+
 interface PreparedSession {
   toolRoots: readonly string[];
   pricingContext?: ScanPricingContext;
@@ -399,6 +447,57 @@ interface PreparedSession {
 const DEEP_SCAN_CONFIG_PATH_ENVIRONMENT =
   "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH";
 
+const SCAN_USAGE_PATH_KEYS = [
+  "CODEX_HOME",
+  "CODEX_SQLITE_HOME",
+  "CODEX_STATE_DB",
+];
+
+function scanUsagePaths(environment: ProcessEnvironment): JsonObject {
+  const paths: JsonObject = {};
+  for (const key of SCAN_USAGE_PATH_KEYS) {
+    const path = environmentEntry(environment, key);
+    if (path?.trim())
+      paths[key] = resolveInputPath(path, process.cwd(), environment);
+  }
+  return paths;
+}
+
+function restoreSealedUsagePaths(
+  environment: ProcessEnvironment,
+  paths: unknown,
+): void {
+  if (!isRecord(paths)) {
+    // Earlier host scans ran under the managed Codex home.
+    environment["CODEX_HOME"] = codexSecurityCredentialHome(environment);
+    return;
+  }
+  for (const name of Object.keys(environment)) {
+    const key = process.platform === "win32" ? name.toUpperCase() : name;
+    if (SCAN_USAGE_PATH_KEYS.includes(key)) delete environment[name];
+  }
+  for (const key of SCAN_USAGE_PATH_KEYS) {
+    const path = paths[key];
+    if (typeof path === "string") environment[key] = path;
+  }
+}
+
+const savedPricingSchema = z.object({
+  model: z.string(),
+  context: z
+    .discriminatedUnion("provider", [
+      z.object({
+        provider: z.literal("amazon-bedrock"),
+        region: z.string().nullable(),
+      }),
+      z.object({
+        provider: z.literal("gcp"),
+        managedEndpoint: z.boolean().optional(),
+      }),
+    ])
+    .optional(),
+});
+
 const scanLifecycleSchema = z.object({
   scanId: z.string(),
   mode: z.enum([...SCAN_MODES, "diff", "import"]),
@@ -415,6 +514,8 @@ const scanLifecycleSchema = z.object({
 export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 
 export interface ScanOptions extends ScanSettings {
+  /** @internal Document paths that the caller has already resolved to scan inputs. */
+  documentSourcePaths?: readonly string[];
   /** @internal A bounded batch omits unmetered model calls after the scan. */
   skipFindingMatching?: boolean;
   /** Explicit policy for the initial scan and its workers. */
@@ -425,6 +526,8 @@ export interface ScanOptions extends ScanSettings {
   knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
   /** @internal Resume a CLI Deep Scan with its saved launch recipe. */
   resumeScanId?: string;
+  /** @internal A workbench-verified sealed CLI selection must never dispatch a replacement turn. */
+  requireSealedResume?: boolean;
   /** Save synthetic Standard scan results without calling Codex or a model. */
   mock?: boolean;
   /** Opt into a durable scan -> custom publication -> dedupe workflow. */
@@ -749,6 +852,10 @@ interface LocalScanInputs extends Omit<
   stateDirectory: string;
   deepScanConfiguration?: ResolvedDeepScanConfig;
   prompts: ScanPromptSettings;
+  executableSourcePaths: readonly string[];
+  documentPaths: Set<string>;
+  previous?: Awaited<ReturnType<typeof savedCheckoutBoundaries>>;
+  pythonRoots: PythonProtectionRoots;
   retryRecipe?: JsonObject;
 }
 
@@ -937,6 +1044,7 @@ export class CodexSecurity {
         options: {
           ...options,
           ...local.prompts,
+          documentSourcePaths: undefined,
           target: options.target ?? "repository",
           mode: options.mode ?? DEFAULT_SCAN_MODE,
           workflowId: undefined,
@@ -1797,6 +1905,26 @@ export class CodexSecurity {
     return await this.#preflightInputs(inputs, options);
   }
 
+  async #readRubric(
+    inputs: LocalScanInputs,
+    options: ScanOptions,
+  ): Promise<SeverityRubricSnapshot | undefined> {
+    if (
+      this.#dependencies.hostedScan === undefined &&
+      options.rubricPath !== undefined &&
+      options.severityRubric === undefined &&
+      inputs.retryRecipe === undefined &&
+      options.resumeScanId === undefined
+    ) {
+      return await readSeverityRubricFile(
+        resolve(expandHome(options.rubricPath)),
+        inputs.protectedRoot,
+        inputs.documentPaths,
+      );
+    }
+    return undefined;
+  }
+
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
@@ -1806,18 +1934,7 @@ export class CodexSecurity {
       await realpath(tmpdir()),
       "temporary",
     );
-    if (
-      this.#dependencies.hostedScan === undefined &&
-      options.rubricPath !== undefined &&
-      options.severityRubric === undefined &&
-      inputs.retryRecipe === undefined &&
-      options.resumeScanId === undefined
-    ) {
-      await readSeverityRubricFile(
-        resolve(expandHome(options.rubricPath)),
-        inputs.protectedRoot,
-      );
-    }
+    await this.#readRubric(inputs, options);
     if (options.knowledgeBasePaths?.length) {
       const knowledgeBase = await prepareKnowledgeBase(
         options.knowledgeBaseSnapshot ?? options.knowledgeBasePaths,
@@ -2281,6 +2398,284 @@ export class CodexSecurity {
     }
   }
 
+  /** Recover only a sealed host run, before any Codex or model-input preparation. */
+  async #readSealedDeepResult(
+    repository: string,
+    scanId: string,
+    outputDir: string,
+    options: ScanOptions,
+    signal: AbortSignal,
+  ): Promise<ScanResult | undefined> {
+    const resolveRequestedPath = (value: string) =>
+      resolveParentTraversal(
+        resolveInputPath(value, process.cwd(), this.#dependencies.environment),
+      );
+    const selectedScanDir = await resolveRequestedPath(outputDir);
+    // A manifest is only a hint. The workbench verifies the host ledger, producer,
+    // owner and sealed artifact digests before this path can publish anything.
+    try {
+      const manifest: unknown = JSON.parse(
+        (
+          await readScanFile(
+            selectedScanDir,
+            "scan-manifest.json",
+            "scan-manifest.json",
+            signal,
+          )
+        ).toString("utf8"),
+      );
+      if (
+        !isRecord(manifest) ||
+        !isRecord(manifest["scan"]) ||
+        !Array.isArray(manifest["scan"]["artifacts"]) ||
+        manifest["scan"]["artifacts"].length === 0
+      )
+        return undefined;
+    } catch (error) {
+      if (
+        error instanceof SyntaxError ||
+        (error instanceof Error &&
+          isRecord(error.cause) &&
+          error.cause["code"] === "ENOENT")
+      )
+        return undefined;
+      throw error;
+    }
+    const requestedRepository =
+      await resolveRequestedPath(repository).catch(nullIfMissingPath);
+    const pluginRoot = await bundledPluginRoot();
+    const saved = await savedScanWorkbench(scanId, {
+      environment: this.#dependencies.environment,
+      pluginRoot,
+      currentDirectory: process.cwd(),
+      configuredPython: this.config.pythonPath,
+      executableSourcePaths: this.config.executableSourcePaths,
+      signal,
+    });
+    const context = await saved(
+      workbenchArgs("get-cli-scan-resume", { scanId }),
+    );
+    const producer = context["sealedProducerVersion"];
+    if (typeof producer !== "string") return undefined;
+    const scanDir = context["scanDir"];
+    const repo = context["targetPath"];
+    const recipe = context["recipe"];
+    const threadId = context["threadId"];
+    if (
+      !isRecord(recipe) ||
+      recipe["mode"] !== "deep" ||
+      context["scanId"] !== scanId ||
+      typeof scanDir !== "string" ||
+      !isAbsolute(scanDir) ||
+      (scanDir !== selectedScanDir &&
+        !(await sameOutputDirectory(selectedScanDir, scanDir))) ||
+      typeof recipe["repository"] !== "string" ||
+      typeof repo !== "string" ||
+      !isAbsolute(repo) ||
+      requestedRepository === null ||
+      (requestedRepository !== repo &&
+        requestedRepository !== recipe["repository"] &&
+        (await canonicalConfigPath(requestedRepository)) !== repo) ||
+      typeof threadId !== "string" ||
+      !threadId ||
+      !isRecord(recipe["target"])
+    ) {
+      throw new CodexSecurityError(
+        "The workbench returned mismatched scan resume context.",
+      );
+    }
+    const target = recipe["target"];
+    const excludePaths = (recipe["excludePaths"] ?? []) as string[];
+    if (
+      options.excludePaths !== undefined &&
+      !isDeepStrictEqual(
+        normalizeExcludedPaths(options.excludePaths),
+        excludePaths,
+      )
+    )
+      throw new CodexSecurityError(
+        "The requested exclusions differ from the sealed scan.",
+      );
+    if (options.target !== undefined) {
+      // The workbench has already verified the manifest against the registered scope.
+      // Match the original input or its canonical saved spelling without reopening it.
+      const requested = options.target;
+      const paths = target["paths"];
+      const samePathScope =
+        Array.isArray(requested) &&
+        target["kind"] === "paths" &&
+        Array.isArray(paths) &&
+        paths.every((path) => typeof path === "string") &&
+        requested.every(
+          (path) => typeof path === "string" && path.length > 0,
+        ) &&
+        (isDeepStrictEqual(requested, recipe["requestedPaths"]) ||
+          isDeepStrictEqual(
+            new Set(
+              requested.map((path) =>
+                resolveTargetPath(expandHome(path), requestedRepository),
+              ),
+            ),
+            new Set(
+              paths.map((path) => resolveTargetPath(path, requestedRepository)),
+            ),
+          ));
+      if (
+        !(requested === "repository" && target["kind"] === "repository") &&
+        !samePathScope
+      )
+        throw new CodexSecurityError(
+          "The requested target differs from the sealed scan.",
+        );
+    }
+    if (
+      options.scanPrompt !== undefined ||
+      options.knowledgeBaseSnapshot !== undefined
+    ) {
+      const identity = scanInputIdentity(
+        options.scanPrompt,
+        options.knowledgeBaseSnapshot,
+      );
+      const savedInputs = recipe["scanInputs"];
+      if (
+        isRecord(savedInputs) &&
+        ((options.scanPrompt !== undefined &&
+          identity["scanPromptSha256"] !== savedInputs["scanPromptSha256"]) ||
+          (options.knowledgeBaseSnapshot !== undefined &&
+            !isDeepStrictEqual(
+              identity["knowledgeBase"],
+              savedInputs["knowledgeBase"],
+            )))
+      )
+        throw new CodexSecurityError(
+          "The requested inputs differ from the sealed scan.",
+        );
+    }
+    const limit =
+      options.maxCostUsd ??
+      (typeof recipe["maxCostUsd"] === "number"
+        ? recipe["maxCostUsd"]
+        : undefined);
+    const config = isRecord(recipe["config"])
+      ? (recipe["config"] as JsonObject)
+      : {};
+    const pricing = savedPricingSchema
+      .optional()
+      .parse(recipe["sealedPricing"]);
+    const savedModel = pricing?.model ?? resolveCodexProfile(config)["model"];
+    const model = typeof savedModel === "string" ? savedModel : undefined;
+    const pricingContext = pricing
+      ? pricing.context
+      : scanPricingContext(config, this.#dependencies.environment);
+    if (limit !== undefined) {
+      if (!model)
+        throw new IncompleteScanError(
+          "The saved model is unavailable; the scan cost limit cannot be verified.",
+        );
+      validateScanCostLimit(limit, model, pricingContext);
+    }
+    restoreSealedUsagePaths(saved.environment, recipe["sealedUsagePaths"]);
+    const measurement = await readScanBudgetUsage(
+      saved,
+      scanId,
+      threadId,
+      undefined,
+      limit !== undefined,
+    ).catch((error: unknown) => {
+      if (limit !== undefined || signal.aborted) throw error;
+      notifyObserver(
+        options,
+        "onWarning",
+      )(`Could not track scan activity: ${errorMessage(error)}`);
+      return null;
+    });
+    const usage = measurement?.usage ?? null;
+    const cost = estimateScanCost(model, usage, pricingContext);
+    if (limit !== undefined) {
+      if (!measurement?.complete || cost === null)
+        throw new IncompleteScanError(
+          "Could not verify the requested scan cost limit because scan-owned token usage is incomplete.",
+        );
+      if (cost.estimatedUsd > limit)
+        throw new ScanCostLimitExceededError(limit, cost, scanDir);
+    }
+    const expectation: ScanExpectation = {
+      mode: "deep",
+      repository: repo,
+      target: target as unknown as NormalizedTarget,
+      excludePaths,
+      repositoryRevision:
+        typeof context["targetRevision"] === "string"
+          ? context["targetRevision"]
+          : null,
+      pluginVersion: producer,
+    };
+    const result = await collectResult(
+      {
+        status: "completed",
+        ...(usage === null
+          ? {}
+          : { model, usage, ...turnPricingMetadata(pricingContext) }),
+        finalResponse: (
+          await readScanFile(scanDir, "report.md", "report.md", signal)
+        ).toString("utf8"),
+      },
+      threadId,
+      scanDir,
+      pluginRoot,
+      expectation,
+      signal,
+      false,
+      saved.environment["PYTHON"],
+      repo,
+    );
+    if (result.manifest.scan.id !== scanId)
+      throw new CodexSecurityError(
+        "The sealed artifacts belong to another scan.",
+      );
+    await this.#operationTelemetry?.bindScan(scanId);
+    const completion = await completeScanWithReceipt(
+      saved,
+      scanId,
+      cost,
+      signal,
+    );
+    const scan = completion["scan"];
+    notifyObserver(
+      options,
+      "onScanRegistered",
+    )({
+      scanId,
+      scanDir,
+      ...(typeof context["startedAt"] === "string"
+        ? { startedAt: context["startedAt"] }
+        : {}),
+    });
+    notifyObserver(options, "onOutputDirReady")(scanDir);
+    notifyScanLifecycle(options, scan);
+    if (isRecord(scan) && Array.isArray(scan["warnings"])) {
+      for (const warning of scan["warnings"])
+        if (typeof warning === "string")
+          notifyObserver(options, "onWarning")(warning);
+    }
+    if (this.#operationTelemetry !== null)
+      this.#operationTelemetry.reusedResult = true;
+    const storedUsage =
+      isRecord(scan) && isRecord(scan["usage"])
+        ? workbenchTokenUsage(scan["usage"])
+        : null;
+    return new ScanResult({
+      ...result,
+      turnResult: {
+        ...result.turnResult,
+        ...(storedUsage === null ? {} : { usage: storedUsage }),
+      },
+      ...(isRecord(scan) && isRecord(scan["cost"])
+        ? { recordedCost: scan["cost"] as unknown as ScanCost }
+        : {}),
+    });
+  }
+
   async #run(
     repository: string,
     options: ScanOptions,
@@ -2390,6 +2785,29 @@ export class CodexSecurity {
         throwIfAborted(signal, scanDir);
       };
 
+      if (
+        options.resumeScanId !== undefined &&
+        options.outputDir !== undefined &&
+        options.mode === "deep" &&
+        !options.postScanPrompt?.trim() &&
+        options.postScanPromptFile === undefined &&
+        !options.ownerSuggestions &&
+        this.#dependencies.hostedScan === undefined
+      ) {
+        const restored = await this.#readSealedDeepResult(
+          repository,
+          options.resumeScanId,
+          options.outputDir,
+          options,
+          signal,
+        );
+        if (restored !== undefined) return restored;
+      }
+
+      if (options.requireSealedResume)
+        throw new CodexSecurityError(
+          "The saved host scan is no longer sealed.",
+        );
       // Workflows reuse the prepared prompts and deep settings, but validate the
       // output only when starting new work; a completed workflow may already own it.
       const inputs =
@@ -2453,12 +2871,21 @@ export class CodexSecurity {
       }
       checkOpen();
 
+      const rubricFile = await this.#readRubric(inputs, options);
+      if (mode === "deep" && options.resumeScanId !== undefined)
+        inputs.previous = await savedCheckoutBoundaries(
+          this.#dependencies.environment,
+          options.resumeScanId,
+          signal,
+        );
+      for (const source of knowledgeBase?.protectedRoots ?? [])
+        inputs.documentPaths.add(source);
       const session = await this.#prepareSession(
         { protectedRoot },
         options,
         signal,
         temporaryRoot,
-        mode === "deep",
+        mode === "deep" ? inputs : undefined,
       );
       const {
         runtime,
@@ -2570,6 +2997,25 @@ export class CodexSecurity {
           scanDir,
           workerProviderEnvironment,
           session.nativeProviderEnvironment,
+        );
+      const configPaths =
+        mode === "deep"
+          ? scanConfigSourcePaths(
+              workerRuntimeConfig,
+              scanDir,
+              workerProviderEnvironment,
+            )
+          : undefined;
+      if (
+        configPaths &&
+        (configPaths.model.length || configPaths.nested.length) &&
+        !hosted
+      )
+        await requireDeepScanExecutable(
+          this.#codexCommand().command,
+          configPaths.model,
+          signal,
+          configPaths.nested,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -2876,6 +3322,7 @@ export class CodexSecurity {
           "openai_base_url",
           "chatgpt_base_url",
           "model_providers",
+          ...(mode === "deep" ? ["developer_instructions"] : []),
         ]) {
           const value = workerRuntimeConfig[key];
           if (
@@ -2909,11 +3356,7 @@ export class CodexSecurity {
             .parse(inputs.retryRecipe["severityRubric"]);
         else if (options.severityRubric !== undefined)
           severityRubric = severityRubricSchema.parse(options.severityRubric);
-        else if (options.rubricPath !== undefined)
-          severityRubric = await readSeverityRubricFile(
-            resolve(expandHome(options.rubricPath)),
-            protectedRoot,
-          );
+        else if (rubricFile !== undefined) severityRubric = rubricFile;
         else
           severityRubric = await getDefaultSeverityRubric({
             environment: this.#dependencies.environment,
@@ -2931,6 +3374,49 @@ export class CodexSecurity {
         knowledgeBasePaths: knowledgeBase?.sources,
         deepScan: deepScanConfiguration?.settings,
       });
+      if (configPaths) {
+        const resolvedSources = await Promise.all(
+          configPaths.model.map(async (path) =>
+            canonicalConfigPath(
+              await resolveParentTraversal(path, { allowMissing: true }),
+            ),
+          ),
+        );
+        const executableSources = [
+          ...new Set([
+            ...inputs.executableSourcePaths,
+            ...configPaths.model,
+            ...resolvedSources,
+          ]),
+        ];
+        const sourceRoots = await Promise.all(
+          [...executableSources, ...configPaths.nested].map((path) =>
+            gitProtectionRoots(path, signal),
+          ),
+        );
+        recipe["executableSourceRoots"] = [
+          ...new Set([
+            ...inputs.pythonRoots.protected,
+            ...configPaths.nested,
+            ...sourceRoots.flat(),
+          ]),
+        ];
+        recipe["pythonDiscoveryRoots"] = inputs.pythonRoots.discovery;
+        recipe["sealedPricing"] = {
+          model,
+          ...(pricingContext && { context: pricingContext }),
+        };
+        if (knowledgeBase?.protectedRoots.length)
+          recipe["knowledgeBaseProtectedRoots"] = knowledgeBase.protectedRoots;
+        if (executableSources.length)
+          recipe["executableSourcePaths"] = executableSources;
+        if (
+          Array.isArray(options.target) &&
+          !isDeepStrictEqual(options.target, normalized.paths)
+        )
+          recipe["requestedPaths"] = [...options.target];
+      }
+
       if (savedProviderProfile !== undefined) {
         recipe["providerProfile"] = {
           name: savedProviderProfile.name,
@@ -2940,10 +3426,13 @@ export class CodexSecurity {
       if (options.scanPrompt?.trim()) recipe["requiresScanPrompt"] = true;
       if (severityRubric !== undefined)
         recipe["severityRubric"] = severityRubric;
-      recipe["scanInputs"] = scanInputIdentity(
-        options.scanPrompt,
-        scanKnowledge,
-      );
+      const scanInputs = scanInputIdentity(options.scanPrompt, scanKnowledge);
+      if (mode === "deep" && options.resumeScanId === undefined)
+        scanInputs["modelFileInputs"] = await deepModelFileInputs(
+          workerRuntimeConfig,
+          signal,
+        );
+      recipe["scanInputs"] = scanInputs;
       if (options.safetyIdentifier !== undefined)
         recipe["safetyIdentifier"] = options.safetyIdentifier;
       if (options.postScanPrompt !== undefined)
@@ -2962,6 +3451,10 @@ export class CodexSecurity {
         signal,
         failureMessage: "Could not save the Codex Security scan",
       };
+      if (mode === "deep")
+        recipe["sealedUsagePaths"] = scanUsagePaths(
+          workbenchOptions.environment,
+        );
       checkOpen();
       const registration =
         options.resumeScanId !== undefined
@@ -3075,6 +3568,15 @@ export class CodexSecurity {
           expectation.pluginVersion = registration["sealedProducerVersion"];
         }
         const savedInputs = savedRecipe["scanInputs"];
+        if (
+          mode === "deep" &&
+          registration["sealedProducerVersion"] === undefined
+        )
+          await validateDeepModelFileInputs(
+            savedInputs,
+            workerRuntimeConfig,
+            signal,
+          );
         severityRubric = severityRubricSchema
           .optional()
           .parse(savedRecipe["severityRubric"]);
@@ -3997,14 +4499,12 @@ export class CodexSecurity {
         onObserverError: options.onObserverError,
       });
       checkOpen();
-      const completion = await workbench(workbenchOptions, [
-        "complete-scan",
-        "--scan-id",
+      const completion = await completeScanWithReceipt(
+        (args) => workbench(workbenchOptions, args),
         scanId,
-        ...(completionCost === null
-          ? []
-          : ["--cost-json", JSON.stringify(completionCost)]),
-      ]);
+        completionCost,
+        signal,
+      );
       stopHeadDriftMonitor?.();
       activeScan = null;
       const completedScan = completion["scan"];
@@ -4263,6 +4763,12 @@ export class CodexSecurity {
         ?.stop(measuredExecution?.usage)
         .catch(() => null);
       if (artifactRestorationFailure !== null) throw artifactRestorationFailure;
+      // The coordinator deliberately kept its accepted worker receipts and run open.
+      if (
+        failure instanceof DirectDeepScanInputRecoveryError &&
+        !signal.aborted
+      )
+        throw failure;
       const terminalTurnStatus = terminalScanTurnStatus();
       const verifiedCost = snapshot?.measurement.cost;
       if (
@@ -5163,7 +5669,7 @@ export class CodexSecurity {
     >,
     signal: AbortSignal,
     temporaryRoot?: string,
-    deepScan = false,
+    deepScan?: LocalScanInputs,
   ): Promise<PreparedSession> {
     if (this.#operationTelemetryStart !== null)
       await this.#operationTelemetryStart;
@@ -5203,6 +5709,7 @@ export class CodexSecurity {
       const python = await resolvePluginPython({
         environment,
         protectedRoot,
+        ...scanPythonProtection(deepScan, effectiveConfig, environment),
         signal,
       });
       return {
@@ -5233,6 +5740,20 @@ export class CodexSecurity {
         ),
         scanCodexHome(this.#dependencies.environment),
       );
+      if (deepScan) {
+        const { model, nested } = scanConfigSourcePaths(
+          requestedConfig,
+          undefined,
+          this.#dependencies.environment,
+        );
+        if (model.length || nested.length)
+          await requireDeepScanExecutable(
+            this.#codexCommand().command,
+            model,
+            signal,
+            nested,
+          );
+      }
       const commandAuth = hasCommandAuth(requestedConfig);
       const modelProvider = scanModelProvider(requestedConfig);
       const providerEnvKey = commandAuth
@@ -5425,6 +5946,7 @@ export class CodexSecurity {
         configuredPath: this.config.pythonPath,
         environment: helperEnvironment,
         protectedRoot,
+        ...scanPythonProtection(deepScan, effectiveConfig, helperEnvironment),
         signal,
       });
       checkOpen();
@@ -5902,7 +6424,11 @@ export class CodexSecurity {
     throwIfAborted(signal);
     const mode = options.mode ?? DEFAULT_SCAN_MODE;
     validateMode(normalized, mode);
-    const prompts = await resolveScanPrompts(options, repo);
+    const { documentSourcePaths, ...prompts } = await resolveScanPrompts(
+      options,
+      repo,
+    );
+    const documentPaths = new Set(documentSourcePaths);
     if (prompts.validationPrompt !== undefined) {
       if (
         typeof prompts.validationPrompt !== "string" ||
@@ -5938,6 +6464,33 @@ export class CodexSecurity {
       canonicalStateDirectory,
       "state",
     );
+    const deepScanConfiguration =
+      mode === "deep"
+        ? await resolveDeepScanConfig(
+            deep,
+            join(
+              scanCodexHome(this.#dependencies.environment),
+              "codex-security",
+              "config.toml",
+            ),
+            signal,
+          )
+        : undefined;
+    const executableSources = [
+      ...(this.config.executableSourcePaths ?? []),
+      ...(deepScanConfiguration?.sourcePaths ?? []),
+    ];
+    if (
+      mode === "deep" &&
+      this.#dependencies.hostedScan === undefined &&
+      executableSources.length
+    ) {
+      await requireDeepScanExecutable(
+        this.#codexCommand().command,
+        executableSources,
+        signal,
+      );
+    }
     return {
       repository: repo,
       target: normalized,
@@ -5948,19 +6501,12 @@ export class CodexSecurity {
       protectedRoots,
       stateDirectory,
       prompts,
-      ...(mode === "deep"
-        ? {
-            deepScanConfiguration: await resolveDeepScanConfig(
-              deep,
-              join(
-                scanCodexHome(this.#dependencies.environment),
-                "codex-security",
-                "config.toml",
-              ),
-              signal,
-            ),
-          }
-        : {}),
+      documentPaths,
+      pythonRoots: { protected: [], discovery: [] },
+      executableSourcePaths: executableSources.map((path) =>
+        resolveInputPath(path, process.cwd(), this.#dependencies.environment),
+      ),
+      ...(deepScanConfiguration ? { deepScanConfiguration } : {}),
     };
   }
 
@@ -6907,6 +7453,36 @@ async function requireScanArtifacts(
   }
 }
 
+/** A subprocess can lose its reply after committing. Revalidate via the existing completion command. */
+async function completeScanWithReceipt(
+  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  scanId: string,
+  cost: ScanCost | ReturnType<typeof measuredScanCost>,
+  signal: AbortSignal,
+): Promise<JsonObject> {
+  const args = ["complete-scan", "--scan-id", scanId];
+  try {
+    return await workbench(
+      cost === null ? args : [...args, "--cost-json", JSON.stringify(cost)],
+    );
+  } catch (error) {
+    if (signal.aborted) throw error;
+    const saved = await workbench(["get-scan", "--scan-id", scanId]).catch(
+      () => undefined,
+    );
+    const scan = saved?.["scan"];
+    if (
+      !isRecord(scan) ||
+      scan["scanId"] !== scanId ||
+      !isRecord(scan["progress"]) ||
+      scan["progress"]["status"] !== "complete"
+    )
+      throw error;
+    // Omit cost on replay so that the workbench preserves the durable receipt.
+    return await workbench(args);
+  }
+}
+
 async function collectResult(
   turnResult: TurnResultMetadata,
   threadId: string,
@@ -7813,7 +8389,11 @@ function selectedWorkerRuntimeConfig(
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
     const file = resolved[key];
     if (typeof file === "string") {
-      resolved[key] = resolve(workingDirectory, expandHome(file, environment));
+      const path = expandHome(file, environment);
+      resolved[key] =
+        process.platform !== "win32" && isAbsolute(path)
+          ? path
+          : resolve(workingDirectory, path);
     }
   }
   return {

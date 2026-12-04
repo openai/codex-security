@@ -1,3 +1,8 @@
+import {
+  outsideExecutableRoots,
+  workerConfigCheckoutSources,
+  workerExecutableRoots,
+} from "./executable-roots.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   type BigIntStats,
@@ -37,6 +42,15 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "../executable-path.js";
+import {
+  modelFileSettings,
+  modelFilePath,
+  readModelFileInputs,
+  validateModelFileInputs,
+  workerConfigDocuments,
+  workerModelInputConfig,
+  type ModelFileInputs,
+} from "./model-file-inputs.js";
 import { writePrivateFile } from "./artifacts.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
@@ -66,6 +80,8 @@ export interface CodexSdkWorkerModelSettings {
   reasoningEffort?: string;
   serviceTier?: string;
   deepScanConfig?: DeepScanConfig;
+  configSourcePaths?: readonly string[];
+  modelFileInputs?: ModelFileInputs;
   artifactContext?: CodexSdkWorkerArtifactContext;
   parentSandbox?: DeepWorkerParentSandbox;
   parentTurn?: DeepScanParentTurn;
@@ -106,12 +122,31 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     signal: AbortSignal;
     promise: Promise<BoundCodexExecutable>;
   };
+  private executableRoots?: string[];
   private parentCyberAccessProgram?: Promise<CyberAccessProgram | undefined>;
   private pluginVersion?: Promise<string | undefined>;
 
   constructor(
     private readonly modelSettings: CodexSdkWorkerModelSettings = {},
   ) {}
+
+  async validateModelFileInputs(signal: AbortSignal): Promise<void> {
+    const saved = this.modelSettings.modelFileInputs;
+    if (!saved) return;
+    const environment = await snapshotWorkerEnvironment();
+    const runtime = await this.getRuntimeSettings(environment);
+    const config = await workerModelInputConfig(environment, runtime, signal);
+    await validateModelFileInputs(saved, config, signal);
+  }
+
+  private getRuntimeSettings(environment: Record<string, string>) {
+    return (this.runtimeSettings ??= workerRuntimeSettings(environment).catch(
+      (error: unknown) => {
+        this.runtimeSettings = undefined;
+        throw error;
+      },
+    ));
+  }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
     const { threadId, turnId, usage, diagnostics } =
@@ -141,21 +176,56 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     environment: NodeJS.ProcessEnv,
     cwd: string,
     signal: AbortSignal,
+    runtime: CodexSdkWorkerRuntimeSettings,
   ): Promise<BoundCodexExecutable> {
+    const bind = async () => {
+      const { artifactContext, configSourcePaths, modelFileInputs } =
+        this.modelSettings;
+      const target = artifactContext?.repoRoot;
+      // Keep the original source boundaries even if executable selection needs a retry.
+      if (this.executableRoots === undefined) {
+        const nestedSources = workerConfigCheckoutSources(runtime.config, cwd);
+        for await (const { home, config } of workerConfigDocuments(
+          environment,
+          runtime.nativeProfile,
+          signal,
+        )) {
+          nestedSources.push(...workerConfigCheckoutSources(config, home));
+        }
+        this.executableRoots = await workerExecutableRoots(
+          target,
+          [
+            ...(configSourcePaths ?? []),
+            ...Object.values(modelFileInputs ?? {}).flatMap((input) =>
+              input?.path ? [input.path] : [],
+            ),
+            ...modelFileSettings.flatMap((key) => {
+              const path = runtime.config[key];
+              return typeof path === "string" && path ? [path] : [];
+            }),
+          ],
+          nestedSources,
+        );
+      }
+      return bindCodexExecutable(
+        environment,
+        cwd,
+        signal,
+        this.executableRoots,
+      );
+    };
     while (true) {
       signal.throwIfAborted();
       let binding = this.codexExecutable;
       if (!binding) {
         binding = {
           signal,
-          promise: bindCodexExecutable(environment, cwd, signal).catch(
-            (error) => {
-              // An unsuccessful snapshot has not pinned an executable yet.
-              if (this.codexExecutable === binding)
-                this.codexExecutable = undefined;
-              throw error;
-            },
-          ),
+          promise: bind().catch((error) => {
+            // An unsuccessful snapshot has not pinned an executable yet.
+            if (this.codexExecutable === binding)
+              this.codexExecutable = undefined;
+            throw error;
+          }),
         };
         this.codexExecutable = binding;
       }
@@ -216,12 +286,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const originalCwd = process.cwd();
       const childEnv = await snapshotWorkerEnvironment();
       // Snapshot the SDK's per-scan config once for this coordinator, including resumes.
-      const runtimeSettings = await (this.runtimeSettings ??=
-        workerRuntimeSettings(childEnv).catch((error: unknown) => {
-          // A failed read produced no snapshot. Let the next worker retry it.
-          this.runtimeSettings = undefined;
-          throw error;
-        }));
+      const runtimeSettings = await this.getRuntimeSettings(childEnv);
       for (const [name, value] of Object.entries(
         runtimeSettings.environment ?? {},
       )) {
@@ -390,6 +455,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         childEnv,
         originalCwd,
         request.signal,
+        runtimeSettings,
       );
       await verifyBoundCodexExecutable(executable, request.signal);
       const preflightOptions = {
@@ -837,14 +903,21 @@ async function bindCodexExecutable(
   env: NodeJS.ProcessEnv,
   originalCwd: string,
   signal?: AbortSignal,
+  roots: readonly string[] = [],
 ): Promise<BoundCodexExecutable> {
   signal?.throwIfAborted();
+  const allow = (path: string) => outsideExecutableRoots(path, roots);
   const path = resolveCodexPath(
     env,
     process.platform,
     process.arch,
     originalCwd,
+    allow,
   );
+  if (!allow(path) || !allow(await fs.realpath(path)))
+    throw new DeepScanNonRetryableError(
+      "The selected Codex executable is inside a protected scan or configuration checkout.",
+    );
   const identity = await codexExecutableIdentity(path);
   signal?.throwIfAborted();
   if (process.platform !== "win32") return { path, identity };
@@ -1114,24 +1187,23 @@ export async function workerRuntimeSettings(
     "CODEX_SECURITY_SCAN_DIR",
     process.platform,
   );
-  if (parentScanDirectory) {
-    for (const key of [
-      "model_instructions_file",
-      "model_catalog_json",
-      "experimental_compact_prompt_file",
-    ]) {
-      const value = settings.config[key];
-      if (
-        typeof value === "string" &&
-        value.length > 0 &&
-        !isAbsolute(value) &&
-        !value.startsWith("~")
-      ) {
-        settings.config[key] = resolve(parentScanDirectory, value);
-      }
-    }
+  for (const key of modelFileSettings) {
+    const value = settings.config[key];
+    if (typeof value === "string" && value.length > 0)
+      settings.config[key] = modelFilePath(
+        value,
+        parentScanDirectory ?? dirname(configPath),
+      );
   }
   return settings;
+}
+
+export async function currentModelFileInputs(): Promise<ModelFileInputs> {
+  const environment = await snapshotWorkerEnvironment();
+  const runtime = await workerRuntimeSettings(environment);
+  return readModelFileInputs(
+    await workerModelInputConfig(environment, runtime),
+  );
 }
 
 async function snapshotWorkerEnvironment(): Promise<Record<string, string>> {
@@ -1177,6 +1249,7 @@ export function resolveCodexPath(
   platform: NodeJS.Platform = process.platform,
   architecture: NodeJS.Architecture = process.arch,
   originalCwd: string = process.cwd(),
+  allow: (path: string) => boolean = () => true,
 ): string {
   const searchPath = searchPathForPlatform(env, platform);
   const configured = configuredExecutableValue(
@@ -1198,13 +1271,20 @@ export function resolveCodexPath(
                 searchPath,
                 architecture,
                 originalCwd,
+                allow,
               )
             : resolveWindowsDirectFromSearchPath(
                 searchPath,
                 executableName,
                 originalCwd,
+                allow,
               )
-          : resolveFromSearchPath(searchPath, executableName, originalCwd);
+          : resolveFromSearchPath(
+              searchPath,
+              executableName,
+              originalCwd,
+              allow,
+            );
       if (fromSearchPath) return fromSearchPath;
     }
     const configuredPath = absoluteCodexPath(configured, platform, originalCwd);
@@ -1226,7 +1306,7 @@ export function resolveCodexPath(
 
   if (platform !== "win32") {
     return (
-      resolveFromSearchPath(searchPath, "codex", originalCwd) ??
+      resolveFromSearchPath(searchPath, "codex", originalCwd, allow) ??
       resolve(originalCwd, "codex")
     );
   }
@@ -1241,7 +1321,11 @@ export function resolveCodexPath(
       absoluteCodexPath(managedPackageRoot, platform, originalCwd),
       architecture,
     );
-    if (managedBinary && !isWindowsAppsPath(managedBinary))
+    if (
+      managedBinary &&
+      !isWindowsAppsPath(managedBinary) &&
+      allow(managedBinary)
+    )
       return managedBinary;
   }
 
@@ -1249,6 +1333,7 @@ export function resolveCodexPath(
     searchPath,
     architecture,
     originalCwd,
+    allow,
   );
   if (pathBinary) return pathBinary;
 
@@ -1262,6 +1347,7 @@ export function resolveCodexPath(
       localAppData
         ? absoluteCodexPath(localAppData, platform, originalCwd)
         : undefined,
+      allow,
     ) ?? resolve(originalCwd, "codex.exe")
   );
 }
@@ -1296,10 +1382,11 @@ function resolveFromSearchPath(
   searchPath: string | undefined,
   executableName: string,
   originalCwd: string,
+  allow: (path: string) => boolean,
 ): string | undefined {
   for (const directory of searchPath?.split(delimiter) ?? []) {
     const candidate = `${absoluteCodexPath(directory, process.platform, originalCwd)}${sep}${executableName}`;
-    if (isExecutableFile(candidate)) return candidate;
+    if (isExecutableFile(candidate) && allow(candidate)) return candidate;
   }
   return undefined;
 }
@@ -1308,10 +1395,15 @@ function resolveWindowsDirectFromSearchPath(
   searchPath: string | undefined,
   executableName: string,
   originalCwd: string,
+  allow: (path: string) => boolean,
 ): string | undefined {
   for (const directory of searchPath?.split(delimiter) ?? []) {
     const candidate = join(resolve(originalCwd, directory), executableName);
-    if (!isWindowsAppsPath(candidate) && existsSync(candidate))
+    if (
+      !isWindowsAppsPath(candidate) &&
+      existsSync(candidate) &&
+      allow(candidate)
+    )
       return candidate;
   }
   return undefined;
@@ -1321,11 +1413,16 @@ function resolveWindowsCodexFromSearchPath(
   searchPath: string | undefined,
   architecture: NodeJS.Architecture,
   originalCwd: string,
+  allow: (path: string) => boolean,
 ): string | undefined {
   for (const directory of searchPath?.split(delimiter) ?? []) {
     const absoluteDirectory = resolve(originalCwd, directory);
     const directBinary = join(absoluteDirectory, "codex.exe");
-    if (!isWindowsAppsPath(directBinary) && existsSync(directBinary))
+    if (
+      !isWindowsAppsPath(directBinary) &&
+      existsSync(directBinary) &&
+      allow(directBinary)
+    )
       return directBinary;
 
     const packageRoot = join(
@@ -1335,7 +1432,8 @@ function resolveWindowsCodexFromSearchPath(
       "codex",
     );
     const nativeBinary = resolveWindowsPackageBinary(packageRoot, architecture);
-    if (nativeBinary && !isWindowsAppsPath(nativeBinary)) return nativeBinary;
+    if (nativeBinary && !isWindowsAppsPath(nativeBinary) && allow(nativeBinary))
+      return nativeBinary;
   }
   return undefined;
 }
@@ -1346,6 +1444,7 @@ function isWindowsAppsPath(candidate: string): boolean {
 
 function resolveWindowsCachedBinary(
   localAppData: string | undefined,
+  allow: (path: string) => boolean,
 ): string | undefined {
   const root = localAppData?.trim();
   if (!root) return undefined;
@@ -1364,6 +1463,7 @@ function resolveWindowsCachedBinary(
         continue;
       }
       if (
+        !allow(candidate) ||
         !metadata.isFile() ||
         metadata.size === 0 ||
         isWindowsAppsPath(candidate)

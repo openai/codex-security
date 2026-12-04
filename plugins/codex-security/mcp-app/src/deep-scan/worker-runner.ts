@@ -11,6 +11,7 @@ import {
   DeepScanNonRetryableError,
   confirmedOwnershipChange,
 } from "./errors.js";
+import { DeepScanModelInputRecoveryError } from "./model-file-inputs.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
 import {
   writeWorkerUsageReceipt,
@@ -76,6 +77,22 @@ type WorkerAttemptOutcome =
 /** Owns prompt rendering, retries, validation, and persistence for each worker. */
 export class DeepScanWorkerRunner {
   constructor(private readonly options: DeepScanWorkerRunnerOptions) {}
+
+  /** Discovery can stop while a model-input file is being read. */
+  async validateModelFileInputs(): Promise<boolean> {
+    const { executor, signal } = this.options;
+    try {
+      await executor.validateModelFileInputs?.(signal);
+    } catch (error) {
+      if (
+        !signal.aborted ||
+        (error !== signal.reason &&
+          !(error instanceof Error && error.name === "AbortError"))
+      )
+        throw error;
+    }
+    return !signal.aborted;
+  }
 
   async runDiscoveryWorker(
     workerId: string,
@@ -213,12 +230,18 @@ export class DeepScanWorkerRunner {
     for (let attempt = 1; ; attempt += 1) {
       let outcome: WorkerAttemptOutcome["status"] = "failed";
       let draft: ScanDraftInput | undefined;
-      const cancel = async (threadId: string | undefined) => {
+      const cancel = async (
+        threadId: string | undefined,
+        canceledAttempt = attempt,
+      ) => {
         outcome = "canceled";
-        await this.cancelAttempt(worker, attempt, threadId);
+        await this.cancelAttempt(worker, canceledAttempt, threadId);
         return { status: "canceled", validated: Boolean(draft) } as const;
       };
       if (signal.aborted) return await cancel(lastThreadId);
+      // The coordinator checks the initial batch before reserving work.
+      if (attempt > 1 && !(await this.validateModelFileInputs()))
+        return await cancel(lastThreadId, attempt - 1);
       let validationStarted = false;
       let activeThreadId = resumableThreadId;
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
@@ -518,15 +541,17 @@ export class DeepScanWorkerRunner {
     attempt: number,
     threadId: string | undefined,
   ) {
-    const coordinatorShutdown =
-      this.options.signal.reason === "mcp_transport_closed";
+    const reason: unknown = this.options.signal.reason;
     return this.options.store.updateWorker({
       ...worker,
       status: "canceled",
       attempt,
       threadId,
-      ...(coordinatorShutdown
-        ? { error: "coordinator_shutdown: mcp_transport_closed" }
+      ...(reason === "mcp_transport_closed" ||
+      reason instanceof DeepScanModelInputRecoveryError
+        ? {
+            error: `coordinator_shutdown: ${reason instanceof Error ? reason.message : reason}`,
+          }
         : {}),
     });
   }

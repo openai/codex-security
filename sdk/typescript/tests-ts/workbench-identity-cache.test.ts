@@ -249,7 +249,7 @@ with ExitStack() as stack:
     # untrusted drive, so keep the fixture in a private directory under the profile.
     root = Path(stack.enter_context(TemporaryDirectory(
         prefix="workbench-identity-", dir=Path.home() if os.name == "nt" else None,
-    )))
+    ))).resolve()
     stack.enter_context(patch.object(Path, "resolve", resolve_path))
     stack.enter_context(patch.object(Path, "stat", stat_path))
     stack.enter_context(patch.object(Path, "lstat", lstat_path))
@@ -544,6 +544,7 @@ with ExitStack() as stack:
         ):
             add_target(name, stored, live)
             add_scan(name + "-scan", name, generation=generation, status="running")
+            (root / "scans" / (name + "-scan")).mkdir(parents=True)
         missing.add(paths["missing"])
         connection.commit()
         scan = lambda name: connection.execute(
