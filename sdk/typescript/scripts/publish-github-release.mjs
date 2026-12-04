@@ -1,7 +1,11 @@
-import { spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { basename, join } from "node:path";
+import {
+  githubResource,
+  resolveReleaseTag,
+  runCommand,
+} from "../../../.github/actions/revalidate-release-tag/resolve-release-tag.cjs";
 import {
   composeReleaseNotes,
   releaseHistory,
@@ -9,13 +13,6 @@ import {
   verifyGitHubRelease,
 } from "./release-automation.mjs";
 
-function runCommand(program, args, stderr = "inherit", stdout = "pipe") {
-  return spawnSync(program, args, {
-    encoding: "utf8",
-    maxBuffer: Infinity,
-    stdio: ["inherit", stdout, stderr],
-  });
-}
 function output(result) {
   if (result.error) {
     console.error(result.error.message);
@@ -26,33 +23,6 @@ function output(result) {
   }
   return result.stdout;
 }
-function githubReleaseOrMissing(run, endpoint, label) {
-  const result = run("gh", ["api", "--include", endpoint], "ignore");
-  const fail = () => {
-    throw new Error(`Unable to resolve the ${label}.`);
-  };
-  const raw = result.stdout ?? "";
-  const separator = raw.search(/\r?\n\r?\n/u);
-  const status = /^HTTP\/\d+(?:\.\d+)?\s+(\d{3})(?:\s|$)/u.exec(
-    raw.slice(0, separator),
-  );
-  if (separator < 0 || status == null) fail();
-  let response;
-  try {
-    response = JSON.parse(
-      raw.slice(separator + (raw[separator] === "\r" ? 4 : 2)),
-    );
-  } catch {
-    fail();
-  }
-  if (response == null || typeof response !== "object") fail();
-  if (result.status === 0) {
-    if (Number(status[1]) < 200 || Number(status[1]) >= 300) fail();
-    return response;
-  }
-  if (status[1] !== "404") fail();
-}
-
 /** @param {Function} run */
 export function publishGitHubRelease(env, workspace, run = runCommand) {
   const {
@@ -110,39 +80,18 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
     output(result);
   };
   const verifyTag = () => {
-    const fail = () => {
+    const live = resolveReleaseTag(run, base, tag);
+    if (!live || live !== sha) {
       console.error(
         "GitHub release tag must still point to the verified commit.",
       );
       throw { status: 1 };
-    };
-    const ref = run("gh", [
-      "api",
-      `${base}/git/ref/tags/${tag}`,
-      "--jq",
-      "[.object.type, .object.sha] | @tsv",
-    ]);
-    if (ref.status !== 0) fail();
-    const [type, ...objectFields] = ref.stdout.replace(/\n+$/u, "").split("\t");
-    const object = objectFields.join("\t");
-    if (!/^[0-9a-fA-F]{40}$/u.test(object)) fail();
-    let commit = object;
-    if (type === "tag") {
-      const peeled = run("gh", [
-        "api",
-        `${base}/git/tags/${object}`,
-        "--jq",
-        'if .object.type == "commit" then .object.sha else empty end',
-      ]);
-      if (peeled.status !== 0) fail();
-      commit = peeled.stdout.replace(/\n+$/u, "");
-    } else if (type !== "commit") fail();
-    if (!/^[0-9a-fA-F]{40}$/u.test(commit) || commit !== sha) fail();
+    }
   };
-  const existing = githubReleaseOrMissing(
+  const { resource: existing } = githubResource(
     run,
     `${base}/releases/tags/${tag}`,
-    "existing GitHub Release",
+    "Unable to resolve the existing GitHub Release.",
   );
   if (existing !== undefined) {
     const assetName = basename(archive);
@@ -205,10 +154,10 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
   const notesFile = join(workspace, "published-notes.md");
   writeFileSync(notesFile, notes);
   if (existing !== undefined) {
-    const latest = githubReleaseOrMissing(
+    const { resource: latest } = githubResource(
       run,
       `${base}/releases/latest`,
-      "current Latest GitHub Release",
+      "Unable to resolve the current Latest GitHub Release.",
     );
     if (
       latest !== undefined &&
