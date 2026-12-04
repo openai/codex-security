@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -79,6 +79,31 @@ test('offline release preparation aligns manifests without changing locked Actio
   await validateRelease(actionRoot, version, cliIntegrity);
   await assert.rejects(updateReleaseManifests(actionRoot, '0.3.1'), /version of its CLI source/);
   assert.equal((await readJson(join(actionRoot, 'package.json'))).version, version);
+});
+
+test('a Windows npm.cmd installation uses its adjacent Node for the global npm CLI', { skip: process.platform !== 'win32' }, async t => {
+  const { actionRoot, sourceCommit } = await fixture(t);
+  const installation = join(actionRoot, '../npm installation');
+  const node = join(installation, 'node.exe');
+  const globalPrefix = join(actionRoot, '../npm global');
+  for (const directory of [installation, globalPrefix]) {
+    await mkdir(join(directory, 'node_modules/npm/bin'), { recursive: true });
+  }
+  await copyFile(process.execPath, node);
+  await writeFile(join(installation, 'npm.cmd'), '@exit /b 1\r\n');
+  await writeFile(join(installation, 'node_modules/npm/bin/npm-cli.js'), `
+    require('node:assert/strict').equal(process.execPath, ${JSON.stringify(node)});
+    console.log(${JSON.stringify(globalPrefix)});
+  `);
+  await writeFile(join(globalPrefix, 'node_modules/npm/bin/npm-cli.js'), `
+    require('node:assert/strict').equal(process.argv[2], 'install');
+    require('node:fs').writeFileSync('npm-node.txt', process.execPath);
+  `);
+  execFileSync(process.execPath, [
+    fileURLToPath(new URL('../scripts/release.mjs', import.meta.url)),
+    'prepare', version, sourceCommit, cliIntegrity, actionRoot,
+  ], { env: { PATH: installation, SystemRoot: process.env.SystemRoot }, stdio: 'pipe' });
+  assert.equal(await readFile(join(actionRoot, 'runtime/npm-node.txt'), 'utf8'), node);
 });
 
 test('publisher stages the tested runtime lock byte-for-byte without npm on PATH', async t => {

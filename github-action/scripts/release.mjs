@@ -71,11 +71,13 @@ export async function validateReleaseSource(actionRoot, sourceCommit) {
   }
 }
 
-async function windowsNpmCli() {
+async function windowsNpm() {
   const isFile = path => statSync(path, { throwIfNoEntry: false })?.isFile();
   const cliAt = directory => resolve(directory, 'node_modules/npm/bin/npm-cli.js');
   const configured = process.env.npm_execpath && resolve(process.env.npm_execpath);
-  if (configured && basename(configured).toLowerCase() === 'npm-cli.js' && isFile(configured)) return configured;
+  if (configured && basename(configured).toLowerCase() === 'npm-cli.js' && isFile(configured)) {
+    return { command: process.execPath, args: [configured] };
+  }
 
   // A standalone node.exe can use npm from a different installation on PATH.
   const directory = (process.env.PATH ?? '').split(delimiter)
@@ -90,10 +92,14 @@ async function windowsNpmCli() {
     cli = resolve((await resolveNpm()).args[0]);
   }
 
+  // npm.cmd uses its own Node installation when one is present.
+  const adjacentNode = directory && resolve(directory, 'node.exe');
+  const command = adjacentNode && isFile(adjacentNode) ? adjacentNode : process.execPath;
+
   // Match npm.cmd's global prefix lookup without loading the checkout's configuration.
-  const prefix = execFileSync(process.execPath, [cli, 'prefix', '--global'], { cwd: dirname(process.execPath), encoding: 'utf8' }).trimEnd();
+  const prefix = execFileSync(command, [cli, 'prefix', '--global'], { cwd: dirname(command), encoding: 'utf8' }).trimEnd();
   const globalCli = cliAt(prefix);
-  return isFile(globalCli) ? globalCli : cli;
+  return { command, args: [isFile(globalCli) ? globalCli : cli] };
 }
 
 export async function prepareRelease(actionRoot, version, sourceCommit, cliIntegrity) {
@@ -106,7 +112,8 @@ export async function prepareRelease(actionRoot, version, sourceCommit, cliInteg
   } catch (error) {
     // Keep native shims on PATH. Run the JS entry point directly on .cmd-only installs.
     if (process.platform !== 'win32' || error.code !== 'ENOENT') throw error;
-    execFileSync(process.execPath, [await windowsNpmCli(), ...args], options);
+    const npm = await windowsNpm();
+    execFileSync(npm.command, [...npm.args, ...args], options);
   }
   await validateRelease(actionRoot, version, cliIntegrity);
 }
