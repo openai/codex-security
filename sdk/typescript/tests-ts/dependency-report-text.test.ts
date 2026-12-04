@@ -1,0 +1,50 @@
+import { expect, test } from "bun:test";
+import {
+  renderPreparedDependencyReportMarkdown,
+  summarizeDependencyReport,
+} from "../src/exploitability/report/text.js";
+import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+import {
+  variantReport,
+  repositoryReport,
+  report,
+  unresolved,
+} from "./support/dependency-report-fixtures.js";
+
+test("Markdown attaches the missing check and scoped exclusion to their respective uses", () => {
+  const report = prepareDependencyReport(repositoryReport(variantReport()));
+  const output = renderPreparedDependencyReportMarkdown(report);
+  const [overview, ...parts] = output.split(/^## /mu);
+  expect(overview).toContain("linux/amd64");
+  expect(overview).toContain("linux/arm64");
+  const stable = parts.find((part) => part.includes("linux/amd64"))!;
+  const canary = parts.find((part) => part.includes("linux/arm64"))!;
+  expect(stable).toContain("src/handler-1.ts:2");
+  expect(stable).toContain("Read the admitted worker setting");
+  expect(stable).toContain("before credential validation");
+  expect(stable).not.toContain("verified vendor backport");
+  expect(canary).toContain("verified vendor backport");
+  expect(canary).not.toContain("admitted worker setting");
+  expect(
+    parts.filter((p) => p.includes("Shared document helper")),
+  ).toHaveLength(1);
+  expect(output).toContain("enabled implementation has not been linked");
+});
+
+test("a grouped handoff counts once and keeps both candidate locations in JSON", () => {
+  const locations = [
+    { path: "src/upload.ts", line: 3 },
+    { path: "src/import.ts", line: 7 },
+  ];
+  const output = repositoryReport(report([], [unresolved(1, { locations })]));
+  const json = JSON.parse(JSON.stringify(output));
+  expect(
+    json.vulnerabilities[0].analyses[0].coverage.dispositions[0].locations,
+  ).toEqual(locations);
+  const model = prepareDependencyReport(output);
+  for (const render of [
+    renderPreparedDependencyReportMarkdown,
+    summarizeDependencyReport,
+  ])
+    expect(render(model)).toContain("1 unresolved coverage item");
+});

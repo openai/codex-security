@@ -143,7 +143,7 @@ export async function buildBundledPlugin({
       },
     );
     if (preservePrevious && process.platform === "win32") {
-      // A loaded addon can still prevent unlinking. Use the publication backoff
+      // A reader can still prevent unlinking. Use the publication backoff
       // for the whole old tree because recursive rm retries vary by runtime.
       try {
         await retryWindowsRename(() =>

@@ -12,7 +12,7 @@ from fractions import Fraction
 from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -104,7 +104,7 @@ def preserve_sealed_completion(
 ) -> dict[str, Any]:
     """Copy the original timestamps and producer version from a sealed manifest into binding, then return it."""
     manifest_scan = manifest.get("scan") if manifest is not None else None
-    if isinstance(manifest_scan, dict) and manifest_scan.get("sealedAt") is not None:
+    if isinstance(manifest_scan, dict) and manifest_is_sealed(manifest_scan):
         # Keep the original producer; finalization still validates schema, seal and owner.
         binding["startedAt"] = manifest_scan.get("startedAt")
         binding["completedAt"] = manifest_scan.get("completedAt")
@@ -245,9 +245,13 @@ def cli_scan_resume(
 
 
 def coverage_summary_for_history(
-    wb: Any, scan: sqlite3.Row, canonical_scan_directory: Callable[[Path], Path]
+    wb: Any,
+    scan: sqlite3.Row,
+    canonical_scan_directory: Callable[[Path], Path],
+    *,
+    include_deferred: bool = False,
 ) -> dict[str, Any]:
-    """Return the coverage mode and path filters for history after verifying the sealed scan data."""
+    """Return verified coverage scope and, on request, saved deferred review."""
     scan_dir = canonical_scan_directory(Path(scan["scan_dir"]))
     coverage_ref = "coverage.json"
     try:
@@ -269,35 +273,32 @@ def coverage_summary_for_history(
             ):
                 raise ContractError("The sealed scan manifest changed after completion.")
             sealed_scan = manifest["scan"]
-            if sealed_scan["id"] != scan["id"] or not sealed_scan.get("sealedAt"):
+            if sealed_scan["id"] != scan["id"] or not manifest_is_sealed(sealed_scan):
                 raise ContractError("The sealed coverage does not belong to this scan.")
             if "coverageRef" not in sealed_scan:
                 coverage = review_state(sealed_scan)
-                return {
-                    key: coverage[key]
-                    for key in ("mode", "includePaths", "excludePaths", "explicitExclusions")
-                }
-            if sealed_scan["coverageRef"] != coverage_ref:
-                raise ContractError("The sealed coverage does not belong to this scan.")
-            coverage, coverage_bytes = _read_scan_local_json_bytes(
-                scan_dir, coverage_ref, coverage_ref
-            )
-            expected = next(
-                (
-                    artifact["sha256"]
-                    for artifact in sealed_scan["artifacts"]
-                    if artifact["path"] == coverage_ref
-                ),
-                None,
-            )
-            if (
-                hashlib.sha256(coverage_bytes).hexdigest() != expected
-                or coverage.get("scanId") != scan["id"]
-            ):
-                raise ContractError("The sealed coverage changed after completion.")
+            else:
+                if sealed_scan["coverageRef"] != coverage_ref:
+                    raise ContractError("The sealed coverage does not belong to this scan.")
+                coverage, coverage_bytes = _read_scan_local_json_bytes(
+                    scan_dir, coverage_ref, coverage_ref
+                )
+                expected = next(
+                    (
+                        artifact["sha256"]
+                        for artifact in sealed_scan["artifacts"]
+                        if artifact["path"] == coverage_ref
+                    ),
+                    None,
+                )
+                if (
+                    hashlib.sha256(coverage_bytes).hexdigest() != expected
+                    or coverage.get("scanId") != scan["id"]
+                ):
+                    raise ContractError("The sealed coverage changed after completion.")
     except ContractError as exc:
         raise SystemExit(str(exc)) from exc
-    return {
+    summary = {
         key: coverage[key]
         for key in (
             "mode",
@@ -306,6 +307,35 @@ def coverage_summary_for_history(
             "explicitExclusions",
         )
     }
+    if include_deferred:
+        saved_scan = manifest["scan"]
+        state = None
+        if "coverageRef" in saved_scan:
+            state = coverage
+        elif scan["seal_manifest_digest"] is not None:
+            # A preserved checkpoint is a finalization input, even if its digest is sealed.
+            state = saved_scan.get("reviewState")
+            try:
+                finalized = json.loads(scan["finalized_review_json"] or "null")
+            except (ValueError, RecursionError):
+                finalized = None
+            if (
+                isinstance(finalized, dict)
+                and finalized.get("manifestDigest") == scan["seal_manifest_digest"]
+            ):
+                state = finalized
+        deferred = state.get("deferred") if isinstance(state, dict) else None
+        if isinstance(deferred, list) and all(
+            isinstance(row, dict)
+            and isinstance(row.get("reason"), str)
+            and isinstance(row.get("paths", []), list)
+            and all(isinstance(path, str) for path in row.get("paths", []))
+            for row in deferred
+        ):
+            summary["deferredReview"] = [
+                {"reason": row["reason"], "paths": row.get("paths", [])} for row in deferred
+            ]
+    return summary
 
 
 def _windows_path_key(value: str) -> str:
@@ -746,10 +776,15 @@ def _saved_finding_links(connection: sqlite3.Connection, scan_ids: set[str]) -> 
     ]
 
 
-def _finding_aliases(links: Iterable[tuple[str, str]]) -> dict[str, str]:
-    parents: dict[str, str] = {}
+_FindingKey = TypeVar("_FindingKey")
 
-    def root(value: str) -> str:
+
+def _finding_aliases(
+    links: Iterable[tuple[_FindingKey, _FindingKey]],
+) -> dict[_FindingKey, _FindingKey]:
+    parents: dict[_FindingKey, _FindingKey] = {}
+
+    def root(value: _FindingKey) -> _FindingKey:
         parents.setdefault(value, value)
         while parents[value] != value:
             parents[value] = parents[parents[value]]
@@ -758,7 +793,9 @@ def _finding_aliases(links: Iterable[tuple[str, str]]) -> dict[str, str]:
 
     for before_id, after_id in links:
         parents[root(after_id)] = root(before_id)
-    return {finding_id: root(finding_id) for finding_id in parents}
+    for finding in parents:
+        parents[finding] = root(finding)
+    return parents
 
 
 def _known_finding_groups(links: list[sqlite3.Row], scan_ids: set[str]) -> list[list[str]]:
