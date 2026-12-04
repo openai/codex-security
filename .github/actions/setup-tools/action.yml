@@ -10,7 +10,7 @@ inputs:
   architecture:
     description: Node.js architecture; empty selects the runner architecture.
   compile:
-    description: Install the plugin dependencies and compile the native and CI tools.
+    description: Install the plugin dependencies and compile the CI tools.
 runs:
   using: composite
   steps:
