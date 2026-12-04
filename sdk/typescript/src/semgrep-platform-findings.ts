@@ -33,6 +33,10 @@ import {
 
 import {
   hostedNumberToken,
+  wireJson,
+  hostedResponseRecord as responseRecord,
+  parseHostedScannerJson,
+  stringifyHostedEvidence,
   hostedNativeRepositoryUrl,
   hostedRepositoryUrl,
 } from "./hosted-scanner-http.js";
@@ -134,14 +138,6 @@ export interface SemgrepPlatformSelection extends SemgrepPlatformScope {
   findings: string[];
 }
 
-// Raw JSON numbers are represented as JavaScript objects during lossless parsing.
-export function responseRecord(value: unknown, label: string) {
-  return record(
-    hostedNumberToken(value) === undefined ? value : undefined,
-    label,
-  );
-}
-
 // These v1 Findings API response fields belong only to AI detections or Supply Chain.
 const nonSastFields = [
   "ai_impact",
@@ -167,34 +163,18 @@ function identifiesNonSastProduct(value: unknown): boolean {
   );
 }
 
-// Node 22 supports JSON source text and raw values. The SDK targets the ES2022 type library.
-const wireJson = JSON as JSON & {
-  rawJSON(source: string): { rawJSON: string };
-  isRawJSON(value: unknown): value is { rawJSON: string };
-};
-
 function sourceLine(value: unknown, coerceStrings: boolean): number | null {
   if (value == null) return null;
-  const token = hostedNumberToken(value);
   // A long fraction can round to an integer if it is converted before checking its decimal value.
-  if (token !== undefined)
-    return position(
-      Number(semgrepPlatformIdOrUndefined(wireJson.rawJSON(token))),
-      "Semgrep source line",
-    );
-  return position(
-    coerceStrings ? Number(semgrepPlatformId(value)) : value,
-    "Semgrep source line",
-  );
+  if (wireJson.isRawJSON(value))
+    value = Number(semgrepPlatformIdOrUndefined(value));
+  else if (coerceStrings) value = Number(semgrepPlatformId(value));
+  return position(value, "Semgrep source line");
 }
 
 export function parseSemgrepResponse(json: string): Record<string, unknown> {
   return responseRecord(
-    JSON.parse(
-      json.replace(/^\uFEFF/u, ""),
-      (_key: string, value: unknown, context?: { source?: string }) =>
-        typeof value === "number" ? wireJson.rawJSON(context!.source!) : value,
-    ),
+    parseHostedScannerJson(json.replace(/^\uFEFF/u, "")),
     "Semgrep API response",
   );
 }
@@ -698,7 +678,7 @@ export function selectSemgrepPlatformFindings(
   return {
     format: semgrepSelectionFormat,
     ...scope,
-    findings: rows.map((row) => stringifySemgrepFinding(row)),
+    findings: rows.map(stringifyHostedEvidence),
   };
 }
 
@@ -1086,7 +1066,7 @@ export function semgrepPlatformFindingBinding(
     const original = parseSemgrepResponse(JSON.stringify(other));
     if (
       semgrepPlatformIdOrUndefined(original["id"]) !== undefined &&
-      stringifySemgrepFinding(original) !== stringifySemgrepFinding(row)
+      stringifyHostedEvidence(original) !== stringifyHostedEvidence(row)
     )
       throw new Error("The retained Semgrep finding representations disagree.");
   }
@@ -1284,28 +1264,6 @@ function reportScope(
   };
 }
 
-export function stringifySemgrepFinding(
-  finding: Record<string, unknown>,
-): string {
-  const repo = finding["repository"];
-  const nativeIds = [finding["id"], isRecord(repo) ? repo["id"] : undefined];
-  return JSON.stringify(finding, (_key, value: unknown) => {
-    if (wireJson.isRawJSON(value)) {
-      const id = nativeIds.includes(value)
-        ? semgrepPlatformIdOrUndefined(value)
-        : undefined;
-      return wireJson.rawJSON(id ?? canonicalNumber(value.rawJSON));
-    }
-    if (isRecord(value))
-      return Object.fromEntries(
-        Object.keys(value)
-          .sort()
-          .map((key) => [key, value[key]]),
-      );
-    return value;
-  });
-}
-
 function platformSourceData(
   finding: Record<string, unknown>,
   scope: ResolvedScope,
@@ -1341,7 +1299,7 @@ function platformSourceData(
         name: namedOnly,
       }),
     }),
-    semgrepPlatformFindingJson: stringifySemgrepFinding(finding),
+    semgrepPlatformFindingJson: stringifyHostedEvidence(finding),
   };
 }
 

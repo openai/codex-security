@@ -2,21 +2,16 @@ import { hash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
-import {
-  normalizeEndorFindings,
-  requiresStructuredEndorReport,
-} from "./endor-findings.js";
+import { normalizeEndorObjects } from "./endor-findings.js";
 import type { ExternalFinding } from "./external-findings.js";
 import type { ImportSource } from "./external-import-models.js";
 import { canonicalJson, isRecord } from "./record.js";
 import { normalizeWizJson } from "./wiz-findings.js";
 
 const structuredFormat = "security.findings.v1";
-const privateFormat = z.enum([
-  structuredFormat,
-  "endor.findings_json.v1",
-  "wiz.vulnerability_json.v1",
-]);
+const endorFormat = "endor.findings_json.v1";
+const wizFormat = "wiz.vulnerability_json.v1";
+const privateFormat = z.enum([structuredFormat, endorFormat, wizFormat]);
 export type PrivateImportFormat = z.infer<typeof privateFormat>;
 const jobVersion = z.union([z.literal(2), z.literal(3)]);
 export type PrivateJobVersion = z.infer<typeof jobVersion>;
@@ -149,34 +144,24 @@ export function selectPrivateReport(
   context: PrivateImportContext,
   approvedFormat?: PrivateImportFormat,
 ): ReturnType<typeof privateReport> {
-  const nativeFormat =
-    provider === "endor"
-      ? "endor.findings_json.v1"
-      : provider === "wiz"
-        ? "wiz.vulnerability_json.v1"
-        : undefined;
-  let format =
-    approvedFormat ??
-    (context.formats.includes(structuredFormat)
-      ? structuredFormat
-      : nativeFormat);
+  const endor = provider === "endor";
+  const nativeFormat = endor
+    ? endorFormat
+    : provider === "wiz"
+      ? wizFormat
+      : undefined;
+  const formats = approvedFormat ? [approvedFormat] : context.formats;
+  const canUseNative = nativeFormat && formats.includes(nativeFormat);
   let sizeError: PrivateReportSizeError | undefined;
-  if (!nativeFormat || !format || format === structuredFormat) {
+  if (!nativeFormat || formats.includes(structuredFormat)) {
     try {
       return privateReport(findings, context.limits);
     } catch (error) {
-      if (
-        !(error instanceof PrivateReportSizeError) ||
-        approvedFormat ||
-        !nativeFormat ||
-        !context.formats.includes(nativeFormat)
-      )
+      if (!(error instanceof PrivateReportSizeError) || !canUseNative)
         throw error;
       sizeError = error;
-      format = nativeFormat;
     }
-  }
-  if (!approvedFormat && !context.formats.includes(format))
+  } else if (!approvedFormat && !canUseNative)
     throw new CodexSecurityError(
       "Private findings import is unavailable for this report format.",
     );
@@ -184,11 +169,10 @@ export function selectPrivateReport(
   // The native endpoint derives its own evidence. Verify that it will receive
   // the selected occurrences with exactly the fields the user reviewed.
   const rows = findings.map(({ evidence }) => evidence.source_data);
-  const endor = provider === "endor";
   const payload = endor ? { list: { objects: rows } } : rows;
   let totalRowBytes = 0;
   if (
-    format === nativeFormat &&
+    canUseNative &&
     findings.length > 0 &&
     findings.length <= 10_000 &&
     rows.every((row, i) => {
@@ -206,11 +190,10 @@ export function selectPrivateReport(
     })
   ) {
     const projected = endor
-      ? normalizeEndorFindings(payload)
+      ? normalizeEndorObjects(rows, "native-upload")
       : normalizeWizJson(payload, "cloud");
     if (
       !projected.excluded.length &&
-      !requiresStructuredEndorReport(projected) &&
       projected.findings.length === findings.length &&
       projected.findings.every(
         (row, i) =>
@@ -220,7 +203,7 @@ export function selectPrivateReport(
     ) {
       const bytes = canonicalJson(payload);
       if (Buffer.byteLength(bytes) <= context.limits.max_direct_file_bytes)
-        return { format, bytes, digest: hash("sha256", bytes) };
+        return { format: nativeFormat, bytes, digest: hash("sha256", bytes) };
     }
   }
   if (sizeError) throw sizeError;

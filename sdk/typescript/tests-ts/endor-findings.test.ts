@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import {
   normalizeEndorFindings,
   normalizeEndorSarif,
-  requiresStructuredEndorReport,
+  normalizeEndorObjects,
 } from "../src/endor-findings.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 
@@ -83,8 +83,8 @@ test.each([
     expect(current.findings[0]!.evidence.packages!.map((p) => p.name)).toEqual(
       oversizedPackage ? [] : spec.dependency_file_paths.map(() => name),
     );
-    expect(requiresStructuredEndorReport(current)).toBe(
-      oversizedPackage || oversizedAliases,
+    expect(normalizeEndorObjects([input], "native-upload").findings).toEqual(
+      oversizedPackage || oversizedAliases ? [] : current.findings,
     );
   },
 );
