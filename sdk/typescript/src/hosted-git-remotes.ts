@@ -8,7 +8,24 @@ import {
   isLocalGitRemote,
   isWindowsGitDrive,
 } from "./hosted-git-repository.js";
-import { abortable, gitOutput, trustedGitCommand } from "./targets.js";
+import {
+  abortable,
+  gitFatalMessage,
+  gitOutput,
+  trustedGitCommand,
+} from "./targets.js";
+
+const curlScheme = /^(?:https?|ftps?)$/u;
+
+function utf8(raw: string): string | undefined {
+  const bytes = Buffer.from(raw, "latin1");
+  return isUtf8(bytes) ? bytes.toString("utf8") : undefined;
+}
+
+function missingGitValue(error: unknown): string {
+  if (error instanceof Error && "code" in error && error.code === 1) return "";
+  throw error;
+}
 
 async function recognizedCurlHelper(
   name: string,
@@ -17,7 +34,7 @@ async function recognizedCurlHelper(
   readGit: (args: readonly string[]) => Promise<string | undefined>,
 ): Promise<boolean> {
   const lower = name.toLowerCase();
-  if (!/^(?:https?|ftps?)$/u.test(lower)) return false;
+  if (!curlScheme.test(lower)) return false;
   if (name === lower) return true;
 
   const environment = await trustedEnvironment();
@@ -97,17 +114,13 @@ export async function readGitRemoteNames(
     return await readGit(["remote"]);
   } catch (error) {
     signal?.throwIfAborted();
+    const message = gitFatalMessage(error).trimEnd();
     if (
-      error instanceof Error &&
-      "code" in error &&
-      error.code === 128 &&
-      "stderr" in error &&
-      typeof error.stderr === "string" &&
-      (error.stderr.trimEnd() ===
+      message ===
         "fatal: not a git repository (or any of the parent directories): .git" ||
-        /^fatal: not a git repository \(or any parent up to mount point [^\r\n]+\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.$/u.test(
-          error.stderr.trimEnd(),
-        ))
+      /^fatal: not a git repository \(or any parent up to mount point [^\r\n]+\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.$/u.test(
+        message,
+      )
     )
       return;
     throw error;
@@ -158,10 +171,7 @@ export async function readHostedGitRemotes(
       }
     }, signal);
   };
-  const utf8 = (raw: string) => {
-    const bytes = Buffer.from(raw, "latin1");
-    return isUtf8(bytes) ? bytes.toString("utf8") : undefined;
-  };
+
   const remoteNames = await readGitRemoteNames(readGit, signal);
   if (remoteNames === undefined) return;
   const config = await readGit([
@@ -169,17 +179,11 @@ export async function readHostedGitRemotes(
     "--null",
     "--get-regexp",
     "^(remote\\..*\\.(url|vcs)|branch\\..*\\.remote)$",
-  ]).catch((error: unknown) => {
-    if (error instanceof Error && "code" in error && error.code === 1)
-      return "";
-    throw error;
-  });
+  ]).catch(missingGitValue);
   const settings = new Map<string, string>();
   for (const entry of config.split("\0")) {
     const end = entry.indexOf("\n");
-    if (end < 0) continue;
-    const key = entry.slice(0, end);
-    settings.set(key, entry.slice(end + 1));
+    if (end >= 0) settings.set(entry.slice(0, end), entry.slice(end + 1));
   }
   const listed = new Set(remoteNames.split("\n").filter(Boolean));
   const unlistedDefaults = new Set<string>();
@@ -189,53 +193,11 @@ export async function readHostedGitRemotes(
         "refs/heads/" + key.slice("branch.".length, -".remote".length),
       );
   }
-  const remotes: string[] = [];
-  let hasUnverifiedRemote = false;
-  async function* candidates() {
-    const fallbackNames: string[] = [];
-    for (const name of listed) {
-      // A nonempty last URL makes named resolution safe even on Git versions where an empty value resets earlier URLs.
-      if (settings.get(`remote.${name}.url`)) yield name;
-      else fallbackNames.push(name);
-    }
-    const branch = unlistedDefaults.size
-      ? await readGit(["symbolic-ref", "--quiet", "HEAD"]).catch(
-          (error: unknown) => {
-            if (error instanceof Error && "code" in error && error.code === 1)
-              return "";
-            throw error;
-          },
-        )
-      : "";
-    const additionalDefault = unlistedDefaults.has(branch);
-    if (remotes.length && !fallbackNames.length && !additionalDefault) return;
 
-    // An implicit fetch can open legacy descriptors. Inspect directory metadata only.
-    const common = utf8(
-      await readGit([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-      ]),
-    );
-    if (!(await abortable(() => emptyLegacyRemotes(common), signal))) {
-      if (!remotes.length)
-        throw new Error(
-          "Configure a named Git fetch URL (for example, git remote add scanner-origin <verified-url>) to import into this checkout with legacy or unreadable Git remote metadata.",
-        );
-      return;
-    }
-    yield* fallbackNames;
-    if (additionalDefault || (!remotes.length && !hasUnverifiedRemote))
-      yield "";
-  }
-  for await (const rawName of candidates()) {
+  // Local paths contribute nothing. An unverifiable remote contributes an empty list.
+  async function inspectRemote(rawName: string): Promise<string[] | undefined> {
     const name = utf8(rawName);
-    if (name === undefined) {
-      hasUnverifiedRemote = true;
-      continue;
-    }
-    const configuredHelper = settings.get(`remote.${rawName}.vcs`);
+    if (name === undefined) return [];
     const missingUrl = name
       ? `fatal: remote ${name} has no configured URL`
       : "fatal: No remote configured to list refs from.";
@@ -246,41 +208,21 @@ export async function readHostedGitRemotes(
       "--get-url",
       ...(name ? ["--", name] : []),
     ]).catch((error: unknown) => {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        error.code === 128 &&
-        "stderr" in error &&
-        typeof error.stderr === "string" &&
-        error.stderr.split(/\r?\n/u).includes(missingUrl)
-      )
-        return undefined;
+      if (gitFatalMessage(error).split(/\r?\n/u).includes(missingUrl)) return;
       throw error;
     });
-    if (rawUrl === undefined) {
-      if (name) hasUnverifiedRemote = true;
-      continue;
-    }
+    if (rawUrl === undefined) return name ? [] : undefined;
     // Explicit helper:: takes precedence over remote.<name>.vcs.
     const explicit = /^([a-z0-9][a-z0-9+.-]*)::/iu.exec(rawUrl);
-    const helper = explicit?.[1] ?? configuredHelper;
+    const helper = explicit?.[1] ?? settings.get(`remote.${rawName}.vcs`);
     const address = explicit ? rawUrl.slice(explicit[0].length) : rawUrl;
-    if (helper === undefined && isLocalGitRemote(address)) continue;
+    if (helper === undefined && isLocalGitRemote(address)) return;
     const url = utf8(address);
-    if (url === undefined) {
-      hasUnverifiedRemote = true;
-      continue;
-    }
+    if (url === undefined) return [];
     const transport = /^([a-z0-9][a-z0-9+.-]*):\/\//iu.exec(url)?.[1] ?? "";
-    const curlHelper = /^(?:https?|ftps?)$/u;
-    const curl = curlHelper.test(transport.toLowerCase());
-    // Git uses the scheme spelling in the implicit git-remote-<scheme> executable name.
-    const effectiveHelper = helper ?? transport;
+    const curl = curlScheme.test(transport.toLowerCase());
     // libcurl rejects raw ASCII control characters and spaces that URL() may discard.
-    if (curl && /[\x00-\x20\x7f]/u.test(url)) {
-      hasUnverifiedRemote = true;
-      continue;
-    }
+    if (curl && /[\x00-\x20\x7f]/u.test(url)) return [];
     // A mixed-case scheme may invoke a custom Git helper. The native Trivy
     // report can still match the checkout by its exact transport spelling.
     if (
@@ -288,13 +230,12 @@ export async function readHostedGitRemotes(
       helper === undefined &&
       transport !== transport.toLowerCase() &&
       literalTrivySources?.has(url)
-    ) {
-      remotes.push(url);
-      continue;
-    }
+    )
+      return [url];
+    // Git uses the scheme spelling in the implicit git-remote-<scheme> executable name.
     const recognized = curl
       ? await recognizedCurlHelper(
-          effectiveHelper,
+          helper ?? transport,
           repository,
           async () =>
             (
@@ -311,36 +252,58 @@ export async function readHostedGitRemotes(
       : helper === undefined &&
         (!url.includes("://") ||
           /^(?:ssh|git\+ssh|ssh\+git|git)$/u.test(transport));
-    if (!recognized) {
-      hasUnverifiedRemote = true;
-      continue;
-    }
+    if (!recognized) return [];
     if (isWindowsGitDrive(url) && !url.startsWith("-")) {
       // Git's Windows path validity rules decide between a drive and an SSH host.
       // Diagnostic mode opens no repository. gitOutput disables all transports before SSH setup.
       try {
         await readGit(["fetch-pack", "--diag-url", url]);
-        continue;
+        return;
       } catch (error) {
-        if (!(
-          error instanceof Error &&
-          "code" in error &&
-          error.code === 128 &&
-          "stderr" in error &&
-          typeof error.stderr === "string" &&
-          error.stderr
-            .split(/\r?\n/u)
-            .filter((line) => line.startsWith("fatal: "))
-            .join("\n") === "fatal: transport 'ssh' not allowed"
-        ))
-          throw error;
+        const reason = gitFatalMessage(error)
+          .split(/\r?\n/u)
+          .filter((line) => line.startsWith("fatal: "))
+          .join("\n");
+        if (reason !== "fatal: transport 'ssh' not allowed") throw error;
       }
     }
-    remotes.push(
+    return [
       literalTrivySources && helper !== undefined && curl
         ? transport.toLowerCase() + url.slice(transport.length)
         : url,
-    );
+    ];
   }
-  return hasUnverifiedRemote || remotes.length ? remotes : undefined;
+
+  let remotes: string[] | undefined;
+  const collectRemote = async (name: string) => {
+    const urls = await inspectRemote(name);
+    if (urls !== undefined) (remotes ??= []).push(...urls);
+  };
+  const fallbackNames: string[] = [];
+  for (const name of listed) {
+    // A nonempty last URL makes named resolution safe even on Git versions where an empty value resets earlier URLs.
+    if (settings.get(`remote.${name}.url`)) await collectRemote(name);
+    else fallbackNames.push(name);
+  }
+  const branch = unlistedDefaults.size
+    ? await readGit(["symbolic-ref", "--quiet", "HEAD"]).catch(missingGitValue)
+    : "";
+  const additionalDefault = unlistedDefaults.has(branch);
+  if (remotes?.length && !fallbackNames.length && !additionalDefault)
+    return remotes;
+
+  // An implicit fetch can open legacy descriptors. Inspect directory metadata only.
+  const common = utf8(
+    await readGit(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+  );
+  if (!(await abortable(() => emptyLegacyRemotes(common), signal))) {
+    if (!remotes?.length)
+      throw new Error(
+        "Configure a named Git fetch URL (for example, git remote add scanner-origin <verified-url>) to import into this checkout with legacy or unreadable Git remote metadata.",
+      );
+    return remotes;
+  }
+  for (const name of fallbackNames) await collectRemote(name);
+  if (additionalDefault || remotes === undefined) await collectRemote("");
+  return remotes;
 }

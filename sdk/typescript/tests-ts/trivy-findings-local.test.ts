@@ -1,15 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { prepareNormalizedExternalPublication } from "../src/external-findings-publish.js";
 import {
-  listLocalExternalFindings,
   normalizeTrivyFindings,
-  prepareLocalExternalImport,
   prepareNormalizedLocalImport,
 } from "../src/index.js";
 import type { ExternalFindings } from "../src/external-findings.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 import { git } from "./git-fixture.js";
 import {
   trivyReport,
@@ -31,37 +29,26 @@ function repositoryClaims(artifactName: string, repoUrl: string) {
 }
 
 async function trivyCheckout(remote?: string, githubSource?: string) {
-  const fixture = await localFindingsFixture({ remote });
-  const options = {
-    provider: "trivy" as const,
-    repository: fixture.repository,
-    sourceKey: "example/project/main",
-  };
-  const deps = {
-    environment: fixture.environment,
-    sourceRepositories: githubSource
-      ? [{ url: githubSource, platform: "github" as const }]
-      : [],
-  };
-  const file = join(fixture.root, "trivy.json");
+  const fixture = await localReportFixture(
+    "trivy.json",
+    { provider: "trivy", sourceKey: "example/project/main" },
+    { remote },
+  );
+  const sourceRepositories = githubSource
+    ? [{ url: githubSource, platform: "github" as const }]
+    : [];
   const prepare = (input: ExternalFindings, repository = fixture.repository) =>
-    prepareNormalizedLocalImport(input, { ...options, repository }, deps);
+    fixture.prepareNormalized(input, { repository, sourceRepositories });
   return {
-    [Symbol.asyncDispose]: fixture.dispose,
-    repository: fixture.repository,
+    ...fixture,
     prepare,
     async fromFile(report: unknown) {
-      await writeFile(file, JSON.stringify(report));
-      return prepareLocalExternalImport(
-        file,
-        { ...options, trivyScanRoot: "." },
-        deps,
-      );
+      await fixture.writeJson(report);
+      return fixture.prepare({ trivyScanRoot: ".", sourceRepositories });
     },
     async fromNormalized(report: unknown) {
       return prepare(normalizeTrivyFindings(report, "local", "."));
     },
-    list: () => listLocalExternalFindings(options, deps),
   };
 }
 
@@ -285,7 +272,7 @@ test("selected and stored Trivy findings retain their artifact-only checkout bin
   const prepared = await source.prepare(input);
   const reloaded = JSON.parse(JSON.stringify(prepared.preview));
   await prepared.import();
-  const stored = await source.list();
+  const stored = await source.read();
   expect(stored).toHaveLength(2);
   const record = stored[0]!;
   expect(record.evidence.source_data).toMatchObject({
@@ -313,7 +300,7 @@ test("Trivy import preserves the occurrence across revisions without assessing i
   const prepare = () => checkout.fromFile(report);
   const preview = await prepare();
   expect(preview.preview.excluded).toEqual([]);
-  expect(await checkout.list()).toEqual([]);
+  expect(await checkout.read()).toEqual([]);
   expect((await preview.import()).counts.created).toBe(1);
   expect((await (await prepare()).import()).counts.unchanged).toBe(1);
 
@@ -324,7 +311,7 @@ test("Trivy import preserves the occurrence across revisions without assessing i
     updated: 1,
     unchanged: 0,
   });
-  const stored = await checkout.list();
+  const stored = await checkout.read();
   expect(stored).toHaveLength(1);
   expect(stored[0]).toMatchObject({
     provider: "trivy",

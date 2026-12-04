@@ -1,14 +1,13 @@
 import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   normalizeSonarFindings,
   readSonarFindings,
   sonarRepositoryUrls,
 } from "../src/sonar-findings.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 
 const project = "team:application";
 const repository = "https://vcs.example.test/team/application";
@@ -230,13 +229,11 @@ test("validates the repository binding and native project or ref before attribut
 
 test("normalized local imports verify both report and issue bindings against the checkout and projections", async () => {
   const foreign = repository + "-other";
-  await using fixture = await localFindingsFixture({ remote: foreign });
-  const options = {
-    repository: fixture.repository,
-    provider: "sonar",
-    sourceKey: project,
-  } as const;
-  const deps = { environment: fixture.environment };
+  await using fixture = await localReportFixture(
+    "sonar.json",
+    { provider: "sonar", sourceKey: project },
+    { remote: foreign },
+  );
   const { report, ...rows } = normalizeSonarFindings(
     capture([page([issue()])]),
     repository,
@@ -244,37 +241,32 @@ test("normalized local imports verify both report and issue bindings against the
   );
   const finding = rows.findings[0]!;
   delete finding.evidence.details;
-  await expect(
-    prepareNormalizedLocalImport(rows, options, deps),
-  ).rejects.toThrow("does not match a configured remote");
+  await expect(fixture.prepareNormalized(rows)).rejects.toThrow(
+    "does not match a configured remote",
+  );
   const reportOnly = { report, read: 0, excluded: [], findings: [] };
-  await expect(
-    prepareNormalizedLocalImport(reportOnly, options, deps),
-  ).rejects.toThrow("does not match a configured remote");
+  await expect(fixture.prepareNormalized(reportOnly)).rejects.toThrow(
+    "does not match a configured remote",
+  );
   fixture.git("remote", "add", "upstream", repository);
-  expect(
-    (await prepareNormalizedLocalImport(rows, options, deps))
-      .matchesRepositoryRemote,
-  ).toBe(true);
+  expect((await fixture.prepareNormalized(rows)).matchesRepositoryRemote).toBe(
+    true,
+  );
   await expect(
-    prepareNormalizedLocalImport(rows, { ...options, provider: "wiz" }, deps),
+    fixture.prepareNormalized(rows, { provider: "wiz" }),
   ).rejects.toThrow("requires the sonar provider");
   const id = finding.source_finding_id;
   finding.source_finding_id = "different-issue";
-  await expect(
-    prepareNormalizedLocalImport(rows, options, deps),
-  ).rejects.toThrow("retained Sonar issue key");
+  await expect(fixture.prepareNormalized(rows)).rejects.toThrow(
+    "retained Sonar issue key",
+  );
   finding.source_finding_id = id;
   const wrongBranch = {
     ...finding,
     evidence: { ...finding.evidence, branch: "unrelated" },
   };
   await expect(
-    prepareNormalizedLocalImport(
-      { ...rows, findings: [wrongBranch] },
-      options,
-      deps,
-    ),
+    fixture.prepareNormalized({ ...rows, findings: [wrongBranch] }),
   ).rejects.toThrow("retained Sonar branch");
   const alternate = structuredClone(finding);
   alternate.source_finding_id = "other-key";
@@ -282,16 +274,16 @@ test("normalized local imports verify both report and issue bindings against the
   native["project"] = "another-project";
   native["issue"] = { key: "other-key", project: "another-project" };
   await expect(
-    prepareNormalizedLocalImport(
-      { ...rows, report, findings: [finding, alternate] },
-      options,
-      deps,
-    ),
+    fixture.prepareNormalized({
+      ...rows,
+      report,
+      findings: [finding, alternate],
+    }),
   ).rejects.toThrow("conflicting project");
   finding.evidence.details = { kind: "sast", repository: { url: foreign } };
-  await expect(
-    prepareNormalizedLocalImport(rows, options, deps),
-  ).rejects.toThrow("retained Sonar repository");
+  await expect(fixture.prepareNormalized(rows)).rejects.toThrow(
+    "retained Sonar repository",
+  );
 });
 
 test("normalized Sonar rows share a ref only when each row or a common report supplies it", () => {

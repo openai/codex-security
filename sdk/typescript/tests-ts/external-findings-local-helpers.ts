@@ -1,17 +1,18 @@
 import { expect } from "bun:test";
 import type { ExternalFindings } from "../src/external-findings.js";
-import { EXTERNAL_FINDINGS_PROVIDERS } from "../src/external-findings-read.js";
 import {
   prepareLocalExternalImport,
   type LocalExternalImportOptions,
 } from "../src/external-findings-import.js";
 import {
+  type LocalExternalImportDependencies,
   listLocalExternalFindings,
   prepareNormalizedLocalImport,
   type StoredExternalFinding,
 } from "../src/external-findings-local.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sonarGitTestEnvironment } from "./support/sonar-import-fixtures.js";
@@ -22,6 +23,9 @@ type Checkout = {
   environment?: NodeJS.ProcessEnv;
   isolatedGit?: boolean;
 };
+
+type ImportOverrides = Partial<LocalExternalImportOptions> &
+  Pick<LocalExternalImportDependencies, "sourceRepositories">;
 
 export async function localFindingsFixture(options: Checkout = {}) {
   const root = await mkdtemp(
@@ -68,24 +72,33 @@ export async function localReportFixture(
   const fixture = await localFindingsFixture(checkout);
   const file = join(fixture.root, filename);
   const options = { ...source, repository: fixture.repository };
-  const normalizedOptions = {
-    ...options,
-    provider: EXTERNAL_FINDINGS_PROVIDERS[source.provider],
-  };
   const dependencies = { environment: fixture.environment };
   return {
     ...fixture,
     file,
     sourceKey: source.sourceKey,
-    writeJson: (report: unknown) => writeFile(file, JSON.stringify(report)),
-    prepare: (overrides: Pick<typeof source, "sourceRepositoryUrl"> = {}) =>
+    writeJson(report: unknown, compression?: "gzip") {
+      const contents = JSON.stringify(report);
+      return writeFile(
+        file,
+        compression === "gzip" ? gzipSync(contents) : contents,
+      );
+    },
+    prepare: ({ sourceRepositories, ...overrides }: ImportOverrides = {}) =>
       prepareLocalExternalImport(
         file,
         { ...options, ...overrides },
-        dependencies,
+        { ...dependencies, sourceRepositories },
       ),
-    prepareNormalized: (input: ExternalFindings) =>
-      prepareNormalizedLocalImport(input, normalizedOptions, dependencies),
+    prepareNormalized: (
+      input: ExternalFindings,
+      { sourceRepositories, ...overrides }: ImportOverrides = {},
+    ) =>
+      prepareNormalizedLocalImport(
+        input,
+        { ...options, ...overrides },
+        { ...dependencies, sourceRepositories },
+      ),
     read: () => listLocalExternalFindings(options, dependencies),
   };
 }

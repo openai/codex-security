@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
-import {
-  listLocalExternalFindings,
-  prepareNormalizedLocalImport,
-} from "../src/external-findings-local.js";
 import { normalizeSelectedSemgrepPlatformFindings } from "../src/semgrep-platform-findings.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 
+const platformSource = {
+  provider: "semgrep" as const,
+  sourceKey: "demo/topic",
+};
 const url = "https://github.com/example/project";
 const ref = "refs/heads/topic";
 const ids = ["9007199254740992", "9007199254740993"];
@@ -22,26 +22,20 @@ const page = (id: string, branch = ref, repo = url) =>
   `{"findings":[{"id":${id},"ref":"${branch}","repository":{"url":"${repo}"},"rule":{"name":"example.rule"},"severity":"medium","location":{"file_path":"src/app.ts","line":2},"score":1.00000000000000001,"units":9007199254740993,"magnitude":1e100000}]}`;
 
 test("reimporting two selected IDs from a non-default branch leaves both SQLite records unchanged", async () => {
-  await using fixture = await localFindingsFixture({ remote: url });
+  await using fixture = await localReportFixture(
+    "semgrep.json",
+    platformSource,
+    { remote: url },
+  );
   fixture.git("switch", "--quiet", "--orphan", "topic");
   expect(fixture.git("symbolic-ref", "HEAD").trim()).toBe(ref);
-  const options = {
-    provider: "semgrep" as const,
-    sourceKey: "demo/topic",
-    repository: fixture.repository,
-  };
-  const dependencies = {
-    environment: fixture.environment,
-    sourceRepositories: [{ url }],
-  };
   const prepare = (findingsResponses: string[]) =>
-    prepareNormalizedLocalImport(
+    fixture.prepareNormalized(
       normalizeSelectedSemgrepPlatformFindings({
         ...source,
         findingsResponses,
       }),
-      options,
-      dependencies,
+      { sourceRepositories: [{ url }] },
     );
   const pages = [page("3"), ...ids.map((id) => page(id))];
   const first = await prepare(pages);
@@ -51,7 +45,7 @@ test("reimporting two selected IDs from a non-default branch leaves both SQLite 
     updated: 0,
     unchanged: 0,
   });
-  const original = await listLocalExternalFindings(options, dependencies);
+  const original = await fixture.read();
   expect(original).toHaveLength(2);
   expect(new Set(original.map((row) => row.sourceFindingId)).size).toBe(2);
   for (const row of original) {
@@ -107,9 +101,7 @@ test("reimporting two selected IDs from a non-default branch leaves both SQLite 
     updated: 0,
     unchanged: 0,
   });
-  expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-    original,
-  );
+  expect(await fixture.read()).toEqual(original);
 });
 
 test("a fully excluded SDK selection still verifies the checkout against the selected project", async () => {
@@ -129,18 +121,14 @@ test("a fully excluded SDK selection still verifies the checkout against the sel
     "sourceRepositoryUrl",
   ])
     Object.defineProperty(selected, field, { enumerable: false });
-  await using fixture = await localFindingsFixture({ remote: url + "-other" });
-  await expect(
-    prepareNormalizedLocalImport(
-      selected,
-      {
-        provider: "semgrep",
-        sourceKey: "demo/topic",
-        repository: fixture.repository,
-      },
-      { environment: fixture.environment },
-    ),
-  ).rejects.toThrow("configured remote");
+  await using fixture = await localReportFixture(
+    "semgrep.json",
+    platformSource,
+    { remote: url + "-other" },
+  );
+  await expect(fixture.prepareNormalized(selected)).rejects.toThrow(
+    "configured remote",
+  );
 });
 
 test("each selected finding must match the independently named project, ref, and SAST product", () => {

@@ -554,30 +554,17 @@ test("rechecks Snyk Code repository evidence for direct normalized imports witho
   });
   const normalized = normalizeSnykIssues(report);
   await using f = await snykLocalFixture();
-  const settings = {
-    provider: "snyk" as const,
-    sourceKey: f.sourceKey,
-    repository: f.repository,
-  };
-  const deps = { environment: f.environment };
   await expect(
-    prepareNormalizedLocalImport(
-      normalized,
-      { ...settings, provider: "github" },
-      deps,
-    ),
+    f.prepareNormalized(normalized, { provider: "github" }),
   ).rejects.toThrow("snyk provider");
   const other = "https://github.com/example/other";
   await expect(
-    prepareNormalizedLocalImport(normalized, settings, {
-      ...deps,
-      sourceRepositories: [{ url: other }],
-    }),
+    f.prepareNormalized(normalized, { sourceRepositories: [{ url: other }] }),
   ).rejects.toThrow("original Snyk project");
   normalized.findings[0]!.evidence.details!.repository!.url = other;
-  await expect(
-    prepareNormalizedLocalImport(normalized, settings, deps),
-  ).rejects.toThrow("original Snyk project");
+  await expect(f.prepareNormalized(normalized)).rejects.toThrow(
+    "original Snyk project",
+  );
 });
 
 test("an empty Snyk report still binds the selected checkout to the monitored project", async () => {
@@ -746,18 +733,9 @@ test.each([
     if (origin === "gitlab") {
       await expect(fixture.prepare()).rejects.toThrow("configured remote");
       const prepare = (url: string) =>
-        prepareNormalizedLocalImport(
-          normalizeSnykIssues(report),
-          {
-            provider: "snyk",
-            sourceKey: options.projectId,
-            repository: fixture.repository,
-          },
-          {
-            environment: fixture.environment,
-            sourceRepositories: [{ url, platform: "gitlab" }],
-          },
-        );
+        fixture.prepareNormalized(normalizeSnykIssues(report), {
+          sourceRepositories: [{ url, platform: "gitlab" }],
+        });
       expect(
         (await prepare(sourceRepositoryUrl)).preview.findings,
       ).toHaveLength(1);

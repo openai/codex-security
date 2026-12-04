@@ -1,14 +1,13 @@
 import { expect, test } from "bun:test";
 import { normalizeCheckmarxOne } from "../src/checkmarx-one.js";
 import { normalizeCheckmarxXml } from "../src/checkmarx-xml.js";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import type {
   ExternalFinding,
   ExternalFindings,
 } from "../src/external-findings.js";
 import type { Provider } from "../src/external-import-models.js";
 import { normalizeSemgrepPlatformFindings } from "../src/semgrep-platform-findings.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 
 const source = "https://github.com/example/project";
 const other = source + "-other";
@@ -19,7 +18,11 @@ const conflictingScope = /same product, project and scan/i;
 const mismatchedRemote = /does not match a configured remote/i;
 
 async function selectionFixture(remote?: string) {
-  const fixture = await localFindingsFixture({ remote, isolatedGit: true });
+  const fixture = await localReportFixture(
+    "checkmarx.json",
+    { provider: "checkmarx", sourceKey: "example/project/main" },
+    { remote, isolatedGit: true },
+  );
   // Every admitted selection in these tests must preserve every supplied row.
   async function check(
     findings: ExternalFinding[],
@@ -33,17 +36,9 @@ async function selectionFixture(remote?: string) {
       reader?: string;
     } = {},
   ) {
-    const { preview } = await prepareNormalizedLocalImport(
+    const { preview } = await fixture.prepareNormalized(
       { findings, report, read: findings.length, excluded: [] },
-      {
-        provider,
-        repository: fixture.repository,
-        sourceKey: "example/project/main",
-      },
-      {
-        environment: fixture.environment,
-        sourceRepositories: reader ? [{ url: reader }] : [],
-      },
+      { provider, sourceRepositories: reader ? [{ url: reader }] : [] },
     );
     expect(preview.findings).toHaveLength(findings.length);
     return preview;

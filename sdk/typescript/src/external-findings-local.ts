@@ -526,27 +526,33 @@ export function boundSonarWorktree(
   });
 }
 
-function localRepositoryPlatform(
+function localRepositoryResolver(
   provider: Provider,
   sources: readonly ExternalSourceRepository[],
   bound: boolean,
+  defaultPlatform: Provider = provider,
 ) {
-  const githubKey = (url: string) =>
-    remoteRepository(url, provider, bound, "github")?.key;
-  const githubRepositories = new Set(
-    sources.flatMap((source) => {
-      if (source.platform !== "github") return [];
-      const key = githubKey(source.url);
-      return key === undefined ? [] : [key];
-    }),
-  );
-  return (source: ExternalSourceRepository): Provider => {
-    if (source.platform === "github") return "github";
-    if (githubRepositories.size === 0) return provider;
-    const key = githubKey(source.url);
-    return key !== undefined && githubRepositories.has(key)
-      ? "github"
-      : provider;
+  const asGitHub = (url: string) =>
+    remoteRepository(url, provider, bound, "github");
+  const githubKeys = new Set<string>();
+  sources.forEach((source) => {
+    if (source.platform !== "github") return;
+    const remote = asGitHub(source.url);
+    if (remote) githubKeys.add(remote.key);
+  });
+  function knownGitHub(url: string) {
+    if (!githubKeys.size) return;
+    const remote = asGitHub(url);
+    return remote && githubKeys.has(remote.key) ? remote : undefined;
+  }
+  return {
+    platformFor: (source: ExternalSourceRepository) =>
+      source.platform === "github" || knownGitHub(source.url)
+        ? "github"
+        : defaultPlatform,
+    identify: (url: string) =>
+      knownGitHub(url) ??
+      remoteRepository(url, provider, bound, defaultPlatform) ?? { key: url },
   };
 }
 
@@ -572,20 +578,20 @@ export interface ConfiguredFetchRemote {
   url: string;
 }
 
+type CheckoutOptions = {
+  protectedRoot: readonly string[];
+  environment: WorkbenchCommandOptions["environment"];
+  signal?: AbortSignal;
+};
+
 /** @internal Effective fetch URLs from the selected, protected checkout. */
 export async function configuredFetchRemotes(
   repository: string,
   provider: Provider,
-  protectedRoots: WorkbenchCommandOptions["protectedRoot"],
-  environment: WorkbenchCommandOptions["environment"],
-  signal?: AbortSignal,
+  { protectedRoot, environment, signal }: CheckoutOptions,
 ): Promise<ConfiguredFetchRemote[]> {
   if (!(await hasGitMetadata(repository, signal))) return [];
-  const gitProtectedRoots = [
-    ...(typeof protectedRoots === "string"
-      ? [protectedRoots]
-      : (protectedRoots ?? [])),
-  ];
+  const gitProtectedRoots = [...protectedRoot];
   // The Sonar caller includes the discovered Git roots for both checkouts.
   if (provider !== "sonar")
     gitProtectedRoots.push(
@@ -652,60 +658,59 @@ async function hostedCheckoutRemotes(
   );
 }
 
-async function requireMatchingRepository(
+/** @internal Check imported source claims against the selected checkout. */
+export async function requireMatchingRepository(
   repository: string,
   provider: Provider,
-  sources: readonly ExternalSourceRepository[],
-  strictSources: ReadonlyMap<string, Provider>,
-  hostedSources: readonly ExternalSourceRepository[],
-  platformFor: (source: ExternalSourceRepository, bound: boolean) => Provider,
-  snyk: ReturnType<typeof snykRestImportRepository>,
-  protectedRoots: string[],
-  environment: WorkbenchCommandOptions["environment"],
-  signal?: AbortSignal,
-  possibleSshHost?: string,
-  fetchRemotes?: readonly ConfiguredFetchRemote[],
-  isCheckmarxSource?: (url: string) => boolean,
+  options: CheckoutOptions & {
+    sources: readonly ExternalSourceRepository[];
+    strictSources?: ReadonlyMap<string, Provider>;
+    hosted?: readonly ExternalSourceRepository[];
+    platformFor?: (
+      source: ExternalSourceRepository,
+      bound: boolean,
+    ) => Provider;
+    snyk?: ReturnType<typeof snykRestImportRepository>;
+    possibleSshHost?: string;
+    fetchRemotes?: readonly ConfiguredFetchRemote[];
+    isCheckmarxSource?: (url: string) => boolean;
+  },
 ): Promise<boolean> {
-  if (!snyk && sources.length === 0 && hostedSources.length === 0) return false;
+  const { sources, snyk, isCheckmarxSource } = options;
+  const hosted = snyk ? [snyk] : (options.hosted ?? []);
+  if (!sources.length && !hosted.length) return false;
+  const mismatch = (url: string) =>
+    new CodexSecurityError(
+      `Imported repository ${JSON.stringify(url)} does not match a configured remote of ${repository}. Select the matching local repository.`,
+    );
   let allSourcesMatched = true;
-  if (snyk || hostedSources.length) {
+  if (hosted.length) {
     const remotes = await hostedCheckoutRemotes(
       repository,
-      protectedRoots,
-      environment,
-      signal,
+      options.protectedRoot,
+      options.environment,
+      options.signal,
     );
-    if (snyk) {
-      if (
-        remotes &&
-        !remotes.some((remote) => snykRestCheckoutMatches(snyk, remote))
-      )
-        throw new CodexSecurityError(
-          `Imported repository ${JSON.stringify(snyk.url)} does not match a configured remote of ${repository}. Select the matching local repository.`,
-        );
-      return remotes !== undefined;
-    }
     allSourcesMatched = remotes !== undefined;
     if (remotes) {
-      for (const source of hostedSources)
-        if (!remotes.some((remote) => hostedRepositoryMatches(source, remote)))
-          throw new CodexSecurityError(
-            `Imported repository ${JSON.stringify(source.url)} does not match a configured remote of ${repository}. Select the matching local repository.`,
-          );
+      for (const source of hosted) {
+        const matches = (remote: string) =>
+          snyk
+            ? snykRestCheckoutMatches(snyk, remote)
+            : hostedRepositoryMatches(source, remote);
+        if (!remotes.some(matches)) throw mismatch(source.url);
+      }
     }
-    if (!sources.length) return allSourcesMatched;
+    if (snyk || !sources.length) return allSourcesMatched;
   }
   const remoteProvider = (checkmarx?: boolean) =>
     checkmarx && provider !== "sonar" ? "checkmarx" : provider;
   const remotes =
-    fetchRemotes ??
+    options.fetchRemotes ??
     (await configuredFetchRemotes(
       repository,
       remoteProvider(Boolean(isCheckmarxSource)),
-      protectedRoots,
-      environment,
-      signal,
+      options,
     ));
   const boundProvider =
     provider === "sonar" ||
@@ -723,9 +728,9 @@ async function requireMatchingRepository(
     else if (!/[\s\\\p{Cc}?#]/u.test(remote)) unverified.push(remote);
   }
   for (const source of sources) {
-    const bound = boundProvider || strictSources.has(source.url);
-    const platform =
-      strictSources.get(source.url) ?? platformFor(source, bound);
+    const strict = options.strictSources?.get(source.url);
+    const bound = boundProvider || strict !== undefined;
+    const platform = strict ?? options.platformFor?.(source, bound) ?? provider;
     const sourceProvider = remoteProvider(isCheckmarxSource?.(source.url));
     const identity = (url: string, fallbackHost?: string) =>
       remoteRepository(url, sourceProvider, bound, platform, fallbackHost);
@@ -737,37 +742,13 @@ async function requireMatchingRepository(
     // A custom SSH upstream can agree with a manual mapping even when a
     // recognized HTTPS remote points at a fork. It cannot prove a Cloud binding.
     const configured = unverified.flatMap(
-      (remote) => identity(remote, possibleSshHost) ?? [],
+      (remote) => identity(remote, options.possibleSshHost) ?? [],
     );
     if (target && configured.some((remote) => matchingRemote(remote, target)))
       continue;
-    if (targets.length || configured.length)
-      throw new CodexSecurityError(
-        `Imported repository ${JSON.stringify(source.url)} does not match a configured remote of ${repository}. Select the matching local repository.`,
-      );
+    if (targets.length || configured.length) throw mismatch(source.url);
   }
   return allSourcesMatched;
-}
-
-export function sonarCheckoutMatchesSource(
-  repository: string,
-  url: string,
-  protectedRoots: readonly string[],
-  environment: NodeJS.ProcessEnv,
-  signal?: AbortSignal,
-) {
-  return requireMatchingRepository(
-    repository,
-    "sonar",
-    [{ url }],
-    new Map(),
-    [],
-    () => "sonar",
-    undefined,
-    [...protectedRoots],
-    environment,
-    signal,
-  );
 }
 
 /** @internal Resolve and protect the local checkout and workbench state directory. */
@@ -1129,7 +1110,7 @@ export async function prepareLocalImport(
           ] as const,
       ),
   );
-  const platformFor = localRepositoryPlatform(
+  const scoped = localRepositoryResolver(
     options.provider,
     options.inspectorProjectMap
       ? []
@@ -1140,16 +1121,15 @@ export async function prepareLocalImport(
         ],
     true,
   );
-  const identify = (url: string) =>
-    remoteRepository(url, options.provider, true, platformFor({ url })) ?? {
-      key: url,
-    };
+  const { platformFor, identify } = scoped;
   // A hint from an independent reader applies across projected rows. A native
   // GitHub asset in one row only identifies the platform of that row's claims.
-  const operatorPlatform = localRepositoryPlatform(
+  const reader = localRepositoryResolver(options.provider, readerSources, true);
+  const nativeGitHub = localRepositoryResolver(
     options.provider,
-    readerSources,
+    [],
     true,
+    "github",
   );
   const sameRepositories = (urls: Iterable<string>) =>
     sameScannerRepositories(Array.from(urls, identify));
@@ -1307,34 +1287,20 @@ export async function prepareLocalImport(
         ...rowSources.map((ref) => ref.url),
         ...(url ? [url] : []),
       ];
-      const rowPlatform = (claim: string) =>
+      const rowResolver =
         options.provider !== "wiz"
-          ? platformFor({ url: claim })
+          ? scoped
           : native.some((source) => source.platform === "github")
-            ? "github"
-            : operatorPlatform({ url: claim });
-      if (
-        !sameScannerRepositories(
-          claims.map(
-            (claim) =>
-              remoteRepository(
-                claim,
-                options.provider,
-                true,
-                rowPlatform(claim),
-              ) ?? {
-                key: claim,
-              },
-          ),
-        )
-      )
+            ? nativeGitHub
+            : reader;
+      if (!sameScannerRepositories(claims.map(rowResolver.identify)))
         throw new CodexSecurityError(
           "The retained scanner repository does not match the original provider finding.",
         );
       for (const source of rowSources) sources.set(source.url, source);
       for (const claim of claims) {
         if (projectedCheckmarx) checkmarxKeys.add(identify(claim).key);
-        const platform = rowPlatform(claim);
+        const platform = rowResolver.platformFor({ url: claim });
         if (!strictSources.has(claim) || platform !== "github")
           strictSources.set(claim, platform);
       }
@@ -1351,18 +1317,11 @@ export async function prepareLocalImport(
   const sharedReferences = new Set<ExternalSourceRepository>();
   const ordinaryReferences = new Set<ExternalSourceRepository>();
   if (hostedReferences.size) {
-    const readerPlatform = localRepositoryPlatform(
+    const { identify: ordinaryIdentity } = localRepositoryResolver(
       options.provider,
       [...sources.values(), ...references],
       false,
     );
-    const ordinaryIdentity = (url: string) =>
-      remoteRepository(
-        url,
-        options.provider,
-        false,
-        readerPlatform({ url }),
-      ) ?? { key: url };
     const aliases = references.map((ref) => ({
       ref,
       fetch: identify(ref.url),
@@ -1596,7 +1555,7 @@ export async function prepareLocalImport(
   }
   const ordinarySources = [...sources.values()];
   // A reader can identify the VCS for both a hosted project and an ordinary row.
-  const loosePlatformFor = localRepositoryPlatform(
+  const { platformFor: loosePlatformFor } = localRepositoryResolver(
     options.provider,
     [...ordinarySources, ...hostedReferences],
     false,
@@ -1610,24 +1569,22 @@ export async function prepareLocalImport(
           references,
           workbenchOptions,
         )
-      : await requireMatchingRepository(
-          repository,
-          options.provider,
-          ordinarySources,
+      : await requireMatchingRepository(repository, options.provider, {
+          ...workbenchOptions,
+          signal: dependencies.signal,
+          sources: ordinarySources,
           strictSources,
           hosted,
-          (source, bound) =>
-            bound ? platformFor(source) : loosePlatformFor(source),
           snyk,
-          workbenchOptions.protectedRoot,
-          workbenchOptions.environment,
-          dependencies.signal,
-          selected?.protocol === "https:" ? selected.hostname : undefined,
+          platformFor: (source, bound) =>
+            bound ? platformFor(source) : loosePlatformFor(source),
+          possibleSshHost:
+            selected?.protocol === "https:" ? selected.hostname : undefined,
           fetchRemotes,
-          checkmarx.projections.size
+          isCheckmarxSource: checkmarx.projections.size
             ? (url) => checkmarxKeys.has(identify(url).key)
             : undefined,
-        );
+        });
   let storedSources = [...references, ...ordinarySources, ...hosted];
   const [project] = hosted;
   if (

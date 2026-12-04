@@ -1,6 +1,4 @@
 import { expect, test } from "bun:test";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   collectSnykIssues,
   normalizeSnykIssues,
@@ -35,11 +33,7 @@ test.each([
     await using fixture = await isolatedGitReportFixture("snyk.json", source, {
       remote: clone,
     });
-    const settings = { ...source, repository: fixture.repository };
-    const dependencies = {
-      environment: fixture.environment,
-      sourceRepositories: [{ url, platform }],
-    };
+    const sourceRepositories = [{ url, platform }];
 
     const options: CollectSnykIssuesOptions = {
       organizationId: snykOptions.organizationId,
@@ -73,7 +67,7 @@ test.each([
         collect([{ url: url + "-other", platform }]),
       ).rejects.toThrow("target URL");
     }
-    const acquired = await collect(dependencies.sourceRepositories);
+    const acquired = await collect(sourceRepositories);
     expect(acquired.product).toBe("open-source");
     await fixture.writeJson(acquired);
     await expect(fixture.prepare()).rejects.toThrow();
@@ -81,32 +75,21 @@ test.each([
       await expect(readSnykFindings(fixture.file, "local")).rejects.toThrow(
         "target URL",
       );
-    const first = await prepareLocalExternalImport(
-      fixture.file,
-      settings,
-      dependencies,
-    );
+    const first = await fixture.prepare({ sourceRepositories });
     expect((await first.import()).counts.created).toBe(empty ? 0 : 1);
 
     const normalized = await readSnykFindings(
       fixture.file,
       "local",
-      dependencies.sourceRepositories,
+      sourceRepositories,
     );
-    await expect(
-      prepareNormalizedLocalImport(normalized, settings, {
-        environment: fixture.environment,
-      }),
-    ).rejects.toThrow();
-    const retry = await prepareNormalizedLocalImport(
-      normalized,
-      settings,
-      dependencies,
-    );
+    await expect(fixture.prepareNormalized(normalized)).rejects.toThrow();
+    const retry = await fixture.prepareNormalized(normalized, {
+      sourceRepositories,
+    });
     expect((await retry.import()).counts.unchanged).toBe(empty ? 0 : 1);
     await expect(
-      prepareLocalExternalImport(fixture.file, settings, {
-        ...dependencies,
+      fixture.prepare({
         sourceRepositories: [{ url: url + "-other", platform }],
       }),
     ).rejects.toThrow();

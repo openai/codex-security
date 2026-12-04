@@ -1,7 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import exampleFindings from "../../../examples/tenzai/findings.json";
 import { main } from "../src/cli.js";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   prepareExternalPublication,
   prepareNormalizedExternalPublication,
@@ -182,11 +181,7 @@ test("Tenzai verifies the declared checkout even for empty reports and normalize
     unchanged: 0,
   });
   await expect(
-    prepareNormalizedLocalImport(
-      preview,
-      { ...source, provider: "wiz", repository: fixture.repository },
-      { environment: fixture.environment },
-    ),
+    fixture.prepareNormalized(preview, { provider: "wiz" }),
   ).rejects.toThrow(/tenzai provider/u);
 });
 

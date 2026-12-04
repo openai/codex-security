@@ -10,8 +10,6 @@ import {
   writeFile,
 } from "node:fs/promises";
 import type { ExternalSourceRepository } from "../src/external-findings.js";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import { prepareNormalizedExternalPublication } from "../src/external-findings-publish.js";
 import { normalizeSemgrepFindings } from "../src/semgrep-findings.js";
 import {
@@ -20,20 +18,10 @@ import {
   storedSemgrepCloudEvidence,
 } from "../src/semgrep-platform-findings.js";
 import { semgrepSarif } from "./support/semgrep-import-fixtures.js";
-import { localReportFixture as reportFixture } from "./external-findings-local-helpers.js";
+import { isolatedGitReportFixture } from "./external-findings-local-helpers.js";
 
-async function localReportFixture(remote?: string) {
-  const fixture = await reportFixture("selected.json", platformSource, {
-    remote,
-    isolatedGit: true,
-  });
-  return {
-    ...fixture,
-    git: (...args: string[]) =>
-      execFileSync("git", ["-C", fixture.repository, ...args], {
-        env: fixture.environment,
-      }),
-  };
+function localReportFixture(remote?: string) {
+  return isolatedGitReportFixture("selected.json", platformSource, { remote });
 }
 
 const url = "https://github.com/example/project";
@@ -395,22 +383,12 @@ test.each([
     await using fixture = await localReportFixture(declared);
     await fixture.writeJson(report);
     const options = {
-      ...platformSource,
-      repository: fixture.repository,
       sourceRepositoryUrl: declared,
-    };
-    const dependencies = {
-      environment: fixture.environment,
       sourceRepositories: sources,
     };
-    const file = await prepareLocalExternalImport(
-      fixture.file,
-      options,
-      dependencies,
-    );
+    const file = await fixture.prepare(options);
     expect(
-      (await prepareNormalizedLocalImport(file.preview, options, dependencies))
-        .preview.findings,
+      (await fixture.prepareNormalized(file.preview, options)).preview.findings,
     ).toHaveLength(1);
   },
 );
@@ -526,12 +504,7 @@ test.skipIf(process.platform === "win32")(
     const subdir = join(fixture.repository, "nested");
     await mkdir(subdir);
     Object.assign(fixture.environment, { GIT_EXEC_PATH: "../git-core" });
-    const prepareNested = () =>
-      prepareLocalExternalImport(
-        fixture.file,
-        { ...platformSource, repository: subdir },
-        { environment: fixture.environment },
-      );
+    const prepareNested = () => fixture.prepare({ repository: subdir });
     expect((await prepareNested()).preview.findings).toHaveLength(1);
     // If the root-relative location is missing, Git still searches the exec path inherited from -C.
     await symlink(core, join(subdir, "relative-helpers"));
@@ -583,10 +556,7 @@ test.each(["remotes", "branches"])(
     const dir = join(fixture.repository, ".git", kind);
     await mkdir(dir, { recursive: true });
     expect((await fixture.prepare()).preview.findings).toHaveLength(1);
-    const branch = fixture
-      .git("symbolic-ref", "--short", "HEAD")
-      .toString()
-      .trim();
+    const branch = fixture.git("symbolic-ref", "--short", "HEAD").trim();
     fixture.git("config", `branch.${branch}.remote`, url + "-other");
     await expect(fixture.prepare()).rejects.toThrow(
       "does not match a configured remote",
@@ -700,18 +670,13 @@ test("a valid reader hint cannot hide a URL object with the same JSON spelling",
   await using fixture = await localReportFixture(url);
   await fixture.writeJson(selectedRepository(url, url));
   await expect(
-    prepareLocalExternalImport(
-      fixture.file,
-      { ...platformSource, repository: fixture.repository },
-      {
-        environment: fixture.environment,
-        sourceRepositories: [
-          { url },
-          // @ts-expect-error JavaScript callers can supply a URL instead of its string.
-          { url: new URL(url) },
-        ],
-      },
-    ),
+    fixture.prepare({
+      sourceRepositories: [
+        { url },
+        // @ts-expect-error JavaScript callers can supply a URL instead of its string.
+        { url: new URL(url) },
+      ],
+    }),
   ).rejects.toThrow();
 });
 
@@ -779,24 +744,11 @@ test("the Platform HTTP URL is serialized while Git fetch paths keep their liter
     const selection = selectedRepository(raw, encoded, references);
     await fixture.writeJson(selection);
     if (remote === encoded) {
-      const options = { ...platformSource, repository: fixture.repository };
-      const dependencies = {
-        environment: fixture.environment,
-        sourceRepositories: references,
-      };
-      const prepared = await prepareLocalExternalImport(
-        fixture.file,
-        options,
-        dependencies,
-      );
+      const options = { sourceRepositories: references };
+      const prepared = await fixture.prepare(options);
       expect(
-        (
-          await prepareNormalizedLocalImport(
-            prepared.preview,
-            options,
-            dependencies,
-          )
-        ).preview.findings,
+        (await fixture.prepareNormalized(prepared.preview, options)).preview
+          .findings,
       ).toHaveLength(1);
       expect(
         prepared.preview.findings[0]!.evidence.details!.repository!.url,
@@ -816,26 +768,16 @@ test("a file and its projected SDK rows use the same declared GitHub repository 
   const report = selectedRepository(native, native, references);
   await fixture.writeJson(report);
   const options = {
-    ...platformSource,
-    repository: fixture.repository,
     sourceRepositoryUrl: declared,
-  };
-  const deps = {
-    environment: fixture.environment,
     sourceRepositories: references,
   };
-  const file = await prepareLocalExternalImport(fixture.file, options, deps);
+  const file = await fixture.prepare(options);
   for (const normalized of [
     file.preview,
-    normalizeSemgrepFindings(
-      report,
-      { sourceRepositoryUrl: declared, sourceRepositories: references },
-      "local",
-    ),
+    normalizeSemgrepFindings(report, options, "local"),
   ]) {
     expect(
-      (await prepareNormalizedLocalImport(normalized, options, deps)).preview
-        .findings,
+      (await fixture.prepareNormalized(normalized, options)).preview.findings,
     ).toHaveLength(1);
   }
 });
@@ -849,12 +791,7 @@ test("a trusted private GitLab SSH remote uses the DNS host actually passed to O
       `git@${host}:group/project.git`,
     );
     await fixture.writeJson(report);
-    const prepare = () =>
-      prepareLocalExternalImport(
-        fixture.file,
-        { ...platformSource, repository: fixture.repository },
-        { environment: fixture.environment, sourceRepositories: [hint] },
-      );
+    const prepare = () => fixture.prepare({ sourceRepositories: [hint] });
     if (host.startsWith("xn--"))
       expect((await prepare()).preview.findings).toHaveLength(1);
     else await expect(prepare()).rejects.toThrow("configured remote");
@@ -889,30 +826,19 @@ test.each([
   const source = { url: checkout, platform: "gitlab" as const };
   await using fixture = await localReportFixture(checkout);
   await fixture.writeJson(selectedRepository(web, clone, [source]));
-  const options = { ...platformSource, repository: fixture.repository };
-  const deps = {
-    environment: fixture.environment,
-    sourceRepositories: [source],
-  };
-  const prepared = await prepareLocalExternalImport(
-    fixture.file,
-    options,
-    deps,
-  );
+  const options = { sourceRepositories: [source] };
+  const prepared = await fixture.prepare(options);
   expect(
-    (await prepareNormalizedLocalImport(prepared.preview, options, deps))
-      .preview.findings,
+    (await fixture.prepareNormalized(prepared.preview, options)).preview
+      .findings,
   ).toHaveLength(1);
   for (const refs of [
     [],
     [{ url: web + "-other", platform: "gitlab" as const }],
   ]) {
-    await expect(
-      prepareLocalExternalImport(fixture.file, options, {
-        ...deps,
-        sourceRepositories: refs,
-      }),
-    ).rejects.toThrow(/repository|project/);
+    await expect(fixture.prepare({ sourceRepositories: refs })).rejects.toThrow(
+      /repository|project/,
+    );
   }
 });
 
@@ -920,13 +846,8 @@ test("an extra custom Git reader source must match the selected checkout", async
   const nativeUrl = "https://git.example.test/example/project";
   await using fixture = await localReportFixture(nativeUrl);
   await fixture.writeJson(selectedRepository(nativeUrl, nativeUrl));
-  const options = { ...platformSource, repository: fixture.repository };
-  const dependencies = {
-    environment: fixture.environment,
-    sourceRepositories: [{ url: nativeUrl + ".git" }],
-  };
   await expect(
-    prepareLocalExternalImport(fixture.file, options, dependencies),
+    fixture.prepare({ sourceRepositories: [{ url: nativeUrl + ".git" }] }),
   ).rejects.toThrow(/repository|remote/i);
 });
 
@@ -991,13 +912,7 @@ test("SAST selection, saved files and retained evidence reject other Semgrep pro
     await expect(fixture.prepare()).rejects.toThrow("SAST");
     const forged = structuredClone(report);
     forged.findings[0]!.evidence.source_data![rawFindingKey] = row;
-    await expect(
-      prepareNormalizedLocalImport(
-        forged,
-        { ...platformSource, repository: fixture.repository },
-        { environment: fixture.environment },
-      ),
-    ).rejects.toThrow("SAST");
+    await expect(fixture.prepareNormalized(forged)).rejects.toThrow("SAST");
   }
 });
 
@@ -1070,22 +985,18 @@ test("direct SDK imports respect the native source even with a caller-selected I
     { sourceRepositoryUrl: url },
     "local",
   ).findings[0]!.source_finding_id;
-  await expect(
-    prepareNormalizedLocalImport(normalized, options, deps),
-  ).rejects.toThrow("does not match its native occurrence");
-  row.source_finding_id = "chosen-id";
-  const prepared = await prepareNormalizedLocalImport(
-    normalized,
-    options,
-    deps,
+  await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
+    "does not match its native occurrence",
   );
+  row.source_finding_id = "chosen-id";
+  const prepared = await fixture.prepareNormalized(normalized);
   expect(prepared.preview.findings[0]!.source_finding_id).toBe("chosen-id");
 
   const genericOptions = { ...options, provider: "wiz" as const };
   const currentFormat = row.evidence.source_data!["format"];
   delete row.evidence.source_data!["format"];
   await expect(
-    prepareNormalizedLocalImport(normalized, genericOptions, deps),
+    fixture.prepareNormalized(normalized, genericOptions),
   ).rejects.toThrow("semgrep provider");
   const data = row.evidence.source_data!;
   data["format"] = currentFormat;
@@ -1094,20 +1005,20 @@ test("direct SDK imports respect the native source even with a caller-selected I
     ...JSON.parse(original),
     id: "invalid",
   });
-  await expect(
-    prepareNormalizedLocalImport(normalized, options, deps),
-  ).rejects.toThrow("Semgrep Platform ID");
+  await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
+    "Semgrep Platform ID",
+  );
   data[rawFindingKey] = original;
   row.evidence.details!.repository!.url = "https://github.com/example/other";
-  await expect(
-    prepareNormalizedLocalImport(normalized, options, deps),
-  ).rejects.toThrow("original Semgrep repository and ref");
+  await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
+    "original Semgrep repository and ref",
+  );
 
   row.evidence.details!.repository!.url = url;
   const rejectIncomplete = async () => {
-    await expect(
-      prepareNormalizedLocalImport(normalized, options, deps),
-    ).rejects.toThrow(/Semgrep/i);
+    await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
+      /Semgrep/i,
+    );
   };
   delete data["deployment"];
   await rejectIncomplete();
@@ -1136,8 +1047,7 @@ test("direct SDK imports respect the native source even with a caller-selected I
     findings: [{ source_finding_id: "vendor-1", evidence }],
   };
   expect(
-    (await prepareNormalizedLocalImport(generic, genericOptions, deps)).preview
-      .findings,
+    (await fixture.prepareNormalized(generic, genericOptions)).preview.findings,
   ).toHaveLength(1);
   const credentials = async () => {
     throw new Error("Reached Cloud credentials");
@@ -1166,14 +1076,8 @@ test("every selected native project must have an independent reference when supp
     excluded: [],
   };
   await using fixture = await localReportFixture();
-  const options = {
-    ...platformSource,
-    repository: fixture.repository,
-    provider: "semgrep" as const,
-  };
   const prepare = (urls: string[]) =>
-    prepareNormalizedLocalImport(input, options, {
-      environment: fixture.environment,
+    fixture.prepareNormalized(input, {
       sourceRepositories: urls.map((url) => ({ url })),
     });
   await expect(prepare([url])).rejects.toThrow("reader's source repository");
@@ -1189,15 +1093,8 @@ test("a hosted projected alias uses the same fetch match while a separate generi
   await using fixture = await localReportFixture(
     "ssh://git@altssh.gitlab.com:443/example/project.git",
   );
-  const options = {
-    ...platformSource,
-    repository: fixture.repository,
-    provider: "semgrep" as const,
-  };
-  const deps = { environment: fixture.environment };
   expect(
-    (await prepareNormalizedLocalImport(report, options, deps)).preview
-      .findings,
+    (await fixture.prepareNormalized(report)).preview.findings,
   ).toHaveLength(1);
   const generic = structuredClone(row);
   generic.source_finding_id = "unrelated";
@@ -1207,16 +1104,15 @@ test("a hosted projected alias uses the same fetch match while a separate generi
   report.findings.push(generic);
   report.read++;
   const both = {
-    ...deps,
     sourceRepositories: [
       { url: native },
       { url: generic.evidence.details!.repository!.url! },
     ],
   };
-  for (const reader of [deps, both]) {
-    await expect(
-      prepareNormalizedLocalImport(report, options, reader),
-    ).rejects.toThrow("configured remote");
+  for (const reader of [{}, both]) {
+    await expect(fixture.prepareNormalized(report, reader)).rejects.toThrow(
+      "configured remote",
+    );
   }
   fixture.git(
     "remote",
@@ -1225,8 +1121,7 @@ test("a hosted projected alias uses the same fetch match while a separate generi
     generic.evidence.details!.repository!.url!,
   );
   expect(
-    (await prepareNormalizedLocalImport(report, options, both)).preview
-      .findings,
+    (await fixture.prepareNormalized(report, both)).preview.findings,
   ).toHaveLength(2);
 });
 
@@ -1248,12 +1143,10 @@ test("ordinary and Platform findings retain a shared GitHub Enterprise reader hi
     },
   };
   await using fixture = await localReportFixture(native);
-  const options = { ...platformSource, repository: fixture.repository };
   const prepare = (findings: typeof report.findings) =>
-    prepareNormalizedLocalImport(
+    fixture.prepareNormalized(
       { read: findings.length, findings, excluded: [] },
-      options,
-      { environment: fixture.environment, sourceRepositories },
+      { sourceRepositories },
     );
   expect((await prepare([other])).preview.findings).toHaveLength(1);
   for (const findings of [
@@ -1273,23 +1166,17 @@ test("ordinary findings still validate the checkout when their URL equals the se
   await using fixture = await localReportFixture(
     "ssh://git@altssh.gitlab.com:443/example/project.git",
   );
-  const options = { ...platformSource, repository: fixture.repository };
-  const deps = { environment: fixture.environment };
   const ordinary = structuredClone(report.findings[0]!);
   ordinary.source_finding_id = "ordinary";
   delete ordinary.evidence.source_data;
   await expect(
-    prepareNormalizedLocalImport(
-      { ...report, findings: [ordinary] },
-      options,
-      deps,
-    ),
+    fixture.prepareNormalized({ ...report, findings: [ordinary] }),
   ).rejects.toThrow("configured remote");
   report.findings.push(ordinary);
   report.read++;
-  await expect(
-    prepareNormalizedLocalImport(report, options, deps),
-  ).rejects.toThrow("configured remote");
+  await expect(fixture.prepareNormalized(report)).rejects.toThrow(
+    "configured remote",
+  );
 });
 
 test("an ordinary finding without a repository still checks the shared reader source", async () => {
@@ -1301,15 +1188,10 @@ test("an ordinary finding without a repository still checks the shared reader so
     evidence: { title: "Example", severity: "low" as const },
   };
   await using fixture = await localReportFixture(ssh);
-  const options = { ...platformSource, repository: fixture.repository };
   const prepare = (rows: typeof findings) =>
-    prepareNormalizedLocalImport(
+    fixture.prepareNormalized(
       { read: rows.length, findings: rows, excluded: [] },
-      options,
-      {
-        environment: fixture.environment,
-        sourceRepositories: [{ url: native }],
-      },
+      { sourceRepositories: [{ url: native }] },
     );
   expect((await prepare(findings)).preview.findings).toHaveLength(1);
   await expect(prepare([ordinary])).rejects.toThrow("configured remote");
@@ -1336,13 +1218,9 @@ function prepareMixed(
   findings: ReturnType<typeof normalizedProject>["findings"],
   ...urls: string[]
 ) {
-  return prepareNormalizedLocalImport(
+  return fixture.prepareNormalized(
     { read: findings.length, findings, excluded: [] },
-    { ...platformSource, repository: fixture.repository },
-    {
-      environment: fixture.environment,
-      sourceRepositories: urls.map((url) => ({ url })),
-    },
+    { sourceRepositories: urls.map((url) => ({ url })) },
   );
 }
 
@@ -1363,13 +1241,9 @@ test("a projected Black Duck row and a hosted Platform row validate their own re
   findings.push(projectedBlackDuck(projected));
   await using fixture = await localReportFixture(ssh);
   const prepare = (reference: string) =>
-    prepareNormalizedLocalImport(
+    fixture.prepareNormalized(
       { read: findings.length, findings, excluded: [] },
-      { ...platformSource, repository: fixture.repository },
-      {
-        environment: fixture.environment,
-        sourceRepositories: [{ url: ssh }, { url: reference }],
-      },
+      { sourceRepositories: [{ url: ssh }, { url: reference }] },
     );
   await expect(prepare(projected)).rejects.toThrow("configured remote");
   fixture.git("remote", "add", "projected", projected);
@@ -1391,10 +1265,9 @@ test("a selected project preserves an ordinary row's shared SARIF provenance", a
   await using fixture = await localReportFixture(projected);
   fixture.git("remote", "add", "platform", "https::" + native);
   const prepare = (findings: typeof hosted, url: string) =>
-    prepareNormalizedLocalImport(
+    fixture.prepareNormalized(
       { read: findings.length, findings, excluded: [] },
-      { ...platformSource, repository: fixture.repository },
-      { environment: fixture.environment, sourceRepositories: [{ url }] },
+      { sourceRepositories: [{ url }] },
     );
   for (const url of [
     native,

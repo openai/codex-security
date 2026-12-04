@@ -20,20 +20,19 @@ import {
   declaredScannerRepositoryUrl,
   repositoryScopeValidator,
 } from "./scanner-repository-url.js";
+import { isSafeNonNegativeInteger } from "./value.js";
 
-const count = z.int().nonnegative();
-const positive = z.int().positive();
+const flag = z
+  .string()
+  .regex(/^(true|false)$/iu)
+  .toLowerCase();
+const severityScore = z
+  .string()
+  .regex(/^[0-5]$/u)
+  .transform(Number);
 const cvssScore = z
   .union([z.string().trim().min(1), z.number()])
   .pipe(z.coerce.number<string | number>().min(0).max(10));
-const idFields = ["cwe", "finding_category"] as const;
-const scoreFields = ["severity", "cvss"] as const;
-const pageMetadata = z.object({
-  total_elements: count,
-  number: count,
-  size: positive,
-  total_pages: count,
-});
 const severityByScore = [
   "informational",
   "low",
@@ -46,12 +45,11 @@ const applicationGuid = z.guid().toLowerCase();
 const applicationPath = /^\/appsec\/v1\/applications\/([^/]+)$/u;
 
 function integer(value: unknown, label: string, minimum = 0): number {
-  const result = (minimum === 0 ? count : positive).safeParse(value);
-  if (!result.success)
+  if (!isSafeNonNegativeInteger(value) || value < minimum)
     throw new Error(
       `Veracode ${label} must be an integer of at least ${minimum}.`,
     );
-  return result.data;
+  return value;
 }
 
 function guid(value: unknown): string {
@@ -192,7 +190,7 @@ export const veracodeReportRepositories = repositoryScopeValidator(
   retainedRepository,
 );
 
-function selection(
+function readSelection(
   url: URL,
   scope: Scope,
   number: number,
@@ -211,51 +209,7 @@ function selection(
       "Veracode HAL links must identify the same origin and findings application.",
     );
   const query = url.searchParams;
-  const scans = query.getAll("scan_type");
-  if (
-    query.has("context") ||
-    query.has("sca_dep_mode") ||
-    query.has("sca_scan_mode") ||
-    scans.length > 1 ||
-    scans.some((type) => type !== "STATIC")
-  )
-    throw new Error(
-      "Only the Veracode STATIC APPLICATION policy selection is supported, not sandbox, DAST or SCA.",
-    );
-  for (const key of [
-    "violates_policy",
-    "new",
-    "include_annot",
-    "include_exp_date",
-  ]) {
-    const flags = query.getAll(key);
-    if (!flags.length) continue;
-    if (flags.length !== 1 || !/^(true|false)$/iu.test(flags[0]!))
-      throw new Error(`Invalid Veracode ${key} selection.`);
-    query.set(key, flags[0]!.toLowerCase());
-  }
-  for (const key of idFields) {
-    const ids = query
-      .getAll(key)
-      .flatMap((value) =>
-        value.split(",").map((id) => id.replace(/^0+(?=\d)/u, "")),
-      );
-    if (ids.length) query.set(key, [...new Set(ids)].sort().join(","));
-  }
-  for (const field of scoreFields) {
-    for (const key of [field, `${field}_gte`]) {
-      const values = query.getAll(key);
-      if (!values.length) continue;
-      const value = values[0]!;
-      const score =
-        field === "severity"
-          ? /^[0-5]$/u.test(value) && Number(value)
-          : cvssScore.safeParse(value).data;
-      if (values.length !== 1 || typeof score !== "number")
-        throw new Error(`Invalid Veracode ${key} selection.`);
-      query.set(key, String(score));
-    }
-  }
+  const check = compileRowSelection(query);
   // Collection self links may omit pagination. Navigation uses the API defaults.
   for (const [key, expected, defaultValue] of [
     ["page", number, 0],
@@ -271,26 +225,21 @@ function selection(
     query.delete(key);
   }
   query.sort();
-  return query;
+  return { filter: query.toString(), check };
 }
 
 function readPage(input: unknown) {
   const document = record(input, "Veracode HAL findings page");
-  const metadata = pageMetadata.safeParse(
-    record(document["page"], "Veracode page metadata"),
-  );
-  if (!metadata.success) {
-    const field = metadata.error.issues[0]!.path[0];
-    throw new Error(
-      `Veracode page.${String(field)} must be an integer of at least ${field === "size" ? 1 : 0}.`,
-    );
-  }
   const {
-    number,
-    size,
-    total_pages: pages,
-    total_elements: total,
-  } = metadata.data;
+    total_elements,
+    number: pageNumber,
+    size: pageSize,
+    total_pages,
+  } = record(document["page"], "Veracode page metadata");
+  const total = integer(total_elements, "page.total_elements");
+  const number = integer(pageNumber, "page.number");
+  const size = integer(pageSize, "page.size", 1);
+  const pages = integer(total_pages, "page.total_pages");
   const embedded =
     document["_embedded"] === undefined && total === 0
       ? { findings: [] }
@@ -315,14 +264,14 @@ function readPage(input: unknown) {
     throw new Error("Incomplete or inconsistent Veracode HAL page counts.");
   const links = record(document["_links"], "Veracode HAL _links");
   const scope = applicationScope(halUrl(links["application"], "application"));
-  const query = selection(
+  const { filter, check } = readSelection(
     halUrl(links["self"], "self"),
     scope,
     number,
     size,
     "self",
   );
-  const filter = query.toString();
+
   const positions: Record<string, number> = {
     first: 0,
     last: Math.max(0, pages - 1),
@@ -337,7 +286,7 @@ function readPage(input: unknown) {
       if (
         position < 0 ||
         position >= Math.max(1, pages) ||
-        selection(halUrl(link, rel), scope, position, size, rel).toString() !==
+        readSelection(halUrl(link, rel), scope, position, size, rel).filter !==
           filter
       )
         throw new Error(
@@ -359,18 +308,13 @@ function readPage(input: unknown) {
       }
     }
   }
-  return { rows, scope, query, filter, number, size, total, pages };
-}
-
-function findingDetails(row: Record<string, unknown>) {
-  return record(row["finding_details"], "Veracode finding_details");
+  return { rows, scope, check, filter, number, size, total, pages };
 }
 
 // The Findings API schema uses a numeric CWE and a category name. HAL exports
 // can expand either field to a descriptor containing its ID and name.
-function expandedDetails(
-  details: Record<string, unknown>,
-): Record<string, unknown> {
+function findingDetails(row: Record<string, unknown>): Record<string, unknown> {
+  const details = record(row["finding_details"], "Veracode finding_details");
   const { cwe, finding_category: category } = details;
   if (typeof cwe !== "number" && typeof category !== "string") return details;
   return {
@@ -381,52 +325,75 @@ function expandedDetails(
   };
 }
 
-function rowSelectionValidator(query: URLSearchParams) {
-  const staticOnly = query.has("scan_type");
-  const violates = query.get("violates_policy");
-  const newOnly = query.get("new") === "true";
-  const excludeAnnotations = query.get("include_annot") === "false";
-  const idFilters = idFields.flatMap((field) => {
-    const value = query.get(field);
-    return value === null ? [] : [{ field, ids: new Set(value.split(",")) }];
-  });
-  const scoreFilters = scoreFields.flatMap((field) => {
-    const exact = query.get(field);
-    const minimum = query.get(`${field}_gte`);
-    if (exact === null && minimum === null) return [];
-    return [
-      {
-        field,
-        exact: exact === null ? undefined : Number(exact),
-        minimum: minimum === null ? undefined : Number(minimum),
-      },
-    ];
-  });
+function contradiction(field: string): never {
+  throw new Error(`Veracode finding contradicts the ${field} selection.`);
+}
 
+function compileRowSelection(query: URLSearchParams) {
+  const scans = query.getAll("scan_type");
+  if (
+    query.has("context") ||
+    query.has("sca_dep_mode") ||
+    query.has("sca_scan_mode") ||
+    scans.length > 1 ||
+    scans.some((type) => type !== "STATIC")
+  )
+    throw new Error(
+      "Only the Veracode STATIC APPLICATION policy selection is supported, not sandbox, DAST or SCA.",
+    );
+  function scalar<T extends string | number>(
+    key: string,
+    schema: z.ZodType<T>,
+  ) {
+    const values = query.getAll(key);
+    if (!values.length) return;
+    const value = schema.safeParse(values[0]).data;
+    if (values.length !== 1 || value === undefined)
+      throw new Error(`Invalid Veracode ${key} selection.`);
+    query.set(key, String(value));
+    return value;
+  }
+  const violates = scalar("violates_policy", flag);
+  const newOnly = scalar("new", flag) === "true";
+  const excludeAnnotations = scalar("include_annot", flag) === "false";
+  scalar("include_exp_date", flag);
+  const idFilters = new Map<string, Set<string>>();
+  for (const field of ["cwe", "finding_category"]) {
+    const ids = new Set<string>();
+    for (const list of query.getAll(field)) {
+      for (const id of list.split(",")) ids.add(id.replace(/^0+(?=\d)/u, ""));
+    }
+    if (!ids.size) continue;
+    query.set(field, [...ids].sort().join(","));
+    idFilters.set(field, ids);
+  }
+  const scoreFilters = ["severity", "cvss"].flatMap((field) => {
+    const parse = field === "severity" ? severityScore : cvssScore;
+    const exact = scalar(field, parse);
+    const minimum = scalar(`${field}_gte`, parse);
+    return exact !== undefined || minimum !== undefined
+      ? [{ field, exact, minimum }]
+      : [];
+  });
   return (row: Record<string, unknown>) => {
     if (
       newOnly &&
       record(row["finding_status"], "Veracode finding_status")["new"] !== true
     )
-      throw new Error("Veracode finding contradicts the new selection.");
+      contradiction("new");
     if (
       excludeAnnotations &&
       Array.isArray(row["annotations"]) &&
       row["annotations"].length
     )
-      throw new Error(
-        "Veracode finding contradicts the include_annot selection.",
-      );
-    if (idFilters.length || scoreFilters.length) {
-      const details = expandedDetails(findingDetails(row));
-      for (const { field, ids } of idFilters) {
+      contradiction("include_annot");
+    if (idFilters.size || scoreFilters.length) {
+      const details = findingDetails(row);
+      for (const [field, ids] of idFilters) {
         if (row["scan_type"] !== "STATIC") continue;
         const entry = record(details[field], `Veracode ${field}`);
         const id = integer(entry["id"], `${field} ID`);
-        if (!ids.has(String(id)))
-          throw new Error(
-            `Veracode finding contradicts the ${field} selection.`,
-          );
+        if (!ids.has(String(id))) contradiction(field);
       }
       for (const { field, exact, minimum } of scoreFilters) {
         const score =
@@ -438,55 +405,57 @@ function rowSelectionValidator(query: URLSearchParams) {
           (exact !== undefined && score !== exact) ||
           (minimum !== undefined && score < minimum)
         )
-          throw new Error(
-            `Veracode finding contradicts the ${field} selection.`,
-          );
+          contradiction(field);
       }
     }
-    if (staticOnly && row["scan_type"] !== "STATIC")
+    if (scans.length && row["scan_type"] !== "STATIC")
       throw new Error(
         "Veracode finding contradicts the requested STATIC scan type.",
       );
-    if (violates !== null && row["violates_policy"] !== (violates === "true"))
-      throw new Error(
-        "Veracode finding contradicts the violates_policy selection.",
-      );
+    if (
+      violates !== undefined &&
+      row["violates_policy"] !== (violates === "true")
+    )
+      contradiction("violates_policy");
   };
 }
 
 function readReport(input: unknown) {
+  let selection: ReturnType<typeof readPage> | undefined;
   const pages = (Array.isArray(input) ? input : [input])
-    .map(readPage)
+    .map((value) => {
+      const page = readPage(value);
+      // Equal canonical filters and application URLs imply the same row checks.
+      selection ??= page;
+      const matchesSelection =
+        page.total === selection.total &&
+        page.size === selection.size &&
+        page.scope.applicationUrl === selection.scope.applicationUrl &&
+        page.filter === selection.filter;
+      return { number: page.number, rows: page.rows, matchesSelection };
+    })
     .sort((left, right) => left.number - right.number);
-  const first = pages[0];
   if (
-    !first ||
-    pages.length !== Math.max(1, first.pages) ||
-    pages.some(
-      (page, index) =>
-        page.number !== index ||
-        page.total !== first.total ||
-        page.size !== first.size ||
-        page.scope.applicationUrl !== first.scope.applicationUrl ||
-        page.filter !== first.filter,
-    )
+    !selection ||
+    pages.length !== Math.max(1, selection.pages) ||
+    pages.some((page, index) => page.number !== index || !page.matchesSelection)
   )
     throw new Error(
       "Supply every Veracode page exactly once with stable totals, selection, origin and application context.",
     );
-  const { scope } = first;
-  const checkSelection = rowSelectionValidator(first.query);
+  const { scope, check } = selection;
   const seen = new Set<string>();
   const rows: Record<string, unknown>[] = [];
   for (const page of pages) {
     for (const value of page.rows) {
       const row = record(value, "Veracode finding");
       requireApplication(row, scope);
-      checkSelection(row);
+      check(row);
       const issue = row["issue_id"];
       if (
         typeof row["scan_type"] === "string" &&
-        positive.safeParse(issue).success
+        isSafeNonNegativeInteger(issue) &&
+        issue > 0
       ) {
         const key = `${row["scan_type"]}:${issue}`;
         if (seen.has(key))
@@ -515,7 +484,7 @@ export function normalizeVeracodeFindings(
   return normalizeRecords(
     rows,
     (row) => {
-      const details = expandedDetails(findingDetails(row));
+      const details = findingDetails(row);
       const status = record(row["finding_status"], "Veracode finding_status");
       const cwe = record(details["cwe"], "Veracode CWE");
       const weakness = `CWE-${integer(cwe["id"], "CWE ID", 1)}`;
