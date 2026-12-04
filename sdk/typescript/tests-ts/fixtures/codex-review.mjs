@@ -40,6 +40,10 @@ const turnFailures = {
     "Safety policy: request refused. Service unavailable.",
   ),
   "policy-turn-code": failure("Request blocked.", "cyberPolicy"),
+  "policy-content-turn": failure(
+    "The input was rejected by the content policy.",
+    "other",
+  ),
   "policy-turn": failure(
     "Request flagged for possible cybersecurity risk.",
     "other",

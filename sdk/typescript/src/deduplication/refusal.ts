@@ -21,6 +21,7 @@ export function isReviewRefusal(
   )
     return false;
   const text = message.trim();
+  if (text === "The input was rejected by the content policy.") return true;
   const policyRefusal =
     /\b(?:cybersecurity|cyber|content|safety)[ _-]*policy\s*:\s*(?:(?:this|the|your)\s+)?(?:request|review)\s+(?:(?:is|was|has been)\s+)?(?:refused|blocked)\b([\s\S]*)$/iu.exec(
       text,

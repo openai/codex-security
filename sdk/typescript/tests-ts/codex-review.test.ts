@@ -173,6 +173,7 @@ const failureReasons: Record<string, string> = {
     "Safety policy: request refused because the service timed out",
   "service-timeout-text": "Codex did not submit a validated review",
   "policy-turn-code": "Request blocked.",
+  "policy-content-turn": "The input was rejected by the content policy.",
   "policy-request-code": "Request blocked.",
   "policy-turn": "Request flagged for possible cybersecurity risk.",
   "policy-accordance-turn":
@@ -273,6 +274,7 @@ const modelFailures = new Set([
   "transport-null-turn",
   "transport-timeout-turn",
   "policy-turn-code",
+  "policy-content-turn",
   "policy-turn",
   "policy-accordance-turn",
   "policy-terse-turn",
@@ -1018,6 +1020,9 @@ test.each([
   for (const status of [null, 401, 502]) {
     const info = { [variant]: { httpStatusCode: status } };
     expect(
+      isReviewRefusal("The input was rejected by the content policy.", info),
+    ).toBe(false);
+    expect(
       isReviewRefusal("Request flagged for possible cybersecurity risk.", info),
     ).toBe(false);
     expect(
@@ -1090,6 +1095,7 @@ test.each([
   "Cybersecurity policy: this request is invalid.",
   "Content policy: connection refused while fetching the source.",
   "Here is the review JSON.",
+  "Command failed: The input was rejected by the content policy.",
 ])("does not turn other failures into refused reviews: %s", (message) => {
   expect(isReviewRefusal(message)).toBe(false);
 });
