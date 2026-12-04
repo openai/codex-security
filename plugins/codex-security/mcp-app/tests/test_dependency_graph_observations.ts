@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
 import {
   EvidenceGraph,
   MAX_GRAPH_RESPONSE_BYTES,
@@ -10,7 +8,7 @@ import type {
   TraceEntity,
   TraceObservation,
 } from "../src/dependency-trace/types.ts";
-import { applicationRoot, buildServer } from "./build-server.ts";
+import { loadGraphSession } from "./build-server.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const frame = (
@@ -187,7 +185,6 @@ test("build scopes disambiguate runtime frames and source names remain separate"
       frontier: [],
       scopes: [
         {
-          id: 0,
           hops: 0,
           scope: { kind: "file", package: "example", path: "main.ts" },
           complete: true,
@@ -391,7 +388,7 @@ test("successive large collections remain queryable within the response budget",
     ["second-workload", "receipt-second"],
   ] as const) {
     const node = graph.query(`${name}-function-63`);
-    assert("node" in node && node.witnesses?.length);
+    assert("node" in node && "witnesses" in node && node.witnesses.length);
     assert.equal(node.witnesses_found, 1000);
     assert.equal(node.witnesses[0]!.native_id, `${name}-sample-0`);
     const calls = graph.query(node.node.id, { witness: node.witnesses[0]!.id });
@@ -483,15 +480,7 @@ test("host ingestion reuses the existing query tool without exposing a mutation 
   t.after(() => temps.cleanup());
   const checkout = await temps.create("dependency-observations-checkout-");
   const runtime = await temps.create("dependency-observations-session-");
-  const bundle = join(runtime, "session.cjs");
-  await buildServer(bundle, {
-    entryPoints: [join(applicationRoot, "src/dependency-trace/session.ts")],
-  });
-  const { createDependencyGraphSession } = (
-    (await import(pathToFileURL(bundle).href)) as {
-      default: typeof import("../src/dependency-trace/session.ts");
-    }
-  ).default;
+  const { createDependencyGraphSession } = await loadGraphSession(runtime);
   const session = await createDependencyGraphSession(checkout, false);
   t.after(() => session.close());
   assert.equal(session.tools.length, 3);
@@ -501,15 +490,13 @@ test("host ingestion reuses the existing query tool without exposing a mutation 
     "receipt-host",
   );
   assert.equal(recorded.retained, 1);
-  const summary = await session.call("query_codex_security_graph", {});
+  const summary = await session.call("query-graph", {});
   const [witness] = summary.witnesses as { id: string }[];
-  const reply = await session.call("query_codex_security_graph", {
+  const reply = await session.call("query-graph", {
     witness: witness!.id,
     node: "read",
   });
   assert.equal((reply.observed_calls as unknown[]).length, 1);
   assert.equal(reply.service_resolution.catalog_configured, false);
-  await assert.rejects(
-    session.call("query_codex_security_graph", { observations: [] }),
-  );
+  await assert.rejects(session.call("query-graph", { observations: [] }));
 });

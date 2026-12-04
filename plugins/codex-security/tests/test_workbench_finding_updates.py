@@ -13,10 +13,23 @@ import pytest
 from test_workbench_completion_binding import _start_diff_scan_with_draft
 from workbench_test_support import (
     empty_target_scan,
-    read_draft_documents,
+    initialize_git_repository,
+    repository_recipe,
+    run_workbench,
     scan_command,
     write_completed_contract,
 )
+
+
+def read_draft_documents(directory):
+    return {
+        key: json.loads((directory / filename).read_text())
+        for key, filename in (
+            ("manifest", "scan-manifest.json"),
+            ("findings", "findings.json"),
+            ("coverage", "coverage.json"),
+        )
+    }
 
 
 def publish_draft(state, scan_id, directory, documents, *extra, **kwargs):
@@ -33,6 +46,35 @@ def finding_updates(state, scan_id, after=None, *, limit=None, **kwargs):
     if limit is not None:
         args.extend(["--limit", str(limit)])
     return scan_command(state, "list-finding-updates", scan_id, *args, **kwargs)
+
+
+@pytest.mark.parametrize("diff", [False, True], ids=["standard", "diff"])
+def test_hosted_registrations_do_not_have_a_local_finding_feed(tmp_path, diff):
+    state = tmp_path / "state"
+    target = tmp_path / "target"
+    revision = initialize_git_repository(target)
+    directory = tmp_path / "scan"
+    directory.mkdir(mode=0o700)
+    recipe = repository_recipe(target)
+    if diff:
+        recipe["target"] = {"kind": "refs", "paths": [], "base": revision, "head": revision}
+    registration = run_workbench(
+        state,
+        "register-cli-scan",
+        "--repository",
+        str(target),
+        "--scan-dir",
+        str(directory),
+        "--registration-json-stdin",
+        input_text=json.dumps({"recipe": recipe, "hosted": True}),
+    )
+    scan_id = registration["scanId"]
+    result = finding_updates(state, scan_id, check=False)
+    assert result["returncode"] != 0
+    assert "available for local" in result["stderr"]
+    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "first")
+    updated = scan_command(state, "set-scan-thread", scan_id, "--thread-id", "second")
+    assert updated["threadId"] == ("second" if diff else "first")
 
 
 @pytest.mark.parametrize("kind", ["commit", "range", "working_tree"])
@@ -415,6 +457,24 @@ def test_finding_updates_move_original_journal_receipt(tmp_path):
             "SELECT version, applied_at FROM schema_migrations WHERE name = ?",
             ("Standard scan reviewed finding updates",),
         ).fetchall() == [(87, "preview-time")]
+
+
+def test_finding_updates_preserve_allowance_preview_repair(tmp_path):
+    state, _, scan_id, _ = empty_target_scan(tmp_path)
+    database = state / "workbench.sqlite3"
+    with sqlite3.connect(database) as db:
+        # The upstream repair handles preview receipts whose column is absent.
+        db.execute("ALTER TABLE scans DROP COLUMN investigation_policy")
+        db.execute("UPDATE schema_migrations SET version = 73 WHERE version = 81")
+
+    assert finding_updates(state, scan_id)["updates"] == []
+    with sqlite3.connect(database) as db:
+        assert db.execute(
+            "SELECT investigation_policy FROM scans WHERE id = ?", (scan_id,)
+        ).fetchone() == (None,)
+        assert db.execute("SELECT name FROM schema_migrations WHERE version = 81").fetchone() == (
+            "retain native investigation time allowances",
+        )
 
 
 def test_finding_updates_reject_conflicting_migration_without_changes(scan_before_finding_updates):

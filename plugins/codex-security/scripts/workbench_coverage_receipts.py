@@ -14,7 +14,7 @@ from finalize_scan_contract import (
     _require_portable_relative_path,
     _require_str,
     _validate_schema_node,
-    location_paths_within_scope,
+    finding_within_scope,
     open_scan_local_file_descriptor,
 )
 from workbench.saved_coverage import _project_worker_coverage_row, _saved_coverage_id
@@ -54,19 +54,6 @@ def receipt_checkpoints(
     return added
 
 
-def saved_finding_within_scope(finding: dict[str, Any], scope: Sequence[tuple[str, bool]]) -> bool:
-    """Recover usable locations from partial worker or checkpoint data."""
-    locations = finding.get("locations")
-    return isinstance(locations, list) and location_paths_within_scope(
-        (
-            loc["path"]
-            for loc in locations
-            if isinstance(loc, dict) and isinstance(loc.get("path"), str)
-        ),
-        scope,
-    )
-
-
 def retain_recorded_receipt_ownership(
     sources: list[tuple[str, dict[str, Any], str | None]],
     digest: Callable[[Any], str],
@@ -89,8 +76,7 @@ def retain_recorded_receipt_ownership(
                 scoped = [
                     finding
                     for finding in draft["findings"]
-                    if isinstance(finding, dict)
-                    and saved_finding_within_scope(finding, finding_scope)
+                    if isinstance(finding, dict) and finding_within_scope(finding, finding_scope)
                 ]
                 payloads.add(payload_digest({**draft, "findings": scoped}))
     for relative, draft, worker_id in sources:
