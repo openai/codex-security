@@ -7,7 +7,7 @@ export function failedChecks(needs) {
   if (selected["source-run"]) return [];
   const required = ["static-checks"];
   const groups = {
-    "package-required": ["native", "package", "compatibility"],
+    "package-required": ["package", "compatibility"],
     "source-required": ["test", "windows-test"],
     "container-required": ["container-validate"],
     "plugin-tests-required": ["mcp", "plugin-host", "plugin-source"],

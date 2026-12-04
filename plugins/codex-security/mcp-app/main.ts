@@ -1,20 +1,6 @@
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 
-const dependencyTrace = process.argv[2] === "--dependency-trace";
-
 async function createServer() {
-  if (dependencyTrace) {
-    if (process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY !== "1")
-      throw new Error("Dependency tracing is disabled.");
-    if (process.argv.length !== 4) {
-      throw new Error(
-        "--dependency-trace requires an absolute checkout directory.",
-      );
-    }
-    const { createDependencyTraceServer } =
-      await import("./src/dependency-trace/server.js");
-    return createDependencyTraceServer(process.argv[3]);
-  }
   if (process.argv.includes("--artifact-writer")) {
     const { createCodexSecurityArtifactWriterServer } =
       await import("./artifact-writer-main.js");
@@ -25,7 +11,7 @@ async function createServer() {
 }
 
 async function main(): Promise<void> {
-  if (!dependencyTrace && process.argv.includes("--deep-scan-engine")) {
+  if (process.argv.includes("--deep-scan-engine")) {
     const { runCliDeepScan } = await import("./deep-scan-main.js");
     await runCliDeepScan();
     return;
@@ -37,7 +23,7 @@ async function main(): Promise<void> {
       process.stdin,
       process.stdout,
       // Only scan checkpoints need more than the SDK's default 10 MiB buffer.
-      dependencyTrace ? undefined : { maxBufferSize: Infinity },
+      { maxBufferSize: Infinity },
     ),
   );
   let closing = false;
