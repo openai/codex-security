@@ -401,7 +401,7 @@ def test_budget_exhaustion_keeps_failure_recovery_for_malformed_coverage(
     scan = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
     assert scan["progress"]["status"] == "failed"
     assert scan["findingCount"] == 1
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["sealedAt"]
+    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
     assert invalid not in read_review_state(state_dir, scan_dir)["deferred"]
 
 
@@ -423,7 +423,7 @@ def test_budget_exhaustion_preserves_structured_exclusion_extensions(
     assert completed["progress"]["status"] == "complete"
     assert completed["findingCount"] == 1
     assert exclusion in read_review_state(state_dir, scan_dir)["explicitExclusions"]
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["sealedAt"]
+    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
 
 
 def test_budget_exhaustion_retains_ledger_candidate_when_recovering_nonobject_surface(
@@ -452,7 +452,7 @@ def test_budget_exhaustion_retains_ledger_candidate_when_recovering_nonobject_su
     pending = next(row for row in recovered["deferred"] if row.get("candidateId"))
     assert pending["candidate"] == candidate
     assert None not in recovered["surfaces"]
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["sealedAt"]
+    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
 
 
 @pytest.mark.parametrize("surface_state", ["absent", "empty", "unlinked", "linked"])
@@ -604,7 +604,7 @@ def test_budget_exhaustion_retains_candidate_when_saved_surface_has_no_usable_id
     assert pending["candidate"] == candidate
     assert pending["surfaceIds"]
     assert set(pending["surfaceIds"]) <= {row["id"] for row in recovered["surfaces"]}
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["sealedAt"]
+    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
 
 
 @pytest.mark.parametrize("missing_rule_id", [True, False])
@@ -635,7 +635,7 @@ def test_budget_exhaustion_resolves_candidates_only_with_recoverable_findings(
     assert "invalid findings" in result["stderr"]
     scan = run_workbench(state_dir, "get-scan", "--scan-id", scan_id)["scan"]
     assert scan["progress"]["status"] == "running"
-    assert not json.loads((scan_dir / "scan-manifest.json").read_text())["scan"].get("sealedAt")
+    assert not json.loads((scan_dir / "scan-manifest.json").read_text())["scan"].get("artifacts")
 
     run_workbench(
         state_dir,
@@ -666,7 +666,7 @@ def test_budget_exhaustion_resolves_candidates_only_with_recoverable_findings(
             json.loads((scan_dir / "findings.json").read_text())["findings"][0]["ruleId"]
             == "synthetic-candidate-review"
         )
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["sealedAt"]
+    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
 
 
 @pytest.mark.parametrize(
@@ -1248,7 +1248,6 @@ def test_budget_legacy_saved_pending_surface_refresh_uses_original_evidence(
     write_empty_budget_contract(scan_dir, scan_id, target)
     manifest_path = scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
-    manifest["scan"].pop("sealedAt", None)
     manifest["scan"].pop("artifacts", None)
     manifest_path.write_text(json.dumps(manifest))
     coverage = read_review_state(state_dir, scan_dir)

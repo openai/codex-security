@@ -387,7 +387,7 @@ def test_saved_source_owner_finding_follows_parent_worker_observation_order(
 ) -> None:
     scan_id = "parent-worker-outcome-order"
     scan_dir, manifest, finding, coverage = saved_parent(tmp_path, scan_id)
-    manifest["scan"]["sealedAt"] = "2026-01-01T00:00:00Z"
+    manifest["scan"]["artifacts"] = [{"path": "findings.json"}]
     (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
     finding["provenance"].pop("workerId", None)
     finding["provenance"].update(candidateId="candidate-one", sourceWorkerId="worker-one")

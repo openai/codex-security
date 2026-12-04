@@ -52,6 +52,27 @@ def test_projection_counts_saved_candidates_by_worker_and_separates_unfinished_w
     assert "The remaining files were not reviewed." in markdown
 
 
+def test_legacy_report_recognizes_artifact_index_as_a_seal() -> None:
+    manifest, findings, coverage = canonical_documents()
+    manifest["scan"].pop("sealedAt", None)
+    manifest["scan"]["artifacts"] = [{"path": "coverage.json"}]
+    coverage["deferred"] = [
+        {"id": "pending", "candidateId": "candidate", "reason": "Evidence is missing."}
+    ]
+    coverage["explicitExclusions"] = [
+        {
+            "pattern": "src/**",
+            "reason": "Historical exclusion metadata.",
+            "candidateId": "candidate",
+            "disposition": "rejected",
+        }
+    ]
+
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+
+    assert "| Unresolved candidates | 1 |" in markdown
+
+
 @pytest.mark.parametrize(
     "candidate",
     [
@@ -321,7 +342,7 @@ def test_reported_shared_surface_does_not_resolve_an_explicit_deferred_candidate
         for candidate_id in ["pending", "confirmed"]
     ]
 
-    pending = PROJECTION.unresolved_candidates(coverage, findings["findings"])
+    pending = CANDIDATES.unresolved_candidates(coverage, findings["findings"])
     assert [item["candidateId"] for item in pending] == ["pending"]
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
     assert "| Unresolved candidates | 1 |" in markdown

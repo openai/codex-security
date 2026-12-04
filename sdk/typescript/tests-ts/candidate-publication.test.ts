@@ -158,7 +158,7 @@ for (const stopped of [false, true]) {
             stage,
             closures: state.resolvedDeferred,
             deferred:
-              scan.sealedAt && !scan.coverageRef
+              scan.artifacts?.length && !scan.coverageRef
                 ? (scan.review?.unresolvedCandidates ?? [])
                 : state.deferred,
           };

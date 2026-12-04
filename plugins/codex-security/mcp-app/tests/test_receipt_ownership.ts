@@ -1,3 +1,4 @@
+import { readJson } from "./support/json.ts";
 import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -25,53 +26,42 @@ import { finding, scanId, workerDraft } from "./scan-draft-fixture.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const { scanCoverage } = await importSource(
-  "../src/deep-scan/artifact-validation.ts",
-  {
-    absWorkingDir: import.meta.dirname,
-  },
+  "src/deep-scan/artifact-validation.ts",
 );
 const { parsePersistedScanDraft, retainRecordedReceiptOwnership } =
-  await importSource("../src/artifact-scan-draft.ts", {
-    absWorkingDir: import.meta.dirname,
-  });
-
-// A missing receipt still has an owner when recovery reads a saved checkpoint.
-async function readScanCoverage(
-  f: Awaited<ReturnType<typeof fixture>>,
-  includePaths?: string[],
-) {
-  const saved = JSON.parse(await readFile(f.resultPath, "utf8"));
-  await retainRecordedReceiptOwnership({ ...f.worker, includePaths }, saved);
-  return scanCoverage(
-    {
-      id: "worker-1",
-      resultPath: f.resultPath,
-      result: parsePersistedScanDraft(saved),
-    },
-    f.root,
-  );
-}
+  await importSource("src/artifact-scan-draft.ts");
 
 const { recordCodexSecurityWorkerScanDraft, saveScanDraftCheckpoint } =
-  await importSource(
-    path.join(import.meta.dirname, "../src/artifact-scan-draft.ts"),
-  );
+  await importSource("src/artifact-scan-draft.ts");
 
-const { archiveDirectory } = await importSource(
-  path.join(import.meta.dirname, "../src/deep-scan/artifacts.ts"),
-);
+const { archiveDirectory } = await importSource("src/deep-scan/artifacts.ts");
 
 async function fixture() {
   const root = await temporaryDirectory("receipt-ownership-", true);
   const prefix = "artifacts/deep_discovery/workers/discovery-0001/output";
   const workerRoot = path.join(root, prefix);
   await mkdir(workerRoot, { recursive: true });
+  const source = {
+    id: "worker-1",
+    resultPath: path.join(workerRoot, "result.json"),
+  };
+  const worker = { root: workerRoot, repoRoot: root, scanId, layout: "worker" };
   return {
     root,
     prefix,
     workerRoot,
-    resultPath: path.join(workerRoot, "result.json"),
-    worker: { root: workerRoot, repoRoot: root, scanId, layout: "worker" },
+    resultPath: source.resultPath,
+    worker,
+    write: (input: unknown) =>
+      recordCodexSecurityWorkerScanDraft(worker, input),
+    async readCoverage(includePaths?: string[]) {
+      const saved = await readJson(source.resultPath);
+      await retainRecordedReceiptOwnership({ ...worker, includePaths }, saved);
+      return scanCoverage(
+        { ...source, result: parsePersistedScanDraft(saved) },
+        root,
+      );
+    },
   };
 }
 
@@ -210,7 +200,7 @@ for (const sharedExists of [false, true]) {
           draft([ref], { provenance: { scanReceiptRefs: [ref] } }),
         ),
       );
-      const projectedCoverage = await readScanCoverage(f);
+      const projectedCoverage = await f.readCoverage();
       const [projected] = projectedCoverage.surfaces;
       assert.deepEqual(projected.receiptRefs, [`${f.prefix}/${ref}`]);
       assert.equal(
@@ -311,17 +301,16 @@ for (const update of ["notes", "receipt order"] as const) {
     try {
       const refs = ["artifacts/first.txt", "artifacts/second.txt"];
       for (const ref of refs) await receipt(f.root, ref, "Shared evidence\n");
-      await recordCodexSecurityWorkerScanDraft(f.worker, draft(refs));
+      await f.write(draft(refs));
       for (const ref of refs)
         await receipt(f.workerRoot, ref, "Unrelated local evidence\n");
-      await recordCodexSecurityWorkerScanDraft(
-        f.worker,
+      await f.write(
         draft(
           update === "receipt order" ? [...refs].reverse() : refs,
           update === "notes" ? { notes: "Updated review notes." } : {},
         ),
       );
-      const projectedCoverage = await readScanCoverage(f);
+      const projectedCoverage = await f.readCoverage();
       const [projected] = projectedCoverage.surfaces;
       assert.deepEqual([...projected.receiptRefs].sort(), [...refs].sort());
       for (const ref of projected.receiptRefs)
@@ -341,11 +330,11 @@ for (const changed of ["result provenance", "checkpoint contents"] as const) {
     try {
       const ref = "artifacts/evidence.txt";
       await receipt(f.root, ref, "Shared evidence\n");
-      await recordCodexSecurityWorkerScanDraft(f.worker, draft([ref]));
+      await f.write(draft([ref]));
       await receipt(f.workerRoot, ref, "Local evidence\n");
       const resultPath = path.join(f.workerRoot, "result.json");
       if (changed === "result provenance") {
-        const saved = JSON.parse(await readFile(resultPath, "utf8"));
+        const saved = await readJson(resultPath);
         saved.reviewState.surfaces[0].provenance.extra =
           "Directly authored extension";
         await writeFile(resultPath, JSON.stringify(saved));
@@ -353,12 +342,12 @@ for (const changed of ["result provenance", "checkpoint contents"] as const) {
         const checkpointRoot = path.join(f.workerRoot, "checkpoints");
         for (const name of await readdir(checkpointRoot)) {
           const checkpoint = path.join(checkpointRoot, name);
-          const saved = JSON.parse(await readFile(checkpoint, "utf8"));
+          const saved = await readJson(checkpoint);
           saved.reviewState.surfaces[0].provenance.extra = "Changed checkpoint";
           await writeFile(checkpoint, JSON.stringify(saved));
         }
       }
-      const projectedCoverage = await readScanCoverage(f);
+      const projectedCoverage = await f.readCoverage();
       assert.deepEqual(projectedCoverage.surfaces[0].receiptRefs, [
         `${f.prefix}/${ref}`,
       ]);
@@ -377,7 +366,7 @@ for (const fileScope of [false, true]) {
           const ref = "artifacts/evidence.txt";
           await receipt(f.root, ref, "Shared evidence\n");
           // Older workers saved progress without the requested-path binding.
-          await recordCodexSecurityWorkerScanDraft(f.worker, {
+          await f.write({
             ...draft([ref]),
             findings: [
               finding("inherited", inScope ? "src/route.ts" : "other/route.ts"),
@@ -395,12 +384,10 @@ for (const fileScope of [false, true]) {
             },
             { ...workerDraft([]), complete },
           );
-          const published = JSON.parse(
-            await readFile(path.join(f.workerRoot, "result.json"), "utf8"),
-          );
+          const published = await readJson(f.workerRoot, "result.json");
           assert.equal(published.findings.length, inScope ? 1 : 0);
           const projectedCoverage = complete
-            ? await readScanCoverage(f)
+            ? await f.readCoverage()
             : undefined;
           const recovered = recoverCoverage(f, complete);
           assert.deepEqual(
@@ -416,19 +403,9 @@ for (const fileScope of [false, true]) {
             await readFile(path.join(f.root, recovered.refs[0]), "utf8"),
             "Shared evidence\n",
           );
-          const head = JSON.parse(
-            await readFile(
-              path.join(f.workerRoot, "checkpoint-head.json"),
-              "utf8",
-            ),
-          );
+          const head = await readJson(f.workerRoot, "checkpoint-head.json");
           assert.deepEqual(
-            JSON.parse(
-              await readFile(
-                path.join(f.workerRoot, "checkpoints", head.checkpoint),
-                "utf8",
-              ),
-            ),
+            await readJson(f.workerRoot, "checkpoints", head.checkpoint),
             published,
           );
         } finally {
@@ -451,14 +428,9 @@ for (const scenario of [
       const f = await fixture();
       try {
         // Captured from the writer before it checkpointed the final scope filter.
-        const legacy = JSON.parse(
-          await readFile(
-            path.join(
-              import.meta.dirname,
-              "fixtures/legacy-scoped-worker-receipts.json",
-            ),
-            "utf8",
-          ),
+        const legacy = await readJson(
+          import.meta.dirname,
+          "fixtures/legacy-scoped-worker-receipts.json",
         );
         const ref = "artifacts/evidence.txt";
         await receipt(f.root, ref, "Shared evidence\n");
@@ -474,12 +446,7 @@ for (const scenario of [
           path.join(f.workerRoot, "result.json"),
           JSON.stringify(result),
         );
-        const head = JSON.parse(
-          await readFile(
-            path.join(f.workerRoot, "checkpoint-head.json"),
-            "utf8",
-          ),
-        );
+        const head = await readJson(f.workerRoot, "checkpoint-head.json");
         // Filesystems can give sequential writes equal mtimes. Bind the intended
         // observation order explicitly instead of depending on clock resolution.
         await Promise.all([
@@ -497,7 +464,7 @@ for (const scenario of [
             : scenario === "wrong scope"
               ? ["other"]
               : ["src"];
-        const projectedCoverage = await readScanCoverage(f, includePaths);
+        const projectedCoverage = await f.readCoverage(includePaths);
         const recovered = recoverCoverage(f, true, 1, includePaths);
         const expected =
           scenario === "scoped" || scenario === "unscoped"
@@ -526,7 +493,7 @@ for (const explicit of [false, true]) {
       try {
         const ref = "artifacts/evidence.txt";
         await receipt(f.root, ref, "Shared evidence\n");
-        await recordCodexSecurityWorkerScanDraft(f.worker, draft([ref]));
+        await f.write(draft([ref]));
         const checkpointRoot = path.join(f.workerRoot, "checkpoints");
         const initialCheckpoints = new Set(await readdir(checkpointRoot));
         const initial = await Promise.all(
@@ -536,7 +503,7 @@ for (const explicit of [false, true]) {
           ),
         );
         await receipt(f.workerRoot, ref, "Unrelated local evidence\n");
-        await recordCodexSecurityWorkerScanDraft(f.worker, {
+        await f.write({
           ...draft([ref]),
           scope: { summary: "Additional scope context" },
         });
@@ -682,21 +649,17 @@ test("a retained surface keeps only retained shared references and resolves new 
     const added = "artifacts/added.txt";
     for (const ref of [retained, removed, added])
       await receipt(f.root, ref, "Shared evidence\n");
-    await recordCodexSecurityWorkerScanDraft(
-      f.worker,
-      draft([retained, removed]),
-    );
+    await f.write(draft([retained, removed]));
     for (const ref of [retained, added])
       await receipt(f.workerRoot, ref, "Local evidence\n");
-    const result = await recordCodexSecurityWorkerScanDraft(
-      f.worker,
+    const result = await f.write(
       draft([retained, added], { notes: "Updated review." }),
     );
     assert.deepEqual(
       result.reviewState.surfaces[0].provenance.scanReceiptRefs,
       [retained],
     );
-    const projectedCoverage = await readScanCoverage(f);
+    const projectedCoverage = await f.readCoverage();
     assert.deepEqual(projectedCoverage.surfaces[0].receiptRefs, [
       retained,
       `${f.prefix}/${added}`,
@@ -711,9 +674,9 @@ test("ambiguous saved surface IDs do not transfer shared ownership to an edited 
   try {
     const ref = "artifacts/evidence.txt";
     await receipt(f.root, ref, "Shared evidence\n");
-    await recordCodexSecurityWorkerScanDraft(f.worker, draft([ref]));
+    await f.write(draft([ref]));
     const resultPath = path.join(f.workerRoot, "result.json");
-    const previous = JSON.parse(await readFile(resultPath, "utf8"));
+    const previous = await readJson(resultPath);
     previous.reviewState.surfaces.push({
       ...previous.reviewState.surfaces[0],
       label: "Separate review with a reused ID",
@@ -724,7 +687,7 @@ test("ambiguous saved surface IDs do not transfer shared ownership to an edited 
       f.worker,
       draft([ref], { notes: "Updated review." }),
     );
-    const projectedCoverage = await readScanCoverage(f);
+    const projectedCoverage = await f.readCoverage();
     const edited = projectedCoverage.surfaces.find(
       (surface: { notes?: string }) => surface.notes === "Updated review.",
     );
@@ -758,11 +721,10 @@ for (const archived of [false, true]) {
         await mkdir(f.workerRoot);
         prefix = `${f.prefix}/artifacts/archived-receipts/attempt-01`;
       }
-      await recordCodexSecurityWorkerScanDraft(
-        f.worker,
+      await f.write(
         archived ? workerDraft([]) : draft([ref], { notes: "Updated review." }),
       );
-      const projectedCoverage = await readScanCoverage(f);
+      const projectedCoverage = await f.readCoverage();
       const [surface] = projectedCoverage.surfaces;
       assert.deepEqual(surface.receiptRefs, [`${prefix}/${ref}`]);
       assert.equal(
@@ -780,10 +742,10 @@ test("newly resolved shared receipts survive a later local collision alongside i
   try {
     const refs = ["artifacts/first.txt", "artifacts/second.txt"];
     for (const ref of refs) await receipt(f.root, ref, "Shared evidence\n");
-    await recordCodexSecurityWorkerScanDraft(f.worker, draft([refs[0]!]));
-    await recordCodexSecurityWorkerScanDraft(f.worker, draft(refs));
+    await f.write(draft([refs[0]!]));
+    await f.write(draft(refs));
     await receipt(f.workerRoot, refs[1]!, "Unrelated local evidence\n");
-    const projectedCoverage = await readScanCoverage(f);
+    const projectedCoverage = await f.readCoverage();
     assert.deepEqual(projectedCoverage.surfaces[0].receiptRefs, refs);
   } finally {
     await rm(f.root, { recursive: true, force: true });
@@ -799,7 +761,7 @@ for (const complete of [false, true]) {
           const ref = "artifacts/evidence.txt";
           await receipt(f.workerRoot, ref, "Local evidence\n");
           await receipt(f.root, ref, "Unrelated shared evidence\n");
-          await recordCodexSecurityWorkerScanDraft(f.worker, {
+          await f.write({
             ...draft([ref]),
             complete,
           });
@@ -815,14 +777,14 @@ for (const complete of [false, true]) {
           if (lost) await rm(path.join(output, ref));
           if (archived) {
             await mkdir(f.workerRoot);
-            await recordCodexSecurityWorkerScanDraft(f.worker, workerDraft([]));
+            await f.write(workerDraft([]));
           }
           const expected =
             archived && !lost
               ? `${f.prefix}/artifacts/archived-receipts/attempt-01/${ref}`
               : `${path.relative(f.root, output).split(path.sep).join("/")}/${ref}`;
           if (complete) {
-            const projectedCoverage = await readScanCoverage(f);
+            const projectedCoverage = await f.readCoverage();
             assert.deepEqual(projectedCoverage.surfaces[0].receiptRefs, [
               expected,
             ]);
@@ -855,14 +817,11 @@ test("a draft preserved after a malformed result keeps its local receipt after l
     await receipt(f.root, ref, "Unrelated shared evidence\n");
     const resultPath = path.join(f.workerRoot, "result.json");
     await writeFile(resultPath, "{broken");
-    await assert.rejects(
-      recordCodexSecurityWorkerScanDraft(f.worker, draft([ref])),
-      /stored JSON is malformed/,
-    );
+    await assert.rejects(f.write(draft([ref])), /stored JSON is malformed/);
     await rm(resultPath);
     await rm(path.join(f.workerRoot, ref));
     await recordCodexSecurityWorkerScanDraft(f.worker, workerDraft([]));
-    const projectedCoverage = await readScanCoverage(f);
+    const projectedCoverage = await f.readCoverage();
     assert.deepEqual(projectedCoverage.surfaces[0].receiptRefs, [
       `${f.prefix}/${ref}`,
     ]);
@@ -887,10 +846,7 @@ for (const spelling of ["original", "returned"] as const) {
             await receipt(f.workerRoot, ref, "Original local evidence\n");
             if (sharedExists)
               await receipt(f.root, ref, "Unrelated shared evidence\n");
-            const first = await recordCodexSecurityWorkerScanDraft(
-              f.worker,
-              draft([ref]),
-            );
+            const first = await f.write(draft([ref]));
             const submitted =
               spelling === "original"
                 ? ref
@@ -927,8 +883,7 @@ for (const spelling of ["original", "returned"] as const) {
                 observation === "new id"
                   ? `new-route-${attempt}`
                   : "reviewed-route";
-              await recordCodexSecurityWorkerScanDraft(
-                f.worker,
+              await f.write(
                 draft([submitted], {
                   id,
                   ...(observation === "notes"
@@ -942,7 +897,7 @@ for (const spelling of ["original", "returned"] as const) {
                     : {}),
                 }),
               );
-              const projectedCoverage = await readScanCoverage(f);
+              const projectedCoverage = await f.readCoverage();
               const projected = projectedCoverage.surfaces.find(
                 (surface: { provenance?: { sourceId?: string } }) =>
                   surface.provenance?.sourceId === id,
@@ -990,18 +945,14 @@ for (const spelling of ["original", "returned"] as const) {
       const ref = "artifacts/evidence.txt";
       await receipt(f.workerRoot, ref, "Original local evidence\n");
       await receipt(f.root, ref, "Unrelated shared evidence\n");
-      const first = await recordCodexSecurityWorkerScanDraft(
-        f.worker,
-        draft([ref]),
-      );
+      const first = await f.write(draft([ref]));
       const archive = path.join(
         path.dirname(f.workerRoot),
         "attempts/attempt-01",
       );
       await archiveDirectory(f.workerRoot, archive);
       await rm(path.join(archive, ref));
-      await recordCodexSecurityWorkerScanDraft(
-        f.worker,
+      await f.write(
         draft([
           spelling === "original"
             ? ref
@@ -1009,7 +960,7 @@ for (const spelling of ["original", "returned"] as const) {
         ]),
       );
       const expected = `${path.relative(f.root, archive).split(path.sep).join("/")}/${ref}`;
-      const projectedCoverage = await readScanCoverage(f);
+      const projectedCoverage = await f.readCoverage();
       assert.deepEqual(projectedCoverage.surfaces[0].receiptRefs, [expected]);
       const recovered = recoverCoverage(f, true, 2);
       assert.deepEqual(recovered.refs, [expected]);
@@ -1033,10 +984,7 @@ for (const disposition of ["rejected", "not_applicable"]) {
         const ref = "artifacts/evidence.txt";
         const candidateId = "candidate-1";
         await receipt(f.root, ref, "Old shared evidence\n");
-        await recordCodexSecurityWorkerScanDraft(
-          f.worker,
-          draft([ref], { disposition, candidateId }),
-        );
+        await f.write(draft([ref], { disposition, candidateId }));
         for (const [index, next] of [
           "needs_follow_up",
           disposition,
@@ -1056,7 +1004,7 @@ for (const disposition of ["rejected", "not_applicable"]) {
             index ? "New final local evidence\n" : "Reopened local evidence\n",
           );
           const input = draft([ref], { disposition: next, candidateId });
-          const result = await recordCodexSecurityWorkerScanDraft(f.worker, {
+          const result = await f.write({
             ...input,
             reviewState: {
               ...input.reviewState,
@@ -1081,9 +1029,9 @@ for (const disposition of ["rejected", "not_applicable"]) {
         for (const reconstructed of [false, true]) {
           if (reconstructed) {
             await rm(path.join(f.workerRoot, "result.json"));
-            await recordCodexSecurityWorkerScanDraft(f.worker, workerDraft([]));
+            await f.write(workerDraft([]));
           }
-          const coverage = await readScanCoverage(f);
+          const coverage = await f.readCoverage();
           assert.deepEqual(coverage.deferred, []);
           assert.equal(coverage.surfaces.length, 1);
           assert.equal(coverage.surfaces[0].disposition, disposition);

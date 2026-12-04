@@ -76,30 +76,32 @@ function candidateHistory(
     const pendingKeys = new Set(
       source.reviewState.deferred.map((item) => coverageCandidateKey(item)),
     );
-    const authored = [
-      ...source.findings
-        .flatMap((finding) =>
-          [...currentFindingHistory(finding)].filter(
-            (retained) =>
-              retained === finding ||
-              !pendingKeys.has(findingCandidateKey(retained)),
-          ),
-        )
-        .filter((finding) => {
-          const candidate = ledger.get(findingCandidateKey(finding) ?? "");
-          return !candidate || !changedFindingDecision(finding, candidate);
-        })
-        .map((finding) => findingCandidateKey(finding)),
-      ...[
-        ...source.reviewState.surfaces,
-        ...source.reviewState.explicitExclusions,
-      ]
-        .filter(
-          (item) =>
-            isTerminalCandidateDecision(item) && !isGeneratedDecision(item),
-        )
-        .map((item) => coverageCandidateKey(item)),
-    ].filter((id): id is string => typeof id === "string");
+    const authored = new Set(
+      [
+        ...source.findings
+          .flatMap((finding) =>
+            [...currentFindingHistory(finding)].filter(
+              (retained) =>
+                retained === finding ||
+                !pendingKeys.has(findingCandidateKey(retained)),
+            ),
+          )
+          .filter((finding) => {
+            const candidate = ledger.get(findingCandidateKey(finding) ?? "");
+            return !candidate || !changedFindingDecision(finding, candidate);
+          })
+          .map((finding) => findingCandidateKey(finding)),
+        ...[
+          ...source.reviewState.surfaces,
+          ...source.reviewState.explicitExclusions,
+        ]
+          .filter(
+            (item) =>
+              isTerminalCandidateDecision(item) && !isGeneratedDecision(item),
+          )
+          .map((item) => coverageCandidateKey(item)),
+      ].filter((id): id is string => typeof id === "string"),
+    );
     for (const id of authored) if (!seen.has(id)) authoredResolutions.add(id);
     for (const pending of source.reviewState.deferred) {
       const key = coverageCandidateKey(pending);
@@ -108,7 +110,7 @@ function candidateHistory(
       if (
         key &&
         !seen.has(key) &&
-        !authored.includes(key) &&
+        !authored.has(key) &&
         saved &&
         candidate &&
         candidateDisposition(candidate) !== undefined &&

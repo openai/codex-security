@@ -5,7 +5,7 @@ import {
   validateRetainedCoverage,
   validateWorkerReport,
 } from "./coverage-publication.js";
-import { isRecord as isObject } from "./record.js";
+import { asRecord, isNonEmptyString, isRecord as isObject } from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, posix, sep } from "node:path";
@@ -53,6 +53,7 @@ import coverageDocument from "../../schemas/coverage.schema.json" with { type: "
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
 import { requireFiniteNumbers } from "./helpers/json.js";
+import { loadSealedContract } from "./sealed-contract.js";
 
 const draftDefinitions = artifactSchemaDocuments["tools/scan-draft"].$defs;
 export const scanDraftInputSchema = projectArtifactToolSchema(
@@ -2953,7 +2954,7 @@ function sameSavedFinding(
   const reportIds = ["reportId", "ledgerRowId"].map((field) =>
     [left, right].map((finding) => {
       const value = (finding.extensions as JsonObject | undefined)?.[field];
-      return typeof value === "string" && value.trim() ? value : undefined;
+      return isNonEmptyString(value) ? value : undefined;
     }),
   );
   if (
@@ -3273,10 +3274,7 @@ function findingIdentityCandidate(finding: JsonObject): string | undefined {
   return [
     (finding.extensions as JsonObject | undefined)?.candidateId,
     (finding.provenance as JsonObject | undefined)?.candidateId,
-  ].find(
-    (value): value is string =>
-      typeof value === "string" && Boolean(value.trim()),
-  );
+  ].find(isNonEmptyString);
 }
 
 /** Return the existing sealed documents only after workbench completion succeeds. */
@@ -3292,54 +3290,18 @@ export async function getCodexSecurityCompletedScan(
     );
   }
 
-  const [manifest, findings] = await Promise.all([
-    readArtifactJsonObject(
-      context,
-      ["scan-manifest.json"],
-      "completed scan manifest",
-    ),
-    readArtifactJsonObject(
-      context,
-      ["findings.json"],
-      "completed scan findings",
-    ),
-  ]);
-  const scan = requireObject(manifest.scan, "completed scan manifest.scan");
-  const reviewState =
-    scan.coverageRef === undefined && scan.review !== undefined
-      ? reviewStateFromSummary(scan)
-      : await readArtifactJsonObject(
-          context,
-          ["coverage.json"],
-          "legacy scan review state",
-        );
-  if (
-    scan.id !== parsed.scanId ||
-    scan.status !== "completed" ||
-    typeof scan.sealedAt !== "string" ||
-    !scan.sealedAt ||
-    !Array.isArray(scan.artifacts) ||
-    findings.scanId !== parsed.scanId ||
-    reviewState.scanId !== parsed.scanId
-  ) {
-    throw new Error(
-      "completed scan: canonical documents do not match the sealed workbench scan.",
-    );
+  const { contract } = await loadSealedContract(context.root, {
+    expectedScanId: parsed.scanId,
+    pluginRoot: context.pluginRoot,
+  });
+  if (contract.manifest.scan.status !== "completed") {
+    throw new Error("completed scan: expected a completed manifest.");
   }
-
-  const review =
-    scan.coverageRef === undefined && scan.review !== undefined
-      ? scan.review
-      : {
-          excludedPaths: (reviewState.explicitExclusions as JsonObject[]).map(
-            (item) => item.pattern,
-          ),
-        };
   return {
     scanId: parsed.scanId,
-    manifest,
-    findings,
-    review: review as JsonObject,
+    manifest: contract.manifest,
+    findings: contract.findings,
+    review: contract.review,
   };
 }
 
@@ -3667,8 +3629,7 @@ function buildFindings(findings: JsonObject[], mode?: string): JsonObject[] {
     const identity: JsonObject = { anchor: anchors[index] };
     const extensions = finding.extensions as JsonObject | undefined;
     const siblingSource = [extensions?.reportId, extensions?.ledgerRowId].find(
-      (value): value is string =>
-        typeof value === "string" && Boolean(value.trim()),
+      isNonEmptyString,
     );
     const ruleScopedAnchor = `${finding.ruleId}\0${identity.anchor}`;
     if (

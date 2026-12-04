@@ -7,6 +7,11 @@ import copy
 from typing import Any
 
 
+def manifest_is_sealed(scan: dict[str, Any]) -> bool:
+    """Return whether the manifest claims an artifact index that must be verified."""
+    return scan.get("artifacts") not in (None, [])
+
+
 def uses_legacy_review(scan: dict[str, Any]) -> bool:
     """Return whether the manifest points to separate coverage or predates inline review metadata."""
     return "coverageRef" in scan or ("reviewState" not in scan and "review" not in scan)

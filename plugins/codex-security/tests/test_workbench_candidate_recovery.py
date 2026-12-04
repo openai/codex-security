@@ -286,7 +286,7 @@ def test_stopped_reducer_candidates_without_coverage_preserve_scope(
     assert pending[0]["candidateId"] == "pending-reducer"
     assert pending[0]["sourceWorkerId"] == worker_id
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["sealedAt"]
+    assert manifest["scan"]["artifacts"]
     assert manifest["scan"]["status"] == "failed"
     assert "| Unresolved candidates | 1 |" in (scan_dir / "report.md").read_text()
     assert reducer_path.read_bytes() == reducer_bytes

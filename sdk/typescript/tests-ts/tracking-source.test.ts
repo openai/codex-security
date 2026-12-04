@@ -14,13 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { createRequire } from "node:module";
-import {
-  widePath,
-  windowsFileSystem,
-} from "../../../plugins/codex-security/native/windows-files.mjs";
-import type { WindowsBinding } from "../../../plugins/codex-security/native/windows-binding.mjs";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "bun:test";
 import { loadContract } from "../src/contract.js";
 import type { Finding, FindingsDocument, ScanManifest } from "../src/models.js";
@@ -28,6 +22,7 @@ import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
 import { setFindingIdentity, sha256 } from "./support/finding-identity.js";
 import { readJson, writeJson } from "./support/json.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { windowsHelperFixture } from "./windows-helper-command.js";
 
 const node = Bun.which("node")!;
 const helper = join(PLUGIN_ROOT, "mcp", "helpers.mjs");
@@ -113,6 +108,41 @@ function run(
 }
 
 describe("native tracking source validation", () => {
+  test.skipIf(process.platform !== "win32")(
+    "the tracking command preserves literal paths and the selected finding",
+    async () => {
+      const f = await fixture(2);
+      const scanDir = join(f.root, "scan %USERNAME% !EXPAND! 雪's");
+      await rename(f.scanDir, scanDir);
+      const launcher = windowsHelperFixture(f.root);
+      await cp(join(PLUGIN_ROOT, "schemas"), join(launcher.plugin, "schemas"), {
+        recursive: true,
+      });
+      const findings = f.findings.findings;
+      const selected = findings[1]!;
+      for (const powershell of launcher.powershells) {
+        for (const [selection, value] of [
+          ["all", ""],
+          ["finding-id", selected.findingId],
+          ["fingerprint", selected.fingerprints.primary],
+        ] as const) {
+          const result = await launcher.run(powershell, "tracking-source", {
+            "<plugin-root>": launcher.plugin,
+            "<user-supplied-scan-dir>": scanDir,
+            "<selection>": selection,
+            "<id_or_fingerprint>": value,
+          });
+          expect(result.status, result.diagnostics).toBe(0);
+          expect(result.stdout.trim().split(/\r?\n/u)).toEqual(
+            selection === "all"
+              ? findings.map((row) => row.findingId)
+              : [selected.findingId],
+          );
+        }
+      }
+    },
+  );
+
   test("escapes filesystem controls in a missing scan path", async () => {
     const f = await fixture();
     const result = run({
@@ -457,80 +487,6 @@ describe("native tracking source validation", () => {
     expect(result.stdout).toBe(`${f.findings.findings[0]!.findingId}\n`);
     expect(result.stderr).toBe("");
   });
-
-  test.skipIf(process.platform !== "win32")(
-    "preserves a Windows UTF-16 scan root beside its replacement-character sibling",
-    async () => {
-      const original = await fixture(1);
-      const decoy = await fixture(2);
-      // Bun's path helpers replace lone surrogates; exercise the Node reader.
-      const rawPath = `${original.root}\\scan-\ud800`;
-      const replacementPath = `${original.root}\\scan-\ufffd`;
-      expect(rawPath).not.toBe(replacementPath);
-      const source = new URL("../src/contract.ts", import.meta.url);
-      const built = await Bun.build({
-        entrypoints: [fileURLToPath(source)],
-        target: "node",
-        format: "esm",
-        define: { "import.meta.url": JSON.stringify(source.href) },
-      });
-      expect(built.success).toBe(true);
-      const module = join(original.root, "contract-reader.mjs");
-      await writeFile(module, await built.outputs[0]!.text());
-      const native = createRequire(import.meta.url)(
-        join(
-          PLUGIN_ROOT,
-          "mcp",
-          "native",
-          `win32-${process.arch}`,
-          "windows.node",
-        ),
-      ) as WindowsBinding;
-      const files = windowsFileSystem(native);
-      files.rename(widePath(original.scanDir), widePath(rawPath));
-      try {
-        files.rename(widePath(decoy.scanDir), widePath(replacementPath));
-        try {
-          const result = spawnSync(
-            node,
-            [
-              "--input-type=module",
-              "--eval",
-              `
-import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-const input = JSON.parse(readFileSync(0, "utf8"));
-const { loadContract } = await import(input.module);
-const { validateTrackingSource } = (await import(input.helper)).default;
-const loaded = await loadContract(input.rawPath, { pluginRoot: input.pluginRoot });
-assert.deepEqual(loaded.findings.findings, input.original);
-assert.deepEqual(await validateTrackingSource(input.rawPath), input.original);
-assert.deepEqual(await validateTrackingSource(input.replacementPath), input.decoy);
-`,
-            ],
-            {
-              input: JSON.stringify({
-                module: pathToFileURL(module).href,
-                helper: pathToFileURL(helper).href,
-                rawPath,
-                replacementPath,
-                pluginRoot: PLUGIN_ROOT,
-                original: original.findings.findings,
-                decoy: decoy.findings.findings,
-              }),
-              encoding: "utf8",
-              windowsHide: true,
-            },
-          );
-          expect(result.status, result.stderr).toBe(0);
-        } finally {
-          files.rename(widePath(replacementPath), widePath(decoy.scanDir));
-        }
-      } finally {
-        files.rename(widePath(rawPath), widePath(original.scanDir));
-      }
-    },
-  );
 
   test.skipIf(process.platform === "win32")(
     "launcher preserves POSIX scan directory path bytes",

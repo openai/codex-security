@@ -23,8 +23,8 @@ from candidate_identity import (
     finding_candidate_id,
     finding_candidate_key,
     unresolved_candidate_rows,
-    unresolved_candidates,
 )
+from review_state import manifest_is_sealed, review_state
 
 SARIF_SECURITY_SCORES = {
     "critical": 9.5,
@@ -957,8 +957,6 @@ def build_report_markdown(
     """
     scan = manifest["scan"]
     if "review" in scan and "coverageRef" not in scan:
-        from review_state import review_state
-
         coverage = review_state(scan)
     target = scan["target"]
     scope = scan["scope"]
@@ -983,11 +981,9 @@ def build_report_markdown(
             + ", ".join(duplicate_writeup_paths)
         )
     deep_presentation = uses_deep_presentation(coverage, findings)
-    sealed = scan.get("sealedAt") is not None
-    pending_candidates = unresolved_candidates(
-        coverage, findings_document["findings"], sealed=sealed
-    )
+    sealed = manifest_is_sealed(scan)
     pending_rows = unresolved_candidate_rows(coverage, findings_document["findings"], sealed=sealed)
+    pending_count = len({coverage_candidate_key(row) for row in pending_rows})
     deep_finding_groups: dict[CandidateKey, list[tuple[int, dict[str, Any], str | None]]] = {}
     if deep_presentation:
         for entry in numbered_findings:
@@ -1054,7 +1050,7 @@ def build_report_markdown(
             "| --- | --- |",
             f"| Scan outcome | {scan.get('status', 'completed')} |",
             *summary_count_lines,
-            f"| Unresolved candidates | {len(pending_candidates)} |",
+            f"| Unresolved candidates | {pending_count} |",
             f"| Validation mode | {_cell(scope.get('validationMode', 'not recorded'))} |",
             "",
             "Canonical artifacts: `scan-manifest.json` and `findings.json`. This report is a deterministic projection of those files.",
@@ -1171,7 +1167,7 @@ def build_report_markdown(
                 f"[Open the structural hardening portfolio]({hardening_portfolio_path})",
             ]
         )
-    if pending_candidates:
+    if pending_rows:
         lines.extend(
             [
                 "",

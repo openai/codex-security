@@ -74,7 +74,7 @@ def test_recovery_scopes_matching_legacy_parent_candidate_without_duplication(
         "target": binding["target"],
     }
     if scenario != "ordinary-parent":
-        parent_scan.update(sealedAt="2026-01-01T00:00:00Z", preservedSources={})
+        parent_scan.update(artifacts=[{"path": "findings.json"}], preservedSources={})
     for filename, document in (
         ("scan-manifest.json", {"scan": parent_scan}),
         ("findings.json", {"scanId": scan_id, "findings": []}),
