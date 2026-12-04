@@ -11,10 +11,11 @@ from uuid import UUID, uuid4
 
 import pytest
 from test_workbench_standard_deep_results import (
+    FAIL_PUBLICATION,
     accepted_standard_worker,
     committed_standard_reducer,
     deep_scan_fixture,
-    run_workbench_with_fault,
+    workbench_with_fault,
 )
 from workbench_test_support import (
     create_saved_workspace,
@@ -70,26 +71,23 @@ def unseal_draft(scan_dir):
 
 
 def stop_draft(tmp_path, state, home, scan_id, *, deep=False, retry=False):
-    args = (
-        "fail-deep-scan" if deep else "fail-scan",
-        "--scan-id",
-        scan_id,
-        "--message",
-        "Stopped for test",
-    )
+    command = "fail-deep-scan" if deep else "fail-scan"
+    args = ("--message", "Stopped for test")
     if retry:
-        failed = run_workbench_with_fault(
+        run = workbench_with_fault(
             tmp_path / "fault.py",
             state,
             home,
-            "def fail(*args, **kwargs):\n    raise OSError('injected publication failure')\n"
-            "workbench_saved_results._write_prepared_scan_finalization = fail\n",
-            *args,
+            scan_id,
+            FAIL_PUBLICATION,
         )
+        failed = run(command, *args)
         assert failed.returncode == 0
         assert get_scan(state, scan_id)["scan"]["resultsRecoveryNeeded"]
-        args = ("recover-scan-results", "--scan-id", scan_id)
-    run_workbench(state, *args, environment={"CODEX_HOME": str(home)})
+        command, args = "recover-scan-results", ()
+    run_workbench(
+        state, command, "--scan-id", scan_id, *args, environment={"CODEX_HOME": str(home)}
+    )
 
 
 @pytest.mark.parametrize("retry", [False, True])
@@ -159,7 +157,7 @@ def test_stopped_scan_keeps_history_after_an_opaque_checkpoint(tmp_path: Path, e
 
     (sealed,) = json.loads(path.read_text())["findings"]
     assert sealed["provenance"]["previousFindings"] == history
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["sealedAt"]
+    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
     scan = get_scan(state, scan_id)["scan"]
     assert [row["occurrenceId"] for row in scan["findings"]] == [sealed["occurrenceId"]]
 
@@ -209,10 +207,11 @@ def test_checkpoint_history_recovery_reuses_repeated_observations(tmp_path: Path
             )
         select_checkpoint(scan_dir, checkpoint)
         count_path = case / "recovery-count.txt"
-        result = run_workbench_with_fault(
+        run = workbench_with_fault(
             case / "count.py",
             state,
             home,
+            scan_id,
             "import atexit, pathlib\nfrom workbench import retained_coverage\n"
             "calls = 0\n"
             "original = retained_coverage._recover_unsealed_findings\n"
@@ -222,12 +221,8 @@ def test_checkpoint_history_recovery_reuses_repeated_observations(tmp_path: Path
             "    return original(*args, **kwargs)\n"
             "retained_coverage._recover_unsealed_findings = counted\n"
             f"atexit.register(lambda: pathlib.Path({str(count_path)!r}).write_text(str(calls)))\n",
-            "fail-scan",
-            "--scan-id",
-            scan_id,
-            "--message",
-            "Stopped for test",
         )
+        result = run("fail-scan", "--message", "Stopped for test")
         assert result.returncode == 0, result.stderr
         scan = get_scan(state, scan_id)["scan"]
         assert scan["findingCount"] == 1
@@ -854,7 +849,7 @@ def test_reducer_fallback_retains_observation_chronology(
     finding["severity"]["level"] = "low"
     document = saved_draft(scan_id, findings=[finding])
     result_path.write_text(json.dumps(document))
-    _, reducer_path, _ = committed_standard_reducer(
+    _, reducer_path = committed_standard_reducer(
         state, home, scan_dir, scan_id, worker_id, result_path
     )
     # Exercise the committed reducer fallback without a canonical parent or parent head.
@@ -1156,7 +1151,7 @@ def test_reduced_source_history_does_not_replace_another_workers_finding(tmp_pat
 
     stop_draft(tmp_path, state, home, scan_id, deep=True)
 
-    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["sealedAt"]
+    assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
     scan = get_scan(state, scan_id)["scan"]
     assert scan["findingCount"] == 2
     by_anchor = {row["identity"]["anchor"]: row for row in scan["findings"]}
@@ -2620,7 +2615,7 @@ def test_findings_only_reducer_retains_headless_parent_coverage(
     result_path.write_text(json.dumps(document))
     reducer_input = scan_dir / "synthetic-reducer-input.json"
     reducer_input.write_text(json.dumps({"scanId": scan_id, "findings": [finding]}))
-    _, reducer_path, _ = committed_standard_reducer(
+    _, reducer_path = committed_standard_reducer(
         state, home, scan_dir, scan_id, worker_id, reducer_input
     )
     remove_draft(scan_dir)

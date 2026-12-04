@@ -5,7 +5,7 @@ import {
   validateRetainedCoverage,
   validateWorkerReport,
 } from "./coverage-publication.js";
-import { isRecord as isObject } from "./record.js";
+import { asRecord, isNonEmptyString, isRecord as isObject } from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, posix, sep } from "node:path";
@@ -29,6 +29,7 @@ import coverageDocument from "../../schemas/coverage.schema.json" with { type: "
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
 import { requireFiniteNumbers } from "./helpers/json.js";
+import { loadSealedContract } from "./sealed-contract.js";
 
 const draftDefinitions = artifactSchemaDocuments["tools/scan-draft"].$defs;
 export const scanDraftInputSchema = projectArtifactToolSchema(
@@ -1065,21 +1066,13 @@ async function preserveScanDraft(
     const terminalSurfaceIds = new Set(
       (result.reviewState.surfaces as JsonObject[])
         .filter((row) => row.disposition !== "needs_follow_up")
-        .flatMap((row) =>
-          [row.id, row.candidateId].filter(
-            (id): id is string => typeof id === "string",
-          ),
-        ),
+        .flatMap(coverageIds),
     );
     const terminalWorkIds = new Set([
       ...terminalSurfaceIds,
       ...closedIds,
       ...terminalOutcomeIds,
-      ...(result.reviewState.deferred as JsonObject[]).flatMap((row) =>
-        [row.id, row.candidateId].filter(
-          (id): id is string => typeof id === "string",
-        ),
-      ),
+      ...(result.reviewState.deferred as JsonObject[]).flatMap(coverageIds),
     ]);
     const retainedHasOutstandingWork = coverageHasOutstandingWork(
       result.reviewState,
@@ -1108,10 +1101,8 @@ async function preserveScanDraft(
       );
       const reopenedIds = new Set(
         deferred.flatMap((row) =>
-          [row.id, row.candidateId].filter(
-            (id): id is string =>
-              typeof id === "string" &&
-              (closedIds.has(id) || terminalSurfaceIds.has(id)),
+          coverageIds(row).filter(
+            (id) => closedIds.has(id) || terminalSurfaceIds.has(id),
           ),
         ),
       );
@@ -1799,13 +1790,7 @@ function ambiguousGenericDeferredIds(sources: ScanDraftInput[]): Set<string> {
   for (const source of sources) {
     const rows = source.reviewState.deferred;
     const candidateIds = new Set(
-      rows
-        .filter((row) => !genericDeferred(row))
-        .flatMap((row) =>
-          [row.id, row.candidateId].filter(
-            (id): id is string => typeof id === "string",
-          ),
-        ),
+      rows.filter((row) => !genericDeferred(row)).flatMap(coverageIds),
     );
     const byId = new Map<string, JsonObject>();
     for (const row of rows) {
@@ -1843,13 +1828,7 @@ function reconcileResolvedDeferred(
         activeDeferred.push(structuredClone(row));
     }
   }
-  const observedIds = new Set(
-    activeDeferred.flatMap((row) =>
-      [row.id, row.candidateId].filter(
-        (id): id is string => typeof id === "string",
-      ),
-    ),
-  );
+  const observedIds = new Set(activeDeferred.flatMap(coverageIds));
   // Equal timestamps cannot prove that a closure followed pending work.
   const pendingByTime = new Map<string, Set<string>>();
   const tiedPending = new Map<ScanDraftInput, Set<string>>();
@@ -1864,19 +1843,8 @@ function reconcileResolvedDeferred(
     tiedPending.set(source.input, pending);
   }
   const historical = sources.flatMap((source) => source.reviewState.deferred);
-  const candidateRows = historical.filter(
-    (row) =>
-      typeof row.candidateId === "string" ||
-      "candidate" in row ||
-      "finding" in row,
-  );
-  const candidateIds = new Set(
-    candidateRows.flatMap((row) =>
-      [row.id, row.candidateId].filter(
-        (id): id is string => typeof id === "string",
-      ),
-    ),
-  );
+  const candidateRows = historical.filter((row) => !genericDeferred(row));
+  const candidateIds = new Set(candidateRows.flatMap(coverageIds));
   const closures = new Map<
     string,
     NonNullable<DraftCoverage["resolvedDeferred"]>[number]
@@ -2626,7 +2594,7 @@ function sameSavedFinding(left: JsonObject, right: JsonObject): boolean {
   const reportIds = ["reportId", "ledgerRowId"].map((field) =>
     [left, right].map((finding) => {
       const value = (finding.extensions as JsonObject | undefined)?.[field];
-      return typeof value === "string" && value.trim() ? value : undefined;
+      return isNonEmptyString(value) ? value : undefined;
     }),
   );
   if (
@@ -2776,10 +2744,8 @@ function deferredEntryPresent(
           typeof previous.id === "string" &&
           current.id !== previous.id
         ) &&
-        [previous.id, previous.candidateId].some(
-          (id) =>
-            typeof id === "string" &&
-            (current.id === id || current.candidateId === id),
+        coverageIds(previous).some(
+          (id) => current.id === id || current.candidateId === id,
         )),
   );
 }
@@ -2809,10 +2775,10 @@ function coverageEntryPresent(
         ambiguousGenericEntry(original, ambiguousIds)
       )
         return isDeepStrictEqual(current, original);
-      const currentIdentities = coverageEntryIdentities(current);
       if (
-        coverageEntryIdentities(original).some((identity) =>
-          currentIdentities.includes(identity),
+        coverageIds(original).some(
+          (id) =>
+            id.trim() && (current.id === id || current.candidateId === id),
         )
       ) {
         return true;
@@ -2828,14 +2794,8 @@ function coverageEntryPresent(
   });
 }
 
-function coverageEntryIdentities(entry: JsonObject): string[] {
-  const stable: string[] = [];
-  for (const field of ["id", "candidateId"] as const) {
-    const value = entry[field];
-    if (typeof value === "string" && value.trim())
-      stable.push(`stable:${value}`);
-  }
-  return stable;
+function coverageIds(row: JsonObject): string[] {
+  return [row.id, row.candidateId].filter((id) => typeof id === "string");
 }
 
 /** Reducers cannot resolve source review by omitting its reviewState records. */
@@ -2917,29 +2877,17 @@ function findingIdentityCandidate(finding: JsonObject): string | undefined {
   return [
     (finding.extensions as JsonObject | undefined)?.candidateId,
     (finding.provenance as JsonObject | undefined)?.candidateId,
-  ].find(
-    (value): value is string =>
-      typeof value === "string" && Boolean(value.trim()),
-  );
+  ].find(isNonEmptyString);
 }
 
 function findingCandidateId(finding: JsonObject): string | undefined {
-  const provenance = finding.provenance;
-  if (
-    isObject(provenance) &&
-    typeof provenance.candidateId === "string" &&
-    provenance.candidateId.trim()
-  ) {
-    return provenance.candidateId;
-  }
-  const extensions = finding.extensions;
-  if (isObject(extensions)) {
-    for (const field of ["candidateId", "reportId", "ledgerRowId"] as const) {
-      const value = extensions[field];
-      if (typeof value === "string" && value.trim()) return value;
-    }
-  }
-  return undefined;
+  const extensions = asRecord(finding.extensions);
+  return [
+    asRecord(finding.provenance)?.candidateId,
+    extensions?.candidateId,
+    extensions?.reportId,
+    extensions?.ledgerRowId,
+  ].find(isNonEmptyString);
 }
 
 /** Return the existing sealed documents only after workbench completion succeeds. */
@@ -2955,54 +2903,18 @@ export async function getCodexSecurityCompletedScan(
     );
   }
 
-  const [manifest, findings] = await Promise.all([
-    readArtifactJsonObject(
-      context,
-      ["scan-manifest.json"],
-      "completed scan manifest",
-    ),
-    readArtifactJsonObject(
-      context,
-      ["findings.json"],
-      "completed scan findings",
-    ),
-  ]);
-  const scan = requireObject(manifest.scan, "completed scan manifest.scan");
-  const reviewState =
-    scan.coverageRef === undefined && scan.review !== undefined
-      ? reviewStateFromSummary(scan)
-      : await readArtifactJsonObject(
-          context,
-          ["coverage.json"],
-          "legacy scan review state",
-        );
-  if (
-    scan.id !== parsed.scanId ||
-    scan.status !== "completed" ||
-    typeof scan.sealedAt !== "string" ||
-    !scan.sealedAt ||
-    !Array.isArray(scan.artifacts) ||
-    findings.scanId !== parsed.scanId ||
-    reviewState.scanId !== parsed.scanId
-  ) {
-    throw new Error(
-      "completed scan: canonical documents do not match the sealed workbench scan.",
-    );
+  const { contract } = await loadSealedContract(context.root, {
+    expectedScanId: parsed.scanId,
+    pluginRoot: context.pluginRoot,
+  });
+  if (contract.manifest.scan.status !== "completed") {
+    throw new Error("completed scan: expected a completed manifest.");
   }
-
-  const review =
-    scan.coverageRef === undefined && scan.review !== undefined
-      ? scan.review
-      : {
-          excludedPaths: (reviewState.explicitExclusions as JsonObject[]).map(
-            (item) => item.pattern,
-          ),
-        };
   return {
     scanId: parsed.scanId,
-    manifest,
-    findings,
-    review: review as JsonObject,
+    manifest: contract.manifest,
+    findings: contract.findings,
+    review: contract.review,
   };
 }
 
@@ -3594,6 +3506,10 @@ function coalesceCandidateObservations(
       const provenance = finding.provenance;
       if (candidate && !findingIdentityCandidate(finding))
         provenance.candidateId = candidate;
+      if (owner && provenance.workerId === undefined) {
+        provenance.workerId = owner;
+        preserveFindingDetails(finding, raw[strongest]!);
+      }
       for (const index of selected) {
         if (index !== strongest) preserveFindingDetails(finding, raw[index]!);
         if (index !== first) result[index] = undefined;
@@ -3631,8 +3547,7 @@ function assignFindingIdentities(
     };
     const extensions = finding.extensions as JsonObject | undefined;
     const siblingSource = [extensions?.reportId, extensions?.ledgerRowId].find(
-      (value): value is string =>
-        typeof value === "string" && Boolean(value.trim()),
+      isNonEmptyString,
     );
     const ruleScopedAnchor = `${finding.ruleId}\0${identity.anchor}`;
     if (
@@ -3736,13 +3651,7 @@ function normalizeSurfaces(
   surfaces: DraftCoverage["surfaces"],
   previous: DraftCoverage["surfaces"] = [],
 ): DraftCoverage["surfaces"] {
-  const reservedSurfaceIds = new Set(
-    surfaces.flatMap((surface) =>
-      [surface.id, surface.candidateId].filter(
-        (id): id is string => typeof id === "string",
-      ),
-    ),
-  );
+  const reservedSurfaceIds = new Set(surfaces.flatMap(coverageIds));
   const previousConflict = (id: string, surface: JsonObject) =>
     previous.some(
       (row) =>

@@ -15,6 +15,7 @@ from workbench.retained_records import (
     _report_ids,
     _semantic_identifier,
     _semantic_identity_key,
+    raw_owner,
     raw_scope,
     same_raw_value,
 )
@@ -301,7 +302,54 @@ def same_raw_finding(
     return True
 
 
-def _same_published_finding(left: dict[str, Any], right: dict[str, Any], *, valid_finding) -> bool:
+def index_candidate_reports(
+    finding_sources, *, scoped_recovery, valid_finding, retained_finding_scope
+):
+    candidate_reports = {}
+    ambiguous_scoped_identities = set()
+    for relative, draft, source_owner in finding_sources:
+        visibility = {}
+        for finding in draft["findings"]:
+            if not valid_finding(finding):
+                continue
+            candidate = _identity_candidate(finding)
+            if source_owner and candidate and retained_finding_scope(relative, finding):
+                reports = candidate_reports.setdefault((raw_scope(finding), candidate), {})
+                reports.setdefault(source_owner, []).append(finding)
+            if not scoped_recovery or not isinstance(finding.get("identity"), dict):
+                continue
+            key = (
+                raw_owner(finding, source_owner),
+                _semantic_identity_key(finding, _finding_identity(finding)),
+                candidate,
+            )
+            in_scope = retained_finding_scope(relative, finding)
+            reports = visibility.setdefault(key, ({}, {}))
+            report_ids = _report_ids(finding)
+            for other_ids, other in reports[not in_scope].items():
+                if same_raw_finding(finding, other):
+                    ambiguous_scoped_identities.add((*key, report_ids))
+                    ambiguous_scoped_identities.add((*key, other_ids))
+            reports[in_scope][report_ids] = finding
+    return candidate_reports, ambiguous_scoped_identities
+
+
+def unambiguous_finding_owner(value, owner, group, candidate_reports):
+    if owner == group["owner"]:
+        return True
+    reports = candidate_reports.get((raw_scope(value), finding_candidate_id(value)), {})
+    if len(reports) < 2:
+        return True
+    parent = value if owner is None else group["latest"]
+    worker = group["owner"] if owner is None else owner
+    return {
+        registered
+        for registered, rows in reports.items()
+        if any(not _distinct_report_rows(parent, row) for row in rows)
+    } == {worker}
+
+
+def same_published_finding(left: dict[str, Any], right: dict[str, Any], *, valid_finding) -> bool:
     if not valid_finding(left) or not valid_finding(right):
         return False
     return (
@@ -323,3 +371,76 @@ def _same_published_finding(left: dict[str, Any], right: dict[str, Any], *, vali
             },
         )
     )
+
+
+def distinct_finding_groups(left: dict[str, Any] | None, right: dict[str, Any] | None) -> bool:
+    return (
+        left is not None
+        and right is not None
+        and _distinct_report_rows(left["latest"], right["latest"])
+    )
+
+
+def resolve_finding_identity_collisions(
+    findings,
+    identity_order,
+    retained_groups,
+    published_identity_positions,
+    bound_owners,
+    *,
+    stopped,
+    valid_finding,
+):
+    """Reserve published identities before allocating separate instances to siblings."""
+    identities: dict[bytes, list[tuple[str, dict[str, Any] | None, str | None]]] = {}
+    reserved_identities = {_semantic_identity_key(finding) for finding in identity_order}
+    # A restored historical anchor may coincide with a sibling's authored identity.
+    positions = sorted(
+        range(len(findings)),
+        key=lambda position: (
+            position not in published_identity_positions,
+            position in retained_groups and "identity" not in retained_groups[position]["latest"],
+        ),
+    )
+    for position in positions:
+        finding = findings[position]
+        if not valid_finding(finding):
+            continue
+        identity = finding.get("identity")
+        if not isinstance(identity, dict):
+            continue
+        key = _semantic_identity_key(finding)
+        variant = _finding_key(
+            finding,
+            bound_owners.get(position),
+            include_candidate=stopped or position not in published_identity_positions,
+        )
+        group = retained_groups.get(position)
+        previous = next(
+            (
+                entry
+                for entry in identities.get(key, [])
+                if entry[0] == variant and not distinct_finding_groups(group, entry[1])
+            ),
+            None,
+        )
+        if previous is not None and previous[2] is not None:
+            if identity.get("instance") != previous[2]:
+                finding.setdefault("provenance", {}).setdefault(
+                    "preservedIdentity", copy.deepcopy(identity)
+                )
+                identity["instance"] = previous[2]
+        elif previous is None and key in identities:
+            finding.setdefault("provenance", {}).setdefault(
+                "preservedIdentity", copy.deepcopy(identity)
+            )
+            base_instance = identity.get("instance", "saved")
+            suffix = 2
+            while True:
+                identity["instance"] = f"{base_instance}-{suffix}"
+                distinct = _semantic_identity_key(finding)
+                if distinct not in reserved_identities:
+                    reserved_identities.add(distinct)
+                    break
+                suffix += 1
+        identities.setdefault(key, []).append((variant, group, identity.get("instance")))
