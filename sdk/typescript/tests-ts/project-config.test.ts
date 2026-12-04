@@ -95,16 +95,27 @@ test("Deep preflight excludes executables from each checkout supplying its confi
     commands.push(`${alias}/../bin/codex.exe`);
   }
   for (const command of commands) {
-    await using client = new TestClient(config, {
-      environment: {
-        CODEX_HOME: join(root, "codex-home"),
-        CODEX_SECURITY_STATE_DIR: join(root, "state"),
+    for (const source of [
+      config,
+      {
+        codexOverrides: { skills: { config: [{ path: file, enabled: true }] } },
       },
-      resolveCodexCommand: () => ({ command }),
-    });
-    await expect(client.preflight(repo, options)).rejects.toThrow(
-      "protected configuration checkout",
-    );
+    ]) {
+      await using client = new TestClient(source, {
+        environment: {
+          CODEX_HOME: join(root, "codex-home"),
+          CODEX_SECURITY_STATE_DIR: join(root, "state"),
+        },
+        resolveCodexCommand: () => ({ command }),
+      });
+      const operation =
+        source === config
+          ? client.preflight(repo, options)
+          : client.run(repo, options);
+      await expect(operation).rejects.toThrow(
+        "protected configuration checkout",
+      );
+    }
   }
 });
 

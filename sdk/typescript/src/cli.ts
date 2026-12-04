@@ -482,10 +482,10 @@ import {
 } from "./validation-provider.js";
 import { resolveConfigPath, type AbsolutePath } from "./config-path.js";
 import {
-  absoluteModelFilePaths,
   deepScanOptions,
   requireDeepScanExecutable,
   resolveDeepScanConfig,
+  scanConfigSourcePaths,
 } from "./deep-config.js";
 import { SCAN_MODES } from "./scan-modes.js";
 import {
@@ -12456,16 +12456,22 @@ async function chooseInteractiveAuthentication(
       ),
       signal,
     );
+    const { model, nested } = scanConfigSourcePaths(
+      config,
+      undefined,
+      dependencies.environment,
+    );
     const paths = [
       ...(options.deepScan.executableSourcePaths ?? []),
       ...(legacy.sourcePaths ?? []),
-      ...absoluteModelFilePaths(config, dependencies.environment),
+      ...model,
     ];
-    if (paths.length)
+    if (paths.length || nested.length)
       await requireDeepScanExecutable(
         resolveCodexCommand(dependencies.environment).command,
         paths,
         signal,
+        nested,
       );
   }
   if (!(await abortable(() => hasStoredSignIn(signal), signal))) return auth;

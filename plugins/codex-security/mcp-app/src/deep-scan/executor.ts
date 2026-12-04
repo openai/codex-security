@@ -1,5 +1,6 @@
 import {
   outsideExecutableRoots,
+  workerConfigCheckoutSources,
   workerExecutableRoots,
 } from "./executable-roots.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -46,6 +47,7 @@ import {
   modelFilePath,
   readModelFileInputs,
   validateModelFileInputs,
+  workerConfigDocuments,
   workerModelInputConfig,
   type ModelFileInputs,
 } from "./model-file-inputs.js";
@@ -174,23 +176,37 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     environment: NodeJS.ProcessEnv,
     cwd: string,
     signal: AbortSignal,
-    config: Record<string, unknown>,
+    runtime: CodexSdkWorkerRuntimeSettings,
   ): Promise<BoundCodexExecutable> {
     const bind = async () => {
       const { artifactContext, configSourcePaths, modelFileInputs } =
         this.modelSettings;
       const target = artifactContext?.repoRoot;
       // Keep the original source boundaries even if executable selection needs a retry.
-      this.executableRoots ??= await workerExecutableRoots(target, [
-        ...(configSourcePaths ?? []),
-        ...Object.values(modelFileInputs ?? {}).flatMap((input) =>
-          input?.path ? [input.path] : [],
-        ),
-        ...modelFileSettings.flatMap((key) => {
-          const path = config[key];
-          return typeof path === "string" && path ? [path] : [];
-        }),
-      ]);
+      if (this.executableRoots === undefined) {
+        const nestedSources = workerConfigCheckoutSources(runtime.config, cwd);
+        for await (const { home, config } of workerConfigDocuments(
+          environment,
+          runtime.nativeProfile,
+          signal,
+        )) {
+          nestedSources.push(...workerConfigCheckoutSources(config, home));
+        }
+        this.executableRoots = await workerExecutableRoots(
+          target,
+          [
+            ...(configSourcePaths ?? []),
+            ...Object.values(modelFileInputs ?? {}).flatMap((input) =>
+              input?.path ? [input.path] : [],
+            ),
+            ...modelFileSettings.flatMap((key) => {
+              const path = runtime.config[key];
+              return typeof path === "string" && path ? [path] : [];
+            }),
+          ],
+          nestedSources,
+        );
+      }
       return bindCodexExecutable(
         environment,
         cwd,
@@ -439,7 +455,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         childEnv,
         originalCwd,
         request.signal,
-        runtimeSettings.config,
+        runtimeSettings,
       );
       await verifyBoundCodexExecutable(executable, request.signal);
       const preflightOptions = {
