@@ -39,7 +39,10 @@ _FINAL_FEED_WARNING = (
 
 
 def _supports_feed(scan: sqlite3.Row) -> bool:
-    return scan["mode"] in {"standard", "diff", "deep"} and scan["launch_kind"] != "import"
+    if scan["mode"] not in {"standard", "diff", "deep"} or scan["launch_kind"] == "import":
+        return False
+    recipe = json.loads(scan["recipe_json"] or "{}")
+    return recipe.get("_codexSecurityHostedScanId") != scan["id"]
 
 
 def preview(finding: dict[str, Any]) -> dict[str, Any]:
@@ -73,6 +76,16 @@ def record_checkpoint_updates(connection, scan, manifest, findings, scope, *, wo
         return
     exclusions = requested_exclude_paths(scan)
     visible = findings["findings"]
+    if worker_batch and any(
+        not isinstance(finding, dict)
+        or not isinstance(finding.get("locations"), list)
+        or any(
+            not isinstance(row, dict) or not isinstance(row.get("path"), str)
+            for row in finding["locations"]
+        )
+        for finding in visible
+    ):
+        raise ContractError("A Deep Scan finding has malformed locations.")
     if worker_batch or scope is not None or exclusions:
         visible = [f for f in visible if finding_within_scope(f, scope, exclusions)]
     if worker_batch:
