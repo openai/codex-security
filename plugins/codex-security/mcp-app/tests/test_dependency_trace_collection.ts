@@ -648,8 +648,9 @@ test("exact-file batches expose caller-rule followups and reject changed source 
   assert.equal(result.complete, false);
   assert.ok(
     result.scopes.some(
-      ({ scope, reason }) =>
-        scope.symbol === "inner" && /model-authored rules/.test(reason ?? ""),
+      ({ reason, evidence }) =>
+        /model-authored rules/.test(reason ?? "") &&
+        evidence.some(({ step }) => step.from.name === "inner"),
     ),
   );
   const followed = await tracer.trace({

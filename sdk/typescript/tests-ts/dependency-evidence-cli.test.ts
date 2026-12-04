@@ -5,7 +5,11 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
 import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
-import { synthesisAnswer } from "./support/dependency-report-fixtures.js";
+import {
+  synthesisAnswer,
+  submitDependencyAnswer,
+  checkReportSchema,
+} from "./support/dependency-report-fixtures.js";
 import type { PremiseRef } from "../src/exploitability/analyzers/repository/review-queue.js";
 import { main, readSkillCommandOutput } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
@@ -17,31 +21,6 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 async function* commandOutput(...events: object[]) {
   for (const event of events) yield JSON.stringify(event) + "\n";
 }
-
-test("check advertises a single report schema for every analyzer", async () => {
-  const { stdout, stderr, runCli } = createCliTest(main);
-  expect(
-    await runCli(
-      ["exploitability", "check", "--schema", "--json"],
-      dependencies({
-        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-      }),
-    ),
-    stderr.text(),
-  ).toBe(0);
-  const schema = JSON.parse(stdout.text()).output.anyOf.find(
-    (variant: { type: string }) => variant.type === "object",
-  );
-  expect(schema.required).toEqual(
-    expect.arrayContaining([
-      "schemaVersion",
-      "subject",
-      "status",
-      "vulnerabilities",
-    ]),
-  );
-  expect(schema.properties.schemaVersion.const).toBe(3);
-});
 
 function approve({ id, revision, hash }: PremiseRef) {
   return {
@@ -199,10 +178,14 @@ test.each([
 
 test.each(["inline", "native"] as const)(
   "a reviewed check using the %s profile calls only selected evidence sources and reviews the original replies",
-  checkReviewed,
+  (source) => checkReviewed(source),
 );
 
-async function checkReviewed(source: "inline" | "native") {
+test("an explicit Cyber access program reaches investigator and reviewer turns", async () => {
+  await checkReviewed("inline", true);
+});
+
+async function checkReviewed(source: "inline" | "native", blue = false) {
   await using repo = await scopedTemporaryDirectory("dependency-evidence-cli-");
   await commitFixture(repo.path);
   const server = { command: "fixture-server", enabled_tools: ["read_build"] };
@@ -237,7 +220,6 @@ async function checkReviewed(source: "inline" | "native") {
   );
   const result = { content: [{ type: "text", text: "Build unavailable." }] };
   const wireReceipts = new Map<string, Record<string, unknown>>();
-  let traceSearchedPaths: string[] | undefined;
   let reviewed = false;
   const { stdout, stderr, runCli } = createCliTest(main);
   const reportPath = join(repo.path, "report.json");
@@ -250,7 +232,8 @@ async function checkReviewed(source: "inline" | "native") {
       "--config",
       config,
       "--codex",
-      'model_provider="openrouter"',
+      `model_provider="${blue ? "openai" : "openrouter"}"`,
+      ...(blue ? ["--cyber-access-program", "daybreak_blue"] : []),
       "--codex",
       "features.multi_agent_v2.max_concurrent_threads_per_session=49",
       "--codex",
@@ -281,13 +264,34 @@ async function checkReviewed(source: "inline" | "native") {
       },
       async onCodex(args, output, _environment, prompt) {
         expect(args.join(" ")).not.toContain("synthetic-private-value");
-        expect(args).toContain('model_provider="openrouter"');
+        expect(args).toContain(
+          `model_provider="${blue ? "openai" : "openrouter"}"`,
+        );
         expect(args).toContain('model="fixture-model"');
         expect(args[0]).toBe(output?.appServer ? "app-server" : "exec");
+        if (blue) {
+          if (output?.appServer)
+            expect(output.appServer.cyberAccessProgram).toBe("daybreak_blue");
+          else {
+            expect(args).toContain("--cyber-access-program");
+            expect(args[args.indexOf("--cyber-access-program") + 1]).toBe(
+              "daybreak_blue",
+            );
+          }
+          expect(
+            parseToml(args.find((v) => v.startsWith("features="))!)["features"],
+          ).toMatchObject({ api_key_cyber_access_programs: true });
+        }
+        expect(output?.command).toBe("exploitability");
         expect(requestMetadata(args)).toMatchObject({
           codex_security_surface: "cli",
-          codex_security_command: "exploitability check",
+          codex_security_command: "exploitability",
         });
+        const guidance = parseToml(
+          args.find((v) => v.startsWith("developer_instructions="))!,
+        )["developer_instructions"];
+        expect(guidance).toContain("Never run `git grep`");
+        expect(guidance).toContain("rg --no-config --threads 1");
         const text = (prompt ?? output?.appServer?.prompt)!;
         const synthesis = synthesisAnswer(text);
         if (synthesis) {
@@ -348,12 +352,12 @@ async function checkReviewed(source: "inline" | "native") {
           expect(
             output!.investigationServers!["dependency_investigation"],
           ).toMatchObject({ default_tools_approval_mode: "approve" });
-          expect(listed).toContain("read_dependency_evidence");
+          expect(listed).toContain("read-evidence");
           for (const write of [
-            "submit_dependency_claims",
-            "submit_dependency_assessments",
-            "update_codex_security_graph",
-            "resolve_codex_security_services",
+            "record-claims",
+            "record-assessments",
+            "update-graph",
+            "resolve-services",
           ])
             expect(listed).not.toContain(write);
           expect(payload.evidence).toMatchObject([
@@ -364,13 +368,12 @@ async function checkReviewed(source: "inline" | "native") {
           );
           reviewed = true;
         } else {
-          expect(output?.appServer?.resumableCoordinator).toBe(true);
           const requests: { method?: string; params?: object }[] = [];
           await readSkillCommandOutput(
             commandOutput({
               id: 2,
               result: {
-                thread: { id: "investigator", ephemeral: true },
+                thread: { id: "investigator", ephemeral: false },
                 activePermissionProfile: { id: "dependency_investigation" },
                 model: "fixture",
                 modelProvider: "fixture",
@@ -380,7 +383,9 @@ async function checkReviewed(source: "inline" | "native") {
             {
               ...output!.appServer!,
               linkedEvidence: undefined,
-              cyberAccessProgram: "standard",
+              cyberAccessProgram: blue
+                ? output!.appServer!.cyberAccessProgram
+                : "standard",
               input: new Writable({
                 write(chunk, _encoding, done) {
                   requests.push(JSON.parse(chunk.toString()));
@@ -391,7 +396,9 @@ async function checkReviewed(source: "inline" | "native") {
           );
           expect(
             requests.find((r) => r.method === "turn/start")?.params,
-          ).toMatchObject({ cyberAccessProgram: "standard" });
+          ).toMatchObject({
+            cyberAccessProgram: blue ? "daybreakBlue" : "standard",
+          });
           expect(output?.investigationServers).toEqual({
             builds: server,
             dependency_investigation: expect.objectContaining({
@@ -406,8 +413,8 @@ async function checkReviewed(source: "inline" | "native") {
             max_concurrent_threads_per_session: 49,
             default_subagent_reasoning_effort: "xhigh",
           });
-          expect(listed).toContain("trace_codex_security_code");
-          expect(listed).toContain("submit_dependency_assessments");
+          expect(listed).toContain("trace-code");
+          expect(listed).toContain("record-assessments");
           expect(args.find((s) => s.startsWith("mcp_servers="))).toContain(
             "read_build",
           );
@@ -415,7 +422,7 @@ async function checkReviewed(source: "inline" | "native") {
           // The plugin's in-memory partial scope has optional undefined properties.
           for (const [name, arguments_] of [
             [
-              "trace_codex_security_code",
+              "trace-code",
               {
                 package: "sample",
                 paths: ["."],
@@ -426,7 +433,7 @@ async function checkReviewed(source: "inline" | "native") {
               },
             ],
             [
-              "trace_codex_security_code",
+              "trace-code",
               {
                 package: "fixture",
                 files: ["package.json"],
@@ -442,20 +449,16 @@ async function checkReviewed(source: "inline" | "native") {
                 ],
               },
             ],
-            ["query_codex_security_graph", { node: "caller.js" }],
+            ["query-graph", { node: "caller.js" }],
           ] as const) {
             const reply = await call("tools/call", {
               name,
               arguments: arguments_,
             });
             const value = JSON.parse(reply.content![0]!.text);
-            if (
-              name === "trace_codex_security_code" &&
-              !("rules" in arguments_)
-            ) {
+            if (name === "trace-code" && !("rules" in arguments_)) {
               expect(value.coverage.complete).toBe(false);
               expect(value.coverage.partial.length).toBeGreaterThan(0);
-              traceSearchedPaths = value.coverage.searched_paths;
             }
             const original = {
               server: "dependency_investigation",
@@ -465,20 +468,21 @@ async function checkReviewed(source: "inline" | "native") {
             };
             wireReceipts.set(dependencyRecordHash(original), original);
           }
-          await readSkillCommandOutput(
-            commandOutput(
-              {
-                type: "turn.completed",
-                usage: {
-                  input_tokens: 12,
-                  cached_input_tokens: 2,
-                  output_tokens: 6,
-                },
-              },
-              {
-                type: "item.completed",
+          const events = output!.appServer!.linkedEvidence!;
+          events.usage!({
+            input_tokens: 12,
+            cached_input_tokens: 2,
+            cache_write_input_tokens: 0,
+            output_tokens: 6,
+            reasoning_output_tokens: 0,
+            total_tokens: 18,
+          });
+          await events.item(
+            {
+              method: "item/completed",
+              params: {
                 item: {
-                  type: "mcp_tool_call",
+                  type: "mcpToolCall",
                   status: "completed",
                   server: "builds",
                   tool: "read_build",
@@ -486,11 +490,14 @@ async function checkReviewed(source: "inline" | "native") {
                   result,
                 },
               },
-            ),
-            undefined,
-            output?.onExecEvent,
+            },
+            async () => {
+              throw Error("Unexpected resource read");
+            },
+            { threadId: "investigator", callId: "build" },
           );
-          output!.stdout.write(
+          await submitDependencyAnswer(
+            output,
             JSON.stringify({
               uses: [],
               limitations: ["No running build was established."],
@@ -505,30 +512,17 @@ async function checkReviewed(source: "inline" | "native") {
   expect(reviewed).toBe(true);
   const json = JSON.parse(stdout.text());
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(json);
+  if (source === "inline") await checkReportSchema(json);
   const report = exploitabilityReportSchema.parse(json);
   const events = (await readFile(eventsPath, "utf8"))
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
-  expect(events.filter((e) => e.type === "access_program")).toEqual([
-    expect.objectContaining({
-      schemaVersion: 1,
-      subject: "sample",
-      program: "standard",
-    }),
+  expect([...new Set(events.map((event) => event.type))]).toEqual([
+    "stage",
+    "report_ready",
+    "finished",
   ]);
-  const trace = events.find(
-    (e) =>
-      e.type === "activity_finished" &&
-      e.activity === "trace" &&
-      e.scope?.symbol === "decode",
-  );
-  expect(trace).toMatchObject({
-    outcome: "partial",
-    scope: { directories: ["."] },
-  });
-  // The requested directory is only reported as searched if a search completed.
-  expect(trace.searchedPaths ?? []).toEqual(traceSearchedPaths);
   expect(events.find((e) => e.type === "report_ready")).toMatchObject({
     path: reportPath,
     verdicts: { unknown: 1 },
@@ -537,7 +531,6 @@ async function checkReviewed(source: "inline" | "native") {
     type: "finished",
     outcome: "completed",
   });
-  expect(stderr.text()).toContain("standard");
   expect(stderr.text()).toContain(reportPath);
   expect(stderr.text()).not.toContain("\u001b");
   expect(report.subject).toEqual({
@@ -612,7 +605,8 @@ async function checkCoordinatorOutput(format: keyof typeof outputFlags) {
           return 0;
         }
         const packet = JSON.parse(text.split("\n\n").at(-1)!);
-        output!.stdout.write(
+        await submitDependencyAnswer(
+          output,
           JSON.stringify(
             packet.claims
               ? { decisions: packet.claims.map(approve) }

@@ -107,7 +107,10 @@ for (const assignment of [
             sources: [{ id: 0, same: true, survivingPaths: [] }],
           });
         const rows = input as Row[];
-        if (rows.length > 2) throw new Error("context_length_exceeded");
+        if (rows.length > 2)
+          throw new Error(
+            "Input exceeds the maximum length of 1048576 characters (actual 5,047,254)",
+          );
         const overlaps = rows.every(({ title }) => title !== "Unrelated");
         const answer = JSON.parse(
           grade(rows, (row) => (overlaps ? "common" : row.title)),
