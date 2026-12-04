@@ -41,6 +41,9 @@ from workbench_test_support import (
 from workbench_test_support import (
     create_cli_scan as create_cli_scan,
 )
+from workbench_test_support import (
+    mark_incomplete_coverage as mark_incomplete_coverage,
+)
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
 FINALIZER = SCRIPT.with_name("finalize_scan_contract.py")

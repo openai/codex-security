@@ -1194,6 +1194,20 @@ def finalize_cli_scan(scan_dir: Path) -> None:
     subprocess.run([sys.executable, str(finalizer), "--scan-dir", str(scan_dir)], check=True)
 
 
+def mark_incomplete_coverage(
+    scan_dir: Path, path: str = "src/extract.py", *, completeness: str = "complete"
+) -> None:
+    coverage_path = scan_dir / "coverage.json"
+    coverage = json.loads(coverage_path.read_text())
+    if completeness != "complete":
+        coverage["completeness"] = completeness
+    coverage["surfaces"][0]["disposition"] = "needs_follow_up"
+    coverage["deferred"] = [
+        {"id": "unreviewed-path", "reason": "Review incomplete", "paths": [path]}
+    ]
+    coverage_path.write_text(json.dumps(coverage))
+
+
 def create_cli_scan(
     state_dir: Path,
     root: Path,
@@ -1290,15 +1304,7 @@ def create_cli_scan(
                 findings["findings"].append(additional)
         findings_path.write_text(json.dumps(findings))
     if follow_up or completeness != "complete":
-        coverage_path = scan_dir / "coverage.json"
-        coverage = json.loads(coverage_path.read_text())
-        if completeness != "complete":
-            coverage["completeness"] = completeness
-        coverage["surfaces"][0]["disposition"] = "needs_follow_up"
-        coverage["deferred"] = [
-            {"id": "unreviewed-path", "reason": "Review incomplete", "paths": [deferred_path]}
-        ]
-        coverage_path.write_text(json.dumps(coverage))
+        mark_incomplete_coverage(scan_dir, deferred_path, completeness=completeness)
     if inline_review:
         manifest_path = scan_dir / "scan-manifest.json"
         manifest = json.loads(manifest_path.read_text())

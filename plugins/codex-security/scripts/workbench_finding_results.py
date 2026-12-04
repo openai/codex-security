@@ -83,23 +83,17 @@ def finding_result(
     severity = severity if isinstance(severity, dict) else {}
     locations = []
     excerpt_locations = []
+    current_target = connection.execute(
+        "SELECT current_path FROM security_targets WHERE id = ?", (scan["target_id"],)
+    ).fetchone()
+    current_path = current_target["current_path"] if current_target is not None else None
     try:
         target = require_scan_target_identity(
             scan,
-            target_path=scan["target_path"] if scan["target_device"] is not None else None,
+            target_path=current_path if current_path != scan["target_path"] else None,
         )
     except SystemExit:
-        current_target = connection.execute(
-            "SELECT current_path FROM security_targets WHERE id = ?", (scan["target_id"],)
-        ).fetchone()
-        try:
-            target = (
-                require_scan_target_identity(scan, target_path=current_target["current_path"])
-                if current_target is not None
-                else None
-            )
-        except SystemExit:
-            target = None
+        target = None
     for row in connection.execute(
         f"""
         SELECT relative_path, start_line, end_line, role

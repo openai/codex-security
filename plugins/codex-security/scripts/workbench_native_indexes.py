@@ -171,11 +171,6 @@ def _indexed_findings(
     if exclude_scan_id is not None:
         selected_filter += " AND scans.id != ?"
         selected_values = (*selected_values, exclude_scan_id)
-    if through_admission_sequence is not None:
-        selected_filter += (
-            " AND scans.id IN (SELECT scan_id FROM scan_admissions WHERE sequence <= ?)"
-        )
-        selected_values = (*selected_values, through_admission_sequence)
     admitted = json.dumps(
         [
             row["id"]
@@ -284,6 +279,11 @@ def _indexed_findings(
         if query
         else "0"
     )
+    # Saved links establish identity even when a later scan proved the match.
+    # The comparison boundary limits the evidence used to determine triage.
+    if through_admission_sequence is not None:
+        target_filter += " AND admissions.sequence <= ?"
+        target_values = (*target_values, through_admission_sequence)
     grouped: dict[tuple[tuple[str, str], str], list[sqlite3.Row]] = {}
     for row in connection.execute(
         f"""
