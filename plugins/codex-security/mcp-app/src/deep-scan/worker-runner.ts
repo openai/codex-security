@@ -435,24 +435,21 @@ export class DeepScanWorkerRunner {
           ...baseMutation,
           error: deepScanErrorMessage(normalized),
         });
-        if (
-          validationStarted &&
-          !discovery &&
-          activeThreadId &&
-          isMissingWorkerResult(normalized, artifactDir)
-        ) {
+        const missingResult =
+          validationStarted && isMissingWorkerResult(normalized, artifactDir);
+        if (activeThreadId && (!validationStarted || missingResult)) {
           // A missing result does not establish whether source review finished.
           // Resume the conversation to finish review or save blocked progress.
           resumableThreadId = activeThreadId;
-          continuationPrompt = standardScanCompletionContinuation(attempt);
-        } else if (!validationStarted && activeThreadId) {
-          resumableThreadId = activeThreadId;
-          continuationPrompt = undefined;
+          continuationPrompt = missingResult
+            ? standardScanCompletionContinuation(attempt)
+            : undefined;
+          await this.archiveWorkerAttempt(artifactDir, attempt, true);
         } else {
           resumableThreadId = undefined;
           continuationPrompt = undefined;
           await this.archiveWorkerAttempt(artifactDir, attempt);
-          if (validationStarted && !discovery) {
+          if (validationStarted) {
             executionPromptPath = await writeValidationRetryPrompt({
               basePromptPath: promptPath,
               destinationPath: join(
@@ -464,9 +461,6 @@ export class DeepScanWorkerRunner {
               error: normalized,
             });
           }
-        }
-        if (resumableThreadId) {
-          await this.archiveWorkerAttempt(artifactDir, attempt, true);
         }
         await finishAttempt("failed");
         const delayMs = Math.ceil(

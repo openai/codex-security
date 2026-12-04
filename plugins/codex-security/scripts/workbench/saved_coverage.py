@@ -69,6 +69,17 @@ def _inherit_coverage_sources(
                 paths.append(relative)
 
 
+def _reserved_coverage_ids(rows: list[Any], field: str) -> set[str]:
+    keys = ("id", "candidateId") if field == "deferred" else ("id",)
+    return {
+        value
+        for row in rows
+        if isinstance(row, dict)
+        for key in keys
+        if isinstance(value := row.get(key), str)
+    }
+
+
 def _infer_saved_coverage_ids(all_sources) -> set[int]:
     inferred_coverage_ids: set[int] = set()
     for field in ("deferred", "surfaces"):
@@ -81,11 +92,7 @@ def _infer_saved_coverage_ids(all_sources) -> set[int]:
             )
         for _, draft, owner in all_sources:
             rows = _coverage_rows(draft["reviewState"], field)
-            reserved = {
-                row["id"]
-                for row in rows
-                if isinstance(row, dict) and isinstance(row.get("id"), str)
-            }
+            reserved = _reserved_coverage_ids(rows, field)
             for row in rows:
                 if not isinstance(row, dict) or "id" in row:
                     continue
@@ -662,11 +669,7 @@ class SavedCoverageOrigins:
                 if field == "surfaces"
                 else None
             )
-            reserved = {
-                row["id"]
-                for row in current_rows
-                if isinstance(row, dict) and isinstance(row.get("id"), str)
-            }
+            reserved = _reserved_coverage_ids(current_rows, field)
             # One snapshot can consume each established occurrence only once.
             unmatched = list(occurrences)
             added = []

@@ -207,7 +207,10 @@ test("an accepted retry reconciles each occurrence of legacy ID-less surfaces an
 
 for (const kind of ["candidate reservation", "generated reuse"] as const) {
   test(`saved generic task inference preserves ${kind}`, async (t) => {
-    const f = await workerHistoryFixture(t, 2);
+    const f = await workerHistoryFixture(
+      t,
+      kind === "candidate reservation" ? 3 : 2,
+    );
     const previous =
       kind === "candidate reservation"
         ? [{ id: "owned", reason: "Synthetic generic task" }]
@@ -231,7 +234,7 @@ for (const kind of ["candidate reservation", "generated reuse"] as const) {
           ];
     const archive = path.join(f.workerRoot, "attempts/attempt-01/result.json");
     await mkdir(path.dirname(archive), { recursive: true });
-    const saved = JSON.stringify({
+    const archivedDraft = {
       scanId,
       findings: [],
       complete: false,
@@ -241,9 +244,27 @@ for (const kind of ["candidate reservation", "generated reuse"] as const) {
         explicitExclusions: [],
         deferred: previous,
       },
-    });
+    };
+    const saved = JSON.stringify(archivedDraft);
     const terminal = JSON.stringify(reviewDraft(true, { deferred: current }));
     await writeFile(archive, saved);
+    if (kind === "candidate reservation") {
+      const secondArchive = path.join(
+        f.workerRoot,
+        "attempts/attempt-02/result.json",
+      );
+      await mkdir(path.dirname(secondArchive), { recursive: true });
+      await writeFile(
+        secondArchive,
+        JSON.stringify({
+          ...archivedDraft,
+          coverage: {
+            ...archivedDraft.coverage,
+            deferred: [{ ...previous[0], id: "independent" }],
+          },
+        }),
+      );
+    }
     await writeFile(f.resultPath, terminal);
     const { result, coverage } = await f.readAccepted();
     assert.equal(await readFile(archive, "utf8"), saved);
@@ -251,7 +272,8 @@ for (const kind of ["candidate reservation", "generated reuse"] as const) {
     const rows = result.reviewState.deferred;
     if (kind === "candidate reservation") {
       assert.equal(rows[0].reason, "Synthetic generic task");
-      assert.notEqual(rows[0].id, "owned");
+      assert.equal(rows[0].id, "independent");
+      assert.equal(coverage.deferred[0].provenance.attempt, 2);
       assert.equal(
         rows.find(
           (row: { candidateId?: string }) => row.candidateId === "owned",

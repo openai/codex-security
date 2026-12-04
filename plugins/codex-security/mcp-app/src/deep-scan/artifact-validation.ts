@@ -418,6 +418,12 @@ export function scanCoverage(
     string,
     Map<unknown, JsonObject | undefined>
   >();
+  const reservedIds = (field: string, rows: JsonObject[]) =>
+    new Set(
+      rows.flatMap((row) =>
+        field === "deferred" ? [row.id, row.candidateId] : [row.id],
+      ),
+    );
   const comparable = (field: string, row: unknown) => {
     let rows = comparableRows.get(field);
     if (rows === undefined) {
@@ -506,7 +512,7 @@ export function scanCoverage(
         (row) =>
           typeof row === "string" ? { question: row } : (asRecord(row) ?? {}),
       );
-      const reserved = new Set(rows.map((row) => row.id));
+      const reserved = reservedIds(field, rows);
       // Preserve each snapshot's occurrence count before assigning its later names.
       const unmatched = [...occurrences];
       const added: Origin[] = [];
@@ -567,10 +573,9 @@ export function scanCoverage(
       if (source === undefined && row !== undefined) {
         source = row;
         sourceSurface = surfaces.get(row);
-        reserved = new Set(
-          ((coverage[field] as JsonObject[] | undefined) ?? []).map(
-            (row) => row.id,
-          ),
+        reserved = reservedIds(
+          field,
+          (coverage[field] as JsonObject[] | undefined) ?? [],
         );
       }
     }

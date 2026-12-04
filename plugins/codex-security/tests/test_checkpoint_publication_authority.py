@@ -2079,7 +2079,9 @@ def test_terminal_coverage_replacement_does_not_cross_into_a_partial_attempt(
             )
     saved = workbench_api["saved_results"]
     scan.fail()
-    current = scan.checkpoint(directory, complete=current_terminal, mtime_ns=current_checkpoint_time)
+    current = scan.checkpoint(
+        directory, complete=current_terminal, mtime_ns=current_checkpoint_time
+    )
     select_checkpoint(directory, current, mtime_ns=300)
 
     with monkeypatch.context() as patch:

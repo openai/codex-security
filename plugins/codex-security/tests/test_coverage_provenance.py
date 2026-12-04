@@ -71,6 +71,37 @@ def test_changed_coverage_matches_each_snapshot_without_replaying_prefixes(
     assert sources == original
 
 
+def test_candidate_deferred_id_is_reserved_during_recovery(workbench_api, tmp_path):
+    from workbench.saved_coverage import SavedCoverageOrigins, _infer_saved_coverage_ids
+
+    worker = {"id": "synthetic-worker", "attempt": 2}
+    old = "worker/attempts/attempt-1/result.json"
+    current = "worker/output/result.json"
+    generic = {"reason": "Review another call site"}
+    candidate = {"candidateId": "pending", "reason": "Validate the candidate"}
+    previous = {
+        "deferred": [{**generic, "id": "pending"}, {**generic, "id": "independent"}],
+    }
+    latest = {"deferred": [generic, candidate]}
+    sources = [
+        (old, {"reviewState": previous}, worker["id"]),
+        (current, {"reviewState": latest}, worker["id"]),
+    ]
+
+    inferred = _infer_saved_coverage_ids(sources)
+    assert generic["id"] == "independent"
+    origins = SavedCoverageOrigins(
+        sources,
+        inferred,
+        {"worker/attempts/attempt-1": (worker["id"], 1)},
+        lambda relative, row, owner: [],
+        tmp_path,
+    )
+    assert origins.attempt("deferred", 1, worker, latest) == 1
+    assert origins.origins[(current, "deferred", 1)] == (1, old, 2)
+    assert origins.attempt("deferred", 2, worker, latest) == 2
+
+
 def add_discovery_attempt(connection, scan, attempt, *, canonical_output=True):
     result = scan.add_worker(connection)
     worker_id = result.parent.name
