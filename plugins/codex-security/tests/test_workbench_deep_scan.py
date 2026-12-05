@@ -9,13 +9,14 @@ import runpy
 import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from test_workbench_setup_and_migrations import create_historical_database
 from workbench_test_support import (
     attach_continuation,
     begin_deep_scan,
@@ -138,47 +139,23 @@ def test_target_admission_stops_at_the_first_non_directory_entry(
 
 
 def restore_v53_schema(state_dir: Path) -> None:
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute("ALTER TABLE scans DROP COLUMN completed_scope_file_count")
-        connection.execute("ALTER TABLE scans DROP COLUMN finalized_review_json")
-        connection.execute("ALTER TABLE scans DROP COLUMN investigation_policy")
-        connection.execute("DROP TRIGGER retain_unverified_deep_scan_worker_attempt")
-        connection.execute("ALTER TABLE deep_scan_runs DROP COLUMN worker_usage_gap")
-        connection.execute("DROP TRIGGER classify_legacy_scan_recipe")
-        connection.execute("DROP VIEW scan_lifecycles")
-        connection.execute("ALTER TABLE scans DROP COLUMN windows_resume_target_identity")
-        connection.execute("ALTER TABLE scans DROP COLUMN windows_resume_output_identity")
-        connection.execute("ALTER TABLE scans DROP COLUMN log_completed_at")
-        connection.execute("ALTER TABLE scans DROP COLUMN launch_kind")
-        connection.execute("ALTER TABLE scans DROP COLUMN launch_plugin_version")
-        connection.execute("ALTER TABLE scans DROP COLUMN launch_package_version")
-        connection.execute("ALTER TABLE scans DROP COLUMN launch_surface")
-        connection.executescript("""
-            DROP TABLE external_finding_publications;
-            DROP TABLE external_finding_import_members;
-            DROP TABLE external_finding_imports;
-            DROP TRIGGER scans_assign_inserted_completion_sequence;
-            DROP TRIGGER scans_assign_updated_completion_sequence;
-            DROP INDEX scans_completion_sequence;
-            DROP INDEX scans_by_target_path;
-            DROP INDEX scans_by_repository_generation;
-            DROP INDEX security_targets_by_repository_identity;
-            ALTER TABLE scans DROP COLUMN completion_sequence;
-            ALTER TABLE scans DROP COLUMN repository_generation;
-            ALTER TABLE security_targets DROP COLUMN repository_identity;
-            ALTER TABLE security_targets DROP COLUMN git_checkout_root;
-            ALTER TABLE workspaces DROP COLUMN rejected_checkout_roots_json;
-            ALTER TABLE workspaces DROP COLUMN target_path_unvalidated;
-        """)
-        connection.execute(
-            "ALTER TABLE scan_severity_classifications DROP COLUMN rubric_binding_json"
-        )
-        connection.execute("ALTER TABLE deep_scan_runs DROP COLUMN service_tier")
-        connection.execute("ALTER TABLE deep_scan_runs DROP COLUMN terminal_reviewed_surface_count")
-        connection.execute("ALTER TABLE scans DROP COLUMN retained_checkpoint_heads_json")
-        connection.execute("ALTER TABLE workspaces DROP COLUMN deep_scan_config_json")
-        connection.execute("ALTER TABLE deep_scan_runs DROP COLUMN pending_target_project_path")
-        connection.execute("DELETE FROM schema_migrations WHERE version > 53")
+    """Project the scan created by the current CLI into the schema used before its upgrade."""
+    version = 53
+    historical, _ = create_historical_database(before_version=version + 1)
+    with closing(historical), closing(sqlite3.connect(state_dir / "workbench.sqlite3")) as current:
+        historical.execute("BEGIN")
+        historical.execute("PRAGMA defer_foreign_keys = ON")
+        for (table,) in historical.execute("SELECT name FROM sqlite_master WHERE type = 'table'"):
+            columns = "rowid, " + ", ".join(
+                row["name"] for row in historical.execute(f"PRAGMA table_info({table})")
+            )
+            condition = f" WHERE version <= {version}" if table == "schema_migrations" else ""
+            rows = current.execute(f"SELECT {columns} FROM {table}{condition}")
+            historical.execute(f"DELETE FROM {table}")
+            placeholders = ", ".join("?" for _ in rows.description)
+            historical.executemany(f"INSERT INTO {table} ({columns}) VALUES ({placeholders})", rows)
+        historical.commit()
+        historical.backup(current)
 
 
 def claim_deep_scan_coordinator(
