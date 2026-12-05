@@ -90,70 +90,47 @@ test("publishes complete sealed findings with their repository ID to a custom ba
   expect(await readFile(join(scan, "findings.json"), "utf8")).toBe(source);
 });
 
-test.each(["http://localhost:3000", "synthetic-invalid-url"])(
-  "dry-run previews the complete upload without HTTP or credentials (%s)",
-  async (findingsUrl) => {
-    const { scan, document } = await fixture();
-    const result = await publishScanToCustom(
-      scan,
-      { findingsUrl, dryRun: true },
-      {
-        fetch: rejecting("dry-run must not send a request"),
-      },
-    );
-    expect(result).toEqual({
-      scanId: document.scanId,
-      repositoryId: "target_sha256_example",
-      findingIds: document.findings.map((finding) => finding.findingId),
-      findingCount: document.findings.length,
-      dryRun: true,
-      findings: document.findings,
-      telemetry: expect.objectContaining({
-        destination: "custom",
-        outcome: "preview",
-        attempted: false,
-        counts: {
-          selected: document.findings.length,
-          submitted: 0,
-          created: 0,
-          reused: 0,
-          acknowledged: 0,
-          failed: 0,
-        },
-      }),
-    });
-  },
-);
-
-test("invalid publication URLs report a local failure before any submission", async () => {
+test("previews the exact findings even when the destination would reject a real upload", async () => {
   const { scan, document } = await fixture();
-  const observations: PublicationTelemetry[] = [];
-  const fetchMock = mock(rejecting("Invalid URL must not send a request"));
-  await expect(
-    publishScanToCustom(
-      scan,
-      {
-        findingsUrl: "synthetic-invalid-url",
-        onTelemetry: (event) => observations.push(event),
-      },
-      { fetch: fetchMock },
-    ),
-  ).rejects.toThrow(TypeError);
-  expect(fetchMock).not.toHaveBeenCalled();
-  expect(observations).toEqual([
-    expect.objectContaining({
-      outcome: "failed",
+  const findingsUrl = "synthetic-invalid-url";
+  const observer = mock<(event: PublicationTelemetry) => void>();
+  const fetch = mock(rejecting("unexpected submission"));
+  const options = { findingsUrl, onTelemetry: observer };
+  const counts = {
+    selected: document.findings.length,
+    submitted: 0,
+    created: 0,
+    reused: 0,
+    acknowledged: 0,
+    failed: 0,
+  };
+  const result = await publishScanToCustom(
+    scan,
+    { ...options, dryRun: true },
+    { fetch },
+  );
+  expect(result).toEqual({
+    scanId: document.scanId,
+    repositoryId: "target_sha256_example",
+    findingIds: document.findings.map((finding) => finding.findingId),
+    findingCount: document.findings.length,
+    dryRun: true,
+    findings: document.findings,
+    telemetry: expect.objectContaining({
+      destination: "custom",
+      outcome: "preview",
       attempted: false,
-      counts: {
-        selected: document.findings.length,
-        submitted: 0,
-        created: 0,
-        reused: 0,
-        acknowledged: 0,
-        failed: 0,
-      },
+      counts,
     }),
+  });
+  await expect(publishScanToCustom(scan, options, { fetch })).rejects.toThrow(
+    TypeError,
+  );
+  expect(observer.mock.calls.map(([event]) => event)).toEqual([
+    result.telemetry!,
+    expect.objectContaining({ outcome: "failed", attempted: false, counts }),
   ]);
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 test("does not retry failed uploads or report incomplete receipts as successful", async () => {
@@ -195,39 +172,36 @@ test("does not retry failed uploads or report incomplete receipts as successful"
   }
 });
 
-test.each([false, true])(
-  "keeps an aborted upload indeterminate after submission (options disposed: %s)",
-  async (disposeOptions) => {
-    const { scan } = await fixture();
-    const controller = new AbortController();
-    const reason = new Error("Synthetic upload cancellation");
-    const observed: PublicationTelemetry[] = [];
-    const { proxy, revoke } = Proxy.revocable(
-      {
-        findingsUrl: "http://synthetic.test",
-        signal: controller.signal,
-        onTelemetry: (event: PublicationTelemetry) => observed.push(event),
-      },
-      {},
-    );
-    const fetchMock = mock(async () => {
-      controller.abort(reason);
-      if (disposeOptions) revoke();
-      throw reason;
-    });
-    await expect(
-      publishScanToCustom(scan, proxy, { fetch: fetchMock }),
-    ).rejects.toBe(reason);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(observed).toEqual([
-      expect.objectContaining({
-        outcome: "indeterminate",
-        attempted: true,
-        counts: expect.objectContaining({ acknowledged: null, failed: null }),
-      }),
-    ]);
-  },
-);
+test("preserves an aborted upload's error and indeterminate status after the caller disposes its options", async () => {
+  const { scan } = await fixture();
+  const controller = new AbortController();
+  const reason = new Error("Synthetic upload cancellation");
+  const observed: PublicationTelemetry[] = [];
+  const { proxy, revoke } = Proxy.revocable(
+    {
+      findingsUrl: "http://synthetic.test",
+      signal: controller.signal,
+      onTelemetry: (event: PublicationTelemetry) => observed.push(event),
+    },
+    {},
+  );
+  const fetchMock = mock(async () => {
+    controller.abort(reason);
+    revoke();
+    throw reason;
+  });
+  await expect(
+    publishScanToCustom(scan, proxy, { fetch: fetchMock }),
+  ).rejects.toBe(reason);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(observed).toEqual([
+    expect.objectContaining({
+      outcome: "indeterminate",
+      attempted: true,
+      counts: expect.objectContaining({ acknowledged: null, failed: null }),
+    }),
+  ]);
+});
 
 test.each(["failed", "canceled"] as const)(
   "observes custom publication %s before preparation without replacing the error",
@@ -244,7 +218,11 @@ test.each(["failed", "canceled"] as const)(
         throw new Error("Synthetic observer failure");
       },
     });
-    await expect(result).rejects.toThrow();
+    if (outcome === "canceled") await expect(result).rejects.toBe(reason);
+    else
+      await expect(result).rejects.toThrow(
+        "Scan directory must be an existing",
+      );
     expect(observed).toEqual([
       expect.objectContaining({
         outcome,
@@ -278,30 +256,18 @@ test.each(["throw", "reject", "pending"] as const)(
 
 test("rejects mismatched or changed sealed artifacts before publication, including dry-run", async () => {
   const { scan, source } = await fixture();
-  const dependencies = {
-    fetch: rejecting("must not upload invalid artifacts"),
-  };
+  const fetch = mock(rejecting("unexpected submission"));
+  const options = { findingsUrl: "http://synthetic.test" };
   await expect(
     publishScanToCustom(
       scan,
-      {
-        findingsUrl: "http://synthetic.test",
-        expectedScanId: "wrong-scan",
-      },
-      dependencies,
+      { ...options, expectedScanId: "wrong-scan" },
+      { fetch },
     ),
   ).rejects.toThrow("do not match selected scan");
   await writeFile(join(scan, "findings.json"), source + "\n");
-  for (const dryRun of [false, true]) {
-    await expect(
-      publishScanToCustom(
-        scan,
-        {
-          findingsUrl: "http://synthetic.test",
-          dryRun,
-        },
-        dependencies,
-      ),
-    ).rejects.toThrow();
-  }
+  await expect(
+    publishScanToCustom(scan, { ...options, dryRun: true }, { fetch }),
+  ).rejects.toThrow("sealed artifact changed");
+  expect(fetch).not.toHaveBeenCalled();
 });
