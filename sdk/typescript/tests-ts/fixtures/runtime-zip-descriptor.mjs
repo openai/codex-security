@@ -68,14 +68,17 @@ if (scenario === "close-error") {
   fs.close = (fd, callback) =>
     close(fd, (error) => callback(descriptors.has(fd) ? fault : error));
 }
+let canceledStream;
 if (scenario === "abort" || scenario === "write-error") {
   fs.createWriteStream = (...args) => {
     const stream = createWriteStream(...args);
-    stream.once("pipe", () => {
-      queueMicrotask(() => {
-        if (scenario === "abort") controller.abort(fault);
-        else stream.destroy(fault);
-      });
+    stream.once("pipe", (entry) => {
+      if (scenario === "abort") {
+        entry.once("data", () => {
+          canceledStream = stream;
+          controller.abort(fault);
+        });
+      } else queueMicrotask(() => stream.destroy(fault));
     });
     return stream;
   };
@@ -97,8 +100,15 @@ if (scenario.startsWith("replace-")) {
   );
 } else {
   await assert.rejects(extraction, (error) => {
-    if (scenario === "abort") assert.equal(error, fault);
-    else {
+    if (scenario === "abort") {
+      assert.equal(error, fault);
+      assert.equal(canceledStream.destroyed, true);
+      assert.equal(
+        canceledStream.writableFinished,
+        false,
+        "canceled ZIP entry finished writing",
+      );
+    } else {
       assert.equal(error.name, "PluginBootstrapError");
       if (scenario === "initial-fifo")
         assert.match(error.cause.message, /missing end of central directory/);
