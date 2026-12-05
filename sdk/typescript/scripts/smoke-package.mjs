@@ -20,6 +20,7 @@ import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 import { resolveNpm } from "./package-smoke-npm.mjs";
 import { smokeStackRun } from "./smoke-stack-run.mjs";
 import {
+  assertInstalledScript,
   installedMcpServer,
   runSmokeCommand as run,
   verifyInstalledCli,
@@ -105,8 +106,7 @@ async function smokeNestedDeepScanWorker(installedRoot, consumer) {
   });
   const pluginRoot = join(installedRoot, "_bundled_plugin");
   const server = await installedMcpServer(pluginRoot);
-  assert.equal(server.command, "./scripts/launch_codex_security_mcp");
-  assert.deepEqual(server.args, ["--stdio"]);
+  assertInstalledScript(server);
   const inherited = new Set([
     "PATH",
     "HOME",

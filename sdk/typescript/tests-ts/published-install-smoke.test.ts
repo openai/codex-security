@@ -14,7 +14,7 @@ const directories = createTemporaryDirectories();
 afterEach(directories.cleanup);
 
 async function installedFixture(cliVersion: string) {
-  const consumer = await directories.create("published smoke ");
+  const consumer = await directories.create("published smoke %SystemRoot% & ");
   const installedRoot = join(
     consumer,
     "node_modules",
@@ -112,7 +112,9 @@ test("fails when the installed CLI cannot start", async () => {
 test.each(["node", "./scripts/launch_codex_security_mcp"])(
   "initializes an installed plugin using %s",
   async (command) => {
-    const pluginRoot = await directories.create("published plugin smoke ");
+    const pluginRoot = await directories.create(
+      "published plugin smoke %SystemRoot% & ",
+    );
     await mkdir(join(pluginRoot, "mcp"));
     await mkdir(join(pluginRoot, "scripts"));
     await writeFile(

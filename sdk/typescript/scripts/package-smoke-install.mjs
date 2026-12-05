@@ -9,17 +9,36 @@ const { commandTimeoutMs } = packageSmokeTimeouts();
 export function runSmokeCommand(
   command,
   args,
-  { capture = false, timeout = commandTimeoutMs, ...options },
+  { capture = false, timeout = commandTimeoutMs, batch, ...options },
 ) {
   try {
-    return execFileSync(command, args, {
+    const settings = {
       encoding: "utf8",
       stdio: capture ? "pipe" : "inherit",
       timeout,
       killSignal: "SIGKILL",
       windowsHide: true,
       ...options,
-    });
+    };
+    if (batch) {
+      // Expand the quoted path exactly once. CALL would expand it again.
+      return execFileSync(
+        batch.comSpec,
+        [
+          "/d",
+          "/v:off",
+          "/s",
+          "/c",
+          `""%CODEX_SECURITY_SMOKE_LAUNCHER%" ${batch.argument}"`,
+        ],
+        {
+          ...settings,
+          env: { ...settings.env, CODEX_SECURITY_SMOKE_LAUNCHER: command },
+          windowsVerbatimArguments: true,
+        },
+      );
+    }
+    return execFileSync(command, args, settings);
   } catch (error) {
     if (error.code !== "ETIMEDOUT") throw error;
     throw new Error(
@@ -46,14 +65,12 @@ export async function verifyInstalledCli(
     `npm must create the published ${name} executable shim.`,
   );
   function cli(argument) {
-    const options = { cwd, env, capture: true };
-    return process.platform === "win32"
-      ? runSmokeCommand(
-          comSpec,
-          ["/d", "/s", "/c", `""${shim}" ${argument}"`],
-          { ...options, windowsVerbatimArguments: true },
-        )
-      : runSmokeCommand(shim, [argument], options);
+    return runSmokeCommand(shim, [argument], {
+      cwd,
+      env,
+      capture: true,
+      batch: process.platform === "win32" ? { comSpec, argument } : undefined,
+    });
   }
   assert.equal(cli("--version").trim(), version);
   const help = cli("--help");
@@ -68,6 +85,11 @@ export async function installedMcpServer(pluginRoot) {
   return configuration.mcpServers["codex-security"];
 }
 
+export function assertInstalledScript(server) {
+  assert.equal(server.command, "./scripts/launch_codex_security_mcp");
+  assert.deepEqual(server.args, ["--stdio"]);
+}
+
 export function verifyInstalledServer(
   pluginRoot,
   server,
@@ -79,12 +101,12 @@ export function verifyInstalledServer(
       : join(pluginRoot, server.command);
   const windowsLauncher =
     process.platform === "win32" && server.command !== "node";
+  if (windowsLauncher) assertInstalledScript(server);
   const initialized = runSmokeCommand(
-    windowsLauncher ? comSpec : launcher,
-    windowsLauncher
-      ? ["/d", "/s", "/c", "call", `${launcher}.cmd`, ...server.args]
-      : server.args,
+    windowsLauncher ? `${launcher}.cmd` : launcher,
+    server.args,
     {
+      batch: windowsLauncher ? { comSpec, argument: "--stdio" } : undefined,
       env,
       cwd: pluginRoot,
       capture: true,
