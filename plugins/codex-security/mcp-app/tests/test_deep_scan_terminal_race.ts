@@ -258,7 +258,10 @@ for (const ordering of [
       }
       if (canceledBeforeFailure) {
         await executor.discoveryStarted.promise;
-        cancellation = cancel({ scanId: run.scanId });
+        let cancellationSettled = false;
+        cancellation = cancel({ scanId: run.scanId }).finally(() => {
+          cancellationSettled = true;
+        });
         void cancellation!.catch(() => {});
         await cancelPersistence.entered;
         if (failureDuringPublication) {
@@ -278,6 +281,11 @@ for (const ordering of [
         assert.equal(
           (await store.get(run.scanId, "fixture-owner")).status,
           "canceled",
+        );
+        assert.equal(
+          cancellationSettled,
+          false,
+          "cancellation must wait for saved result publication",
         );
         cancelPersistence.release();
         publication.release();
