@@ -353,7 +353,7 @@ def _recovery_source_digests(
 
 
 def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
-    """Return whether a failed, uncanceled scan has a publication error or saved evidence to recover."""
+    """Return whether a failed, uncanceled scan needs its saved results published again."""
     if scan["status"] != "failed" or scan["canceled_at"] is not None:
         return False
     warnings = json.loads(scan["completion_warnings_json"])
@@ -368,7 +368,25 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
     ).fetchone()
     if publication_error is not None and publication_error["publication_error_message"]:
         return True
-    return _saved_results_changed(db, connection, scan)
+    if _saved_results_changed(db, connection, scan):
+        return True
+    if scan["seal_manifest_digest"] is None:
+        return False
+    try:
+        scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
+        if db.artifact_path(scan_dir, db.ARTIFACTS["markdownReport"], required=False) is not None:
+            return False
+        # A derived report can disappear even when all sealed inputs are unchanged.
+        db.require_recorded_manifest_digest(scan, scan_dir)
+        prepared = _prepare_scan_finalization(
+            scan_dir,
+            expected_coverage_mode=db.expected_coverage_mode(scan),
+            render_sealed_report=False,
+        )
+        db.verify_manifest_binding(scan, prepared.manifest)
+        return prepared.was_sealed
+    except (ContractError, OSError, SystemExit, ValueError):
+        return False
 
 
 @contextmanager

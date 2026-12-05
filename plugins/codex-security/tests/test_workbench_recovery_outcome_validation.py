@@ -13,6 +13,52 @@ from workbench_test_support import (
 )
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("mode", ["standard", "deep"])
+def test_failed_scan_offers_recovery_when_only_markdown_is_missing(
+    workbench_api, workbench_db, publication_scan, monkeypatch, mode
+):
+    scan = publication_scan(mode=mode)
+    failed = scan.fail()
+    assert failed["reportAvailable"] is True
+    assert failed["resultsRecoveryNeeded"] is False
+    report = scan.scan_dir / "report.md"
+    expected = report.read_bytes()
+    report.unlink()
+
+    read_scan = workbench_api["scan_context"]
+
+    def unexpected_projection(*args):
+        pytest.fail("Reading scan status should not render the report.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("finalize_scan_contract._generate_report_projection", unexpected_projection)
+        context = read_scan(workbench_db, scan.scan_id)["scan"]
+        assert context["reportAvailable"] is False
+        assert context["resultsRecoveryNeeded"] is True
+
+    assert not report.exists()
+
+    findings = scan.scan_dir / "findings.json"
+    saved = findings.read_bytes()
+    findings.unlink()
+    assert read_scan(workbench_db, scan.scan_id)["scan"]["resultsRecoveryNeeded"] is False
+    findings.write_bytes(saved + b"\n")
+    assert read_scan(workbench_db, scan.scan_id)["scan"]["resultsRecoveryNeeded"] is False
+    findings.write_bytes(saved)
+
+    report.mkdir()
+    assert read_scan(workbench_db, scan.scan_id)["scan"]["resultsRecoveryNeeded"] is False
+    report.rmdir()
+
+    recovered = scan.recover()
+    assert recovered["reportAvailable"] is True
+    assert recovered["resultsRecoveryNeeded"] is False
+    assert report.read_bytes() == expected
+    assert recovered["sealManifestDigest"] == failed["sealManifestDigest"]
+    assert scan.scan_row()["status"] == "failed"
+
+
 @pytest.mark.parametrize(
     ("label", "error"),
     [
