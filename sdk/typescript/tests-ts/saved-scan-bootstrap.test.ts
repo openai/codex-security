@@ -974,13 +974,16 @@ test("latest and workflow accept a configured interpreter inside unrelated saved
     runtime,
     process.platform === "win32" ? "Scripts/python.exe" : "bin/python3",
   );
-  // Inherit packages such as tomli when the parent is itself a Python 3.10 venv.
+  // Build from the base interpreter and inherit packages like tomli from the parent venv.
   execFileSync(f.python, [
     "-I",
     "-c",
     [
-      "import pathlib, site, sys, venv",
-      "venv.create(sys.argv[1], system_site_packages=True)",
+      "import pathlib, site, subprocess, sys",
+      "base = pathlib.Path(sys.base_prefix)",
+      "names = ['python.exe'] if sys.platform == 'win32' else [f'bin/python{sys.version_info.major}.{sys.version_info.minor}', 'bin/python3', 'bin/python']",
+      "python = next(base / name for name in names if (base / name).is_file())",
+      "subprocess.run([str(python), '-I', '-m', 'venv', '--copies', '--without-pip', '--system-site-packages', sys.argv[1]], check=True)",
       "library = next(pathlib.Path(sys.argv[1]).rglob('site-packages'))",
       "(library / 'parent.pth').write_text('\\n'.join(site.getsitepackages()), encoding='utf-8')",
     ].join("\n"),

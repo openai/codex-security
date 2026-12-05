@@ -153,7 +153,9 @@ test("explicit cancellation remains authoritative with an advisory allowance", a
 
 test("preflight exposes the effective Deep limit in minutes and leaves Standard unset", async () => {
   const repository = await temporaryDirectory();
-  await using client = TestClient.withDependencies({});
+  await using client = TestClient.withDependencies({
+    environment: { CODEX_SECURITY_STATE_DIR: await temporaryDirectory() },
+  });
   expect(await client.preflight(repository)).not.toHaveProperty(
     "maxTimeMinutes",
   );

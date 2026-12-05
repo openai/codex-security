@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { runHostCli } from "./host-cli.mjs";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 
 /** @type {import("../../src/remediation.js").FindingVerification} */
 export const verificationResult = {
@@ -75,16 +76,32 @@ export async function exerciseRemediationProtocol(
   input,
   { cancel = false, onExecution } = {},
 ) {
-  let execution;
-  const { messages, code, stderr } = await runHostCli(
+  const child = spawn(
     node,
     [
       entrypoint,
       input.operation === "patch" ? "patch" : "verify-fix",
       "--host",
     ],
-    { id: "run", method: "run", params: input },
-    async (message, send) => {
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  const closed = new Promise((resolve, reject) => {
+    child.on("exit", resolve);
+    child.on("error", reject);
+  });
+  const send = (value) =>
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n");
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString();
+  });
+  const messages = [];
+  let execution;
+  try {
+    send({ id: "run", method: "run", params: input });
+    for await (const line of createInterface({ input: child.stdout })) {
+      const message = JSON.parse(line);
+      messages.push(message);
       if (message.method === "execution.run") {
         assert.equal(
           execution,
@@ -116,30 +133,32 @@ export async function exerciseRemediationProtocol(
           result: remediationReceipt(execution, { status: "canceled" }),
         });
       }
-    },
-  );
-  assert.equal(code, cancel ? 1 : 0, stderr);
-  assert.ok(execution);
-  const terminal = messages.at(-1);
-  assert.equal(terminal.error, undefined, JSON.stringify(terminal.error));
-  assert.equal(terminal.id, "run");
-  const result = terminal.result;
-  assert.equal(result.status, cancel ? "canceled" : "completed");
-  assert.deepEqual(
-    result.execution,
-    remediationReceipt(execution, { status: result.status }),
-  );
-  assert.ok(
-    messages.some((message) => message.method === "remediation.progress"),
-  );
-  if (!cancel) {
-    if (input.operation === "patch")
-      assert.equal(result.patch.status, "verified");
-    else
-      assert.deepEqual(result.verification, {
-        ...verificationResult,
-        id: input.finding.id,
-      });
+    }
+    assert.equal(await closed, cancel ? 1 : 0, stderr);
+    assert.ok(execution);
+    const terminal = messages.at(-1);
+    assert.equal(terminal.error, undefined, JSON.stringify(terminal.error));
+    assert.equal(terminal.id, "run");
+    const result = terminal.result;
+    assert.equal(result.status, cancel ? "canceled" : "completed");
+    assert.deepEqual(
+      result.execution,
+      remediationReceipt(execution, { status: result.status }),
+    );
+    assert.ok(
+      messages.some((message) => message.method === "remediation.progress"),
+    );
+    if (!cancel) {
+      if (input.operation === "patch")
+        assert.equal(result.patch.status, "verified");
+      else
+        assert.deepEqual(result.verification, {
+          ...verificationResult,
+          id: input.finding.id,
+        });
+    }
+    return result;
+  } finally {
+    child.kill();
   }
-  return result;
 }

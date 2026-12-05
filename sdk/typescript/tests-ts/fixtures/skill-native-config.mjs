@@ -24,7 +24,7 @@ let preflightConfigId;
 let turnRequest;
 let modelProvider;
 let initialConfig;
-const observations = {};
+let daybreakEnabled;
 await Promise.all([
   (async () => {
     for await (const line of input) {
@@ -40,23 +40,19 @@ await Promise.all([
       )
         preflightConfigId = request.id;
       if (request.method === "thread/start") {
-        observations.thread = request.params;
+        daybreakEnabled = request.params.daybreakEnabled ?? null;
       }
       if (request.method === "command/exec") {
-        observations.sandbox = request.params.sandboxPolicy.type;
         send({ id: request.id, result: { exitCode: 0 } });
+      } else if (request.method === "model/list") {
+        send({ id: request.id, result: { data: [], nextCursor: null } });
       } else if (request.method === "turn/start") {
         turnRequest = request;
         child.stdin.write(
           JSON.stringify({
             id: "inspect-config",
-            method: process.env.SYNTHETIC_INSPECT_METHOD ?? "config/read",
-            params:
-              process.env.SYNTHETIC_INSPECT_METHOD === "mcpServerStatus/list"
-                ? { threadId: request.params.threadId }
-                : process.env.SYNTHETIC_INSPECT_METHOD === "account/read"
-                  ? { refreshToken: false }
-                  : { cwd: process.cwd(), includeLayers: true },
+            method: "config/read",
+            params: { cwd: process.cwd(), includeLayers: true },
           }) + "\n",
         );
       } else child.stdin.write(line + "\n");
@@ -99,17 +95,26 @@ await Promise.all([
         continue;
       }
       const threadId = turnRequest.params.threadId;
+      const config = response.result.config;
       completeTurn(
         turnRequest,
         () =>
           JSON.stringify({
             modelProvider,
-            ...observations,
-            inspection: response.result,
-            config: initialConfig,
-            program: turnRequest.params.cyberAccessProgram ?? null,
-            providerKey: process.env.SYNTHETIC_PROVIDER_KEY,
-            providerHeader: process.env.SYNTHETIC_PROVIDER_HEADER,
+            projectServerConfigured:
+              config.mcp_servers?.synthetic !== undefined,
+            daybreak: initialConfig?.daybreak ?? null,
+            daybreakEnabled,
+            analytics: initialConfig?.analytics ?? null,
+            otel: initialConfig?.otel ?? null,
+            requestMetadata: initialConfig?.responses_api_metadata ?? null,
+            daybreakFeatures: Object.fromEntries(
+              [
+                "cli_daybreak",
+                "api_key_cyber_access_programs",
+                "api_key_model_discovery",
+              ].map((key) => [key, initialConfig?.features?.[key] ?? null]),
+            ),
           }),
         threadId,
       );
