@@ -28,11 +28,6 @@ from test_workbench_setup_and_migrations import (
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import workbench_db
 import workbench_target
-from workbench_target import (
-    directory_content_digest,
-    trusted_git_executable,
-    worktree_content_digest,
-)
 from workbench_test_support import (
     add_detached_worktree,
     git_in,
@@ -545,7 +540,7 @@ def test_reviewed_patch_does_not_copy_through_indexed_directory_links(
     # A relative link resolves to this different directory after materialization.
     monkeypatch.setattr(workbench_db.tempfile, "tempdir", str(staging))
     verify = prepare_reviewed_change(source, tmp_path, revision=revision)
-    assert verify() == worktree_content_digest(source)
+    assert verify() == workbench_target.worktree_content_digest(source)
     (source / "unrelated.txt").write_text("outside the reviewed patch")
     with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
         verify()
@@ -863,15 +858,15 @@ def test_directory_snapshots_exclude_svn_metadata(tmp_path: Path, git: bool) -> 
     if git:
         git_in(target, "add", "--force", ".")
 
-    original = directory_content_digest(target)
+    original = workbench_target.directory_content_digest(target)
     count_files = workbench_target.directory_snapshot_regular_file_count
     assert count_files(target) == 1
     for path in metadata:
         path.write_text("metadata changed\n")
-    assert directory_content_digest(target) == original
+    assert workbench_target.directory_content_digest(target) == original
     assert count_files(target) == 1
     source.write_text("source changed\n")
-    assert directory_content_digest(target) != original
+    assert workbench_target.directory_content_digest(target) != original
 
 
 @pytest.mark.parametrize("tracked", [False, True])
@@ -893,12 +888,12 @@ def test_worktree_snapshots_exclude_svn_metadata(tmp_path: Path, tracked: bool, 
         git_in(repository, "add", ".")
     git_in(repository, "commit", "-qm", "Synthetic source and metadata")
 
-    original = worktree_content_digest(target)
+    original = workbench_target.worktree_content_digest(target)
     for path in metadata:
         path.write_text("updated metadata\n")
-    assert worktree_content_digest(target) == original
+    assert workbench_target.worktree_content_digest(target) == original
     source.write_text("updated source\n")
-    assert worktree_content_digest(target) != original
+    assert workbench_target.worktree_content_digest(target) != original
 
 
 @pytest.mark.parametrize("scope", [".svn", "nested/.svn"])
@@ -1172,9 +1167,9 @@ def test_git_worktree_preserves_whitespace_beside_trimmed_sibling(tmp_path, suff
     metadata = workbench_target.git_target_metadata(root)
     assert metadata["reviewChangesSupported"]
     assert (metadata["revision"], metadata["branch"]) == (revision, "main")
-    digest = worktree_content_digest(root)
+    digest = workbench_target.worktree_content_digest(root)
     (root / "README.md").write_text("selected")
-    assert worktree_content_digest(root) != digest
+    assert workbench_target.worktree_content_digest(root) != digest
     copy = tmp_path / "copy"
     workbench_target.copy_git_worktree_files(root, copy, ())
     assert (copy / "README.md").read_text() == "selected"
@@ -1249,11 +1244,11 @@ def test_directory_content_digest_uses_git_file_set(
     (target / ".gitignore").write_text("ignored-cache/\n")
     source = target / "app.py"
     source.write_text("print('fixture')\n")
-    original_digest = directory_content_digest(target)
+    original_digest = workbench_target.directory_content_digest(target)
     monkeypatch.setenv(pathspec_mode, "1")
 
     source.write_text("print('changed')\n")
-    assert directory_content_digest(target) != original_digest
+    assert workbench_target.directory_content_digest(target) != original_digest
 
     source.write_text("print('fixture')\n")
     (target / ".git" / "runtime-cache").write_text("runtime metadata\n")
@@ -1261,7 +1256,7 @@ def test_directory_content_digest_uses_git_file_set(
     ignored_cache.mkdir()
     (ignored_cache / "build-output").write_text("ignored runtime data\n")
 
-    assert directory_content_digest(target) == original_digest
+    assert workbench_target.directory_content_digest(target) == original_digest
 
 
 @pytest.mark.parametrize("scope", [".", "component"])
@@ -1281,11 +1276,13 @@ def test_directory_snapshot_preserves_target_alias_spelling(tmp_path: Path, scop
 
     paths = workbench_target.git_directory_snapshot_paths(selected)
     assert [str(path) for path in paths] == [str(path) for path in expected]
-    original_digest = directory_content_digest(selected)
-    assert original_digest == directory_content_digest(scoped)
+    original_digest = workbench_target.directory_content_digest(selected)
+    assert original_digest == workbench_target.directory_content_digest(scoped)
     (selected / "changed.py").write_text("print('changed')\n")
-    assert directory_content_digest(selected) == directory_content_digest(scoped)
-    assert directory_content_digest(selected) != original_digest
+    assert workbench_target.directory_content_digest(
+        selected
+    ) == workbench_target.directory_content_digest(scoped)
+    assert workbench_target.directory_content_digest(selected) != original_digest
 
 
 @pytest.mark.parametrize("scope", [".", "component"])
@@ -1349,10 +1346,13 @@ def test_nested_git_pointer_survives_non_utf8_locale(
     projected = workbench_target.worktree_content_digest_for_context(
         checkout, ".", git_dir=repository / ".git", work_tree=checkout
     )
-    assert projected == worktree_content_digest(repository)
+    assert projected == workbench_target.worktree_content_digest(repository)
 
 
-@pytest.mark.parametrize("content_digest", [directory_content_digest, worktree_content_digest])
+@pytest.mark.parametrize(
+    "content_digest",
+    [workbench_target.directory_content_digest, workbench_target.worktree_content_digest],
+)
 @pytest.mark.parametrize("alias_kind", ["original", "symlink", CASE_ALIAS])
 def test_content_digest_expands_nested_git_repositories(
     tmp_path: Path, content_digest: Callable[[Path], str], alias_kind: str
@@ -1412,9 +1412,9 @@ def test_directory_inventory_skips_inaccessible_descendants(
         if os.access(inaccessible, os.R_OK | os.X_OK):
             pytest.skip("directory permissions are not enforced for the current user")
         assert workbench_target.directory_snapshot_regular_file_count(target) == 1
-        before = directory_content_digest(target)
+        before = workbench_target.directory_content_digest(target)
         source.write_text("after\n")
-        assert directory_content_digest(target) != before
+        assert workbench_target.directory_content_digest(target) != before
     finally:
         inaccessible.chmod(0o700)
 
@@ -1422,13 +1422,13 @@ def test_directory_inventory_skips_inaccessible_descendants(
 def test_directory_content_digest_skips_missing_cached_paths(tmp_path: Path) -> None:
     target = tmp_path / "target"
     initialize_unborn_git_repository(target)
-    original_digest = directory_content_digest(target)
+    original_digest = workbench_target.directory_content_digest(target)
     cached_source = target / "cached.py"
     cached_source.write_text("print('cached')\n")
     git_in(target, "add", cached_source.name)
     cached_source.unlink()
 
-    assert directory_content_digest(target) == original_digest
+    assert workbench_target.directory_content_digest(target) == original_digest
 
 
 def legacy_diff_digest(patch):
@@ -1627,7 +1627,7 @@ def test_worktree_content_digest_streams_tracked_binary_patch(
         return git(repository, *args, **kwargs)
 
     monkeypatch.setattr(workbench_target, "git_command", require_stream)
-    assert worktree_content_digest(target) == legacy_diff_digest(tracked)
+    assert workbench_target.worktree_content_digest(target) == legacy_diff_digest(tracked)
 
 
 def test_windows_git_candidates_reject_batch_targets(
@@ -1656,7 +1656,9 @@ def test_windows_git_candidates_reject_batch_targets(
         (extensionless_alias, extensionless_alias),
     ):
         monkeypatch.setenv("CODEX_SECURITY_GIT", str(candidate))
-        assert trusted_git_executable(repository) == (str(expected) if expected else None)
+        assert workbench_target.trusted_git_executable(repository) == (
+            str(expected) if expected else None
+        )
 
 
 @pytest.mark.cross_platform
@@ -1688,10 +1690,10 @@ def test_git_discovery_continues_past_repository_tools_and_batch_shims(
     # An explicit unavailable binding must not fall back to a different Git.
     for binding in ("", str(tmp_path / "missing-git")):
         monkeypatch.setenv("CODEX_SECURITY_GIT", binding)
-        assert trusted_git_executable(repository) is None
+        assert workbench_target.trusted_git_executable(repository) is None
     monkeypatch.setenv("CODEX_SECURITY_GIT", str(repository_bin / name))
     with pytest.raises(SystemExit, match="outside the protected repository"):
-        trusted_git_executable(repository)
+        workbench_target.trusted_git_executable(repository)
 
 
 def fake_git(root):
@@ -1712,10 +1714,10 @@ def test_scoped_git_discovery_pins_all_target_roots_and_restores_discovery(tmp_p
     monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
     monkeypatch.setenv("PATH", os.pathsep.join(map(str, (second, host))))
     with workbench_target.scoped_git_discovery(lambda: (first, second)):
-        assert trusted_git_executable(first) == trusted
+        assert workbench_target.trusted_git_executable(first) == trusted
         monkeypatch.setenv("PATH", str(second))
-        assert trusted_git_executable(second) == trusted
-    assert trusted_git_executable(first) == local
+        assert workbench_target.trusted_git_executable(second) == trusted
+    assert workbench_target.trusted_git_executable(first) == local
 
 
 @pytest.mark.cross_platform
@@ -1730,7 +1732,7 @@ def test_unvalidated_workspace_paths_exclude_tools_without_blocking_host_git(tmp
         with workbench_target.scoped_git_discovery(
             lambda: (current,), recorded_git_roots=lambda: (missing,)
         ):
-            return trusted_git_executable(current)
+            return workbench_target.trusted_git_executable(current)
 
     assert resolve() == trusted
     fake_git(missing)
@@ -1758,7 +1760,7 @@ def test_scoped_git_discovery_excludes_unavailable_target_ancestor_tools(
         with workbench_target.scoped_git_discovery(
             lambda: (current, saved), recorded_git_roots=lambda: roots
         ):
-            return trusted_git_executable(current)
+            return workbench_target.trusted_git_executable(current)
 
     assert resolve(unknown) is None
     assert resolve((old,)) == trusted
@@ -1992,16 +1994,16 @@ def test_git_discovery_does_not_invoke_through_repository_directory_alias(
     alias.symlink_to(repository_bin, target_is_directory=True)
     monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
     monkeypatch.setenv("PATH", os.pathsep.join(map(str, (alias, host_bin))))
-    assert trusted_git_executable(repository) == str(host_git)
+    assert workbench_target.trusted_git_executable(repository) == str(host_git)
     monkeypatch.setenv("CODEX_SECURITY_GIT", str(alias / name))
     with pytest.raises(SystemExit, match="outside the protected repository"):
-        trusted_git_executable(repository)
+        workbench_target.trusted_git_executable(repository)
 
     host_alias = repository / "host-alias"
     host_alias.symlink_to(host_bin, target_is_directory=True)
     monkeypatch.setenv("CODEX_SECURITY_GIT", str(host_alias / name))
     with pytest.raises(SystemExit, match="outside the protected repository"):
-        trusted_git_executable(repository)
+        workbench_target.trusted_git_executable(repository)
 
 
 def test_git_discovery_preserves_symlink_parent_traversal(
@@ -2026,7 +2028,7 @@ def test_git_discovery_preserves_symlink_parent_traversal(
     expected = (path_entry / name).resolve(strict=True)
     if os.name != "nt":
         assert expected == host_git
-    assert trusted_git_executable(repository) == str(expected)
+    assert workbench_target.trusted_git_executable(repository) == str(expected)
 
 
 @pytest.mark.native_macos
@@ -2048,11 +2050,11 @@ def test_git_target_accepts_filesystem_case_aliases(tmp_path: Path) -> None:
     assert (repository / pathspec).samefile(scoped)
     (scoped / "app.py").write_text("inner")
     (target / "root.py").write_text("outer")
-    root_digest = directory_content_digest(target)
-    scoped_digest = directory_content_digest(scoped)
+    root_digest = workbench_target.directory_content_digest(target)
+    scoped_digest = workbench_target.directory_content_digest(scoped)
     assert root_digest != scoped_digest
-    assert directory_content_digest(alias) == root_digest
-    assert directory_content_digest(target / "COMPONENT") == scoped_digest
+    assert workbench_target.directory_content_digest(alias) == root_digest
+    assert workbench_target.directory_content_digest(target / "COMPONENT") == scoped_digest
 
 
 @pytest.mark.cross_platform
@@ -2443,7 +2445,7 @@ def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) ->
     with pytest.raises(SystemExit, match="inside its Git working tree"):
         workbench_target.git_worktree_context(target)
     with pytest.raises(SystemExit, match="inside its Git working tree"):
-        worktree_content_digest(target)
+        workbench_target.worktree_content_digest(target)
     destination = tmp_path / "copied"
     with pytest.raises(SystemExit, match="inside its Git working tree"):
         workbench_target.copy_git_worktree_files(target, destination, ())

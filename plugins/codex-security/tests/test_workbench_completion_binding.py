@@ -1072,7 +1072,8 @@ def test_stopped_recovery_keeps_findings_but_removes_invalid_writeups(draft):
     assert "../outside.md" not in " ".join(warnings)
     kept = {f["identity"]["anchor"]: f for f in draft.findings()}
     assert kept.keys() == reports.keys()
-    assert kept.pop("linked")["writeup"] == {"reportPath": published}
+    linked = kept.pop("linked")
+    assert linked["writeup"] == {"reportPath": published}
     assert all("writeup" not in f for f in kept.values())
 
 
