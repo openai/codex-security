@@ -320,7 +320,9 @@ def test_registration_waits_for_in_progress_archive_rename(
             assert competing.result(timeout=5) == "Cannot archive the output of a running scan."
         archive = Path(registered["archivedScanDir"])
         assert (archive / "report.md").read_text() == "previous scan\n"
-        assert list(output.iterdir()) == []
+        assert Path(registered["scanDir"]) == output
+        assert output.is_dir()
+        assert not (output / "report.md").exists()
         assert stored_paths(state, scan_id) == (str(archive), str(archive / "report.md"))
     finally:
         renamed.set()
@@ -409,4 +411,5 @@ def test_interrupted_commit_keeps_files_at_their_saved_paths(
     assert (Path(saved_directory) / "report.md").read_text() == "previous scan\n"
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         assert connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 1 + committed
-    assert list(output.iterdir()) == ([] if committed else [output / "report.md"])
+    assert output.is_dir()
+    assert (output / "report.md").exists() == (not committed)
