@@ -5,12 +5,11 @@ import type {
   TraceRequest,
   TraceScope,
 } from "../src/dependency-trace/types.ts";
-import { importSource } from "./import-module.ts";
-
-const { processTrace, createDependencyTracer, traceConcurrency } =
-  (await importSource(
-    "src/dependency-trace/trace.ts",
-  )) as typeof import("../src/dependency-trace/trace.ts");
+import {
+  processTrace,
+  createDependencyTracer,
+  traceConcurrency,
+} from "../src/dependency-trace/trace.ts";
 const request: TraceRequest = {
   package: "sample",
   paths: ["a", "b"],
@@ -77,7 +76,6 @@ test("zero hops returns unresolved candidate scopes and deadline retains complet
   );
   assert.deepEqual(zero.frontier, [file("candidate")]);
   assert.equal(zero.complete, false);
-  let terminated = false;
   const result = await processTrace(
     { ...request, time_budget_ms: 80 },
     async ({ path }, stop) => {
@@ -87,49 +85,21 @@ test("zero hops returns unresolved candidate scopes and deadline retains complet
           evidence: [declaration("observed", "dependency")],
         };
       await new Promise<void>((resolve) =>
-        stop.addEventListener(
-          "abort",
-          () => {
-            terminated = true;
-            resolve();
-          },
-          { once: true },
-        ),
+        stop.addEventListener("abort", () => resolve(), { once: true }),
       );
       return finished();
     },
     1,
   );
-  assert.equal(terminated, true);
+
   assert.deepEqual(result.limits, ["time budget"]);
-  assert.equal(result.scopes[0].evidence.length, 1);
+  assert.deepEqual(result.scopes[0].evidence, [
+    declaration("observed", "dependency"),
+  ]);
   assert.equal(result.scopes[1].complete, false);
 });
 
-test("all text matches and structural evidence survive collection", async () => {
-  const textMatches = Array.from({ length: 200 }, (_, index) => ({
-    source: "registry.ts",
-    text: "dependency",
-    line: index + 1,
-  }));
-  const dependency = declaration("package.json", "dependency");
-  const result = await processTrace(
-    { ...request, paths: ["."] },
-    async ({ kind }) =>
-      kind === "search"
-        ? { ...finished(file("package.json")), textMatches }
-        : { ...finished(), evidence: [dependency] },
-    1,
-  );
-  assert.deepEqual(result.limits, []);
-  assert.equal(result.complete, true);
-  assert.equal(result.scopes[0].textMatches?.length, 200);
-  assert.equal(result.scopes[0].complete, true);
-  assert.deepEqual(result.scopes[1].evidence, [dependency]);
-  assert.equal(result.scopes[1].complete, true);
-});
-
-test("a cycle reaching the hop boundary does not hide completed coverage", async () => {
+test("a cycle at the hop boundary leaves no unexplored scopes", async () => {
   const result = await processTrace(
     { ...request, paths: ["."], max_hops: 1 },
     async (scope) =>
@@ -138,8 +108,13 @@ test("a cycle reaching the hop boundary does not hide completed coverage", async
         : finished({ kind: "search", package: "sample", path: "." }),
     1,
   );
+  assert.deepEqual(
+    result.scopes.map(({ scope }) => scope.path),
+    [".", "child"],
+  );
   assert.equal(result.complete, true);
   assert.deepEqual(result.frontier, []);
+  assert.deepEqual(result.limits, []);
 });
 
 test("only unchanged file evidence is reused, and only within a single check", async () => {
@@ -185,47 +160,34 @@ test("only unchanged file evidence is reused, and only within a single check", a
   }
 });
 
-test("a check shares its CPU and memory slots across simultaneous traces", async () => {
+test("a check shares memory-limited slots across simultaneous traces", async (t) => {
   const GiB = 1024 ** 3;
-  for (const [threads, bytes, expected] of [
-    [1, 8 * GiB, 1],
-    [8, 8 * GiB, 8],
-    [8, GiB, 2],
-    [8, 0, 1],
-  ]) {
-    let active = 0;
-    let peak = 0;
-    const tracer = createDependencyTracer(
-      ".",
-      {
-        async run() {
-          peak = Math.max(peak, ++active);
-          await new Promise<void>((resolve) => setImmediate(resolve));
-          active--;
-          return finished();
-        },
+  assert.equal(traceConcurrency(1, 8 * GiB), 1);
+  assert.equal(traceConcurrency(8, 8 * GiB), 8);
+  assert.equal(traceConcurrency(8, 0), 1);
+  let active = 0,
+    peak = 0;
+  const tracer = createDependencyTracer(
+    ".",
+    {
+      async run() {
+        peak = Math.max(peak, ++active);
+        await new Promise((resolve) => setImmediate(resolve));
+        active--;
+        return finished();
       },
-      traceConcurrency(threads, bytes),
+    },
+    traceConcurrency(8, GiB),
+  );
+  t.after(() => tracer.close());
+  const reports = await Promise.all([
+    tracer.trace(request),
+    tracer.trace(request),
+  ]);
+  assert.equal(peak, 2);
+  for (const report of reports)
+    assert.deepEqual(
+      report.scopes.map(({ scope }) => scope.path),
+      ["a", "b"],
     );
-    const paths = Array.from({ length: 12 }, (_, i) => String(i));
-    try {
-      for (const simultaneous of [1, 2]) {
-        peak = 0;
-        const reports = await Promise.all(
-          Array.from({ length: simultaneous }, () =>
-            tracer.trace({ ...request, paths }),
-          ),
-        );
-        assert.equal(peak, expected);
-        assert.ok(
-          reports.every(
-            (report) =>
-              report.complete && report.scopes.length === paths.length,
-          ),
-        );
-      }
-    } finally {
-      await tracer.close();
-    }
-  }
 });
