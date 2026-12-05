@@ -23,9 +23,7 @@ const slowFiles: Record<string, number> = {
   "test_deep_scan_terminal_race.ts": 22,
   "test_mcp_app_smoke.ts": 45,
   "test_retry_coverage_dispositions.ts": 96,
-  "test_retry_coverage_receipts_namespaces.ts": 135,
   "test_retry_coverage_receipts_ownership.ts": 145,
-  "test_retry_coverage_receipts_shared.ts": 150,
   "test_workbench_database.ts": 10,
 };
 
