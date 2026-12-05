@@ -36,6 +36,15 @@ test("reads and replacement refresh the recency of a complete scope", () => {
   assert.equal(cache.read("c"), undefined);
   assert.deepEqual(cache.read("a"), changed);
   assert.deepEqual(cache.read("d"), large);
+  const other = createTraceCache();
+  assert.equal(other.read("a"), undefined);
+  other.store("a", large);
+  cache.clear();
+  assert.deepEqual(other.read("a"), large);
+  assert.equal(cache.read("d"), undefined);
+  cache.store("1", large);
+  cache.store("2", large);
+  assert.deepEqual(cache.read("1"), large);
 });
 
 test("oversized and incomplete results do not displace other entries", () => {
@@ -63,21 +72,6 @@ test("oversized and incomplete results do not displace other entries", () => {
   ])
     assert.equal(cache.read(key), undefined);
   assert.deepEqual(cache.read("a"), small);
-});
-
-test("each cache owns its entries and clears both data and size accounting", () => {
-  const cache = createTraceCache(6800);
-  const value = result("x".repeat(1000));
-  cache.store("first", value);
-  cache.store("second", value);
-  assert.equal(createTraceCache().read("first"), undefined);
-  cache.clear();
-  assert.equal(cache.read("first"), undefined);
-  assert.equal(cache.read("second"), undefined);
-  cache.store("third", value);
-  cache.store("fourth", value);
-  assert.deepEqual(cache.read("third"), value);
-  assert.deepEqual(cache.read("fourth"), value);
 });
 
 test("small entries also obey the entry-count limit", () => {
