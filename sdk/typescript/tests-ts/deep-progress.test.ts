@@ -6,33 +6,12 @@ import {
   type DeepScanProgress,
 } from "../src/scan-progress.js";
 
-function workbenchResult(
-  independentReviews?: Record<string, unknown>,
-): Record<string, unknown> {
-  return {
-    scan: {
-      progress: {
-        ...(independentReviews === undefined ? {} : { independentReviews }),
-      },
-    },
-  };
+function workbenchResult(independentReviews?: unknown) {
+  return { scan: { progress: { independentReviews } } };
 }
 
 describe("Deep Scan progress", () => {
-  test("reads durable independent-review counts from the workbench projection", () => {
-    expect(
-      deepScanProgressFromWorkbench(
-        workbenchResult({
-          completed: 34,
-          active: 2,
-          maximum: 40,
-          consolidating: false,
-        }),
-      ),
-    ).toEqual({ completed: 34, active: 2, maximum: 40, consolidating: false });
-  });
-
-  test("waits for the Deep Scan coordinator to create independent-review state", () => {
+  test("waits for the coordinator to create independent-review state", () => {
     expect(deepScanProgressFromWorkbench(workbenchResult())).toBeNull();
   });
 
@@ -48,75 +27,53 @@ describe("Deep Scan progress", () => {
     ).toThrow("invalid Deep Scan progress");
   });
 
-  test("reports only changed progress and ignores refresh after stop", async () => {
-    const reads = [
-      workbenchResult(),
-      workbenchResult({ completed: 0, active: 2, maximum: 40 }),
-      workbenchResult({ completed: 0, active: 2, maximum: 40 }),
-      workbenchResult({ completed: 1, active: 1, maximum: 40 }),
+  test("emits a change in any review count or consolidation state once", async () => {
+    const counts = { completed: 1, active: 0, maximum: 40 };
+    const ready = { ...counts, consolidating: false };
+    const updates = [
+      { completed: 0, active: 1, maximum: 20 },
+      { completed: 1, active: 1, maximum: 20 },
+      { completed: 1, active: 0, maximum: 20 },
+      counts,
+      ready,
+      { ...counts, consolidating: true },
+      ready,
     ];
+    let stored: DeepScanProgress | undefined;
     const progress: DeepScanProgress[] = [];
-    const read = mock(async () => {
-      return reads.shift() ?? workbenchResult();
-    });
     const tracker = new ScanProgressTracker({
-      read,
+      read: async () => workbenchResult(stored),
       onDeepProgress: (update) => progress.push(update),
     });
-
     await tracker.refresh();
-    await tracker.refresh();
-    await tracker.refresh();
-    await tracker.refresh();
-    await tracker.stop();
-    await tracker.refresh();
-
-    expect(progress).toEqual([
-      { completed: 0, active: 2, maximum: 40 },
-      { completed: 1, active: 1, maximum: 40 },
-    ]);
-    expect(read).toHaveBeenCalledTimes(4);
+    for (const update of updates) {
+      stored = update;
+      await tracker.refresh();
+      await tracker.refresh();
+    }
+    tracker.stop();
+    expect(progress).toEqual(updates);
   });
 
   test("does not queue or await stalled polls during stop", async () => {
-    const progress: DeepScanProgress[] = [];
+    const onDeepProgress = mock(() => {});
+    const started = Promise.withResolvers<void>();
     const read = mock(async (signal: AbortSignal) => {
+      started.resolve();
       await once(signal, "abort");
-      aborted = true;
       return workbenchResult({ completed: 1, active: 0, maximum: 40 });
     });
-    let aborted = false;
-    const tracker = new ScanProgressTracker({
-      read,
-      onDeepProgress: (update) => progress.push(update),
-    });
+    const tracker = new ScanProgressTracker({ read, onDeepProgress });
 
     const first = tracker.refresh();
-    await Bun.sleep(0);
+    await started.promise;
     const second = tracker.refresh();
     tracker.stop();
     await Promise.all([first, second]);
 
+    await tracker.refresh();
     expect(read).toHaveBeenCalledTimes(1);
-    expect(aborted).toBe(true);
-    expect(progress).toEqual([]);
-  });
-
-  test("reports reduction transitions when review counts remain unchanged", async () => {
-    const reads = [false, true, true, false].map((consolidating) =>
-      workbenchResult({ completed: 2, active: 2, maximum: 40, consolidating }),
-    );
-    const progress: DeepScanProgress[] = [];
-    const tracker = new ScanProgressTracker({
-      read: async () => reads.shift(),
-      onDeepProgress: (update) => progress.push(update),
-    });
-    for (let index = 0; index < 4; index++) await tracker.refresh();
-    tracker.stop();
-    expect(progress.map((update) => update.consolidating)).toEqual([
-      false,
-      true,
-      false,
-    ]);
+    expect(read.mock.calls[0]![0].aborted).toBe(true);
+    expect(onDeepProgress).not.toHaveBeenCalled();
   });
 });

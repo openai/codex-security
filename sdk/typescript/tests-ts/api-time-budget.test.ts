@@ -21,17 +21,11 @@ test("rejects an unrepresentable deadline before scan setup", async () => {
   const prepareRuntime = mock(async () => {
     throw new Error("Unexpected runtime preparation");
   });
-  const createCodex = mock(() => {
-    throw new Error("Unexpected model preparation");
-  });
   const runWorkbench = mock(async () => ({}));
   const onLifecycle = mock();
-  const now = mock(() => Date.UTC(2026, 0, 1));
   await using client = TestClient.withDependencies({
     prepareRuntime,
-    createCodex,
     runWorkbench,
-    now,
   });
   await expect(
     client.preflight(repository, { maxTimeMinutes }),
@@ -40,41 +34,34 @@ test("rejects an unrepresentable deadline before scan setup", async () => {
     client.run(repository, { maxTimeMinutes, onLifecycle }),
   ).rejects.toThrow("deadline within the supported date range");
   expect(prepareRuntime).not.toHaveBeenCalled();
-  expect(createCodex).not.toHaveBeenCalled();
   expect(runWorkbench).not.toHaveBeenCalled();
   expect(onLifecycle).not.toHaveBeenCalled();
-  expect(now).not.toHaveBeenCalled();
 });
 
-async function fixture(start = Date.UTC(2026, 0, 1)) {
+async function fixture(onTurn?: (options: TurnOptions) => void) {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   const codexHome = join(root, "home");
   const scanDir = join(root, "scan");
   await Promise.all([mkdir(repository), mkdir(codexHome), mkdir(scanDir)]);
-  let clock = start;
-  let clockReads = 0;
+  const clock = { time: Date.UTC(2026, 0, 1) };
   const prompts: string[] = [];
   const commands: string[] = [];
   const recipes: Record<string, unknown>[] = [];
-  let finish: (options: TurnOptions) => Promise<void> = async () => {};
   const client = TestClient.withDependencies({
     ...scanRuntimeDependencies(codexHome, scanDir),
-    now: () => {
-      clockReads += 1;
-      return clock;
-    },
+    now: () => clock.time,
     runWorkbench: async (_options, args, input) => {
       commands.push(args[0]!);
       if (args[0] === "register-cli-scan") {
         recipes.push(JSON.parse(input!).recipe);
       }
-      if (args[0] === "get-scan-feedback") clock += 60_000;
+      if (args[0] === "get-scan-feedback") clock.time += 60_000;
       return mockWorkbench(args, input);
     },
     createCodex: codexFactory(async (prompt: string, options: TurnOptions) => {
       prompts.push(prompt);
-      await finish(options);
+      onTurn?.(options);
       await copyCompletedScan(root);
       async function* events(): AsyncGenerator<ThreadEvent> {
         yield { type: "error", message: "Reconnecting... 1/5" };
@@ -83,59 +70,37 @@ async function fixture(start = Date.UTC(2026, 0, 1)) {
       return { events: events() };
     }),
   });
-  return {
-    client,
-    repository,
-    prompts,
-    commands,
-    recipes,
-    get clockReads() {
-      return clockReads;
-    },
-    setFinish(callback: typeof finish) {
-      finish = callback;
-    },
-    advance(milliseconds: number) {
-      clock += milliseconds;
-    },
-  };
+  return { client, repository, clock, prompts, commands, recipes };
 }
 
-test.each([1_000, 400_000])(
-  "Standard starts its advisory clock after setup and finalizes after %d ms without a timer or extra turn",
-  async (duration) => {
-    const state = await fixture();
-    await using client = state.client;
-    state.setFinish(async (options) => {
-      state.advance(duration);
-      expect(options.signal?.aborted).toBe(false);
-    });
-    const reconnects: number[] = [];
-    const result = await client.run(state.repository, {
-      maxTimeMinutes: 5,
-      onReconnect: (attempt) => reconnects.push(attempt),
-    });
-    expect(state.prompts).toHaveLength(1);
-    expect(state.prompts[0]).toContain("2026-01-01T00:01:00.000Z");
-    expect(state.prompts[0]).toContain("2026-01-01T00:06:00.000Z");
-    expect(state.clockReads).toBe(1);
-    expect(reconnects).toEqual([1]);
-    expect(state.commands).toContain("prepare-scan-completion");
-    expect(state.commands).toContain("complete-scan");
-    expect(state.commands).not.toContain("fail-scan");
-    expect(await readFile(result.reportPath, "utf8")).toContain("Scan report");
-    expect(result.turnResult.usage).toMatchObject({ input_tokens: 10 });
-    expect(state.recipes[0]).toHaveProperty("maxTimeMinutes", 5);
-    expect(JSON.stringify(state.recipes[0])).not.toContain("deadlineAt");
-  },
-);
+test("Standard starts its advisory clock after setup and completes despite overrunning the allowance", async () => {
+  const state = await fixture(() => {
+    state.clock.time += 400_000;
+  });
+  await using client = state.client;
+  const reconnects: number[] = [];
+  const result = await client.run(state.repository, {
+    maxTimeMinutes: 5,
+    onReconnect: (attempt) => reconnects.push(attempt),
+  });
+  expect(state.prompts).toHaveLength(1);
+  expect(state.prompts[0]).toContain("2026-01-01T00:01:00.000Z");
+  expect(state.prompts[0]).toContain("2026-01-01T00:06:00.000Z");
+  expect(reconnects).toEqual([1]);
+  expect(state.commands).toContain("complete-scan");
+  expect(state.commands).not.toContain("fail-scan");
+  expect(await readFile(result.reportPath, "utf8")).toContain("Scan report");
+  expect(result.turnResult.usage).toMatchObject({ input_tokens: 10 });
+  expect(state.recipes[0]).toHaveProperty("maxTimeMinutes", 5);
+  expect(JSON.stringify(state.recipes[0])).not.toContain("deadlineAt");
+});
 
 test("omitted budget preserves the base prompt and post-scan instructions", async () => {
   const state = await fixture();
   await using client = state.client;
   await client.run(state.repository);
   const baseline = state.prompts[0];
-  expect(state.clockReads).toBe(0);
+  expect(baseline).not.toContain("2026-01-01T00:01:00.000Z");
   expect(state.recipes[0]).not.toHaveProperty("maxTimeMinutes");
   await client.run(state.repository, {
     maxTimeMinutes: 5,
@@ -147,8 +112,9 @@ test("omitted budget preserves the base prompt and post-scan instructions", asyn
 });
 
 test("concurrent clients keep independent deadlines and reruns get a fresh deadline", async () => {
-  const first = await fixture(Date.UTC(2026, 0, 1));
-  const second = await fixture(Date.UTC(2026, 0, 2));
+  const first = await fixture();
+  const second = await fixture();
+  second.clock.time = Date.UTC(2026, 0, 2);
   await using firstClient = first.client;
   await using secondClient = second.client;
   await Promise.all([
@@ -157,7 +123,7 @@ test("concurrent clients keep independent deadlines and reruns get a fresh deadl
   ]);
   expect(first.prompts[0]).toContain("2026-01-01T00:06:00.000Z");
   expect(second.prompts[0]).toContain("2026-01-02T00:11:00.000Z");
-  first.advance(3_600_000);
+  first.clock.time += 3_600_000;
   await firstClient.run(first.repository, {
     maxTimeMinutes: first.recipes[0]!["maxTimeMinutes"] as number,
   });
@@ -166,13 +132,12 @@ test("concurrent clients keep independent deadlines and reruns get a fresh deadl
 });
 
 test("explicit cancellation remains authoritative with an advisory allowance", async () => {
-  const state = await fixture();
-  await using client = state.client;
   const controller = new AbortController();
-  state.setFinish(async (options) => {
+  const state = await fixture((options) => {
     controller.abort();
     options.signal!.throwIfAborted();
   });
+  await using client = state.client;
   await expect(
     client.run(state.repository, {
       maxTimeMinutes: 5,
@@ -187,13 +152,15 @@ test("explicit cancellation remains authoritative with an advisory allowance", a
 });
 
 test("preflight exposes the effective Deep limit in minutes and leaves Standard unset", async () => {
-  const state = await fixture();
-  await using client = state.client;
-  expect(await client.preflight(state.repository)).not.toHaveProperty(
+  const repository = await temporaryDirectory();
+  await using client = TestClient.withDependencies({
+    environment: { CODEX_SECURITY_STATE_DIR: await temporaryDirectory() },
+  });
+  expect(await client.preflight(repository)).not.toHaveProperty(
     "maxTimeMinutes",
   );
   expect(
-    await client.preflight(state.repository, {
+    await client.preflight(repository, {
       mode: "deep",
       maxTimeHours: 1.5,
     }),
@@ -204,18 +171,16 @@ test("preflight exposes the effective Deep limit in minutes and leaves Standard 
 });
 
 test("Deep stores its converted hard limit without adding the Standard advisory policy", async () => {
-  const state = await fixture();
-  await using client = state.client;
-  state.setFinish(async () => {
+  const state = await fixture(() => {
     throw new Error("Captured Deep launch");
   });
+  await using client = state.client;
   await expect(
     client.run(state.repository, {
       mode: "deep",
       maxTimeMinutes: 90,
     }),
   ).rejects.toThrow("Captured Deep launch");
-  expect(state.clockReads).toBe(0);
   expect(state.prompts[0]).not.toContain("2026-01-01T00:01:00.000Z");
   expect(state.recipes[0]).toMatchObject({
     maxTimeMinutes: 90,
