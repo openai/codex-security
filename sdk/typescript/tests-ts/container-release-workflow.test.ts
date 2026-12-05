@@ -25,6 +25,16 @@ const wolfi = workflow("publish-wolfi");
 const directories = createTemporaryDirectoriesSync();
 afterEach(directories.cleanup);
 
+// macOS ships Bash 3.2. Use the same portable lowercase operation as the
+// source job for the owner expansion in the Ubuntu promotion step.
+if (process.platform === "darwin") {
+  const step = release.jobs["promote"]!.steps!.find((s) => s.id === "version")!;
+  step.run = step.run!.replace(
+    "${GITHUB_REPOSITORY_OWNER,,}",
+    `$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')`,
+  );
+}
+
 // Public indexes at ghcr.io/openai/codex-security, fetched by tag and digest.
 // Preserve the bytes, including the final newline of the Debian index.
 const version = "0.10.1";

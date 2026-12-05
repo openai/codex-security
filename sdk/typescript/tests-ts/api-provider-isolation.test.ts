@@ -630,7 +630,30 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
             JSON.stringify([options.config, options.configOverrides]),
           ])
             expect(text).not.toContain("private-");
-          return DEFAULT_DEPENDENCIES.createCodex(options);
+          // The local provider rejects the first request before any tool runs.
+          // The read-only profile lets hosted runners read project instructions
+          // without creating a nested filesystem sandbox.
+          const native = await DEFAULT_DEPENDENCIES.createCodex({
+            ...options,
+            configOverrides: [
+              ...(options.configOverrides ?? []),
+              'default_permissions=":read-only"',
+            ],
+          });
+          return {
+            startThread(settings) {
+              const thread = native.startThread(settings);
+              return {
+                id: null,
+                async runStreamed(input, turn) {
+                  // Drain through the native exit before removing the home on Windows.
+                  const { events } = await thread.runStreamed(input, turn);
+                  for await (const _event of events) {}
+                  throw new Error("Expected the provider to reject the request");
+                },
+              };
+            },
+          };
         },
       },
     );
@@ -657,7 +680,7 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
     }
     await expect(
       client.run(repository, { mode, outputDir: join(root, "scan") }),
-    ).rejects.toThrow("Captured provider request");
+    ).rejects.toThrow("Codex Exec exited with code 1");
     expect(requests).toEqual([
       {
         path: "/gateway/responses",
