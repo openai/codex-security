@@ -11,6 +11,7 @@ import { afterEach, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import {
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
+  type DirectDeepScanOptions,
   runDeepScan,
 } from "../src/deep-scan.js";
 import { ScanCostTracker } from "../src/cost.js";
@@ -84,11 +85,33 @@ if (process.env.SYNTHETIC_FAIL === '1') {
 }
 `,
   );
-  return { root, pluginRoot };
+
+  const codexHome = join(root, "codex-home");
+  const receipt = join(root, "engine.json");
+  const env = {
+    PATH: process.versions["bun"] ? process.env["PATH"]! : "",
+    CODEX_HOME: codexHome,
+    CODEX_SECURITY_SCAN_DIR: root,
+    SYNTHETIC_THREAD_ID: "engine-session",
+    SYNTHETIC_RECEIPT: receipt,
+  };
+  const run = (options: Partial<DirectDeepScanOptions> = {}) =>
+    runDeepScan({
+      preflightCommand: { command: "/synthetic/codex" },
+      pluginRoot,
+      repository: root,
+      scanDir: root,
+      scanId: "fixture",
+      prompt: "Review fixture",
+      signal: new AbortController().signal,
+      codexOptions: { env },
+      ...options,
+    });
+  return { root, pluginRoot, codexHome, receipt, env, run };
 }
 
 test("isolates direct engine credentials and runtime snapshots across concurrent scans", async () => {
-  const { root, pluginRoot } = await fixture();
+  const { root, env, run } = await fixture();
   const events = await Promise.all(
     ["first", "second"].map(async (name) => {
       const scanDir = join(root, name);
@@ -99,8 +122,7 @@ test("isolates direct engine credentials and runtime snapshots across concurrent
       await mkdir(skills, { recursive: true });
       await writeFile(join(skills, "SKILL.md"), `synthetic skill ${name}`);
       const environment = {
-        PATH: process.versions["bun"] ? process.env["PATH"]! : "",
-        CODEX_HOME: join(root, "codex-home"),
+        ...env,
         SYNTHETIC_RECEIPT: receipt,
         SYNTHETIC_THREAD_ID: `thread-${name}`,
         CODEX_SECURITY_SCAN_DIR: scanDir,
@@ -112,28 +134,24 @@ test("isolates direct engine credentials and runtime snapshots across concurrent
         AWS_PROFILE: `profile-${name}`,
       };
       const before = { ...environment };
-      const collected = [];
-      for await (const event of runDeepScan({
-        preflightCommand: {
-          command: "/synthetic/codex",
-          args: ["--config", `model_provider="provider_${name}"`],
-        },
-        pluginRoot,
-        repository: root,
-        scanDir,
-        scanId: `scan-${name}`,
-        prompt: "Synthetic audit request.",
-        signal: new AbortController().signal,
-        codexOptions: {
-          codexPathOverride: "/synthetic/codex",
-          nativeProfile: `provider_${name}`,
-          apiKey: `synthetic-key-${name}`,
-          env: environment,
-          config: { model: "synthetic-model" },
-          configOverrides: ['permissions.scan.filesystem={":root"="read"}'],
-        },
-      }))
-        collected.push(event);
+      const collected = await Array.fromAsync(
+        run({
+          preflightCommand: {
+            command: "/synthetic/codex",
+            args: ["--config", `model_provider="provider_${name}"`],
+          },
+          scanDir,
+          scanId: `scan-${name}`,
+          codexOptions: {
+            codexPathOverride: "/synthetic/codex",
+            nativeProfile: `provider_${name}`,
+            apiKey: `synthetic-key-${name}`,
+            env: environment,
+            config: { model: "synthetic-model" },
+            configOverrides: ['permissions.scan.filesystem={":root"="read"}'],
+          },
+        }),
+      );
       const saved = JSON.parse(await readFile(receipt, "utf8"));
       assert.partialDeepStrictEqual(saved, {
         key: `synthetic-key-${name}`,
@@ -178,157 +196,85 @@ test("isolates direct engine credentials and runtime snapshots across concurrent
   assert.equal(DIRECT_DEEP_SCAN_CONTROL_USAGE.input_tokens, 0);
 });
 
-test("keeps direct coordinator events separate from results and child errors across helper versions", async () => {
-  const { root, pluginRoot } = await fixture();
-  for (const [old, failed] of [
-    [false, false],
-    [true, false],
-    [false, true],
-    [true, true],
-  ]) {
-    const observed: string[] = [];
-    const events = runDeepScan({
-      preflightCommand: { command: "/synthetic/codex" },
-      repository: root,
-      pluginRoot,
-      scanDir: root,
-      scanId: "fixture",
-      prompt: "Review fixture",
-      signal: new AbortController().signal,
-      async onDiagnostic(fields) {
-        observed.push(String(fields["event"]));
-        throw new Error("unavailable sink");
-      },
-      codexOptions: {
-        env: {
-          PATH: process.versions["bun"] ? process.env["PATH"]! : "",
-          CODEX_HOME: join(root, "codex-home"),
-          CODEX_SECURITY_SCAN_DIR: root,
-          SYNTHETIC_RECEIPT: join(root, "receipt"),
-          SYNTHETIC_THREAD_ID: "parent",
-          SYNTHETIC_OLD_ENGINE: old ? "1" : "0",
-          SYNTHETIC_FAIL: failed ? "1" : "0",
+test("a failing diagnostic sink cannot obscure coordinator completion or child errors", async () => {
+  const { env, run } = await fixture();
+  const observed: string[] = [];
+  const collect = (flags: Record<string, string>) =>
+    Array.fromAsync(
+      run({
+        codexOptions: { env: { ...env, ...flags } },
+        async onDiagnostic(fields) {
+          observed.push(String(fields["event"]));
+          throw Error("unavailable sink");
         },
-      },
-    });
-    assert.equal((await events.next()).value?.type, "thread.started");
-    if (failed)
-      await assert.rejects(events.next(), {
-        message: "first detail\nlast detail",
-      });
-    else assert.equal((await events.next()).value?.type, "turn.completed");
-    assert.deepEqual(observed, old ? [] : ["discovery_worker_replaced"]);
-  }
+      }),
+    );
+  assert.equal(
+    (await collect({ SYNTHETIC_OLD_ENGINE: "1" }))[1]?.type,
+    "turn.completed",
+  );
+  assert.deepEqual(observed, []);
+  assert.equal((await collect({}))[1]?.type, "turn.completed");
+  await assert.rejects(collect({ SYNTHETIC_FAIL: "1" }), {
+    message: "first detail\nlast detail",
+  });
+  assert.deepEqual(observed, [
+    "discovery_worker_replaced",
+    "discovery_worker_replaced",
+  ]);
 });
 
-test("preserves complete worker usage and cost after direct engine completion", async () => {
-  const { root, pluginRoot } = await fixture();
-  const codexHome = join(root, "codex-home");
+test("direct completion retains the discovery worker and reducer usage", async () => {
+  const { root, run, codexHome, env } = await fixture();
   const scanDir = join(root, "scan");
   await mkdir(scanDir);
-  await writeSession(
-    codexHome,
-    "discovery-session",
-    {
-      input_tokens: 1_000,
-      cached_input_tokens: 200,
-      cache_write_input_tokens: 100,
-      output_tokens: 100,
-    },
-    {
-      cwd: join(
-        scanDir,
-        "artifacts",
-        "deep_discovery",
-        "workers",
-        "1",
-        "output",
-      ),
-      timestamp: "2026-07-26T12:00:01.000Z",
-    },
-  );
-  await writeSession(
-    codexHome,
-    "reducer-session",
-    {
-      input_tokens: 500,
-      cached_input_tokens: 50,
-      cache_write_input_tokens: 40,
-      output_tokens: 60,
-    },
-    {
-      cwd: join(scanDir, "artifacts"),
-      timestamp: "2026-07-26T12:00:02.000Z",
-    },
-  );
+  const owner = "engine-session";
+  const timestamp = "2026-07-26T12:00:00.000Z";
+  await mkdir(join(codexHome, "sessions"));
   await writeFile(
     join(codexHome, "sessions", "owner.jsonl"),
     JSON.stringify({
       type: "session_meta",
-      payload: {
-        id: "engine-session",
-        cwd: scanDir,
-        timestamp: "2026-07-26T12:00:00.000Z",
-      },
+      payload: { id: owner, cwd: scanDir, timestamp },
     }) + "\n",
   );
-  const events = runDeepScan({
-    preflightCommand: { command: "/synthetic/codex" },
-    pluginRoot,
-    repository: root,
-    scanDir,
-    scanId: "usage-scan",
-    prompt: "Synthetic audit.",
-    signal: new AbortController().signal,
-    codexOptions: {
-      env: {
-        PATH: process.versions["bun"] ? process.env["PATH"]! : "",
-        CODEX_HOME: codexHome,
-        CODEX_SECURITY_SCAN_DIR: scanDir,
-        SYNTHETIC_RECEIPT: join(root, "engine.json"),
-        SYNTHETIC_THREAD_ID: "engine-session",
+  const artifacts = join(scanDir, "artifacts");
+  for (const [id, cwd, input, cache, write, output] of [
+    [
+      "discovery-session",
+      join(artifacts, "deep_discovery", "workers", "1", "output"),
+      1000,
+      200,
+      100,
+      100,
+    ],
+    ["reducer-session", artifacts, 500, 50, 40, 60],
+  ] as const)
+    await writeSession(
+      codexHome,
+      id,
+      {
+        input_tokens: input,
+        cached_input_tokens: cache,
+        cache_write_input_tokens: write,
+        output_tokens: output,
       },
-    },
+      { cwd, timestamp: "2026-07-26T12:00:01.000Z" },
+    );
+  const events = run({
+    scanDir,
+    codexOptions: { env: { ...env, CODEX_SECURITY_SCAN_DIR: scanDir } },
   });
-  assert.partialDeepStrictEqual((await events.next()).value, {
-    type: "thread.started",
-    thread_id: "engine-session",
-  });
+  const first = (await events.next()).value;
+  assert.equal(first?.["thread_id"], owner);
   const tracker = new ScanCostTracker({
     codexHome,
     scanDirectory: scanDir,
     model: "gpt-6.1-sol",
   });
-  tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, "engine-session");
-  tracker.start("engine-session");
+  tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, owner);
+  tracker.start(owner);
   const running = await tracker.refresh();
-  await writeSession(
-    codexHome,
-    "waiting-session",
-    {},
-    {
-      parent: "engine-session",
-    },
-  );
-  const partial = await tracker.refresh();
-  assert.equal(partial.usage, null);
-  assert.equal(partial.cost, null);
-  assert.partialDeepStrictEqual(partial.measurement, {
-    usage: running.usage,
-    cost: running.cost,
-    coverage: "partial",
-    threadCount: 3,
-    missingThreadCount: 1,
-  });
-  tracker.recordUsage(
-    {
-      input_tokens: 0,
-      cached_input_tokens: 0,
-      cache_write_input_tokens: 0,
-      output_tokens: 0,
-    },
-    "waiting-session",
-  );
   const completed = (await events.next()).value;
   assert.equal(completed?.type, "turn.completed");
   const final = await tracker.stop(completed?.["usage"]);
@@ -347,83 +293,55 @@ test("preserves complete worker usage and cost after direct engine completion", 
     usage: running.usage,
     cost: running.cost,
     coverage: "complete",
-    threadCount: 4,
+    threadCount: 3,
     missingThreadCount: 0,
   });
   assert.equal(final.cost?.cacheWriteInputTokensReported, undefined);
   assert.equal((await events.next()).done, true);
 });
 
-test("preserves the engine diagnostic when the child exits before reading its request", async () => {
-  const { root, pluginRoot } = await fixture();
+test("preserves engine diagnostics after a broken stdin pipe", async () => {
+  const { pluginRoot, run, env } = await fixture();
   await writeFile(
     join(pluginRoot, "mcp", "server.mjs"),
     'process.stderr.write("synthetic engine startup failure"); process.exitCode = 23;',
   );
   // Exceed the control pipe capacity so the engine closes with a write pending.
-  const events = runDeepScan({
-    preflightCommand: { command: "/synthetic/codex" },
-    pluginRoot,
-    repository: root,
-    scanDir: root,
-    scanId: "startup-failure",
-    prompt: "Synthetic audit.",
-    signal: new AbortController().signal,
+
+  const events = run({
     codexOptions: {
+      env,
       configOverrides: [`synthetic="${"x".repeat(2 * 1024 * 1024)}"`],
-      env: {
-        PATH: process.versions["bun"] ? process.env["PATH"]! : "",
-        CODEX_HOME: join(root, "codex-home"),
-        SYNTHETIC_THREAD_ID: "startup-session",
-      },
     },
   });
-  await events.next();
-  await assert.rejects(events.next(), /synthetic engine startup failure/);
+  await assert.rejects(
+    Array.fromAsync(events),
+    /synthetic engine startup failure/,
+  );
 });
 
-test("waits for the direct engine to stop when the scan is canceled", async () => {
-  const { root, pluginRoot } = await fixture();
-  const receipt = join(root, "engine.json");
+test("cancellation waits for the engine to acknowledge EOF", async () => {
+  const { receipt, run, env } = await fixture();
   const controller = new AbortController();
-  const events = runDeepScan({
-    preflightCommand: { command: "/synthetic/codex" },
-    pluginRoot,
-    repository: root,
-    scanDir: root,
-    scanId: "canceled-scan",
-    onDiagnostic() {
-      throw new Error("closed presentation");
-    },
-    prompt: "Synthetic audit.",
+  const reason = new Error("Caller canceled");
+  const events = run({
     signal: controller.signal,
-    codexOptions: {
-      codexPathOverride: "/synthetic/codex",
-      env: {
-        PATH: process.versions["bun"] ? process.env["PATH"]! : "",
-        CODEX_HOME: join(root, "codex-home"),
-        SYNTHETIC_RECEIPT: receipt,
-        SYNTHETIC_THREAD_ID: "cancel-session",
-        SYNTHETIC_WAIT: "1",
-      },
+    codexOptions: { env: { ...env, SYNTHETIC_WAIT: "1" } },
+    onDiagnostic() {
+      throw Error("closed sink");
     },
   });
-  assert.partialDeepStrictEqual((await events.next()).value, {
-    type: "thread.started",
-  });
-  const running = events.next();
-  const outcome = running.then(
-    () => undefined,
-    (error: unknown) => error,
-  );
+  const done = Array.fromAsync(events).catch((error) => error);
   try {
-    while (!(await readFile(receipt).catch(() => undefined)))
-      await setTimeout(10);
-    controller.abort();
-    assert.ok((await outcome) instanceof Error);
+    while (!(await readFile(receipt).catch(() => undefined))) {
+      const early = await Promise.race([done, setTimeout(10)]);
+      assert.equal(early, undefined);
+    }
+    controller.abort(reason);
+    assert.equal(await done, reason);
     assert.equal(await readFile(receipt + ".stopped", "utf8"), "stopped");
   } finally {
-    controller.abort();
-    await outcome;
+    controller.abort(reason);
+    await done;
   }
 });

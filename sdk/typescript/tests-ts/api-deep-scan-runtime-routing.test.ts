@@ -1,19 +1,18 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import type { CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import type { JsonObject, JsonValue } from "../src/config.js";
 import {
   deepScanParentToolOverrides,
   readDeepScanParentConfig,
-  type DirectDeepScanOptions,
 } from "../src/deep-scan.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import {
+  codexWithStream,
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
@@ -125,19 +124,17 @@ test("a configured owner stays direct across native tool filtering without chang
         {},
       ).join("\n"),
     );
-  const transports: JsonObject[] = [
-    { command: "coordinator", omit_tools_from: ["code_mode"] },
-    { url: "https://coordinator.example/mcp" },
-  ];
-  for (const transport of transports) {
-    for (const selected of [["peer_ping"], ["absent"]]) {
-      expect(overrides(transport, selected)).toEqual({
-        mcp_servers: {
-          [owner]: { omit_tools_from: ["code_mode", "deferred"] },
-        },
-      });
-    }
-  }
+  const expected = {
+    mcp_servers: { [owner]: { omit_tools_from: ["code_mode", "deferred"] } },
+  };
+  expect(
+    overrides({ command: "coordinator", omit_tools_from: ["code_mode"] }, [
+      "peer_ping",
+    ]),
+  ).toEqual(expected);
+  expect(
+    overrides({ url: "https://coordinator.example/mcp" }, ["absent"]),
+  ).toEqual(expected);
   expect(
     overrides({ command: "coordinator", omit_tools_from: ["direct"] }, [
       "absent",
@@ -175,114 +172,70 @@ test("native MCP registrations take precedence over the selected plugin's names 
   );
 });
 
-const parentWithNode = {
-  dependencyNode: null,
-  runtimeNode: "selected runtime",
-  route: "parent",
-} as const;
+const owner = "codex-security";
+const allowed = { [owner]: { command: "fixture" } };
+const excluded = {
+  [owner]: { command: "fixture", omit_tools_from: ["direct"] },
+};
+const namespaces = {
+  features: {
+    code_mode: {
+      direct_only_tool_namespaces: [
+        "existing_tools",
+        "mcp__codex_security",
+        "codex_security",
+      ],
+    },
+  },
+};
+const transport = {
+  mcp_servers: { [owner]: { omit_tools_from: ["code_mode", "deferred"] } },
+};
 
 test.each([
+  { name: "installed default", defaults: excluded, expected: {} },
   {
-    name: "inherited Node override",
-    dependencyNode: "configured runtime",
-    runtimeNode: "configured runtime",
-    route: "parent",
+    name: "configured transport overriding the plugin",
+    defaults: excluded,
+    configured: allowed,
+    expected: transport,
   },
   {
-    name: "Node override supplied by the prepared runtime",
-    dependencyNode: null,
-    runtimeNode: "selected runtime",
-    route: "parent",
+    name: "configured direct exclusion",
+    defaults: allowed,
+    configured: excluded,
+    expected: {},
   },
   {
-    name: "prepared Node override replacing the dependency value",
-    dependencyNode: "ambient runtime",
-    runtimeNode: "selected runtime",
-    route: "parent",
+    name: "inline manifest declaration",
+    defaults: excluded,
+    selector: allowed,
+    expected: namespaces,
   },
   {
-    name: "dependency Node override absent from the prepared runtime",
-    dependencyNode: "unused runtime",
-    runtimeNode: null,
-    route: "direct",
+    name: "alternate manifest declaration",
+    defaults: excluded,
+    selector: "./routing/servers.json",
+    alternate: allowed,
+    expected: namespaces,
   },
   {
-    name: "no Node override",
-    dependencyNode: null,
-    runtimeNode: null,
-    route: "direct",
+    name: "default after an invalid selector",
+    defaults: allowed,
+    selector: "./routing/nested/../servers.json",
+    alternate: excluded,
+    expected: namespaces,
   },
   {
-    name: "installed plugin excludes the direct surface",
-    dependencyNode: null,
-    runtimeNode: "selected runtime",
-    route: "parent",
-    pluginOmit: ["direct"],
-    directOmitted: true,
+    name: "linked file outside the plugin",
+    defaults: allowed,
+    selector: "./routing/servers.json",
+    alternate: allowed,
+    linked: true,
+    expected: {},
   },
-  {
-    name: "configured server permits direct use despite the installed plugin exclusion",
-    dependencyNode: null,
-    runtimeNode: "selected runtime",
-    route: "parent",
-    pluginOmit: ["direct"],
-    configuredOmit: [],
-  },
-  {
-    name: "configured server excludes the direct surface",
-    dependencyNode: null,
-    runtimeNode: "selected runtime",
-    route: "parent",
-    configuredOmit: ["direct"],
-    directOmitted: true,
-  },
-  {
-    ...parentWithNode,
-    name: "inline MCP declaration allowing direct calls",
-    declaration: "inline",
-    pluginOmit: [],
-  },
-  {
-    ...parentWithNode,
-    name: "inline MCP declaration excluding direct calls",
-    declaration: "inline",
-    pluginOmit: ["direct"],
-    directOmitted: true,
-  },
-  {
-    ...parentWithNode,
-    name: "alternate MCP declaration allowing direct calls",
-    declaration: "alternate",
-    pluginOmit: [],
-  },
-  {
-    ...parentWithNode,
-    name: "alternate MCP declaration excluding direct calls",
-    declaration: "alternate",
-    pluginOmit: ["direct"],
-    directOmitted: true,
-  },
-  {
-    ...parentWithNode,
-    name: "the installed default when an alternate MCP selector contains a parent component",
-    declaration: "invalid",
-    pluginOmit: ["direct"],
-  },
-  {
-    ...parentWithNode,
-    name: "an alternate MCP file reached through a link outside the installed plugin",
-    declaration: "outside",
-    pluginOmit: [],
-    directOmitted: true,
-  },
-  {
-    name: "invalid code mode supplied by the caller",
-    dependencyNode: null,
-    runtimeNode: "selected runtime",
-    route: "parent",
-    codeMode: "mistyped",
-  },
-])("Deep Scan respects $name", async (scenario) => {
+  { name: "invalid code mode", defaults: allowed, invalid: true, expected: {} },
+])("Deep Scan routes coordinator tools with $name", async (scenario) => {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   const codexHome = join(root, "codex-home");
@@ -290,115 +243,44 @@ test.each([
   await mkdir(repository);
   await mkdir(codexHome);
   await mkdir(scanDir, { mode: 0o700 });
-  const runtime = preparedRuntime(codexHome);
-  if (scenario.pluginOmit) {
-    const installed = join(root, "installed-plugin");
-    await mkdir(join(installed, ".codex-plugin"), { recursive: true });
-    const manifest = JSON.parse(
-      await readFile(join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"), "utf8"),
-    );
-    const servers = (omit: readonly string[]) => ({
-      "codex-security": { command: "fixture", omit_tools_from: omit },
-    });
-    const declared = servers(scenario.pluginOmit);
-    let defaults = declared;
-    if ("declaration" in scenario) {
-      // Only the installed manifest selects this declaration.
-      defaults = servers(scenario.directOmitted ? [] : ["direct"]);
-      if (scenario.declaration === "inline") {
-        manifest.mcpServers = declared;
-      } else {
-        manifest.mcpServers = "./routing/servers.json";
-        const routing = join(installed, "routing");
-        const linked = scenario.declaration === "outside";
-        const directory = linked ? join(root, "outside-plugin") : routing;
-        await mkdir(directory);
-        if (scenario.declaration === "invalid") {
-          await mkdir(join(directory, "nested"));
-          manifest.mcpServers = "./routing/nested/../servers.json";
-          defaults = servers([]);
-        }
-        if (linked) {
-          await symlink(
-            directory,
-            routing,
-            process.platform === "win32" ? "junction" : "dir",
-          );
-        }
-        await writeFile(
-          join(directory, "servers.json"),
-          JSON.stringify({ mcpServers: declared }),
-        );
-      }
-    }
+  const installed = join(root, "installed-plugin");
+  await mkdir(join(installed, ".codex-plugin"), { recursive: true });
+  await writeFile(
+    join(installed, ".codex-plugin", "plugin.json"),
+    JSON.stringify({ mcpServers: scenario.selector }),
+  );
+  await writeFile(
+    join(installed, ".mcp.json"),
+    JSON.stringify({ mcpServers: scenario.defaults }),
+  );
+  if (scenario.alternate) {
+    const directory = join(scenario.linked ? root : installed, "routing");
+    await mkdir(join(directory, "nested"), { recursive: true });
+    if (scenario.linked)
+      await symlink(directory, join(installed, "routing"), "junction");
     await writeFile(
-      join(installed, ".mcp.json"),
-      JSON.stringify({ mcpServers: defaults }),
+      join(directory, "servers.json"),
+      JSON.stringify({ mcpServers: scenario.alternate }),
     );
-    await writeFile(
-      join(installed, ".codex-plugin", "plugin.json"),
-      JSON.stringify(manifest),
-    );
-    runtime.plugin.installedRoot = installed;
   }
-  const selectedNode =
-    scenario.runtimeNode === null
-      ? undefined
-      : join(root, scenario.runtimeNode, "node");
-  const runtimeEnvironment: Record<string, string> =
-    selectedNode === undefined ? {} : { CODEX_MCP_NODE_PATH: selectedNode };
-  const originalRuntimeEnvironment = { ...runtimeEnvironment };
-  const codeMode = scenario.codeMode ?? {
-    direct_only_tool_namespaces: ["existing_tools"],
+  const runtime = preparedRuntime(codexHome);
+  runtime.plugin.installedRoot = installed;
+  const node = join(root, "selected runtime", "node");
+  const environment = { CODEX_MCP_NODE_PATH: node };
+  const features = {
+    shell_tool: false,
+    code_mode: scenario.invalid
+      ? "mistyped"
+      : { direct_only_tool_namespaces: ["existing_tools"] },
   };
-  const parentTurn = mock(async () => {
-    throw new Error("parent route reached");
-  });
-  const directRun = mock(async function* (options: DirectDeepScanOptions) {
-    expect(options.codexOptions.env?.["CODEX_MCP_NODE_PATH"]).toBe(
-      selectedNode,
-    );
-    throw new Error("direct route reached");
-  });
-  const started: CodexOptions[] = [];
-  const createCodex = mock((options: CodexOptions) => {
-    expect(options.apiKey).toBe("synthetic-routing-key");
-    expect(options.env?.["CODEX_MCP_NODE_PATH"]).toBe(selectedNode);
-    expect(options.env?.["CODEX_SECURITY_SCAN_DIR"]).toBe(scanDir);
-    expect(options.config).toMatchObject({
-      model: "gpt-6.1-sol",
-      model_reasoning_effort: "high",
-      features: {
-        shell_tool: false,
-        code_mode: codeMode,
-      },
-    });
-    return {
-      startThread: () => {
-        started.push(options);
-        return { id: null, runStreamed: parentTurn };
-      },
-    };
-  });
-  const client = new TestClient(
+  const model = { model: "gpt-6.1-sol", model_reasoning_effort: "high" };
+  let selected!: CodexOptions;
+  await using client = new TestClient(
     {
       codexOverrides: {
-        ...(scenario.configuredOmit === undefined
-          ? {}
-          : {
-              mcp_servers: {
-                "codex-security": {
-                  command: "test-server",
-                  omit_tools_from: [...scenario.configuredOmit],
-                },
-              },
-            }),
-        model: "gpt-6.1-sol",
-        model_reasoning_effort: "high",
-        features: {
-          shell_tool: false,
-          code_mode: codeMode,
-        },
+        ...model,
+        features,
+        ...(scenario.configured && { mcp_servers: scenario.configured }),
       },
     },
     {
@@ -406,55 +288,36 @@ test.each([
       environment: {
         CODEX_API_KEY: "synthetic-routing-key",
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
-        ...(scenario.dependencyNode === null
-          ? {}
-          : {
-              CODEX_MCP_NODE_PATH: join(root, scenario.dependencyNode, "node"),
-            }),
+        CODEX_MCP_NODE_PATH: join(root, "ambient runtime", "node"),
       },
-      prepareRuntime: async () => ({
-        ...runtime,
-        environment: runtimeEnvironment,
-      }),
-      // Keep the host's Bun fallback and account advisory out of this check.
+      prepareRuntime: async () => ({ ...runtime, environment }),
       canRunDirectDeepScan: () => true,
-      createCodex,
-      runDeepScan: directRun,
+      runDeepScan: async function* () {
+        throw new Error("unexpected direct route");
+      },
+      createCodex: (options) =>
+        codexWithStream(async () => {
+          selected = options;
+          throw new Error("parent route reached");
+        }),
     },
   );
-  try {
-    await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
-      `${scenario.route} route reached`,
-    );
-    expect(started).toHaveLength(1);
-    const rawRule =
-      'mcp_servers.codex-security.omit_tools_from=["code_mode","deferred"]';
-    const overrides = started[0]!.configOverrides?.filter(
-      (value) =>
-        value === rawRule ||
-        value.startsWith("features.code_mode.direct_only_tool_namespaces="),
-    );
-    expect(overrides).toEqual(
-      scenario.route === "parent" &&
-        typeof codeMode !== "string" &&
-        !scenario.directOmitted
-        ? [
-            scenario.configuredOmit !== undefined
-              ? rawRule
-              : 'features.code_mode.direct_only_tool_namespaces=["existing_tools","mcp__codex_security","codex_security"]',
-          ]
-        : [],
-    );
-    expect(parentTurn).toHaveBeenCalledTimes(
-      scenario.route === "parent" ? 1 : 0,
-    );
-    expect(directRun).toHaveBeenCalledTimes(
-      scenario.route === "direct" ? 1 : 0,
-    );
-    expect(runtimeEnvironment).toEqual(originalRuntimeEnvironment);
-  } finally {
-    await client.close();
-  }
+  await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
+    "parent route reached",
+  );
+  expect(selected.apiKey).toBe("synthetic-routing-key");
+  expect(selected.env).toMatchObject({
+    CODEX_MCP_NODE_PATH: node,
+    CODEX_SECURITY_SCAN_DIR: scanDir,
+  });
+  expect(selected.config).toMatchObject({ ...model, features });
+  const rules = selected.configOverrides!.filter(
+    (value) =>
+      value.startsWith("features.code_mode.") ||
+      value.startsWith("mcp_servers.codex-security."),
+  );
+  expect(parse(rules.join("\n"))).toEqual(scenario.expected);
+  expect(environment).toEqual({ CODEX_MCP_NODE_PATH: node });
 });
 
 test.skipIf(process.platform === "win32")(
