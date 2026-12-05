@@ -8258,7 +8258,7 @@ if __name__ == "__main__":
   ) {
     const windows = process.platform === "win32";
     execFileSync(
-      windows ? "powershell.exe" : "/bin/sh",
+      windows ? Bun.which("powershell.exe")! : "/bin/sh",
       windows
         ? ["-NoProfile", "-NonInteractive", "-Command", command]
         : ["-c", command],
