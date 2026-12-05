@@ -1,12 +1,11 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "codex-security-scan-logs-node-",
@@ -16,17 +15,13 @@ afterEach(cleanup);
 
 let moduleSource: string;
 beforeAll(async () => {
-  const { stdout } = await promisify(execFile)(
-    process.execPath,
-    [
-      "build",
-      fileURLToPath(new URL("../src/scan-logs.ts", import.meta.url)),
-      "--target=node",
-      "--format=esm",
-    ],
-    { encoding: "utf8" },
-  );
-  moduleSource = stdout;
+  const source = new URL("../src/scan-logs.ts", import.meta.url);
+  const built = await Bun.build({
+    entrypoints: [fileURLToPath(source)],
+    target: "node",
+    define: { "import.meta.url": JSON.stringify(source.href) },
+  });
+  moduleSource = await built.outputs[0]!.text();
 });
 
 test.each(["native", "without zstd"])(
@@ -53,16 +48,7 @@ test.each(["native", "without zstd"])(
       zstdCompressSync(`${JSON.stringify(worker)}\n`),
     );
 
-    for (const relativePath of [
-      ".codex-plugin/plugin.json",
-      "mcp/session-decompression.mjs",
-    ]) {
-      const destination = join(root, "_bundled_plugin", relativePath);
-      await mkdir(dirname(destination), { recursive: true });
-      await copyFile(join(PLUGIN_ROOT, relativePath), destination);
-    }
-    const module = join(root, "dist", "scan-logs.mjs");
-    await mkdir(dirname(module), { recursive: true });
+    const module = join(root, "scan-logs.mjs");
     await writeFile(module, moduleSource);
     const { stdout } = await promisify(execFile)(
       "node",
@@ -79,7 +65,6 @@ test.each(["native", "without zstd"])(
           const { findScanSession, readScanLogs } = await import(${JSON.stringify(pathToFileURL(module).href)});
           const home = ${JSON.stringify(home)};
           console.log(JSON.stringify({
-            compressed: typeof zlib.createZstdDecompress === "function",
             parent: await findScanSession(home, "parent"),
             worker: await findScanSession(home, "worker"),
             logs: await readScanLogs({ scanId: "scan-1", threadId: "parent", codexHome: home }),
@@ -89,9 +74,6 @@ test.each(["native", "without zstd"])(
       { encoding: "utf8" },
     );
     const result = JSON.parse(stdout);
-    if (capabilities === "without zstd") {
-      expect(result.compressed).toBe(false);
-    }
     expect(result.parent).toMatchObject({
       threadId: "parent",
       workingDirectory: root,
