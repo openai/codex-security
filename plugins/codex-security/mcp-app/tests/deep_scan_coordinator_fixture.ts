@@ -41,7 +41,6 @@ export const {
     `,
     resolveDir: path.join(import.meta.dirname, "../src/deep-scan/"),
   },
-  loader: { ".md": "text" },
 });
 export const iterationInputs = (claim: StoreInput<"recordIteration">) =>
   claim.workerIds.map((discoveryWorkerId, inputOrder) => ({

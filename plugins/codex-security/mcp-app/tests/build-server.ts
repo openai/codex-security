@@ -11,7 +11,6 @@ export function buildServer(outfile: string, options: BuildOptions = {}) {
     entryPoints: [join(applicationRoot, "main.ts")],
     external: ["fsevents"],
     format: "cjs",
-    loader: { ".md": "text" },
     logLevel: "silent",
     outfile,
     platform: "node",

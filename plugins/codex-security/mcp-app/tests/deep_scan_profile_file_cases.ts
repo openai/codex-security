@@ -10,7 +10,7 @@ import {
   deniedWorkerPermissionProfile,
   trustedParentSandboxWithDenials,
 } from "./support/fake-codex-fixture.ts";
-import { restoreEnv } from "./support/fake-codex-source.ts";
+import { saveEnv } from "./support/environment.ts";
 import {
   CodexSdkWorkerExecutor,
   assertReadOnlyWorkerPolicy,
@@ -62,7 +62,7 @@ export async function testWorkerSelectedProfileFiles() {
       "concise",
     ],
   ];
-  const saved = [
+  const restore = saveEnv(
     "PYTHON",
     "PATH",
     "CODEX_SECURITY_GIT",
@@ -76,7 +76,7 @@ export async function testWorkerSelectedProfileFiles() {
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
     "SYNTHETIC_GATEWAY_KEY",
-  ].map((name) => [name, process.env[name]] as const);
+  );
   const originalSpawn = childProcess.spawn;
   try {
     delete process.env.OPENAI_API_KEY;
@@ -417,6 +417,6 @@ client-private-key = ${JSON.stringify(path.join(codexHome, "tls", "client.key"))
   } finally {
     childProcess.spawn = originalSpawn;
     syncBuiltinESMExports();
-    for (const [name, value] of saved) restoreEnv(name, value);
+    restore();
   }
 }

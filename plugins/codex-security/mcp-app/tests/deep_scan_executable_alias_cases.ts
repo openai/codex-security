@@ -3,6 +3,7 @@ import {
   fakeCodexFixture,
   assertReadOnlyWorkerPolicy,
 } from "./deep_scan_executor_fixture.ts";
+import { saveEnv } from "./support/environment.ts";
 import assert from "node:assert/strict";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -11,14 +12,14 @@ import { readJson } from "./support/json.ts";
 import { assertConfigOverrides } from "./assertions.ts";
 
 export async function testConcurrentWorkerExecutableAliases() {
-  const saved = [
+  const restore = saveEnv(
     "CODEX_CLI_PATH",
     "CODEX_HOME",
     "CODEX_SECURITY_CONFIG_PATH",
     "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
     "FAKE_CODEX_MARKER",
     "PATH",
-  ].map((name) => [name, process.env[name]] as const);
+  );
   try {
     const scans = [];
     for (const index of [0, 1]) {
@@ -108,9 +109,6 @@ export async function testConcurrentWorkerExecutableAliases() {
       }
     }
   } finally {
-    for (const [name, value] of saved) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
+    restore();
   }
 }

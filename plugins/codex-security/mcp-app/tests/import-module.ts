@@ -78,7 +78,6 @@ export async function importCoordinatorServer(fixture: string) {
       __dirname: JSON.stringify(applicationRoot),
       "import.meta.url": JSON.stringify(server.href),
     },
-    loader: { ".md": "text" },
   });
 }
 

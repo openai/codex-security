@@ -1,4 +1,5 @@
 import { fixturePython } from "./support/python.ts";
+import { saveEnv } from "./support/environment.ts";
 import { after, test } from "node:test";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
@@ -187,7 +188,7 @@ test(async function testNonUtf8InventoryPaths(t) {
   await checkInventory(fixture.scan, 1, ["./name-�.ts"]);
 });
 
-test(async function testPrepareWithIgnoredTrackedFiles() {
+test(async function testPrepareWithIgnoredTrackedFiles(t) {
   const fixture = await createFixture("ignored tracked files");
   await runGit(fixture.repoRoot, "init", "-q");
   await fixture.writeRepositoryFile(".gitignore", "-generated/\n");
@@ -245,18 +246,11 @@ test(async function testPrepareWithIgnoredTrackedFiles() {
   );
   assert.deepEqual(await readFile(fixture.scanInventory), previous);
 
-  const savedGit = process.env.CODEX_SECURITY_GIT;
-  try {
-    process.env.CODEX_SECURITY_GIT = "";
-    await inventory.prepareCodexSecurityReviewItems(fixture.scan);
-    assert.equal(
-      await readFile(fixture.scanInventory, "utf8"),
-      "./.gitignore\n",
-    );
-  } finally {
-    if (savedGit === undefined) delete process.env.CODEX_SECURITY_GIT;
-    else process.env.CODEX_SECURITY_GIT = savedGit;
-  }
+  t.after(saveEnv("CODEX_SECURITY_GIT"));
+
+  process.env.CODEX_SECURITY_GIT = "";
+  await inventory.prepareCodexSecurityReviewItems(fixture.scan);
+  assert.equal(await readFile(fixture.scanInventory, "utf8"), "./.gitignore\n");
 });
 
 test(async function testPrepareExcludesGitMetadata() {
@@ -287,7 +281,7 @@ test(async function testPrepareExcludesGitMetadata() {
   await checkInventory(metadataScope, 0, []);
 });
 
-test(async function testPrepareUsesOnlyAuthoritativeDiffChanges() {
+test(async function testPrepareUsesOnlyAuthoritativeDiffChanges(t) {
   const fixture = await createFixture("selected committed changes");
   await runGit(fixture.repoRoot, "init", "-q");
   await fixture.writeRepositoryFile(
@@ -336,17 +330,13 @@ test(async function testPrepareUsesOnlyAuthoritativeDiffChanges() {
     "src/new.ts",
     "tests/example.ts",
   ]);
-  const previous = process.env.CODEX_SECURITY_EXCLUDE_PATHS;
-  try {
-    process.env.CODEX_SECURITY_EXCLUDE_PATHS = JSON.stringify([
-      "tests",
-      "src/deleted.ts",
-    ]);
-    await checkInventory(context, 2, ["src/changed.ts", "src/new.ts"]);
-  } finally {
-    if (previous === undefined) delete process.env.CODEX_SECURITY_EXCLUDE_PATHS;
-    else process.env.CODEX_SECURITY_EXCLUDE_PATHS = previous;
-  }
+  t.after(saveEnv("CODEX_SECURITY_EXCLUDE_PATHS"));
+
+  process.env.CODEX_SECURITY_EXCLUDE_PATHS = JSON.stringify([
+    "tests",
+    "src/deleted.ts",
+  ]);
+  await checkInventory(context, 2, ["src/changed.ts", "src/new.ts"]);
 });
 
 test(async function testPrepareIncludesPerlSourceWithMixedEncodings() {
@@ -451,7 +441,7 @@ test(async function testPrepareIncludesStagedAndUnstagedChanges() {
   ]);
 });
 
-test(async function testInventoryChildPreservesSettingsAndCwd() {
+test(async function testInventoryChildPreservesSettingsAndCwd(t) {
   const fixture = await createFixture("inventory child settings");
   await runGit(fixture.repoRoot, "init", "-q");
   await runGit(fixture.repoRoot, "commit", "--allow-empty", "-qm", "base");
@@ -484,7 +474,7 @@ test(async function testInventoryChildPreservesSettingsAndCwd() {
     preload,
     `require('node:fs').appendFileSync(${JSON.stringify(marker)}, JSON.stringify({pid:process.pid,node:process.execPath,cwd:process.cwd(),argv:process.argv,env:Object.fromEntries(${JSON.stringify(names)}.map(name=>[name,process.env[name]]))})+'\\n');`,
   );
-  const saved = names.map((name) => [name, process.env[name]] as const);
+  t.after(saveEnv(...names));
   const selected = {
     HOME: home,
     PATH: tools + path.delimiter + (process.env.PATH ?? ""),
@@ -495,41 +485,35 @@ test(async function testInventoryChildPreservesSettingsAndCwd() {
     DYLD_LIBRARY_PATH: path.join(fixture.root, "selected dylibs"),
   };
   Object.assign(process.env, selected);
-  try {
-    const context = {
-      ...fixture.scan,
-      mode: "diff",
-      targetContract: {
-        diffTarget: {
-          kind: "working_tree",
-          baseRevision,
-          headRevision: "HEAD",
-        },
+
+  const context = {
+    ...fixture.scan,
+    mode: "diff",
+    targetContract: {
+      diffTarget: {
+        kind: "working_tree",
+        baseRevision,
+        headRevision: "HEAD",
       },
-    };
-    await checkInventory(context, 1, ["visible.py"]);
-    const records = (await readFile(marker, "utf8"))
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    const child = records.find(
-      (record) =>
-        record.argv[1] ===
-        path.join(fixture.scan.pluginRoot, "mcp", "helpers.mjs"),
-    );
-    assert.ok(child);
-    assert.notEqual(child.pid, process.pid);
-    assert.equal(child.node, process.execPath);
-    assert.equal(child.cwd, process.cwd());
-    assert.deepEqual(child.env, selected);
-    for (const [name, value] of Object.entries(selected))
-      assert.equal(process.env[name], value);
-  } finally {
-    for (const [name, value] of saved) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
-  }
+    },
+  };
+  await checkInventory(context, 1, ["visible.py"]);
+  const records = (await readFile(marker, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const child = records.find(
+    (record) =>
+      record.argv[1] ===
+      path.join(fixture.scan.pluginRoot, "mcp", "helpers.mjs"),
+  );
+  assert.ok(child);
+  assert.notEqual(child.pid, process.pid);
+  assert.equal(child.node, process.execPath);
+  assert.equal(child.cwd, process.cwd());
+  assert.deepEqual(child.env, selected);
+  for (const [name, value] of Object.entries(selected))
+    assert.equal(process.env[name], value);
 });
 
 test(async function testInventoryChildPreservesRawPaths(t) {

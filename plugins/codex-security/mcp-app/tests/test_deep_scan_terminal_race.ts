@@ -31,7 +31,6 @@ export { createScanArtifactContext } from "./src/artifact-context.ts";
 export { recordCodexSecurityScanDraftViaWorkbench } from "./src/artifact-scan-draft.ts";`,
     resolveDir: applicationRoot,
   },
-  loader: { ".md": "text" },
 });
 
 for (const ordering of [

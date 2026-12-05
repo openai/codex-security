@@ -1,3 +1,4 @@
+import { saveEnv } from "./support/environment.ts";
 import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -59,10 +60,7 @@ async function fixtureWorkbench(root: string, source: string) {
 await test("Python compressed-rollout reads inherit the plugin Node without Node on PATH", async () => {
   const root = await temporaryDirectory("workbench-node-runtime-");
   const python = await userSitePython();
-  const original = {
-    PATH: process.env.PATH,
-    CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH,
-  };
+  const restore = saveEnv("PATH", "CODEX_MCP_NODE_PATH");
   try {
     const rollout = path.join(root, "rollout.jsonl.zst");
     await writeFile(
@@ -101,10 +99,7 @@ def main():
       assert.equal(process.env.CODEX_MCP_NODE_PATH, configured);
     }
   } finally {
-    for (const [name, value] of Object.entries(original)) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
+    restore();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -155,7 +150,7 @@ for (const variable of ["PYTHONPATH", "PYTHONUSERBASE"]) {
     const root = await temporaryDirectory("workbench-python-startup-");
     const marker = path.join(root, "startup-ran");
     const python = await userSitePython();
-    const original = process.env[variable];
+    const restore = saveEnv(variable);
     try {
       process.env[variable] = path.join(root, "startup-hooks");
       const hooks =
@@ -197,15 +192,14 @@ for (const variable of ["PYTHONPATH", "PYTHONUSERBASE"]) {
       await assert.rejects(stat(marker), { code: "ENOENT" });
       assert.equal(process.env[variable], path.join(root, "startup-hooks"));
     } finally {
-      if (original === undefined) delete process.env[variable];
-      else process.env[variable] = original;
+      restore();
       await rm(root, { recursive: true, force: true });
     }
   });
 }
 await test("workbench can import dependencies installed in the Python user site", async () => {
   const root = await temporaryDirectory("workbench-python-user-site-");
-  const originalUserBase = process.env.PYTHONUSERBASE;
+  const restore = saveEnv("PYTHONUSERBASE");
   try {
     const python = await userSitePython();
     process.env.PYTHONUSERBASE = path.join(root, "user-base");
@@ -239,14 +233,13 @@ await test("workbench can import dependencies installed in the Python user site"
       dependency: "user-site dependency",
     });
   } finally {
-    if (originalUserBase === undefined) delete process.env.PYTHONUSERBASE;
-    else process.env.PYTHONUSERBASE = originalUserBase;
+    restore();
     await rm(root, { recursive: true, force: true });
   }
 });
 const root = await temporaryDirectory("workbench-framing-", true);
 const stateDir = path.join(root, "state");
-const previousStateDir = process.env.CODEX_SECURITY_STATE_DIR;
+const restore = saveEnv("CODEX_SECURITY_STATE_DIR");
 try {
   process.env.CODEX_SECURITY_STATE_DIR = stateDir;
   const target = path.join(root, "target");
@@ -337,15 +330,13 @@ try {
     );
   }
 } finally {
-  if (previousStateDir === undefined)
-    delete process.env.CODEX_SECURITY_STATE_DIR;
-  else process.env.CODEX_SECURITY_STATE_DIR = previousStateDir;
+  restore();
   await rm(root, { recursive: true, force: true });
 }
 
 await test("large saved context retains cancellation results and diagnostics", async () => {
   const root = await temporaryDirectory("workbench-large-context-");
-  const previousStateDir = process.env.CODEX_SECURITY_STATE_DIR;
+  const restore = saveEnv("CODEX_SECURITY_STATE_DIR");
   try {
     const target = path.join(root, "target");
     await mkdir(target);
@@ -408,9 +399,7 @@ await test("large saved context retains cancellation results and diagnostics", a
       },
     );
   } finally {
-    if (previousStateDir === undefined)
-      delete process.env.CODEX_SECURITY_STATE_DIR;
-    else process.env.CODEX_SECURITY_STATE_DIR = previousStateDir;
+    restore();
     await rm(root, { recursive: true, force: true });
   }
 });

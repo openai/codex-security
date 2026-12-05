@@ -1,3 +1,4 @@
+import { saveEnv } from "./support/environment.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
@@ -163,34 +164,21 @@ ${inputFd === 3 ? "fs.writeFileSync(2, String(fs.readFileSync(0).length));" : ""
 test(
   "POSIX tools retain loader settings across the raw argument shell bridge",
   { skip: process.platform === "win32" },
-  async () => {
+  async (t) => {
     const names = ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"];
-    const saved = names.map((name) => [name, process.env[name]] as const);
-    try {
-      for (const name of names) process.env[name] = "/fixture/libraries";
-      const program = `process.stdout.write(JSON.stringify(${JSON.stringify(names)}.map(name => process.env[name])));`;
-      // A hardened macOS child can have DYLD_* stripped by the OS.
-      const direct = childProcess.execFileSync(process.execPath, [
-        "-e",
-        program,
-      ]);
-      for (const argument of ["ordinary", "raw-\udcff"]) {
-        const result = await runTool(process.execPath, [
-          "-e",
-          program,
-          argument,
-        ]);
-        assert.equal(result.status, 0, result.stderr);
-        assert.equal(result.stderr, "");
-        assert.deepEqual(result.stdout, direct);
-        for (const name of names)
-          assert.equal(process.env[name], "/fixture/libraries");
-      }
-    } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+    t.after(saveEnv(...names));
+
+    for (const name of names) process.env[name] = "/fixture/libraries";
+    const program = `process.stdout.write(JSON.stringify(${JSON.stringify(names)}.map(name => process.env[name])));`;
+    // A hardened macOS child can have DYLD_* stripped by the OS.
+    const direct = childProcess.execFileSync(process.execPath, ["-e", program]);
+    for (const argument of ["ordinary", "raw-\udcff"]) {
+      const result = await runTool(process.execPath, ["-e", program, argument]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, "");
+      assert.deepEqual(result.stdout, direct);
+      for (const name of names)
+        assert.equal(process.env[name], "/fixture/libraries");
     }
   },
 );
@@ -211,7 +199,7 @@ test(
       "NODE_OPTIONS",
       "INVENTORY_PROCESS_FIXTURE",
     ];
-    const saved = names.map((name) => [name, process.env[name]] as const);
+    const restore = saveEnv(...names);
     try {
       fs.mkdirSync(repo);
       fs.mkdirSync(tools);
@@ -273,10 +261,7 @@ process.exit(23);
         }
       }
     } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+      restore();
       fs.rmSync(root, { recursive: true, force: true });
     }
   },
@@ -299,7 +284,7 @@ test(
       "INVENTORY_PROCESS_FIXTURE",
       "NoDefaultCurrentDirectoryInExePath",
     ];
-    const saved = names.map((name) => [name, process.env[name]] as const);
+    const restore = saveEnv(...names);
     try {
       fs.mkdirSync(tools, { recursive: true });
       fs.copyFileSync(process.execPath, join(tools, "rg.exe"));
@@ -338,10 +323,7 @@ test(
       }
     } finally {
       process.execPath = originalExecutable;
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+      restore();
       fs.rmSync(root, { recursive: true, force: true });
     }
   },

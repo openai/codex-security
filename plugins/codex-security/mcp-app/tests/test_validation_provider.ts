@@ -1,3 +1,4 @@
+import { saveEnv } from "./support/environment.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -48,11 +49,10 @@ const configuration = {
 
 async function validationRoot(prefix: string) {
   const root = await temporaryDirectory(prefix);
-  const oldState = process.env.CODEX_SECURITY_STATE_DIR;
+  const restore = saveEnv("CODEX_SECURITY_STATE_DIR");
   process.env.CODEX_SECURITY_STATE_DIR = join(root, "state");
   async function cleanup() {
-    if (oldState === undefined) delete process.env.CODEX_SECURITY_STATE_DIR;
-    else process.env.CODEX_SECURITY_STATE_DIR = oldState;
+    restore();
     await rm(root, { recursive: true, force: true });
   }
   return { root, cleanup };
@@ -99,8 +99,7 @@ async function sealedScan(
 
 await test("packaged and source-only runtimes read the same assessment version and home", async () => {
   const standalone = await import("../src/standalone-validation.ts");
-  const oldState = process.env.CODEX_SECURITY_STATE_DIR;
-  const oldHome = process.env.CODEX_HOME;
+  const restore = saveEnv("CODEX_SECURITY_STATE_DIR", "CODEX_HOME");
   const home = await temporaryDirectory("plugin-provider-home-");
   try {
     delete process.env.CODEX_SECURITY_STATE_DIR;
@@ -124,9 +123,7 @@ await test("packaged and source-only runtimes read the same assessment version a
     );
     assert.equal(standalone.continuumAssessmentVersion, saved.schemaVersion);
   } finally {
-    if (oldState !== undefined) process.env.CODEX_SECURITY_STATE_DIR = oldState;
-    if (oldHome === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = oldHome;
+    restore();
     await rm(home, { recursive: true, force: true });
   }
 });
@@ -724,7 +721,7 @@ await test(
   { skip: process.platform === "win32" },
   async () => {
     const root = await temporaryDirectory("plugin-aws-process-");
-    const oldState = process.env.CODEX_SECURITY_STATE_DIR;
+    const restore = saveEnv("CODEX_SECURITY_STATE_DIR", "PATH");
     const oldPath = process.env.PATH;
     process.env.CODEX_SECURITY_STATE_DIR = join(root, "state");
     try {
@@ -850,10 +847,7 @@ esac
       assert.match(String(result?.report), /fixture rejection/);
       assert.match(validationCompletionText(result), /fixture rejection/);
     } finally {
-      if (oldState === undefined) delete process.env.CODEX_SECURITY_STATE_DIR;
-      else process.env.CODEX_SECURITY_STATE_DIR = oldState;
-      if (oldPath === undefined) delete process.env.PATH;
-      else process.env.PATH = oldPath;
+      restore();
       await rm(root, { recursive: true, force: true });
     }
   },

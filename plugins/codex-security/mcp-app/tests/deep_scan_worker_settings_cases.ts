@@ -15,6 +15,7 @@ import { stringify as stringifyToml } from "smol-toml";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
 import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import { readJson } from "./support/json.ts";
+import { saveEnv } from "./support/environment.ts";
 
 export async function testWorkerCyberAccessSettings() {
   const cases: {
@@ -183,14 +184,14 @@ export async function testWorkerCyberAccessSettings() {
       nativeProfile: "daybreak_fixture",
     },
   ];
-  const saved = [
+  const restore = saveEnv(
     "CODEX_CLI_PATH",
     "CODEX_HOME",
     "CODEX_SECURITY_CONFIG_PATH",
     "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
-  ].map((name) => [name, process.env[name]] as const);
+  );
   const originalSpawn = childProcess.spawn;
   const fixture = await fakeCodexFixture();
   const writeParentTurn = (threadId: string, turnId: string, program: string) =>
@@ -476,6 +477,6 @@ export async function testWorkerCyberAccessSettings() {
   } finally {
     childProcess.spawn = originalSpawn;
     syncBuiltinESMExports();
-    for (const [name, value] of saved) restoreEnv(name, value);
+    restore();
   }
 }

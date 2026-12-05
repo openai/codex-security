@@ -19,6 +19,5 @@ export async function loadWorkbenchProcess(
       __dirname: JSON.stringify(applicationRoot),
       "import.meta.url": JSON.stringify(pathToFileURL(file).href),
     },
-    loader: { ".md": "text" },
   });
 }
