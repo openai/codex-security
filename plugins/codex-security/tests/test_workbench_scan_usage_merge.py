@@ -8,6 +8,17 @@ import pytest
 from workbench_test_support import usage_counts as _counts
 
 
+def scoped_usage(source, threads, seconds, input_tokens, output_tokens=0):
+    return {
+        "coverage": "complete",
+        "coverageScope": [f"thread:{thread}" for thread in threads],
+        "threadCount": len(threads),
+        "source": source,
+        "observedAt": f"2026-01-01T00:00:0{seconds}Z",
+        **_counts(input_tokens, 0, output_tokens),
+    }
+
+
 @pytest.mark.parametrize(
     ("previous_input", "previous_output", "latest_roles"),
     [(21, 8, True), (37, 8, True), (20, 9, True), (21, 8, False)],
@@ -18,26 +29,15 @@ def test_coverage_counts_and_roles_follow_the_latest_observation(
 ) -> None:
     merge = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields
     previous = {
-        "coverage": "complete",
-        "coverageScope": ["thread:parent"],
-        "source": "codex_runtime",
-        "threadCount": 1,
-        "observedAt": "2026-01-01T00:00:00Z",
-        **_counts(previous_input, 0, previous_output),
+        **scoped_usage("codex_runtime", ["parent"], 0, previous_input, previous_output),
         "byRole": {
             "parent": {"threadCount": 1, **_counts(previous_input, 0, previous_output)},
             "workers": {"threadCount": 0, **_counts(0, 0, 0)},
         },
     }
-    observed = {
-        "coverage": "complete",
-        "coverageScope": ["thread:parent", "thread:worker"],
-        "source": "codex_rollout" if latest_roles else "codex_runtime",
-        "threadCount": 2,
-        "observedAt": "2026-01-01T00:00:01Z",
-        "cacheWriteInputTokensReported": False,
-        **_counts(21, 0, 8),
-    }
+    source = "codex_rollout" if latest_roles else "codex_runtime"
+    observed = scoped_usage(source, ["parent", "worker"], 1, 21, 8)
+    observed["cacheWriteInputTokensReported"] = False
     if latest_roles:
         observed["byRole"] = {
             "parent": {
@@ -47,9 +47,6 @@ def test_coverage_counts_and_roles_follow_the_latest_observation(
             },
             "workers": {"threadCount": 1, **_counts(0, 0, 0)},
         }
-    for observation in [previous, observed]:
-        workbench_api["parse_scan_cost"](json.dumps({"usage": observation}))
-
     merged = merge({"usage": previous}, {"usage": observed})
     usage = merged["usage"]
     assert usage["threadCount"] == 2
@@ -86,22 +83,8 @@ def test_newer_scoped_subtotals_need_encompassing_complete_evidence(
     combined_tokens: int,
 ) -> None:
     merge = workbench_api["_WORKBENCH_DB_CONTEXT"].scan_usage.merge_scan_usage_fields
-    previous = {
-        "coverage": "complete",
-        "coverageScope": [f"thread:{thread}" for thread in previous_threads],
-        "source": "codex_runtime",
-        "threadCount": len(previous_threads),
-        "observedAt": "2026-01-01T00:00:00Z",
-        **_counts(previous_tokens, 0, 0),
-    }
-    observed = {
-        "coverage": "complete",
-        "coverageScope": [f"thread:{thread}" for thread in new_threads],
-        "source": "codex_rollout",
-        "threadCount": len(new_threads),
-        "observedAt": "2026-01-01T00:00:01Z",
-        **_counts(new_tokens, 0, 0),
-    }
+    previous = scoped_usage("codex_runtime", previous_threads, 0, previous_tokens)
+    observed = scoped_usage("codex_rollout", new_threads, 1, new_tokens)
     partial = merge({"usage": previous}, {"usage": observed})
     assert partial["usage"]["totalTokens"] == max(previous_tokens, new_tokens)
     assert partial["usage"]["coverage"] == "partial"
