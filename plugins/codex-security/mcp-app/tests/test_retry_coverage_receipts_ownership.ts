@@ -1,134 +1,249 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
-import { publishReceiptFixture } from "./deep_scan_coverage_fixture.ts";
+import {
+  publishCoverageFixture,
+  writeReceipt,
+  type DiscoveryAttempt,
+} from "./deep_scan_coverage_fixture.ts";
+import { reviewSurface } from "./scan-draft-fixture.ts";
+import type { SurfaceDisposition } from "../src/models.js";
 
-const receiptOwnershipCases = [
-  [
-    "third attempt shared collision",
-    {
-      extraReceiptRetry: true,
-      receiptSpelling: "shared scan",
-      receiptCollision: true,
-    },
-  ],
-  [
-    "returned shared coverage rewrite collision",
-    {
-      rewriteReturnedCoverage: true,
-      receiptSpelling: "shared scan",
-      receiptCollision: true,
-    },
-  ],
-  [
-    "shared and new local same spelling",
-    {
-      sameNamedNewSurface: true,
-      receiptSpelling: "shared scan",
-      receiptCollision: true,
-    },
-  ],
-  [
-    "third attempt shared no collision control",
-    {
-      extraReceiptRetry: true,
-      receiptSpelling: "shared scan",
-      receiptCollision: false,
-    },
-  ],
-  [
-    "returned worker-local coverage control",
-    {
-      rewriteReturnedCoverage: true,
-      receiptSpelling: "worker",
-      receiptCollision: true,
-    },
-  ],
-  [
-    "worker-local same spelling control",
-    {
-      sameNamedNewSurface: true,
-      receiptSpelling: "worker",
-      receiptCollision: true,
-    },
-  ],
-] as const;
-for (const [name, options] of receiptOwnershipCases)
-  test(name, () =>
-    publishReceiptFixture({
-      receiptRetry: true,
-      ...options,
-    }),
-  );
+const shared = "artifacts/01_context/false_positive_feedback.json";
+const local = "artifacts/evidence.txt";
+const worker = "artifacts/deep_discovery/workers/discovery-0001";
+const empty = { surfaces: [], deferred: [], explicitExclusions: [] };
 
-for (const resume of [false, true]) {
-  for (const [name, receiptSpelling, receiptCollision] of [
-    ["shared same-name collision", "shared scan", true],
-    ["shared distinct-name control", "shared scan", false],
-    ["worker-local same-name control", "worker", true],
-  ] as const) {
-    test(`same surface generic closeout retains both receipt owners: ${name}, ${resume ? "reconstructed" : "live"}`, () =>
-      publishReceiptFixture({
-        receiptRetry: true,
-        closeRetriedSurface: true,
-        receiptSpelling,
-        receiptCollision,
-        resume,
-      }));
-  }
+function surface(
+  id: string,
+  disposition: SurfaceDisposition,
+  refs: string[],
+  candidateId?: string,
+) {
+  return {
+    ...reviewSurface(id, id, disposition, refs),
+    ...(candidateId ? { candidateId } : {}),
+  };
 }
 
-for (const resume of [false, true]) {
-  for (const receiptOwnershipRetry of [
-    "ordinary",
-    "candidate",
-    "unrelated",
-  ] as const) {
-    for (const [name, receiptSpelling, receiptCollision] of [
-      ["shared same-name collision", "shared scan", true],
-      ["shared distinct-name control", "shared scan", false],
-      ["worker-local control", "worker", true],
-    ] as const) {
-      test(`receipt ownership follows the authored observation: ${receiptOwnershipRetry}, ${name}, ${resume ? "reconstructed" : "live"}`, () =>
-        publishReceiptFixture({
-          receiptRetry: true,
-          receiptOwnershipRetry,
-          receiptSpelling,
-          receiptCollision,
-          resume,
-        }));
+async function evidence({
+  scanDir,
+  coverage,
+}: Awaited<ReturnType<typeof publishCoverageFixture>>) {
+  const observations: Record<string, string[]> = {};
+  for (const row of coverage.surfaces) {
+    assert.ok(!Object.hasOwn(row.provenance, "scanReceiptRefs"));
+    assert.ok(!Object.hasOwn(observations, row.label), row.label);
+    observations[row.label] = [
+      row.disposition,
+      ...(
+        await Promise.all(
+          row.receiptRefs.map((ref) =>
+            readFile(path.join(scanDir, ref), "utf8"),
+          ),
+        )
+      ).sort(),
+    ];
+  }
+  return observations;
+}
+
+const firstCheckpoint: DiscoveryAttempt = async ({
+  scanDir,
+  output,
+  record,
+}) => {
+  await writeReceipt(scanDir, shared, "shared checkpoint");
+  await writeReceipt(scanDir, local, "unrelated parent");
+  await writeReceipt(output, local, "local checkpoint");
+  await record({
+    complete: false,
+    reviewState: {
+      ...empty,
+      surfaces: [
+        surface("closed", "needs_follow_up", [shared, local]),
+        surface("retained", "no_issue_found", [shared]),
+        {
+          ...surface("local", "no_issue_found", [local]),
+          provenance: { scanReceiptRefs: [local] },
+        },
+      ],
+      deferred: [
+        { id: "gap", reason: "Verify boundary.", surfaceIds: ["closed"] },
+      ],
+    },
+  });
+};
+const finish: DiscoveryAttempt = async ({ output, record }) => {
+  await writeReceipt(output, shared, "local closeout");
+  await record({
+    reviewState: {
+      ...empty,
+      surfaces: [
+        surface("closed", "no_issue_found", [shared]),
+        surface("fresh", "no_issue_found", [shared]),
+      ],
+      resolvedDeferred: [{ id: "gap", reason: "Boundary verified." }],
+    },
+  });
+};
+
+const sameAttempt: DiscoveryAttempt = async (context) => {
+  await firstCheckpoint(context);
+  await finish(context);
+};
+for (const [history, attempts, outcome, acceptedWorkers] of [
+  ["same-attempt", [sameAttempt], "completion", 0],
+  ["same-attempt", [sameAttempt], "no parent", 1],
+  ["retry", [firstCheckpoint, finish], "completion", 1],
+] as const) {
+  test(`${history} closeout keeps the evidence read by each checkpoint through ${outcome}`, async (t) => {
+    const result = await publishCoverageFixture(t, [[...attempts]], {
+      outcome,
+      acceptedWorkers,
+    });
+    const { coverage, workers } = result;
+    assert.deepEqual(
+      coverage.deferred.map((row) => row.id),
+      outcome === "completion" ? [] : ["scan-stopped"],
+    );
+    assert.deepEqual(coverage.resolvedDeferred, [
+      {
+        id: workers[0].id + "-attempt-" + attempts.length + "-resolved-gap",
+        reason: "Boundary verified.",
+      },
+    ]);
+    assert.deepEqual(await evidence(result), {
+      closed: [
+        "no_issue_found",
+        "local checkpoint",
+        "local closeout",
+        "shared checkpoint",
+      ],
+      retained: ["no_issue_found", "shared checkpoint"],
+      local: ["no_issue_found", "local checkpoint"],
+      fresh: ["no_issue_found", "local closeout"],
+    });
+  });
+}
+
+const firstGap = {
+  id: "pending",
+  candidateId: "candidate",
+  reason: "Verify entry.",
+  surfaceIds: ["route", "settings"],
+};
+const interrupted: DiscoveryAttempt = async ({ scanDir, output, record }) => {
+  await writeReceipt(scanDir, shared, "shared");
+  await writeReceipt(scanDir, local, "unrelated parent");
+  await writeReceipt(output, local, "original local");
+  await writeReceipt(output, "artifacts/empty.txt", "");
+  await record({
+    complete: false,
+    reviewState: {
+      ...empty,
+      surfaces: [
+        surface(
+          "route",
+          "needs_follow_up",
+          [shared, local, worker + "/attempts/attempt-01/artifacts/empty.txt"],
+          "candidate",
+        ),
+        surface(
+          "settings",
+          "needs_follow_up",
+          [
+            shared.replace("artifacts/", "artifacts/./"),
+            worker + "/output/./" + local,
+          ],
+          "candidate",
+        ),
+        surface("retained", "no_issue_found", [shared]),
+        surface("decision", "needs_follow_up", [shared], "rejected-candidate"),
+      ],
+      deferred: [
+        firstGap,
+        { ...firstGap, id: "second", reason: "Verify exit." },
+        {
+          id: "rejected-gap",
+          reason: "Verify guard.",
+          candidateId: "rejected-candidate",
+          surfaceIds: ["decision"],
+        },
+      ],
+    },
+  });
+};
+const second: DiscoveryAttempt = async ({ output, scanDir, record }) => {
+  await writeReceipt(scanDir, "artifacts/current.txt", "");
+  await writeReceipt(output, shared, "middle local");
+  await record({
+    complete: false,
+    reviewState: {
+      ...empty,
+      surfaces: [
+        surface("middle", "no_issue_found", ["artifacts/current.txt"]),
+      ],
+    },
+  });
+};
+
+const closeout: DiscoveryAttempt = async ({ output, record }) => {
+  await writeReceipt(output, shared, "new local");
+  await writeReceipt(output, local, "final local");
+  const result = await record({
+    reviewState: {
+      ...empty,
+      surfaces: [
+        surface("retained", "no_issue_found", [shared]),
+        surface("fresh", "no_issue_found", [
+          shared,
+          worker + "/output/./" + local,
+        ]),
+        surface("decision", "rejected", [shared], "rejected-candidate"),
+      ],
+      deferred: [{ ...firstGap, reason: "Recheck entry." }],
+    },
+  });
+  await record({ reviewState: result.reviewState });
+};
+for (const [outcome, acceptedWorkers] of [
+  ["completion", 0],
+  ["recovery", 1],
+  ["no parent", 1],
+] as const) {
+  test(`receipt owners and linked gaps survive two archives, a returned draft and ${outcome}`, async (t) => {
+    const result = await publishCoverageFixture(
+      t,
+      [[interrupted, second, closeout]],
+      { outcome, acceptedWorkers },
+    );
+    const { coverage } = result;
+    assert.deepEqual(await evidence(result), {
+      middle: ["no_issue_found", ""],
+      route: ["needs_follow_up", "", "original local", "shared"],
+      settings: ["needs_follow_up", "original local", "shared"],
+      retained: ["no_issue_found", "shared"],
+      fresh: ["no_issue_found", "final local", "new local"],
+      decision: ["rejected", "new local"],
+    });
+    const linked = ["route", "settings"].map((id) =>
+      coverage.surfaces.find((row) => row.label === id)!,
+    );
+    const gaps = coverage.deferred.filter((gap) => gap.id !== "scan-stopped");
+    assert.deepEqual(gaps.map((gap) => gap.reason).sort(), [
+      "Recheck entry.",
+      "Verify exit.",
+    ]);
+    for (const gap of gaps) {
+      assert.equal(gap.provenance.candidateId, "candidate");
+      assert.ok(gap.candidateId);
+      assert.ok(linked.every((row) => row.candidateId === gap.candidateId));
+      assert.deepEqual(
+        gap.surfaceIds,
+        linked.map((row) => row.id),
+      );
     }
-  }
-}
-
-for (const resume of [false, true]) {
-  for (const outcome of ["completion", "recovery", "no parent"] as const) {
-    for (const [name, firstCheckpointReceipt, receiptCollision] of [
-      ["shared same-name collision", "shared", true],
-      ["shared distinct-name control", "shared", false],
-      ["worker-local priority control", "worker", false],
-    ] as const) {
-      test(`first checkpoint receipt ownership survives ${resume ? "reconstruction" : "live execution"} and ${outcome}: ${name}`, () =>
-        publishReceiptFixture({
-          firstCheckpointReceipt,
-          receiptCollision,
-          resume,
-          outcome,
-        }));
-    }
-  }
-}
-
-for (const resume of [false, true]) {
-  for (const [name, firstCheckpointReceipt, receiptCollision] of [
-    ["shared same-name collision", "shared", true],
-    ["shared distinct-name control", "shared", false],
-    ["worker-local priority control", "worker", false],
-  ] as const) {
-    test(`same attempt closeout retains both receipt owners: ${name}, ${resume ? "reconstructed" : "live"}`, () =>
-      publishReceiptFixture({
-        firstCheckpointReceipt,
-        sameAttemptCloseout: true,
-        receiptCollision,
-        resume,
-      }));
-  }
+  });
 }

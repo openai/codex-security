@@ -8,29 +8,31 @@ import path from "node:path";
 import type { TestContext } from "node:test";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.js";
 import type { ArtifactContext } from "../src/artifact-io.js";
-import {
-  bundledMcpServerUrl,
-  importModule,
-  importSource,
-} from "./import-module.ts";
-
-export const draftApi = await importSource("../src/artifact-scan-draft.ts", {
-  absWorkingDir: import.meta.dirname,
-  define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
-});
+import { bundledMcpServerUrl, importModule } from "./import-module.ts";
 
 const {
+  draftApi,
   artifactDestination,
   replaceArtifactJson,
   replaceArtifactText,
   saveThreatModelDocument,
 } = await importModule({
+  define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
   stdin: {
-    contents:
-      'export * from "./artifact-io.ts"; export * from "./threat-model-document.ts";',
+    contents: `
+      export * as draftApi from "./artifact-scan-draft.ts";
+      export * from "./artifact-io.ts";
+      export * from "./threat-model-document.ts";
+    `,
     resolveDir: path.join(import.meta.dirname, "../src"),
   },
 });
+
+export { draftApi };
+
+function checkpointName(contents: string) {
+  return createHash("sha256").update(contents).digest("hex") + ".json";
+}
 
 // Unit publication boundary; real lock/binding behavior is covered by the workbench integration suite.
 export async function recordCodexSecurityScanDraft(
@@ -69,14 +71,11 @@ export async function recordCodexSecurityScanDraft(
         };
         rawContents = JSON.stringify(checkpoint);
       }
-      const rawName =
-        createHash("sha256").update(rawContents).digest("hex") + ".json";
+      const destination = (...parts: string[]) =>
+        artifactDestination(context, parts, "scan draft");
+      const rawName = checkpointName(rawContents);
       await replaceArtifactText(
-        await artifactDestination(
-          context,
-          ["checkpoints", rawName],
-          "raw checkpoint",
-        ),
+        await destination("checkpoints", rawName),
         rawContents,
       );
       await draftApi.saveScanDraftCheckpoint(
@@ -84,20 +83,10 @@ export async function recordCodexSecurityScanDraft(
         projected,
         false,
       );
-      await replaceArtifactJson(
-        await artifactDestination(
-          context,
-          ["checkpoint-head.json"],
-          "scan checkpoint head",
-        ),
-        {
-          checkpoint:
-            createHash("sha256")
-              .update(JSON.stringify(projected))
-              .digest("hex") + ".json",
-          ...(checkpoint.publication ? { inputCheckpoint: rawName } : {}),
-        },
-      );
+      await replaceArtifactJson(await destination("checkpoint-head.json"), {
+        checkpoint: checkpointName(JSON.stringify(projected)),
+        ...(checkpoint.publication ? { inputCheckpoint: rawName } : {}),
+      });
       // Retain the legacy file-authored layout for recovery compatibility tests.
       draft.manifest.scan.coverageRef = "coverage.json";
       for (const [key, name] of [
@@ -105,10 +94,7 @@ export async function recordCodexSecurityScanDraft(
         ["reviewState", "coverage.json"],
         ["manifest", "scan-manifest.json"],
       ]) {
-        await replaceArtifactJson(
-          await artifactDestination(context, [name], "scan draft"),
-          draft[key],
-        );
+        await replaceArtifactJson(await destination(name), draft[key]);
       }
       const warning = await saveThreatModelDocument(context, threatModel);
       return warning === undefined ? {} : { warnings: [warning] };
@@ -221,25 +207,38 @@ export async function fixture(t: TestContext, layout: Layout) {
   return draftFixture(root, layout);
 }
 
-export async function interruptDraftWrite(
-  destination: string,
-  action: () => Promise<unknown>,
+type Write = () => Promise<unknown>;
+
+async function interruptRename(
+  reject: (destination: string) => boolean,
+  action: Write,
 ) {
   const rename = fs.rename;
-  let interrupted = false;
+  const failure = new Error("interrupted draft write");
   fs.rename = async (source, target) => {
-    if (target === destination) {
-      interrupted = true;
-      throw new Error("interrupted draft write");
-    }
+    if (reject(String(target))) throw failure;
     return rename(source, target);
   };
   try {
-    await assert.rejects(action(), /interrupted draft write/);
-    assert.equal(interrupted, true);
+    await assert.rejects(action(), (error) => error === failure);
   } finally {
     fs.rename = rename;
   }
+}
+
+export function interruptDraftWrite(destination: string, action: Write) {
+  return interruptRename((target) => target === destination, action);
+}
+
+/** Stop after the admitted raw checkpoint and before the projected checkpoint. */
+export function interruptDraftAfterRaw(action: Write) {
+  let checkpoints = 0;
+  return interruptRename(
+    (target) =>
+      path.basename(path.dirname(target)) === "checkpoints" &&
+      ++checkpoints === 2,
+    action,
+  );
 }
 
 export const surfaceDisposition = ({
@@ -250,22 +249,14 @@ export const surfaceDisposition = ({
   disposition: string;
 }) => ({ id, disposition });
 
-/** Stop after the admitted raw checkpoint and before the projected checkpoint. */
-export async function interruptDraftAfterRaw(action: () => Promise<unknown>) {
-  const rename = fs.rename;
-  let checkpoints = 0;
-  fs.rename = async (source, destination) => {
-    if (
-      path.basename(path.dirname(String(destination))) === "checkpoints" &&
-      ++checkpoints === 2
-    )
-      throw new Error("interrupted projected checkpoint");
-    return rename(source, destination);
-  };
-  try {
-    await assert.rejects(action(), /interrupted projected checkpoint/);
-    assert.equal(checkpoints, 2);
-  } finally {
-    fs.rename = rename;
+export async function snapshotFiles(
+  directory: string,
+): Promise<[string, Buffer][]> {
+  const files: [string, Buffer][] = [];
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    const filename = path.join(directory, entry.name);
+    if (entry.isDirectory()) files.push(...(await snapshotFiles(filename)));
+    else files.push([filename, await fs.readFile(filename)]);
   }
+  return files.sort(([left], [right]) => left.localeCompare(right));
 }

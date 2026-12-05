@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { readJson } from "./support/json.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { importSource } from "./import-module.ts";
@@ -12,7 +13,7 @@ const { createCodexSecurityArtifactWriterServer } = await importSource(
   "artifact-writer-main.ts",
 );
 
-async function worker(root: string, label: string) {
+async function worker(t: TestContext, root: string, label = "discovery-0001") {
   const output = path.join(
     root,
     "artifacts/deep_discovery/workers",
@@ -35,6 +36,10 @@ async function worker(root: string, label: string) {
     InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   await client.connect(clientTransport);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
   return {
     output,
     draft: (id: string) =>
@@ -43,43 +48,24 @@ async function worker(root: string, label: string) {
         arguments: workerDraft([finding(id, `src/${id}.ts`)]),
       }),
     async findings() {
-      const result = JSON.parse(
-        await fs.readFile(path.join(output, "result.json"), "utf8"),
-      );
+      const result = await readJson(output, "result.json");
       return result.findings
         .map((row: { identity: { anchor: string } }) => row.identity.anchor)
         .sort();
     },
-    async close() {
-      await client.close();
-      await server.close();
-    },
   };
 }
 
-test("concurrent registered worker drafts retain both findings for reduction", async () => {
-  const root = await temporaryDirectory("worker-draft-concurrent-", true);
-  const w = await worker(root, "discovery-0001");
-  try {
-    const replies = await Promise.all([w.draft("first"), w.draft("second")]);
-    for (const reply of replies) {
-      assert.equal(reply.isError, undefined);
-      assert.equal(
-        JSON.parse((reply.content as { text: string }[])[0]!.text).status,
-        "draft_written",
-      );
-    }
-    assert.deepEqual(await w.findings(), ["first", "second"]);
-  } finally {
-    await w.close();
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
+async function scan(t: TestContext) {
+  const root = await temporaryDirectory("worker-draft-", true);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  return root;
+}
 
-test("a blocked worker draft does not block another worker", async (t) => {
-  const root = await temporaryDirectory("worker-draft-independent-", true);
-  const first = await worker(root, "discovery-0001");
-  const other = await worker(root, "discovery-0002");
+test("a blocked draft serializes the same worker’s writes while another worker publishes", async (t) => {
+  const root = await scan(t);
+  const first = await worker(t, root);
+  const other = await worker(t, root, "discovery-0002");
   const blocked = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const rename = fs.rename;
@@ -100,24 +86,22 @@ test("a blocked worker draft does not block another worker", async (t) => {
   const pending = first.draft("first");
   try {
     await blocked.promise;
+    const next = first.draft("second");
     const reply = await other.draft("other");
     assert.equal(reply.isError, undefined);
     assert.deepEqual(await other.findings(), ["other"]);
     release.resolve();
     assert.equal((await pending).isError, undefined);
-    assert.deepEqual(await first.findings(), ["first"]);
+    assert.equal((await next).isError, undefined);
+    assert.deepEqual(await first.findings(), ["first", "second"]);
   } finally {
     release.resolve();
     await pending;
-    t.mock.restoreAll();
-    await Promise.all([first.close(), other.close()]);
-    await fs.rm(root, { recursive: true, force: true });
   }
 });
 
 test("a failed worker write releases the next registered draft", async (t) => {
-  const root = await temporaryDirectory("worker-draft-failure-", true);
-  const w = await worker(root, "discovery-0001");
+  const w = await worker(t, await scan(t));
   const rename = fs.rename;
   let failed = false;
   t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
@@ -130,15 +114,9 @@ test("a failed worker write releases the next registered draft", async (t) => {
     }
     return rename(...args);
   });
-  try {
-    const ids = ["first", "second"];
-    const replies = await Promise.all(ids.map((id) => w.draft(id)));
-    assert.equal(replies.filter((reply) => reply.isError).length, 1);
-    const accepted = replies.findIndex((reply) => !reply.isError);
-    assert.deepEqual(await w.findings(), [ids[accepted]]);
-  } finally {
-    t.mock.restoreAll();
-    await w.close();
-    await fs.rm(root, { recursive: true, force: true });
-  }
+  const ids = ["first", "second"];
+  const replies = await Promise.all(ids.map((id) => w.draft(id)));
+  assert.equal(replies.filter((reply) => reply.isError).length, 1);
+  const accepted = replies.findIndex((reply) => !reply.isError);
+  assert.deepEqual(await w.findings(), [ids[accepted]]);
 });

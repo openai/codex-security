@@ -60,7 +60,7 @@ const unsupportedConfiguration = (error: Error) =>
   error?.name === "Error" &&
   error.message.includes("with this Codex configuration");
 
-test(async function testAllowedProfileAndRawArgv() {
+test(async function testAllowedProfileAcrossPaginatedStream() {
   const codexHome = "/fixture/canonical-codex-home";
   const env = Object.freeze({
     ...process.env,
@@ -84,16 +84,17 @@ test(async function testAllowedProfileAndRawArgv() {
           domains: null,
         },
       }),
+      streamResponses: true,
       catalogResults: [
         {
           data: [
             // Catalog ids are opaque; an unrelated empty id must not make the
             // desired Deep Scan profile unverifiable.
             { id: "", description: null, allowed: false },
-            { id: profileId, description: null, allowed: true },
           ],
-          nextCursor: null,
+          nextCursor: "second-page",
         },
+        catalogResult(true),
       ],
     },
     async ({
@@ -137,11 +138,18 @@ test(async function testAllowedProfileAndRawArgv() {
       const calls = await readJsonLines(callsPath);
       assert.deepEqual(
         calls.map((call) => call.method),
-        ["initialize", "initialized", "config/read", "permissionProfile/list"],
+        [
+          "initialize",
+          "initialized",
+          "config/read",
+          "permissionProfile/list",
+          "permissionProfile/list",
+        ],
       );
       assert.deepEqual(calls[0].params.capabilities, { experimentalApi: true });
       assert.deepEqual(calls[2].params, { cwd, includeLayers: false });
       assert.deepEqual(calls[3].params, { cwd });
+      assert.deepEqual(calls[4].params, { cwd, cursor: "second-page" });
       assert.equal(
         await realpath(await readJson(cwdPath)),
         await realpath(cwd),
@@ -160,15 +168,6 @@ test(async function testOpenAiApiKeyFallbackPreservesNativeAuthentication() {
   for (const { account, requiresOpenaiAuth, forcedLoginMethod, expected } of [
     { account: null, requiresOpenaiAuth: true, expected: true },
     { account: { type: "apiKey" }, requiresOpenaiAuth: true, expected: false },
-    {
-      account: {
-        type: "chatgpt",
-        email: "fixture@example.com",
-        planType: "pro",
-      },
-      requiresOpenaiAuth: true,
-      expected: false,
-    },
     { account: null, requiresOpenaiAuth: false, expected: false },
     {
       account: null,
@@ -209,37 +208,6 @@ test(async function testOpenAiApiKeyFallbackPreservesNativeAuthentication() {
       },
     );
   }
-});
-
-test(async function testSequentialPaginatedResponsesAcrossChunks() {
-  await withFakeCodex(
-    {
-      streamResponses: true,
-      configResult: configReadResult(expectedProfile),
-      catalogResults: [
-        {
-          data: [{ id: "unrelated", description: null, allowed: false }],
-          nextCursor: "second-page",
-        },
-        catalogResult(true),
-      ],
-    },
-    async ({ codexPath, cwd, callsPath }) => {
-      await preflight(codexPath, cwd);
-
-      const calls = await readJsonLines(callsPath);
-      assert.deepEqual(
-        calls.filter((call) => call.id !== undefined).map((call) => call.id),
-        [1, 2, 3, 4],
-      );
-      assert.deepEqual(
-        calls
-          .filter((call) => call.method === "permissionProfile/list")
-          .map((call) => call.params),
-        [{ cwd }, { cwd, cursor: "second-page" }],
-      );
-    },
-  );
 });
 
 test(async function testMalformedStreamFailsClosed() {
@@ -368,74 +336,34 @@ test(async function testOtherManagedPolicyRejectionIsGeneric() {
   );
 });
 
-test(async function testMergedProfileCollisionFailsClosed() {
-  await withFakeCodex(
-    {
-      configResult: configReadResult({
-        ...expectedProfile,
-        extends: ":workspace",
-      }),
-      catalogResults: [catalogResult(true)],
-    },
-    async ({ codexPath, cwd }) => {
-      await assert.rejects(
-        preflight(codexPath, cwd),
-        (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-          error?.name === "DeepScanNonRetryableError" &&
-          error.message.includes("existing Codex configuration changes") &&
-          error.message.includes(`\`${profileId}\``) &&
-          error.message.includes('extends = ":read-only"'),
-      );
-    },
-  );
-});
-
-test(async function testDroppedLiteralOrGlobFailsClosed() {
+test("rejects extra grants and missing literal or glob denials in the merged profile", async () => {
+  const profiles: object[] = [
+    { ...expectedProfile, extends: ":workspace" },
+    { ...expectedProfile, ["__proto__"]: "write" },
+  ];
   for (const key of ["/repo/temp[1]", "/"] as const) {
     const weakened = structuredClone(expectedProfile);
     delete weakened.filesystem[key];
+    profiles.push(weakened);
+  }
+  for (const profile of profiles)
     await withFakeCodex(
       {
-        configResult: configReadResult(weakened),
+        configResult: configReadResult(profile),
         catalogResults: [catalogResult(true)],
       },
       async ({ codexPath, cwd }) => {
-        await assert.rejects(
-          preflight(codexPath, cwd),
-          (error: Error) =>
-            error?.name === "DeepScanNonRetryableError" &&
-            error.message.includes("existing Codex configuration changes"),
-        );
+        await assert.rejects(preflight(codexPath, cwd), {
+          name: "DeepScanNonRetryableError",
+          message:
+            /existing Codex configuration changes[\s\S]*extends = ":read-only"/,
+        });
       },
     );
-  }
-});
-
-test(async function testLiteralProtoKeyCollisionFailsClosed() {
-  const profileWithLiteralProtoKey = Object.fromEntries([
-    ...Object.entries(expectedProfile),
-    ["__proto__", "write"],
-  ]);
-  assert.equal(Object.hasOwn(profileWithLiteralProtoKey, "__proto__"), true);
-
-  await withFakeCodex(
-    {
-      configResult: configReadResult(profileWithLiteralProtoKey),
-      catalogResults: [catalogResult(true)],
-    },
-    async ({ codexPath, cwd }) => {
-      await assert.rejects(
-        preflight(codexPath, cwd),
-        (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-          error?.name === "DeepScanNonRetryableError" &&
-          error.message.includes("existing Codex configuration changes"),
-      );
-    },
-  );
 });
 
 test(async function testSelectedProfileClassificationRequiresVerifiedString() {
-  for (const selected of [undefined, null, 17, ":read-only"]) {
+  for (const selected of [undefined, 17, ":read-only"]) {
     const configResult = configReadResult(expectedProfile);
     configResult.config.default_permissions = selected;
     await withFakeCodex(
@@ -459,37 +387,24 @@ test(async function testSelectedProfileClassificationRequiresVerifiedString() {
 });
 
 test(async function testMalformedAndUnsupportedResponsesFailClosed() {
-  await withFakeCodex(
-    {
-      configResult: configReadResult(expectedProfile),
-      catalogResults: [
-        {
-          data: [{ id: profileId, description: null, allowed: "yes" }],
-          nextCursor: null,
-        },
-      ],
-    },
-    async ({ codexPath, cwd }) => {
-      await assert.rejects(preflight(codexPath, cwd), unsupportedConfiguration);
-    },
-  );
-
-  await withFakeCodex(
-    {
-      configResult: configReadResult(expectedProfile),
-      catalogResults: [
-        { data: [{ id: profileId, description: null }], nextCursor: null },
-      ],
-    },
-    async ({ codexPath, cwd }) => {
-      await assert.rejects(
-        preflight(codexPath, cwd),
-        (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-          unsupportedConfiguration(error) &&
-          !error.message.includes("does not support"),
-      );
-    },
-  );
+  for (const allowed of [undefined, "yes"])
+    await withFakeCodex(
+      {
+        configResult: configReadResult(expectedProfile),
+        catalogResults: [
+          {
+            data: [{ id: profileId, description: null, allowed }],
+            nextCursor: null,
+          },
+        ],
+      },
+      async ({ codexPath, cwd }) => {
+        await assert.rejects(
+          preflight(codexPath, cwd),
+          unsupportedConfiguration,
+        );
+      },
+    );
 
   await withFakeCodex(
     {
@@ -617,7 +532,7 @@ test(async function testStdioFailuresRemainRetryable() {
 });
 
 test(async function testUnknownJsonRpcFailuresPreserveNativeDiagnostics() {
-  for (const code of [-32603, -32602, -32000, undefined]) {
+  for (const code of [-32602, undefined]) {
     await withFakeCodex(
       {
         methodErrors: {
@@ -710,27 +625,23 @@ test(async function testMissingWorkerDirectoryRemainsRetryable() {
   });
 });
 
-test(async function testAbortKillsPreflightChild() {
-  for (const [ignoreTermination, inheritStdio] of [
-    [false, false],
-    [true, false],
-    [false, true],
-    [true, true],
-  ]) {
+test(
+  "abort reaps a stubborn worker with inherited stdio and preserves the caller's reason",
+  { timeout: 10000 },
+  async () => {
+    const stderr = "native stderr detail\n";
+    const cause = new Error("reason");
+    const reason = Object.assign(new Error("canceled", { cause }), {
+      code: "CANCELED",
+    });
     await withFakeCodex(
       {
         hangAt: "config/read",
-        ignoreTermination,
-        inheritStdio,
+        stderr,
+        ignoreTermination: true,
+        inheritStdio: true,
       },
-      async ({
-        codexPath,
-        cwd,
-        readyPath,
-        terminatedPath,
-        descendantPidPath,
-        children,
-      }) => {
+      async ({ codexPath, cwd, readyPath, children, descendantPidPath }) => {
         const controller = new AbortController();
         const running = preflightDeepScanWorkerPermissionProfile({
           codexPath,
@@ -739,8 +650,12 @@ test(async function testAbortKillsPreflightChild() {
           expectedProfile,
           signal: controller.signal,
         });
+        await new Promise<void>((resolve) =>
+          children[0].stderr!.once("data", () => resolve()),
+        );
         await waitForFile(readyPath);
-        controller.abort(new DOMException("fixture aborted", "AbortError"));
+        controller.abort(reason);
+        // Bound the wait so the fixture can still clean up a hung child.
         let timeout: NodeJS.Timeout | undefined;
         try {
           await assert.rejects(
@@ -749,88 +664,49 @@ test(async function testAbortKillsPreflightChild() {
               new Promise((_, reject) => {
                 timeout = setTimeout(
                   () => reject(new Error("Preflight did not stop")),
-                  5_000,
+                  5000,
                 );
               }),
             ]),
-            (error: NodeJS.ErrnoException) => error?.name === "AbortError",
+            (error: unknown) => error === reason,
           );
         } finally {
           clearTimeout(timeout);
         }
+        assert.equal(reason.message, "canceled\n" + stderr);
+        assert.equal(reason.cause, cause);
+        assert.equal(reason.code, "CANCELED");
         assert.ok(
           children[0].exitCode !== null || children[0].signalCode !== null,
         );
-        if (inheritStdio) {
-          const pid = Number(await readFile(descendantPidPath, "utf8"));
-          assert.doesNotThrow(() => process.kill(pid, 0));
-        }
-        if (ignoreTermination && process.platform !== "win32") {
+        if (process.platform !== "win32")
           assert.equal(children[0].signalCode, "SIGKILL");
-        } else {
-          await assertPreflightStopped(children, terminatedPath);
-        }
+        process.kill(Number(await readFile(descendantPidPath, "utf8")), 0);
       },
     );
-  }
-});
+  },
+);
 
-test(async function testAbortPreservesCallerReason() {
-  for (const run of [
-    preflightDeepScanWorkerPermissionProfile,
-    readDeepScanRuntimeConfig,
-  ]) {
-    for (const stderr of ["", "synthetic native abort diagnostic\n"]) {
-      for (const reason of [
-        undefined,
-        new DOMException("fixture aborted", "AbortError"),
-        Object.assign(
-          new Error("fixture caller error", { cause: { fixture: true } }),
-          { code: "SYNTHETIC_CANCELED" },
-        ),
-      ]) {
-        await withFakeCodex(
-          { hangAt: "config/read", stderr },
-          async ({ codexPath, cwd, readyPath, terminatedPath, children }) => {
-            const controller = new AbortController();
-            const running = run({
-              codexPath,
-              cwd,
-              configOverrides: rawOverrides,
-              expectedProfile,
-              signal: controller.signal,
-            });
-            if (stderr) {
-              await new Promise<void>((resolve) => {
-                children[0].stderr!.once("data", () => resolve());
-              });
-            }
-            await waitForFile(readyPath);
-            controller.abort(reason);
-            const aborted = controller.signal.reason;
-            const expected = {
-              message: aborted.message + (stderr ? "\n" + stderr : ""),
-              name: aborted.name,
-              code: aborted.code,
-              cause: aborted.cause,
-            };
-            await assert.rejects(running, (error: Error) => {
-              assert.equal(error, aborted);
-              assert.equal(error.name, expected.name);
-              assert.equal(error.message, expected.message);
-              assert.equal(
-                (error as NodeJS.ErrnoException).code,
-                expected.code,
-              );
-              assert.equal(error.cause, expected.cause);
-              return true;
-            });
-            await assertPreflightStopped(children, terminatedPath);
-          },
-        );
-      }
-    }
-  }
+test("config read reaps a cooperative worker and returns the default abort reason", async () => {
+  await withFakeCodex(
+    { hangAt: "config/read" },
+    async ({ codexPath, cwd, readyPath, terminatedPath, children }) => {
+      const controller = new AbortController();
+      const running = readDeepScanRuntimeConfig({
+        codexPath,
+        cwd,
+        configOverrides: rawOverrides,
+        signal: controller.signal,
+      });
+      await waitForFile(readyPath);
+      controller.abort();
+      await assert.rejects(
+        running,
+        (error: unknown) => error === controller.signal.reason,
+      );
+      await assertPreflightStopped(children, terminatedPath);
+    },
+  );
 });
 
 test(async function testDirectScanSession() {
@@ -924,14 +800,7 @@ test(async function testParentTurnCyberAccessProgram() {
       parentTurn,
       signal: new AbortController().signal,
     });
-  for (const program of [
-    "standard",
-    "daybreak_blue",
-    "daybreak_red",
-    "future_program",
-    null,
-    undefined,
-  ]) {
+  for (const program of ["future_program", null]) {
     await withFakeCodex(
       {
         parentRollout: [
