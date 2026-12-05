@@ -92,11 +92,16 @@ async function cliSchema(...command: string[]): Promise<unknown> {
   return JSON.parse(stdout.text());
 }
 
-function scanResultAt(
-  scanDir: string,
+async function validationFixture(
+  root: string,
   levels: Parameters<typeof fakeResult>[0],
-): ScanResult {
-  return new ScanResult({ ...fakeResult(levels), scanDir });
+) {
+  const repository = join(root, "target");
+  const scanDir = join(root, "scan");
+  await mkdir(repository);
+  await mkdir(scanDir);
+  const result = new ScanResult({ ...fakeResult(levels), scanDir });
+  return { repository, scanDir, result };
 }
 
 function sampleUsage() {
@@ -173,8 +178,10 @@ describe("CLI", () => {
   testInTemporaryHome(
     "scanning and validation share the canonical linked repository and original knowledge",
     async (home) => {
-      const repository = join(home, "target");
-      await mkdir(repository);
+      const { repository, scanDir, result } = await validationFixture(home, [
+        "high",
+        "low",
+      ]);
       await symlink(
         repository,
         join(home, "linked"),
@@ -182,7 +189,6 @@ describe("CLI", () => {
       );
       const knowledge = join(repository, "policy.md");
       await writeFile(knowledge, "Original policy");
-      const result = scanResultAt(repository, ["high", "low"]);
       const { stdout, stderr, runCli } = createCliTest(main);
       const lifecycle: string[] = [];
       const validated: unknown[] = [];
@@ -227,7 +233,7 @@ describe("CLI", () => {
             return {
               disposition: "suppressed",
               report: `Assessment ${validated.length}`,
-              outputDir: join(repository, `evidence-${validated.length}`),
+              outputDir: join(scanDir, `evidence-${validated.length}`),
               threadId: null,
             };
           },
@@ -244,22 +250,23 @@ describe("CLI", () => {
       expect(validation).toEqual({
         status: "complete",
         findings: 2,
-        reportPath: join(repository, "validation.md"),
+        reportPath: join(scanDir, "validation.md"),
       });
       const report = await readFile(validation.reportPath, "utf8");
       expect(report).toContain(
-        `Evidence: ${join(repository, "evidence-1")}\n\nAssessment 1`,
+        `Evidence: ${join(scanDir, "evidence-1")}\n\nAssessment 1`,
       );
       expect(report).toContain(
-        `Evidence: ${join(repository, "evidence-2")}\n\nAssessment 2`,
+        `Evidence: ${join(scanDir, "evidence-2")}\n\nAssessment 2`,
       );
     },
   );
 
   test("creates a fresh report on workflow retry and preserves preexisting paths", async () => {
     await using dir = await scopedTemporaryDirectory("validation-retry-");
-    const scanDir = join(dir.path, "scan");
-    await mkdir(scanDir);
+    const { repository, scanDir, result } = await validationFixture(dir.path, [
+      "high",
+    ]);
     const original = join(scanDir, "validation.md");
     const outside = join(dir.path, "keep.txt");
     await writeFile(outside, "keep");
@@ -271,14 +278,14 @@ describe("CLI", () => {
       const status = await cli.runCli(
         ["scan", ".", "--workflow-id", "retry", "--validate", "--json"],
         dependencies({
-          result: scanResultAt(scanDir, ["high"]),
-          currentDirectory: dir.path,
+          result,
+          currentDirectory: repository,
           onValidate: async ({ workflowId }) => {
             expect(workflowId).toBe("retry");
             return {
               disposition: "deferred",
               report,
-              outputDir: dir.path,
+              outputDir: join(scanDir, "evidence"),
               threadId: null,
             };
           },
@@ -304,14 +311,18 @@ describe("CLI", () => {
     "retains the first assessment and stops patching after validation %s",
     async (cause, outputOptions, exitCode) => {
       await using dir = await scopedTemporaryDirectory("validation-partial-");
-      const reportPath = join(dir.path, "validation.md");
-      const evidence = join(dir.path, "first-evidence");
+      const { repository, scanDir, result } = await validationFixture(
+        dir.path,
+        ["high", "low", "medium"],
+      );
+      const reportPath = join(scanDir, "validation.md");
+      const evidence = join(scanDir, "first-evidence");
       const signals = new FakeSignals();
       const { stdout, stderr, runCli } = createCliTest(main);
       const message =
         cause === "failure"
           ? `Second assessment failed: ${SYNTHETIC_CREDENTIALS}\u001b[31m\u0007`
-          : `Validation interrupted. Original output directory: ${dir.path}. Run codex-security scans show scan to inspect the completed scan.`;
+          : `Validation interrupted. Original output directory: ${scanDir}. Run codex-security scans show scan to inspect the completed scan.`;
       let assessments = 0;
       let partial: string | undefined;
       let aborted = false;
@@ -320,8 +331,8 @@ describe("CLI", () => {
         ["scan", ".", "--validate", "--patch", ...outputOptions],
         dependencies({
           signals,
-          currentDirectory: dir.path,
-          result: scanResultAt(dir.path, ["high", "low", "medium"]),
+          currentDirectory: repository,
+          result,
           onValidate: async ({ signal }) => {
             if (++assessments === 1)
               return {
@@ -377,13 +388,16 @@ describe("CLI", () => {
 
   test("retains completed validation if cleanup fails", async () => {
     await using dir = await scopedTemporaryDirectory("validation-cleanup-");
+    const { repository, scanDir, result } = await validationFixture(dir.path, [
+      "high",
+    ]);
     const { stdout, stderr, runCli } = createCliTest(main);
     const message = `Runtime cleanup failed: ${SYNTHETIC_CREDENTIALS}`;
     const status = await runCli(
       ["scan", ".", "--validate", "--json", "--full-output"],
       dependencies({
-        currentDirectory: dir.path,
-        result: scanResultAt(dir.path, ["high"]),
+        currentDirectory: repository,
+        result,
         onClose: throwing(message),
       }),
     );
@@ -395,7 +409,11 @@ describe("CLI", () => {
       error: { code: "SCAN_FAILED", message },
       data: {
         manifest: { scan: { status: "completed" } },
-        validation: { status: "complete", findings: 1 },
+        validation: {
+          status: "complete",
+          findings: 1,
+          reportPath: join(scanDir, "validation.md"),
+        },
       },
     });
     expect(await readFile(output.data.validation.reportPath, "utf8")).toContain(
