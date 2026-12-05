@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { publishGitHubRelease } from "../scripts/publish-github-release.mjs";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
-import { bashCommand, runCommand } from "./support/shell.js";
+import { bashCommand, runCommand, writeSource } from "./support/shell.js";
 import {
   workflow,
   parseWorkflow,
@@ -70,6 +71,77 @@ function runShell(
   });
 }
 
+const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
+const resolverPath =
+  ".github/actions/revalidate-release-tag/resolve-release-tag.cjs";
+
+const missingTagDiagnostic = "gh: Not Found (HTTP 404)";
+
+function response(code: number, body: unknown) {
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  return {
+    status: code === 200 ? 0 : 1,
+    stderr: code === 404 ? missingTagDiagnostic + "\n" : "",
+    stdout: code
+      ? `HTTP/2.0 ${code} Response\r\ncontent-type: application/json\r\n\r\n${text}\n`
+      : "",
+  };
+}
+
+const syntheticCommit = "c".repeat(40);
+const syntheticRepository = "sample/synthetic-repo";
+const syntheticRun = "22222222222";
+const earlierRun = "11111111111";
+const annotation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const otherCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const annotationRef = response(200, {
+  object: { type: "tag", sha: annotation },
+});
+const verified = response(200, {
+  object: { type: "commit", sha: syntheticCommit },
+});
+const moved = response(200, { object: { type: "commit", sha: otherCommit } });
+
+const liveTags = {
+  missing: { ref: response(404, { message: "Not Found", status: "404" }) },
+  lightweight: { ref: verified },
+  annotated: { ref: annotationRef, peeled: verified },
+  movedLightweight: { ref: moved },
+  movedAnnotated: { ref: annotationRef, peeled: moved },
+};
+
+type TagReplies = {
+  ref: ReturnType<typeof response>;
+  peeled?: ReturnType<typeof response>;
+};
+
+function lastTagQuery(tag?: TagReplies) {
+  return tag?.peeled
+    ? `repos/test/codex-security/git/tags/${annotation}`
+    : "repos/test/codex-security/git/ref/tags/npm-v0.1.2";
+}
+
+function tagResponses(
+  { ref, peeled }: TagReplies,
+  name = "npm-v0.1.2",
+  branch = syntheticCommit,
+) {
+  const command = "gh api --include repos/test/codex-security";
+  return {
+    [`${command}/git/ref/tags/${name}`]: ref,
+    [`${command}/git/tags/${annotation}`]: peeled,
+    [`${command}/commits/${name}`]: response(200, { sha: branch }),
+  };
+}
+
+function mockTagApi(tag: TagReplies, name?: string, branch?: string) {
+  const preload = new URL("./fixtures/release-tag-api.mjs", import.meta.url);
+  return {
+    NODE_OPTIONS: `--import=${preload.href}`,
+    MOCK_TAG_RESPONSES: JSON.stringify(tagResponses(tag, name, branch)),
+  };
+}
+
 function runPublisher({
   existingLookup = "existing",
   existingNotes = "Generated release notes",
@@ -84,9 +156,7 @@ function runPublisher({
   makeLatest = false,
   releaseConfiguration = true,
   releaseSummary = "__missing__",
-  tagType = "commit",
-  tagObject = releaseCommit,
-  peeledCommit = "",
+  tag = liveTags.lightweight,
   downloadedArchive = archive,
 } = {}) {
   const workspace = mkdtempSync(join(tmpdir(), "github release "));
@@ -102,10 +172,7 @@ function runPublisher({
   const errors = spyOn(console, "error").mockImplementation((text) => {
     stderr += `${text}\n`;
   });
-  const response = (code: number, body: unknown) => ({
-    status: code === 200 ? 0 : 1,
-    stdout: `HTTP/2.0 ${code} Response\r\ncontent-type: application/json\r\n\r\n${JSON.stringify(body)}\n`,
-  });
+  const tags = tagResponses(tag);
   const lookup = (kind: string) => {
     if (kind === "network" || kind === "__network__")
       return { status: 1, stdout: "" };
@@ -126,7 +193,7 @@ function runPublisher({
         GITHUB_REPOSITORY: "test/codex-security",
         RELEASE_TAG: "npm-v0.1.2",
         RELEASE_VERSION: "0.1.2",
-        RELEASE_SHA: releaseCommit,
+        RELEASE_SHA: syntheticCommit,
         RELEASE_ARCHIVE: archivePath,
       },
       workspace,
@@ -151,7 +218,7 @@ function runPublisher({
           expect(args).toEqual([
             "tag",
             "--merged",
-            `${releaseCommit}^`,
+            `${syntheticCommit}^`,
             "--list",
             "npm-v*",
             "--sort=-version:refname",
@@ -160,6 +227,8 @@ function runPublisher({
         }
         const endpoint = args.find((argument) => argument.startsWith("repos/"));
         if (program === "gh" && args[0] === "api") {
+          const reply = tags[[program, ...args].join(" ")];
+          if (reply) return reply;
           switch (endpoint) {
             case "repos/test/codex-security/releases?per_page=100":
               expect(args).toContain("--paginate");
@@ -181,13 +250,6 @@ function runPublisher({
               return latestTag.startsWith("__")
                 ? lookup(latestTag)
                 : response(200, { tag_name: latestTag });
-            case "repos/test/codex-security/git/ref/tags/npm-v0.1.2":
-              return {
-                status: tagType === "missing" ? 1 : 0,
-                stdout: `${tagType}\t${tagObject}\n`,
-              };
-            case `repos/test/codex-security/git/tags/${tagObject}`:
-              return { status: 0, stdout: `${peeledCommit}\n` };
             case "repos/test/codex-security/releases/generate-notes":
               expect(args).toContain("previous_tag_name=npm-v0.1.1");
               expect(
@@ -270,11 +332,6 @@ function releaseLabelGhMock(handlers: readonly string[]) {
   ].join("\n");
 }
 
-const jqMock = [
-  "jq() {",
-  '  node -e \'const fs=require("node:fs");const filter=process.argv.at(-1);const value=JSON.parse(fs.readFileSync(0,"utf8"));if(filter==="[.object.type, .object.sha] | @tsv"){const fields=[value.object?.type,value.object?.sha];if(fields.some((field)=>typeof field!=="string"))process.exit(1);process.stdout.write(fields.join("\\t")+"\\n");}else if(filter===".status // empty"){if(value.status!=null)process.stdout.write(String(value.status)+"\\n");}else process.exit(64);\' -- "$@"',
-  "}",
-].join("\n");
 const releaseSigningCertificate =
   "MIIHOjCCBr+gAwIBAgIUDDD6xE6tccKRAzn6GcB6Ajvw2+swCgYIKoZIzj0EAwMwNzEVMBMGA1UEChMMc2lnc3Rv" +
   "cmUuZGV2MR4wHAYDVQQDExVzaWdzdG9yZS1pbnRlcm1lZGlhdGUwHhcNMjYwNzI5MTg1MTA1WhcNMjYwNzI5MTkw" +
@@ -461,6 +518,7 @@ function signatureAudit(options: SignatureAuditFixture = {}): ReleaseMetadata {
 function signingCertificateWithReplacement(
   original: string,
   replacement: string,
+  encodedCertificate = releaseSigningCertificate,
 ): string {
   const needle = Buffer.from(original);
   const substitute = Buffer.from(replacement);
@@ -470,7 +528,7 @@ function signingCertificateWithReplacement(
     );
   }
 
-  const certificate = Buffer.from(releaseSigningCertificate, "base64");
+  const certificate = Buffer.from(encodedCertificate, "base64");
   let offset = certificate.indexOf(needle);
   if (offset === -1) {
     throw new Error(
@@ -484,6 +542,27 @@ function signingCertificateWithReplacement(
   }
 
   return certificate.toString("base64");
+}
+
+function syntheticSigningCertificate(tag: string, runId: string) {
+  const der = Buffer.from(releaseSigningCertificate, "base64").toString(
+    "latin1",
+  );
+  const edits = [
+    [releaseRepository, syntheticRepository],
+    [releaseRepository.split("/")[0]!, syntheticRepository.split("/")[0]!],
+    [releaseCommit, syntheticCommit],
+    [`/${releaseRun}/attempts/1`, `/${runId}/attempts/3`],
+    ["npm-v0.1.2", tag],
+    // The fixture's repository ID and owner ID are 10- and 8-digit DER UTF8Strings.
+    [der.match(/(?<=\x0c\x0a)\d{10}/)![0], "1".repeat(10)],
+    [der.match(/(?<=\x0c\x08)\d{8}/)![0], "2".repeat(8)],
+  ] as const;
+  return edits.reduce(
+    (certificate, [field, value]) =>
+      signingCertificateWithReplacement(field, value, certificate),
+    releaseSigningCertificate,
+  );
 }
 
 function signatureExpected() {
@@ -537,55 +616,34 @@ sleep() {
   printf '%s\n' "$1" >> "$MOCK_SLEEP_LOG"
   MOCK_RUN_STATUS=$MOCK_NEXT_STATUS
 }
-git() {
-  [[ $# == 3 && "$1" == rev-parse && "$2" == --verify && "$3" == "$MOCK_TAG_OBJECT^{commit}" ]] || return 66
-  [[ "$MOCK_TAG_TYPE" == commit ]] || return 67
-  printf '%s\n' "$MOCK_TAG_OBJECT"
-}
+git() { return 66; }
 gh() {
-  printf '%s\n' "$*" >> "$MOCK_GH_LOG"
+  if [[ -n "$MOCK_GH_LOG" ]]; then printf '%s\n' "$*" >> "$MOCK_GH_LOG"; fi
   [[ $# == 4 && "$1" == api && "$3" == --jq ]] || return 64
-  case "$2" in
-    "repos/test/codex-security/git/ref/tags/npm-v0.1.2")
-      [[ -n "$MOCK_TAG_TYPE" ]] || return 1
-      [[ "$4" == '[.object.type, .object.sha] | @tsv' ]] || return 65
-      printf '%s\t%s\n' "$MOCK_TAG_TYPE" "$MOCK_TAG_OBJECT"
-      ;;
-    "repos/test/codex-security/git/tags/$MOCK_TAG_OBJECT")
-      [[ "$MOCK_TAG_TYPE" == tag && "$4" == 'if .object.type == "commit" then .object.sha else empty end' ]] || return 65
-      printf '%s\n' '${releaseCommit}'
-      ;;
-    "repos/test/codex-security/commits/npm-v0.1.2")
-      printf '%s\n' "$MOCK_BRANCH_SHA"
-      ;;
-    "repos/test/codex-security/actions/runs/$INPUT_RUN_ID")
-      [[ "$4" == '[.path, .event, .status, (.conclusion // "pending"), .head_sha, .head_branch] | @tsv' ]] || return 65
-      local conclusion=pending
-      if [[ "$MOCK_RUN_STATUS" == completed ]]; then conclusion=success; fi
-      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$MOCK_WORKFLOW_PATH" "$MOCK_RUN_EVENT" "$MOCK_RUN_STATUS" "$conclusion" "$MOCK_RUN_SHA" npm-v0.1.2
-      ;;
-    *) return 65 ;;
-  esac
+  [[ "$2" == "repos/test/codex-security/actions/runs/$INPUT_RUN_ID" ]] || return 65
+  [[ "$4" == '[.path, .event, .status, (.conclusion // "pending"), .head_sha, .head_branch] | @tsv' ]] || return 65
+  local conclusion=pending
+  if [[ "$MOCK_RUN_STATUS" == completed ]]; then conclusion=success; fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$MOCK_WORKFLOW_PATH" "$MOCK_RUN_EVENT" "$MOCK_RUN_STATUS" "$conclusion" "$MOCK_RUN_SHA" npm-v0.1.2
 }
 ${script}`,
     {
       GITHUB_OUTPUT: "/dev/null",
       GITHUB_REPOSITORY: "test/codex-security",
-      INPUT_RUN_ID: releaseRun,
+      INPUT_RUN_ID: syntheticRun,
       INPUT_TAG: "npm-v0.1.2",
-      MOCK_TAG_TYPE: "commit",
-      MOCK_TAG_OBJECT: releaseCommit,
       MOCK_RUN_STATUS: "completed",
       MOCK_RUN_EVENT: "workflow_dispatch",
       MOCK_NEXT_STATUS: "completed",
       MOCK_SLEEP_LOG: "",
-      MOCK_RUN_SHA: releaseCommit,
+      MOCK_RUN_SHA: syntheticCommit,
       MOCK_WORKFLOW_PATH:
         ".github/workflows/node-release.yml@refs/tags/npm-v0.1.2",
-      MOCK_BRANCH_SHA: releaseCommit,
-      MOCK_GH_LOG: "/dev/null",
+      MOCK_GH_LOG: "",
+      ...mockTagApi(liveTags.lightweight),
       ...env,
     },
+    { cwd: repositoryRoot },
   );
 }
 
@@ -1799,8 +1857,8 @@ describe("GitHub release workflow safeguards", () => {
     ).toBe(scenario.expected);
   });
 
-  async function createReleaseAncestryFixture() {
-    const cwd = directories.create("release-ancestry-");
+  function releaseGitFixture(prefix: string) {
+    const cwd = directories.create(prefix);
     // A maintainer may be running with GIT_DIR, a custom template or global hooks.
     const env = {
       PATH: process.env["PATH"],
@@ -1808,13 +1866,23 @@ describe("GitHub release workflow safeguards", () => {
       HOME: cwd,
       GIT_CONFIG_NOSYSTEM: "1",
     };
-    const setup = await runCommand(
-      bash,
-      [
-        "--noprofile",
-        "--norc",
-        "-c",
-        `
+    function run(
+      script: string,
+      overrides?: NodeJS.ProcessEnv,
+      timeout?: number,
+    ) {
+      return runCommand(bash, ["--noprofile", "--norc", "-c", script], {
+        cwd,
+        env: { ...env, ...overrides },
+        timeout,
+      });
+    }
+    return { cwd, run };
+  }
+
+  async function createReleaseAncestryFixture() {
+    const { run } = releaseGitFixture("release-ancestry-");
+    const setup = await run(`
 set -eu
 git init --quiet --bare --template= -b main .
 git init --quiet --bare --template= -b main remote.git
@@ -1828,17 +1896,14 @@ git update-ref refs/heads/main "$main"
 git push --quiet ./remote.git "$main:refs/heads/main"
 git remote add origin ./remote.git
 printf '%s\\n%s\\n%s\\n' "$qualified" "$main" "$candidate"
-`,
-      ],
-      { cwd, env },
-    );
+`);
     expect(setup.status, setup.stderr).toBe(0);
     const [qualified, main, candidate] = setup.stdout.trim().split(/\r?\n/u);
-    return { cwd, env, qualified, main, candidate };
+    return { run, qualified, main, candidate };
   }
 
   test("only consults release metadata for a CI commit on main", async () => {
-    const { cwd, env, qualified, main, candidate } =
+    const { run, qualified, main, candidate } =
       await createReleaseAncestryFixture();
     const script = `
 # actions/checkout detaches HEAD at the selected release SHA.
@@ -1857,21 +1922,13 @@ ${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
       ],
       [main, qualified, 64, "release metadata lookup"],
     ] as const) {
-      const result = await runCommand(
-        bash,
-        ["--noprofile", "--norc", "-c", script],
-        {
-          cwd,
-          env: {
-            ...env,
-            GITHUB_REF: "refs/heads/main",
-            GITHUB_EVENT_NAME: "workflow_run",
-            GITHUB_OUTPUT: "/dev/null",
-            GITHUB_SHA: workflowSha,
-            RELEASE_SHA: releaseSha,
-          },
-        },
-      );
+      const result = await run(script, {
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_EVENT_NAME: "workflow_run",
+        GITHUB_OUTPUT: "/dev/null",
+        GITHUB_SHA: workflowSha,
+        RELEASE_SHA: releaseSha,
+      });
       expect(result.status, result.stderr).toBe(expectedStatus);
       expect(result.stderr).toContain(expectedMessage);
       expect(result.stderr).not.toContain("unexpected registry lookup");
@@ -1879,8 +1936,7 @@ ${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
   });
 
   test("only builds a release tag whose exact commit is on protected main", async () => {
-    const { cwd, env, qualified, candidate } =
-      await createReleaseAncestryFixture();
+    const { run, qualified, candidate } = await createReleaseAncestryFixture();
     const validate = workflowStepShell(
       protectedReleaseWorkflow,
       "Verify the release tag is on main",
@@ -1890,27 +1946,17 @@ ${workflowStepShell(releaseCutWorkflow, "Resolve the stable package version")}
       ["npm-v2", candidate, candidate, false],
       ["npm-v3", candidate, qualified, false],
     ] as const) {
-      const result = await runCommand(
-        bash,
-        [
-          "--noprofile",
-          "--norc",
-          "-c",
-          `set -eu
+      const result = await run(
+        `set -eu
 git tag -a "$GITHUB_REF_NAME" "$TAG_COMMIT" -m fixture
 ${validate}`,
-        ],
         {
-          cwd,
-          env: {
-            ...env,
-            GITHUB_SHA: eventSha,
-            GITHUB_REF_TYPE: "tag",
-            GITHUB_REF_NAME: tag,
-            GITHUB_REF: `refs/tags/${tag}`,
-            GITHUB_OUTPUT: "/dev/null",
-            TAG_COMMIT: commit,
-          },
+          GITHUB_SHA: eventSha,
+          GITHUB_REF_TYPE: "tag",
+          GITHUB_REF_NAME: tag,
+          GITHUB_REF: `refs/tags/${tag}`,
+          GITHUB_OUTPUT: "/dev/null",
+          TAG_COMMIT: commit,
         },
       );
       expect(result.status, result.stderr).toBe(allowed ? 0 : 1);
@@ -2258,102 +2304,95 @@ ${validate}`,
     },
   );
 
-  function runTagCut(
-    lookupStatus: string,
-    response: string,
-    env: Record<string, string> = {},
-  ) {
+  function runTagCut(tag: TagReplies, env: Record<string, string> = {}) {
     const script = workflowStepShell(
       releaseCutWorkflow,
       "Create the exact merged release tag",
     );
+    const { cwd, run } = releaseGitFixture("cut release ");
+    writeSource(
+      cwd,
+      resolverPath,
+      readFileSync(join(repositoryRoot, resolverPath)),
+    );
     const mock = `
+set -euo pipefail
+git init --quiet --template=
+git config user.name Example
+git config user.email example@example.invalid
+git commit --allow-empty -qm previous
+git add -- ${resolverPath}
+git commit -qm resolver
+GITHUB_WORKFLOW_SHA="$(git rev-parse HEAD)"
+git checkout --quiet --detach HEAD^
 gh() {
   [[ "$1" == api ]] || return 64
   shift
-  if [[ "$1" == --include ]]; then
-    [[ "$2" == repos/test/codex-security/git/ref/tags/npm-v0.1.2 ]] || return 65
-    if [[ "$MOCK_STATUS" == 200 ]]; then
-      printf 'HTTP/2.0 200 OK\\nContent-Type: application/json\\n\\n%s\\n' "$MOCK_RESPONSE"
-      return 0
-    fi
-    if [[ -n "$MOCK_STATUS" ]]; then
-      printf 'HTTP/2.0 %s Mock\\nContent-Type: application/json\\n\\n%s\\n' "$MOCK_STATUS" "$MOCK_RESPONSE"
-    fi
-    return 1
-  fi
-  if [[ "$MOCK_STATUS" == 200 ]]; then
-    [[ "$1" == "repos/test/codex-security/git/tags/$MOCK_TAG_OBJECT" ]] || return 65
-    printf '%s\\n' "$MOCK_PEELED_COMMIT"
-    return
-  fi
   [[ "$1" == --method && "$2" == POST &&
      "$3" == repos/test/codex-security/git/refs &&
      "$4" == -f && "$5" == ref=refs/tags/npm-v0.1.2 &&
-     "$6" == -f && "$7" == sha=${releaseCommit} &&
+     "$6" == -f && "$7" == sha=${syntheticCommit} &&
      "$8" == --silent ]] || return 65
   printf 'created exact release tag at %s\\n' "\${7#sha=}"
 }`;
-    return runShell(
-      `${jqMock}\n${mock}\n${script}`,
+    return run(
+      `${mock}\n${script}`,
       {
         GITHUB_REPOSITORY: "test/codex-security",
-        GITHUB_SHA: releaseCommit,
+        GITHUB_SHA: syntheticCommit,
         RELEASE_SHA: "",
         RELEASE_TAG: "npm-v0.1.2",
-        MOCK_STATUS: lookupStatus,
-        MOCK_RESPONSE: response,
+        RUNNER_TEMP: cwd,
+        ...mockTagApi(tag),
         ...env,
       },
-      { timeout: releaseWorkflowTimeout },
+      releaseWorkflowTimeout,
     );
   }
 
   test("creates the release tag at the successful CI commit", async () => {
-    const result = await runTagCut(
-      "404",
-      JSON.stringify({ message: "Not Found", status: "404" }),
-      {
-        GITHUB_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        RELEASE_SHA: releaseCommit,
-      },
-    );
+    const result = await runTagCut(liveTags.missing, {
+      GITHUB_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      RELEASE_SHA: syntheticCommit,
+    });
 
     expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain(missingTagDiagnostic);
     expect(result.stdout).toContain(
-      `created exact release tag at ${releaseCommit}`,
+      `created exact release tag at ${syntheticCommit}`,
     );
   });
 
   test.each([
     {
       kind: "missing tag with GitHub's 404 error body",
-      lookupResponse: JSON.stringify({ message: "Not Found", status: "404" }),
-      lookupHttpStatus: "404",
+      ref: response(404, { message: "Not Found", status: "404" }),
       status: 0,
     },
     {
+      kind: "missing HTTP resource without tag status",
+      ref: response(404, { message: "Not Found" }),
+      status: 1,
+    },
+    {
       kind: "forbidden tag lookup",
-      lookupResponse: JSON.stringify({ message: "Forbidden", status: "403" }),
-      lookupHttpStatus: "403",
+      ref: response(403, { message: "Forbidden", status: "403" }),
       status: 1,
     },
     {
       kind: "malformed missing-tag response",
-      lookupResponse: "not JSON",
-      lookupHttpStatus: "404",
+      ref: response(404, "not JSON"),
       status: 1,
     },
     {
       kind: "unavailable tag lookup",
-      lookupResponse: "",
-      lookupHttpStatus: "",
+      ref: response(0, ""),
       status: 1,
     },
   ])(
     "handles $kind safely before cutting a release",
-    async ({ lookupResponse, lookupHttpStatus, status }) => {
-      const result = await runTagCut(lookupHttpStatus, lookupResponse);
+    async ({ ref, status }) => {
+      const result = await runTagCut({ ref });
 
       expect(result.status).toBe(status);
       if (status === 0) {
@@ -2370,38 +2409,28 @@ gh() {
   test.each([
     {
       kind: "existing lightweight tag",
-      tagType: "commit",
-      tagObject: releaseCommit,
-      peeledCommit: "",
+      tag: liveTags.lightweight,
       status: 0,
     },
     {
       kind: "existing annotated tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: releaseCommit,
+      tag: liveTags.annotated,
       status: 0,
     },
     {
       kind: "retargeted annotated tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tag: liveTags.movedAnnotated,
       status: 1,
     },
   ])(
     "resolves an $kind to its exact commit before cutting a release",
-    async ({ tagType, tagObject, peeledCommit, status }) => {
-      const result = await runTagCut(
-        "200",
-        JSON.stringify({ object: { type: tagType, sha: tagObject } }),
-        { MOCK_TAG_OBJECT: tagObject, MOCK_PEELED_COMMIT: peeledCommit },
-      );
+    async ({ tag, status }) => {
+      const result = await runTagCut(tag);
 
       expect(result.status).toBe(status);
       if (status === 0) {
         expect(result.stdout).toContain(
-          `Release tag npm-v0.1.2 already points to ${releaseCommit}.`,
+          `Release tag npm-v0.1.2 already points to ${syntheticCommit}.`,
         );
       } else {
         expect(result.stderr).toContain(
@@ -2421,39 +2450,32 @@ gh() {
   test.each([
     {
       kind: "deleted release tag",
-      tagType: "missing",
-      tagObject: "",
+      tag: liveTags.missing,
       status: 1,
     },
     {
       kind: "retargeted lightweight tag",
-      tagType: "commit",
-      tagObject: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tag: liveTags.movedLightweight,
       status: 1,
     },
     {
       kind: "retargeted annotated tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tag: liveTags.movedAnnotated,
       status: 1,
     },
     {
       kind: "verified lightweight tag",
-      tagType: "commit",
-      tagObject: releaseCommit,
+      tag: liveTags.lightweight,
       status: 0,
     },
     {
       kind: "verified annotated tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: releaseCommit,
+      tag: liveTags.annotated,
       status: 0,
     },
   ])(
     "revalidates the authoritative $kind before publication",
-    async ({ tagType, tagObject, peeledCommit = "", status }) => {
+    async ({ tag, status }) => {
       const action = Bun.YAML.parse(
         readFileSync(
           new URL(
@@ -2464,32 +2486,22 @@ gh() {
         ),
       ) as { runs: { steps: { run: string }[] } };
       const script = action.runs.steps[0]!.run;
-      const mock = [
-        "gh() {",
-        '  if [[ "$1" != "api" ]]; then return 64; fi',
-        "  shift",
-        '  case "$1" in',
-        `    "repos/test/codex-security/git/ref/tags/${checkedOutTag}")`,
-        '      if [[ "$MOCK_TAG_TYPE" == "missing" ]]; then return 1; fi',
-        '      printf \'%s\\t%s\\n\' "$MOCK_TAG_TYPE" "$MOCK_TAG_OBJECT"',
-        "      ;;",
-        "    repos/test/codex-security/git/tags/*)",
-        "      printf '%s\\n' \"$MOCK_PEELED_COMMIT\"",
-        "      ;;",
-        "    *) return 65 ;;",
-        "  esac",
-        "}",
-      ].join("\n");
-      const result = await runShell(`${mock}\n${script}`, {
-        GITHUB_REF: `refs/tags/${checkedOutTag}`,
-        GITHUB_REF_NAME: checkedOutTag,
-        GITHUB_REF_TYPE: "tag",
-        GITHUB_REPOSITORY: "test/codex-security",
-        GITHUB_SHA: releaseCommit,
-        MOCK_PEELED_COMMIT: peeledCommit,
-        MOCK_TAG_OBJECT: tagObject,
-        MOCK_TAG_TYPE: tagType,
-      });
+      const result = await runShell(
+        script,
+        {
+          GITHUB_ACTION_PATH: join(
+            repositoryRoot,
+            ".github/actions/revalidate-release-tag",
+          ),
+          GITHUB_REF: `refs/tags/${checkedOutTag}`,
+          GITHUB_REF_NAME: checkedOutTag,
+          GITHUB_REF_TYPE: "tag",
+          GITHUB_REPOSITORY: "test/codex-security",
+          GITHUB_SHA: syntheticCommit,
+          ...mockTagApi(tag, checkedOutTag),
+        },
+        { cwd: directories.create("npm checkout ") },
+      );
 
       expect(result.status).toBe(status);
       if (status === 0) {
@@ -2497,6 +2509,8 @@ gh() {
           "Protected npm release tag matches the verified commit.",
         );
       } else {
+        if (tag === liveTags.missing)
+          expect(result.stderr).toContain(missingTagDiagnostic);
         expect(result.stderr).toContain(
           "Protected npm release tag must still point to the verified commit.",
         );
@@ -2918,14 +2932,14 @@ gh() {
     expect(readFileSync(sleeps, "utf8")).toBe("2\n".repeat(29));
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      `Timed out waiting for protected npm release ${releaseRun} to complete.`,
+      `Timed out waiting for protected npm release ${syntheticRun} to complete.`,
     );
   });
 
   test("rejects a release-shaped branch before resolving its commit", async () => {
     const calls = join(directories.create("missing-tag-"), "gh-calls");
     const result = await resolveProtectedRelease({
-      MOCK_TAG_TYPE: "",
+      ...mockTagApi(liveTags.missing),
       MOCK_GH_LOG: calls,
     });
     expect(readFileSync(calls, "utf8")).not.toContain("/commits/");
@@ -2936,19 +2950,16 @@ gh() {
   });
 
   test.each([
-    { kind: "lightweight", tagType: "commit", objectSha: releaseCommit },
+    { kind: "lightweight", tag: liveTags.lightweight },
     {
       kind: "annotated with no locally fetched tag object",
-      tagType: "tag",
-      objectSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      tag: liveTags.annotated,
     },
   ])(
     "resolves the exact $kind tag when a same-named branch exists",
-    async ({ tagType, objectSha }) => {
+    async ({ tag }) => {
       const result = await resolveProtectedRelease({
-        MOCK_TAG_TYPE: tagType,
-        MOCK_TAG_OBJECT: objectSha,
-        MOCK_BRANCH_SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ...mockTagApi(tag, "npm-v0.1.2", otherCommit),
       });
       expect(result.status).toBe(0);
       expect(result.stderr).not.toContain(
@@ -2975,27 +2986,22 @@ gh() {
     },
     {
       description: "verified annotated release tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: releaseCommit,
+      tag: liveTags.annotated,
       status: 0,
     },
     {
       description: "deleted release tag",
-      tagType: "missing",
-      tagObject: "",
+      tag: liveTags.missing,
       status: 1,
     },
     {
       description: "retargeted lightweight release tag",
-      tagObject: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tag: liveTags.movedLightweight,
       status: 1,
     },
     {
       description: "retargeted annotated release tag",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tag: liveTags.movedAnnotated,
       status: 1,
     },
     {
@@ -3022,16 +3028,12 @@ gh() {
     "revalidates the $description immediately before creating its GitHub release",
     async ({
       existingLookup = "missing",
-      tagType = "commit",
-      tagObject = releaseCommit,
-      peeledCommit = "",
+      tag = liveTags.lightweight,
       status,
     }) => {
       const result = runPublisher({
         existingLookup,
-        tagType,
-        tagObject,
-        peeledCommit,
+        tag,
       });
 
       expect(result.status).toBe(status);
@@ -3041,6 +3043,7 @@ gh() {
         ),
       ).toBe(status === 0);
       if (status === 0) {
+        expect(result.calls.at(-2)).toContain(lastTagQuery(tag));
         expect(result.stdout).toContain("created verified GitHub release");
       } else {
         expect(result.stdout).not.toContain("created verified GitHub release");
@@ -3077,7 +3080,7 @@ gh() {
           return { status: 0, stdout: '{"body":"Generated notes"}' };
         }
         if (args.includes("repos/test/codex-security/git/ref/tags/npm-v0.1.2")) {
-          return { status: 0, stdout: "commit\\t${releaseCommit}\\n" };
+          return ${JSON.stringify(liveTags.lightweight.ref)};
         }
         if (args[0] !== "release" || args[1] !== "create" || options.stdio[1] !== "inherit") {
           throw new Error("Unexpected command: " + args);
@@ -3103,7 +3106,7 @@ gh() {
             GITHUB_REPOSITORY: "test/codex-security",
             RELEASE_TAG: "npm-v0.1.2",
             RELEASE_VERSION: "0.1.2",
-            RELEASE_SHA: releaseCommit,
+            RELEASE_SHA: syntheticCommit,
             RELEASE_ARCHIVE: join(workspace, "verified archive.tgz"),
           },
           { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
@@ -3171,7 +3174,7 @@ gh() {
     expect(result.calls.map((call) => call.slice(0, 3))).toEqual([
       ["npm", "view", "@openai/codex-security"],
       ["gh", "api", "--paginate"],
-      ["git", "rev-parse", `${releaseCommit}^`],
+      ["git", "rev-parse", `${syntheticCommit}^`],
       ["git", "tag", "--merged"],
       ["gh", "api", "--include"],
       ["gh", "release", "download"],
@@ -3203,6 +3206,7 @@ gh() {
     },
     {
       description: "the historical npm-only publisher",
+      version: "0.1.1",
       exact: true,
       recoveryConclusion: "skipped",
       status: 0,
@@ -3278,7 +3282,8 @@ gh() {
       originalConclusion = "success",
       latestOriginalConclusion = originalConclusion,
       recoveryConclusion,
-      originalCommit = releaseCommit,
+      originalCommit = syntheticCommit,
+      version = "0.1.2",
       status,
       message,
     }) => {
@@ -3290,8 +3295,14 @@ gh() {
         "codex-security-release-provenance-",
       );
       mkdirSync(join(workspace, "dist"));
-      writeFileSync(join(workspace, "dist", "release.tgz"), "verified archive");
-      const signingRun = exact ? releaseRun : "30481596228";
+      writeFileSync(join(workspace, "dist", "release.tgz"), archive);
+      symlinkSync(
+        join(repositoryRoot, "sdk"),
+        join(workspace, "sdk"),
+        "junction",
+      );
+      const signingRun = exact ? syntheticRun : earlierRun;
+      const tag = "npm-v" + version;
       function jobsPayload(name: string, conclusion: string, recovery: string) {
         return JSON.stringify({
           jobs: [
@@ -3316,51 +3327,27 @@ gh() {
           : "",
         "npm() {",
         '  case "$1" in',
-        "    view) printf '%s\\n' '{}' ;;",
+        '    view) echo "$MOCK_METADATA" ;;',
         "    install) return 0 ;;",
-        "    audit) printf '%s\\n' '{\"verified\":[]}' ;;",
+        '    audit) echo "$MOCK_SIGNATURE_AUDIT" ;;',
         "    *) return 65 ;;",
         "  esac",
-        "}",
-        "node() {",
-        '  if [[ "${1:-}" == "sdk/typescript/scripts/release-automation.mjs" ]]; then',
-        "    cat >/dev/null",
-        '    case "$2" in',
-        "      verify-github-publication)",
-        '        if [[ -z "${CODEX_SECURITY_VERIFIED_PROVENANCE:-}" ||',
-        '              "$6" != "$GITHUB_REPOSITORY" ]]; then return 69; fi',
-        "        printf '%s\\n' 'verified published artifact'",
-        "        ;;",
-        "      verify-provenance)",
-        '        if [[ "$MOCK_EXACT_PROVENANCE" != "1" || "$7" != "$RELEASE_RUN_ID" ]]; then',
-        "          return 68",
-        "        fi",
-        '        printf \'{"runId":"%s","runAttempt":"3"}\\n\' "$RELEASE_RUN_ID"',
-        "        ;;",
-        "      verify-recovered-provenance)",
-        '        printf \'{"runId":"%s","runAttempt":"3"}\\n\' "$MOCK_ORIGINAL_RUN_ID"',
-        "        ;;",
-        "      *) return 66 ;;",
-        "    esac",
-        "    return 0",
-        "  fi",
-        '  command node "$@"',
         "}",
         "gh() {",
         '  if [[ "$1" != "api" ]]; then return 64; fi',
         "  shift",
         '  case "$1" in',
-        `    "repos/test/codex-security/actions/runs/${releaseRun}/jobs?per_page=100")`,
+        `    "repos/$GITHUB_REPOSITORY/actions/runs/${syntheticRun}/jobs?per_page=100")`,
         '      jq -r "${!#}" <<< "$MOCK_RESOLVED_JOBS"',
         "      ;;",
-        '    "repos/test/codex-security/actions/runs/30481596228/jobs?per_page=100")',
+        `    "repos/$GITHUB_REPOSITORY/actions/runs/${earlierRun}/jobs?per_page=100")`,
         '      jq -r "${!#}" <<< "$MOCK_ORIGINAL_LATEST_JOBS"',
         "      ;;",
-        `    "repos/test/codex-security/actions/runs/${signingRun}/attempts/3/jobs?per_page=100")`,
+        `    "repos/$GITHUB_REPOSITORY/actions/runs/${signingRun}/attempts/3/jobs?per_page=100")`,
         '      if [[ "$MOCK_JOBS_UNAVAILABLE" == true ]]; then return 68; fi',
         '      jq -r "${!#}" <<< "$MOCK_SIGNING_JOBS"',
         "      ;;",
-        '    "repos/test/codex-security/actions/runs/30481596228")',
+        `    "repos/$GITHUB_REPOSITORY/actions/runs/${earlierRun}")`,
         "      printf '%s\\t%s\\t%s\\t%s\\n' .github/workflows/node-release.yml completed \"$MOCK_ORIGINAL_COMMIT\" npm-v0.1.2",
         "      ;;",
         "    *) return 67 ;;",
@@ -3371,10 +3358,23 @@ gh() {
         `${mocks}\n${script}`,
         {
           GITHUB_OUTPUT: "outputs",
-          GITHUB_REPOSITORY: "test/codex-security",
-          MOCK_EXACT_PROVENANCE: exact ? "1" : "0",
+          GITHUB_REPOSITORY: syntheticRepository,
           MOCK_ORIGINAL_COMMIT: originalCommit,
-          MOCK_ORIGINAL_RUN_ID: "30481596228",
+          MOCK_METADATA: JSON.stringify({
+            ...publishedMetadata(),
+            version,
+            gitHead: version === "0.1.1" ? undefined : syntheticCommit,
+          }),
+          MOCK_SIGNATURE_AUDIT: JSON.stringify(
+            signatureAudit({
+              version,
+              repository: syntheticRepository,
+              sourceCommit: syntheticCommit,
+              runId: signingRun,
+              attempt: "3",
+              signingCertificate: syntheticSigningCertificate(tag, signingRun),
+            }),
+          ),
           MOCK_JOBS_UNAVAILABLE: String(jobsUnavailable),
           MOCK_RESOLVED_JOBS: jobsPayload(
             resolvedPublisher,
@@ -3391,10 +3391,10 @@ gh() {
             originalConclusion,
             "skipped",
           ),
-          RELEASE_RUN_ID: releaseRun,
-          RELEASE_SHA: releaseCommit,
-          RELEASE_TAG: "npm-v0.1.2",
-          RELEASE_VERSION: "0.1.2",
+          RELEASE_RUN_ID: syntheticRun,
+          RELEASE_SHA: syntheticCommit,
+          RELEASE_TAG: tag,
+          RELEASE_VERSION: version,
         },
         { cwd: workspace },
       );
@@ -3402,6 +3402,7 @@ gh() {
       expect(result.status).toBe(status);
       if (status === 0) {
         expect(result.stdout).toContain(message);
+        expect(result.stdout).toContain(digest.slice("sha256:".length));
         expect(
           readFileSync(join(workspace, "outputs"), "utf8").includes(
             "combined-approval=true",
@@ -3564,22 +3565,18 @@ gh() {
         "already current on a historical release incorrectly marked Latest",
       latestTag: "npm-v0.1.2",
       edit: "latest",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: releaseCommit,
+      tag: liveTags.annotated,
     },
     {
       description: "stale when its lightweight release tag was retargeted",
       existingNotes: "Manually written release notes",
-      tagObject: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tag: liveTags.movedLightweight,
       expectedError: retargetedTagError,
     },
     {
       description: "stale when its annotated release tag was retargeted",
       existingNotes: "Manually written release notes",
-      tagType: "tag",
-      tagObject: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      peeledCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tag: liveTags.movedAnnotated,
       expectedError: retargetedTagError,
     },
   ])(
@@ -3593,11 +3590,7 @@ gh() {
         ),
       ).toBe(edit !== undefined);
       if (edit !== undefined) {
-        expect(result.calls.at(-2)).toContain(
-          options.tagType === "tag"
-            ? `repos/test/codex-security/git/tags/${options.tagObject}`
-            : "repos/test/codex-security/git/ref/tags/npm-v0.1.2",
-        );
+        expect(result.calls.at(-2)).toContain(lastTagQuery(options.tag));
       }
       expect(result.status).toBe(expectedError === undefined ? 0 : 1);
       expect(result.stdout).toContain(`"digest":"${digest}"`);
