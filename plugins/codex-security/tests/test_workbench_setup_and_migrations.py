@@ -829,7 +829,7 @@ def test_severity_migration_scales_with_classified_scans() -> None:
 @pytest.mark.cross_platform
 @pytest.mark.parametrize(
     ("broken", "target_id"),
-    [("workspace", None), ("workspace", "dangling"), ("scan", "dangling")],
+    [("workspace", None), ("workspace", "dangling"), ("scan", None), ("scan", "dangling")],
 )
 def test_current_schema_repairs_independent_target_references(
     workbench_api, workbench_db, tmp_path, broken, target_id
