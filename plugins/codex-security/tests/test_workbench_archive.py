@@ -139,37 +139,16 @@ def test_only_one_concurrent_registration_archives_previous_output(workflow_scan
 
 
 @pytest.fixture
-def pending_patch(previous_scan, workbench_api, monkeypatch):
+def pending(previous_scan, workbench_api, monkeypatch):
     state, target, output, scan_id = previous_scan
     write_completed_contract(output, scan_id, target, relative_path="fixture.py")
-    completed = scan_command(state, "complete-scan", scan_id)["scan"]
-    occurrence = completed["findings"][0]["occurrenceId"]
-    request = RemediationRequest(state, occurrence)
-    token = str(uuid.uuid4())
-    request.start(token)
     patch = b"--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+    pending = RemediationRequest.prepare_patch(
+        state, output, scan_id, patch, workbench_api, monkeypatch
+    )
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
     monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(patch)))
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            str(SCRIPT),
-            "set-finding-remediation",
-            "--occurrence-id",
-            occurrence,
-            "--request-id",
-            request.id,
-            "--action-token",
-            token,
-            "--expected-version",
-            "1",
-            "--state",
-            "generated",
-            "--patch-stdin",
-        ],
-    )
-    return workbench_api["parse_args"](""), patch
+    return pending
 
 
 @pytest.mark.cross_platform
@@ -189,11 +168,9 @@ def pending_patch(previous_scan, workbench_api, monkeypatch):
     ],
 )
 def test_generate_patch_keeps_completed_scan_identity_during_archive(
-    previous_scan, pending_patch, workbench_api, monkeypatch, capsys, archive, legacy
+    previous_scan, pending, workbench_api, monkeypatch, capsys, archive, legacy
 ):
     state, target, output, scan_id = previous_scan
-    args, patch = pending_patch
-    occurrence, request, token = args.occurrence_id, args.request_id, args.action_token
     archived = False
 
     def archive_output():
@@ -212,7 +189,7 @@ def test_generate_patch_keeps_completed_scan_identity_during_archive(
     def archive_while_reading_patch():
         if archive in {"same-state", "other-state"}:
             archive_output()
-        return patch
+        return pending.patch
 
     if legacy:
         with sqlite3.connect(state / "workbench.sqlite3") as connection:
@@ -236,9 +213,9 @@ def test_generate_patch_keeps_completed_scan_identity_during_archive(
 
         monkeypatch.setattr(remediation, "stage_scan_local_bytes", stage_with_archive)
     elif archive in {"same-state-before-digest", "after-digest"}:
-        patch_path = output / "artifacts" / "remediation" / occurrence / request / f"{token}.patch"
+        patch_path = pending.destination
         patch_path.parent.mkdir(parents=True)
-        patch_path.write_bytes(patch)
+        patch_path.write_bytes(pending.patch)
         db = workbench_api["_WORKBENCH_DB_CONTEXT"]
         open_file = db.open_scan_local_file
 
@@ -260,26 +237,22 @@ def test_generate_patch_keeps_completed_scan_identity_during_archive(
             workbench_api["main"]()
         assert not list(output.rglob("*.patch"))
         with sqlite3.connect(state / "workbench.sqlite3") as connection:
-            assert connection.execute(
-                "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-                (request,),
-            ).fetchone() == ("requested", 1, None)
+            assert pending.attempt(connection) == ("requested", 1, None)
         return
     workbench_api["main"]()
     result = json.loads(capsys.readouterr().out)["scan"]
     patch_path = result["findings"][0]["remediationState"]["patchPath"]
     assert not (output / patch_path).exists()
-    assert (Path(result["scanDir"]) / patch_path).read_bytes() == patch
+    assert (Path(result["scanDir"]) / patch_path).read_bytes() == pending.patch
 
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])
 @pytest.mark.parametrize("phase", ["before-seal", "after-root-sample", "before-stage"])
 def test_generate_waits_for_the_archive_transaction(
-    previous_scan, pending_patch, workbench_api, monkeypatch, rollback, phase
+    previous_scan, pending, workbench_api, monkeypatch, rollback, phase
 ):
     state, target, output, _ = previous_scan
-    args, patch = pending_patch
     database = state / "workbench.sqlite3"
     start_archive, moved, finish_archive = Event(), Event(), Event()
 
@@ -321,7 +294,7 @@ def test_generate_waits_for_the_archive_transaction(
 
         def read_patch():
             pause_for_archive()
-            return patch
+            return pending.patch
 
         monkeypatch.setattr(sys, "stdin", Mock(buffer=Mock(read=read_patch)))
     with ThreadPoolExecutor(max_workers=1) as pool, sqlite3.connect(database) as connection:
@@ -346,13 +319,13 @@ def test_generate_waits_for_the_archive_transaction(
 
             monkeypatch.setattr(remediation, "scan_root_identity", sample_then_finish_archive)
         try:
-            result = workbench_api["set_finding_remediation"](connection, args)["scan"]
+            result = workbench_api["set_finding_remediation"](connection, pending.args)["scan"]
         finally:
             finish_archive.set()
         destination = registered.result()
     relative = result["findings"][0]["remediationState"]["patchPath"]
     assert Path(result["scanDir"]) == destination
-    assert (destination / relative).read_bytes() == patch
+    assert (destination / relative).read_bytes() == pending.patch
     if not rollback:
         assert not (output / relative).exists()
 
@@ -360,10 +333,9 @@ def test_generate_waits_for_the_archive_transaction(
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("replace", [False, True])
 def test_generate_hashes_and_rechecks_the_manifest(
-    previous_scan, pending_patch, workbench_api, monkeypatch, replace
+    previous_scan, pending, workbench_api, monkeypatch, replace
 ):
     state, _, output, _ = previous_scan
-    args, patch = pending_patch
     database = state / "workbench.sqlite3"
     manifest = output / "scan-manifest.json"
     original = manifest.stat()
@@ -404,17 +376,13 @@ def test_generate_hashes_and_rechecks_the_manifest(
         generate = workbench_api["set_finding_remediation"]
         if replace:
             with pytest.raises(SystemExit, match="sealed scan manifest changed"):
-                generate(connection, args)
-            row = connection.execute(
-                "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-                (args.request_id,),
-            ).fetchone()
-            assert tuple(row) == ("requested", 1, None)
+                generate(connection, pending.args)
+            assert pending.attempt(connection) == ("requested", 1, None)
             assert not list(output.rglob("*.patch"))
         else:
-            result = generate(connection, args)["scan"]
+            result = generate(connection, pending.args)["scan"]
             relative = result["findings"][0]["remediationState"]["patchPath"]
-            assert (output / relative).read_bytes() == patch
+            assert (output / relative).read_bytes() == pending.patch
     assert reads
 
 

@@ -34,6 +34,7 @@ from workbench_constants import (
     CLAIM_LEASE_SECONDS,
     DELIVERED_ACTION_LEASE_SECONDS,
     PATCH_PREVIEW_BYTES,
+    REMEDIATION_TRANSITIONS,
 )
 from workbench_target import git_command, git_output
 from workbench_validation import optional_text, require_occurrence, require_uuid
@@ -195,14 +196,27 @@ def require_available(connection: sqlite3.Connection, args: Any, require_scan: A
         raise SystemExit(SCAN_STATUS_ERROR)
 
 
+def _request_by_id(connection: sqlite3.Connection, request_id: str) -> sqlite3.Row | None:
+    return connection.execute(
+        "SELECT * FROM finding_remediation_attempts WHERE request_id = ?",
+        (request_id,),
+    ).fetchone()
+
+
+def existing_request(
+    connection: sqlite3.Connection, request_id: str, occurrence: sqlite3.Row
+) -> sqlite3.Row | None:
+    current = _request_by_id(connection, request_id)
+    if current is not None and current["occurrence_id"] != occurrence["id"]:
+        raise SystemExit("This remediation request belongs to a different finding.")
+    return current
+
+
 def require_request(
     connection: sqlite3.Connection, request_id: str, occurrence: sqlite3.Row
 ) -> sqlite3.Row:
     """Return the request row or raise SystemExit if the request is missing or belongs to a different occurrence."""
-    current = connection.execute(
-        "SELECT * FROM finding_remediation_attempts WHERE request_id = ?",
-        (request_id,),
-    ).fetchone()
+    current = _request_by_id(connection, request_id)
     if current is None or current["occurrence_id"] != occurrence["id"]:
         raise SystemExit("Codex Security finding remediation request not found.")
     return current
@@ -710,41 +724,39 @@ def remediation_claim_is_active(remediation: sqlite3.Row) -> bool:
     return parsed > datetime.now(timezone.utc) - timedelta(seconds=lease_seconds)
 
 
-def require_transition(current: str, requested: str) -> None:
-    allowed = {
-        "requested": {"requested", "generated", "failed"},
-        "generated": {"generated", "applied", "failed"},
-        "applied": {"applied", "verifying", "failed"},
-        "verifying": {"verifying", "verified", "failed"},
-        "verified": {"verifying", "verified"},
-        "failed": {"generated", "applied", "verifying", "verified", "failed"},
-    }
-    if requested not in allowed.get(current, set()):
-        raise SystemExit(f"Finding remediation cannot move from {current} to {requested}.")
+def require_transition(current: sqlite3.Row, requested: str) -> str | None:
+    state = current["state"]
+    action, predecessors = REMEDIATION_TRANSITIONS.get(requested, (None, ()))
+    if state not in predecessors:
+        raise SystemExit(f"Finding remediation cannot move from {state} to {requested}.")
+    pending = current["pending_action"]
+    if pending is None:
+        # Without a pending action, allow continuing the same action or retrying a failure.
+        previous_action, _ = REMEDIATION_TRANSITIONS.get(state, (None, ()))
+        if action is not None and state != "failed" and action != previous_action:
+            raise SystemExit(f"Request {action} before recording remediation state {requested}.")
+    elif action is not None and pending != action:
+        raise SystemExit(f"Pending remediation action {pending} cannot record state {requested}.")
+    return action
 
 
-def require_pending_action(current: sqlite3.Row, requested: str) -> None:
-    pending_action = current["pending_action"]
-    if pending_action is not None:
-        allowed = {
-            "generate": {"generated", "failed"},
-            "apply": {"applied", "failed"},
-            "verify": {"verifying", "verified", "failed"},
-        }
-        if requested not in allowed[pending_action]:
-            raise SystemExit(
-                f"Pending remediation action {pending_action} cannot record state {requested}."
-            )
-        return
-    required_action = {
-        ("requested", "generated"): "generate",
-        ("generated", "applied"): "apply",
-        ("applied", "verifying"): "verify",
-    }.get((current["state"], requested))
-    if required_action is not None:
-        raise SystemExit(
-            f"Request {required_action} before recording remediation state {requested}."
-        )
+def release_claim(
+    connection: sqlite3.Connection,
+    request_id: str,
+    occurrence: sqlite3.Row,
+    action_token: str,
+    timestamp: str,
+) -> None:
+    connection.execute(
+        """
+        UPDATE finding_remediation_attempts
+        SET pending_action_claimed_at = NULL, pending_action_claim_token = NULL,
+            pending_action_delivered_at = NULL, updated_at = ?
+        WHERE request_id = ? AND occurrence_id = ? AND pending_action IS NOT NULL
+            AND pending_action_claim_token = ?
+        """,
+        (timestamp, request_id, occurrence["id"], action_token),
+    )
 
 
 def cancel_finding_remediation_request(
@@ -755,15 +767,8 @@ def cancel_finding_remediation_request(
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         occurrence = require_occurrence(connection, args.occurrence_id)
-        current = connection.execute(
-            "SELECT * FROM finding_remediation_attempts WHERE request_id = ?",
-            (request_id,),
-        ).fetchone()
-        if current is None:
-            return str(occurrence["scan_id"])
-        if current["occurrence_id"] != occurrence["id"]:
-            raise SystemExit("This remediation request belongs to a different finding.")
-        if current["pending_action"] is None:
+        current = existing_request(connection, request_id, occurrence)
+        if current is None or current["pending_action"] is None:
             return str(occurrence["scan_id"])
         if current["state"] == "failed" and current["pending_action_claim_token"] is None:
             return str(occurrence["scan_id"])
@@ -771,15 +776,7 @@ def cancel_finding_remediation_request(
             raise SystemExit("This remediation host request is owned by a different action token.")
         timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         if current["state"] == "failed":
-            connection.execute(
-                """
-                UPDATE finding_remediation_attempts
-                SET pending_action_claimed_at = NULL, pending_action_claim_token = NULL,
-                    pending_action_delivered_at = NULL, updated_at = ?
-                WHERE request_id = ? AND pending_action_claim_token = ?
-                """,
-                (timestamp, request_id, action_token),
-            )
+            release_claim(connection, request_id, occurrence, action_token, timestamp)
         elif current["pending_action"] == "generate":
             _cancel_generation(
                 connection, occurrence["id"], request_id, timestamp, current["state"]

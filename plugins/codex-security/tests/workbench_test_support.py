@@ -627,23 +627,26 @@ class RemediationRequest:
     occurrence_id: str
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
-    def _run(
-        self, command: str, *args: str, check: bool = True, input_text: str | None = None
-    ) -> dict[str, object]:
-        return run_workbench(
-            self.state_dir,
-            command,
-            "--occurrence-id",
-            self.occurrence_id,
-            "--request-id",
-            self.id,
-            *args,
-            check=check,
-            input_text=input_text,
-        )
+    def _arguments(self, command: str, *args: str) -> list[str]:
+        return [command, "--occurrence-id", self.occurrence_id, "--request-id", self.id, *args]
+
+    def _run(self, command: str, *args: str, check: bool = True) -> dict[str, object]:
+        return run_workbench(self.state_dir, *self._arguments(command, *args), check=check)
 
     def start(self, token: str, *, check: bool = True) -> dict[str, object]:
         return self._run("request-finding-remediation", "--action-token", token, check=check)
+
+    def update_arguments(self, token: str, version: str, state: str, *args: str) -> list[str]:
+        return self._arguments(
+            "set-finding-remediation",
+            "--action-token",
+            token,
+            "--expected-version",
+            version,
+            "--state",
+            state,
+            *args,
+        )
 
     def update(
         self,
@@ -654,15 +657,9 @@ class RemediationRequest:
         check: bool = True,
         input_text: str | None = None,
     ) -> dict[str, object]:
-        return self._run(
-            "set-finding-remediation",
-            "--action-token",
-            token,
-            "--expected-version",
-            version,
-            "--state",
-            state,
-            *args,
+        return run_workbench(
+            self.state_dir,
+            *self.update_arguments(token, version, state, *args),
             check=check,
             input_text=input_text,
         )
@@ -708,6 +705,48 @@ class RemediationRequest:
 
     def release_claim(self, token: str) -> dict[str, object]:
         return self._run("release-finding-remediation-claim", "--action-token", token)
+
+    @classmethod
+    def prepare_patch(
+        cls, state: Path, scan_dir: Path, scan_id: str, patch: bytes, workbench_api, monkeypatch
+    ) -> PendingPatch:
+        """Complete the scan, request its first patch, and prepare the generate-from-stdin command."""
+        completed = scan_command(state, "complete-scan", scan_id)["scan"]
+        request = cls(state, completed["findings"][0]["occurrenceId"])
+        token = str(uuid.uuid4())
+        request.start(token)
+        command = request.update_arguments(token, "1", "generated", "--patch-stdin")
+        monkeypatch.setattr(sys, "argv", [str(SCRIPT), *command])
+        return PendingPatch(
+            state / "workbench.sqlite3", scan_dir, scan_id, patch, workbench_api["parse_args"]("")
+        )
+
+
+@dataclass(frozen=True)
+class PendingPatch:
+    database: Path
+    scan_dir: Path
+    scan_id: str
+    patch: bytes
+    args: Any
+
+    @property
+    def destination(self) -> Path:
+        return (
+            self.scan_dir
+            / "artifacts"
+            / "remediation"
+            / self.args.occurrence_id
+            / self.args.request_id
+            / f"{self.args.action_token}.patch"
+        )
+
+    def attempt(self, connection: sqlite3.Connection) -> tuple | None:
+        row = connection.execute(
+            "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
+            (self.args.request_id,),
+        ).fetchone()
+        return tuple(row) if row is not None else None
 
 
 def save_commit_diff(

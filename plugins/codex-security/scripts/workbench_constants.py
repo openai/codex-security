@@ -16,7 +16,14 @@ PHASE_PROGRESS_UNITS = (
 FINDING_SEVERITIES = ("critical", "high", "medium", "low", "informational")
 FINDING_STATUSES = ("open", "closed")
 FINDING_CLOSE_REASONS = ("already_fixed", "wont_fix", "false_positive")
-REMEDIATION_UPDATE_STATES = ("generated", "applied", "verifying", "verified", "failed")
+REMEDIATION_TRANSITIONS = {
+    "generated": ("generate", {"requested", "generated", "failed"}),
+    "applied": ("apply", {"generated", "applied", "failed"}),
+    "verifying": ("verify", {"applied", "verifying", "verified", "failed"}),
+    "verified": ("verify", {"verifying", "verified", "failed"}),
+    "failed": (None, {"requested", "generated", "applied", "verifying", "failed"}),
+}
+REMEDIATION_UPDATE_STATES = tuple(REMEDIATION_TRANSITIONS)
 EXPORT_FORMATS = ("csv", "json", "sarif")
 ARTIFACTS = {
     "findings": "findings.json",
