@@ -975,9 +975,12 @@ test("a frozen diff base is sufficient and cannot be narrowed or overridden", as
   expect((await protocolError(params, "HEAD")).data).toEqual({
     reason: "revision_mismatch",
   });
-  expect(
-    await runHostedScan(params, { executor: draftExecutor() }),
-  ).toMatchObject({
+  const executor = draftExecutor(({ runtime }) => {
+    expect(runtime.environment["CODEX_SECURITY_POLICY_BASE"]).toBe(
+      params.baseRevision,
+    );
+  });
+  expect(await runHostedScan(params, { executor })).toMatchObject({
     status: "completed",
     baseRevision: params.baseRevision,
   });
