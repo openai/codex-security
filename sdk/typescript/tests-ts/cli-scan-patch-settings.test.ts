@@ -135,7 +135,6 @@ test("inline patch uses the scan's selected profile over root and native default
     program: "daybreakBlue",
     daybreakEnabled: true,
     thread: { approvalPolicy: "never", sandbox: "workspace-write" },
-    sandbox: "workspaceWrite",
   });
 });
 

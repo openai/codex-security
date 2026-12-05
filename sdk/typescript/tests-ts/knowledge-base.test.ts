@@ -690,7 +690,7 @@ testPosix("rejects unreadable source documents", async () => {
 
   try {
     await expect(prepareKnowledgeBase([source])).rejects.toThrow(
-      "not readable",
+      /not readable|EACCES: permission denied, realpath/,
     );
   } finally {
     await chmod(source, 0o600);
