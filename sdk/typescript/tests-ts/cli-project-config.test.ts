@@ -184,6 +184,45 @@ test.each(["yaml", "json"])(
   },
 );
 
+test.each(["info", "scan"])(
+  "%s warns when a selected approval policy is ignored, without breaking JSON",
+  async (command) => {
+    const input = await fixture({
+      codex: {
+        approval_policy: "never",
+        profile: "review",
+        profiles: {
+          review: {
+            approval_policy: { granular: { sandbox_approval: false } },
+          },
+        },
+      },
+    });
+    const environment = {
+      CODEX_HOME: join(input.root, "home"),
+      CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
+    };
+    await mkdir(environment.CODEX_HOME);
+    const deps = input.dependencies({ environment });
+    deps.createSecurity = cliClientFactory({
+      environment,
+      createCodex: throwing("Unexpected inference during preflight"),
+      prepareRuntime: rejecting("Unexpected runtime setup during preflight"),
+    });
+    const args = command === "info" ? ["info"] : ["scan", "--dry-run"];
+    const { runCli, stdout, stderr } = createCliTest(main);
+    expect(await runCli([...args, "-c", input.config, "--json"], deps)).toBe(0);
+    expect(JSON.parse(stdout.text()).model).toBe(
+      scanModel(DEFAULT_CODEX_CONFIG),
+    );
+    expect(
+      stderr
+        .text()
+        .match(/warning: .*approval_policy.*selected profile.*on-request/g),
+    ).toHaveLength(1);
+  },
+);
+
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {
   const input = await fixture({
     scan: {
