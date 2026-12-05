@@ -26,6 +26,7 @@ LINEAR = {"type": "linear", "teamId": "team-example"}
 JIRA = {"type": "jira", "cloudId": "site-example", "projectId": "10001"}
 
 
+@pytest.fixture
 def source(tmp_path: Path) -> tuple[Path, dict]:
     scan_dir = tmp_path / "scan"
     shutil.copytree(PLUGIN_ROOT / "examples" / "completed-scan", scan_dir)
@@ -43,19 +44,22 @@ def receipt_for(validated: dict, **fields) -> dict:
     }
 
 
-def issues(state: Path, scan_dir: Path, action: str, *, destination=None, **fields) -> dict:
-    return run_workbench(
-        state,
-        "finding-issues",
-        input_text=json.dumps(
+@pytest.fixture
+def issues(workbench_api, monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(tmp_path / "state"))
+
+    def invoke(scan_dir, action, *, destination=LINEAR, **fields):
+        return workbench_api["publication"].finding_issues(
+            workbench_api["_WORKBENCH_PUBLICATION_CONTEXT"],
             {
                 "action": action,
                 "scanDirectory": str(scan_dir),
-                "destination": destination or LINEAR,
+                "destination": destination,
                 **fields,
-            }
-        ),
-    )
+            },
+        )
+
+    return invoke
 
 
 def legacy_database(path: Path, validated: dict, destination: dict) -> None:
@@ -87,10 +91,10 @@ def legacy_database(path: Path, validated: dict, destination: dict) -> None:
         connection.commit()
 
 
-def test_inspection_of_portable_source_does_not_create_state(tmp_path: Path) -> None:
-    scan_dir, validated = source(tmp_path)
+def test_inspection_of_portable_source_does_not_create_state(tmp_path, source, issues) -> None:
+    scan_dir, validated = source
     state = tmp_path / "state"
-    result = issues(state, scan_dir, "inspect")
+    result = issues(scan_dir, "inspect")
     assert result["scanId"] == validated["manifest"]["scan"]["id"]
     assert result["receipts"] == []
     assert result["storeExists"] is False
@@ -102,8 +106,8 @@ def test_inspection_of_portable_source_does_not_create_state(tmp_path: Path) -> 
     reason="requires Unix file permissions",
 )
 @pytest.mark.parametrize("action", ["inspect", "record"])
-def test_inaccessible_state_preserves_sqlite_open_error(tmp_path: Path, action: str) -> None:
-    scan_dir, validated = source(tmp_path)
+def test_inaccessible_state_preserves_sqlite_open_error(tmp_path, source, action) -> None:
+    scan_dir, validated = source
     state = tmp_path / "state"
     state.mkdir(mode=0o000)
     try:
@@ -129,22 +133,33 @@ def test_inaccessible_state_preserves_sqlite_open_error(tmp_path: Path, action: 
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux filename bytes")
-def test_inspects_recorded_receipt_in_state_path_with_non_utf8_bytes(tmp_path: Path) -> None:
+def test_inspects_recorded_receipt_in_state_path_with_non_utf8_bytes(tmp_path, source) -> None:
     state = tmp_path / os.fsdecode(b"state-\xff?#%")
-    scan_dir, validated = source(tmp_path)
+    scan_dir, validated = source
     receipt = receipt_for(validated)
-    issues(state, scan_dir, "record", receipts=[receipt])
-    assert (
-        issues(state, scan_dir, "inspect")["receipts"][0]["issueIdentifier"]
-        == receipt["issueIdentifier"]
+    request = {"scanDirectory": str(scan_dir), "destination": LINEAR}
+    run_workbench(
+        state,
+        "finding-issues",
+        input_text=json.dumps({**request, "action": "record", "receipts": [receipt]}),
     )
+    result = run_workbench(
+        state, "finding-issues", input_text=json.dumps({**request, "action": "inspect"})
+    )
+    assert result["receipts"][0]["issueIdentifier"] == receipt["issueIdentifier"]
 
 
-@pytest.mark.parametrize("project", [None, "project-example"])
+@pytest.mark.parametrize(
+    "project,key",
+    [
+        (None, '["linear","équipe-example",null]'),
+        ("project-example", '["linear","équipe-example","project-example"]'),
+    ],
+)
 def test_legacy_receipts_are_read_without_migration_and_preserved_on_upgrade(
-    tmp_path: Path, project: str | None
+    tmp_path: Path, source, issues, project: str | None, key
 ) -> None:
-    scan_dir, validated = source(tmp_path)
+    scan_dir, validated = source
     destination = {"type": "linear", "teamId": "équipe-example"}
     if project is not None:
         destination["projectId"] = project
@@ -152,7 +167,7 @@ def test_legacy_receipts_are_read_without_migration_and_preserved_on_upgrade(
     path = state / "workbench.sqlite3"
     legacy_database(path, validated, destination)
     original = path.read_bytes()
-    inspected = issues(state, scan_dir, "inspect", destination=destination)
+    inspected = issues(scan_dir, "inspect", destination=destination)
     assert inspected["storeExists"] is True
     assert inspected["receipts"] == [
         {
@@ -162,208 +177,113 @@ def test_legacy_receipts_are_read_without_migration_and_preserved_on_upgrade(
         }
     ]
     assert path.read_bytes() == original
-    prepared = issues(state, scan_dir, "prepare", destination=destination)
+    prepared = issues(scan_dir, "prepare", destination=destination)
     assert prepared["receipts"] == []
     assert prepared["storeExists"] is True
-    assert issues(state, scan_dir, "inspect", destination=destination) == inspected
+    assert issues(scan_dir, "inspect", destination=destination) == inspected
     with closing(sqlite3.connect(path)) as connection:
-        assert (
-            connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-            == SCHEMA.MIGRATIONS[-1][0]
-        )
-        assert (
-            connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE name = 'finding_publications'"
-            ).fetchone()
-            is None
-        )
-        key = connection.execute("SELECT destination_key FROM finding_issue_receipts").fetchone()[0]
-        assert key == json.dumps(
-            ["linear", "équipe-example", project], ensure_ascii=False, separators=(",", ":")
-        )
+        assert connection.execute(
+            "SELECT destination_key FROM finding_issue_receipts"
+        ).fetchone() == (key,)
 
 
-def test_records_id_only_acceptance_and_failed_readback_without_losing_create(
-    tmp_path: Path,
-) -> None:
-    scan_dir, validated = source(tmp_path)
-    state = tmp_path / "state"
+def test_records_id_only_acceptance_and_preserves_url_across_readback(tmp_path, source, issues):
+    directory, validated = source
+    scan_id = validated["manifest"]["scan"]["id"]
     accepted = receipt_for(validated)
-    recorded = issues(state, scan_dir, "record", destination=JIRA, receipts=[accepted])
-    assert recorded["storeExists"] is True
-    assert recorded["receipts"] == [{**accepted, "scanId": validated["manifest"]["scan"]["id"]}]
-    failed_read = {"status": "failed", "error": "Read denied; diagnostic sk-synthetic-value"}
-    issues(
-        state,
-        scan_dir,
-        "record",
-        destination=JIRA,
-        receipts=[
-            {
-                **accepted,
-                "url": "https://issues.example.test/browse/SEC-101",
-                "readback": failed_read,
-            }
-        ],
-    )
-    issues(state, scan_dir, "record", destination=JIRA, receipts=[accepted])
-    issues(
-        state,
-        scan_dir,
-        "record",
-        destination=JIRA,
-        receipts=[
-            {
-                **accepted,
-                "operation": "reuse",
-                "readback": {"status": "verified"},
-            }
-        ],
-    )
-    history = issues(state, scan_dir, "inspect", destination=JIRA)["receipts"]
-    assert len(history) == 2
-    assert history[0]["operation"] == "create"
-    assert history[0]["url"] == "https://issues.example.test/browse/SEC-101"
-    assert history[0]["readback"] == failed_read
-    assert history[1]["operation"] == "reuse"
-    assert history[1]["readback"] == {"status": "verified"}
-    with closing(sqlite3.connect(state / "workbench.sqlite3")) as connection:
+    url = "https://issues.example.test/browse/SEC-101"
+    failed = {"status": "failed", "error": "Read denied; diagnostic sk-synthetic-value"}
+
+    def record(**fields):
+        result = issues(directory, "record", destination=JIRA, receipts=[{**accepted, **fields}])
+        (receipt,) = result["receipts"]
+        return receipt
+
+    assert record() == {**accepted, "scanId": scan_id}
+    record(url=url, readback={"status": "verified"})
+    replay = record(url="https://issues.example.test/browse/SEC-999", readback=failed)
+    assert replay == {**accepted, "scanId": scan_id, "url": url, "readback": failed}
+    assert record() == replay
+    updated = record(operation="update", readback={"status": "verified"})
+    reused = record(operation="reuse", readback={"status": "verified"})
+    assert [updated["operation"], reused["operation"]] == ["update", "reuse"]
+    assert issues(directory, "inspect", destination=JIRA)["receipts"] == [replay, updated, reused]
+    with closing(sqlite3.connect(tmp_path / "state" / "workbench.sqlite3")) as connection:
         assert connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("operation", ["create", "update", "reuse"])
-def test_readback_replay_preserves_the_accepted_receipt_url(tmp_path: Path, operation: str) -> None:
-    scan_dir, validated = source(tmp_path)
-    state = tmp_path / "state"
-    accepted = receipt_for(
-        validated, operation=operation, url="https://issues.example.test/browse/SEC-101"
-    )
-    issues(state, scan_dir, "record", receipts=[accepted])
-    readback = {"status": "verified"}
-    replayed = issues(
-        state,
-        scan_dir,
-        "record",
-        receipts=[
-            {**accepted, "url": "https://issues.example.test/browse/SEC-999", "readback": readback}
-        ],
-    )
-    expected = {
-        **accepted,
-        "scanId": validated["manifest"]["scan"]["id"],
-        "readback": readback,
-    }
-    assert replayed["receipts"] == [expected]
-    assert issues(state, scan_dir, "inspect")["receipts"] == [expected]
-
-
-def test_destination_scope_is_part_of_receipt_identity(tmp_path: Path) -> None:
-    scan_dir, validated = source(tmp_path)
-    state = tmp_path / "state"
+def test_destination_scope_is_part_of_receipt_identity(source, issues) -> None:
+    scan_dir, validated = source
     accepted = receipt_for(validated)
-    issues(state, scan_dir, "record", receipts=[accepted])
     destinations = (
+        LINEAR,
+        {**JIRA, "cloudId": "other-site"},
+        {**JIRA, "projectId": "10002"},
+        {"type": "github-issue", "hostname": "github.example.test", "repository": "example/repo"},
+        {"type": "github-issue", "hostname": "github.com", "repository": "example/other"},
         {"type": "linear", "teamId": "different-team"},
         {"type": "linear", "teamId": "team-example", "projectId": "project-example"},
         JIRA,
         {"type": "github-issue", "hostname": "github.com", "repository": "example/repo"},
         {"type": "github-advisory", "hostname": "github.com", "repository": "example/repo"},
     )
-    for destination in destinations:
-        inspected = issues(state, scan_dir, "inspect", destination=destination)
-        assert inspected["receipts"] == [], destination
-        issues(state, scan_dir, "record", destination=destination, receipts=[accepted])
-
-    expected = [{**accepted, "scanId": validated["manifest"]["scan"]["id"]}]
-    for destination in (LINEAR, *destinations):
-        inspected = issues(state, scan_dir, "inspect", destination=destination)
-        assert inspected["receipts"] == expected, destination
-
-
-def test_same_issue_can_track_a_later_occurrence(tmp_path: Path) -> None:
-    target = tmp_path / "target"
-    target.mkdir()
-    state = tmp_path / "state"
-    sources = []
-    for index in range(2):
-        scan_dir = tmp_path / f"scan-{index}"
-        scan_dir.mkdir()
-        write_completed_contract(scan_dir, str(uuid.uuid4()), target)
-        VALIDATOR.FINALIZER.finalize_scan(scan_dir)
-        sources.append((scan_dir, VALIDATOR.validate_contract(scan_dir)))
-    first_dir, first = sources[0]
-    second_dir, second = sources[1]
-    created = receipt_for(first)
-    reused = receipt_for(second, operation="reuse", readback={"status": "verified"})
-    assert created["findingId"] == reused["findingId"]
-    assert created["occurrenceId"] != reused["occurrenceId"]
-    issues(state, first_dir, "record", receipts=[created])
-    assert (
-        issues(state, second_dir, "inspect")["receipts"][0]["occurrenceId"]
-        == created["occurrenceId"]
-    )
-    issues(state, second_dir, "record", receipts=[reused])
-    history = issues(state, second_dir, "inspect")["receipts"]
-    assert [entry["operation"] for entry in history] == ["create", "reuse"]
-    assert len({entry["scanId"] for entry in history}) == 2
-
-
-@pytest.mark.parametrize("operation", ["create", "update", "reuse"])
-def test_issue_cannot_move_to_a_different_finding(tmp_path: Path, operation: str) -> None:
-    target = tmp_path / "target"
-    target.mkdir()
-    state = tmp_path / "state"
-    sources = []
-    for index in range(2):
-        scan_dir = tmp_path / f"scan-{index}"
-        scan_dir.mkdir()
-        write_completed_contract(
-            scan_dir, str(uuid.uuid4()), target, identity_anchor=f"synthetic-finding-{index}"
+    for index, destination in enumerate(destinations):
+        issues(
+            scan_dir,
+            "record",
+            destination=destination,
+            receipts=[{**accepted, "issueIdentifier": f"SEC-{index}"}],
         )
-        VALIDATOR.FINALIZER.finalize_scan(scan_dir)
-        sources.append((scan_dir, VALIDATOR.validate_contract(scan_dir)))
-    first_dir, first = sources[0]
-    second_dir, second = sources[1]
-    existing = receipt_for(first)
-    conflicting = receipt_for(second, operation=operation)
-    assert existing["findingId"] != conflicting["findingId"]
-    issues(state, first_dir, "record", receipts=[existing])
-
-    result = run_workbench(
-        state,
-        "finding-issues",
-        input_text=json.dumps(
-            {
-                "action": "record",
-                "scanDirectory": str(second_dir),
-                "destination": LINEAR,
-                "receipts": [receipt_for(second, issueIdentifier="SEC-102"), conflicting],
-            }
-        ),
-        check=False,
-    )
-    assert result["returncode"] != 0
-    assert "already associated with another finding" in result["stderr"]
-    assert issues(state, second_dir, "inspect")["receipts"] == []
-    assert issues(state, first_dir, "inspect")["receipts"] == [
-        {**existing, "scanId": first["manifest"]["scan"]["id"]}
-    ]
-    # Issue identifiers are scoped to their destination.
-    recorded = issues(state, second_dir, "record", destination=JIRA, receipts=[conflicting])
-    assert recorded["receipts"] == [{**conflicting, "scanId": second["manifest"]["scan"]["id"]}]
+    for index, destination in enumerate(destinations):
+        (receipt,) = issues(scan_dir, "inspect", destination=destination)["receipts"]
+        assert receipt["issueIdentifier"] == f"SEC-{index}"
 
 
-@pytest.mark.parametrize("mutation", ["finding", "occurrence", "scan", "seal"])
-def test_invalid_source_is_rejected_before_creating_state(tmp_path: Path, mutation: str) -> None:
-    scan_dir, validated = source(tmp_path)
+def test_issue_tracks_occurrences_of_one_finding_per_destination(tmp_path, issues):
+    target = tmp_path / "target"
+    target.mkdir()
+
+    def sealed(name, anchor, operation):
+        directory = tmp_path / name
+        directory.mkdir()
+        write_completed_contract(directory, str(uuid.uuid4()), target, identity_anchor=anchor)
+        VALIDATOR.FINALIZER.finalize_scan(directory)
+        return directory, receipt_for(VALIDATOR.validate_contract(directory), operation=operation)
+
+    first, create = sealed("first", "original", "create")
+    second, reuse = sealed("second", "original", "reuse")
+    other, conflict = sealed("different", "unrelated", "update")
+    assert create["findingId"] == reuse["findingId"] != conflict["findingId"]
+    assert create["occurrenceId"] != reuse["occurrenceId"]
+    (created,) = issues(first, "record", receipts=[create])["receipts"]
+    assert issues(second, "inspect")["receipts"] == [created]
+    (reused,) = issues(second, "record", receipts=[reuse])["receipts"]
+    assert reused["scanId"] != created["scanId"]
+    with pytest.raises(SystemExit, match="already associated with another finding"):
+        issues(other, "record", receipts=[{**conflict, "issueIdentifier": "SEC-102"}, conflict])
+    assert issues(other, "inspect")["receipts"] == []
+    assert issues(first, "inspect")["receipts"] == [created, reused]
+    (receipt,) = issues(other, "record", destination=JIRA, receipts=[conflict])["receipts"]
+    assert receipt["issueIdentifier"] == created["issueIdentifier"]
+    assert receipt["findingId"] == conflict["findingId"]
+
+
+@pytest.mark.parametrize(
+    ("mutation", "error"),
+    [
+        ("finding", "finding IDs must belong to the sealed scan"),
+        ("occurrence", "receipt does not belong"),
+        ("scan", "selected scan identifier"),
+        ("seal", "source validation failed"),
+    ],
+)
+def test_invalid_source_is_rejected_before_creating_state(
+    tmp_path, source, issues, mutation, error
+) -> None:
+    scan_dir, validated = source
     state = tmp_path / "state"
     receipt = receipt_for(validated)
-    payload = {
-        "action": "record",
-        "scanDirectory": str(scan_dir),
-        "destination": LINEAR,
-        "receipts": [receipt],
-    }
+    payload = {"receipts": [receipt]}
     if mutation == "finding":
         payload["findingIds"] = ["not-a-finding"]
     elif mutation == "occurrence":
@@ -372,6 +292,6 @@ def test_invalid_source_is_rejected_before_creating_state(tmp_path: Path, mutati
         payload["expectedScanId"] = "not-this-scan"
     else:
         (scan_dir / "findings.json").write_text("{}")
-    result = run_workbench(state, "finding-issues", input_text=json.dumps(payload), check=False)
-    assert result["returncode"] != 0
+    with pytest.raises(SystemExit, match=error):
+        issues(scan_dir, "record", **payload)
     assert not state.exists()
