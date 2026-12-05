@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { writeJson } from "./support/json.ts";
 import {
   coordinatorFixture,
-  startCoordinator,
+  runCoordinator,
   standardScanDraft,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
@@ -14,11 +14,11 @@ import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 test("Standard scan retries preserve the full validation error", async () => {
   try {
     const { fixture, store } = await coordinatorFixture();
-    const id = "source location ".repeat(300).trimEnd();
+    const id = '"source location" '.repeat(300).trimEnd();
     const message = `Standard scan worker repeats resolved deferred id: ${id}`;
     let basePrompt: string | undefined;
     const requests: CodexWorkerRequest[] = [];
-    const coordinator = startCoordinator(
+    const outcome = await runCoordinator(
       fixture,
       store,
       {
@@ -43,7 +43,6 @@ test("Standard scan retries preserve the full validation error", async () => {
       },
       { retryDelaysMs: [0] },
     );
-    const outcome = await coordinator.wait(undefined);
     assert.equal(outcome.status, "succeeded", outcome.error);
     assert.equal(requests.length, 2);
     const retry = await readFile(requests[1].promptPath, "utf8");
@@ -53,7 +52,6 @@ test("Standard scan retries preserve the full validation error", async () => {
         .find((line) => line.startsWith('{"validation_error":'))!,
     );
     assert.equal(data.validation_error.message, message);
-    assert.ok(retry.includes(message));
     assert.equal(
       store.workerUpdates.find((update) => update.error)?.error,
       message,
