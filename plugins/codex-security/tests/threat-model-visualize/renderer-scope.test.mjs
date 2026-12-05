@@ -1,11 +1,11 @@
 // Exercise actual renderer state/hash/export wiring without a browser layout engine.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import vm from 'node:vm';
-import {buildExplorer} from './build-explorer.mjs';
+import {buildExplorer, readExplorerScripts} from './build-explorer.mjs';
 
 function example() {
   const nodes = ['a','b','c'].map((id,i) => ({id, title:id, x:i*200, y:20, w:100, h:60}));
@@ -42,11 +42,7 @@ function example() {
 function embeddedScripts() {
   const work = mkdtempSync(join(tmpdir(), 'explorer-vm-'));
   try {
-    const html = readFileSync(buildExplorer(work, example()), 'utf8');
-    return [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)].map(([, attrs, code]) => ({
-      id: attrs.match(/\bid=["'](model-data|assessment-data)["']/i)?.[1],
-      code,
-    }));
+    return readExplorerScripts(buildExplorer(work, example()));
   } finally {
     rmSync(work, {recursive:true, force:true});
   }
@@ -72,14 +68,12 @@ function renderer() {
   });
   return elements.get(id);
  }
- for (const {id, code} of scripts) {
-  if (id) element(id).textContent=code;
+ for (const [id, text] of Object.entries(scripts.data)) {
+  element(id).textContent=text;
  }
  const location={hash:'#scenario=routed&route=r&source=one&control=scoped'};
  const context=vm.createContext({document:{getElementById:element,querySelector:element,addEventListener(type,handler){handlers[type]=handler;},activeElement:null},window:{addEventListener(){}},location,history:{replaceState(_a,_b,h){location.hash=h;}},URLSearchParams,XMLSerializer:class {serializeToString(e){exported=e;return e.innerHTML;}}});
- for (const {id, code} of scripts) {
-  if (!id) vm.runInContext(code,context);
- }
+ for (const code of scripts.code) vm.runInContext(code,context);
  const api = vm.runInContext(
   '({model:M, scenario:M.scenarios[0], state, render, svg:exportMapSvg, readHash, measureSvgText, transform, effectCard})',
   context,

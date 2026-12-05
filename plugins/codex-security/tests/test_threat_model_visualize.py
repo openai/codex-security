@@ -5,10 +5,10 @@ import importlib.util
 import json
 import subprocess
 import sys
-from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
+from explorer_scripts import ExplorerScripts
 
 SCRIPT = Path(__file__).parents[1] / "skills/threat-model-visualize/scripts/build_explorer.py"
 spec = importlib.util.spec_from_file_location("builder", SCRIPT)
@@ -474,30 +474,6 @@ def build(model, source, output, error=None):
         assert result.returncode == 0, result.stderr
 
 
-class EmbeddedData(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.record = None
-        self.values = {}
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == "script":
-            assert "src" not in attrs
-            if attrs.get("type") == "application/json":
-                self.record = attrs["id"]
-                assert self.record not in self.values
-                self.values[self.record] = ""
-
-    def handle_data(self, data):
-        if self.record is not None:
-            self.values[self.record] += data
-
-    def handle_endtag(self, tag):
-        if tag == "script":
-            self.record = None
-
-
 def test_standalone_html_preserves_literal_inputs_and_embeds_styles(model, tmp_path):
     tokens = "__MODEL_JSON__ __ASSESSMENT_JSON__ __EXPLORER_JS__ __EXPLORER_CSS__"
     assessment = f"\ufeffContext: café\r\n{tokens}\r</script><script>unsafe()</script> & 日本語\n"
@@ -509,11 +485,9 @@ def test_standalone_html_preserves_literal_inputs_and_embeds_styles(model, tmp_p
     output = tmp_path / "explorer.html"
     build(*inputs(tmp_path, model, assessment.encode()), output)
     html = output.read_text(encoding="utf-8")
-    parser = EmbeddedData()
-    parser.feed(html)
-    parser.close()
-    assert json.loads(parser.values["model-data"]) == model
-    assert json.loads(parser.values["assessment-data"]) == assessment
+    scripts = ExplorerScripts(html)
+    assert json.loads(scripts.data["model-data"]) == model
+    assert json.loads(scripts.data["assessment-data"]) == assessment
     assert "<script>unsafe()" not in html
     css = SCRIPT.parents[1] / "assets" / "explorer.css"
     assert css.read_text(encoding="utf-8").strip() in html
