@@ -589,6 +589,8 @@ from pathlib import Path
 subprocess.Popen([sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.read()"])
 Path("cx_result.json").write_text("partial")
 """
+    if when == "during launch":
+        vendor += "print('ready', flush=True)\n"
     if when == "while waiting":
         vendor += f"os.kill(os.getppid(), signal.{name})\n"
     if when != "after vendor exit":
@@ -598,6 +600,10 @@ Path("cx_result.json").write_text("partial")
         nonlocal child
         kwargs.update(stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         child = popen([sys.executable, "-I", "-S", "-c", vendor], **kwargs)
+        if when == "during launch":
+            # Cancel with a live helper before the collector gets the vendor handle.
+            assert select.select([child.stdout], [], [], 10)[0]
+            assert child.stdout.readline() == b"ready\n"
         if when == "after vendor exit":
             assert child.wait(timeout=10) == 0
         if when != "while waiting":
