@@ -56,8 +56,9 @@ import {
 } from "./provider-profile.js";
 import {
   compactFinding,
-  findingCatalogue,
-  groupFindings,
+  catalogueCard,
+  findingIdentity,
+  findingHistory,
   findingGroupRoots,
   type ComparisonFinding as Finding,
 } from "./finding-catalogue.js";
@@ -118,6 +119,7 @@ export type ScanMatchingPlan = JsonObject & {
 export function resolveMatchingBatch(
   batch: ScanMatchingBatch,
   findingsByScanId: ScanMatchingPlan["findingsByScanId"],
+  include?: (scan: { scanId: string; findings: readonly Finding[] }) => boolean,
 ) {
   function findings(
     scanId: string,
@@ -131,21 +133,21 @@ export function resolveMatchingBatch(
       );
     return rows;
   }
-  return {
-    ...batch,
-    afterFindings: findings(batch.afterScanId, batch.afterFindings),
-    beforeScans: batch.beforeScans.map((scan) => ({
-      ...scan,
-      findings: findings(scan.scanId, scan.findings),
-    })),
+  const { afterScanId, knownFindingGroups } = batch;
+  const after = findings(afterScanId, batch.afterFindings);
+  const candidates = batch.beforeScans.map((scan) => ({
+    ...scan,
+    findings: findings(scan.scanId, scan.findings),
+  }));
+  const beforeScans = include ? candidates.filter(include) : candidates;
+  const ids = beforeScans.flatMap((scan) => scan.crossModeOccurrenceIds ?? []);
+  const input: ScanComparisonInput & SavedComparisonContext = {
+    before: beforeScans.flatMap(({ findings }) => findings),
+    after,
+    ...(ids.length ? { crossModeOccurrenceIds: ids } : {}),
+    ...(knownFindingGroups === undefined ? {} : { knownFindingGroups }),
   };
-}
-
-export function selectedComparisonContext(
-  scans: ScanMatchingBatch["beforeScans"],
-): SavedComparisonContext {
-  const ids = scans.flatMap((scan) => scan.crossModeOccurrenceIds ?? []);
-  return ids.length ? { crossModeOccurrenceIds: ids } : {};
+  return { beforeScans, afterScanId, input };
 }
 
 export interface ScanComparisonProgress {
@@ -164,25 +166,6 @@ export interface ScanComparisonResult extends Omit<
   "related"
 > {
   related?: ScanComparisonPair[];
-}
-
-export function unionFindingGroups(
-  groups: readonly (readonly string[])[],
-): string[][] {
-  const { parents, root: representative } = findingGroupRoots();
-
-  for (const group of groups) {
-    const [first, ...rest] = group.filter(
-      (identity) => identity.trim().length > 0,
-    );
-    if (first === undefined) continue;
-    const firstRoot = representative(first);
-    for (const identity of rest) {
-      parents.set(representative(identity), firstRoot);
-    }
-  }
-
-  return [...Map.groupBy(parents.keys(), representative).values()];
 }
 
 /** @internal */
@@ -291,12 +274,15 @@ interface CataloguePage {
   after: Finding[];
 }
 
+const OCCURRENCE_ID_FIELDS = [
+  "beforeOccurrenceIds",
+  "afterOccurrenceIds",
+] as const;
+type EvidenceIds = Pick<EvidenceRequest, (typeof OCCURRENCE_ID_FIELDS)[number]>;
+
 interface EvidenceCursor {
-  beforeOccurrenceIds: string[];
-  afterOccurrenceIds: string[];
+  next: EvidenceRequest | null;
   text: string;
-  utf16Offset: number;
-  nextOffset: number | null;
 }
 
 export async function matchScanFindings(
@@ -316,29 +302,29 @@ export async function matchScanFindingsInternal(
   },
 ): Promise<ScanComparisonResult> {
   options.signal?.throwIfAborted();
-  validateComparisonInput(input);
-  if (input.before.length === 0 || input.after.length === 0) {
+  const index = indexComparisonInput(input);
+  if (index === undefined) {
     return { matches: [], uncertain: [] };
   }
-  const known = reconcileComparison(
-    input,
-    { matches: [], uncertain: [] },
-    options.allowHistoricalUncertainty ?? false,
-  );
+  const reconcile = (response: ScanComparisonResult) =>
+    reconcileComparison(
+      index,
+      response,
+      options.allowHistoricalUncertainty ?? false,
+    );
+  const known = reconcile({ matches: [], uncertain: [] });
   if (known.complete) return known.comparison;
-  const catalogue = findingCatalogue(input.before, input.knownFindingGroups);
-  const after = new Map(
-    input.after.map((finding) => [finding.occurrenceId, finding]),
-  );
+  const { catalogue, after } = index;
   const initialCatalogue = {
-    before: [...catalogue.values()].map(({ card }) => card),
+    before: [...catalogue.values()].map(catalogueCard),
     after: input.after.map(compactFinding),
   };
   const crossModeSites =
     !runtimeOptions.singleTurn && Boolean(input.crossModeOccurrenceIds?.length);
   if (crossModeSites) {
     const candidates = new Set(input.crossModeOccurrenceIds);
-    for (const { card, occurrences } of catalogue.values()) {
+    for (const card of initialCatalogue.before) {
+      const occurrences = catalogue.get(card.occurrenceId)!;
       if (occurrences.some((finding) => candidates.has(finding.occurrenceId)))
         card["crossModeSite"] = true;
     }
@@ -346,28 +332,20 @@ export async function matchScanFindingsInternal(
       if (candidates.has(card.occurrenceId)) card["crossModeSite"] = true;
     }
   }
-  // Cost-limited scans retain the existing one-call post-scan allowance.
+  let omittedEvidence = emptyEvidenceIds();
+  let pages = [initialCatalogue];
   if (
-    runtimeOptions.singleTurn &&
-    characterCount(comparisonPrompt(initialCatalogue, 0, 1)) >
-      MAX_CODEX_INPUT_CHARACTERS
+    characterCount(comparisonPrompt(initialCatalogue, 0, 1, crossModeSites)) >
+    MAX_CODEX_INPUT_CHARACTERS
   ) {
-    throw new CodexSecurityError(AUTOMATIC_MATCHING_LIMIT_MESSAGE);
-  }
-  const pages = runtimeOptions.singleTurn
-    ? [initialCatalogue]
-    : cataloguePages(initialCatalogue, crossModeSites);
-  const omittedEvidence = {
-    before: new Set<string>(),
-    after: new Set<string>(),
-  };
-  for (const page of pages) {
-    for (const side of ["before", "after"] as const) {
-      for (const card of page[side]) {
-        if (card["detailsOmitted"] === true)
-          omittedEvidence[side].add(card.occurrenceId);
-      }
+    // Cost-limited scans retain the existing one-call post-scan allowance.
+    if (runtimeOptions.singleTurn) {
+      throw new CodexSecurityError(AUTOMATIC_MATCHING_LIMIT_MESSAGE);
     }
+    ({ pages, omittedEvidence } = paginateCatalogue(
+      initialCatalogue,
+      crossModeSites,
+    ));
   }
   const { thread, cleanup } = await startReadOnlyCodexThread(options, {
     ...runtimeOptions,
@@ -376,11 +354,8 @@ export async function matchScanFindingsInternal(
   });
   const remainingPages = new Set(pages.keys());
   remainingPages.delete(0);
-  const evidenceCursors = new Map<string, EvidenceCursor>();
-  const requestedEvidence = {
-    before: new Map<string, EvidenceCursor>(),
-    after: new Map<string, EvidenceCursor>(),
-  };
+  const cursorBySelection = new Map<string, EvidenceCursor>();
+  const cursorByOccurrence = new Map<string, EvidenceCursor>();
   const progress = (phase: ScanComparisonProgress["phase"], page?: number) => {
     notify(() =>
       options.onProgress?.({
@@ -428,7 +403,7 @@ export async function matchScanFindingsInternal(
           request = { kind: "catalogue", page: unseenPage };
         } else {
           validateComparison(
-            initialCatalogue,
+            { before: catalogue, after },
             result,
             options.allowHistoricalUncertainty ?? false,
           );
@@ -436,7 +411,7 @@ export async function matchScanFindingsInternal(
           request = requiredEvidenceRequest(
             result.matches,
             omittedEvidence,
-            requestedEvidence,
+            cursorByOccurrence,
           );
         }
       } else if (
@@ -472,113 +447,65 @@ export async function matchScanFindingsInternal(
           );
           progress("catalogue", request.page + 1);
         } else {
-          request.beforeOccurrenceIds = [
-            ...new Set(request.beforeOccurrenceIds),
-          ].sort();
-          request.afterOccurrenceIds = [
-            ...new Set(request.afterOccurrenceIds),
-          ].sort();
+          const ids = {
+            beforeOccurrenceIds: [
+              ...new Set(request.beforeOccurrenceIds),
+            ].sort(),
+            afterOccurrenceIds: [...new Set(request.afterOccurrenceIds)].sort(),
+          };
           if (
-            (request.beforeOccurrenceIds.length === 0 &&
-              request.afterOccurrenceIds.length === 0) ||
-            request.beforeOccurrenceIds.some((id) => !catalogue.has(id)) ||
-            request.afterOccurrenceIds.some((id) => !after.has(id))
+            !hasEvidenceIds(ids) ||
+            ids.beforeOccurrenceIds.some((id) => !catalogue.has(id)) ||
+            ids.afterOccurrenceIds.some((id) => !after.has(id))
           ) {
             throw new CodexSecurityError(
               "Scan comparison requested evidence outside its findings.",
             );
           }
-          const requestKey = JSON.stringify([
-            request.beforeOccurrenceIds,
-            request.afterOccurrenceIds,
-          ]);
-          const previous = evidenceCursors.get(requestKey);
-          const expectedOffset =
-            previous === undefined ? 0 : previous.nextOffset;
+          const key = JSON.stringify(ids);
+          let cursor = cursorBySelection.get(key);
+          const expectedOffset = cursor === undefined ? 0 : cursor.next?.offset;
           if (request.offset !== expectedOffset) {
             throw new CodexSecurityError(
               "Scan comparison requested an invalid evidence offset; start at 0 and follow nextOffset.",
             );
           }
-          let cursor = previous;
           if (cursor === undefined) {
-            const beforeOccurrenceIds = request.beforeOccurrenceIds.filter(
-              (id) => !requestedEvidence.before.has(id),
-            );
-            const afterOccurrenceIds = request.afterOccurrenceIds.filter(
-              (id) => !requestedEvidence.after.has(id),
-            );
-            if (
-              beforeOccurrenceIds.length === 0 &&
-              afterOccurrenceIds.length === 0
-            ) {
+            const unseen = (id: string) => !cursorByOccurrence.has(id);
+            const fresh = {
+              beforeOccurrenceIds: ids.beforeOccurrenceIds.filter(unseen),
+              afterOccurrenceIds: ids.afterOccurrenceIds.filter(unseen),
+            };
+            if (!hasEvidenceIds(fresh)) {
               throw new CodexSecurityError(
                 "Scan comparison repeated evidence without making progress. Continue an unfinished selection with its returned IDs and nextOffset.",
               );
             }
             cursor = {
-              beforeOccurrenceIds,
-              afterOccurrenceIds,
+              next: { kind: "evidence", ...fresh, offset: 0 },
               text: JSON.stringify({
-                before: beforeOccurrenceIds.flatMap(
-                  (id) => catalogue.get(id)!.occurrences,
+                before: fresh.beforeOccurrenceIds.flatMap((id) =>
+                  catalogue.get(id)!,
                 ),
-                after: afterOccurrenceIds.map((id) => after.get(id)!),
+                after: fresh.afterOccurrenceIds.map((id) => after.get(id)!),
               }),
-              utf16Offset: 0,
-              nextOffset: 0,
             };
+            // Either the original selection or the returned fresh IDs can resume it.
+            cursorBySelection.set(key, cursor);
+            cursorBySelection.set(JSON.stringify(fresh), cursor);
+            for (const field of OCCURRENCE_ID_FIELDS) {
+              for (const id of fresh[field]) cursorByOccurrence.set(id, cursor);
+            }
           }
-          const page = evidencePage(cursor, request.offset);
-          cursor.nextOffset = page.nextOffset;
-          cursor.utf16Offset = page.nextUtf16Offset;
-          // Keep completed cursors to reject repeats, but release their evidence.
-          if (page.nextOffset === null) cursor.text = "";
-          // Either the original selection or the returned fresh IDs can resume it.
-          evidenceCursors.set(requestKey, cursor);
-          evidenceCursors.set(
-            JSON.stringify([
-              cursor.beforeOccurrenceIds,
-              cursor.afterOccurrenceIds,
-            ]),
-            cursor,
-          );
-          for (const id of cursor.beforeOccurrenceIds)
-            requestedEvidence.before.set(id, cursor);
-          for (const id of cursor.afterOccurrenceIds)
-            requestedEvidence.after.set(id, cursor);
-          prompt = page.prompt;
+          prompt = evidencePage(cursor);
           progress("evidence");
         }
         continue;
       }
 
-      const expandBefore = (id: string) =>
-        catalogue.get(id)!.occurrences.map(({ occurrenceId }) => occurrenceId);
-      const expandPairs = (pairs: ScanComparisonResult["uncertain"]) =>
-        pairs.flatMap((pair) =>
-          expandBefore(pair.beforeOccurrenceId).map((beforeOccurrenceId) => ({
-            ...pair,
-            beforeOccurrenceId,
-          })),
-        );
-      const expanded = reconcileComparison(
-        input,
-        {
-          matches: result.matches.map((match) => ({
-            ...match,
-            beforeOccurrenceIds:
-              match.beforeOccurrenceIds.flatMap(expandBefore),
-          })),
-          uncertain: expandPairs(result.uncertain),
-          ...(result.related === undefined
-            ? {}
-            : { related: expandPairs(result.related) }),
-        },
-        options.allowHistoricalUncertainty ?? false,
-      );
+      const { comparison } = reconcile(result);
       progress("complete");
-      return expanded.comparison;
+      return comparison;
     }
   } finally {
     await cleanup?.();
@@ -899,11 +826,12 @@ export async function matchCompletedScan(
     ({ afterScanId }) => afterScanId === options.scanId,
   );
   if (selected === undefined) return;
-  const batch = resolveMatchingBatch(selected, plan.findingsByScanId);
 
   // A saved comparison covers the whole pair. Let the catalogue group repeated
   // occurrences instead of dropping findings from the selected scans.
-  const beforeScans = batch.beforeScans.filter(
+  const batch = resolveMatchingBatch(
+    selected,
+    plan.findingsByScanId,
     ({ scanId, findings }) =>
       previousScans.has(scanId) ||
       findings.some(
@@ -912,17 +840,10 @@ export async function matchCompletedScan(
           falsePositiveScans.get(finding["findingId"]) === scanId,
       ),
   );
-  if (beforeScans.length === 0) return;
+  if (batch.beforeScans.length === 0) return;
 
-  const input: ScanComparisonInput = {
-    before: beforeScans.flatMap(({ findings }) => findings),
-    after: batch.afterFindings,
-    ...selectedComparisonContext(beforeScans),
-    ...(batch.knownFindingGroups === undefined
-      ? {}
-      : { knownFindingGroups: batch.knownFindingGroups }),
-  };
-  const comparison = await (options.matchFindings ?? matchScanFindings)(input, {
+  const { input } = batch;
+  const matching = await (options.matchFindings ?? matchScanFindings)(input, {
     allowHistoricalUncertainty: true,
     config: options.config,
     cyberAccessProgram: options.cyberAccessProgram,
@@ -933,72 +854,51 @@ export async function matchCompletedScan(
     workingDirectory: options.repository,
   });
 
-  const comparisons = beforeScans.map(({ scanId, findings }) => ({
-    scanId,
-    projected: comparisonForScan(comparison, findings),
-  }));
-  for (const { scanId, projected } of comparisons) {
-    options.signal?.throwIfAborted();
-    await options.workbench(
-      workbenchArgs("save-scan-comparison", {
-        beforeScanId: scanId,
-        afterScanId: options.scanId,
-        matchesJsonStdin: true,
-      }),
-      JSON.stringify(projected),
-    );
-  }
+  await saveMatchingBatch(batch, matching, options);
 }
 
+// The response refers only to validated catalogue representatives and current occurrences.
 function reconcileComparison(
-  input: ScanComparisonInput,
+  input: NonNullable<ReturnType<typeof indexComparisonInput>>,
   response: ScanComparisonResult,
   allowHistoricalUncertainty: boolean,
 ): {
   comparison: ScanComparisonResult;
   complete: boolean;
 } {
-  validateComparison(input, response, allowHistoricalUncertainty);
-  const beforeIds = new Set(
-    input.before.map(({ occurrenceId }) => occurrenceId),
-  );
-  const afterIds = new Set(input.after.map(({ occurrenceId }) => occurrenceId));
-  const groups = groupFindings(
-    [...input.before, ...input.after],
-    input.knownFindingGroups,
-    response.matches.map(({ beforeOccurrenceIds, afterOccurrenceIds }) => [
-      ...beforeOccurrenceIds,
-      ...afterOccurrenceIds,
-    ]),
-  );
-  const groupByOccurrence = new Map(
-    groups.flatMap((group, index) =>
-      group.map(({ occurrenceId }) => [occurrenceId, index] as const),
+  const roots = findingGroupRoots(
+    response.matches.map((match) =>
+      [...match.beforeOccurrenceIds, ...match.afterOccurrenceIds].map(
+        input.issueKey,
+      ),
     ),
   );
-  const semanticGroups = Map.groupBy(response.matches, (match) =>
-    groupByOccurrence.get(match.beforeOccurrenceIds[0]!)!,
+  const key = (id: string) => {
+    const stable = input.issueKey(id);
+    return roots.get(stable) ?? stable;
+  };
+  const expandBefore = (id: string) =>
+    input.catalogue.get(id)!.map((finding) => finding.occurrenceId);
+  // Model-selected occurrences lead each side, followed by implicit links in input order.
+  function groupSide(side: "before" | "after") {
+    const preferred = response.matches.flatMap((match) =>
+      side === "before"
+        ? match.beforeOccurrenceIds.flatMap(expandBefore)
+        : match.afterOccurrenceIds,
+    );
+    return Map.groupBy(new Set([...preferred, ...input[side].keys()]), key);
+  }
+  const before = groupSide("before");
+  const after = groupSide("after");
+  const matchesByGroup = Map.groupBy(response.matches, (match) =>
+    key(match.beforeOccurrenceIds[0]!),
   );
-  const orderedGroups = new Set([...semanticGroups.keys(), ...groups.keys()]);
-  const matches = [...orderedGroups].flatMap((index) => {
-    const semanticMatches = semanticGroups.get(index) ?? [];
-    const ids = groups[index]!.map(({ occurrenceId }) => occurrenceId);
-    const beforeOccurrenceIds = [
-      ...new Set([
-        ...semanticMatches.flatMap((match) => match.beforeOccurrenceIds),
-        ...ids.filter((id) => beforeIds.has(id)),
-      ]),
+  const matches = [...before].flatMap(([id, beforeOccurrenceIds]) => {
+    const afterOccurrenceIds = after.get(id);
+    if (!afterOccurrenceIds) return [];
+    const reasons = [
+      ...new Set(matchesByGroup.get(id)?.map((match) => match.reason)),
     ];
-    const afterOccurrenceIds = [
-      ...new Set([
-        ...semanticMatches.flatMap((match) => match.afterOccurrenceIds),
-        ...ids.filter((id) => afterIds.has(id)),
-      ]),
-    ];
-    if (beforeOccurrenceIds.length === 0 || afterOccurrenceIds.length === 0) {
-      return [];
-    }
-    const reasons = [...new Set(semanticMatches.map(({ reason }) => reason))];
     return [
       {
         beforeOccurrenceIds,
@@ -1011,86 +911,119 @@ function reconcileComparison(
       },
     ];
   });
-  const isSeparateGroup = ({
-    beforeOccurrenceId,
-    afterOccurrenceId,
-  }: ScanComparisonPair) =>
-    groupByOccurrence.get(beforeOccurrenceId) !==
-    groupByOccurrence.get(afterOccurrenceId);
+  const expandPairs = (pairs: ScanComparisonPair[]) =>
+    pairs.flatMap((pair) => {
+      if (key(pair.beforeOccurrenceId) === key(pair.afterOccurrenceId))
+        return [];
+      return expandBefore(pair.beforeOccurrenceId).map(
+        (beforeOccurrenceId) => ({ ...pair, beforeOccurrenceId }),
+      );
+    });
   const comparison = {
     matches,
-    uncertain: response.uncertain.filter(isSeparateGroup),
+    uncertain: expandPairs(response.uncertain),
     ...(response.related === undefined
       ? {}
-      : {
-          related: response.related.filter(isSeparateGroup),
-        }),
+      : { related: expandPairs(response.related) }),
   };
   validateComparison(input, comparison, allowHistoricalUncertainty);
-  return { comparison, complete: matches.length === groups.length };
-}
-
-export function comparisonForScan(
-  comparison: ScanComparisonResult,
-  before: readonly Finding[],
-): ScanComparisonResult {
-  const beforeIds = new Set(before.map(({ occurrenceId }) => occurrenceId));
-  const matches = comparison.matches.flatMap((match) => {
-    const beforeOccurrenceIds = match.beforeOccurrenceIds.filter((id) =>
-      beforeIds.has(id),
-    );
-    return beforeOccurrenceIds.length === 0
-      ? []
-      : [{ ...match, beforeOccurrenceIds }];
-  });
-  const uncertain = comparison.uncertain.filter(({ beforeOccurrenceId }) =>
-    beforeIds.has(beforeOccurrenceId),
-  );
-  const matchedAfter = new Set(
-    matches.flatMap(({ afterOccurrenceIds }) => afterOccurrenceIds),
-  );
-  if (
-    uncertain.some(({ afterOccurrenceId }) =>
-      matchedAfter.has(afterOccurrenceId),
-    )
-  ) {
-    throw new CodexSecurityError(
-      "Scan matching returned conflicting confirmed and uncertain findings.",
-    );
-  }
   return {
-    matches,
-    uncertain,
-    ...(comparison.related === undefined
-      ? {}
-      : {
-          related: comparison.related.filter(({ beforeOccurrenceId }) =>
-            beforeIds.has(beforeOccurrenceId),
-          ),
-        }),
+    comparison,
+    complete: matches.length === before.size && matches.length === after.size,
   };
 }
 
-export function comparisonFindingGroups(
+export function comparisonsForScans(
+  comparison: ScanComparisonResult,
+  beforeScans: readonly { findings: readonly Finding[] }[],
+): ScanComparisonResult[] {
+  // Occurrences are globally unique. Route each one to its original scan.
+  const destinations = new Map<string, ScanComparisonResult>();
+  const projections = beforeScans.map(({ findings }) => {
+    const projection: ScanComparisonResult = {
+      matches: [],
+      uncertain: [],
+      ...(comparison.related === undefined ? {} : { related: [] }),
+    };
+    findings.forEach(({ occurrenceId }) =>
+      destinations.set(occurrenceId, projection),
+    );
+    return projection;
+  });
+  const uncertainByAfter = Map.groupBy(
+    comparison.uncertain,
+    (pair) => pair.afterOccurrenceId,
+  );
+  for (const match of comparison.matches) {
+    const byScan = Map.groupBy(match.beforeOccurrenceIds, (id) =>
+      destinations.get(id),
+    );
+    byScan.delete(undefined);
+    for (const id of match.afterOccurrenceIds) {
+      const candidates = uncertainByAfter.get(id);
+      if (
+        candidates?.some((pair) =>
+          byScan.has(destinations.get(pair.beforeOccurrenceId)),
+        )
+      ) {
+        throw new CodexSecurityError(
+          "Scan matching returned conflicting confirmed and uncertain findings.",
+        );
+      }
+    }
+    for (const [projection, beforeOccurrenceIds] of byScan) {
+      projection?.matches.push({ ...match, beforeOccurrenceIds });
+    }
+  }
+  for (const kind of ["uncertain", "related"] as const) {
+    for (const pair of comparison[kind] ?? []) {
+      destinations.get(pair.beforeOccurrenceId)?.[kind]?.push(pair);
+    }
+  }
+  return projections;
+}
+
+export async function saveMatchingBatch(
+  { beforeScans, afterScanId }: ReturnType<typeof resolveMatchingBatch>,
+  comparison: ScanComparisonResult,
+  options: Pick<CompletedScanMatchingOptions, "workbench" | "signal">,
+) {
+  const projections = comparisonsForScans(comparison, beforeScans);
+  for (const [index, { scanId }] of beforeScans.entries()) {
+    options.signal?.throwIfAborted();
+    await options.workbench(
+      workbenchArgs("save-scan-comparison", {
+        beforeScanId: scanId,
+        afterScanId,
+        matchesJsonStdin: true,
+      }),
+      JSON.stringify(projections[index]!),
+    );
+  }
+  return projections;
+}
+
+export function recordFindingLinks(
   input: ScanComparisonInput,
   comparison: ScanComparisonResult,
-): string[][] {
-  const findingIds = new Map(
-    [...input.before, ...input.after].flatMap(findingIdEntry),
-  );
-  return comparison.matches.flatMap((match) => {
-    const ids = [
-      ...new Set(
-        [...match.beforeOccurrenceIds, ...match.afterOccurrenceIds].flatMap(
-          (id) => {
-            const findingId = findingIds.get(id);
-            return findingId === undefined ? [] : [findingId];
-          },
-        ),
-      ),
-    ];
-    return ids.length > 1 ? [ids] : [];
-  });
+  links: string[][],
+) {
+  const findingIds = new Map<string, string>();
+  for (const finding of [...input.before, ...input.after]) {
+    const id = findingIdentity(finding);
+    if (id !== undefined) findingIds.set(finding.occurrenceId, id);
+  }
+  for (const match of comparison.matches) {
+    const group = new Set<string>();
+    for (const occurrence of [
+      ...match.beforeOccurrenceIds,
+      ...match.afterOccurrenceIds,
+    ]) {
+      const id = findingIds.get(occurrence);
+      if (id !== undefined) group.add(id);
+    }
+    if (group.size > 1) links.push([...group]);
+  }
 }
 
 function comparisonPrompt(
@@ -1120,29 +1053,22 @@ function comparisonPrompt(
   ].join("\n");
 }
 
-function cataloguePages(
-  input: CataloguePage,
-  crossModeSites: boolean,
-): CataloguePage[] {
-  if (
-    characterCount(comparisonPrompt(input, 0, 1, crossModeSites)) <=
-    MAX_CODEX_INPUT_CHARACTERS
-  ) {
-    return [input];
-  }
+function paginateCatalogue(input: CataloguePage, crossModeSites: boolean) {
+  const omittedEvidence = emptyEvidenceIds();
   const maximumPages = input.before.length + input.after.length;
   const empty = (): CataloguePage => ({ before: [], after: [] });
   const overhead = characterCount(
     comparisonPrompt(empty(), maximumPages, maximumPages, crossModeSites),
   );
-  const pages: CataloguePage[] = [];
   let page = empty();
+  const pages = [page];
   let size = overhead;
   for (const side of ["before", "after"] as const) {
     for (const original of input[side]) {
       let card = original;
       let length = characterCount(JSON.stringify(card));
       if (overhead + length > MAX_CODEX_INPUT_CHARACTERS) {
+        omittedEvidence[`${side}OccurrenceIds`].push(original.occurrenceId);
         card = {
           occurrenceId: original.occurrenceId,
           detailsOmitted: true,
@@ -1157,69 +1083,57 @@ function cataloguePages(
       }
       const separator = page[side].length > 0 ? 1 : 0;
       if (size + length + separator > MAX_CODEX_INPUT_CHARACTERS) {
-        pages.push(page);
         page = empty();
+        pages.push(page);
         size = overhead;
       }
       size += length + (page[side].length > 0 ? 1 : 0);
       page[side].push(card);
     }
   }
-  if (page.before.length > 0 || page.after.length > 0) pages.push(page);
-  return pages;
+  return { pages, omittedEvidence };
+}
+
+function emptyEvidenceIds(): EvidenceIds {
+  return { beforeOccurrenceIds: [], afterOccurrenceIds: [] };
+}
+
+function hasEvidenceIds(ids: EvidenceIds): boolean {
+  return OCCURRENCE_ID_FIELDS.some((field) => ids[field].length > 0);
 }
 
 function requiredEvidenceRequest(
   matches: ScanComparisonResult["matches"],
-  omitted: Record<"before" | "after", ReadonlySet<string>>,
-  requested: Record<"before" | "after", ReadonlyMap<string, EvidenceCursor>>,
+  omitted: EvidenceIds,
+  requested: ReadonlyMap<string, EvidenceCursor>,
 ): EvidenceRequest | undefined {
-  for (const side of ["before", "after"] as const) {
-    const required = new Set(omitted[side]);
-    for (const match of matches)
-      for (const id of match[`${side}OccurrenceIds`]) required.add(id);
-    for (const id of required) {
-      const cursor = requested[side].get(id);
-      if (cursor !== undefined && cursor.nextOffset !== null) {
-        return {
-          kind: "evidence",
-          beforeOccurrenceIds: cursor.beforeOccurrenceIds,
-          afterOccurrenceIds: cursor.afterOccurrenceIds,
-          offset: cursor.nextOffset,
-        };
+  const required = [omitted, ...matches];
+  for (const field of OCCURRENCE_ID_FIELDS) {
+    for (const selection of required) {
+      for (const id of selection[field]) {
+        const next = requested.get(id)?.next;
+        if (next) return next;
       }
     }
   }
-
+  if (!hasEvidenceIds(omitted)) return;
   const missing: EvidenceRequest = {
     kind: "evidence",
-    beforeOccurrenceIds: [],
-    afterOccurrenceIds: [],
+    ...emptyEvidenceIds(),
     offset: 0,
   };
+  const offset = Number.MAX_SAFE_INTEGER;
   let size = characterCount(
-    [
-      EVIDENCE_PROMPT_PREFIX,
-      JSON.stringify({
-        beforeOccurrenceIds: [],
-        afterOccurrenceIds: [],
-        offset: Number.MAX_SAFE_INTEGER,
-        nextOffset: Number.MAX_SAFE_INTEGER,
-        content: "x",
-      }),
-    ].join("\n"),
+    evidencePrompt({ ...missing, offset }, offset, "x"),
   );
-  for (const side of ["before", "after"] as const) {
-    for (const id of omitted[side]) {
-      if (requested[side].has(id)) continue;
-      const identities = missing[`${side}OccurrenceIds`];
+  for (const field of OCCURRENCE_ID_FIELDS) {
+    for (const id of omitted[field]) {
+      if (requested.has(id)) continue;
+      const identities = missing[field];
       const length = characterCount(JSON.stringify(id));
       const separator = identities.length === 0 ? 0 : 1;
       if (size + length + separator > MAX_CODEX_INPUT_CHARACTERS) {
-        if (
-          missing.beforeOccurrenceIds.length === 0 &&
-          missing.afterOccurrenceIds.length === 0
-        ) {
+        if (!hasEvidenceIds(missing)) {
           throw new CodexSecurityError(
             "The evidence request identifiers exceed Codex's message limit.",
           );
@@ -1230,61 +1144,68 @@ function requiredEvidenceRequest(
       size += length + separator;
     }
   }
-  return missing.beforeOccurrenceIds.length > 0 ||
-    missing.afterOccurrenceIds.length > 0
-    ? missing
-    : undefined;
+  return hasEvidenceIds(missing) ? missing : undefined;
 }
 
-function evidencePage(
-  {
-    beforeOccurrenceIds,
-    afterOccurrenceIds,
-    text,
-    utf16Offset,
-  }: EvidenceCursor,
-  offset: number,
-): { prompt: string; nextOffset: number | null; nextUtf16Offset: number } {
-  const render = (count: number) => {
-    let end = utf16Offset;
-    for (let index = 0; index < count && end < text.length; index += 1) {
-      end += text.codePointAt(end)! > 0xffff ? 2 : 1;
-    }
-    const nextOffset = end < text.length ? offset + count : null;
-    return {
+function evidencePrompt(
+  { beforeOccurrenceIds, afterOccurrenceIds, offset }: EvidenceRequest,
+  nextOffset: number | null,
+  content: string,
+) {
+  return [
+    EVIDENCE_PROMPT_PREFIX,
+    JSON.stringify({
+      beforeOccurrenceIds,
+      afterOccurrenceIds,
+      offset,
       nextOffset,
-      nextUtf16Offset: end,
-      prompt: [
-        EVIDENCE_PROMPT_PREFIX,
-        JSON.stringify({
-          beforeOccurrenceIds,
-          afterOccurrenceIds,
-          offset,
-          nextOffset,
-          content: text.slice(utf16Offset, end),
-        }),
-      ].join("\n"),
-    };
-  };
-  let low = 0;
-  let high = MAX_CODEX_INPUT_CHARACTERS;
-  const candidate = render(high);
-  if (characterCount(candidate.prompt) <= MAX_CODEX_INPUT_CHARACTERS)
-    return candidate;
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2);
-    if (characterCount(render(middle).prompt) <= MAX_CODEX_INPUT_CHARACTERS) {
-      low = middle;
-    } else {
-      high = middle - 1;
+      content,
+    }),
+  ].join("\n");
+}
+
+function evidencePage(cursor: EvidenceCursor): string {
+  const request = cursor.next!;
+  // Measure the fixed envelope without its nextOffset digit or any content.
+  const overhead = characterCount(evidencePrompt(request, 0, "")) - 1;
+  let room = MAX_CODEX_INPUT_CHARACTERS - overhead;
+  let end = 0;
+  let nextOffset: number | null = request.offset;
+  // Try the full page first because a terminal null can be shorter than a number.
+  let count = Math.min(cursor.text.length, room);
+  while (count > 0 && nextOffset !== null) {
+    let boundary = end;
+    let characters = 0;
+    while (characters < count && boundary < cursor.text.length) {
+      boundary += cursor.text.codePointAt(boundary)! > 0xffff ? 2 : 1;
+      characters++;
     }
+    const block = cursor.text.slice(end, boundary);
+    // JSON preserves surrogate pairs, so escaping adds the same number of
+    // code points and UTF-16 units. Exclude the surrounding quotes.
+    const escapeOverhead = JSON.stringify(block).length - block.length - 2;
+    const length = characters + escapeOverhead;
+    const next: number | null =
+      boundary === cursor.text.length ? null : nextOffset + characters;
+    if (length + String(next).length <= room) {
+      end = boundary;
+      room -= length;
+      nextOffset = next;
+    }
+    // After this trial fewer than count additional characters can fit.
+    // Rounding up keeps that bound true after accepting or rejecting the next block.
+    if (count === 1) break;
+    count = Math.ceil(count / 2);
   }
-  if (low === 0) {
+  if (end === 0) {
     throw new CodexSecurityError(
       "The evidence request identifiers exceed Codex's message limit.",
     );
   }
-  return render(low);
+  const content = cursor.text.slice(0, end);
+  cursor.text = cursor.text.slice(end);
+  cursor.next = nextOffset === null ? null : { ...request, offset: nextOffset };
+  return evidencePrompt(request, nextOffset, content);
 }
 
 export async function comparisonEnvironment(
@@ -1357,108 +1278,85 @@ export async function comparisonEnvironment(
   return environment;
 }
 
-function validateComparisonInput(input: ScanComparisonInput): void {
-  const occurrenceIds = new Set<string>();
-  for (const findings of [input.before, input.after]) {
+function indexComparisonInput(input: ScanComparisonInput) {
+  const before = new Map<string, Finding>();
+  const after = new Map<string, Finding>();
+  for (const [side, findings] of [
+    [before, input.before],
+    [after, input.after],
+  ] as const) {
     for (const finding of findings) {
+      const id = finding.occurrenceId;
       if (
-        typeof finding.occurrenceId !== "string" ||
-        finding.occurrenceId.trim().length === 0 ||
-        occurrenceIds.has(finding.occurrenceId)
+        typeof id !== "string" ||
+        id.trim().length === 0 ||
+        before.has(id) ||
+        after.has(id)
       ) {
         throw new CodexSecurityError(
           "Scan comparison occurrence IDs must be nonempty and globally unique.",
         );
       }
-      occurrenceIds.add(finding.occurrenceId);
+      side.set(id, finding);
     }
   }
+  if (before.size === 0 || after.size === 0) return undefined;
+  return {
+    before,
+    after,
+    ...findingHistory(input.before, input.after, input.knownFindingGroups),
+  };
 }
 
 function validateComparison(
-  input: ScanComparisonInput,
+  input: Record<"before" | "after", ReadonlyMap<string, unknown>>,
   response: ScanComparisonResult,
   allowHistoricalUncertainty: boolean,
 ): void {
-  const beforeIds = new Set(
-    input.before.map(({ occurrenceId }) => occurrenceId),
-  );
-  const afterIds = new Set(input.after.map(({ occurrenceId }) => occurrenceId));
-  const matchedBefore = new Map<string, number>();
-  const matchedAfter = new Map<string, number>();
-  const uncertainPairs = new Set<string>();
-
+  const matched = new Map<string, number>();
   for (const [group, match] of response.matches.entries()) {
-    for (const [side, values, expected, used] of [
-      ["before", match.beforeOccurrenceIds, beforeIds, matchedBefore],
-      ["after", match.afterOccurrenceIds, afterIds, matchedAfter],
-    ] as const) {
-      for (const occurrenceId of values) {
-        if (!expected.has(occurrenceId)) {
+    for (const side of ["before", "after"] as const) {
+      for (const id of match[`${side}OccurrenceIds`]) {
+        if (!input[side].has(id)) {
           throw new CodexSecurityError(
             `Scan comparison referenced an unknown ${side} occurrence.`,
           );
         }
-        if (used.has(occurrenceId)) {
+        if (matched.has(id)) {
           throw new CodexSecurityError(
             `Scan comparison matched a ${side} occurrence more than once.`,
           );
         }
-        used.set(occurrenceId, group);
+        matched.set(id, group);
       }
     }
   }
 
-  for (const candidate of response.uncertain) {
-    if (
-      !beforeIds.has(candidate.beforeOccurrenceId) ||
-      matchedBefore.has(candidate.beforeOccurrenceId) ||
-      !afterIds.has(candidate.afterOccurrenceId) ||
-      (!allowHistoricalUncertainty &&
-        matchedAfter.has(candidate.afterOccurrenceId))
-    ) {
-      throw new CodexSecurityError(
-        "Scan comparison returned an invalid uncertain pair.",
-      );
+  const pairs = new Set<string>();
+  for (const kind of ["uncertain", "related"] as const) {
+    for (const candidate of response[kind] ?? []) {
+      const { beforeOccurrenceId, afterOccurrenceId } = candidate;
+      const pair = JSON.stringify([beforeOccurrenceId, afterOccurrenceId]);
+      const beforeGroup = matched.get(beforeOccurrenceId);
+      const afterGroup = matched.get(afterOccurrenceId);
+      const conflicts =
+        kind === "uncertain"
+          ? beforeGroup !== undefined ||
+            (!allowHistoricalUncertainty && afterGroup !== undefined)
+          : beforeGroup !== undefined && beforeGroup === afterGroup;
+      if (
+        !input.before.has(beforeOccurrenceId) ||
+        !input.after.has(afterOccurrenceId) ||
+        conflicts ||
+        pairs.has(pair)
+      ) {
+        throw new CodexSecurityError(
+          kind === "uncertain" && pairs.has(pair)
+            ? "Scan comparison returned a duplicate uncertain pair."
+            : `Scan comparison returned an invalid ${kind} pair.`,
+        );
+      }
+      pairs.add(pair);
     }
-    const pair = JSON.stringify([
-      candidate.beforeOccurrenceId,
-      candidate.afterOccurrenceId,
-    ]);
-    if (uncertainPairs.has(pair)) {
-      throw new CodexSecurityError(
-        "Scan comparison returned a duplicate uncertain pair.",
-      );
-    }
-    uncertainPairs.add(pair);
   }
-
-  const relatedPairs = new Set<string>();
-  for (const candidate of response.related ?? []) {
-    const beforeGroup = matchedBefore.get(candidate.beforeOccurrenceId);
-    const pair = JSON.stringify([
-      candidate.beforeOccurrenceId,
-      candidate.afterOccurrenceId,
-    ]);
-    if (
-      !beforeIds.has(candidate.beforeOccurrenceId) ||
-      !afterIds.has(candidate.afterOccurrenceId) ||
-      (beforeGroup !== undefined &&
-        beforeGroup === matchedAfter.get(candidate.afterOccurrenceId)) ||
-      uncertainPairs.has(pair) ||
-      relatedPairs.has(pair)
-    ) {
-      throw new CodexSecurityError(
-        "Scan comparison returned an invalid related pair.",
-      );
-    }
-    relatedPairs.add(pair);
-  }
-}
-
-function findingIdEntry(finding: Finding) {
-  return typeof finding["findingId"] === "string" &&
-    finding["findingId"].trim().length > 0
-    ? [[finding.occurrenceId, finding["findingId"]] as const]
-    : [];
 }

@@ -227,102 +227,86 @@ export class FindingDeduplicator<
     );
     const pairs = new Map<
       string,
-      {
-        ids: [string, string];
-        remaining: number;
-        rejected: boolean;
-        decision?: "SAME" | "DISTINCT";
-      }
+      { ids: [string, string]; approvalsNeeded: number }
     >();
+    const ready: Job[] = [];
+    const pending: Job[] = [];
     // Freeze records, insertion order, and the last nominating anchor's pair
     // orientation before reviews run, preserving grouping and checkpoint inputs.
     for (const neighborhood of neighborhoods) {
       this.signal?.throwIfAborted();
       for (const finding of neighborhood)
         findings.set(finding.findingId, finding);
-      for (const neighbor of neighborhood.slice(1)) {
-        const pair: [string, string] = [
+      if (neighborhood.length < 2) continue;
+      const nominations = neighborhood.slice(1).map((neighbor) => {
+        const ids: [string, string] = [
           neighborhood[0]!.findingId,
           neighbor.findingId,
         ];
-        const key = pairKey(pair);
-        const state = pairs.get(key);
-        if (state === undefined) {
-          pairs.set(key, { ids: pair, remaining: 1, rejected: false });
-        } else {
-          state.ids = pair;
-          state.remaining++;
-        }
-      }
-    }
-
-    const ready: Job[] = [];
-    const pending = neighborhoods
-      .filter((neighborhood) => neighborhood.length > 1)
-      .map((neighborhood) => async () => {
-        let screening: ScreeningResult | undefined;
+        const key = pairKey(ids);
+        // Reserve one approval for the final pair review.
+        const pair = pairs.get(key) ?? { ids, approvalsNeeded: 1 };
+        pair.ids = ids;
+        pair.approvalsNeeded++;
+        pairs.set(key, pair);
+        return pair;
+      });
+      pending.push(async () => {
+        let screening: ScreeningResult;
         try {
           screening = await this.reviewer.screen(neighborhood);
         } catch (error) {
-          recordRefusal(
+          return recordRefusal(
             error,
             neighborhood.map((finding) => finding.findingId),
           );
         }
         this.signal?.throwIfAborted();
-        for (let index = 0; index < neighborhood.length - 1; index++) {
-          const key = pairKey([
-            neighborhood[0]!.findingId,
-            neighborhood[index + 1]!.findingId,
-          ]);
-          const state = pairs.get(key)!;
-          if (
-            screening === undefined ||
-            screening.decisions[screeningPairSlot(index)]!.decision ===
-              "DISTINCT"
-          )
-            state.rejected = true;
-          state.remaining--;
-          // Wait for every screening: a later DISTINCT verdict or refusal must
-          // prevent verification, including a verification that could fail.
-          if (state.remaining === 0 && !state.rejected) {
-            ready.push(async () => {
-              try {
-                state.decision = (
-                  await this.reviewer.reviewPair(
-                    state.ids.map((id) => findings.get(id)!),
-                  )
-                ).decision;
-              } catch (error) {
-                recordRefusal(error, state.ids);
-              }
-            });
-          }
+        for (const [index, pair] of nominations.entries()) {
+          // Every nomination must recommend verification. A refusal or a
+          // DISTINCT decision leaves its nomination outstanding.
+          const { decision } = screening.decisions[screeningPairSlot(index)]!;
+          if (decision !== "SAME") continue;
+          pair.approvalsNeeded--;
+          if (pair.approvalsNeeded !== 1) continue;
+          ready.push(async () => {
+            try {
+              const result = await this.reviewer.reviewPair(
+                pair.ids.map((id) => findings.get(id)!),
+              );
+              if (result.decision === "SAME") pair.approvalsNeeded--;
+            } catch (error) {
+              recordRefusal(error, pair.ids);
+            }
+          });
         }
       });
+    }
     await runQueued(pending, ready, concurrency, this.signal);
 
     // Completion order must not change grouping ties.
     const supported: [string, string][] = [];
     const rejected: [string, string][] = [];
-    for (const state of pairs.values()) {
+    for (const pair of pairs.values()) {
       this.signal?.throwIfAborted();
-      if (state.decision === "SAME") supported.push(state.ids);
-      else rejected.push(state.ids);
+      if (pair.approvalsNeeded === 0) supported.push(pair.ids);
+      else rejected.push(pair.ids);
     }
 
-    const { parents, root } = findingGroupRoots();
-    for (const [left, right] of supported) parents.set(root(right), root(left));
+    const roots = findingGroupRoots(supported);
     // Preserve finding insertion order for contradiction-grouping ties.
     const membersByRoot = Map.groupBy(findings.keys(), (id) => {
       this.signal?.throwIfAborted();
-      return parents.has(id) ? root(id) : undefined;
+      return roots.get(id);
     });
     membersByRoot.delete(undefined);
-    const supportedByRoot = Map.groupBy(supported, ([left]) => root(left));
+    const supportedByRoot = Map.groupBy(supported, ([left]) => roots.get(left));
     const rejectedByRoot = Map.groupBy(
-      rejected.filter(([left, right]) => root(left) === root(right)),
-      ([left]) => root(left),
+      rejected.filter(
+        ([left, right]) =>
+          roots.has(left) && roots.get(left) === roots.get(right),
+      ),
+      ([left]) => roots.get(left),
     );
 
     const selected = new Set(ids);
@@ -330,13 +314,13 @@ export class FindingDeduplicator<
     const canonical = new Map<string, string>();
     for (const [componentRoot, members] of membersByRoot) {
       this.signal?.throwIfAborted();
-      const conflicts = rejectedByRoot.get(componentRoot!);
+      const conflicts = rejectedByRoot.get(componentRoot);
       const groups =
         conflicts === undefined
           ? [members]
           : contradictionFreeSubgroups(
               members,
-              supportedByRoot.get(componentRoot!)!,
+              supportedByRoot.get(componentRoot)!,
               conflicts,
               this.signal,
             );

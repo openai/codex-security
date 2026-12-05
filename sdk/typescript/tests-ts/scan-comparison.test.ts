@@ -35,7 +35,7 @@ import {
 import { resolveCommandAuthConfig, type JsonObject } from "../src/config.js";
 import * as providerProfiles from "../src/provider-profile.js";
 import {
-  comparisonForScan,
+  comparisonsForScans,
   comparisonEnvironment,
   matchCompletedScan,
   matchScanFindings,
@@ -2706,17 +2706,14 @@ describe("semantic scan comparison", () => {
       ],
       uncertain: modelResponse.uncertain,
     });
-    expect(comparisonForScan(response, [input.before[0]!])).toEqual({
-      matches: response.matches,
-      uncertain: [],
-    });
-    expect(comparisonForScan(response, [input.before[1]!])).toEqual({
-      matches: [],
-      uncertain: modelResponse.uncertain,
-    });
-    expect(() => comparisonForScan(response, input.before)).toThrow(
-      "conflicting confirmed and uncertain findings",
-    );
+    const scans = input.before.map((finding) => ({ findings: [finding] }));
+    expect(comparisonsForScans(response, scans)).toEqual([
+      { matches: response.matches, uncertain: [] },
+      { matches: [], uncertain: modelResponse.uncertain },
+    ]);
+    expect(() =>
+      comparisonsForScans(response, [{ findings: input.before }]),
+    ).toThrow("conflicting confirmed and uncertain findings");
   });
 
   test("honors confirmed historical groups and preserves distinct related findings", async () => {

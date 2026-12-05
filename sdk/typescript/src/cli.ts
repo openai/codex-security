@@ -365,14 +365,13 @@ import {
   type CodexCommand,
   type PluginPythonOptions,
 } from "./runtime.js";
+import { nonemptyFindingGroups } from "./finding-catalogue.js";
 import {
-  comparisonFindingGroups,
+  recordFindingLinks,
   disabledMcpServers,
   resolveMatchingBatch,
-  selectedComparisonContext,
-  comparisonForScan,
+  saveMatchingBatch,
   matchScanFindingsInternal,
-  unionFindingGroups,
   type matchScanFindings,
   type ScanComparisonInput,
   type ScanComparisonOptions,
@@ -9674,46 +9673,29 @@ async function matchAllScans(
   const newlyMatchedGroups: string[][] = [];
   for (const batch of batches) {
     options.signal?.throwIfAborted();
-    const {
-      afterScanId,
-      afterFindings,
-      beforeScans,
-      knownFindingGroups = [],
-    } = resolveMatchingBatch(batch, result.findingsByScanId);
-    const before = beforeScans.flatMap(({ findings }) => findings);
-    const knownGroups = unionFindingGroups([
-      ...knownFindingGroups,
+    const resolved = resolveMatchingBatch(batch, result.findingsByScanId);
+    const { input } = resolved;
+    const { knownFindingGroups = [] } = input;
+    const known = [
+      ...nonemptyFindingGroups([...knownFindingGroups]),
       ...newlyMatchedGroups,
-    ]);
-    const input: ScanComparisonInput = {
-      before,
-      after: afterFindings,
-      ...selectedComparisonContext(beforeScans),
-      ...(knownGroups.length === 0 ? {} : { knownFindingGroups: knownGroups }),
-    };
+    ];
+    if (known.length > 0) input.knownFindingGroups = known;
+    else delete input.knownFindingGroups;
     const matching =
-      before.length === 0 || afterFindings.length === 0
+      input.before.length === 0 || input.after.length === 0
         ? { matches: [], uncertain: [] }
         : await dependencies.matchFindings(input, {
             ...options,
             allowHistoricalUncertainty: true,
           });
-    const comparisons = beforeScans.map(({ scanId, findings }) => ({
-      scanId,
-      comparison: comparisonForScan(matching, findings),
-    }));
-    for (const { scanId, comparison } of comparisons) {
-      options.signal?.throwIfAborted();
-      await dependencies.runWorkbench(
-        workbenchArgs("save-scan-comparison", {
-          beforeScanId: scanId,
-          afterScanId,
-          matchesJsonStdin: true,
-        }),
-        JSON.stringify(comparison),
-        options.signal,
-      );
-      matchedPairs += 1;
+    const comparisons = await saveMatchingBatch(resolved, matching, {
+      signal: options.signal,
+      workbench: (args, body) =>
+        dependencies.runWorkbench(args, body, options.signal),
+    });
+    matchedPairs += comparisons.length;
+    for (const comparison of comparisons) {
       findingMatches += comparison.matches.reduce(
         (count, { beforeOccurrenceIds, afterOccurrenceIds }) =>
           count + beforeOccurrenceIds.length * afterOccurrenceIds.length,
@@ -9722,7 +9704,7 @@ async function matchAllScans(
       relatedPairs += comparison.related?.length ?? 0;
       uncertainPairs += comparison.uncertain.length;
     }
-    newlyMatchedGroups.push(...comparisonFindingGroups(input, matching));
+    recordFindingLinks(input, matching, newlyMatchedGroups);
   }
   return {
     repository,
