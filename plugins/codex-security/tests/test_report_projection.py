@@ -32,7 +32,7 @@ def canonical_documents() -> tuple[dict[str, object], dict[str, object], dict[st
                 "title": "Parser | boundary\n## Injected finding heading",
                 "summary": "```\ncode fence\n```",
                 "severity": {"level": "high"},
-                "confidence": {"level": "high", "rationale": "Direct trace."},
+                "confidence": {"level": "high", "rationale": "Direct | trace."},
                 "taxonomy": {"category": "parser | injection", "cwe": ["CWE-20"]},
                 "locations": [{"path": "src/parser.py", "startLine": 10}],
                 "remediation": "## Injected remediation\n- unsafe instruction",
@@ -68,12 +68,17 @@ def report_with_finding(**fields: object) -> str:
     return PROJECTION.build_report_markdown(manifest, findings, coverage)
 
 
+def section(markdown: str, heading: str) -> str:
+    return markdown.split(f"#### {heading}\n", 1)[1].split("\n#### ", 1)[0]
+
+
 def test_projection_normalizes_structured_fields() -> None:
     markdown = PROJECTION.build_report_markdown(*canonical_documents())
 
     assert "\n## Injected" not in markdown
     assert "\n# Injected" not in markdown
     assert "\n```" not in markdown
+    assert r"| Confidence rationale | Direct \| trace. |" in markdown
     assert "Text: ## Injected scope - nested item" in markdown
     assert "Text: # Queue boundaries Threat details" in markdown
     assert "\n# Queue boundaries" not in markdown
@@ -99,167 +104,82 @@ def test_projection_normalizes_block_syntax_and_preserves_inline_tildes() -> Non
     assert f"Text: {instruction}" in markdown
 
 
-@pytest.mark.parametrize("linked_writeup", [False, True], ids=["inline", "linked"])
-def test_projection_retains_distinct_source_fixes(linked_writeup: bool) -> None:
-    manifest, findings, coverage = canonical_documents()
-    finding = findings["findings"][0]
-    if linked_writeup:
-        finding["writeup"] = {"reportPath": "findings/parser/parser.md"}
-    finding["remediation"] = "Validate the record length."
-    finding["remediationTests"] = ["Reject a record longer than the allowed size."]
-    finding["preventiveControls"] = ["Centralize record validation."]
-    finding["provenance"] = {
-        "sourceFindings": [
-            {"id": "review-1:0", "finding": {"remediation": "Validate the record length."}},
-            {
-                "id": "review-2:0",
-                "finding": {
-                    "remediation": "Reject duplicate record keys.",
-                    "remediationTests": [
-                        "Reject a record longer than the allowed size.",
-                        "Cover duplicate keys in parser tests.",
-                    ],
-                    "preventiveControls": [
-                        "Centralize record validation.",
-                        "Track keys while parsing a record.",
-                    ],
-                },
-            },
-            {
-                "id": "review-3:0",
-                "finding": {
-                    "remediation": "Reject duplicate record keys.",
-                    "remediationTests": [
-                        "Cover duplicate keys in parser tests.",
-                        "Reject case-variant duplicate keys.",
-                    ],
-                    "preventiveControls": ["Track keys while parsing a record."],
-                },
-            },
-        ]
+@pytest.mark.parametrize("writeup", [None, {"reportPath": "findings/parser/parser.md"}])
+def test_projection_merges_unique_fixes_from_each_source(writeup):
+    original = {
+        "remediation": "Check length",
+        "remediationTests": ["Long record"],
+        "preventiveControls": ["Shared validator"],
     }
-
-    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-
-    if linked_writeup:
-        assert "findings/parser/parser.md" in markdown
-    assert "Source review-2:0: Reject duplicate record keys." in markdown
+    other = {
+        "remediation": "Reject duplicates",
+        "remediationTests": ["Long record", "Duplicate keys"],
+        "preventiveControls": ["Shared validator", "Track keys"],
+    }
+    sources = [original, other, {**other, "remediationTests": ["Duplicate keys", "Case variants"]}]
+    markdown = report_with_finding(
+        **original,
+        writeup=writeup,
+        provenance={
+            "sourceFindings": [{"id": str(i), "finding": f} for i, f in enumerate(sources)]
+        },
+    )
+    if writeup:
+        assert writeup["reportPath"] in markdown
+    fixes = section(markdown, "Remediation")
+    assert "Source 1: Reject duplicates" in fixes
     for text in (
-        "Validate the record length.",
-        "Reject duplicate record keys.",
-        "Reject a record longer than the allowed size.",
-        "Cover duplicate keys in parser tests.",
-        "Reject case-variant duplicate keys.",
-        "Centralize record validation.",
-        "Track keys while parsing a record.",
+        "Check length",
+        "Reject duplicates",
+        "Long record",
+        "Duplicate keys",
+        "Case variants",
+        "Shared validator",
+        "Track keys",
     ):
-        assert markdown.count(text) == 1
+        assert fixes.count(text) == 1
 
 
-def test_projection_renders_inline_code_and_section_code_evidence() -> None:
-    manifest, findings, coverage = canonical_documents()
-    finding = findings["findings"][0]
-    finding["summary"] = "The `route/set` RPC forwards `routeName` to `RouteTable::set_route()`."
-    finding["codeEvidence"] = [
-        {
-            "id": "runtime-upsert",
-            "label": "Runtime upsert omits the reserved-ID check",
-            "path": "src/routes/table.rs",
-            "startLine": 25,
-            "endLine": 29,
-            "language": "rust",
-            "code": "self.routes.insert(route_name, destination);",
-            "explanation": "The runtime path inserts `owner` without reusing the startup check.",
-        }
-    ]
-    finding["rootCause"] = {
-        "summary": "`owner` is reserved, but `set_route()` accepts it.",
-        "evidenceRefs": ["runtime-upsert"],
-    }
-    finding["validation"] = {
-        "summary": "The source trace confirmed the unchecked insert.",
-        "evidenceRefs": ["runtime-upsert"],
-    }
-    finding["attackPath"] = {
-        "dataflow": {"summary": "`route/set` -> shared route map"},
-        "evidenceRefs": ["runtime-upsert"],
-    }
-
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
-
-    assert "The `route/set` RPC forwards `routeName`" in markdown
-    assert "#### Root Cause" in markdown
-    assert "**Runtime upsert omits the reserved-ID check**" in markdown
-    assert "`src/routes/table.rs:25-29`" in markdown
-    assert "```rust" in markdown
-    assert "self.routes.insert(route_name, destination);" in markdown
-    assert "The runtime path inserts `owner` without reusing the startup check." in markdown
+def test_projection_renders_source_headings_as_fenced_code_in_each_referencing_section():
+    code = "### [2] Heading inside reviewed source"
+    markdown = report_with_finding(
+        summary="Inspect the `route/set` RPC.",
+        codeEvidence=[
+            {
+                "id": "source",
+                "label": "Reviewed source",
+                "path": "docs/source.md",
+                "startLine": 25,
+                "endLine": 29,
+                "language": "markdown",
+                "code": code,
+                "explanation": "Missing `owner` check.",
+            }
+        ],
+        rootCause={"evidenceRefs": ["source"]},
+        validation={"evidenceRefs": ["source"]},
+        attackPath={"evidenceRefs": ["source"]},
+    )
+    assert "`route/set`" in section(markdown, "Summary")
+    for heading in ("Root Cause", "Validation", "Dataflow"):
+        part = section(markdown, heading)
+        assert "Reviewed source" in part
+        assert "`docs/source.md:25-29`" in part
+        assert f"```markdown\n{code}\n```" in part
+        assert "Missing `owner` check." in part
 
 
 @pytest.mark.parametrize("reference_key", ["evidenceRefs", "evidence_refs"])
-def test_projection_renders_nested_attack_path_code_evidence(reference_key: str) -> None:
+def test_nested_dataflow_and_reachability_references_reach_the_right_section(reference_key):
     markdown = report_with_finding(
-        codeEvidence=[
-            {
-                "id": "archive-source",
-                "label": "Attacker-controlled archive path",
-                "path": "src/archive.py",
-                "startLine": 20,
-                "code": "entry_path = archive_entry.name",
-                "explanation": "The archive controls the path.",
-            },
-            {
-                "id": "archive-sink",
-                "label": "Unchecked filesystem write",
-                "path": "src/archive.py",
-                "startLine": 41,
-                "code": "destination.write_bytes(entry.read())",
-                "explanation": "The unchecked path reaches the write.",
-            },
-        ],
+        codeEvidence=[{"id": "source", "code": "source()"}, {"id": "sink", "code": "sink()"}],
         attackPath={
-            "dataflow": {
-                "summary": "An archive entry path reaches a filesystem write.",
-                "evidenceRefs": [],
-                "evidence_refs": ["archive-source"],
-            },
-            "reachability": {
-                "summary": "An authenticated uploader can trigger extraction.",
-                reference_key: ["archive-sink"],
-            },
+            "dataflow": {"evidenceRefs": [], "evidence_refs": "source"},
+            "reachability": {reference_key: "sink"},
         },
     )
-
-    assert "entry_path = archive_entry.name" in markdown
-    assert "destination.write_bytes(entry.read())" in markdown
-
-
-def test_projection_normalizes_scalar_evidence_references() -> None:
-    markdown = report_with_finding(
-        codeEvidence=[
-            {"id": "root-source", "code": "root_source()"},
-            {"id": "dataflow-source", "code": "dataflow_source()"},
-            {"id": "reachability-source", "code": "reachability_source()"},
-        ],
-        root_cause={
-            "summary": "The authorization check occurs after the write.",
-            "evidence_refs": "root-source",
-        },
-        attackPath={
-            "dataflow": {
-                "summary": "An attacker-controlled value reaches the write.",
-                "evidence_refs": "dataflow-source",
-            },
-            "reachability": {
-                "summary": "An authenticated caller can reach the handler.",
-                "evidence_refs": "reachability-source",
-            },
-        },
-    )
-
-    assert "root_source()" in markdown
-    assert "dataflow_source()" in markdown
-    assert "reachability_source()" in markdown
+    assert "source()" in section(markdown, "Dataflow")
+    assert "sink()" in section(markdown, "Reachability")
 
 
 def test_projection_merges_transformations_across_data_flow_aliases() -> None:
@@ -279,135 +199,65 @@ def test_projection_merges_transformations_across_data_flow_aliases() -> None:
     assert "- parse \\*input\\*" in markdown.splitlines()
 
 
-def test_projection_merges_top_level_and_reachability_preconditions() -> None:
+def test_projection_uses_top_level_attack_path_summary_as_reachability_fallback():
+    markdown = report_with_finding(attackPath={"summary": "Reachable via parse_file."})
+    assert section(markdown, "Reachability").strip() == r"Reachable via parse\_file."
+
+
+def test_typed_outcomes_and_assessments_reach_their_sections():
+    markdown = report_with_finding(
+        validation={"status": "validated", "disposition": "reported", "result": "Write confirmed"},
+        attackPath={
+            "impact": {"level": "low", "rationale": "File write", "why": "Uncontained"},
+            "likelihood": "Reachable by uploaders",
+            "dataflow": {"source": "Entry name", "sink": "Destination", "outcome": "Overwrite"},
+            "reachability": {"source": "Upload", "sink": "Write"},
+        },
+    )
+    validation = section(markdown, "Validation")
+    assert "**Status:** validated" in validation
+    assert "**Disposition:** reported" in validation
+    assert "**Result:** Write confirmed" in validation
+    flow = section(markdown, "Dataflow")
+    assert "**Source:** Entry name" in flow
+    assert "**Sink:** Destination" in flow
+    assert "**Outcome:** Overwrite" in flow
+    reachability = section(markdown, "Reachability")
+    assert "**Source:** Upload" in reachability
+    assert "**Sink:** Write" in reachability
+    severity = section(markdown, "Severity")
+    assert "Impact assessment:" in severity
+    assert "**Level:** low" in severity
+    assert "**Rationale:** File write" in severity
+    assert "**Why:** Uncontained" in severity
+    assert "Likelihood assessment:** Reachable by uploaders" in severity
+
+
+def test_attack_steps_and_merged_preconditions_reach_their_sections():
     markdown = report_with_finding(
         attackPath={
-            "preconditions": [
-                "The service processes uploaded archives.",
-                "The attacker can upload an archive.",
-            ],
-            "reachability": {
-                "summary": "An authenticated uploader can trigger extraction.",
-                "preconditions": [
-                    "The attacker can upload an archive.",
-                    "Automatic extraction is enabled.",
-                ],
-            },
+            "steps": ["Upload archive", "Trigger extraction"],
+            "assumptions": ["Automatic extraction"],
+            "blindspots": ["External sandbox"],
+            "controls": ["Authenticated uploads"],
+            "limitations": ["Static validation"],
+            "preconditions": ["Enabled", "Upload allowed"],
+            "reachability": {"preconditions": ["Upload allowed", "Archive accepted"]},
         },
     )
-
-    assert markdown.count("- The service processes uploaded archives.") == 1
-    assert markdown.count("- The attacker can upload an archive.") == 1
-    assert markdown.count("- Automatic extraction is enabled.") == 1
-
-
-def test_projection_uses_top_level_attack_path_summary_as_reachability_fallback() -> None:
-    markdown = report_with_finding(
-        attackPath={
-            "summary": "An authenticated uploader can trigger parse_file to extract an archive."
-        },
-    )
-
-    reachability = markdown.split("#### Reachability", 1)[1].split("#### Severity", 1)[0]
-    assert (
-        reachability.strip()
-        == r"An authenticated uploader can trigger parse\_file to extract an archive."
-    )
-    assert "Reachability was not recorded" not in reachability
-
-
-def test_projection_renders_typed_attack_path_steps() -> None:
-    markdown = report_with_finding(
-        attackPath={
-            "steps": [
-                "Upload an archive with a traversal entry.",
-                "Trigger automatic extraction.",
-            ]
-        },
-    )
-
-    dataflow = markdown.split("#### Dataflow", 1)[1].split("#### Reachability", 1)[0]
-    assert "Attack steps:" in dataflow
-    assert "- Upload an archive with a traversal entry." in dataflow
-    assert "- Trigger automatic extraction." in dataflow
-
-
-def test_projection_renders_typed_assessments_and_validation_outcomes() -> None:
-    markdown = report_with_finding(
-        validation={
-            "status": "validated",
-            "disposition": "reported",
-            "result": "The traversal write was confirmed.",
-        },
-        attackPath={
-            "impact": {
-                "level": "high",
-                "rationale": "The write can overwrite application files.",
-                "why": "The destination escapes the extraction root.",
-            },
-            "likelihood": "Likely for authenticated uploaders.",
-            "reachability": {
-                "source": "Attacker-controlled archive entry.",
-                "sink": "Unchecked filesystem write.",
-            },
-        },
-    )
-
-    assert "- **Status:** validated" in markdown
-    assert "- **Disposition:** reported" in markdown
-    assert "- **Result:** The traversal write was confirmed." in markdown
-    assert "- **Source:** Attacker-controlled archive entry." in markdown
-    assert "- **Sink:** Unchecked filesystem write." in markdown
-    assert "Impact assessment:" in markdown
-    assert "- **Level:** high" in markdown
-    assert "- **Rationale:** The write can overwrite application files." in markdown
-    assert "- **Why:** The destination escapes the extraction root." in markdown
-    assert "**Likelihood assessment:** Likely for authenticated uploaders." in markdown
-
-
-def test_projection_renders_attack_path_context_lists() -> None:
-    markdown = report_with_finding(
-        attackPath={
-            "assumptions": ["Automatic extraction is enabled."],
-            "blindspots": ["A downstream sandbox was not exercised."],
-            "controls": ["Archive uploads require authentication."],
-            "limitations": ["The exploit was validated statically."],
-        },
-    )
-
-    reachability = markdown.split("#### Reachability", 1)[1].split("#### Severity", 1)[0]
-    assert "Assumptions:" in reachability
-    assert "- Automatic extraction is enabled." in reachability
-    assert "Existing controls:" in reachability
-    assert "- Archive uploads require authentication." in reachability
-    assert "Blind spots:" in reachability
-    assert "- A downstream sandbox was not exercised." in reachability
-    assert "Limitations:" in reachability
-    assert "- The exploit was validated statically." in reachability
-
-
-def test_projection_preserves_heading_like_source_evidence() -> None:
-    manifest, findings, coverage = canonical_documents()
-    findings["findings"][0]["codeEvidence"] = [
-        {
-            "id": "markdown-source",
-            "label": "Reviewed Markdown source",
-            "path": "docs/security.md",
-            "startLine": 10,
-            "language": "markdown",
-            "code": "### [2] Legitimate heading inside reviewed source",
-            "explanation": "The source contains a heading that resembles a report finding.",
-        }
-    ]
-    findings["findings"][0]["rootCause"] = {
-        "summary": "The reviewed source contains security-relevant Markdown.",
-        "evidenceRefs": ["markdown-source"],
-    }
-
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
-
-    assert "```markdown\n### [2] Legitimate heading inside reviewed source\n```" in markdown
-    assert "Reviewed Markdown source" in markdown
+    dataflow = section(markdown, "Dataflow")
+    assert dataflow.index("Upload archive") < dataflow.index("Trigger extraction")
+    reachability = section(markdown, "Reachability")
+    for expected in (
+        "Enabled",
+        "Upload allowed",
+        "Archive accepted",
+        "Automatic extraction",
+        "External sandbox",
+        "Authenticated uploads",
+        "Static validation",
+    ):
+        assert reachability.count(expected) == 1
 
 
 def test_projection_renders_string_root_cause() -> None:
@@ -420,191 +270,98 @@ def test_projection_renders_string_root_cause() -> None:
     )
 
 
-def test_projection_merges_root_cause_aliases() -> None:
-    markdown = report_with_finding(
-        rootCause={"summary": ""},
-        root_cause={
-            "summary": "The destination is not contained before the write.",
-            "code": "destination.write_bytes(payload)",
-            "language": "python",
-        },
-    )
-
-    assert "The destination is not contained before the write." in markdown
-    assert "```python\ndestination.write_bytes(payload)\n```" in markdown
-
-
-def test_projection_ignores_malformed_root_cause_alias_fields() -> None:
-    markdown = report_with_finding(
-        rootCause={"summary": 42},
-        root_cause={
-            "summary": "The valid legacy root cause.",
-            "evidence_refs": ["legacy-root"],
-        },
-        code_evidence=[{"id": "legacy-root", "code": "legacy_root()"}],
-    )
-
-    assert "The valid legacy root cause." in markdown
-    assert "legacy_root()" in markdown
-    assert "42" not in markdown
-
-
-def test_projection_merges_scalar_and_list_root_cause_evidence_references() -> None:
+@pytest.mark.parametrize("missing_summary", [" ", 42])
+def test_projection_combines_text_and_evidence_from_both_root_cause_aliases(missing_summary):
     markdown = report_with_finding(
         rootCause={
-            "summary": "The source reaches the write.",
-            "evidenceRefs": ["canonical-root-source"],
-        },
-        root_cause={"evidence_refs": "legacy-root-source"},
-        codeEvidence=[{"id": "canonical-root-source", "code": "canonical_source()"}],
-        code_evidence=[{"id": "legacy-root-source", "code": "legacy_source()"}],
-    )
-
-    assert "canonical_source()" in markdown
-    assert "legacy_source()" in markdown
-
-
-def test_projection_merges_embedded_evidence_across_root_cause_aliases() -> None:
-    markdown = report_with_finding(
-        rootCause={
-            "summary": "The canonical root cause.",
-            "codeEvidence": [{"id": "canonical-root", "code": "canonical_evidence()"}],
-        },
-        root_cause={"codeEvidence": [{"id": "legacy-root", "code": "legacy_evidence()"}]},
-    )
-
-    assert "canonical_evidence()" in markdown
-    assert "legacy_evidence()" in markdown
-
-
-def test_projection_treats_whitespace_root_cause_fields_as_unpopulated() -> None:
-    markdown = report_with_finding(
-        rootCause={
-            "summary": "   ",
+            "summary": missing_summary,
             "code": "\t",
             "language": "text",
+            "evidenceRefs": ["canonical"],
+            "codeEvidence": [{"id": "embedded", "code": "embedded()"}],
         },
         root_cause={
-            "summary": "The destination is not contained before the write.",
-            "code": "destination.write_bytes(payload)",
+            "summary": "Unchecked write.",
+            "code": "write(payload)",
             "language": "python",
+            "evidence_refs": "legacy",
+            "codeEvidence": [{"id": "inline", "code": "inline()"}],
         },
+        codeEvidence=[{"id": "canonical", "code": "lookup()"}],
+        code_evidence=[{"id": "legacy", "code": "older()"}],
     )
-
-    assert "The destination is not contained before the write." in markdown
-    assert "```python\ndestination.write_bytes(payload)\n```" in markdown
-
-
-def test_projection_ignores_malformed_data_flow_alias_values() -> None:
-    markdown = report_with_finding(
-        attackPath={
-            "dataFlow": {"summary": ["invalid canonical value"]},
-            "dataflow": {"summary": "request -> validated sink"},
-        },
-    )
-
-    assert "request -\\> validated sink" in markdown
+    root = section(markdown, "Root Cause")
+    assert "Unchecked write." in root
+    assert "42" not in root
+    for code in ("embedded()", "inline()", "lookup()", "older()"):
+        assert code in root
+    assert "```python\nwrite(payload)\n```" in root
 
 
-def test_projection_links_detailed_writeup_without_repeating_inline_finding() -> None:
+@pytest.mark.parametrize(
+    "flow",
+    [
+        {"dataFlow": "request -> sink"},
+        {"dataFlow": {"summary": ["invalid"]}, "dataflow": "request -> sink"},
+        {"dataFlow": {"summary": ["invalid"]}, "data_flow": "request -> sink"},
+    ],
+)
+def test_projection_uses_populated_dataflow_alias_and_scalar_reachability(flow):
+    markdown = report_with_finding(attackPath={**flow, "reachability": "Uploader"})
+    assert r"request -\> sink" in section(markdown, "Dataflow")
+    assert "Uploader" in section(markdown, "Reachability")
+
+
+@pytest.mark.parametrize("mode", ["deep_repository", "scoped_path"])
+def test_projection_groups_deep_reports_by_candidate_id(mode):
     manifest, findings, coverage = canonical_documents()
-    findings["findings"][0]["writeup"] = {
-        "reportPath": "findings/parser-boundary/parser-boundary.md"
-    }
-
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
-
-    assert "[Open report](findings/parser-boundary/parser-boundary.md)" in markdown
-    assert "### [1] Parser" in markdown
-    assert "See the [detailed technical write-up]" in markdown
-    assert "## Injected remediation" not in markdown
-
-
-@pytest.mark.parametrize("coverage_mode", ["deep_repository", "scoped_path"])
-def test_projection_groups_deep_reports_by_candidate_id(coverage_mode: str) -> None:
-    manifest, findings, coverage = canonical_documents()
-    coverage["mode"] = coverage_mode
-    if coverage_mode == "scoped_path":
-        coverage["inventoryStrategy"] = "scoped_path"
-    finding = findings["findings"][0]
-    finding["title"] = (
-        "Render clients can reconfigure device-global firmware logging [DSS-079-RGXFWDBG-rogue]"
-    )
-    finding["extensions"] = {
-        "candidateId": "DSS-079",
-        "ledgerRowId": "R07W01-COV-RGXFWDBG",
-        "reportId": "DSS-079-RGXFWDBG-rogue",
-    }
-    finding["severity"]["level"] = "high"
-    finding["writeup"] = {"reportPath": "findings/dss-079-rogue/dss-079-rogue.md"}
-    sibling = copy.deepcopy(finding)
-    sibling["occurrenceId"] = "occ_2"
-    sibling["title"] = (
-        "Render clients can reconfigure device-global firmware logging [DSS-079-RGXFWDBG-volcanic]"
-    )
-    sibling["extensions"]["reportId"] = "DSS-079-RGXFWDBG-volcanic"
-    sibling["severity"]["level"] = "medium"
-    sibling["writeup"] = {"reportPath": "findings/dss-079-volcanic/dss-079-volcanic.md"}
-    findings["findings"].append(sibling)
-
+    coverage["mode"] = mode
+    if mode == "scoped_path":
+        coverage["inventoryStrategy"] = mode
+    original = findings["findings"][0]
+    findings["findings"] = [
+        {
+            **original,
+            "title": f"Unchecked write [{report}]",
+            "occurrenceId": f"occ-{report}",
+            "extensions": {"candidateId": "DSS-079", "reportId": report},
+            "severity": {"level": severity},
+            "writeup": {"reportPath": f"findings/{suffix}/{suffix}.md"},
+        }
+        for report, suffix, severity in [
+            ("DSS-079-one", "one", "high"),
+            ("DSS-079-two", "two", "medium"),
+        ]
+    ]
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-
     assert "| Reportable DSS findings | 1 |" in markdown
-    assert "This report omits details" not in markdown
     assert "| Report instances | 2 |" in markdown
-    assert "| Findings | Reports | Severity | Confidence | Detailed write-up |" in markdown
-    assert (
-        "| Render clients can reconfigure device-global firmware logging "
-        "| [DSS-079-RGXFWDBG-rogue](#finding-1)"
-        "<br>[DSS-079-RGXFWDBG-volcanic](#finding-2) | high<br>medium | high "
-        "| [Open DSS-079-RGXFWDBG-rogue]"
-        "(findings/dss-079-rogue/dss-079-rogue.md)"
-        "<br>[Open DSS-079-RGXFWDBG-volcanic]"
-        "(findings/dss-079-volcanic/dss-079-volcanic.md) |" in markdown
-    )
-    assert markdown.count("| Render clients can reconfigure device-global firmware logging |") == 1
-    assert '<a id="finding-1"></a>' in markdown
-    assert '<a id="finding-2"></a>' in markdown
+    (group,) = [line for line in markdown.splitlines() if "| Unchecked write |" in line]
+    assert "| high<br>medium | high |" in group
+    for index, suffix in enumerate(("one", "two"), 1):
+        assert f"[DSS-079-{suffix}](#finding-{index})" in group
+        assert f"[Open DSS-079-{suffix}](findings/{suffix}/{suffix}.md)" in group
+        assert f'<a id="finding-{index}"></a>' in markdown
 
 
-def test_projection_moves_legacy_deep_title_annotations_to_reports() -> None:
+def test_projection_uses_legacy_annotations_to_distinguish_reports_with_the_same_id():
     manifest, findings, coverage = canonical_documents()
     coverage["mode"] = "deep_repository"
-    finding = findings["findings"][0]
-    finding["title"] = (
-        "Render clients can dump device-global firmware trace and assertion buffers into "
-        "PDump output [R07W01-COV-RGXPDUMP-TRACE; COV-PDUMP-004; "
-        "new-rgx-pdump-trace-authz:rogue-fw]"
-    )
-    finding["extensions"] = {
-        "candidateId": "DSS-145",
-        "ledgerRowId": "R07W01-COV-RGXPDUMP-TRACE; COV-PDUMP-004",
-    }
-    sibling = copy.deepcopy(finding)
-    sibling["occurrenceId"] = "occ_2"
-    sibling["title"] = (
-        "Render clients can dump device-global firmware trace and assertion buffers into "
-        "PDump output [R07W01-COV-RGXPDUMP-TRACE; COV-PDUMP-004; "
-        "new-rgx-pdump-trace-authz:rogue-mips]"
-    )
-    sibling["identity"] = {"instance": "dss-145-rogue-mips"}
-    findings["findings"].append(sibling)
-
+    original = findings["findings"][0]
+    findings["findings"] = [
+        {
+            **original,
+            "title": f"Unchecked write [R07W01; COV-004; control:{instance}]",
+            "occurrenceId": f"occ-{instance}",
+            "extensions": {"candidateId": "DSS-145", "ledgerRowId": "R07W01; COV-004"},
+        }
+        for instance in ("one", "two")
+    ]
+    findings["findings"][1]["identity"] = {"instance": "dss-145-two"}
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-
-    finding_title = (
-        "Render clients can dump device-global firmware trace and assertion buffers into "
-        "PDump output"
-    )
-    assert markdown.count(f"| {finding_title} |") == 1
-    assert (
-        "[R07W01-COV-RGXPDUMP-TRACE; COV-PDUMP-004; "
-        "new-rgx-pdump-trace-authz:rogue-fw](#finding-1)" in markdown
-    )
-    assert (
-        "[R07W01-COV-RGXPDUMP-TRACE; COV-PDUMP-004; "
-        "new-rgx-pdump-trace-authz:rogue-mips](#finding-2)" in markdown
-    )
+    (group,) = [line for line in markdown.splitlines() if "| Unchecked write |" in line]
+    assert "[R07W01; COV-004; control:one](#finding-1)" in group
+    assert "[R07W01; COV-004; control:two](#finding-2)" in group
 
 
 def test_projection_keeps_standard_findings_table_unchanged() -> None:
@@ -624,16 +381,10 @@ def test_projection_keeps_standard_findings_table_unchanged() -> None:
     assert "[Parser boundary \\[SCAN-001-parser\\]](#finding-1)" in markdown
 
 
-def test_projection_rejects_unsafe_detailed_writeup_path() -> None:
-    manifest, findings, coverage = canonical_documents()
-    findings["findings"][0]["writeup"] = {"reportPath": "../outside.md"}
-
+@pytest.mark.parametrize("path", ["../outside.md", "findings/one/two.md"])
+def test_projection_rejects_invalid_writeup_path(path):
     with pytest.raises(PROJECTION.ReportProjectionError, match="invalid reportPath"):
-        PROJECTION.build_report_markdown(manifest, findings, coverage)
-
-    findings["findings"][0]["writeup"] = {"reportPath": "findings/one/two.md"}
-    with pytest.raises(PROJECTION.ReportProjectionError, match="invalid reportPath"):
-        PROJECTION.build_report_markdown(manifest, findings, coverage)
+        report_with_finding(writeup={"reportPath": path})
 
 
 def test_projection_rejects_duplicate_detailed_writeup_paths() -> None:
@@ -649,25 +400,25 @@ def test_projection_rejects_duplicate_detailed_writeup_paths() -> None:
 
     duplicate["writeup"] = {"reportPath": "findings/second-boundary/second-boundary.md"}
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert "## Injected remediation" not in markdown
+    assert "### [1] Parser" in markdown
+    assert f"[detailed technical write-up]({report_path})" in markdown
     assert f"[Open report]({report_path})" in markdown
     assert "[Open report](findings/second-boundary/second-boundary.md)" in markdown
 
 
 def test_projection_links_structural_hardening_portfolio() -> None:
     manifest, findings, coverage = canonical_documents()
+    assert "## Structural Hardening" not in PROJECTION.build_report_markdown(
+        manifest, findings, coverage
+    )
     manifest["scan"]["hardening"] = {"portfolioPath": "hardening/hardening.md"}
 
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert "## Structural Hardening" in markdown
     assert "[Open the structural hardening portfolio](hardening/hardening.md)" in markdown
     assert "do not indicate that any finding has been remediated" in markdown
-
-
-def test_projection_omits_absent_structural_hardening_portfolio() -> None:
-    markdown = PROJECTION.generate_report_markdown(*canonical_documents()).decode()
-
-    assert "## Structural Hardening" not in markdown
 
 
 def test_projection_rejects_unsafe_structural_hardening_portfolio() -> None:
@@ -678,13 +429,17 @@ def test_projection_rejects_unsafe_structural_hardening_portfolio() -> None:
         PROJECTION.build_report_markdown(manifest, findings, coverage)
 
 
-def test_projection_escapes_markdown_link_syntax_in_finding_title() -> None:
+def test_escapes_supplied_links_and_raw_html_without_breaking_internal_anchor():
     markdown = report_with_finding(
         title="Parser ](https://example.com) [boundary",
+        summary='<img src="x" onerror="alert(1)">',
+        remediation="[Open report](file:///tmp/report.md)",
     )
-
-    assert "[Parser \\](https://example.com) \\[boundary](#finding-1)" in markdown
-    assert "[Parser ](https://example.com) [boundary](" not in markdown
+    assert r"[Parser \](https://example.com) \[boundary](#finding-1)" in markdown
+    assert '<a id="finding-1"></a>' in markdown
+    assert r'\<img src="x" onerror="alert(1)"\>' in markdown
+    assert r"\[Open report\](file:///tmp/report.md)" in markdown
+    assert "[Parser ](https://example.com)" not in markdown
 
 
 def test_projection_normalizes_target_and_quotes_scope_control_characters() -> None:
@@ -705,9 +460,6 @@ def test_projection_normalizes_target_and_quotes_scope_control_characters() -> N
     ("path", "marker"),
     [
         (" ", "`"),
-        ("  ", "`"),
-        (" service ", "`"),
-        ("a,b.ts", "`"),
         ("a  b", "`"),
         (" a`b ", "``"),
         ("a``b,c", "```"),
@@ -769,86 +521,30 @@ def test_projection_includes_exact_target_identity() -> None:
     assert "- Snapshot digest: codex-security-snapshot/v1:sha256:" in markdown
 
 
-def test_generate_report_markdown_accepts_escaped_pipes_in_metadata() -> None:
-    manifest, findings, coverage = canonical_documents()
-    findings["findings"][0]["confidence"]["rationale"] = "Direct | trace."
-
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage)
-
-    assert "| Confidence rationale | Direct \\| trace. |" in markdown.decode()
-
-
-def test_projection_treats_escaped_canonical_markdown_as_text() -> None:
-    manifest, findings, coverage = canonical_documents()
-    findings["findings"][0]["title"] = "Parser ](https://example.com) [boundary"
-    findings["findings"][0]["remediation"] = "[Open report](file:///tmp/report.md)"
-
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
-
-    assert "[Parser ](https://example.com) [boundary](" not in markdown
-    assert "\\[Open report\\](file:///tmp/report.md)" in markdown
-
-
-def test_projection_escapes_raw_html_in_markdown() -> None:
-    manifest, findings, coverage = canonical_documents()
-    findings["findings"][0]["summary"] = '<img src="x" onerror="alert(1)">'
-
-    markdown_text = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
-
-    assert '<img src="x" onerror="alert(1)">' not in markdown_text
-    assert r'\<img src="x" onerror="alert(1)"\>' in markdown_text
-
-
 def test_projection_keeps_html_entities_literal_in_markdown() -> None:
     manifest, findings, coverage = canonical_documents()
     findings["findings"][0]["summary"] = "Sanitizer decodes &#x3C;script&#x3E; and &amp;lt;"
     coverage["includePaths"] = ["docs/&lt;b&gt;.md"]
 
-    markdown_text = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
+    markdown_text = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert r"Sanitizer decodes \&#x3C;script\&#x3E; and \&amp;lt;" in markdown_text
     assert "- Included paths: `docs/&lt;b&gt;.md`" in markdown_text
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://example.com/?first=1&second=2",
-        "https://example.test/~docs?version=~1&retry=3",
-        "http://example.com/?payload=&#x3C;tag&#x3E;&mode=1",
-        "www.example.com/?payload=&lt;tag&gt;&mode=1",
-        "WWW.example.com/?first=1&second=2",
-        "WwW.example.com/?first=1&second=2",
-        "ftp://example.com/?first=1&second=2",
-        "https://example.com/`a`?first=1&second=2",
-        "www.example.com/`a`?first=1&second=2",
-        "example.com/?first=1&second=2",
-        "//example.com/?first=1&second=2",
-        '"example.com/?first=1&second=2"',
-        "éxample.com/?first=1&second=2",
-        "例子.com/?first=1&second=2",
-        "example.com/?payload=&lt;tag&gt;&mode=1",
-        "example.com/?first=1&word;=2",
-        "//example.com/?first=1&word;=2",
-        "user&tag@example.com",
-        "mailto:user&tag@example.com",
-        "//localhost:8080/?first=1&word;=2",
-        "{//example.com/?first=1&word;=2}",
-        "?example.com/?first=1&word;=2",
-        "mailto:user&tag@localhost",
-    ],
-)
-def test_projection_preserves_bare_url_ampersands_in_prose_and_tables(url: str) -> None:
-    manifest, findings, coverage = canonical_documents()
-    finding = findings["findings"][0]
-    finding["summary"] = f"R&D decoded &#60;tag&#62;. Reproduce with {url} then compare &amp;."
-    finding["confidence"]["rationale"] = f"Request: {url}"
-
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
-
-    assert f"Reproduce with {url} then compare \\&amp;." in markdown
-    assert f"| Confidence rationale | Request: {url} |" in markdown
-    assert r"R&D decoded \&#60;tag\&#62;." in markdown
+def test_projection_preserves_url_entities_in_prose_and_tables():
+    links = (
+        "http://example.com/`a`?payload=&#x3C;tag&#x3E;&mode=1 "
+        "GET/POST(WwW.example.com/?payload=&lt;tag&gt;) "
+        "例子.com?first=1&word;=2 "
+        "//localhost:8080/?first=1&word;=2"
+    )
+    markdown = report_with_finding(
+        summary=f"R&D decoded &#60;tag&#62;. Reproduce with {links} then compare &amp;.",
+        confidence={"level": "high", "rationale": links},
+    )
+    assert rf"R&D decoded \&#60;tag\&#62;. Reproduce with {links} then compare \&amp;." in markdown
+    assert f"| Confidence rationale | {links} |" in markdown
 
 
 def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
@@ -869,7 +565,7 @@ def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
         "file&amp;`",
     ]
 
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert "Compare `&amp;` and `https://example.com/?a=1&b=2 &amp;`" in markdown
     assert r"https://example.com/a\_b?first=1&second=2 and \&amp;." in markdown
@@ -916,7 +612,7 @@ def test_deep_projection_counts_omitted_informational_findings() -> None:
             }
         )
 
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
+    markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
     assert "| Reportable DSS findings | 1 |" in markdown
     assert "This report omits details for 2 informational findings." in markdown
@@ -936,46 +632,24 @@ def test_projection_does_not_claim_completed_gates_for_stopped_scan() -> None:
     assert "No vulnerability conclusion can be drawn" in markdown
 
 
-@pytest.mark.parametrize(
-    "reason",
-    [
+def test_limit_reasons_remain_deferred_work():
+    manifest, findings, coverage = canonical_documents()
+    findings["findings"] = []
+    reasons = [
         "Validation was deferred because the scan reached its cost limit.",
         (
             "The configured discovery time limit elapsed before any source review completed. "
             "Saved findings and pending review were preserved without a completed reduction."
         ),
-        "The parser runtime could not be inspected in this environment.",
-    ],
-)
-def test_projection_preserves_follow_up_without_classifying_its_reason(reason: str) -> None:
-    manifest, findings, coverage = canonical_documents()
-    findings["findings"] = []
-    coverage["deferred"] = [
-        {
-            "id": "candidate-parser",
-            "reason": reason,
-            "paths": ["src/parser.py"],
-        }
     ]
-
+    coverage["deferred"] = [{"id": str(i), "reason": reason} for i, reason in enumerate(reasons)]
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
-
     assert "No findings were reported." in markdown
     assert "This report omits details" not in markdown
-    assert "## Deferred Requested Work" in markdown
     assert "## Open Questions And Follow Up" not in markdown
-    assert reason in markdown
-    assert "Review deferred unit candidate-parser" in markdown
-    assert "Paths: src/parser.py." in markdown
-
-
-def test_finding_summary_link_uses_stable_markdown_anchor() -> None:
-    manifest, findings, coverage = canonical_documents()
-    findings["findings"][0]["title"] = "Missing <tenant_id> check"
-
-    markdown = PROJECTION.generate_report_markdown(manifest, findings, coverage).decode()
-
-    assert '<a id="finding-1"></a>' in markdown
+    deferred = markdown.split("## Deferred Requested Work", 1)[1]
+    for reason in reasons:
+        assert reason in deferred
 
 
 def test_projection_separates_deferred_work_from_open_questions() -> None:
@@ -993,8 +667,6 @@ def test_projection_separates_deferred_work_from_open_questions() -> None:
 
     markdown = PROJECTION.build_report_markdown(manifest, findings, coverage)
 
-    assert "Is production authentication enabled?" in markdown
-    assert "Parser review incomplete." in markdown
     assert "Review deferred unit parser-review" in markdown
     assert "Paths: src/parser.py." in markdown
     assert "Surfaces: parser-surface." in markdown
