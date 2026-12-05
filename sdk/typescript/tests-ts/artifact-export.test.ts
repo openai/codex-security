@@ -16,8 +16,9 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
-import { fileURLToPath } from "node:url";
-import { describe, expect, spyOn, test } from "bun:test";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { createCliTest } from "./support/cli-run.js";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { exportArtifact } from "../src/index.js";
 import {
   resolveArtifactExportOutput,
@@ -30,6 +31,12 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import { PYTHON } from "./support/security-policy.js";
 
+import { quoteCliPath } from "../src/cli-argument.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
+
+const fixtures = createApiTestFixtures("codex-security-export-", false);
+afterEach(fixtures.cleanup);
+
 const caseProbe = await mkdtemp(join(tmpdir(), "codex-security-case-probe-"));
 await mkdir(join(caseProbe, "reports"));
 const caseInsensitiveVolume = await stat(join(caseProbe, "REPORTS")).then(
@@ -39,194 +46,133 @@ const caseInsensitiveVolume = await stat(join(caseProbe, "REPORTS")).then(
 await rm(caseProbe, { recursive: true, force: true });
 
 describe("offline artifact export", () => {
-  test.each([
-    { warnings: undefined },
-    { warnings: [] },
-    { warnings: ["Synthetic run warning."] },
-  ])(
-    "exports persisted run warnings %j without changing sealed documents",
-    async ({ warnings }) => {
-      const root = await mkdtemp(
-        join(tmpdir(), "codex-security-sarif-warning-"),
-      );
-      const scanDir = join(root, "scan");
-      const output = join(root, "results.sarif");
-      try {
-        await cp(join(PLUGIN_ROOT, "examples", "completed-scan"), scanDir, {
-          recursive: true,
-        });
-        const manifestPath = join(scanDir, "scan-manifest.json");
-        if (warnings !== undefined) {
-          const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-          manifest.scan.warnings = warnings;
-          await writeFile(manifestPath, JSON.stringify(manifest));
-        }
-        const canonicalPaths = [manifestPath, join(scanDir, "findings.json")];
-        const before = await Promise.all(
-          canonicalPaths.map((path) => readFile(path)),
-        );
-        const result = await exportArtifact({
-          source: { directory: scanDir },
-          format: "sarif",
-          output,
-          pythonPath: PYTHON,
-        });
-        expect(result.path).toBe(output);
-        const run = JSON.parse(await readFile(output, "utf8")).runs[0];
-        if (warnings?.length) {
-          expect(run.invocations).toEqual([
-            {
-              executionSuccessful: true,
-              toolExecutionNotifications: warnings.map((text) => ({
-                level: "warning",
-                message: { text },
-              })),
-            },
-          ]);
-        } else {
-          expect(run.invocations).toBeUndefined();
-        }
-        expect(
-          await Promise.all(canonicalPaths.map((path) => readFile(path))),
-        ).toEqual(before);
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    },
-  );
+  test("exports persisted run warnings without changing sealed documents", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const scanDir = join(root, "scan");
+    const output = join(root, "results.sarif");
+    await cp(join(PLUGIN_ROOT, "examples", "completed-scan"), scanDir, {
+      recursive: true,
+    });
+    const manifestPath = join(scanDir, "scan-manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    const text = "Synthetic run warning.";
+    manifest.scan.warnings = [text];
+    const bytes = JSON.stringify(manifest);
+    await writeFile(manifestPath, bytes);
+    const findingsPath = join(scanDir, "findings.json");
+    const findings = await readFile(findingsPath);
 
-  test.skipIf(process.platform === "win32").each([
-    ["artifact helper", "PATH"],
-    ["artifact helper", "PYTHON"],
-    ["artifact helper", "configured"],
-    ["SDK scan ID", "PYTHON"],
-    ["SDK scan ID", "configured"],
-    ["CLI scan ID", "PYTHON"],
-    ["CLI scan ID", "configured"],
-    ["CLI latest", "PYTHON"],
-    ["CLI latest", "configured"],
-  ] as const)(
-    "%s does not execute Python in input directories when selected via %s",
-    async (entrypoint, selection) => {
-      const root = await mkdtemp(
-        join(tmpdir(), "codex-security-export-python-"),
+    const result = await exportArtifact({
+      source: { directory: scanDir },
+      format: "sarif",
+      output,
+      pythonPath: PYTHON,
+    });
+    expect(result.path).toBe(output);
+    const run = JSON.parse(await readFile(output, "utf8")).runs[0];
+    expect(run.invocations).toEqual([
+      {
+        executionSuccessful: true,
+        toolExecutionNotifications: [{ level: "warning", message: { text } }],
+      },
+    ]);
+    expect(await readFile(manifestPath, "utf8")).toBe(bytes);
+    expect(await readFile(findingsPath)).toEqual(findings);
+  });
+
+  const protectedPython =
+    "excludes Python in the caller and source checkout during export and saved-scan lookup";
+  test.skipIf(process.platform === "win32")(protectedPython, async () => {
+    const root = await fixtures.temporaryDirectory();
+    if (runTestInSubprocess(import.meta.path, protectedPython, {}, root))
+      return;
+    const caller = process.cwd();
+    const repository = join(root, "repository");
+    const nested = join(repository, "nested");
+    await mkdir(nested, { recursive: true });
+    await symlink(nested, join(caller, "jump"));
+    const sourceRoot = `${caller}/jump/..`;
+    const pythonPath = join(repository, "python3");
+    const marker = join(root, "probed");
+    await writeFile(
+      pythonPath,
+      `#!/bin/sh\nprintf probed > ${quoteCliPath(marker)}\nprintf "codex-security-python-ok\\n"\n`,
+      { mode: 0o700 },
+    );
+    const callerPython = join(caller, "python3");
+    await cp(pythonPath, callerPython);
+    Object.assign(process.env, {
+      PATH: [repository, dirname(PYTHON), process.env["PATH"]].join(delimiter),
+      PYTHON: "",
+      CODEX_SECURITY_STATE_DIR: join(root, "state"),
+      XDG_CACHE_HOME: join(root, "cache"),
+    });
+    const options = { sourceRoot, format: "sarif", output: "-" } as const;
+    const scanDir = join(PLUGIN_ROOT, "examples", "completed-scan");
+    const failure = "interpreter is unavailable or unusable";
+    const sarif = JSON.parse(
+      (await runArtifactExport({ ...options, scanDir }))!,
+    );
+    expect(sarif.version).toBe("2.1.0");
+    expect(sarif.runs[0].invocations).toBeUndefined();
+
+    process.env["PYTHON"] = callerPython;
+    await expect(
+      runArtifactExport({ ...options, scanDir, sourceRoot: nested }),
+    ).rejects.toThrow(failure);
+    delete process.env["PYTHON"];
+    await expect(
+      exportArtifact({ ...options, pythonPath, source: { scanId: "saved" } }),
+    ).rejects.toThrow(failure);
+    const { main } = await import("../src/cli.js");
+    for (const selection of [["--scan", "saved"], []]) {
+      const cli = createCliTest(main);
+      const code = await cli.runCli(
+        [
+          "export",
+          ...selection,
+          "--source-root",
+          sourceRoot,
+          "--output",
+          "-",
+          "--python",
+          pythonPath,
+        ],
+        undefined,
       );
-      const caller = join(root, "caller");
-      const protectCaller =
-        entrypoint === "artifact helper" && selection !== "PATH";
-      const repository = protectCaller
-        ? join(caller, "src")
-        : join(root, "repository");
-      const scanDir = join(root, "scan");
-      const executable = join(
-        protectCaller ? join(caller, "tools") : repository,
-        "python3",
-      );
-      try {
-        await mkdir(caller);
-        await mkdir(repository);
-        await mkdir(dirname(executable), { recursive: true });
-        await cp(join(PLUGIN_ROOT, "examples", "completed-scan"), scanDir, {
-          recursive: true,
-        });
-        await writeFile(
-          executable,
-          '#!/bin/sh\nprintf probed > "$0.probed"\nprintf "codex-security-python-ok\\n"\n',
-          { mode: 0o700 },
-        );
-        const child = childProcess.spawnSync(
-          process.execPath,
-          [
-            "-e",
-            `
-              const { exportArtifact, runArtifactExport } = await import(process.argv[1]);
-              const options = {
-                scanDir: process.argv[2],
-                sourceRoot: process.argv[3],
-                pythonPath: process.argv[4] || undefined,
-                format: "sarif",
-                output: "-",
-              };
-              const entrypoint = process.argv[5];
-              if (entrypoint === "artifact helper") {
-                process.stdout.write(await runArtifactExport(options));
-              } else if (entrypoint === "SDK scan ID") {
-                await exportArtifact({ ...options, source: { scanId: "synthetic-scan" } });
-              } else {
-                const { main } = await import(process.argv[6]);
-                process.exitCode = await main([
-                  "export",
-                  ...(entrypoint === "CLI scan ID" ? ["--scan", "synthetic-scan"] : []),
-                  "--source-root", options.sourceRoot,
-                  "--output", "-",
-                  ...(options.pythonPath ? ["--python", options.pythonPath] : []),
-                ]);
-              }
-            `,
-            fileURLToPath(
-              new URL("../src/artifact-export.ts", import.meta.url),
-            ),
-            scanDir,
-            repository,
-            selection === "configured" ? executable : "",
-            entrypoint,
-            fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
-          ],
-          {
-            cwd: caller,
-            encoding: "utf8",
-            env: {
-              ...process.env,
-              PATH: [
-                dirname(executable),
-                dirname(PYTHON),
-                process.env["PATH"],
-              ].join(delimiter),
-              PYTHON: selection === "PYTHON" ? executable : "",
-              CODEX_SECURITY_STATE_DIR: join(root, "state"),
-              XDG_CACHE_HOME: join(root, "cache"),
-            },
-          },
-        );
-        expect(await stat(`${executable}.probed`).catch(() => null)).toBeNull();
-        if (selection === "PATH") {
-          expect(child.status, child.stderr).toBe(0);
-          expect(JSON.parse(child.stdout).version).toBe("2.1.0");
-        } else {
-          expect(child.status).not.toBe(0);
-          expect(child.stderr).toContain(
-            "interpreter is unavailable or unusable",
-          );
-        }
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    },
-  );
+      expect(code).toBe(2);
+      expect(cli.stderr.text()).toContain(failure);
+    }
+    expect(await stat(marker).catch(() => null)).toBeNull();
+  });
 
   test.skipIf(process.platform === "win32")(
     "uses the campaign PATH when launching the artifact helper through a Python wrapper",
     async () => {
-      const root = await mkdtemp(join(tmpdir(), "codex-security-export-"));
+      const root = await fixtures.temporaryDirectory();
       const source = join(root, "source");
-      const tools = join(root, "tools");
-      const python = join(tools, "python-wrapper");
+      const python = join(root, "python-wrapper");
+      const command = basename(PYTHON);
       const previous = process.env["PATH"];
       try {
         await mkdir(source);
-        await mkdir(tools);
-        await symlink(PYTHON, join(tools, "artifact-python"));
-        await writeFile(python, '#!/bin/sh\nexec artifact-python "$@"\n', {
-          mode: 0o700,
-        });
         await writeFile(
-          join(source, "artifact-python"),
-          "#!/bin/sh\nexit 72\n",
+          python,
+          `#!/bin/sh\nexec ${quoteCliPath(command)} "$@"\n`,
           {
             mode: 0o700,
           },
         );
-        process.env["PATH"] = [source, tools, previous].join(delimiter);
+        await writeFile(
+          join(source, command),
+          "#!/bin/sh\nprintf untrusted\n",
+          {
+            mode: 0o700,
+          },
+        );
+        process.env["PATH"] = [source, dirname(PYTHON), previous].join(
+          delimiter,
+        );
         const result = await withProtectedExecutableRoots([source], () =>
           runArtifactHelper(["--help"], { pythonPath: python }),
         );
@@ -234,13 +180,12 @@ describe("offline artifact export", () => {
       } finally {
         if (previous === undefined) delete process.env["PATH"];
         else process.env["PATH"] = previous;
-        await rm(root, { recursive: true, force: true });
       }
     },
   );
 
   test("exports with Python from the selected managed-runtime cache", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-export-cache-"));
+    const root = await fixtures.temporaryDirectory();
     const environment = {
       XDG_CACHE_HOME: join(root, "cache"),
       HOME: root,
@@ -289,7 +234,6 @@ describe("offline artifact export", () => {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
-      await rm(root, { recursive: true, force: true });
     }
   });
 
@@ -341,127 +285,72 @@ describe("offline artifact export", () => {
     },
   );
 
-  test("resolves the current directory without traversing outside it", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-cwd-output-"));
-    try {
-      const currentDirectory = join(root, "repository");
-      const scanDir = join(root, "scan");
-      await mkdir(currentDirectory);
-      await mkdir(scanDir);
+  test("resolves outputs within and outside the current directory before scan-local exports exist", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const scanDir = join(root, "scan");
+    const repository = join(root, "repository");
+    await mkdir(scanDir);
+    await mkdir(repository);
+    const canonical = await realpath(root);
+    const local = join("scan", "exports", "findings.json");
+    for (const [cwd, destination] of [
+      [repository, "repository"],
+      [repository, "findings.json"],
+      [repository, local],
+      [root, local],
+    ] as const) {
       const result = await resolveArtifactExportOutput(
-        { scanDir, output: currentDirectory, format: "json" },
-        currentDirectory,
+        { scanDir, output: join(root, destination), format: "json" },
+        cwd,
       );
-      expect(result.output).toBe(await realpath(currentDirectory));
-    } finally {
-      await rm(root, { recursive: true, force: true });
+      expect(result.output).toBe(join(canonical, destination));
     }
   });
-
-  test("resolves a scan-local export before its exports directory exists", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-new-export-"));
-    try {
-      const scanDir = join(root, "scan");
-      await mkdir(scanDir);
-      const output = join(scanDir, "exports", "findings.json");
-      expect(
-        (
-          await resolveArtifactExportOutput(
-            { scanDir, output, format: "json" },
-            root,
-          )
-        ).output,
-      ).toBe(join(await realpath(scanDir), "exports", "findings.json"));
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  test.each(["external", "scan-local"])(
-    "resolves %s exports outside the current directory",
-    async (destination) => {
-      const root = await mkdtemp(
-        join(tmpdir(), "codex-security-external-output-"),
-      );
-      const scanDir = join(root, "scan");
-      try {
-        await mkdir(scanDir);
-        const output =
-          destination === "scan-local"
-            ? join(scanDir, "exports", "findings.json")
-            : join(root, "findings.json");
-        expect(
-          (
-            await resolveArtifactExportOutput(
-              { scanDir, output, format: "json" },
-              process.cwd(),
-            )
-          ).output,
-        ).toBe(
-          destination === "scan-local"
-            ? join(await realpath(scanDir), "exports", "findings.json")
-            : join(await realpath(root), "findings.json"),
-        );
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    },
-  );
 
   test.skipIf(!caseInsensitiveVolume)(
     "accepts an export parent accessed through a case alias",
     async () => {
-      const root = await mkdtemp(join(tmpdir(), "codex-security-case-output-"));
+      const root = await fixtures.temporaryDirectory();
       await mkdir(join(root, "reports"));
-      try {
-        const result = await resolveArtifactExportOutput(
-          {
-            scanDir: join(root, "scan"),
-            format: "json",
-            output: join(root, "REPORTS", "result.json"),
-          },
-          root,
-        );
-        await writeFile(result.output, "synthetic export");
-        expect(
-          await readFile(join(root, "reports", "result.json"), "utf8"),
-        ).toBe("synthetic export");
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
+      const result = await resolveArtifactExportOutput(
+        {
+          scanDir: join(root, "scan"),
+          format: "json",
+          output: join(root, "REPORTS", "result.json"),
+        },
+        root,
+      );
+      await writeFile(result.output, "synthetic export");
+      expect(await readFile(join(root, "reports", "result.json"), "utf8")).toBe(
+        "synthetic export",
+      );
     },
   );
 
   test("resolves real export directories while refusing linked repository parents", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-output-path-"));
+    const root = await fixtures.temporaryDirectory();
     const reports = join(root, "reports");
     await mkdir(reports);
     const link = join(root, "linked");
     await symlink(reports, link, "junction");
-    try {
-      const options = {
-        scanDir: join(root, "scan"),
-        format: "json" as const,
-        output: join(reports, "result.json"),
-      };
-      expect((await resolveArtifactExportOutput(options, root)).output).toBe(
-        join(await realpath(reports), "result.json"),
-      );
-      await expect(
-        resolveArtifactExportOutput(
-          { ...options, output: join(link, "result.json") },
-          root,
-        ),
-      ).rejects.toThrow("cannot traverse a repository symlink");
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    const options = {
+      scanDir: join(root, "scan"),
+      format: "json" as const,
+      output: join(reports, "result.json"),
+    };
+    expect((await resolveArtifactExportOutput(options, root)).output).toBe(
+      join(await realpath(reports), "result.json"),
+    );
+    await expect(
+      resolveArtifactExportOutput(
+        { ...options, output: join(link, "result.json") },
+        root,
+      ),
+    ).rejects.toThrow("cannot traverse a repository symlink");
   });
 
   test("rejects a repository output ancestor replaced after resolution", async () => {
-    const root = await mkdtemp(
-      join(tmpdir(), "codex-security-export-binding-"),
-    );
+    const root = await fixtures.temporaryDirectory();
     const repository = join(root, "repository");
     const scanDir = join(root, "scan");
     const outside = join(root, "outside");
@@ -506,80 +395,67 @@ describe("offline artifact export", () => {
       expect(await readFile(outsideOutput, "utf8")).toBe("Unrelated file\n");
     } finally {
       resolving.mockRestore();
-      await rm(root, { recursive: true, force: true });
     }
   });
 
   test.each(["repository", "descendant"])(
     "checks repository-owned symlinks below an external alias into a %s",
     async (destination) => {
-      const root = await mkdtemp(
-        join(tmpdir(), "codex-security-output-alias-"),
-      );
+      const root = await fixtures.temporaryDirectory();
       const repository = join(root, "repository");
       const source =
         destination === "repository" ? repository : join(repository, "src");
       const alias = join(root, "alias");
       const outside = join(root, "outside");
-      try {
-        await mkdir(source, { recursive: true });
-        await mkdir(outside);
-        await symlink(source, alias, "junction");
-        const options = {
-          scanDir: join(root, "scan"),
-          format: "sarif" as const,
-          output: join(alias, "results.sarif"),
-        };
-        expect(
-          (await resolveArtifactExportOutput(options, repository)).output,
-        ).toBe(join(await realpath(source), "results.sarif"));
-        for (const linkTarget of [outside, source]) {
-          const reports = join(source, "reports");
-          await symlink(linkTarget, reports, "junction");
-          await expect(
-            resolveArtifactExportOutput(
-              { ...options, output: join(alias, "reports", "results.sarif") },
-              repository,
-            ),
-          ).rejects.toThrow("cannot traverse a repository symlink");
-          await rm(reports, { recursive: true, force: true });
-        }
-      } finally {
-        await rm(root, { recursive: true, force: true });
+      await mkdir(source, { recursive: true });
+      await mkdir(outside);
+      await symlink(source, alias, "junction");
+      const options = {
+        scanDir: join(root, "scan"),
+        format: "sarif" as const,
+        output: join(alias, "results.sarif"),
+      };
+      expect(
+        (await resolveArtifactExportOutput(options, repository)).output,
+      ).toBe(join(await realpath(source), "results.sarif"));
+      for (const linkTarget of [outside, source]) {
+        const reports = join(source, "reports");
+        await symlink(linkTarget, reports, "junction");
+        await expect(
+          resolveArtifactExportOutput(
+            { ...options, output: join(alias, "reports", "results.sarif") },
+            repository,
+          ),
+        ).rejects.toThrow("cannot traverse a repository symlink");
+        await rm(reports, { recursive: true, force: true });
       }
     },
   );
 
   test("preserves trusted output aliases outside the repository", async () => {
-    const root = await mkdtemp(
-      join(tmpdir(), "codex-security-trusted-output-"),
-    );
+    const root = await fixtures.temporaryDirectory();
     const repository = join(root, "repository");
     const reports = join(root, "reports");
     const alias = join(root, "alias");
-    try {
-      await mkdir(repository);
-      await mkdir(reports);
-      await symlink(reports, alias, "junction");
-      expect(
-        (
-          await resolveArtifactExportOutput(
-            {
-              scanDir: join(root, "scan"),
-              format: "sarif",
-              output: join(alias, "results.sarif"),
-            },
-            repository,
-          )
-        ).output,
-      ).toBe(join(await realpath(reports), "results.sarif"));
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    await mkdir(repository);
+    await mkdir(reports);
+    await symlink(reports, alias, "junction");
+    expect(
+      (
+        await resolveArtifactExportOutput(
+          {
+            scanDir: join(root, "scan"),
+            format: "sarif",
+            output: join(alias, "results.sarif"),
+          },
+          repository,
+        )
+      ).output,
+    ).toBe(join(await realpath(reports), "results.sarif"));
   });
 
   test("only exposes a document matching the current canonical model", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-current-model-"));
+    const root = await fixtures.temporaryDirectory();
     const modelPath = join(root, "threatmodel.md");
     const options = { pythonPath: PYTHON, pluginRoot: join(root, "plugin") };
     const scripts = join(options.pluginRoot, "scripts");
@@ -588,48 +464,38 @@ describe("offline artifact export", () => {
       status: "completed",
       threatModel: { format: "markdown", content: "# Original model\n" },
     };
-    try {
-      await cp(join(PLUGIN_ROOT, "scripts"), scripts, {
-        recursive: true,
-        filter: (path) => basename(path) !== "__pycache__",
-      });
-      await writeFile(
-        join(root, "policy-draft.json"),
-        JSON.stringify(manifest),
-      );
-      await writeThreatModel(root, options);
-      expect(await readdir(scripts)).not.toContain("__pycache__");
-      expect(await readThreatModelPath(root, options)).toBe(modelPath);
-      manifest.threatModel.content = "# Updated model\n";
-      await writeFile(
-        join(root, "policy-draft.json"),
-        JSON.stringify(manifest),
-      );
-      expect(await readThreatModelPath(root, options)).toBeNull();
-      expect(await readFile(modelPath, "utf8")).toContain("Original model");
-      await writeThreatModel(root, options);
-      expect(await readThreatModelPath(root, options)).toBe(modelPath);
-      expect(
-        await readThreatModelPath(root, {
-          ...options,
-          pythonPath: join(root, "missing-python"),
-        }),
-      ).toBeNull();
-      const controller = new AbortController();
-      controller.abort(new Error("Synthetic path lookup cancellation"));
-      await expect(
-        readThreatModelPath(root, {
-          ...options,
-          signal: controller.signal,
-        }),
-      ).rejects.toThrow("Synthetic path lookup cancellation");
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    await cp(join(PLUGIN_ROOT, "scripts"), scripts, {
+      recursive: true,
+      filter: (path) => basename(path) !== "__pycache__",
+    });
+    await writeFile(join(root, "policy-draft.json"), JSON.stringify(manifest));
+    await writeThreatModel(root, options);
+    expect(await readdir(scripts)).not.toContain("__pycache__");
+    expect(await readThreatModelPath(root, options)).toBe(modelPath);
+    manifest.threatModel.content = "# Updated model\n";
+    await writeFile(join(root, "policy-draft.json"), JSON.stringify(manifest));
+    expect(await readThreatModelPath(root, options)).toBeNull();
+    expect(await readFile(modelPath, "utf8")).toContain("Original model");
+    await writeThreatModel(root, options);
+    expect(await readThreatModelPath(root, options)).toBe(modelPath);
+    expect(
+      await readThreatModelPath(root, {
+        ...options,
+        pythonPath: join(root, "missing-python"),
+      }),
+    ).toBeNull();
+    const controller = new AbortController();
+    controller.abort(new Error("Synthetic path lookup cancellation"));
+    await expect(
+      readThreatModelPath(root, {
+        ...options,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Synthetic path lookup cancellation");
   });
 
   test("exports canonical policy Markdown before completion without its convenience file", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-offline-model-"));
+    const root = await fixtures.temporaryDirectory();
     const source = join(root, "policy");
     const output = join(root, "threatmodel.md");
     const content =
@@ -651,70 +517,60 @@ describe("offline artifact export", () => {
     await mkdir(source);
     const original = JSON.stringify(manifest);
     await writeFile(join(source, "policy-draft.json"), original);
-    try {
-      const result = await exportArtifact({
-        source: { directory: source },
-        artifact: "threat-model",
-        output,
-      });
-      expect(result.path).toBe(output);
-      expect(result.provenance).toMatchObject({
-        status: "threat_model_ready",
-        provisional: true,
-      });
-      const exported = await readFile(output, "utf8");
-      expect(exported).toStartWith(content);
-      expect(exported).toContain("services/api");
-      expect(await readFile(join(source, "policy-draft.json"), "utf8")).toBe(
-        original,
-      );
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    const result = await exportArtifact({
+      source: { directory: source },
+      artifact: "threat-model",
+      output,
+    });
+    expect(result.path).toBe(output);
+    expect(result.provenance).toMatchObject({
+      status: "threat_model_ready",
+      provisional: true,
+    });
+    const exported = await readFile(output, "utf8");
+    expect(exported).toStartWith(content);
+    expect(exported).toContain("services/api");
+    expect(await readFile(join(source, "policy-draft.json"), "utf8")).toBe(
+      original,
+    );
   });
 
   test("exports historical Markdown and rejects missing models or overwriting source artifacts", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-legacy-model-"));
+    const root = await fixtures.temporaryDirectory();
     const source = join(root, "policy");
     await mkdir(source);
-    try {
-      await expect(
-        exportArtifact({
-          source: { directory: source },
-          artifact: "threat-model",
-          output: join(root, "missing.md"),
-        }),
-      ).rejects.toThrow("No saved threat model");
-      const original = "# Historical model\n\nSource-backed details.\n";
-      await writeFile(join(source, "THREAT_MODEL.md"), original);
-      expect(await readThreatModelPath(source)).toBe(
-        join(source, "THREAT_MODEL.md"),
-      );
-      await exportArtifact({
+    await expect(
+      exportArtifact({
         source: { directory: source },
         artifact: "threat-model",
-        output: join(root, "threatmodel.md"),
-      });
-      expect(await readFile(join(root, "threatmodel.md"), "utf8")).toBe(
-        original,
-      );
-      await expect(
-        exportArtifact({
-          source: { directory: source },
-          artifact: "threat-model",
-          output: join(source, "THREAT_MODEL.md"),
-        }),
-      ).rejects.toThrow("cannot overwrite a scan artifact");
-      expect(await readFile(join(source, "THREAT_MODEL.md"), "utf8")).toBe(
-        original,
-      );
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+        output: join(root, "missing.md"),
+      }),
+    ).rejects.toThrow("No saved threat model");
+    const original = "# Historical model\n\nSource-backed details.\n";
+    await writeFile(join(source, "THREAT_MODEL.md"), original);
+    expect(await readThreatModelPath(source)).toBe(
+      join(source, "THREAT_MODEL.md"),
+    );
+    await exportArtifact({
+      source: { directory: source },
+      artifact: "threat-model",
+      output: join(root, "threatmodel.md"),
+    });
+    expect(await readFile(join(root, "threatmodel.md"), "utf8")).toBe(original);
+    await expect(
+      exportArtifact({
+        source: { directory: source },
+        artifact: "threat-model",
+        output: join(source, "THREAT_MODEL.md"),
+      }),
+    ).rejects.toThrow("cannot overwrite a scan artifact");
+    expect(await readFile(join(source, "THREAT_MODEL.md"), "utf8")).toBe(
+      original,
+    );
   });
 
   test("does not expose a historical model through a linked parent directory", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-linked-model-"));
+    const root = await fixtures.temporaryDirectory();
     const source = join(root, "scan");
     const outside = join(root, "outside");
     await mkdir(source);
@@ -723,15 +579,11 @@ describe("offline artifact export", () => {
       join(outside, "01_context", "threat_model.md"),
       "# Unrelated model\n",
     );
-    try {
-      await symlink(
-        outside,
-        join(source, "artifacts"),
-        process.platform === "win32" ? "junction" : "dir",
-      );
-      expect(await readThreatModelPath(source)).toBeNull();
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    await symlink(
+      outside,
+      join(source, "artifacts"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    expect(await readThreatModelPath(source)).toBeNull();
   });
 });

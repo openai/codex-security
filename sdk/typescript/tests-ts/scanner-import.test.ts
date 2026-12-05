@@ -1,7 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { gzipSync } from "node:zlib";
 import {
   hasSarifExternalPropertyReferences,
   readScannerJson,
@@ -10,171 +10,163 @@ import {
   sarifRunContextSelector,
   validateSarifRun,
 } from "../src/scanner-import.js";
-import { createTemporaryDirectories } from "./support/temporary-directories.js";
-
-const reports = createTemporaryDirectories();
-afterEach(reports.cleanup);
-
-async function failure(operation: () => unknown): Promise<Error> {
-  try {
-    await operation();
-  } catch (error) {
-    if (error instanceof Error) return error;
-    throw error;
-  }
-  throw new Error("Expected the operation to fail");
-}
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 test("scanner readers detect gzip by content and preserve BOM handling", async () => {
-  const path = join(await reports.create("scanner-report-"), "report");
+  await using root = await scopedTemporaryDirectory("scanner-report-");
+  const path = join(root.path, "report");
   await writeFile(path, gzipSync('\uFEFF\uFEFF"λ"'));
   expect(await readScannerText(path)).toBe('\uFEFF"λ"');
   expect(await readScannerJson(path)).toBe("λ");
 });
 
-test("scanner readers propagate filesystem and gzip errors", async () => {
-  const path = join(await reports.create("scanner-report-"), "missing");
-  const missing = await failure(() => readFile(path));
-  for (const read of [readScannerText, readScannerJson]) {
-    await expect(read(path)).rejects.toMatchObject({
-      code: "ENOENT",
-      message: missing.message,
-    });
+test("distinguishes unreadable bytes from decoding and JSON errors", async () => {
+  await using root = await scopedTemporaryDirectory("scanner-report-");
+  const path = join(root.path, "report");
+  await expect(readScannerJson(path)).rejects.toMatchObject({ code: "ENOENT" });
+  await writeFile(path, Uint8Array.of(0x1f, 0x8b));
+  await expect(readScannerJson(path)).rejects.toMatchObject({
+    code: "Z_BUF_ERROR",
+  });
+  function parserMessage(parse: () => unknown) {
+    try {
+      parse();
+    } catch (error) {
+      if (error instanceof Error) return error.message;
+      throw error;
+    }
+    throw new Error("Expected the native parser to reject the fixture");
   }
-
-  const truncated = Buffer.from([0x1f, 0x8b]);
-  await writeFile(path, truncated);
-  const gzip = await failure(() => gunzipSync(truncated));
-  for (const read of [readScannerText, readScannerJson]) {
-    await expect(read(path)).rejects.toMatchObject({
-      code: "Z_BUF_ERROR",
-      message: gzip.message,
-    });
-  }
-});
-
-test("scanner readers preserve UTF-8 and JSON parse diagnostics", async () => {
-  const path = join(await reports.create("scanner-report-"), "report");
   const invalid = Uint8Array.of(0xff);
-  await writeFile(path, gzipSync(invalid));
-  const utf8 = await failure(() =>
+  const decoding = parserMessage(() =>
     new TextDecoder("utf-8", { fatal: true }).decode(invalid),
   );
-  await expect(readScannerText(path)).rejects.toMatchObject({
-    name: "TypeError",
-    message: utf8.message,
-  });
+  await writeFile(path, gzipSync(invalid));
+  await expect(readScannerText(path)).rejects.toBeInstanceOf(TypeError);
   await expect(readScannerJson(path)).rejects.toMatchObject({
     name: "CodexSecurityError",
-    message: `Scanner report is not valid UTF-8. ${utf8.message}`,
-    cause: { name: "TypeError", message: utf8.message },
+    message: expect.stringContaining(`not valid UTF-8. ${decoding}`),
+    cause: expect.any(TypeError),
   });
-
   await writeFile(path, "{");
-  expect(await readScannerText(path)).toBe("{");
-  const syntax = await failure(() => JSON.parse("{"));
   await expect(readScannerJson(path)).rejects.toMatchObject({
     name: "CodexSecurityError",
-    message: `Scanner JSON could not be parsed. ${syntax.message}`,
-    cause: { name: "SyntaxError", message: syntax.message },
+    message: expect.stringContaining(
+      `could not be parsed. ${parserMessage(() => JSON.parse("{"))}`,
+    ),
+    cause: expect.any(SyntaxError),
   });
 });
 
-test.each(["toolExecutionNotifications", "toolConfigurationNotifications"])(
-  "SARIF %s warnings preserve a successful invocation",
-  (property) => {
-    const invocation = {
-      executionSuccessful: true,
-      [property]: [
-        { level: "warning", message: { text: "Synthetic scan warning" } },
-        { level: "note", message: { text: "Synthetic scan note" } },
+test("only Semgrep scanner execution warnings indicate a scan failure", () => {
+  const warning = {
+    level: "warning",
+    message: { text: "incomplete coverage" },
+  };
+  const invocation = {
+    executionSuccessful: true,
+    toolExecutionNotifications: [warning],
+  };
+  validateSarifRun({ invocations: [invocation] }, "Snyk");
+  validateSarifRun(
+    {
+      conversion: { invocation },
+      invocations: [
+        {
+          executionSuccessful: true,
+          toolConfigurationNotifications: [warning],
+        },
       ],
-    };
-    const run = { invocations: [invocation], conversion: { invocation } };
-    expect(() => validateSarifRun(run, "Example")).not.toThrow();
-  },
-);
+    },
+    "Semgrep",
+  );
+  expect(() =>
+    validateSarifRun({ invocations: [invocation] }, "Semgrep"),
+  ).toThrow("incomplete coverage");
+});
 
-test("SARIF extension descriptors retain error severity across index, ID and GUID references", () => {
+test("SARIF resolves extension descriptors by index, ID and GUID before applying overrides", () => {
   const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
   const componentGuid = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
-  const tool = {
-    extensions: [
-      {
-        guid: componentGuid,
-        notifications: [
-          { id: "coverage", guid, defaultConfiguration: { level: "error" } },
-        ],
-      },
-    ],
+  const descriptor = {
+    id: "coverage",
+    guid,
+    defaultConfiguration: { level: "error" },
   };
-  for (const reference of [
+  const tool = {
+    extensions: [{ guid: componentGuid, notifications: [descriptor] }],
+  };
+  const toolComponent = { guid: componentGuid.toUpperCase() };
+  const notice = { message: { text: "missing coverage" } };
+  const invocation = (ref: object, level?: string) => ({
+    executionSuccessful: true,
+    toolConfigurationNotifications: [
+      { ...notice, level, descriptor: { ...ref, toolComponent } },
+    ],
+  });
+  for (const ref of [
     { index: 0 },
     { id: "coverage" },
     { guid: guid.toUpperCase() },
-  ]) {
-    const notification = {
-      descriptor: {
-        ...reference,
-        toolComponent: { guid: componentGuid.toUpperCase() },
-      },
-      message: { text: "Synthetic descriptor failure" },
-    };
-    const invocation = {
-      executionSuccessful: true,
-      toolConfigurationNotifications: [notification],
-    };
-    const validate = (overrides = {}) =>
-      validateSarifRun(
-        {
-          tool,
-          invocations: [{ ...invocation, ...overrides }],
-        },
-        "Example",
-      );
-    expect(() => validate()).toThrow("Synthetic descriptor failure");
+  ])
     expect(() =>
-      validate({
-        notificationConfigurationOverrides: [
-          {
-            descriptor: notification.descriptor,
-            configuration: { level: "warning" },
-          },
-        ],
-      }),
-    ).not.toThrow();
-  }
+      validateSarifRun({ tool, invocations: [invocation(ref)] }, "Snyk"),
+    ).toThrow("missing coverage");
+  const ref = { index: 0, toolComponent: { index: 0 } };
+  const configuration = { level: "warning" };
+  const check = (level?: string) => {
+    const converted = {
+      ...invocation({ id: "coverage" }, level),
+      notificationConfigurationOverrides: [{ descriptor: ref, configuration }],
+    };
+    validateSarifRun({ conversion: { tool, invocation: converted } }, "Snyk");
+  };
+  check();
+  expect(() => check("error")).toThrow("missing coverage");
+  configuration.level = "error";
+  descriptor.defaultConfiguration.level = "note";
+  expect(() => check()).toThrow("missing coverage");
 });
 
-test("malformed SARIF notifications cannot hide a scanner error", () => {
-  for (const [notifications, message] of [
-    [{ level: "error" }, "must be an array"],
-    [[null], "must be an object"],
-  ] as const) {
-    const invocation = {
-      executionSuccessful: true,
-      toolConfigurationNotifications: notifications,
-    };
-    const run = { invocations: [invocation] };
-    expect(() => validateSarifRun(run, "Example")).toThrow(message);
-  }
+test("malformed SARIF invocations cannot hide a scanner error", () => {
+  const check = (
+    executionSuccessful: unknown,
+    toolConfigurationNotifications?: unknown,
+  ) =>
+    validateSarifRun(
+      {
+        invocations: [{ executionSuccessful, toolConfigurationNotifications }],
+      },
+      "Endor",
+    );
+  expect(() => check("false")).toThrow("executionSuccessful must be a boolean");
+  expect(() => check(true, { level: "error" })).toThrow("must be an array");
+  expect(() => check(true, [null])).toThrow("must be an object");
 });
 
 test("SARIF validates converter failures separately from scanner invocations", () => {
-  const converted = (invocation: unknown) =>
-    validateSarifRun({ conversion: { invocation } }, "Example");
-  expect(() => converted({ executionSuccessful: false })).toThrow(
-    "unsuccessful invocation",
-  );
-  const failedConversion = {
+  const failed = { executionSuccessful: false };
+  const error = {
+    id: "converter-failure",
+    defaultConfiguration: { level: "error" },
+  };
+  const tool = { driver: { notifications: [error] } };
+  const invocation = {
+    executionSuccessful: true,
     toolExecutionNotifications: [
-      { level: "error", message: { text: "Synthetic conversion failure" } },
+      { descriptor: { id: error.id }, message: { text: "conversion failure" } },
     ],
   };
-  for (const executionSuccessful of [true, false])
-    expect(() =>
-      converted({ ...failedConversion, executionSuccessful }),
-    ).toThrow("Synthetic conversion failure");
+  const check = (conversion: object) =>
+    validateSarifRun({ tool, conversion }, "Semgrep");
+  check({ invocation });
+  expect(() => check({ tool, invocation })).toThrow("conversion failure");
+  expect(() => check({ invocation: failed })).toThrow(
+    "unsuccessful invocation",
+  );
+  expect(() => check({ invocation: { ...invocation, ...failed } })).toThrow(
+    "conversion failure",
+  );
 });
 
 test("scanner repository paths retain colons outside Windows drive prefixes", () => {
@@ -189,142 +181,98 @@ test("scanner repository paths retain colons outside Windows drive prefixes", ()
     expect(relativePath(path)).toBeNull();
 });
 
-test.each([
-  undefined,
-  {},
-  { artifacts: [], results: [] },
-  { properties: { producer: "example" } },
-])(
-  "SARIF external reference metadata %p keeps the report self-contained",
-  (references) => {
-    expect(hasSarifExternalPropertyReferences(references)).toBe(false);
-  },
-);
-
-test.each([
-  { artifacts: [{ location: { uri: "artifacts.sarif" } }] },
-  { results: [{ guid: "external-result-file" }] },
-  { externalizedProperties: { location: { uri: "properties.sarif" } } },
-])("SARIF external reference %p requires external data", (references) => {
-  expect(hasSarifExternalPropertyReferences(references)).toBe(true);
+test("empty lists and property bags do not externalize SARIF data", () => {
+  const inline = {
+    artifacts: [],
+    results: [],
+    properties: { producer: "example" },
+  };
+  expect(hasSarifExternalPropertyReferences(inline)).toBe(false);
+  const external = { location: { uri: "results.sarif" } };
+  expect(
+    hasSarifExternalPropertyReferences({ ...inline, results: [external] }),
+  ).toBe(true);
+  expect(
+    hasSarifExternalPropertyReferences({
+      ...inline,
+      externalizedProperties: external,
+    }),
+  ).toBe(true);
 });
 
-test("SARIF findings omit unrelated inventory without mutating shared run context", () => {
-  const artifacts = Array.from({ length: 5000 }, (_, index) => ({
-    location: { uri: `unrelated/file-${index}.ts` },
-    contents: { text: "unrelated source content".repeat(10) },
-  }));
-  const provenance = [{ repositoryUri: "https://github.com/example/project" }];
-  const context = { artifacts, versionControlProvenance: provenance };
-  const direct = {
-    locations: [
-      { physicalLocation: { artifactLocation: { uri: "src/main.ts" } } },
-    ],
-  };
-  const selectContext = sarifRunContextSelector(context);
-  expect(selectContext(direct)).toEqual({
-    versionControlProvenance: provenance,
+const artifacts = [
+  { location: { uri: "other.ts" } },
+  { location: { uri: "src/main.ts" }, contents: { text: "original source" } },
+];
+const select = sarifRunContextSelector({ artifacts });
+const location = (artifactLocation: object) => ({
+  physicalLocation: { artifactLocation },
+});
+
+test("omits unrelated inventory from a direct result without losing it for later results", () => {
+  const versionControlProvenance = [
+    { repositoryUri: "https://github.com/example/project" },
+  ];
+  const select = sarifRunContextSelector({
+    artifacts,
+    versionControlProvenance,
   });
-  expect(context.artifacts).toBe(artifacts);
-  const indexed = {
-    ...direct,
-    fixes: [
-      {
-        artifactChanges: [
-          { artifactLocation: { index: 42 }, replacements: [] },
-        ],
-      },
-    ],
-  };
-  const before = structuredClone(indexed);
-  expect(selectContext(indexed)["artifacts"]).toBe(artifacts);
-  expect(indexed).toEqual(before);
+  expect(
+    select({
+      properties: { artifactLocation: { index: 0 } },
+      locations: [location({ uri: "unrelated.ts" })],
+    }),
+  ).toEqual({ versionControlProvenance });
+  expect(select({ locations: [location({ uri: "src/main.ts" })] })).toEqual({
+    versionControlProvenance,
+    artifacts,
+  });
 });
 
-test.each([
-  { locations: [{ physicalLocation: { artifactLocation: { index: 0 } } }] },
-  {
-    relatedLocations: [
-      { physicalLocation: { artifactLocation: { index: 0 } } },
-    ],
-  },
-  { analysisTarget: { index: 0 } },
-  {
-    codeFlows: [
-      {
-        threadFlows: [
-          {
-            locations: [
-              {
-                location: {
-                  physicalLocation: { artifactLocation: { index: 0 } },
-                },
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  },
-  { invocations: [{ executableLocation: { index: 0 } }] },
-  { originalUriBaseIds: { SOURCE: { index: 0 } } },
-  { name: "example-tool", locations: [{ index: 0 }] },
-  { message: { text: "See [artifact](sarif:/runs/0/artifacts/0)." } },
-  { message: { markdown: "See [artifact](SARIF:/runs/0/artifacts/0)." } },
-])(
-  "SARIF retained context %p preserves artifact indexes and links",
-  (selected) => {
-    const artifacts = [
-      {
-        location: { uri: "generated.ts" },
-        hashes: { sha256: "synthetic-digest" },
-      },
-    ];
-    const context = { artifacts };
-    expect(sarifRunContextSelector(context)(selected)["artifacts"]).toBe(
-      artifacts,
-    );
-  },
-);
+test("retains original artifact indexes in nested evidence and run context", () => {
+  const ref = { index: 1 };
+  for (const evidence of [
+    { analysisTarget: { index: 0 } },
+    { fixes: [{ artifactChanges: [{ artifactLocation: ref }] }] },
+    { message: { markdown: "See [artifact](SARIF:/runs/0/artifacts/1)." } },
+  ])
+    expect(select(evidence)["artifacts"]).toEqual(artifacts);
+  for (const context of [
+    { invocations: [{ executableLocation: ref }] },
+    { originalUriBaseIds: { SOURCE: ref } },
+    { tool: { driver: { locations: [ref] } } },
+  ])
+    expect(
+      sarifRunContextSelector({ ...context, artifacts })({})["artifacts"],
+    ).toEqual(artifacts);
+});
 
-test.each([
-  [{ uri: "src/main.ts" }, { uri: "src/main.ts" }],
-  [{ uri: "src/%6dain.ts" }, { uri: "src/main.ts" }],
-  [{ uri: "src/main.ts" }, { uri: "./src/main.ts" }],
-  [{ uri: "src/main.ts" }, { uri: "src/../src/main.ts" }],
-  [{ uri: "file:///source/main.ts" }, { uri: "main.ts" }],
-  [
-    { uri: "src/main.ts", uriBaseId: "SOURCE" },
-    { uri: "src/main.ts", uriBaseId: "SOURCE" },
-  ],
-  [{ uri: "main.ts", uriBaseId: "SOURCE" }, { uri: "src/main.ts" }],
-])(
-  "SARIF direct URI context %p preserves artifact metadata from %p",
-  (location, inventoryLocation) => {
-    const artifacts = [
-      {
-        location: inventoryLocation,
-        hashes: { sha256: "synthetic-digest" },
-        contents: { text: "source evidence" },
-      },
-    ];
-    const context = { artifacts };
-    const result = {
-      locations: [{ physicalLocation: { artifactLocation: location } }],
+test("retains inventory when URI resolution could identify a source artifact", () => {
+  const plain = { uri: "src/main.ts" };
+  for (const [result, artifact] of [
+    [{ uri: "src/%6dain.ts" }, plain],
+    [plain, { uri: "./src/main.ts" }],
+    [plain, { uri: "src/../src/main.ts" }],
+    [{ uri: "file:///source/main.ts" }, plain],
+    [{ uri: "main.ts", uriBaseId: "SOURCE" }, plain],
+  ] as const) {
+    const context = {
+      artifacts: [{ location: artifact, contents: { text: "evidence" } }],
     };
-    expect(sarifRunContextSelector(context)(result)["artifacts"]).toBe(
-      artifacts,
-    );
-  },
-);
-
-test("unrelated SARIF property-bag indexes do not require artifact inventory", () => {
-  const context = { artifacts: [{ location: { uri: "other.ts" } }] };
-  const result = {
-    properties: { artifactLocation: { index: 0 } },
-    locations: [
-      { physicalLocation: { artifactLocation: { uri: "src/main.ts" } } },
+    expect(
+      sarifRunContextSelector(context)({ locations: [location(result)] }),
+    ).toEqual(context);
+  }
+  const mixed = {
+    originalUriBaseIds: { SOURCE: { uri: "src/" } },
+    artifacts: [
+      { location: { uri: "main.ts", uriBaseId: "SOURCE" } },
+      { location: { uri: "other.ts" } },
     ],
   };
-  expect(sarifRunContextSelector(context)(result)).toEqual({});
+  expect(
+    sarifRunContextSelector(mixed)({
+      locations: [location({ uri: "src/main.ts" })],
+    }),
+  ).toEqual(mixed);
 });

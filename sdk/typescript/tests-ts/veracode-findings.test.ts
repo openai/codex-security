@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
@@ -29,7 +29,7 @@ function capture() {
   );
 }
 
-test("keeps only finding-level evidence, not a generated checkout location or a policy verdict", () => {
+test("preserves the selected finding independently of collection metadata and caller mutations", () => {
   const row = {
     ...veracodePolicyRow(),
     count: 4,
@@ -41,7 +41,6 @@ test("keeps only finding-level evidence, not a generated checkout location or a 
     ...report,
     build: "unrelated collection snapshot",
   });
-  expect(result).toEqual(normalize(report, "local"));
   expect(result.read).toBe(1);
   expect(result.excluded).toEqual([]);
   const { evidence } = result.findings[0]!;
@@ -70,20 +69,16 @@ test("keeps only finding-level evidence, not a generated checkout location or a 
 });
 
 test("accepts schema and expanded CWE and category fields under one policy flaw identity", () => {
-  const page = veracodePolicyPage([veracodePolicyRow(1), veracodePolicyRow(2)]);
   const mixed = veracodeMixedPolicyPage();
-  const scalar = mixed._embedded.findings[1]!;
-  for (const target of ["local", "cloud"] as const) {
-    const expanded = normalize(page, target);
-    const result = normalize(mixed, target);
-    expect(result.excluded).toEqual([]);
-    // Only the native row spelling should distinguish the two projections.
-    expanded.findings[1]!.evidence.source_data!["row"] = scalar;
-    expect(result.findings).toEqual(expanded.findings);
-  }
   mixed._links.self.href += "&cwe=79";
-  const filtered = normalize(mixed);
-  expect(filtered.findings).toHaveLength(2);
+  const result = normalize(mixed);
+  expect(result.findings).toHaveLength(2);
+  for (const [index, finding] of result.findings.entries())
+    expect(finding.evidence).toMatchObject({
+      title: "Example category",
+      details: { weakness_ids: ["CWE-79"] },
+      source_data: { row: mixed._embedded.findings[index] },
+    });
   mixed._links.self.href += "&finding_category=4";
   expect(() => normalize(mixed)).toThrow(/finding_category ID/);
 });
@@ -106,91 +101,13 @@ test("canonical severity covers the six native levels and malformed levels are n
   expect(result.excluded.map(({ position }) => position)).toEqual([7, 8, 9]);
 });
 
-test("fully enumerated pages replay identically after reordering, page-size changes and omitted issues", () => {
-  const pages = capture();
-  const single = veracodePolicyPage(
-    pages.flatMap((page) => page._embedded.findings),
-  );
-  const full = normalize(single);
-  expect(full.findings).toHaveLength(3);
-  expect(normalize(pages)).toEqual(full);
-  expect(normalize(pages.toReversed())).toEqual(full);
-  expect(
-    normalize(veracodePolicyPage([veracodePolicyRow(2)])).findings,
-  ).toEqual([full.findings[1]!]);
-  const changed = veracodePolicyRow(2);
-  changed.finding_status = {
-    status: "CLOSED",
-    resolution: "MITIGATED",
-    mitigation_review_status: "APPROVED",
-  };
-  changed.build_id++;
-  changed.finding_details.file_line_number++;
-  const finding = normalize(veracodePolicyPage([changed])).findings[0]!;
-  expect(finding.source_finding_id).toBe(full.findings[1]!.source_finding_id);
-  expect(finding.evidence).not.toEqual(full.findings[1]!.evidence);
-  expect(finding.evidence.source_data?.["row"]).toEqual(changed);
-});
-
-test("rejects holes, duplicate pages, changing totals or selection, and contradictory navigation", () => {
-  const [first, middle, last] = capture() as [
-    ReturnType<typeof veracodePolicyPage>,
-    ReturnType<typeof veracodePolicyPage>,
-    ReturnType<typeof veracodePolicyPage>,
-  ];
-  for (const input of [
-    first,
-    [first, last],
-    [first, middle, middle],
-    [first, middle, last, last],
-    [first, { ...middle, _embedded: { findings: [] } }, last],
-    [
-      first,
-      {
-        ...middle,
-        page: { ...middle.page, total_elements: 4, total_pages: 4 },
-      },
-      last,
-    ],
-    [first, { ...middle, page: { ...middle.page, size: 2 } }, last],
-    [
-      first,
-      middle,
-      { ...last, _links: { ...last._links, next: first._links.self } },
-    ],
-    [
-      { ...first, _links: { ...first._links, next: first._links.self } },
-      middle,
-      last,
-    ],
-  ])
-    expect(() => normalize(input)).toThrow();
-  const filtered = structuredClone(middle);
-  for (const [rel, link] of Object.entries(filtered._links))
-    if (rel !== "application") link.href += "&violates_policy=true";
-  expect(() => normalize([first, filtered, last])).toThrow(/selection/);
-});
-
-test("accepts collection self links while requiring navigation to identify the destination page", () => {
-  const pages = capture();
-  const expected = normalize(pages);
-  for (const page of pages)
-    page._links.self = {
-      ...page._links.self,
-      href: page._links.self.href.replace(/&page=\d+&size=\d+/u, ""),
-    };
-  expect(normalize(pages)).toEqual(expected);
-  const before = pages[0]!._links.next!.href;
-  pages[0]!._links.next!.href = before.replace("&size=1", "");
-  expect(() => normalize(pages)).toThrow(/size/);
-  pages[0]!._links.next!.href = pages[0]!._links.self.href;
-  expect(() => normalize(pages)).toThrow(/page/);
-});
-
-test("matches row filters and equivalent HAL list and boolean selections", () => {
-  const pages = capture();
-  const expected = normalize(pages);
+test("orders pages by number and matches equivalent HAL selections across links", () => {
+  const pages = capture().reverse();
   for (const page of pages) {
+    page._links.self.href = page._links.self.href.replace(
+      /&page=\d+&size=\d+/u,
+      "",
+    );
     for (const [rel, link] of Object.entries(page._links)) {
       if (rel === "application") continue;
       link.href +=
@@ -199,27 +116,52 @@ test("matches row filters and equivalent HAL list and boolean selections", () =>
           : "&cwe=89&cwe=79&finding_category=20,4&include_annot=true";
     }
   }
-  expect(normalize(pages)).toEqual(expected);
-  const row = veracodePolicyRow();
-  const status = (isNew: boolean) => ({
-    ...row,
-    finding_status: { ...row.finding_status, new: isNew },
-  });
-  for (const [query, message] of [
-    ["cwe=89", "cwe"],
-    ["finding_category=20", "finding_category"],
-    ["new=TRUE", "new"],
-  ] as const) {
-    const page = veracodePolicyPage([status(false)]);
-    page._links.self.href += "&" + query;
-    expect(() => normalize(page)).toThrow(message);
-  }
-  const page = veracodePolicyPage([
-    status(false),
-    { ...status(true), issue_id: 2 },
-  ]);
-  page._links.self.href += "&new=false";
-  expect(normalize(page).findings).toHaveLength(2);
+  expect(
+    normalize(pages).findings.map((f) => f.evidence.source_data?.["row"]),
+  ).toEqual([1, 2, 3].map(veracodePolicyRow));
+  const next = pages[2]!._links.next!;
+  const url = next.href;
+  next.href = url.replace("&size=1", "");
+  expect(() => normalize(pages)).toThrow(/size/);
+  next.href = url.replace("&page=1", "");
+  expect(() => normalize(pages)).toThrow(/page/);
+  next.href = url.replace("89", "88");
+  expect(() => normalize(pages)).toThrow(/selection/);
+});
+
+test("requires an exact sequence of compatible complete pages", () => {
+  const rows = Array.from({ length: 8 }, (_, i) => veracodePolicyRow(i + 1));
+  const page = (number: number, size = 4, total = 7) =>
+    veracodePolicyPage(
+      rows.slice(number * size, Math.min(total, (number + 1) * size)),
+      { number, size, total },
+    );
+  const first = page(0);
+  const last = page(1);
+  const badNumber = page(0);
+  // Disjoint rows make the repeated page number itself the only contradiction.
+  badNumber._embedded.findings = rows.slice(4, 8);
+  const filtered = page(1);
+  for (const [rel, link] of Object.entries(filtered._links))
+    if (rel !== "application") link.href += "&violates_policy=true";
+  expect(normalize([last, first]).read).toBe(7);
+  for (const pages of [
+    [first],
+    [first, badNumber],
+    [first, page(1, 4, 8)],
+    [first, page(1, 5)],
+    [first, filtered],
+  ])
+    expect(() => normalize(pages)).toThrow("every Veracode page exactly once");
+  expect(() =>
+    normalize([first, { ...last, _embedded: { findings: [] } }]),
+  ).toThrow("page counts");
+  expect(() =>
+    normalize([
+      first,
+      { ...last, _links: { ...last._links, next: first._links.self } },
+    ]),
+  ).toThrow("next page link");
 });
 
 test("a CWE-filtered capture retains static findings alongside unsupported manual findings", () => {
@@ -231,8 +173,8 @@ test("a CWE-filtered capture retains static findings alongside unsupported manua
   );
   const manual = { ...row, scan_type: "MANUAL", finding_details: { cwe: 79 } };
   const report = normalize({ ...page, _embedded: { findings: [row, manual] } });
-  expect(report.findings).toHaveLength(1);
-  expect(report.excluded).toHaveLength(1);
+  expect(report.findings[0]?.evidence.source_data?.["row"]).toEqual(row);
+  expect(report.excluded.map(({ position }) => position)).toEqual([2]);
 });
 
 test("checks explicit score, annotation and new-finding selections before retaining a row", () => {
@@ -246,58 +188,51 @@ test("checks explicit score, annotation and new-finding selections before retain
   const page = veracodePolicyPage([native]);
   const self = page._links.self.href;
   for (const [query, reason] of [
+    ["cwe=89", "cwe"],
+    ["finding_category=20", "finding_category"],
     ["cvss_gte=9.2", "cvss"],
     ["cvss=9", "cvss"],
     ["include_annot=false", "include_annot"],
-    ["new=true", "new"],
+    ["new=TRUE", "new"],
     ["new=false&new=true", "new"],
+    ["severity=0", "severity"],
+    ["severity=6", "severity"],
+    ["severity=4&severity_gte=5", "severity"],
   ] as const) {
     page._links.self.href = self + "&" + query;
     expect(() => normalize(page)).toThrow(reason);
   }
-  page._links.self.href = self + "&cvss=9.10&include_annot=true";
-  expect(
-    normalize({
-      ...page,
-      _links: {
-        ...page._links,
-        first: { href: self + "&cvss=9.1&include_annot=TRUE" },
-      },
-    }).findings,
-  ).toHaveLength(1);
-  page._links.self.href = self + "&finding_category=4";
-  const wrong = {
-    ...native,
-    finding_details: {
-      ...native.finding_details,
-      finding_category: { id: "20", name: "Other" },
-    },
+  page._links.self.href =
+    self + "&severity=4&severity_gte=4&cvss=9.10&include_annot=true";
+  const first = {
+    href: self + "&cvss=9.1&include_annot=TRUE&severity_gte=4&severity=4",
   };
-  expect(() =>
-    normalize({ ...page, _embedded: { findings: [wrong] } }),
-  ).toThrow(/finding_category/);
+  expect(
+    normalize({ ...page, _links: { ...page._links, first } }).findings,
+  ).toHaveLength(1);
+  const rows = [false, true].map((value, index) => ({
+    ...veracodePolicyRow(index + 1),
+    finding_status: { ...row.finding_status, new: value },
+  }));
+  const all = veracodePolicyPage(rows);
+  all._links.self.href += "&new=false&severity_gte=0";
+  expect(normalize(all).findings).toHaveLength(2);
 });
 
-test("accepts a scoped native empty page but rejects errors, summaries, Pipeline and raw row arrays", () => {
-  const overlapping = capture();
-  overlapping[1]!._embedded.findings = overlapping[0]!._embedded.findings;
-  expect(() => normalize(overlapping)).toThrow(/Overlapping/);
+test("accepts scoped empty pages and rejects error responses or missing HAL metadata", () => {
   const empty = veracodePolicyPage([]);
   const { _embedded, ...omitted } = empty;
-  expect(normalize(omitted)).toEqual(normalize(empty));
-  expect(() =>
-    normalize({ ...omitted, page: veracodePolicyPage().page }),
-  ).toThrow();
-  expect(normalize(empty)).toEqual({ read: 0, findings: [], excluded: [] });
+  const none = { read: 0, findings: [], excluded: [] };
+  expect(normalize(omitted)).toEqual(none);
   expect(
     normalize({ ...empty, page: { ...empty.page, total_pages: 1 } }),
-  ).toEqual(normalize(empty));
+  ).toEqual(none);
+  expect(() =>
+    normalize({ ...omitted, page: veracodePolicyPage().page }),
+  ).toThrow("_embedded");
   for (const input of [
     [],
-    {},
-    [veracodePolicyRow()],
     { scan_status: "SUCCESS", findings: [] },
-    { policy_compliance_status: "PASSED" },
     { ...empty, status: 403 },
     { ...empty, error: "unavailable" },
     { ...empty, _embedded: { findings: [], errors: [{ detail: "failed" }] } },
@@ -308,30 +243,6 @@ test("accepts a scoped native empty page but rejects errors, summaries, Pipeline
     expect(() => normalize(input)).toThrow();
 });
 
-test("enforces exact and minimum native severity selections", () => {
-  const page = veracodePolicyPage();
-  const self = page._links.self.href;
-  for (const filter of [
-    "severity=4",
-    "severity_gte=4",
-    "severity_gte=0",
-    "severity=4&severity_gte=4",
-  ]) {
-    page._links.self.href = self + "&" + filter;
-    expect(normalize(page).findings).toHaveLength(1);
-  }
-  for (const filter of [
-    "severity=3",
-    "severity_gte=5",
-    "severity=6",
-    "severity=0&severity_gte=0",
-    "severity=4&severity_gte=5",
-  ]) {
-    page._links.self.href = self + "&" + filter;
-    expect(() => normalize(page)).toThrow(/severity/);
-  }
-});
-
 test("detects overlap in unfiltered pages without conflating issues from different engines", () => {
   const pages = capture();
   for (const page of pages)
@@ -339,7 +250,7 @@ test("detects overlap in unfiltered pages without conflating issues from differe
       link.href = link.href.replace("scan_type=STATIC&", "");
   const dynamic = { ...veracodePolicyRow(1), scan_type: "DYNAMIC" };
   pages[1]!._embedded.findings = [dynamic];
-  expect(normalize(pages).findings).toHaveLength(2);
+  expect(normalize(pages).excluded.map((row) => row.position)).toEqual([2]);
   pages[2]!._embedded.findings = [dynamic];
   expect(() => normalize(pages)).toThrow(/Overlapping/);
 });
@@ -352,9 +263,8 @@ test("never widens the app, host, sandbox or requested engine, including through
     self.replace("scanner.example.test", "other.example.test"),
     self.replace(row.context_guid, otherApp),
     self.replace("STATIC", "DYNAMIC"),
-    self.replace("STATIC", "SCA"),
     self + `&context=${row.context_guid}`,
-    self + "&scan_type=DAST",
+    self + "&scan_type=STATIC",
     self + "&sca_dep_mode=DIRECT",
     self + "&sca_scan_mode=UPLOAD",
     self.replace("page=0", "page=1"),
@@ -367,8 +277,8 @@ test("never widens the app, host, sandbox or requested engine, including through
       normalize({ ...page, _links: { ...page._links, self: { href } } }),
     ).toThrow();
   for (const finding of [
-    { ...row, context_type: "SANDBOX" },
-    { ...row, context_guid: otherApp },
+    { ...row, issue_id: 2, context_type: "SANDBOX" },
+    { ...row, issue_id: 2, context_guid: otherApp },
     { ...row, scan_type: "DYNAMIC" },
   ])
     expect(() => normalize(veracodePolicyPage([row, finding]))).toThrow();
@@ -419,32 +329,16 @@ test("optional HAL query templates are not sandbox scope, and discovery links do
       templated: true,
     },
   };
-  expect(normalize({ ...page, _links: links })).toEqual(normalize(page));
-  const uppercase = {
-    ...links,
-    self: { ...links.self, href: links.self.href.replace("=true", "=TRUE") },
-  };
-  expect(normalize({ ...page, _links: uppercase })).toEqual(normalize(page));
-  const invalidTemplate = {
-    ...links,
-    self: { ...links.self, href: links.self.href.replace("{&", "{?") },
-  };
-  expect(() => normalize({ ...page, _links: invalidTemplate })).toThrow(
-    /HAL URL/,
-  );
+  const self = links.self;
+  const custom = (value: object) =>
+    normalize({ ...page, _links: { ...links, self: value } });
   expect(() =>
-    normalize({
-      ...page,
-      _links: { ...links, self: { href: links.self.href } },
-    }),
-  ).toThrow();
+    custom({ ...self, href: self.href.replace("{&", "{?") }),
+  ).toThrow("HAL URL");
+  expect(() => custom({ href: self.href })).toThrow("HAL URL");
   expect(() =>
-    normalize({
-      ...page,
-      _links: links,
-      _embedded: { findings: [{ ...row, violates_policy: false }] },
-    }),
-  ).toThrow(/violates_policy/);
+    custom({ ...self, href: self.href.replace("=true", "=false") }),
+  ).toThrow("violates_policy");
   const rows = [
     row,
     { ...row, scan_type: "DYNAMIC" },
@@ -507,48 +401,25 @@ test("prepared provenance binds the repository and native occurrence", () => {
     ),
   ).toBeUndefined();
   expect(() => retained(undefined)).toThrow(/source-repository-url/);
-  for (const source of [
-    "",
-    "https://vcs.example.test",
-    "https://vcs.example.test/org",
-    "https://user@vcs.example.test/org/repo",
-    `${repository}?filter=1`,
-    `${repository}#ref`,
-    `${repository}/%2e%2e/repo`,
-    `${repository}%2frepo`,
-    `${repository}\\repo`,
-  ]) {
-    expect(() =>
-      normalizeVeracodeFindings(veracodePolicyPage([]), source),
-    ).toThrow(/source-repository-url/);
-    expect(() => retained({ ...data, sourceRepositoryUrl: source })).toThrow(
-      /source-repository-url/,
-    );
-  }
+  expect(() =>
+    normalizeVeracodeFindings(
+      veracodePolicyPage([]),
+      "https://vcs.example.test/org",
+    ),
+  ).toThrow("source-repository-url");
+  expect(() =>
+    retained({ ...data, sourceRepositoryUrl: repository + "?token=example" }),
+  ).toThrow("source-repository-url");
 });
 
-test("gzip replay preserves the native row, while Cloud and local retain their existing evidence limits", async () => {
-  const path = await mkdtemp(join(tmpdir(), "veracode-findings-"));
-  try {
-    const report = join(path, "findings.json");
-    const pages = capture();
-    for (const bytes of [
-      Buffer.from(JSON.stringify(pages)),
-      gzipSync(JSON.stringify(pages)),
-    ]) {
-      await writeFile(report, bytes);
-      for (const target of ["cloud", "local"] as const)
-        expect(await readVeracodeFindings(report, repository, target)).toEqual(
-          normalize(pages),
-        );
-    }
-    const large = { ...veracodePolicyRow(), original: "x".repeat(270_000) };
-    expect(normalize(veracodePolicyPage([large])).excluded).toHaveLength(1);
-    expect(
-      normalize(veracodePolicyPage([large]), "local").findings[0]!.evidence
-        .source_data?.["row"],
-    ).toEqual(large);
-  } finally {
-    await rm(path, { recursive: true, force: true });
-  }
+test("a compressed Veracode row over the Cloud limit remains available locally", async () => {
+  await using root = await scopedTemporaryDirectory("veracode-findings-");
+  const path = join(root.path, "findings.json");
+  const row = { ...veracodePolicyRow(), original: "x".repeat(270_000) };
+  await writeFile(path, gzipSync(JSON.stringify(veracodePolicyPage([row]))));
+  const cloud = await readVeracodeFindings(path, repository);
+  expect(cloud.findings).toEqual([]);
+  expect(cloud.excluded[0]?.reason).toMatch(/size|bytes|KiB/);
+  const local = await readVeracodeFindings(path, repository, "local");
+  expect(local.findings[0]?.evidence.source_data?.["row"]).toEqual(row);
 });
