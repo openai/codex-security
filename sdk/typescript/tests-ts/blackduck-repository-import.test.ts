@@ -1,13 +1,11 @@
 import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { normalizeBlackDuckFindings } from "../src/blackduck-findings.js";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import {
-  listLocalExternalFindings,
-  prepareNormalizedLocalImport,
-} from "../src/external-findings-local.js";
+  normalizeBlackDuckFindings,
+  readBlackDuckFindings,
+} from "../src/blackduck-findings.js";
+import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import type { ExternalFinding } from "../src/external-findings.js";
 import { readVendorFindings } from "../src/wiz-findings.js";
 import { normalizeInspectorFindings } from "../src/inspector-findings.js";
@@ -21,32 +19,39 @@ import {
   inspectorRepositoryUrl,
 } from "./support/inspector-import-fixtures.js";
 import {
+  blackDuckOccurrenceId,
   blackDuckBomReport,
   blackDuckBomRow,
 } from "./support/blackduck-import-fixtures.js";
 
 test("Black Duck keeps package occurrences unassessed across replay, mitigation, and missing rows", async () => {
   const sourceRepositoryUrl = "https://git.example.test/project.git";
-  await using fixture = await localFindingsFixture({
-    remote: sourceRepositoryUrl,
-  });
-  const path = join(fixture.root, "vulnerable-components.json.gz");
-  const options = {
-    provider: "blackduck" as const,
-    sourceRepositoryUrl,
-    repository: fixture.repository,
-    sourceKey: "scanner/project-a/release-a",
-  };
-  const dependencies = { environment: fixture.environment };
+  await using fixture = await localReportFixture(
+    "report.json.gz",
+    {
+      provider: "blackduck",
+      sourceRepositoryUrl,
+      sourceKey: "scanner/project-a/release-a",
+    },
+    { remote: sourceRepositoryUrl },
+  );
   const prepare = async (input: unknown) => {
-    await writeFile(path, gzipSync(JSON.stringify(input)));
-    return prepareLocalExternalImport(path, options, dependencies);
+    await writeFile(fixture.file, gzipSync(JSON.stringify(input)));
+    return fixture.prepare();
   };
   const row = {
     ...blackDuckBomRow(),
+    extra: "x".repeat(270_000),
     packageUrl: "pkg:golang/git.example.test/team/module/v2@v2.1.0",
   };
   const first = await prepare(blackDuckBomReport([row]));
+  const cloud = await readBlackDuckFindings(
+    fixture.file,
+    "https://git.example.test/team/project",
+  );
+  expect(cloud.excluded).toMatchObject([
+    { source_finding_id: blackDuckOccurrenceId },
+  ]);
   expect((await first.import()).counts.created).toBe(1);
   expect((await (await prepare([row])).import()).counts.unchanged).toBe(1);
   const mitigated = {
@@ -62,7 +67,7 @@ test("Black Duck keeps package occurrences unassessed across replay, mitigation,
   ).toBe(1);
   await expect(
     prepare({ ...blackDuckBomReport([row]), totalCount: 20 }),
-  ).rejects.toThrow();
+  ).rejects.toThrow(/totalCount/);
   expect(
     (await (await prepare(blackDuckBomReport([]))).import()).counts,
   ).toEqual({
@@ -70,11 +75,12 @@ test("Black Duck keeps package occurrences unassessed across replay, mitigation,
     updated: 0,
     unchanged: 0,
   });
-  const records = await listLocalExternalFindings(options, dependencies);
+  const records = await fixture.read();
+  expect(records[0]?.evidence.source_data?.["row"]).toEqual(mitigated);
   expect(records).toHaveLength(1);
   expect(records[0]).toMatchObject({
     provider: "blackduck",
-    sourceFindingId: first.preview.findings[0]!.source_finding_id,
+    sourceFindingId: blackDuckOccurrenceId,
     version: 2,
     evidence: {
       packages: [
@@ -95,22 +101,67 @@ test("Black Duck keeps package occurrences unassessed across replay, mitigation,
       "local",
     ).findings,
   );
-  await expect(
-    prepareNormalizedLocalImport(mixed, options, dependencies),
-  ).rejects.toThrow(/same project version/);
+  await expect(fixture.prepareNormalized(mixed)).rejects.toThrow(
+    /same project version/,
+  );
   const altered = structuredClone(first.preview);
   altered.findings[0]!.evidence.details = {
     kind: "sast",
     repository: { url: "https://github.com/example/other" },
   };
+  await expect(fixture.prepareNormalized(altered)).rejects.toThrow(
+    /retained scanner repository/i,
+  );
+});
+
+test("a retained Black Duck occurrence must still describe its original component, project and checkout", async () => {
+  const url =
+    "http://vcs.example.test:8080/org/subgroup/Example%20Repository.git/";
+  await using fixture = await localReportFixture(
+    "report.json",
+    { provider: "blackduck", sourceKey: "scanner" },
+    { remote: url },
+  );
+  const row = blackDuckBomRow();
+  const finding = normalizeBlackDuckFindings([row], url).findings[0]!;
+  const data = finding.evidence.source_data!;
+  const replay = (
+    source_data: Record<string, unknown>,
+    source_finding_id = blackDuckOccurrenceId,
+  ) =>
+    fixture.prepareNormalized({
+      read: 1,
+      excluded: [],
+      findings: [
+        { source_finding_id, evidence: { ...finding.evidence, source_data } },
+      ],
+    });
+  const { preview } = await replay(data);
+  expect(
+    preview.findings[0]?.evidence.source_data?.["sourceRepositoryUrl"],
+  ).toBe(url);
   await expect(
-    prepareNormalizedLocalImport(altered, options, dependencies),
-  ).rejects.toThrow(/retained scanner repository/i);
-  const remote = sourceRepositoryUrl + "?repo=other";
-  fixture.git("remote", "set-url", "origin", remote);
+    replay({ ...data, row: blackDuckBomRow("BDSA-2099-0002") }),
+  ).rejects.toThrow(/source finding ID/);
+  const component = row.componentVersion.replace("component-a", "component-b");
   await expect(
-    prepareNormalizedLocalImport(first.preview, options, dependencies),
-  ).rejects.toThrow(/does not match a configured remote/);
+    replay({ ...data, row: { ...row, componentVersion: component } }),
+  ).rejects.toThrow(/contradicts/);
+  await expect(
+    replay({ ...data, row: blackDuckBomRow(undefined, "release-b") }),
+  ).rejects.toThrow(/same project version/);
+  await expect(replay({ ...data, row: null })).rejects.toThrow(
+    /retained Black Duck/,
+  );
+  await expect(replay({ row }, "sdk-key")).rejects.toThrow(
+    /source-repository-url/,
+  );
+  await expect(
+    replay({ sourceRepositoryUrl: url + "?token=example" }, "sdk-key"),
+  ).rejects.toThrow(/source-repository-url/);
+  const summary = { projectVersionUrl: data["projectVersionUrl"] };
+  await replay(summary, "sdk-key");
+  await expect(replay(summary)).rejects.toThrow(/retained Black Duck/);
 });
 
 test("Black Duck binds normalized summaries to native findings and comparable remotes", async () => {
@@ -170,9 +221,6 @@ test("Black Duck binds normalized summaries to native findings and comparable re
     await expect(prepare(summary, typed("sdk-source", source))).rejects.toThrow(
       /same project version/,
     );
-    await expect(prepare(summary, native)).rejects.toThrow(
-      /same project version/,
-    );
     await expect(prepare(summary)).rejects.toThrow(
       /does not match a configured remote/,
     );
@@ -199,7 +247,6 @@ test("Black Duck binds normalized summaries to native findings and comparable re
   await expect(prepare(native, alias)).rejects.toThrow(/same project version/);
   sourceRepositories.push({ url: source, platform: "github" });
   await prepare(native, alias);
-  await prepare(typed("sdk-source", source), alias);
 
   fixture.git("remote", "set-url", "upstream", other);
   const reference = { url: other, platform: "github" as const };
@@ -208,14 +255,7 @@ test("Black Duck binds normalized summaries to native findings and comparable re
   reference.url = source;
   await expect(pending).rejects.toThrow(/same project version/);
 
-  const projected = {
-    source_finding_id: native.source_finding_id,
-    evidence: {
-      title: "Example",
-      severity: "unknown" as const,
-      source_data: { sourceRepositoryUrl: source },
-    },
-  };
+  const projected = projection(source);
   const prepareWiz = (findings: typeof report.findings, urls: string[]) =>
     prepareNormalizedLocalImport(
       { read: findings.length, findings, excluded: [] },
@@ -226,6 +266,12 @@ test("Black Duck binds normalized summaries to native findings and comparable re
       },
     );
   const second = typed("wiz-row", other);
+  const unrelated = {
+    row: {
+      componentVersion: "1.0",
+      vulnerabilityWithRemediation: { status: "open" },
+    },
+  };
   await expect(
     prepareWiz(
       [
@@ -237,18 +283,21 @@ test("Black Duck binds normalized summaries to native findings and comparable re
       [],
     ),
   ).rejects.toThrow(/retained scanner repository/i);
-  await expect(prepareWiz([projected], [other])).rejects.toThrow(
-    /reader repository/i,
-  );
   await expect(prepareWiz([projected], [source, other])).rejects.toThrow(
     /reader repository/i,
   );
-  await prepareWiz([projected, second], [source, other]);
+  await prepareWiz(
+    [
+      projected,
+      { ...second, evidence: { ...second.evidence, source_data: unrelated } },
+    ],
+    [source, other],
+  );
 });
 
 function projection(url: string): ExternalFinding {
   return {
-    source_finding_id: "blackduck-bom:" + "a".repeat(64),
+    source_finding_id: blackDuckOccurrenceId,
     evidence: {
       title: "Projected package",
       severity: "high",
@@ -305,7 +354,7 @@ test("a Wiz file can combine projected and native package repositories", async (
   record.vulnerableAsset.cloudProviderURL = remote + "/tree/main";
   const projected = {
     ...record,
-    id: projection(source).source_finding_id,
+    id: blackDuckOccurrenceId,
     sourceRepositoryUrl: source,
   };
   const normalized = async () =>

@@ -68,6 +68,10 @@ export function trivyReport() {
   };
 }
 
+export function trivyRepositoryReport(ArtifactName: string, RepoURL?: string) {
+  return { ...trivyReport(), ArtifactName, Metadata: { RepoURL } };
+}
+
 export function trivyReportWithManyLocations() {
   const report = trivyReport();
   const repeated = structuredClone(report.Results[0]!);
