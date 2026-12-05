@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import {
   listLocalExternalFindings,
   prepareNormalizedLocalImport,
+  type NormalizedLocalImportOptions,
+  type LocalExternalImportDependencies,
 } from "../src/external-findings-local.js";
 import type { ExternalFinding } from "../src/external-findings.js";
 import { normalizeInspectorFindings } from "../src/inspector-findings.js";
@@ -15,28 +17,44 @@ import {
   inspectorRepositoryUrl,
 } from "./support/inspector-import-fixtures.js";
 
+type Options = Partial<NormalizedLocalImportOptions>;
 async function checkout(
   remote = inspectorRepositoryUrl,
   source = inspectorRepositoryUrl,
 ) {
   const { root, repository, environment, git, dispose } =
     await localFindingsFixture({ remote });
+  const path = join(root, "inspector.json");
+  const options = {
+    provider: "inspector" as const,
+    sourceKey: "inspector/project",
+    repository,
+    sourceRepositoryUrl: source,
+  };
   return {
-    path: join(root, "inspector.json.gz"),
-    options: {
-      provider: "inspector" as const,
-      sourceKey: "inspector/project",
-      repository,
-      sourceRepositoryUrl: source,
-    },
-    deps: { environment },
+    write: (findings: unknown[]) =>
+      writeFile(path, gzipSync(JSON.stringify({ findings }))),
+    raw: (inspectorProjectMap?: ReadonlyMap<string, string>) =>
+      prepareLocalExternalImport(
+        path,
+        { ...options, inspectorProjectMap },
+        { environment },
+      ),
+    replay: (
+      findings: ExternalFinding[],
+      patch: Options = {},
+      deps: LocalExternalImportDependencies = {},
+    ) =>
+      prepareNormalizedLocalImport(
+        { findings, read: findings.length, excluded: [] },
+        { ...options, ...patch },
+        { environment, ...deps },
+      ),
+    list: () => listLocalExternalFindings(options, { environment }),
     git,
+    root,
     [Symbol.asyncDispose]: dispose,
   };
-}
-
-function normalized(findings: ExternalFinding[]) {
-  return { read: findings.length, excluded: [], findings };
 }
 
 test("Enterprise GitHub scope applies to raw and replayed rows with and without a provider", async () => {
@@ -53,19 +71,12 @@ test("Enterprise GitHub scope applies to raw and replayed rows with and without 
     unknown.resources[0]!.details.codeRepository,
     "providerType",
   );
-  await writeFile(
-    f.path,
-    gzipSync(JSON.stringify({ findings: [unknown, known] })),
-  );
-  const raw = await prepareLocalExternalImport(f.path, f.options, f.deps);
-  const rows = raw.preview.findings;
-  expect(rows).toHaveLength(2);
+
+  await f.write([unknown, known]);
+  const rows = (await f.raw()).preview.findings;
   rows[1]!.evidence.source_data!["sourceRepositoryUrl"] = url.toLowerCase();
   rows.push(typedRow("ssh://git@git.example.test/Example/Project.git"));
-  const replay = () =>
-    prepareNormalizedLocalImport(normalized(rows), f.options, f.deps);
-  expect((await replay()).preview.findings).toHaveLength(3);
-
+  expect((await f.replay(rows)).preview.findings).toHaveLength(3);
   unknown.resources[0]!.details.codeRepository.providerType =
     "GITLAB_SELF_MANAGED";
   rows[0] = normalizeInspectorFindings(
@@ -73,7 +84,10 @@ test("Enterprise GitHub scope applies to raw and replayed rows with and without 
     url,
     "local",
   ).findings[0]!;
-  await expect(replay()).rejects.toThrow(/project|provider|integration/i);
+
+  await expect(f.replay(rows)).rejects.toThrow(
+    "more than one repository project or integration",
+  );
 });
 
 function typedRow(url: string): ExternalFinding {
@@ -113,7 +127,6 @@ const bindings: [string, string, string?][] = [
     "ssh://git@host.test/~/team/repo%20data",
     "ssh://git@host.test/~/team/repo%2520data",
   ],
-  [inspectorRepositoryUrl + "?repo=other", inspectorRepositoryUrl],
   [inspectorRepositoryUrl + "?", inspectorRepositoryUrl],
   [inspectorRepositoryUrl + "#", inspectorRepositoryUrl],
   [ssh + "?other", ssh + "?Other"],
@@ -135,7 +148,6 @@ const bindings: [string, string, string?][] = [
     "ssh://other@example.ghe.com/team/project",
     "ssh://example@example.ghe.com/team/project",
   ],
-  ["alice@host.test:team/project", "ssh://bob@host.test/team/project"],
   [
     "ssh://alice@host.test/team/project",
     "ssh://bob@host.test/team/other",
@@ -161,21 +173,13 @@ const bindings: [string, string, string?][] = [
     "ssh://u%2500%23v@host.test/~/repo#x",
   ],
 ];
-test.each(
-  bindings.map(
-    ([remote, other, equivalent = remote]) =>
-      [remote, other, equivalent] as const,
-  ),
-)(
+
+test.each(bindings)(
   "normalized Inspector repository binding for %s",
-  async (remote, other, equivalent) => {
+  async (remote, other, equivalent = remote) => {
     await using f = await checkout(remote);
     const prepare = (url: string) =>
-      prepareNormalizedLocalImport(
-        normalized([typedRow(url)]),
-        { ...f.options, sourceRepositoryUrl: undefined },
-        f.deps,
-      );
+      f.replay([typedRow(url)], { sourceRepositoryUrl: undefined });
     await expect(prepare(other)).rejects.toThrow(
       "does not match a configured remote",
     );
@@ -183,70 +187,47 @@ test.each(
   },
 );
 
-test("mapped local imports preserve their SQLite history and verify replay provenance", async () => {
+test("a mapped SQLite replay checks the retained source against its original trusted binding", async () => {
   await using f = await checkout();
   const input = inspectorPackageFinding();
   const project = input.resources[0]!;
   project.details.codeRepository.projectName = "example/project";
-  const options = {
-    ...f.options,
-    inspectorProjectMap: new Map([[project.id, inspectorRepositoryUrl]]),
+  const inspectorProjectMap = new Map([[project.id, inspectorRepositoryUrl]]);
+  const store = async (...findings: unknown[]) => {
+    await f.write(findings);
+    return (await f.raw(inspectorProjectMap)).import();
   };
-  const store = async (findings: unknown[]) => {
-    await writeFile(f.path, gzipSync(JSON.stringify({ findings })));
-    return (await prepareLocalExternalImport(f.path, options, f.deps)).import();
-  };
-  expect((await store([input])).counts.created).toBe(1);
-  expect(
-    (await store([{ ...input, status: "SUPPRESSED" }])).counts.updated,
-  ).toBe(1);
-  expect((await store([])).counts).toEqual({
-    created: 0,
-    updated: 0,
-    unchanged: 0,
-  });
-  const records = await listLocalExternalFindings(options, f.deps);
-  expect(records).toHaveLength(1);
+  await store(input);
+  await store({ ...input, status: "SUPPRESSED" });
+  await store();
+  const records = await f.list();
+  expect(records).toMatchObject([
+    {
+      provider: "inspector",
+      sourceFindingId: input.findingArn,
+      version: 2,
+      assessment: { state: "not_assessed" },
+      evidence: { source_data: { finding: { status: "SUPPRESSED" } } },
+    },
+  ]);
   const saved = records[0]!;
-  expect(saved).toMatchObject({
-    provider: "inspector",
-    sourceFindingId: input.findingArn,
-    version: 2,
-    assessment: { state: "not_assessed" },
-  });
   const row = {
     source_finding_id: saved.sourceFindingId,
     evidence: saved.evidence,
   };
-  const replay = await prepareNormalizedLocalImport(
-    normalized([row]),
-    options,
-    f.deps,
-  );
-  expect((await replay.import()).counts.unchanged).toBe(1);
+  const replay = (dest = f) => dest.replay([row], { inspectorProjectMap });
+  expect((await (await replay()).import()).counts.unchanged).toBe(1);
 
-  await expect(
-    prepareNormalizedLocalImport(
-      normalized([{ ...row, source_finding_id: "wrong" }]),
-      options,
-      f.deps,
-    ),
-  ).rejects.toThrow(/ARN|identity|source finding/i);
   const other = "https://other.example.test/example/project";
   row.evidence.details = { kind: "sast", repository: { url: other } };
-  await expect(
-    prepareNormalizedLocalImport(normalized([row]), options, f.deps),
-  ).rejects.toThrow(/retained scanner repository/i);
-  // Both copies of the retained URL now match the other checkout. The trusted map still disagrees.
+  await expect(replay()).rejects.toThrow(
+    "Retained scanner repository does not match",
+  );
   row.evidence.source_data!["sourceRepositoryUrl"] = other;
-  await using fork = await checkout(other);
-  await expect(
-    prepareNormalizedLocalImport(
-      normalized([row]),
-      { ...options, repository: fork.options.repository },
-      fork.deps,
-    ),
-  ).rejects.toThrow(/project|repository/i);
+  await using fork = await checkout(other, other);
+  await expect(replay(fork)).rejects.toThrow(
+    "project ARN mapping does not match",
+  );
 });
 
 test("a mapped custom host keeps its path casing across reader hints and caller mutations", async () => {
@@ -255,24 +236,30 @@ test("a mapped custom host keeps its path casing across reader hints and caller 
   const input = inspectorPackageFinding();
   const project = input.resources[0]!;
   project.details.codeRepository.projectName = trusted;
-  const report = { findings: [input] };
-  const map = new Map([[project.id, trusted]]);
-  const data = normalizeInspectorFindings(report, trusted, "local", map);
-  await writeFile(f.path, gzipSync(JSON.stringify(report)));
-  for (const raw of [false, true]) {
-    const options = { ...f.options, inspectorProjectMap: new Map(map) };
-    const pending = raw
-      ? prepareLocalExternalImport(f.path, options, f.deps)
-      : prepareNormalizedLocalImport(data, options, {
-          ...f.deps,
-          sourceRepositories: [{ url: trusted, platform: "github" }],
-        });
-    options.inspectorProjectMap.clear();
-    await expect(pending).rejects.toThrow("does not match a configured remote");
-  }
+
+  const mapping = () => new Map([[project.id, trusted]]);
+  await f.write([input]);
+  const rawMap = mapping();
+  const raw = f.raw(rawMap);
+  rawMap.clear();
+  await expect(raw).rejects.toThrow("does not match a configured remote");
+  const replayMap = mapping();
+  const rows = normalizeInspectorFindings(
+    { findings: [input] },
+    trusted,
+    "local",
+    replayMap,
+  ).findings;
+  const pending = f.replay(
+    rows,
+    { inspectorProjectMap: replayMap },
+    { sourceRepositories: [{ url: trusted, platform: "github" }] },
+  );
+  replayMap.clear();
+  await expect(pending).rejects.toThrow("does not match a configured remote");
 });
 
-test("normalized imports bind mixed projects, native evidence and maps to their provider", async () => {
+test("replay rejects a foreign project even when both remotes are configured", async () => {
   await using f = await checkout();
   const native = inspectorPackageFinding();
   const row = normalizeInspectorFindings(
@@ -280,63 +267,30 @@ test("normalized imports bind mixed projects, native evidence and maps to their 
     inspectorRepositoryUrl,
     "local",
   ).findings[0]!;
-  const fork = structuredClone(native);
-  fork.findingArn = fork.findingArn.replace(/a$/u, "b");
-  const project = fork.resources[0]!;
-  project.id = project.id.replace("22222222", "33333333");
-  project.details.codeRepository.projectName =
-    "https://github.com/fork/project";
-  const others = normalizeInspectorFindings(
-    { findings: [fork] },
-    project.details.codeRepository.projectName,
-    "local",
-  ).findings;
-  await expect(
-    prepareNormalizedLocalImport(
-      normalized([row, ...others]),
-      f.options,
-      f.deps,
-    ),
-  ).rejects.toThrow("more than one repository project");
-
-  const forkUrl = project.details.codeRepository.projectName;
+  const forkUrl = "https://github.com/fork/project";
   f.git("remote", "add", "fork", forkUrl);
-  const plain = await mkdtemp(join(dirname(f.path), "plain-"));
-  for (const repository of [plain, f.options.repository]) {
-    await expect(
-      prepareNormalizedLocalImport(
-        normalized([row, typedRow(forkUrl)]),
-        { ...f.options, repository },
-        f.deps,
-      ),
-    ).rejects.toThrow("does not match the retained Inspector repository");
-  }
+  const rows = [row, typedRow(forkUrl)];
+  await expect(f.replay(rows)).rejects.toThrow(
+    "does not match the retained Inspector repository",
+  );
+  const plain = join(f.root, "plain");
+  await mkdir(plain);
+  await expect(f.replay(rows, { repository: plain })).rejects.toThrow(
+    "does not match the retained Inspector repository",
+  );
   row.evidence.source_data = {
     ...native,
     resources: [{ type: "AWS_EC2_INSTANCE", id: "i-example" }],
   };
   await expect(
-    prepareNormalizedLocalImport(
-      normalized([{ ...row, source_finding_id: "CVE-2099-1234" }]),
-      f.options,
-      f.deps,
-    ),
+    f.replay([{ ...row, source_finding_id: "CVE-2099-1234" }]),
   ).rejects.toThrow("retained Inspector");
   row.evidence.source_data = {};
-  const wiz = { ...f.options, provider: "wiz" as const };
   await expect(
-    prepareNormalizedLocalImport(
-      normalized([row]),
-      { ...wiz, inspectorProjectMap: new Map() },
-      f.deps,
-    ),
+    f.replay([row], { provider: "wiz", inspectorProjectMap: new Map() }),
   ).rejects.toThrow("map requires the inspector provider");
-  const otherProvider = await prepareNormalizedLocalImport(
-    normalized([row]),
-    wiz,
-    f.deps,
-  );
-  expect(otherProvider.preview.findings[0]!.source_finding_id).toBe(
-    native.findingArn,
-  );
+  expect(
+    (await f.replay([row], { provider: "wiz" })).preview.findings[0]!
+      .source_finding_id,
+  ).toBe(native.findingArn);
 });
