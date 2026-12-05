@@ -648,8 +648,11 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
                 async runStreamed(input, turn) {
                   // Drain through the native exit before removing the home on Windows.
                   const { events } = await thread.runStreamed(input, turn);
-                  for await (const _event of events) {}
-                  throw new Error("Expected the provider to reject the request");
+                  for await (const _event of events) {
+                  }
+                  throw new Error(
+                    "Expected the provider to reject the request",
+                  );
                 },
               };
             },
