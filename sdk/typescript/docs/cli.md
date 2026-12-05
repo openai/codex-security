@@ -1453,6 +1453,34 @@ normal filesystem permissions. The state directory controls who can access
 stored credentials. Staged plugin files inherit permissions from their
 containing directory.
 
+#### Configure private Windows state outside a sandbox-writable profile
+
+If a sandbox group or capability SID has Modify access on your profile, you
+can keep Codex Security state in a separate private directory. Choose a parent
+outside the writable tree so the sandbox cannot replace the state directory.
+For example, if `ProgramData` on your machine permits directory creation and
+only trusted accounts can replace its children, run this once in PowerShell
+as the account that will use Codex Security:
+
+```powershell
+& {
+    $sid = (whoami /user /fo csv /nh | ConvertFrom-Csv -Header Name, Sid).Sid
+    $state = Join-Path $env:ProgramData "codex-security-$sid"
+    New-Item -ItemType Directory -Path $state -ErrorAction Stop | Out-Null
+    icacls $state /inheritance:r /grant:r "*${sid}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not secure the new state directory' }
+    $env:CODEX_SECURITY_STATE_DIR = $state
+    codex-security login status
+}
+```
+
+Creation stops if the destination already exists. If you cannot create a
+private directory outside the writable tree, ask an administrator to provision
+one for your account. If `login status` reports "not logged in" (exit code 1),
+run `codex-security login`. Set the same `CODEX_SECURITY_STATE_DIR` in subsequent
+shells and SDK processes. Keep the previous state directory to retain its
+history and saved reports.
+
 ### Progress and cost
 
 Interactive scans show full-screen progress. The dashboard title uses the resolved
