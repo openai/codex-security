@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import uuid
 from argparse import Namespace
 from contextlib import closing
-from pathlib import Path
 
 import pytest
+from test_workbench_setup_and_migrations import insert_historical_row, insert_legacy_scan
 from workbench_test_support import (
     create_saved_workspace,
     load_script,
@@ -17,70 +16,40 @@ from workbench_test_support import (
 
 
 def test_scan_context_reports_only_other_running_deep_scans(
-    workbench_api, workbench_db, tmp_path: Path
-) -> None:
-    scans = {}
-    for name, mode, status in (
-        ("current", "deep", "running"),
+    workbench_api, workbench_db, publication_scan
+):
+    scan = publication_scan()
+    for name, mode, status in [
         ("other", "deep", "running"),
         ("standard", "standard", "running"),
         ("failed", "deep", "failed"),
-        ("complete", "deep", "complete"),
-    ):
-        target = tmp_path / name
-        target.mkdir()
-        workspace_id = str(uuid.uuid4())
-        now = workbench_api["now"]()
-        with workbench_db:
-            target_id = workbench_api["ensure_security_target"](workbench_db, str(target))
-            workbench_db.execute(
-                "INSERT INTO workspaces (id, target_id, target_path, default_mode, submitted, "
-                "created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
-                (workspace_id, target_id, str(target), mode, now, now),
-            )
-        scans[name] = workbench_api["start_scan"](
+        ("done", "deep", "complete"),
+    ]:
+        insert_historical_row(workbench_db, "workspaces", "2026-01-02", id=name)
+        insert_legacy_scan(
             workbench_db,
-            Namespace(
-                workspace_id=workspace_id,
-                workspace_version=workbench_api["workspace_confirmation_version"](
-                    workbench_api["require_workspace"](workbench_db, workspace_id)
-                ),
-                scan_root=str(tmp_path / "scans"),
-                confirmed_concurrent_scan_id=[scan["scanId"] for scan in scans.values()],
-                model=None,
-                reasoning_effort=None,
-            ),
-        )["results"]
-        if status != "running":
-            with workbench_db:
-                workbench_db.execute(
-                    "UPDATE scans SET status = ?, completed_at = updated_at WHERE id = ?",
-                    (status, scans[name]["scanId"]),
-                )
-
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE scans SET handoff_status = 'delivered' WHERE id IN (?, ?)",
-            (scans["other"]["scanId"], scans["failed"]["scanId"]),
+            "2026-01-02",
+            id=name,
+            workspace_id=name,
+            target_path=f"target/{name}",
+            scan_dir=f"scan/{name}",
+            started_at="2026-01-01",
+            mode=mode,
+            status=status,
+            handoff_status="delivered",
         )
-    current = Namespace(scan_id=scans["current"]["scanId"], occurrence_id=None)
-    other = scans["other"]
-    assert workbench_api["get_scan"](workbench_db, current)["otherRunningDeepScans"] == [
+    request = Namespace(scan_id=scan.scan_id, occurrence_id=None)
+    assert workbench_api["get_scan"](workbench_db, request)["otherRunningDeepScans"] == [
         {
-            "phase": "preflight",
-            "scanId": other["scanId"],
-            "startedAt": other["updatedAt"],
-            "targetPath": str((tmp_path / "other").resolve()),
-            "updatedAt": other["updatedAt"],
+            "scanId": "other",
+            "targetPath": "target/other",
+            "phase": "discovery",
+            "startedAt": "2026-01-01",
+            "updatedAt": "2026-01-02",
         }
     ]
-
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE scans SET status = 'failed', completed_at = updated_at WHERE id = ?",
-            (other["scanId"],),
-        )
-    assert workbench_api["get_scan"](workbench_db, current)["otherRunningDeepScans"] == []
+    workbench_db.execute("UPDATE scans SET status='failed' WHERE id='other'")
+    assert workbench_api["get_scan"](workbench_db, request)["otherRunningDeepScans"] == []
 
 
 @pytest.fixture

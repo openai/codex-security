@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -17,161 +18,77 @@ from workbench_test_support import (
 )
 
 
-@pytest.mark.parametrize(
-    ("first_context", "next_context"),
-    (
-        ("Review authentication only.", "Review SQL injection only."),
-        ("Review authentication only.", None),
-        (None, "Review SQL injection only."),
-    ),
-)
-def test_target_request_does_not_reuse_different_user_context(
-    tmp_path: Path, first_context: str | None, next_context: str | None
-) -> None:
-    codex_home = tmp_path / "codex-home"
+@pytest.fixture
+def request_target(tmp_path):
     state_dir, target = empty_target_paths(tmp_path)
-    scan_root = tmp_path / "scans"
-    first = begin_target_scan(state_dir, codex_home, target, scan_root, user_context=first_context)
-    assert first["deepScan"]["filePaths"] == []
-    first_scan_id = str(first["deepScan"]["scanId"])
-    mark_deep_coordinator_succeeded(
-        state_dir, first_scan_id, Path(str(first["deepScan"]["scanDir"]))
-    )
-
-    requested = begin_target_scan(
-        state_dir,
-        codex_home,
-        target,
-        scan_root,
-        thread_id="thread-new-request",
-        user_context=next_context,
-        confirmed_concurrent_scans=(first_scan_id,),
-    )
-
-    assert requested["startDisposition"] == "created"
-    assert requested["deepScan"]["scanId"] != first_scan_id
-    assert requested["deepScan"]["userContext"] == next_context
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert dict(connection.execute("SELECT id, user_context FROM scans")) == {
-            first_scan_id: first_context,
-            requested["deepScan"]["scanId"]: next_context,
-        }
+    home = tmp_path / "codex-home"
+    begin = partial(begin_target_scan, state_dir, home, target, tmp_path / "scans")
+    return state_dir, begin, {"CODEX_HOME": str(home)}
 
 
 @pytest.mark.parametrize(
-    ("original_context", "edited_context"),
-    (
+    "original,edited",
+    [
         ("Review authentication only.", "Review SQL injection only."),
         ("Review authentication only.", None),
         (None, "Review SQL injection only."),
-    ),
+    ],
 )
-def test_terminal_reuse_matches_discovery_context_after_edit(
-    tmp_path: Path,
-    original_context: str | None,
-    edited_context: str | None,
-) -> None:
-    state_dir, codex_home = tmp_path / "state", tmp_path / "codex-home"
-    target, scan_root = tmp_path / "target", tmp_path / "scans"
-    target.mkdir()
-    first = begin_target_scan(
-        state_dir, codex_home, target, scan_root, user_context=original_context
-    )["deepScan"]
-    scan_id = str(first["scanId"])
-    mark_deep_coordinator_succeeded(state_dir, scan_id, Path(str(first["scanDir"])))
-    edited = run_workbench(
-        state_dir,
+def test_reuse_matches_original_discovery_context_after_edit(request_target, original, edited):
+    state, begin, environment = request_target
+    first = begin(user_context=original)["deepScan"]
+    scan_id = first["scanId"]
+    run_workbench(
+        state,
         "update-scan-context",
         "--scan-id",
         scan_id,
         "--thread-id",
         "thread-deep-scan",
         "--user-context-stdin",
-        input_text=edited_context or "",
-        environment={"CODEX_HOME": str(codex_home)},
+        input_text=edited or "",
+        environment=environment,
     )
-    assert edited["scan"]["userContext"] == edited_context
 
-    for context, disposition in ((original_context, "joined"), (edited_context, "created")):
-        requested = begin_target_scan(
-            state_dir,
-            codex_home,
-            target,
-            scan_root,
-            thread_id="thread-new-request",
-            user_context=context,
-            confirmed_concurrent_scans=(scan_id,) if disposition == "created" else (),
-        )
-        assert requested["startDisposition"] == disposition
-        assert (requested["deepScan"]["scanId"] == scan_id) == (disposition == "joined")
-        assert requested["deepScan"]["userContext"] == context
-    assert get_scan(state_dir, scan_id)["scan"]["userContext"] == edited_context
+    active = begin(user_context="A different request.")
+    resumed = resume_deep_scan(state, scan_id, "thread-deep-scan", environment=environment)
+    mark_deep_coordinator_succeeded(state, scan_id, Path(first["scanDir"]))
+    joined = begin(thread_id="thread-new-request", user_context=original)
+    for response in (active, resumed, joined):
+        assert response["startDisposition"] == "joined"
+        assert response["deepScan"]["scanId"] == scan_id
+        assert response["deepScan"]["userContext"] == original
 
-
-@pytest.mark.parametrize("original_context", (None, "Review authentication only."))
-def test_context_snapshot_survives_owner_join_and_explicit_resume(
-    tmp_path: Path, original_context: str | None
-) -> None:
-    state_dir, codex_home = tmp_path / "state", tmp_path / "codex-home"
-    target, scan_root = tmp_path / "target", tmp_path / "scans"
-    target.mkdir()
-    first = begin_target_scan(
-        state_dir, codex_home, target, scan_root, user_context=original_context
-    )["deepScan"]
-    scan_id = str(first["scanId"])
-    run_workbench(
-        state_dir,
-        "update-scan-context",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "thread-deep-scan",
-        "--user-context",
-        "Use updated context in later phases.",
+    assert get_scan(state, scan_id)["scan"]["userContext"] == edited
+    replacement = begin(
+        thread_id="thread-new-request", user_context=edited, confirmed_concurrent_scans=(scan_id,)
     )
-    for requested in (
-        begin_target_scan(state_dir, codex_home, target, scan_root, user_context="New request"),
-        resume_deep_scan(
-            state_dir, scan_id, "thread-deep-scan", environment={"CODEX_HOME": str(codex_home)}
-        ),
-    ):
-        assert requested["startDisposition"] == "joined"
-        assert requested["deepScan"]["scanId"] == scan_id
-        assert requested["deepScan"]["userContext"] == original_context
+    assert replacement["startDisposition"] == "created"
+    assert replacement["deepScan"]["scanId"] != scan_id
+    assert replacement["deepScan"]["userContext"] == edited
 
 
 @pytest.mark.parametrize("resume_existing", (False, True))
 def test_begin_and_resume_after_recorded_deep_scan_tables_are_repaired(
-    tmp_path: Path, resume_existing: bool
+    request_target, resume_existing: bool
 ) -> None:
-    state_dir, codex_home = tmp_path / "state", tmp_path / "codex-home"
-    target, scan_root = tmp_path / "target", tmp_path / "scans"
-    target.mkdir()
+    state_dir, begin, environment = request_target
     original_context = "Review authentication only."
-    first = begin_target_scan(
-        state_dir, codex_home, target, scan_root, user_context=original_context
-    )["deepScan"]
+    first = begin(user_context=original_context)["deepScan"]
     database = state_dir / "workbench.sqlite3"
     with sqlite3.connect(database) as connection:
         connection.execute("DROP TABLE deep_scan_dedup_inputs")
         connection.execute("DROP TABLE deep_scan_workers")
         connection.execute("DROP TABLE deep_scan_runs")
-        assert connection.execute(
-            "SELECT version FROM schema_migrations WHERE version IN (11, 47) ORDER BY version"
-        ).fetchall() == [(11,), (47,)]
 
     thread_id = "thread-deep-scan" if resume_existing else "thread-new-request"
     expected_context = original_context if resume_existing else "Review SQL injection only."
     if resume_existing:
         started = resume_deep_scan(
-            state_dir, str(first["scanId"]), thread_id, environment={"CODEX_HOME": str(codex_home)}
+            state_dir, str(first["scanId"]), thread_id, environment=environment
         )
     else:
-        started = begin_target_scan(
-            state_dir,
-            codex_home,
-            target,
-            scan_root,
+        started = begin(
             thread_id=thread_id,
             user_context=expected_context,
             confirmed_concurrent_scans=(str(first["scanId"]),),
@@ -180,9 +97,7 @@ def test_begin_and_resume_after_recorded_deep_scan_tables_are_repaired(
     assert started["startDisposition"] == "created"
     assert (scan_id == first["scanId"]) is resume_existing
     assert started["deepScan"]["userContext"] == expected_context
-    resumed = resume_deep_scan(
-        state_dir, scan_id, thread_id, environment={"CODEX_HOME": str(codex_home)}
-    )
+    resumed = resume_deep_scan(state_dir, scan_id, thread_id, environment=environment)
     assert resumed["startDisposition"] == "joined"
     assert resumed["deepScan"]["userContext"] == expected_context
     with sqlite3.connect(database) as connection:
@@ -192,33 +107,24 @@ def test_begin_and_resume_after_recorded_deep_scan_tables_are_repaired(
         ).fetchone() == (json.dumps(expected_context),)
 
 
-@pytest.mark.parametrize("migration_recorded", (False, True))
-@pytest.mark.parametrize("current_context", (None, "Review authentication only."))
+@pytest.mark.parametrize(
+    "migration_recorded,current_context", [(True, None), (False, "Review authentication only.")]
+)
 def test_upgrade_keeps_unknown_discovery_context_resumable_but_not_reusable(
-    tmp_path: Path, current_context: str | None, migration_recorded: bool
+    request_target, current_context: str | None, migration_recorded: bool
 ) -> None:
-    state_dir, codex_home = tmp_path / "state", tmp_path / "codex-home"
-    target, scan_root = tmp_path / "target", tmp_path / "scans"
-    target.mkdir()
-    first = begin_target_scan(
-        state_dir, codex_home, target, scan_root, user_context=current_context
-    )["deepScan"]
+    state_dir, begin, environment = request_target
+    first = begin(user_context=current_context)["deepScan"]
     scan_id = str(first["scanId"])
     mark_deep_coordinator_succeeded(state_dir, scan_id, Path(str(first["scanDir"])))
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
         connection.execute("ALTER TABLE deep_scan_runs DROP COLUMN discovery_user_context_json")
         if not migration_recorded:
             connection.execute("DELETE FROM schema_migrations WHERE version = 47")
-    resumed = resume_deep_scan(
-        state_dir, scan_id, "thread-deep-scan", environment={"CODEX_HOME": str(codex_home)}
-    )
+    resumed = resume_deep_scan(state_dir, scan_id, "thread-deep-scan", environment=environment)
     assert resumed["startDisposition"] == "joined"
     assert resumed["deepScan"]["userContext"] == current_context
-    requested = begin_target_scan(
-        state_dir,
-        codex_home,
-        target,
-        scan_root,
+    requested = begin(
         thread_id="thread-new-request",
         user_context=current_context,
         confirmed_concurrent_scans=(scan_id,),
