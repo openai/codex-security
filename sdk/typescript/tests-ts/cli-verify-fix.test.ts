@@ -165,12 +165,26 @@ describe("read-only finding verification", () => {
         secret,
       );
   });
-  test.each([true, false])(
-    "renders agent activity with a dashboard only when appropriate (CI=%s)",
-    async (ci) => {
+  test.each([
+    [true, false],
+    [false, false],
+    [true, true],
+    [false, true],
+  ])(
+    "renders agent activity for one request (CI=%s, saved scan=%s)",
+    async (ci, saved) => {
+      const result = fakeResult(["high", "high"]);
+      const expected = saved
+        ? result.findings.findings.map((finding, i) => {
+            finding.occurrenceId = `occ_${i}`;
+            return { ...fixed, id: finding.occurrenceId };
+          })
+        : [fixed];
       const response = await verify(
-        ["Finding", "--json"],
+        saved ? ["--scan", "scan", "--json"] : ["Finding", "--json"],
         {
+          result,
+          onWorkbench: () => savedScan(result, "scan"),
           environment: ci ? { CI: "1" } : {},
           onCodex: (args, output) => {
             const emit = output!.appServer!.onEvent!;
@@ -203,13 +217,13 @@ describe("read-only finding verification", () => {
                   item: { id: phase, type: "agentMessage", phase, text },
                 },
               });
-            return answer(fixed)(args, output);
+            return answer(...expected)(args, output);
           },
         },
         true,
       );
       expect(response.status, response.stderr).toBe(0);
-      expect(JSON.parse(response.stdout).results).toEqual([fixed]);
+      expect(JSON.parse(response.stdout).results).toEqual(expected);
       const activity = stripVTControlCharacters(response.stderr);
       for (const text of ["rg authorization", "read_file", "Found the guard."])
         expect(activity).toContain(text);
