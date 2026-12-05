@@ -39,11 +39,6 @@
     "darwin": 1.4,
     "win32": 16.7
   },
-  "api-environment.test.ts": {
-    "linux": 0.1,
-    "darwin": 0.1,
-    "win32": 0.1
-  },
   "api-events.test.ts": {
     "linux": 9,
     "darwin": 10.3,
@@ -554,11 +549,6 @@
     "darwin": 0.2,
     "win32": 0.2
   },
-  "endor-findings-local.test.ts": {
-    "linux": 4.6,
-    "darwin": 4.1,
-    "win32": 9
-  },
   "endor-findings.test.ts": {
     "linux": 0.1,
     "darwin": 0.1,
@@ -619,11 +609,6 @@
     "darwin": 149.1,
     "win32": 220.7
   },
-  "finding-workflow-publication.test.ts": {
-    "linux": 1.8,
-    "darwin": 1.7,
-    "win32": 4.7
-  },
   "finding-workflow.test.ts": {
     "linux": 0.6,
     "darwin": 1,
@@ -633,16 +618,6 @@
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
-  },
-  "findings-import-literal-fields.test.ts": {
-    "linux": 0.1,
-    "darwin": 0.1,
-    "win32": 0.1
-  },
-  "findings-import-record-endings.test.ts": {
-    "linux": 0.2,
-    "darwin": 0.2,
-    "win32": 0.3
   },
   "findings-import.test.ts": {
     "linux": 2.2,
@@ -718,11 +693,6 @@
     "linux": 1.8,
     "darwin": 3.2,
     "win32": 8.6
-  },
-  "linear-pagination.test.ts": {
-    "linux": 0.1,
-    "darwin": 0.1,
-    "win32": 0.1
   },
   "linear.test.ts": {
     "linux": 0.1,
@@ -874,11 +844,6 @@
     "darwin": 0.1,
     "win32": 0.1
   },
-  "repository-findings.test.ts": {
-    "linux": 0.1,
-    "darwin": 0.2,
-    "win32": 0.4
-  },
   "request-metadata.test.ts": {
     "linux": 0.1,
     "darwin": 0.8,
@@ -888,11 +853,6 @@
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
-  },
-  "runtime-plugin-reuse.test.ts": {
-    "linux": 0.5,
-    "darwin": 1.1,
-    "win32": 1.4
   },
   "runtime-zip-descriptor.test.ts": {
     "linux": 0.5,
@@ -1069,20 +1029,10 @@
     "darwin": 0.1,
     "win32": 0.1
   },
-  "stopped-scan-results.test.ts": {
-    "linux": 11.9,
-    "darwin": 15.5,
-    "win32": 24.3
-  },
   "suggest-owners.test.ts": {
     "linux": 3.2,
     "darwin": 11.4,
     "win32": 73.5
-  },
-  "targets-large-output.test.ts": {
-    "linux": 0.4,
-    "darwin": 1.1,
-    "win32": 8.1
   },
   "targets.test.ts": {
     "linux": 1.1,
@@ -1143,26 +1093,6 @@
     "linux": 0.1,
     "darwin": 0.1,
     "win32": 0.1
-  },
-  "workbench-canonical-paths.test.ts": {
-    "linux": 1.1,
-    "darwin": 2.6,
-    "win32": 5.1
-  },
-  "workbench-nested-git-utf8.test.ts": {
-    "linux": 0.1,
-    "darwin": 0.2,
-    "win32": 1.7
-  },
-  "workbench-scan-history.test.ts": {
-    "linux": 0.9,
-    "darwin": 0.9,
-    "win32": 3.1
-  },
-  "workbench-windows-compatibility.test.ts": {
-    "linux": 0.5,
-    "darwin": 1.1,
-    "win32": 2.5
   },
   "worker-progress.property.test.ts": {
     "linux": 0.1,
