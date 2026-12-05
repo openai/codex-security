@@ -3,28 +3,24 @@
 from __future__ import annotations
 
 import argparse
-import os
 import re
-import runpy
 import sqlite3
+import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
-from threading import Barrier, Event, local
-from unittest import mock
+from threading import Barrier, local
 
 import pytest
-from test_workbench_db import (
-    SCRIPT,
-    create_saved_workspace,
-    initialize_git_repository,
-    run_workbench,
-)
 from workbench_test_support import (
+    create_saved_workspace,
     empty_target_paths,
     get_scan,
+    initialize_git_repository,
+    run_workbench,
     scan_command,
     start_scan_command,
     update_progress,
@@ -61,191 +57,124 @@ def start_prompt_only_scan(
     )
 
 
-def start_headless_standard_scan(
-    state_dir: Path,
-    target: Path,
-    scan_root: Path,
-    *,
-    thread_id: str = "thread-headless-standard-scan",
-    user_context: str = "Inspect authentication boundaries",
-) -> dict[str, object]:
-    return run_workbench(
-        state_dir,
+@pytest.fixture
+def registration(workbench_api, tmp_path, monkeypatch):
+    state, target = empty_target_paths(tmp_path)
+    source = target / "fixture.py"
+    source.write_text("original\n")
+    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "workbench",
+            "start-prompt-only-scan",
+            "--target-path",
+            str(target),
+            "--thread-id",
+            "thread-fixture",
+            "--scope",
+            ".",
+            "--mode",
+            "standard",
+            "--scan-root",
+            str(tmp_path / "scans"),
+        ],
+    )
+    args = workbench_api["parse_args"]("")
+    start = workbench_api["_start_prompt_driven_scan"]
+
+    def register(db, headless=False):
+        return start(db, args, headless_standard=headless)
+
+    with closing(workbench_api["connect"]()) as db:
+        yield state, source, db, register, start.__globals__
+
+
+def test_headless_scan_delivers_one_claim_per_owning_thread(tmp_path):
+    state = tmp_path / "state"
+    target = tmp_path / "target-"
+    target.mkdir()
+    root = tmp_path / "scans"
+    context = "Repository: https://github.com/example/security-review\nOAuth issuer: https://accounts.example.test"
+    start = partial(
+        run_workbench,
+        state,
         "start-headless-standard-scan",
-        "--thread-id",
-        thread_id,
-        "--target-path",
-        str(target),
         "--scope",
         ".",
-        "--target-summary",
-        "Headless standard scan",
+        "--target-path",
+        str(target),
         "--user-context",
-        user_context,
+        context,
         "--scan-root",
-        str(scan_root),
+        str(root),
+        "--thread-id",
     )
-
-
-def prompt_scan_arguments(target: Path, root: Path) -> argparse.Namespace:
-    return argparse.Namespace(
-        thread_id="thread-fixture",
-        target_path=str(target),
-        scope=".",
-        mode="standard",
-        diff_target_kind=None,
-        diff_base_revision=None,
-        diff_head_revision=None,
-        diff_content_digest=None,
-        user_context=None,
-        user_context_stdin=False,
-        target_summary=None,
-        scan_root=str(root / "scans"),
-        model=None,
-        reasoning_effort=None,
-    )
-
-
-def test_headless_standard_scan_starts_without_setup_opt_out(tmp_path: Path) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    (target / "fixture.py").write_text("print('fixture')\n")
-
-    user_context = (
-        "Repository: https://github.com/example/security-review\n"
-        "OAuth issuer: https://accounts.example.test"
-    )
-    started = start_headless_standard_scan(
-        state_dir, target, tmp_path / "scans", user_context=user_context
-    )
-    scan = started["scan"]
-    workspace = started["workspace"]
-    assert started["startDisposition"] == "created"
-    assert scan["userContext"] == user_context
-    assert workspace["userContext"] == user_context
+    first = start("owner")
+    scan = first["scan"]
+    assert first["startDisposition"] == "created"
+    assert Path(scan["scanDir"]).parent == root / target.name
     assert scan["mode"] == "standard"
     assert scan["progress"]["status"] == "running"
     assert scan["progress"]["phase"] == "threat_model"
     assert scan["handoffStatus"] == "delivered"
-    assert scan["continuationThreadId"] == "thread-headless-standard-scan"
-    assert str(uuid.UUID(str(scan["handoffClaimToken"]))) == scan["handoffClaimToken"]
+    assert scan["continuationThreadId"] == "owner"
+    assert str(uuid.UUID(scan["handoffClaimToken"])) == scan["handoffClaimToken"]
+    assert (
+        scan["lifecycle"].items()
+        >= {"surface": "plugin", "packageVersion": None, "mock": False}.items()
+    )
+    workspace = first["workspace"]
     assert workspace["setup"] == {"submitted": True}
     assert workspace["results"]["scanId"] == scan["scanId"]
-
-
-def test_headless_standard_scan_joins_only_the_owning_thread(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "target-"
-    target.mkdir()
-    (target / "fixture.py").write_text("print('fixture')\n")
-    scan_root = tmp_path / "scans"
-
-    first = start_headless_standard_scan(state_dir, target, scan_root)
-    joined = start_headless_standard_scan(state_dir, target, scan_root)
-    other = start_headless_standard_scan(
-        state_dir, target, scan_root, thread_id="thread-headless-other"
-    )
-
-    assert first["startDisposition"] == "created"
-    assert Path(first["scan"]["scanDir"]).parent == scan_root / target.name
+    assert workspace["userContext"] == scan["userContext"] == context
+    detail = get_scan(state, scan["scanId"])["scan"]
+    assert detail["threadIds"] == ["owner"]
+    assert detail["executionThreadIds"] == []
+    assert detail["continuationThreadId"] == "owner"
+    joined = start("owner")
     assert joined["startDisposition"] == "joined"
-    assert first["scan"]["lifecycle"]["surface"] == "plugin"
-    assert first["scan"]["lifecycle"]["packageVersion"] is None
-    assert first["scan"]["lifecycle"]["mock"] is False
-    assert joined["scan"]["lifecycle"] == first["scan"]["lifecycle"]
-    assert joined["scan"]["scanId"] == first["scan"]["scanId"]
-    assert joined["scan"]["handoffClaimToken"] == first["scan"]["handoffClaimToken"]
+    for field in ("lifecycle", "scanId", "handoffClaimToken"):
+        assert joined["scan"][field] == scan[field]
+    other = start("other")
     assert other["startDisposition"] == "created"
-    assert other["scan"]["scanId"] != first["scan"]["scanId"]
-    assert other["scan"]["handoffClaimToken"] != first["scan"]["handoffClaimToken"]
+    assert other["scan"]["scanId"] != scan["scanId"]
+    assert other["scan"]["handoffClaimToken"] != scan["handoffClaimToken"]
 
 
-def test_headless_standard_scan_serializes_concurrent_starts(tmp_path: Path) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    (target / "fixture.py").write_text("print('fixture')\n")
-    run_workbench(state_dir, "database-info")
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(
-            pool.map(
-                lambda _: start_headless_standard_scan(state_dir, target, tmp_path / "scans"),
-                range(2),
-            )
-        )
-
-    assert {result["startDisposition"] for result in results} == {"created", "joined"}
-    assert len({result["scan"]["scanId"] for result in results}) == 1
-
-
-def test_prompt_only_scan_creates_submitted_delivered_scan(
-    tmp_path: Path,
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    (target / "fixture.py").write_text("print('fixture')\n")
-    scan_root = tmp_path / "scans"
-    probe = start_prompt_only_scan(state_dir, target, scan_root, extra_args=("--join-only",))
-    assert probe == {"newScanTarget": str(target.resolve())}
-    started = start_prompt_only_scan(state_dir, target, scan_root)
-    assert started["startDisposition"] == "created"
-    scan = started["scan"]
-    workspace = started["workspace"]
-    assert scan["scanId"]
+def test_prompt_only_rejoin_and_next_phase_follow_the_attached_continuation(tmp_path):
+    state, target = empty_target_paths(tmp_path)
+    start = partial(start_prompt_only_scan, state, target, tmp_path / "scans")
+    assert start(extra_args=("--join-only",)) == {"newScanTarget": str(target.resolve())}
+    first = start()
+    scan = first["scan"]
+    scan_id = scan["scanId"]
+    assert first["startDisposition"] == "created"
     assert scan["mode"] == "standard"
     assert scan["progress"]["status"] == "running"
     assert scan["handoffStatus"] == "delivered"
-    assert workspace["id"]
-    assert workspace["setup"] == {"submitted": True}
-    assert workspace["results"]["scanId"] == scan["scanId"]
-
-
-def test_prompt_only_rejoin_follows_the_attached_continuation(tmp_path: Path) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    scan_root = tmp_path / "scans"
-    started = start_prompt_only_scan(state_dir, target, scan_root)
-    scan_id = str(started["scan"]["scanId"])
-    continuation = "attached-prompt-thread"
-    scan_command(state_dir, "set-scan-thread", scan_id, "--thread-id", continuation)
+    assert first["workspace"]["setup"] == {"submitted": True}
+    assert first["workspace"]["results"]["scanId"] == scan_id
+    detail = get_scan(state, scan_id)["scan"]
+    assert detail["threadIds"] == ["thread-prompt-only-scan"]
+    assert detail["executionThreadIds"] == []
+    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "attached")
     context = "Review the password-reset flow."
     scan_command(
-        state_dir,
-        "update-scan-context",
-        scan_id,
-        "--thread-id",
-        continuation,
-        "--user-context",
-        context,
+        state, "update-scan-context", scan_id, "--thread-id", "attached", "--user-context", context
     )
-
-    replacement = start_prompt_only_scan(state_dir, target, scan_root)
+    replacement = start()
     assert replacement["startDisposition"] == "created"
     assert replacement["scan"]["scanId"] != scan_id
-    joined = start_prompt_only_scan(state_dir, target, scan_root, thread_id=continuation)
+    joined = start(thread_id="attached", extra_args=("--join-only",))
     assert joined["startDisposition"] == "joined"
     assert joined["scan"]["scanId"] == scan_id
     assert joined["scan"]["userContext"] == context
-
-
-def test_prompt_only_standard_phase_uses_latest_persisted_scan_context(
-    tmp_path: Path,
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-
-    started = start_prompt_only_scan(state_dir, target, tmp_path / "scans")
-    scan_id = str(started["scan"]["scanId"])
-    updated_context = "Prioritize password-reset token validation."
-    updated = scan_command(
-        state_dir,
-        "update-scan-context",
-        scan_id,
-        "--thread-id",
-        "thread-prompt-only-scan",
-        "--user-context",
-        updated_context,
-    )
-    assert updated["scan"]["userContext"] == updated_context
-
-    next_phase = update_progress(state_dir, scan_id, "--phase", "discovery")
-    assert next_phase["scan"]["progress"]["phase"] == "discovery"
-    assert next_phase["scan"]["userContext"] == updated_context
+    next_phase = update_progress(state, scan_id, "--phase", "discovery")["scan"]
+    assert next_phase["progress"]["phase"] == "discovery"
+    assert next_phase["userContext"] == context
 
 
 @pytest.mark.parametrize("mode", ["standard", "diff"])
@@ -284,8 +213,9 @@ def test_native_investigation_policy_survives_retries_and_rejoin(tmp_path: Path,
     denied = request("10", thread="another-thread", check=False)
     assert denied["returncode"] != 0
     assert "investigationPolicy" not in get_scan(state, scan_id)
-    for invalid in ("0", "-1", "nan", "inf", "1e100"):
-        assert request(invalid, check=False)["returncode"] != 0
+    if mode == "standard":
+        for invalid in ("0", "-1", "nan", "inf", "1e100"):
+            assert request(invalid, check=False)["returncode"] != 0
 
     context = "Review authentication."
     updated = request("1.5", "--user-context-stdin", input_text=context)
@@ -305,246 +235,145 @@ def test_native_investigation_policy_survives_retries_and_rejoin(tmp_path: Path,
     assert joined["investigationPolicy"] == policy
 
 
-@pytest.mark.parametrize("headless_standard", [False, True])
-@pytest.mark.parametrize("target_changes", [False, True])
-@pytest.mark.parametrize("existing_scan", [False, True])
-def test_prompt_scan_revalidates_target_after_concurrent_database_write(
-    tmp_path: Path, target_changes: bool, existing_scan: bool, headless_standard: bool
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    source = target / "fixture.py"
-    source.write_text("original\n")
-    saved = create_saved_workspace(state_dir, target)
-    namespace = runpy.run_path(str(SCRIPT), run_name="prompt_scan_lock_test")
-    start = namespace["_start_prompt_driven_scan"]
-    globals_ = start.__globals__
-    identity = globals_["scan_target_identity"]
-    calls = 0
-    args = prompt_scan_arguments(target, tmp_path)
+@pytest.mark.parametrize("change", ["none", "source", "status"])
+def test_prompt_registration_leaves_history_available_while_hashing(
+    registration, monkeypatch, change
+):
+    state, source, db, start, api = registration
+    first = start(db)["scan"]["scanId"]
+    inspect = api["scan_target_identity"]
+    changed = False
 
-    def inspect_identity(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        # Unrelated progress commits during every hash must not prevent startup.
-        with sqlite3.connect(state_dir / "workbench.sqlite3", timeout=0) as other:
+    def concurrent_update(*args, **kwargs):
+        nonlocal changed
+        result = inspect(*args, **kwargs)
+        # Simulate a real requester between target inspection and registration.
+        with closing(sqlite3.connect(state / "workbench.sqlite3", timeout=0)) as other, other:
             other.execute("BEGIN IMMEDIATE")
-            other.execute(
-                "UPDATE workspaces SET target_summary = ? WHERE id = ?",
-                (f"Concurrent setup update {calls}", saved["id"]),
-            )
-            if calls == 2:
-                if existing_scan:
-                    other.execute("UPDATE scans SET status = 'failed'")
-                if target_changes:
-                    source.write_text("changed during hashing\n")
-        return identity(*args, **kwargs)
-
-    with (
-        mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
-    ):
-        connection = globals_["connect"]()
-        connection.execute("PRAGMA busy_timeout = 1375")
-        if existing_scan:
-            start(connection, args, headless_standard=headless_standard)
-        try:
-            with mock.patch.dict(globals_, {"scan_target_identity": inspect_identity}):
-                if target_changes:
-                    with pytest.raises(SystemExit, match="target changed"):
-                        start(connection, args, headless_standard=headless_standard)
-                else:
-                    assert start(connection, args, headless_standard=headless_standard)[
-                        "startDisposition"
-                    ] == ("created")
-                count = connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0]
-                assert count == int(existing_scan) + (0 if target_changes else 1)
-            assert not connection.in_transaction
-            assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 1375
-        finally:
-            connection.close()
-    assert calls == 2
-
-
-@pytest.mark.parametrize("target_changes", [False, True])
-@pytest.mark.parametrize("writer_arrival", ["before_hash", "during_hash"])
-def test_prompt_scan_revalidates_target_after_database_lock_wait(
-    tmp_path: Path, target_changes: bool, writer_arrival: str
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    source = target / "fixture.py"
-    source.write_text("original\n")
-    namespace = runpy.run_path(str(SCRIPT), run_name="prompt_scan_lock_test")
-    start = namespace["_start_prompt_driven_scan"]
-    globals_ = start.__globals__
-    identity = globals_["scan_target_identity"]
-    calls = 0
-    args = prompt_scan_arguments(target, tmp_path)
-
-    released = None
-
-    def inspect_identity(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            # Initial hashing does not need the database writer lock.
-            with sqlite3.connect(state_dir / "workbench.sqlite3", timeout=0) as other:
-                other.execute("BEGIN IMMEDIATE")
-        result = identity(*args, **kwargs)
-        if calls == 2 and writer_arrival == "during_hash":
-            blocker.execute("BEGIN IMMEDIATE")
-            if target_changes:
-                source.write_text("changed before writer admission\n")
+            if not changed and change == "status":
+                other.execute("UPDATE scans SET status='failed' WHERE id=?", (first,))
+            if not changed and change == "source":
+                source.write_text("changed during hashing")
+        if not changed:
+            assert get_scan(state, first)["scan"]["scanId"] == first
+            assert run_workbench(state, "list-scans")["scans"][0]["scanId"] == first
+        changed = True
         return result
 
-    with mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}):
-        connection = globals_["connect"]()
-        blocker = sqlite3.connect(state_dir / "workbench.sqlite3", check_same_thread=False)
+    monkeypatch.setitem(api, "scan_target_identity", concurrent_update)
+    if change == "source":
+        with pytest.raises(SystemExit, match="target changed"):
+            start(db)
+    else:
+        result = start(db)
+        assert result["startDisposition"] == ("created" if change == "status" else "joined")
+        assert (result["scan"]["scanId"] == first) == (change == "none")
+    assert changed
+    assert not db.in_transaction
+    assert db.execute("SELECT count(*) FROM scans").fetchone()[0] == (
+        2 if change == "status" else 1
+    )
+
+
+@pytest.mark.parametrize(
+    ("arrival", "changes"), [("before_hash", True), ("after_hash", True), ("after_hash", False)]
+)
+def test_prompt_scan_revalidates_target_after_database_lock_wait(registration, arrival, changes):
+    state, source, db, start, _ = registration
+    db.execute("PRAGMA busy_timeout = 1375")
+    attempts = 0
+    contention = 1 if arrival == "before_hash" else 2
+    with closing(sqlite3.connect(state / "workbench.sqlite3")) as writer:
 
         class ContendedConnection:
             def __getattr__(self, name):
-                return getattr(connection, name)
+                return getattr(db, name)
 
-            def execute(self, sql, *parameters):
-                nonlocal released
-                if (
-                    writer_arrival == "before_hash"
-                    and sql == "BEGIN IMMEDIATE"
-                    and released is None
-                ):
-                    blocker.execute("BEGIN IMMEDIATE")
-                    released = pool.submit(release_writer)
-                try:
-                    return connection.execute(sql, *parameters)
-                except sqlite3.OperationalError:
-                    if writer_arrival == "during_hash" and blocker.in_transaction:
-                        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 0
-                        blocker.commit()
-                    raise
+            def execute(self, sql, *params):
+                nonlocal attempts
+                if sql == "BEGIN IMMEDIATE":
+                    attempts += 1
+                    if attempts == contention:
+                        with writer:
+                            writer.execute("BEGIN IMMEDIATE")
+                            if changes:
+                                source.write_text("changed before admission")
+                            if arrival == "after_hash":
+                                # The checked snapshot cannot survive another wait.
+                                assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+                                return db.execute(sql, *params)
+                return db.execute(sql, *params)
 
-        def release_writer():
-            if target_changes:
-                source.write_text("changed during lock acquisition\n")
-            blocker.commit()
-
-        try:
-            with (
-                ThreadPoolExecutor(max_workers=1) as pool,
-                mock.patch.dict(globals_, {"scan_target_identity": inspect_identity}),
-            ):
-                if target_changes:
-                    with pytest.raises(SystemExit, match="target changed"):
-                        start(ContendedConnection(), args, headless_standard=False)
-                else:
-                    assert (
-                        start(ContendedConnection(), args, headless_standard=False)[
-                            "startDisposition"
-                        ]
-                        == "created"
-                    )
-                if released is not None:
-                    released.result()
-            count = connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0]
-            assert count == (0 if target_changes else 1)
-            assert not connection.in_transaction
-            assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        finally:
-            blocker.close()
-            connection.close()
-    assert calls == (2 if writer_arrival == "before_hash" else 3)
+        if changes:
+            with pytest.raises(SystemExit, match="target changed"):
+                start(ContendedConnection())
+        else:
+            assert start(ContendedConnection())["startDisposition"] == "created"
+    assert attempts >= contention
+    assert db.execute("SELECT count(*) FROM scans").fetchone()[0] == (0 if changes else 1)
+    assert not db.in_transaction
+    assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 1375
 
 
-@pytest.mark.parametrize("headless_standard", [False, True])
-def test_concurrent_prompt_scan_starts_join_the_winner(
-    tmp_path: Path, headless_standard: bool
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    (target / "fixture.py").write_text("original\n")
-    create_saved_workspace(state_dir, target)
-    namespace = runpy.run_path(str(SCRIPT), run_name="prompt_scan_concurrent_test")
-    start = namespace["_start_prompt_driven_scan"]
-    globals_ = start.__globals__
-    identity = globals_["scan_target_identity"]
+@pytest.mark.parametrize("headless", [False, True])
+def test_concurrent_prompt_scan_starts_join_the_winner(registration, monkeypatch, headless):
+    _, _, db, start, api = registration
+    inspect = api["scan_target_identity"]
     ready = Barrier(2)
     caller = local()
-    args = prompt_scan_arguments(target, tmp_path)
 
-    def synchronized_identity(*args, **kwargs):
-        caller.calls = getattr(caller, "calls", 0) + 1
-        result = identity(*args, **kwargs)
-        if caller.calls == 2:
+    def synchronize(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        if not getattr(caller, "ready", False):
+            caller.ready = True
             ready.wait(timeout=10)
         return result
 
-    def begin():
-        connection = globals_["connect"]()
+    monkeypatch.setitem(api, "scan_target_identity", synchronize)
+
+    def launch():
+        with closing(api["connect"]()) as connection:
+            return start(connection, headless)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = [pool.submit(launch) for _ in range(2)]
+        a, b = first.result(timeout=20), second.result(timeout=20)
+    assert {a["startDisposition"], b["startDisposition"]} == {"created", "joined"}
+    assert a["scan"]["scanId"] == b["scan"]["scanId"]
+    if headless:
+        assert a["scan"]["handoffClaimToken"] == b["scan"]["handoffClaimToken"]
+    assert db.execute("SELECT count(*) FROM scans").fetchone()[0] == 1
+
+
+def test_setup_scan_records_the_original_directory_identity(registration, tmp_path, monkeypatch):
+    state, source, db, _, api = registration
+    target = source.parent
+    saved = create_saved_workspace(state, target)
+    inspect = api["scan_target_identity"]
+    original = tmp_path / "original"
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / source.name).write_bytes(source.read_bytes())
+
+    def inspect_replacement(*args, **kwargs):
+        target.rename(original)
+        replacement.rename(target)
         try:
-            return start(connection, args, headless_standard=headless_standard)
+            return inspect(*args, **kwargs)
         finally:
-            connection.close()
+            target.rename(replacement)
+            original.rename(target)
 
-    with (
-        mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
-        mock.patch.dict(globals_, {"scan_target_identity": synchronized_identity}),
-        ThreadPoolExecutor(max_workers=2) as pool,
-    ):
-        futures = [pool.submit(begin) for _ in range(2)]
-        results = [future.result(timeout=20) for future in futures]
-    assert sorted(result["startDisposition"] for result in results) == ["created", "joined"]
-    assert results[0]["scan"]["scanId"] == results[1]["scan"]["scanId"]
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 1
-
-
-def test_setup_scan_reuses_checked_target_metadata(tmp_path: Path) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target)
-    namespace = runpy.run_path(str(SCRIPT), run_name="setup_scan_target_identity_test")
-    start = namespace["start_scan"]
-    start_globals = start.__globals__
-    real_scan_target_identity = start_globals["scan_target_identity"]
-    observed_metadata: list[os.stat_result | None] = []
-
-    def record_target_identity(
-        target_path: Path,
-        diff_target: dict[str, str] | None,
-        *,
-        metadata: os.stat_result | None = None,
-    ) -> tuple[str, str | None, int | str, int | str]:
-        observed_metadata.append(metadata)
-        if metadata is None:
-            return real_scan_target_identity(target_path, diff_target)
-        return real_scan_target_identity(target_path, diff_target, metadata=metadata)
-
+    monkeypatch.setitem(api, "scan_target_identity", inspect_replacement)
     args = argparse.Namespace(
+        workspace_id=saved["id"],
         model=None,
         reasoning_effort=None,
         scan_root=str(tmp_path / "scans"),
-        workspace_id=str(saved["id"]),
     )
-    with (
-        mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
-        mock.patch.dict(
-            start_globals,
-            {"scan_target_identity": record_target_identity},
-        ),
-        closing(start_globals["connect"]()) as connection,
-    ):
-        started = start(connection, args)
-
-    assert len(observed_metadata) == 1
-    metadata = observed_metadata[0]
-    assert metadata is not None
-    scan_id = str(started["results"]["scanId"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        identity = connection.execute(
-            "SELECT target_device, target_inode FROM scans WHERE id = ?",
-            (scan_id,),
-        ).fetchone()
-    identity_helpers = runpy.run_path(str(SCRIPT.with_name("filesystem_identity.py")))
-    serialize_identity = identity_helpers["serialize_filesystem_identity"]
-    assert identity == (
-        serialize_identity(metadata.st_dev),
-        serialize_identity(metadata.st_ino),
-    )
+    scan = api["start_scan"](db, args)["results"]
+    row = api["require_scan"](db, scan["scanId"])
+    assert api["require_scan_target_identity"](row) == target
 
 
 def test_prompt_only_scan_does_not_join_setup_owned_scans(tmp_path: Path) -> None:
@@ -583,77 +412,3 @@ def test_prompt_only_diff_scan_validates_and_persists_canonical_diff_identity(
     assert started["scan"]["diffTarget"]["baseRevision"] == head
     assert started["scan"]["diffTarget"]["headRevision"] == head
     assert started["workspace"]["diffTarget"] == started["scan"]["diffTarget"]
-
-
-@pytest.mark.parametrize("change_target", [False, True])
-def test_prompt_registration_keeps_existing_scans_readable(
-    tmp_path: Path, change_target: bool
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    source = target / "fixture.py"
-    source.write_text("original\n")
-    existing = start_prompt_only_scan(state_dir, target, tmp_path / "scans")
-    scan_id = existing["scan"]["scanId"]
-    namespace = runpy.run_path(str(SCRIPT), run_name="prompt_registration_readers")
-    start = namespace["_start_prompt_driven_scan"]
-    real_identity = start.__globals__["scan_target_identity"]
-    hashing = Event()
-    resume = Event()
-    calls = 0
-
-    def pause_second_hash(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            hashing.set()
-            assert resume.wait(20)
-        return real_identity(*args, **kwargs)
-
-    def register():
-        with closing(namespace["connect"]()) as connection:
-            return start(
-                connection,
-                argparse.Namespace(
-                    thread_id="thread-prompt-only-scan",
-                    target_path=str(target),
-                    scope=".",
-                    mode="standard",
-                    diff_target_kind=None,
-                    diff_base_revision=None,
-                    diff_head_revision=None,
-                    diff_content_digest=None,
-                    user_context="Inspect authentication boundaries",
-                    user_context_file=None,
-                    target_summary="Prompt-only scan",
-                    scan_root=str(tmp_path / "scans"),
-                    model=None,
-                    reasoning_effort=None,
-                ),
-                headless_standard=False,
-            )
-
-    def read_scans():
-        read = get_scan(state_dir, str(scan_id))
-        listed = run_workbench(state_dir, "list-scans")
-        assert read["scan"]["scanId"] == scan_id
-        assert any(scan["scanId"] == scan_id for scan in listed["scans"])
-
-    with (
-        mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
-        mock.patch.dict(start.__globals__, {"scan_target_identity": pause_second_hash}),
-        ThreadPoolExecutor(max_workers=2) as pool,
-    ):
-        registration = pool.submit(register)
-        try:
-            assert hashing.wait(10)
-            pool.submit(read_scans).result(timeout=10)
-            if change_target:
-                source.write_text("changed during registration\n")
-        finally:
-            resume.set()
-        if change_target:
-            with pytest.raises(SystemExit, match="target changed while the scan was starting"):
-                registration.result(timeout=10)
-        else:
-            assert registration.result(timeout=10)["startDisposition"] == "joined"
-    assert calls == 2

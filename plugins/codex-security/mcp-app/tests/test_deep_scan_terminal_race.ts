@@ -1,382 +1,372 @@
-import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import type {
-  DeepScanPublication,
-  ScanDraftInput,
-} from "../src/artifact-scan-draft.js";
-import type { DeepScanRunState } from "../src/deep-scan/types.js";
-import { importCoordinatorServer, importModule } from "./import-module.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
-import { FakeExecutor, pausePoint } from "./deep_scan_coordinator_fixture.ts";
-
-const execFileAsync = promisify(execFile);
-const applicationRoot = fileURLToPath(new URL("../", import.meta.url));
-const pluginRoot = fileURLToPath(new URL("../../", import.meta.url));
-const {
-  WorkbenchDeepScanStore,
+import { test, type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { createWorkbenchRunner } from "./deep_scan_coverage_fixture.ts";
+import type { DeepScanCoordinator } from "../src/deep-scan/coordinator.ts";
+import {
+  recordCodexSecurityWorkerScanDraft,
+  standardScanDraft,
+  pausePoint,
+} from "./deep_scan_coordinator_fixture.ts";
+import type { CodexWorkerRequest } from "../src/deep-scan/types.ts";
+import { once } from "node:events";
+import {
+  CodexSdkWorkerExecutor,
   DeepScanCoordinatorRegistry,
-  createScanArtifactContext,
-  recordCodexSecurityScanDraftViaWorkbench,
-} = await importModule({
-  stdin: {
-    contents: `export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";
-export { DeepScanCoordinatorRegistry } from "./src/deep-scan/registry.ts";
-export { createScanArtifactContext } from "./src/artifact-context.ts";
-export { recordCodexSecurityScanDraftViaWorkbench } from "./src/artifact-scan-draft.ts";`,
-    resolveDir: applicationRoot,
-  },
-  loader: { ".md": "text" },
-});
+  connect,
+  threadId,
+  workbench,
+} from "./deep_scan_server_fixture.ts";
+import { temporaryDirectory } from "./support/temporary-directories.ts";
 
-for (const ordering of [
-  "failure response first",
-  "failure response last",
-  "lost cancellation response",
-  "cancellation before admission",
-  "cancellation before admission with active worker",
-  "failure before admission with active worker",
-  "cancellation before failure",
-  "lost cancellation before failure",
-  "cancellation before failure during publication",
-  "lost cancellation before failure during publication",
-]) {
-  await test(ordering, { timeout: 30_000 }, async () => {
-    const canceledBeforeAdmission = ordering.startsWith(
-      "cancellation before admission",
-    );
-    const failedBeforeAdmission =
-      ordering === "failure before admission with active worker";
-    const activeBeforeAdmission = ordering.endsWith("active worker");
-    const canceledBeforeFailure = ordering.includes(
-      "cancellation before failure",
-    );
-    const lostCancellation = ordering.startsWith("lost cancellation");
-    const failureDuringPublication = ordering.endsWith("during publication");
-    const root = await temporaryDirectory("deep-scan-terminal-race-");
-    const registry = new DeepScanCoordinatorRegistry();
-    const cleanup = pausePoint();
-    const cancelPersistence = pausePoint();
-    const failureCommit = pausePoint();
-    const finishCommit = pausePoint();
-    const admissionRead = Promise.withResolvers<void>();
-    const publication = pausePoint();
-    let server:
-      | ReturnType<(typeof import("../server.ts"))["createCodexSecurityServer"]>
-      | undefined;
-    let terminal: Promise<DeepScanRunState> | undefined;
-    let cancellation: Promise<unknown> | undefined;
-    let failure: Promise<unknown> | undefined;
-    try {
-      const target = join(root, "target");
-      const environment = {
-        ...process.env,
-        CODEX_SECURITY_STATE_DIR: join(root, "state"),
-        CODEX_HOME: join(root, "home"),
-      };
-      await mkdir(target);
-      await writeFile(join(target, "fixture.py"), "value = 1\n");
-      await mkdir(join(environment.CODEX_HOME, "codex-security"), {
-        recursive: true,
-      });
-      await writeFile(
-        join(environment.CODEX_HOME, "codex-security", "config.toml"),
-        "[deep_scan]\nworkers = 1\nmax_discovery_runs = 1\n" +
-          (canceledBeforeFailure || activeBeforeAdmission
-            ? ""
-            : "max_time_hours = 1e-12\n"),
-        { mode: 0o600 },
-      );
-      const runWorkbench = async (args: string[]) => {
-        const { stdout } = await execFileAsync(
-          fixturePython,
-          [join(pluginRoot, "scripts", "workbench_db.py"), ...args],
-          { cwd: pluginRoot, env: environment },
-        );
-        return JSON.parse(stdout);
-      };
-      const workbench = async (args: string[]) => {
-        if (args[0] === "cancel-scan" && !canceledBeforeFailure) {
-          await cancelPersistence.pause();
-        }
-        const result = await runWorkbench(args);
-        if (
-          args[0] === "finish-deep-scan" &&
-          canceledBeforeAdmission &&
-          !activeBeforeAdmission
-        ) {
-          await finishCommit.pause();
-        }
-        if (args[0] === "get-scan") admissionRead.resolve();
-        if (args[0] === "cancel-scan" && canceledBeforeFailure) {
-          await cancelPersistence.pause();
-        }
-        if (args[0] === "fail-scan") {
-          await failureCommit.pause();
-        }
-        if (args[0] === "cancel-scan" && lostCancellation)
-          throw new Error("synthetic committed cancellation response lost");
-        return result;
-      };
-      Object.assign(globalThis, {
-        terminalRaceFixture: { registry, workbench },
-      });
-      const { createCodexSecurityServer } = await importCoordinatorServer(
-        "terminalRaceFixture",
-      );
-      const application = createCodexSecurityServer();
-      server = application;
-      const cancel =
-        application._registeredTools.cancel_codex_security_scan_from_app
-          .handler;
-      const fail =
-        application._registeredTools.fail_codex_security_scan.handler;
-      const store = new WorkbenchDeepScanStore(workbench);
-      const run = await store.begin({
-        targetPath: target,
-        scope: ".",
-        threadId: "fixture-owner",
-        scanRoot: join(root, "scans"),
-      });
-      const claim = await store.claimCoordinator({
-        scanId: run.scanId,
-        threadId: "fixture-owner",
-      });
-      const get = store.get.bind(store);
-      let held = false;
-      store.get = async (...args: [string, string]) => {
-        const result = await get(...args);
-        if (
-          !held &&
-          result.status === "succeeded" &&
-          !canceledBeforeAdmission
-        ) {
-          held = true;
-          await cleanup.pause();
-        }
-        return result;
-      };
-      const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
-      const coordinator = registry.start({
-        run: claim.run,
-        store,
-        executor:
-          canceledBeforeFailure || activeBeforeAdmission
-            ? executor
-            : {
-                async run() {
-                  throw new Error("expired deadline must not launch a worker");
-                },
-              },
-        pluginRoot,
-        threadId: "fixture-owner",
-        heartbeatIntervalMs: 60_000,
-        onComplete: async (
-          draft: ScanDraftInput,
-          signal: AbortSignal,
-          publication: DeepScanPublication,
-        ) => {
-          const context = await createScanArtifactContext(
-            run.scanId,
-            runWorkbench,
-            { requireRunning: true },
-          );
-          await recordCodexSecurityScanDraftViaWorkbench(
-            context,
-            draft,
-            runWorkbench,
-            signal,
-            publication,
-          );
-        },
-        onStopped: async (stopped: DeepScanRunState) => {
-          if (failureDuringPublication) {
-            await publication.pause();
-          }
-          await runWorkbench([
-            "preserve-scan-results",
-            "--scan-id",
-            stopped.scanId,
-            "--thread-id",
-            "fixture-owner",
-            "--coordinator-generation",
-            String(stopped.coordinatorGeneration),
-          ]);
-        },
-      });
-      terminal = coordinator.settled();
-      void terminal!.catch(() => {});
-      if (canceledBeforeAdmission || failedBeforeAdmission) {
-        if (activeBeforeAdmission) await executor.discoveryStarted.promise;
-        else await finishCommit.entered;
-        await runWorkbench([
-          failedBeforeAdmission ? "fail-scan" : "cancel-scan",
-          "--scan-id",
-          run.scanId,
-          ...(failedBeforeAdmission
-            ? ["--message", "synthetic externally persisted failure"]
-            : []),
-        ]);
-        cancelPersistence.release();
-        const cancellationResult = cancel({ scanId: run.scanId });
-        cancellation = cancellationResult;
-        void cancellation!.catch(() => {});
-        await Promise.race([admissionRead.promise, cancellation]);
-        if (activeBeforeAdmission) {
-          await new Promise(setImmediate);
-          assert.equal(
-            executor.runningDiscovery,
-            0,
-            "accepted cancellation stops the worker before the next heartbeat",
-          );
-        }
-        finishCommit.release();
-        const result = await terminal!;
-        assert.equal(
-          result.status,
-          failedBeforeAdmission ? "failed" : "canceled",
-        );
-        if (!activeBeforeAdmission) assert.equal(result.error, undefined);
-        const canceled = await cancellationResult;
-        if (failedBeforeAdmission) {
-          assert.equal(result.error, "synthetic externally persisted failure");
-          assert.equal(
-            canceled.structuredContent.workspace.results.failureMessage,
-            "synthetic externally persisted failure",
-          );
-          assert.equal(
-            canceled.structuredContent.workspace.results.progress.status,
-            "failed",
-          );
-        }
-        return;
-      }
-      if (canceledBeforeFailure) {
-        await executor.discoveryStarted.promise;
-        cancellation = cancel({ scanId: run.scanId });
-        void cancellation!.catch(() => {});
-        await cancelPersistence.entered;
-        if (failureDuringPublication) {
-          cancelPersistence.release();
-          await publication.entered;
-        }
-        failureCommit.release();
-        await fail(
-          { scanId: run.scanId, message: "synthetic no-op failure" },
-          { _meta: { "openai/threadId": "fixture-owner" } },
-        );
-        assert.equal(
-          (await runWorkbench(["get-scan", "--scan-id", run.scanId])).workspace
-            .results.progress.status,
-          "canceled",
-        );
-        assert.equal(
-          (await store.get(run.scanId, "fixture-owner")).status,
-          "canceled",
-        );
-        cancelPersistence.release();
-        publication.release();
-        if (lostCancellation) {
-          await assert.rejects(
-            cancellation!,
-            /synthetic committed cancellation response lost/,
-          );
-          await assert.rejects(
-            terminal!,
-            /synthetic committed cancellation response lost/,
-          );
-        } else {
-          await cancellation;
-          const result = await terminal!;
-          assert.equal(result.status, "canceled");
-          assert.equal(
-            result.error,
-            (await store.get(run.scanId, "fixture-owner")).error,
-          );
-          assert.doesNotMatch(result.error ?? "", /synthetic no-op failure/);
-        }
-        return;
-      }
-      await cleanup.entered;
-      cancellation = cancel({ scanId: run.scanId });
-      void cancellation!.catch(() => {});
-      await cancelPersistence.entered;
-      if (ordering !== "lost cancellation response") {
-        failure = fail(
-          { scanId: run.scanId, message: "synthetic committed parent failure" },
-          { _meta: { "openai/threadId": "fixture-owner" } },
-        );
-        void failure!.catch(() => {});
-        await failureCommit.entered;
-        assert.equal(
-          (
-            await runWorkbench([
-              "get-deep-scan",
-              "--scan-id",
-              run.scanId,
-              "--thread-id",
-              "fixture-owner",
-            ])
-          ).deepScan.status,
-          "succeeded",
-        );
-        assert.equal(
-          (await runWorkbench(["get-scan", "--scan-id", run.scanId])).workspace
-            .results.progress.status,
-          "failed",
-        );
-        if (ordering === "failure response first") {
-          failureCommit.release();
-          await failure;
-        }
-      }
-      cancelPersistence.release();
-      cleanup.release();
-      if (ordering === "lost cancellation response") {
-        await assert.rejects(
-          cancellation!,
-          /synthetic committed cancellation response lost/,
-        );
-        await assert.rejects(
-          terminal!,
-          /synthetic committed cancellation response lost/,
-        );
-        assert.equal(
-          (await runWorkbench(["get-scan", "--scan-id", run.scanId])).workspace
-            .results.progress.status,
-          "canceled",
-        );
-      } else {
-        await assert.rejects(
-          cancellation!,
-          /Only a running scan can be canceled/,
-        );
-        const stopped = await terminal!;
-        assert.equal(
-          stopped.status,
-          ordering === "failure response first" ? "failed" : "succeeded",
-        );
-        if (ordering === "failure response first")
-          assert.match(stopped.error!, /synthetic committed parent failure/);
-        failureCommit.release();
-        await failure;
-      }
-    } finally {
-      cleanup.release();
-      cancelPersistence.release();
-      failureCommit.release();
-      finishCommit.release();
-      publication.release();
-      registry.shutdown("fixture cleanup");
-      await Promise.allSettled([terminal, cancellation, failure]);
-      await server?.close();
-      Reflect.deleteProperty(globalThis, "terminalRaceFixture");
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+const timeout = { timeout: 30_000 };
+const failureMessage = "fixture parent failure";
+const lostMessage = "committed cancellation response lost";
+type Result = Awaited<ReturnType<Client["callTool"]>>;
+
+function ok(result: Result) {
+  assert.notEqual(result.isError, true, JSON.stringify(result.content));
+  return result.structuredContent as Record<string, any>;
 }
+
+function rejected(result: Result, message: string) {
+  assert.equal(result.isError, true);
+  assert.ok(
+    JSON.stringify(result.content).includes(message),
+    JSON.stringify(result.content),
+  );
+}
+
+async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
+  const root = await temporaryDirectory("deep-scan-terminal-race-", true);
+  const target = join(root, "target");
+  const config = join(root, "codex-home", "codex-security");
+  const gates: ReturnType<typeof pausePoint>[] = [];
+  let coordinator: DeepScanCoordinator;
+  let started: Promise<Result>;
+  t.after(async () => {
+    for (const gate of gates) gate.release();
+    coordinator?.cancel("fixture cleanup");
+    await started?.catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  });
+  function gate() {
+    const point = pausePoint();
+    gates.push(point);
+    return point;
+  }
+  await mkdir(target);
+  await writeFile(join(target, "fixture.py"), "value = 1\n");
+  await mkdir(config, {
+    recursive: true,
+  });
+  await writeFile(
+    join(config, "config.toml"),
+    "[deep_scan]\nworkers = 1\nmax_discovery_runs = 1\n" +
+      (stage === "worker" ? "" : "max_time_hours = 1e-12\n"),
+    { mode: 0o600 },
+  );
+  const run = createWorkbenchRunner(root, false);
+  const held = gate();
+  const before: Record<string, () => Promise<void>> = {};
+  const after: Record<string, () => Promise<void>> = {};
+  const calls: string[] = [];
+  let scanId: string;
+  let finished = false;
+  workbench.root = join(root, "scans");
+  workbench.run = async (args: string[]) => {
+    const cmd = args[0];
+    calls.push(cmd);
+    await before[cmd]?.();
+    const result = await run(args);
+    if (cmd === "begin-deep-scan") scanId = result.deepScan.scanId;
+    if (cmd === "finish-deep-scan") finished = true;
+    if (
+      finished &&
+      ((stage === "finish" && cmd === "finish-deep-scan") ||
+        (stage === "cleanup" && cmd === "get-deep-scan"))
+    ) {
+      finished = false;
+      await held.pause();
+    }
+    await after[cmd]?.();
+    return result;
+  };
+  const workerReady = Promise.withResolvers<void>();
+  let workerRunning = false;
+  t.mock.method(
+    CodexSdkWorkerExecutor.prototype,
+    "run",
+    async ({ artifactContext, signal }: CodexWorkerRequest) => {
+      assert.ok(artifactContext);
+      await recordCodexSecurityWorkerScanDraft(
+        { ...artifactContext, scanId },
+        standardScanDraft(scanId, "saved-issue", "reviewer"),
+      );
+      workerRunning = true;
+      workerReady.resolve();
+      if (!signal.aborted) await once(signal, "abort");
+      workerRunning = false;
+      throw new DOMException("Canceled", "AbortError");
+    },
+  );
+  const prototype = DeepScanCoordinatorRegistry.prototype;
+  const startCoordinator = prototype.start;
+  t.mock.method(prototype, "start", function (this: unknown, options: object) {
+    coordinator = startCoordinator.call(this, {
+      ...options,
+      heartbeatIntervalMs: 60_000,
+      log: undefined,
+    });
+    return coordinator;
+  });
+  const { call, start } = await connect(t);
+  started = start(target);
+  const ready = stage === "worker" ? workerReady.promise : held.entered;
+  await Promise.race([
+    ready,
+    started.then((result) => assert.fail(JSON.stringify(result.content))),
+  ]);
+  const parent = (cmd: string, ...args: string[]) =>
+    run([cmd, "--scan-id", scanId, ...args]);
+  return {
+    gate,
+    scanId: scanId!,
+    run,
+    parent,
+    before,
+    after,
+    calls,
+    started,
+    workerRunning: () => workerRunning,
+    coordinator: coordinator!,
+    release: held.release,
+    cancel: () => call("cancel_codex_security_scan_from_app", { scanId }),
+    fail: () =>
+      call("fail_codex_security_scan", { scanId, message: failureMessage }),
+    deep: async () =>
+      (await parent("get-deep-scan", "--thread-id", threadId)).deepScan,
+    saved: async () => (await parent("get-scan")).workspace.results,
+  };
+}
+
+for (const response of ["early", "late"] as const) {
+  test(
+    `a committed parent failure defeats a pending cancellation with ${response} notification`,
+    timeout,
+    async (t) => {
+      const scan = await scanAt(t, "cleanup");
+      const cancellation = scan.gate();
+      const failure = scan.gate();
+      scan.before["cancel-scan"] = cancellation.pause;
+      scan.after["fail-scan"] = failure.pause;
+      const cancel = scan.cancel();
+      await cancellation.entered;
+      const fail = scan.fail();
+      await failure.entered;
+      assert.equal((await scan.deep()).status, "succeeded");
+      assert.equal((await scan.saved()).progress.status, "failed");
+      if (response === "early") {
+        failure.release();
+        ok(await fail);
+      }
+      cancellation.release();
+      scan.release();
+      rejected(await cancel, "Only a running scan can be canceled");
+      const stopped = await scan.coordinator.settled();
+      assert.equal(
+        stopped.status,
+        response === "early" ? "failed" : "succeeded",
+      );
+      if (response === "early") assert.equal(stopped.error, failureMessage);
+      failure.release();
+      ok(await fail);
+      assert.equal((await scan.started).isError, true);
+    },
+  );
+}
+
+test(
+  "a lost cancellation response after successful discovery reaches both waiters",
+  timeout,
+  async (t) => {
+    const scan = await scanAt(t, "cleanup");
+    const writing = scan.gate();
+    scan.after["cancel-scan"] = async () => {
+      await writing.pause();
+      throw new Error(lostMessage);
+    };
+    const cancel = scan.cancel();
+    await writing.entered;
+    writing.release();
+    scan.release();
+    rejected(await cancel, lostMessage);
+    rejected(await scan.started, lostMessage);
+    assert.equal((await scan.saved()).progress.status, "canceled");
+  },
+);
+
+for (const [stage, status] of [
+  ["finish", "canceled"],
+  ["worker", "canceled"],
+  ["worker", "failed"],
+] as const) {
+  test(
+    `cancellation during ${stage} recognizes a saved ${status} parent`,
+    timeout,
+    async (t) => {
+      const scan = await scanAt(t, stage);
+      if (status === "failed")
+        await scan.parent("fail-scan", "--message", failureMessage);
+      else await scan.parent("cancel-scan");
+      const read = Promise.withResolvers<void>();
+      scan.after["get-scan"] = async () => read.resolve();
+      const cancel = scan.cancel();
+      await read.promise;
+      await setImmediate();
+      assert.equal(scan.workerRunning(), false);
+      scan.release();
+      const saved = ok(await cancel).workspace.results;
+      assert.equal(saved.progress.status, status);
+      assert.equal(scan.calls.includes("cancel-scan"), false);
+      if (status === "failed") {
+        assert.equal(saved.failureMessage, failureMessage);
+        rejected(await scan.started, failureMessage);
+      } else assert.equal(ok(await scan.started).status, status);
+    },
+  );
+}
+
+for (const lost of [false, true]) {
+  test(
+    `a redundant failure during stopped publication preserves ${lost ? "the lost response" : "cancellation"}`,
+    timeout,
+    async (t) => {
+      const scan = await scanAt(t, "worker");
+      const publication = scan.gate();
+      scan.before["preserve-scan-results"] = publication.pause;
+      if (lost)
+        scan.after["cancel-scan"] = async () => {
+          throw new Error(lostMessage);
+        };
+      let returned = false;
+      const cancel = scan.cancel().then((result) => {
+        returned = true;
+        return result;
+      });
+      await publication.entered;
+      ok(await scan.fail());
+      assert.equal(returned, false);
+      assert.equal((await scan.deep()).status, "canceled");
+      assert.equal((await scan.saved()).progress.status, "canceled");
+      publication.release();
+      if (lost) {
+        rejected(await cancel, lostMessage);
+        rejected(await scan.started, lostMessage);
+      } else {
+        assert.equal(
+          ok(await cancel).workspace.results.progress.status,
+          "canceled",
+        );
+        assert.equal(ok(await scan.started).status, "canceled");
+      }
+      assert.equal((await scan.saved()).findingCount, 1);
+    },
+  );
+}
+
+for (const timing of ["before", "during"]) {
+  test(
+    `cancellation recognizes completion ${timing} admission`,
+    timeout,
+    async (t) => {
+      const scan = await scanAt(t, "cleanup");
+      const read = scan.gate();
+      scan.after["get-scan"] = read.pause;
+      if (timing === "before") await scan.parent("complete-scan");
+      const cancel = scan.cancel();
+      await read.entered;
+      if (timing === "during") await scan.parent("complete-scan");
+      read.release();
+      scan.release();
+      if (timing === "before") {
+        assert.equal(
+          ok(await cancel).workspace.results.progress.status,
+          "complete",
+        );
+        assert.equal(scan.calls.includes("cancel-scan"), false);
+      } else rejected(await cancel, "Only a running scan can be canceled");
+      assert.equal((await scan.coordinator.settled()).status, "succeeded");
+      await scan.started;
+      assert.equal((await scan.saved()).progress.status, "complete");
+    },
+  );
+}
+
+test(
+  "joined cancellation returns the original scan while its first caller displays the replacement",
+  timeout,
+  async (t) => {
+    const scan = await scanAt(t, "cleanup");
+    const write = scan.gate();
+    scan.before["cancel-scan"] = write.pause;
+    const first = scan.cancel();
+    await write.entered;
+    const joined = scan.cancel();
+    const workspace = await scan.parent("cancel-scan");
+    const replacement = await scan.run([
+      "start-scan",
+      "--workspace-id",
+      workspace.id,
+    ]);
+    const next = replacement.results.scanId;
+    assert.notEqual(next, scan.scanId);
+    scan.release();
+    assert.equal(await scan.coordinator.wait(undefined, 0), undefined);
+    write.release();
+    const responses = await Promise.all([first, joined]);
+    for (const response of responses)
+      assert.deepEqual(response._meta, {
+        "codex/telemetry": { span: { target_id: scan.scanId } },
+      });
+    assert.equal(ok(responses[0]).workspace.results.scanId, next);
+    const original = ok(responses[1]).workspace.results;
+    assert.equal(original.scanId, scan.scanId);
+    assert.equal(original.progress.status, "canceled");
+    assert.equal(scan.calls.filter((c) => c === "cancel-scan").length, 1);
+    assert.equal(ok(await scan.started).status, "canceled");
+  },
+);
+
+test(
+  "a cancellation arriving as local discovery settles still stops its running parent",
+  timeout,
+  async (t) => {
+    const scan = await scanAt(t, "cleanup");
+    const finishing = scan.gate();
+    scan.before["complete-scan"] = finishing.pause;
+    // The host may find a coordinator whose terminal promise has resolved before registry eviction.
+    const local = scan.coordinator.cancelAfterPersistence.bind(
+      scan.coordinator,
+    );
+    const late = t.mock.method(
+      scan.coordinator,
+      "cancelAfterPersistence",
+      async (...args: Parameters<typeof local>) => {
+        scan.release();
+        await scan.coordinator.settled();
+        return local(...args);
+      },
+    );
+    const canceled = ok(await scan.cancel());
+    assert.equal(late.mock.callCount(), 1);
+    assert.equal(canceled.workspace.results.progress.status, "canceled");
+    assert.equal((await scan.saved()).progress.status, "canceled");
+    finishing.release();
+    assert.equal((await scan.coordinator.settled()).status, "succeeded");
+    rejected(await scan.started, "Only a running scan can be completed");
+  },
+);

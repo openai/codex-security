@@ -58,11 +58,11 @@ try {
     operation: "create",
   };
 
+  const get = "get_codex_security_finding_issues";
+  const record = "record_codex_security_finding_issues";
+  const destination = { ...source, destination: jira };
   const tools = (await client.listTools()).tools;
-  for (const name of [
-    "get_codex_security_finding_issues",
-    "record_codex_security_finding_issues",
-  ]) {
+  for (const name of [get, record]) {
     const tool = tools.find((entry) => entry.name === name);
     assert.ok(tool, `Missing model-visible tool ${name}`);
     assert.deepEqual(tool._meta?.ui, { visibility: ["model"] });
@@ -71,10 +71,7 @@ try {
       false,
     );
   }
-  const empty = await call("get_codex_security_finding_issues", {
-    ...source,
-    destination: jira,
-  });
+  const empty = await call(get, destination);
   assert.deepEqual(empty.receipts, []);
   await assert.rejects(stat(path.join(stateDirectory, "workbench.sqlite3")), {
     code: "ENOENT",
@@ -87,8 +84,8 @@ try {
     await chmod(database, 0);
     try {
       const unavailable = await client.callTool({
-        name: "get_codex_security_finding_issues",
-        arguments: { ...source, destination: jira },
+        name: get,
+        arguments: destination,
       });
       assert.equal(unavailable.isError, true);
       assert.deepEqual(unavailable.structuredContent, {
@@ -100,37 +97,26 @@ try {
     }
   }
 
-  const accepted = await call("record_codex_security_finding_issues", {
-    ...source,
-    destination: jira,
+  const accepted = await call(record, {
+    ...destination,
     receipts: [receipt],
   });
-  assert.equal(accepted.receipts.length, 1);
   assert.equal(accepted.receipts[0].issueIdentifier, "APP-1");
   assert.equal(accepted.receipts[0].readback, undefined);
   const readback = {
     status: "failed",
     error: `Issue read access denied. ${"x".repeat(4 * 1024 * 1024)}`,
   };
-  await call("record_codex_security_finding_issues", {
-    ...source,
-    destination: jira,
+  await call(record, {
+    ...destination,
     receipts: [{ ...receipt, readback }],
   });
-  const saved = await call("get_codex_security_finding_issues", {
-    ...source,
-    destination: jira,
-  });
-  assert.equal(
-    saved.receipts.length,
-    1,
-    "Readback must update the accepted receipt.",
-  );
-  assert.equal(saved.receipts[0].operation, "create");
-  assert.deepEqual(saved.receipts[0].readback, readback);
+  const saved = await call(get, destination);
+  assert.equal(saved.receipts.length, 1);
+  assert.partialDeepStrictEqual(saved.receipts[0], { ...receipt, readback });
   assert.deepEqual(
     (
-      await call("get_codex_security_finding_issues", {
+      await call(get, {
         ...source,
         destination: { ...jira, cloudId: "another-site" },
       })
@@ -138,20 +124,23 @@ try {
     [],
   );
 
-  await call("record_codex_security_finding_issues", {
+  await call(record, {
     ...source,
     destination: linear,
     receipts: [
       { ...receipt, operation: "reuse", readback: { status: "verified" } },
     ],
   });
-  const reused = await call("get_codex_security_finding_issues", {
+  const reused = await call(get, {
     ...source,
     destination: linear,
   });
   assert.equal(reused.receipts.length, 1);
-  assert.equal(reused.receipts[0].operation, "reuse");
-  assert.deepEqual(reused.receipts[0].readback, { status: "verified" });
+  assert.partialDeepStrictEqual(reused.receipts[0], {
+    ...receipt,
+    operation: "reuse",
+    readback: { status: "verified" },
+  });
   assert.deepEqual(
     await readFile(path.join(scanDirectory, "scan-manifest.json")),
     manifestBytes,
@@ -160,11 +149,8 @@ try {
 
   await writeFile(findingsPath, findingsBytes + "\n");
   for (const [name, input] of [
-    ["get_codex_security_finding_issues", { ...source, destination: jira }],
-    [
-      "record_codex_security_finding_issues",
-      { ...source, destination: jira, receipts: [receipt] },
-    ],
+    [get, destination],
+    [record, { ...source, destination: jira, receipts: [receipt] }],
   ] as const) {
     const result = await client.callTool({ name, arguments: input });
     assert.equal(

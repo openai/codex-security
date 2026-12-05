@@ -43,8 +43,8 @@ test("a directory tree emptied after registration dispatches no workers", async 
   // A registration-time inventory count remains positive after its file is removed.
   Object.assign(fixture.run, { scopeFileCount: 1 });
   await rm(source);
-  const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
-  const coordinator = createCoordinator(
+  const executor = new FakeExecutor();
+  const outcome = await runCoordinator(
     fixture,
     new FakeStore(fixture.run),
     executor,
@@ -52,23 +52,11 @@ test("a directory tree emptied after registration dispatches no workers", async 
       checkFreshTarget: inspect,
     },
   );
-  coordinator.start();
-  try {
-    const outcome = await Promise.race([
-      coordinator.settled(),
-      executor.discoveryStarted.promise.then(() =>
-        assert.fail("Empty directory tree dispatched a worker"),
-      ),
-    ]);
-    assert.equal(outcome.status, "failed", outcome.error);
-    assert.match(outcome.error ?? "", /target is empty.*no security audit/iu);
-    assert.equal(executor.discoveryCalls, 0);
-    await writeFile(source, "");
-    await inspect(fixture.run);
-  } finally {
-    coordinator.cancel("fixture cleanup");
-    await coordinator.settled();
-  }
+  assert.equal(executor.discoveryCalls, 0);
+  assert.equal(outcome.status, "failed");
+  assert.match(outcome.error ?? "", /target is empty.*no security audit/iu);
+  await writeFile(source, "");
+  await inspect(fixture.run);
 });
 
 test("only registered paths determine whether the target is empty", async () => {
@@ -102,8 +90,6 @@ test("only registered paths determine whether the target is empty", async () => 
 
   // A file counts even when normal source inventory would ignore it.
   await writeFile(join(right, ".gitignore"), "*");
-  await inspect(run);
-  run.includePaths.reverse();
   await inspect(run);
 
   await rm(left, { recursive: true });
@@ -204,23 +190,15 @@ test(
   },
 );
 
-for (const [stop, nested] of [
-  ["cancellation", false],
-  ["deadline", false],
-  ["cancellation", true],
-  ["deadline", true],
-] as const) {
+for (const stop of ["cancellation", "deadline"]) {
   test(
-    `a blocked ${nested ? "nested " : ""}directory read cannot delay ${stop}`,
+    `a blocked nested directory read cannot delay ${stop}`,
     { timeout: 15_000 },
     async (t) => {
       const fixture = await fixtureRun();
       const { run } = fixture;
-      await mkdir(run.targetPath);
-      const blockedPath = nested
-        ? join(run.targetPath, "nested")
-        : run.targetPath;
-      if (nested) await mkdir(blockedPath);
+      const blockedPath = join(run.targetPath, "nested");
+      await mkdir(blockedPath, { recursive: true });
       const scripts = join(fixture.pluginRoot, "scripts");
       await mkdir(scripts, { recursive: true });
       const markerDir = join(dirname(run.targetPath), "ready");

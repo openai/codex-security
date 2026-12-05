@@ -1,4 +1,19 @@
-import { writeJsonLine as writeResult } from "./support/json.ts";
+import assert from "node:assert/strict";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import type { ScanUnion } from "../src/deep-scan/artifact-validation.ts";
+import type { JsonObject } from "../src/types.ts";
+import { importSource } from "./import-module.ts";
 import {
   apiSurface,
   finding,
@@ -6,1290 +21,698 @@ import {
   scanId,
   workerDraft as draft,
 } from "./scan-draft-fixture.ts";
+import { snapshotFiles } from "./scan-draft-recovery-fixture.ts";
+import { writeJsonLine } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-import assert from "node:assert/strict";
-import {
-  mkdir,
-  readFile,
-  readdir,
-  utimes,
-  rename,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
-import path from "node:path";
-import { importSource } from "./import-module.ts";
-import type { ScanDraftInput } from "../src/artifact-scan-draft.ts";
-import type { ScanUnion } from "../src/deep-scan/artifact-validation.ts";
-import type { JsonObject } from "../src/types.ts";
 
 const { addScanCoverage, scanCoverage, validateDiscoveryArtifacts } =
   await importSource("src/deep-scan/artifact-validation.ts");
-
 const {
   recordCodexSecurityWorkerScanDraft,
   parseScanDraft,
   saveScanDraftCheckpoint,
 } = await importSource("src/artifact-scan-draft.ts");
 
-const otherScanId = "12c17317-9594-49e0-b06a-d72fd7e14bba";
-const root = await temporaryDirectory("deep-scan-artifact-validation-", true);
-try {
-  await testDiscoveryValidation(root);
-  await testDiscoveryReceipts(root);
-  for (const includeValidCheckpoint of [false, true])
-    await testArchivedReceiptPathValidation(root, includeValidCheckpoint);
-  await testCoveragePublicationParity(root);
-  await testWorkerPublicationBeforeCheckpoint(root);
-  await testLegacyDeferredPublication(root);
-  testResolvedDeferredPublication();
-  testDistinctThreatModels();
-  await testMissingReceiptRepair(root);
-  for (const reverse of [false, true])
-    await testMissingReceiptRepair(root, { shared: true, reverse });
-  for (const complete of [false, true])
-    await testMissingReceiptRepair(root, { archived: false, complete });
-  for (const complete of [false, true])
-    for (const reverse of [false, true])
-      await testMissingReceiptRepair(root, {
-        archived: false,
-        shared: true,
-        complete,
-        reverse,
-      });
-  await testSharedMissingReceiptRepairHistory(root);
-  for (const resolution of [
-    "generic",
-    "candidate",
-    "linked-candidate",
-  ] as const)
-    await testCurrentReceiptSelectionBeforeArchivedHistory(root, resolution);
-  for (const candidate of [false, true])
-    for (const reverse of [false, true])
-      await testCurrentAnonymousReceiptSelection(root, candidate, reverse);
-} finally {
-  await rm(root, { recursive: true, force: true });
+const prefix = "artifacts/deep_discovery/workers/first/output";
+const receipt = "artifacts/review.md";
+const replacement = "artifacts/replacement.md";
+const task = (id: string) => ({
+  id,
+  reason: "Review remains.",
+  surfaceIds: [id],
+});
+const close = (id: string) => ({ id, reason: "Review completed." });
+const candidate = (id: string) => ({
+  ...finding(id, "src/fixture.py"),
+  provenance: { source: "local_plugin", candidateId: id },
+});
+function review(surfaces: JsonObject[], extra: JsonObject = {}) {
+  return draft([], {
+    reviewState: { surfaces, explicitExclusions: [], deferred: [], ...extra },
+  });
+}
+async function worker(t: TestContext) {
+  const scanDir = await temporaryDirectory("discovery-validation-", true);
+  t.after(() => rm(scanDir, { recursive: true, force: true }));
+  const output = path.join(scanDir, prefix);
+  const workersRoot = path.resolve(output, "../..");
+  const resultPath = path.join(output, "result.json");
+  const context = { root: output, repoRoot: scanDir, layout: "worker", scanId };
+  await mkdir(output, { recursive: true });
+  const validate = () =>
+    validateDiscoveryArtifacts({ workersRoot }, resultPath, scanId);
+  return {
+    output,
+    resultPath,
+    scanDir,
+    context,
+    validate,
+    write: (value: unknown) => writeJsonLine(resultPath, value),
+    record: (value: unknown) =>
+      recordCodexSecurityWorkerScanDraft(context, value),
+    async put(ref: string, contents: string) {
+      const file = path.join(output, ref);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, contents);
+    },
+    async project() {
+      const result = await validate();
+      return scanCoverage({ id: "first", resultPath, result }, scanDir);
+    },
+    async archive(attempt: number) {
+      const destination = path.resolve(
+        output,
+        "../attempts/attempt-0" + attempt,
+      );
+      await mkdir(path.dirname(destination), { recursive: true });
+      await rename(output, destination);
+      await mkdir(output);
+      return destination;
+    },
+  };
 }
 
-console.log("deep scan artifact validation tests passed");
+test("a legacy completed worker can publish findings alongside unfinished optional reviews", async (t) => {
+  const w = await worker(t);
+  const payload = {
+    ...review([{ label: "Pending review", disposition: "needs_follow_up" }], {
+      deferred: [{ reason: "Review more routes." }],
+    }),
+    findings: [finding("shared", "src/a.js")],
+    scope: { summary: "Public API routes." },
+    threatModel: { summary: "Requests reach shared code." },
+  };
+  await w.write(payload);
+  assert.deepEqual(await w.validate(), payload);
+});
 
-function testDistinctThreatModels() {
-  const aggregate: ScanUnion = { scanId, findings: [] };
+test("worker admission rejects incomplete, misbound and malformed reports without altering the payload", async (t) => {
+  const w = await worker(t);
+  const report = finding("shared", "src/a.js");
+  for (const [payload, error] of [
+    [{ ...draft([]), complete: false }, /only a checkpoint/],
+    [{ ...draft([]), findings: undefined }, /findings/],
+    [
+      review([{ id: "HTTP API", label: "Routes", disposition: "reported" }]),
+      /id/,
+    ],
+    [
+      { ...draft([]), scanId: "12c17317-9594-49e0-b06a-d72fd7e14bba" },
+      /different scan/,
+    ],
+    [
+      draft([
+        {
+          ...report,
+          locations: [{ path: "src/a.js", startLine: 3, endLine: 2 }],
+        },
+      ]),
+      /endLine/,
+    ],
+    [
+      draft([
+        { ...report, code_evidence: [{ id: "legacy", code: "source()" }] },
+      ]),
+      /code_evidence/,
+    ],
+    [draft([{ ...report, root_cause: "Old cause" }]), /root_cause/],
+    [
+      draft([
+        {
+          ...report,
+          validation: { method: null, limitations: "Legacy limitation." },
+        },
+      ]),
+      /validation/,
+    ],
+    [
+      draft([{ ...report, validation: { evidence: { kind: "trace" } } }]),
+      /validation/,
+    ],
+    [
+      draft([{ ...report, attackPath: { steps: { first: "upload" } } }]),
+      /attackPath/,
+    ],
+  ] as const) {
+    await w.write(payload);
+    const original = await readFile(w.resultPath);
+    await assert.rejects(w.validate(), error);
+    assert.deepEqual(await readFile(w.resultPath), original);
+  }
+  await writeFile(w.resultPath, "{invalid JSON");
+  await assert.rejects(w.validate(), /Invalid Deep Scan JSON artifact/);
+});
+
+test(
+  "a worker result symlink outside the bound workers is rejected",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const w = await worker(t);
+    const file = path.join(w.scanDir, "outside.json");
+    await writeJsonLine(file, draft([]));
+    await symlink(file, w.resultPath);
+    await assert.rejects(
+      w.validate(),
+      /escaped its scan directory|canonical non-symlink path/,
+    );
+  },
+);
+
+test("only safe regular receipts qualify as worker evidence", async (t) => {
+  const w = await worker(t);
+  await w.write(review([apiSurface("no_issue_found", [receipt])]));
+  await assert.rejects(w.validate(), /coverage receipt.*unavailable/);
+  await w.put(receipt, "Real review");
+  await w.validate();
+  const file = path.join(w.output, receipt);
+  await rm(file);
+  await symlink(w.resultPath, file);
+  await assert.rejects(w.validate(), /safe regular file/);
+});
+
+test("invalid coverage fails admission before any parent IDs are allocated", async (t) => {
+  const w = await worker(t);
+  const closed = close("api");
+  for (const [extra, error] of [
+    [
+      {
+        deferred: [{ reason: "Review still pending", paths: ["/repo/api.ts"] }],
+      },
+      /safe repository-relative/,
+    ],
+    [
+      { deferred: [{ reason: "Review still pending", paths: ["\u0085"] }] },
+      /safe repository-relative|Invalid string: must match pattern/,
+    ],
+    [
+      {
+        surfaces: [
+          {
+            ...apiSurface("needs_follow_up", []),
+            metrics: { samples: Number.MAX_SAFE_INTEGER + 1 },
+          },
+        ],
+      },
+      /unsafe integer/,
+    ],
+    [
+      { openQuestions: [{ question: "Review \ud800 deployment?" }] },
+      /well-formed Unicode/,
+    ],
+    [
+      { resolvedDeferred: [{ ...closed, reason: "Invalid \ud800 text." }] },
+      /well-formed Unicode/,
+    ],
+    [{ resolvedDeferred: [closed, closed] }, /repeats resolved deferred id/],
+    [
+      {
+        deferred: [{ id: "api", reason: "Still pending." }],
+        resolvedDeferred: [closed],
+      },
+      /deferred work is still active/,
+    ],
+    [
+      {
+        deferred: [
+          { id: "other", candidateId: "api", reason: "Still pending." },
+        ],
+        resolvedDeferred: [closed],
+      },
+      /deferred work is still active/,
+    ],
+  ] as const) {
+    await w.write(review([], extra));
+    await assert.rejects(w.validate(), error);
+  }
+  for (const ref of [
+    "artifacts/review?.md",
+    "artifacts/rev\tiew.md",
+    "artifacts/conİn$",
+    "artifacts/conın$",
+  ]) {
+    await w.write(review([apiSurface("no_issue_found", [ref])]));
+    await assert.rejects(
+      w.validate(),
+      ref.includes("\t") ? /safe repository-relative/ : /safe scan-relative/,
+    );
+  }
+  await w.put(receipt, "Review");
+  await w.put("artifacts/Review.md", "Other review");
+  await w.write(
+    review([
+      apiSurface("no_issue_found", [receipt, prefix + "/artifacts/Review.md"]),
+    ]),
+  );
+  await assert.rejects(w.validate(), /duplicate artifact path/);
+});
+
+test("projection normalizes receipt aliases and qualifies linked surfaces while leaving opaque metadata alone", async (t) => {
+  const w = await worker(t);
+  await w.put(receipt, "Review");
+  const opaque = { external: "opaque metadata" };
+  const exclusion = {
+    pattern: "vendor/**",
+    reason: "External code.",
+    receiptRefs: ["missing.md"],
+    surfaceIds: ["opaque-id"],
+  };
+  await w.write(
+    review(
+      [
+        apiSurface("no_issue_found", ["artifacts/.//review.md"]),
+        reviewSurface("other", "Other", "no_issue_found", [
+          prefix.replace("/workers/", "/./workers//") + "/" + receipt,
+        ]),
+      ],
+      {
+        deferred: [
+          {
+            ...task("api"),
+            paths: [".", "./src//api.ts", "é:helper.ts"],
+            receiptRefs: opaque,
+          },
+        ],
+        explicitExclusions: [exclusion],
+      },
+    ),
+  );
+  const coverage = await w.project();
+  const refs = [prefix + "/" + receipt];
+  assert.deepEqual(
+    coverage.surfaces.map((row: JsonObject) => row.receiptRefs),
+    [refs, refs],
+  );
+  assert.deepEqual(coverage.deferred[0].surfaceIds, [
+    "first-attempt-unknown-surface-1",
+  ]);
+  assert.deepEqual(coverage.deferred[0].receiptRefs, opaque);
+  assert.deepEqual(coverage.explicitExclusions[0].receiptRefs, ["missing.md"]);
+  assert.deepEqual(coverage.explicitExclusions[0].surfaceIds, ["opaque-id"]);
+});
+
+test("legacy tasks sharing an authored ID all reach the parent", async (t) => {
+  const w = await worker(t);
+  const tasks = [
+    { id: "review", reason: "Authentication" },
+    { id: "review", reason: "Authorization" },
+    { id: "review-2", reason: "Routing" },
+  ];
+  await w.write(review([], { deferred: tasks }));
+  const parent = parseScanDraft({
+    ...draft([]),
+    reviewState: await w.project(),
+  });
+  assert.deepEqual(
+    parent.reviewState.deferred.map((r: JsonObject) => [r.id, r.reason]),
+    [
+      ["first-attempt-unknown-deferred-1", "Authentication"],
+      ["first-attempt-unknown-deferred-2", "Authorization"],
+      ["first-attempt-unknown-deferred-3", "Routing"],
+    ],
+  );
+});
+
+test("each worker attempt retains its own closed tasks and distinct threat model", () => {
   const first = { summary: "An unauthenticated caller can reach the service." };
   const other = {
     format: "markdown",
     content: "A worker can also submit a job.",
   };
-  for (const [i, threatModel] of [first, { ...first }, other].entries()) {
+  const aggregate: ScanUnion = { scanId, findings: [] };
+  const source = review([], {
+    deferred: [{ id: "pending", reason: "Other review" }],
+    resolvedDeferred: [close("1")],
+  });
+  for (const [id, attempt, threatModel] of [
+    ["a", 1, first],
+    ["b", 1, { ...first }],
+    ["a", 2, other],
+  ] as const) {
     addScanCoverage(
       aggregate,
       {
-        id: `worker-${i}`,
-        attempt: 1,
+        id,
+        attempt,
         resultPath: "worker/output/result.json",
-        result: draft([], { threatModel }),
+        result: { ...source, threatModel },
       },
       ".",
     );
   }
+  const { reviewState } = parseScanDraft({
+    ...draft([]),
+    reviewState: aggregate.sourceCoverage,
+  });
+  assert.equal(reviewState.deferred.length, 3);
+  assert.equal(
+    new Set(reviewState.resolvedDeferred.map((r: JsonObject) => r.id)).size,
+    3,
+  );
+  assert.deepEqual(
+    reviewState.resolvedDeferred.map((r: JsonObject) => r.reason),
+    Array(3).fill("Review completed."),
+  );
+  assert.deepEqual((source.reviewState as JsonObject).resolvedDeferred, [
+    close("1"),
+  ]);
   assert.deepEqual(aggregate.threatModel, first);
-  assert.deepEqual(aggregate.sourceCoverage?.reviews, [
-    { workerId: "worker-0", attempt: 1 },
-    { workerId: "worker-1", attempt: 1 },
-    { workerId: "worker-2", attempt: 1, threatModel: other },
+  assert.deepEqual(reviewState.reviews, [
+    { workerId: "a", attempt: 1 },
+    { workerId: "b", attempt: 1 },
+    { workerId: "a", attempt: 2, threatModel: other },
   ]);
-}
+});
 
-function testResolvedDeferredPublication() {
-  const source = {
-    surfaces: [],
-    explicitExclusions: [],
-    deferred: [{ id: "pending", reason: "A separate task remains." }],
-    resolvedDeferred: [{ id: "1", reason: "The original review finished." }],
-  };
-  const previous: ScanUnion = { scanId, findings: [] };
-  for (const worker of [
-    { id: "first", attempt: 1 },
-    { id: "second", attempt: 1 },
-    { id: "first", attempt: 2 },
-  ]) {
-    addScanCoverage(
-      previous,
-      {
-        ...worker,
-        resultPath: "worker/output/result.json",
-        result: draft([], { reviewState: source }),
-      },
-      ".",
-    );
-  }
-  const parsed: ScanDraftInput = parseScanDraft({
-    ...draft([]),
-    reviewState: previous!.sourceCoverage,
-  });
-  const closures = parsed.reviewState.resolvedDeferred ?? [];
-  assert.equal(new Set(closures.map((row) => row.id)).size, 3);
-  assert.deepEqual(
-    closures.map((row) => row.reason),
-    Array(3).fill("The original review finished."),
-  );
-  assert.equal(parsed.reviewState.deferred.length, 3);
-  assert.deepEqual(source.resolvedDeferred, [
-    { id: "1", reason: "The original review finished." },
-  ]);
-}
-
-async function testDiscoveryReceipts(root: string) {
-  const result = draft([], {
-    reviewState: {
-      surfaces: [apiSurface("no_issue_found", ["artifacts/review.md"])],
-      explicitExclusions: [],
-      deferred: [],
-    },
-  });
-  const worker = await createWorker(
-    path.join(root, "receipts"),
-    "worker-001",
-    result,
-  );
-  const output = path.dirname(worker.resultPath);
-  const context = workerContext(output, root);
-  await assert.rejects(
-    validateWorker(worker),
-    /coverage receipt.*unavailable/,
-    "missing evidence must fail admission before parent publication",
-  );
-  await mkdir(path.join(output, "artifacts"));
-  const receipt = path.join(output, "artifacts/review.md");
-  await writeFile(receipt, "Original attempt review evidence.\n");
-  await validateWorker(worker);
-  await rm(receipt);
-  await symlink(worker.resultPath, receipt);
-  await assert.rejects(validateWorker(worker), /safe regular file/);
-  await rm(receipt);
-  await writeFile(receipt, "Original attempt review evidence.\n");
-  await recordCodexSecurityWorkerScanDraft(context, {
-    ...result,
-    complete: false,
-  });
-  const archived = path.join(path.dirname(output), "attempts", "attempt-01");
-  await mkdir(path.dirname(archived));
-  await rename(output, archived);
-  await mkdir(output);
-  await recordCodexSecurityWorkerScanDraft(context, {
-    ...draft([]),
-    complete: true,
-  });
-  const accepted = await validateWorker(worker);
-  const [retained] = accepted.reviewState.surfaces;
-  assert.equal(retained.id, "api");
-  assert.deepEqual(retained.receiptRefs, [
-    workerReceiptRef(
-      output,
-      "artifacts/archived-receipts/attempt-01/artifacts/review.md",
-    ),
-  ]);
-  assert.equal(
-    await readFile(receiptPath(output, retained.receiptRefs[0]), "utf8"),
-    "Original attempt review evidence.\n",
-  );
-  assert.equal(
-    await readFile(path.join(archived, "artifacts/review.md"), "utf8"),
-    "Original attempt review evidence.\n",
-  );
-  await rename(output, path.join(path.dirname(archived), "attempt-02"));
-  await mkdir(output);
-  await recordCodexSecurityWorkerScanDraft(context, {
-    ...draft([]),
-    complete: true,
-  });
-  const retried = await validateWorker(worker);
-  assert.equal(retried.reviewState.surfaces.length, 1);
-  for (const ref of retried.reviewState.surfaces[0].receiptRefs) {
-    assert.equal(
-      await readFile(receiptPath(output, ref), "utf8"),
-      "Original attempt review evidence.\n",
-    );
-  }
-}
-
-async function testLegacyDeferredPublication(root: string) {
-  const tasks = [
-    { id: "review", reason: "Review authentication." },
-    { id: "review", reason: "Review authorization." },
-    { id: "review-2", reason: "Review routing." },
-  ];
-  const result = draft([], {
-    reviewState: {
-      surfaces: [],
-      explicitExclusions: [],
-      deferred: tasks,
-    },
-  });
-  const worker = await createWorker(
-    path.join(root, "legacy-tasks"),
-    "first",
-    result,
-  );
-  const accepted = await validateWorker(worker);
-  const coverage = scanCoverage(
-    { ...worker, result: accepted },
-    worker.artifacts.scanDir,
-  );
-  const parent = parseScanDraft({ ...result, reviewState: coverage });
-  assert.deepEqual(
-    parent.reviewState.deferred.map((row: { id: string }) => row.id),
-    [
-      "first-attempt-unknown-deferred-1",
-      "first-attempt-unknown-deferred-2",
-      "first-attempt-unknown-deferred-3",
-    ],
-  );
-  assert.deepEqual(
-    parent.reviewState.deferred.map((row: { reason: string }) => row.reason),
-    tasks.map((row) => row.reason),
-  );
-}
-
-async function testArchivedReceiptPathValidation(
-  root: string,
-  includeValidCheckpoint: boolean,
-) {
-  const surface = apiSurface("no_issue_found", ["/artifacts/review.md"]);
-  const result = draft([], {
-    reviewState: {
-      surfaces: [surface],
-      explicitExclusions: [],
-      deferred: [],
-    },
-  });
-  const worker = await createWorker(
-    path.join(root, `archived-absolute-${includeValidCheckpoint}`),
-    "first",
-    result,
-  );
-  const output = path.dirname(worker.resultPath);
-  await mkdir(path.join(output, "artifacts"));
-  await writeFile(
-    path.join(output, "artifacts/review.md"),
-    "Original review.\n",
-  );
-  const archive = path.join(path.dirname(output), "attempts/attempt-01");
-  await mkdir(path.dirname(archive));
-  await rename(output, archive);
-  const archivedBytes = await readFile(path.join(archive, "result.json"));
-  await mkdir(path.join(output, "artifacts"), { recursive: true });
-  const context = workerContext(output, root);
-  if (includeValidCheckpoint)
-    await saveScanDraftCheckpoint(
-      { ...context, root: archive },
-      {
-        ...result,
-        complete: false,
-        reviewState: {
-          ...result.reviewState,
-          surfaces: [
-            {
-              ...surface,
-              receiptRefs: ["artifacts/review.md"],
-            },
-          ],
-        },
-      },
-      false,
-    );
-  await recordCodexSecurityWorkerScanDraft(
-    context,
-    draft([], { complete: true }),
-  );
-  const accepted = await validateWorker(worker);
-  assert.equal(
-    accepted.reviewState.surfaces.length,
-    includeValidCheckpoint ? 1 : 0,
-  );
-  if (includeValidCheckpoint) {
-    const refs = accepted.reviewState.surfaces[0].receiptRefs;
-    assert.deepEqual(refs, [
-      workerReceiptRef(
-        output,
-        "artifacts/archived-receipts/attempt-01/artifacts/review.md",
-      ),
-    ]);
-    assert.equal(
-      await readFile(receiptPath(output, refs[0]), "utf8"),
-      "Original review.\n",
-    );
-  } else {
-    assert.deepEqual(await readdir(path.join(output, "artifacts")), []);
-  }
-  assert.deepEqual(
-    await readFile(path.join(archive, "result.json")),
-    archivedBytes,
-  );
-}
-
-async function testMissingReceiptRepair(
-  root: string,
-  {
-    shared = false,
-    reverse = false,
-    archived = true,
-    complete = true,
-  }: {
-    shared?: boolean;
-    reverse?: boolean;
-    archived?: boolean;
-    complete?: boolean;
-  } = {},
-) {
-  const missing = shared ? "artifacts/review.md" : "artifacts/missing.md";
-  const existing = shared ? "artifacts/Review.md" : "artifacts/existing.md";
-  const surfaces: JsonObject[] = [
-    apiSurface(
-      "needs_follow_up",
-      reverse ? [existing, missing] : [missing, existing],
-    ),
-    ...(shared
-      ? [
-          {
-            id: "candidate",
-            candidateId: "candidate",
-            label: "Candidate",
-            disposition: "needs_follow_up",
-            receiptRefs: [missing],
-          },
-        ]
-      : []),
-  ];
-  if (reverse) surfaces.reverse();
-  const result = draft([], {
+test("unpublishable exclusions are rejected before replacing a valid checkpoint", async (t) => {
+  const w = await worker(t);
+  const exclusion = { pattern: "vendor/**", reason: "External code." };
+  const withSamples = (samples: unknown, complete: boolean) => ({
+    ...review([], {
+      explicitExclusions: [{ ...exclusion, metrics: { samples } }],
+    }),
+    findings: [finding("preserved", "fixture.py")],
     complete,
-    reviewState: {
-      explicitExclusions: [],
-      surfaces,
-      deferred: [
-        { id: "review", reason: "Review pending.", surfaceIds: ["api"] },
-        ...(shared
-          ? [
-              {
-                id: "candidate",
-                candidateId: "candidate",
-                reason: "Validate candidate.",
-              },
-            ]
-          : []),
-      ],
-    },
   });
-  const worker = await createWorker(
-    path.join(root, `repair-${shared}-${reverse}-${archived}-${complete}`),
-    "first",
-    result,
-  );
-  const output = path.dirname(worker.resultPath);
-  const context = workerContext(output, root);
-  await mkdir(path.join(output, "artifacts"));
-  await writeFile(path.join(output, existing), "Original valid evidence.\n");
-  if (
-    shared &&
-    (await readFile(path.join(output, missing)).then(
-      () => true,
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return false;
-        throw error;
-      },
-    ))
-  )
-    return; // A missing case variant requires a case-sensitive filesystem.
-  await recordCodexSecurityWorkerScanDraft(context, result);
   await assert.rejects(
-    validateWorker(worker),
-    complete ? /coverage receipt.*unavailable/ : /only a checkpoint/,
+    w.record(withSamples(Number.MAX_SAFE_INTEGER + 1, false)),
+    /unsafe integer/,
   );
-  const archive = path.join(path.dirname(output), "attempts/attempt-01");
-  await mkdir(path.dirname(archive));
-  const history = archived ? archive : output;
-  if (archived) {
-    await rename(output, archive);
-    await mkdir(path.join(output, "artifacts"), { recursive: true });
-  }
-  const checkpoints = await readdir(path.join(history, "checkpoints"));
-  const checkpointBytes = await Promise.all(
-    checkpoints.map((name) =>
-      readFile(path.join(history, "checkpoints", name), "utf8"),
-    ),
-  );
-  const replacementDraft = draft(
-    shared
-      ? [
-          {
-            ...finding("candidate", "src/fixture.py"),
-            provenance: { source: "local_plugin", candidateId: "candidate" },
-          },
-        ]
-      : [],
-    {
-      complete: true,
-      reviewState: {
-        explicitExclusions: [],
-        deferred: [],
-        surfaces: [apiSurface("no_issue_found", ["artifacts/replacement.md"])],
-        resolvedDeferred: [
-          { id: "review", reason: "Source review completed." },
-        ],
-      },
-    },
-  );
-  if (archived)
-    await assert.rejects(
-      recordCodexSecurityWorkerScanDraft(context, replacementDraft),
-      /replacement coverage receipt.*unavailable/,
-    );
-  await writeFile(
-    path.join(output, "artifacts/replacement.md"),
-    "Corrected review evidence.\n",
-  );
-  if (!archived && !complete) {
-    await recordCodexSecurityWorkerScanDraft(
-      context,
-      draft([], {
-        complete: false,
-        reviewState: {
-          ...result.reviewState,
-          surfaces: [
-            { ...surfaces[0], receiptRefs: ["artifacts/replacement.md"] },
-          ],
-        },
-      }),
-    );
-  }
-  const repaired = await recordCodexSecurityWorkerScanDraft(
-    context,
-    replacementDraft,
-  );
-  const accepted = await validateWorker(worker);
-  assert.match(
-    repaired.warnings.join("\n"),
-    shared
-      ? /Replaced (missing|invalid) (archived|saved) coverage receipt /
-      : archived
-        ? /Replaced missing archived coverage receipt /
-        : /Replaced missing saved coverage receipt /,
-  );
-  assert.deepEqual(accepted.reviewState.deferred, []);
-  assert.equal(accepted.findings.length, shared ? 1 : 0);
-  const receipts = accepted.reviewState.surfaces[0].receiptRefs;
-  assert.equal(receipts.length, 2);
-  assert.deepEqual(
-    new Set(
-      await Promise.all(
-        receipts.map((ref: string) =>
-          readFile(receiptPath(output, ref), "utf8"),
-        ),
-      ),
-    ),
-    new Set(["Original valid evidence.\n", "Corrected review evidence.\n"]),
-  );
-  assert.equal(
-    await readFile(path.join(history, existing), "utf8"),
-    "Original valid evidence.\n",
-  );
-  assert.deepEqual(
-    await Promise.all(
-      checkpoints.map((name) =>
-        readFile(path.join(history, "checkpoints", name), "utf8"),
-      ),
-    ),
-    checkpointBytes,
-  );
-  // The saved closeout remains valid when later writes omit unchanged work.
-  for (const complete of [false, true]) {
-    await recordCodexSecurityWorkerScanDraft(context, draft([], { complete }));
-  }
-  await rename(output, path.join(path.dirname(archive), "attempt-02"));
-  await mkdir(output);
-  await recordCodexSecurityWorkerScanDraft(
-    context,
-    draft([], { complete: true }),
-  );
-  const retried = await validateWorker(worker);
-  assert.deepEqual(retried.reviewState.deferred, []);
-  assert.equal(retried.reviewState.surfaces[0].disposition, "no_issue_found");
-  assert.deepEqual(
-    new Set(
-      await Promise.all(
-        retried.reviewState.surfaces[0].receiptRefs.map((ref: string) =>
-          readFile(receiptPath(output, ref), "utf8"),
-        ),
-      ),
-    ),
-    new Set(["Original valid evidence.\n", "Corrected review evidence.\n"]),
-  );
-}
-
-async function testWorkerPublicationBeforeCheckpoint(root: string) {
-  for (const complete of [false, true]) {
-    for (const samples of [Number.MAX_SAFE_INTEGER + 1, "\ud800"]) {
-      const workersRoot = path.join(
-        root,
-        `metadata-${complete}-${typeof samples}`,
-      );
-      const workerRoot = path.join(workersRoot, "first");
-      const output = path.join(workerRoot, "output");
-      await mkdir(output, { recursive: true });
-      const context = workerContext(output, root);
-      const exclusion = {
-        pattern: "vendor/**",
-        reason: "External code.",
-        metrics: { samples },
-      };
-      const input = draft([finding("preserved", "fixture.py")], {
-        complete,
-        reviewState: {
-          surfaces: [],
-          explicitExclusions: [exclusion],
-          deferred: [],
-        },
-      });
-      await assert.rejects(
-        recordCodexSecurityWorkerScanDraft(context, input),
-        /unsafe integer|well-formed Unicode/,
-      );
-      assert.deepEqual(
-        await readdir(output),
-        [],
-        "invalid metadata must not create a checkpoint or result",
-      );
-      const corrected = {
-        ...input,
-        complete: false,
-        reviewState: {
-          ...input.reviewState,
-          explicitExclusions: [{ ...exclusion, metrics: { samples: 1 } }],
-        },
-      };
-      await recordCodexSecurityWorkerScanDraft(context, corrected);
-      const checkpoint = await readFile(
-        path.join(output, "checkpoint-head.json"),
-        "utf8",
-      );
-      const files = await readdir(output, { recursive: true });
-      await assert.rejects(
-        recordCodexSecurityWorkerScanDraft(context, input),
-        /unsafe integer|well-formed Unicode/,
-      );
-      assert.equal(
-        await readFile(path.join(output, "checkpoint-head.json"), "utf8"),
-        checkpoint,
-      );
-      assert.deepEqual(await readdir(output, { recursive: true }), files);
-      const archived = path.join(workerRoot, "attempts", "attempt-01");
-      await mkdir(path.dirname(archived));
-      await rename(output, archived);
-      await mkdir(output);
-      await recordCodexSecurityWorkerScanDraft(context, {
-        ...corrected,
-        findings: [],
-        complete: true,
-      });
-      const accepted = await validateDiscoveryArtifacts(
-        { workersRoot },
-        path.join(output, "result.json"),
-        scanId,
-      );
-      assert.equal(accepted.findings.length, 1);
-      assert.deepEqual(
-        accepted.reviewState.explicitExclusions,
-        corrected.reviewState.explicitExclusions,
-      );
-    }
-  }
-}
-
-async function testCoveragePublicationParity(root: string) {
-  const original = draft([], {
-    reviewState: {
-      explicitExclusions: [],
-      deferred: [],
-      surfaces: [apiSurface("no_issue_found", ["artifacts/review.md"])],
-    },
-  }) as ScanDraftInput & {
-    reviewState: {
-      surfaces: JsonObject[];
-      deferred: JsonObject[];
-      explicitExclusions: JsonObject[];
-    };
-  };
-  const worker = await createWorker(
-    path.join(root, "publication-parity"),
-    "first",
-    original,
-  );
-  const output = path.dirname(worker.resultPath);
-  await mkdir(path.join(output, "artifacts"));
-  await writeFile(
-    path.join(output, "artifacts/review.md"),
-    "Review evidence.\n",
-  );
-  for (const ref of [
-    "artifacts/review.md",
-    "artifacts/./review.md",
-    "artifacts//review.md",
-    workerReceiptRef(output, "artifacts/review.md").replace(
-      "/workers/",
-      "/./workers//",
-    ),
-  ]) {
-    const result = structuredClone(original);
-    result.reviewState.surfaces[0].receiptRefs = [ref];
-    result.reviewState.deferred = [
-      {
-        id: "review",
-        reason: "Review another route.",
-        paths: [".", "./src//api.ts", "é:helper.ts"],
-        surfaceIds: ["api"],
-        receiptRefs: { external: "opaque metadata" },
-      },
-    ];
-    result.reviewState.explicitExclusions = [
-      {
-        id: "external",
-        pattern: "vendor/**",
-        reason: "External code.",
-        receiptRefs: ["opaque/missing.md"],
-        surfaceIds: ["opaque-id"],
-      },
-    ];
-    await writeResult(worker.resultPath, result);
-    const accepted = await validateWorker(worker);
-    const coverage = scanCoverage(
-      { ...worker, result: accepted },
-      worker.artifacts.scanDir,
-    );
-    assert.deepEqual(coverage.surfaces[0].receiptRefs, [
-      workerReceiptRef(output, "artifacts/review.md"),
-    ]);
-    assert.deepEqual(coverage.deferred[0].receiptRefs, {
-      external: "opaque metadata",
-    });
-    assert.deepEqual(coverage.deferred[0].surfaceIds, [
-      "first-attempt-unknown-surface-1",
-    ]);
-    assert.deepEqual(coverage.explicitExclusions[0].receiptRefs, [
-      "opaque/missing.md",
-    ]);
-    assert.deepEqual(coverage.explicitExclusions[0].surfaceIds, ["opaque-id"]);
-  }
-  const cases: { patch: (result: typeof original) => void; error: RegExp }[] = [
-    {
-      patch: (result) => {
-        result.reviewState.deferred = [
-          { reason: "Review route.", paths: ["/repository/src/api.ts"] },
-        ];
-      },
-      error: /safe repository-relative/,
-    },
-    {
-      patch: (result) => {
-        result.reviewState.surfaces[0].receiptRefs = ["artifacts/review?.md"];
-      },
-      error: /safe scan-relative/,
-    },
-    {
-      patch: (result) => {
-        result.reviewState.surfaces[0].metrics = {
-          samples: Number.MAX_SAFE_INTEGER + 1,
-        };
-      },
-      error: /unsafe integer/,
-    },
-    {
-      patch: (result) => {
-        result.reviewState.openQuestions = [
-          { question: "Review \ud800 deployment?" },
-        ];
-      },
-      error: /well-formed Unicode/,
-    },
-  ];
-  const closure = { id: "route", reason: "Reviewed route." };
-  cases.push(
-    {
-      patch: (result) => {
-        result.reviewState.resolvedDeferred = [closure, closure];
-      },
-      error: /repeats resolved deferred id/,
-    },
-    {
-      patch: (result) => {
-        result.reviewState.deferred = [
-          { id: "route", reason: "Still pending." },
-        ];
-        result.reviewState.resolvedDeferred = [closure];
-      },
-      error: /deferred work is still active/,
-    },
-    {
-      patch: (result) => {
-        result.reviewState.deferred = [
-          { id: "other", candidateId: "route", reason: "Needs evidence." },
-        ];
-        result.reviewState.resolvedDeferred = [closure];
-      },
-      error: /deferred work is still active/,
-    },
-    {
-      patch: (result) => {
-        result.reviewState.resolvedDeferred = [
-          { ...closure, reason: "Invalid \ud800 text." },
-        ];
-      },
-      error: /well-formed Unicode/,
-    },
-  );
-  for (const ref of ["artifacts/conİn$", "artifacts/conın$"]) {
-    cases.push({
-      patch: (result) => {
-        result.reviewState.surfaces[0].receiptRefs = [ref];
-      },
-      error: /safe scan-relative/,
-    });
-  }
-  cases.push({
-    patch: (result) => {
-      result.reviewState.deferred = [
-        { reason: "Review route.", paths: ["\u0085"] },
-      ];
-    },
-    // Either validation layer can reject the whitespace-only path first.
-    error: /safe repository-relative|Invalid string: must match pattern/,
-  });
-  await writeFile(
-    path.join(output, "artifacts/Review.md"),
-    "Other case-sensitive evidence.\n",
-  );
-  for (const second of [
-    "artifacts/Review.md",
-    workerReceiptRef(output, "artifacts/Review.md"),
-  ]) {
-    cases.push({
-      patch: (result) => {
-        result.reviewState.surfaces[0].receiptRefs = [
-          "artifacts/review.md",
-          second,
-        ];
-      },
-      error: /duplicate artifact path/,
-    });
-  }
-  for (const { patch, error } of cases) {
-    const result = structuredClone(original);
-    patch(result);
-    await writeResult(worker.resultPath, result);
-    await assert.rejects(validateWorker(worker), error);
-  }
-}
-
-async function testDiscoveryValidation(root: string) {
-  const result = draft([finding("shared", "src/a.js")], {
-    threatModel: { summary: "Requests reach shared code." },
-  });
-  const worker = await createWorker(
-    path.join(root, "discovery"),
-    "worker-001",
-    result,
-  );
-
-  await writeResult(worker.resultPath, { ...result, complete: false });
+  assert.deepEqual(await readdir(w.output), []);
+  await w.record(withSamples(1, false));
+  const saved = await snapshotFiles(w.output);
   await assert.rejects(
-    validateWorker(worker),
-    /only a checkpoint|not complete/,
+    w.record(withSamples("\ud800", true)),
+    /well-formed Unicode/,
   );
-  await writeResult(worker.resultPath, result);
-
-  assert.deepEqual(await validateWorker(worker), result);
-
-  for (const details of [
-    { code_evidence: [{ id: "legacy", code: "source()" }] },
-    { root_cause: "Legacy root cause" },
-    { validation: { evidence: { kind: "trace" } } },
-    { attackPath: { steps: { first: "upload" } } },
-  ]) {
-    await writeResult(worker.resultPath, {
-      ...result,
-      findings: [{ ...result.findings[0], ...details }],
-    });
-    const original = await readFile(worker.resultPath, "utf8");
-    await assert.rejects(validateWorker(worker));
-    assert.equal(await readFile(worker.resultPath, "utf8"), original);
-  }
-
-  await writeResult(worker.resultPath, { ...result, scanId: otherScanId });
-  await assert.rejects(validateWorker(worker), /different scan/);
-
-  await writeResult(worker.resultPath, {
-    ...result,
-    reviewState: {
-      ...result.reviewState,
-      deferred: [{ reason: "Needs follow-up." }],
-    },
-  });
-  const withDeferred = await validateWorker(worker);
-
-  assert.deepEqual(withDeferred.reviewState.deferred, [
-    { reason: "Needs follow-up." },
+  assert.deepEqual(await snapshotFiles(w.output), saved);
+  await w.archive(1);
+  await w.record(draft([]));
+  const accepted = await w.validate();
+  assert.equal(accepted.findings[0].identity.anchor, "preserved");
+  assert.deepEqual(accepted.reviewState.explicitExclusions, [
+    { ...exclusion, metrics: { samples: 1 } },
   ]);
+});
 
-  await writeResult(worker.resultPath, {
-    ...result,
-    reviewState: {
-      ...result.reviewState,
-      surfaces: [
-        { label: "Unfinished Standard review", disposition: "needs_follow_up" },
-      ],
-    },
-  });
-  const withFollowUp = await validateWorker(worker);
-
-  assert.deepEqual(withFollowUp.reviewState.surfaces, [
-    { label: "Unfinished Standard review", disposition: "needs_follow_up" },
-  ]);
-
-  await writeResult(worker.resultPath, {
-    ...result,
-    findings: [
-      {
-        ...result.findings[0],
-        locations: [{ path: "src/a.js", startLine: 3, endLine: 2 }],
-      },
-    ],
-  });
-  await assert.rejects(validateWorker(worker), /endLine/);
-
-  await writeFile(worker.resultPath, "{invalid JSON");
-  await assert.rejects(
-    validateWorker(worker),
-    /Invalid Deep Scan JSON artifact/,
-  );
-
-  await writeResult(worker.resultPath, draft([]));
-  await validateWorker(worker);
-
-  if (process.platform !== "win32") {
-    const outside = path.join(root, "outside-result.json");
-    await writeResult(outside, result);
-    await rm(worker.resultPath);
-    await symlink(outside, worker.resultPath, "file");
-    await assert.rejects(
-      validateWorker(worker),
-      /escaped its scan directory|canonical non-symlink path/,
-    );
-  }
-}
-
-async function createWorker(scanDir: string, id: string, result: unknown) {
-  const artifacts = {
-    scanDir,
-    workersRoot: path.join(scanDir, "artifacts", "deep_discovery", "workers"),
-    dedupRoot: path.join(scanDir, "artifacts", "deep_discovery", "dedup"),
-  };
-  const output = path.join(artifacts.workersRoot, "discovery-0001", "output");
-  await mkdir(output, { recursive: true });
-  const resultPath = path.join(output, "result.json");
-  await writeResult(resultPath, result);
-  return { artifacts, id, resultPath };
-}
-
-function validateWorker(worker: Awaited<ReturnType<typeof createWorker>>) {
-  return validateDiscoveryArtifacts(
-    worker.artifacts,
-    worker.resultPath,
-    scanId,
-  );
-}
-
-function workerContext(root: string, repoRoot: string) {
-  return { root, repoRoot, layout: "worker" as const, scanId };
-}
-
-async function testSharedMissingReceiptRepairHistory(root: string) {
-  const surface = (id: string, disposition: string, receipt: string) => ({
-    id,
-    label: id,
-    disposition,
-    receiptRefs: [receipt],
-  });
-  const task = (id: string) => ({
-    id,
-    reason: "Review remains.",
-    surfaceIds: [id],
-  });
-  const close = (id: string) => ({ id, reason: "Review completed." });
-  const makeDraft = (
-    surfaces: JsonObject[],
-    deferred: JsonObject[] = [],
-    resolvedDeferred: JsonObject[] = [],
-  ) =>
-    draft([], {
-      complete: true,
-      reviewState: {
-        surfaces,
-        deferred,
-        resolvedDeferred,
-        explicitExclusions: [],
-      },
-    });
-  const broken = makeDraft(
-    [surface("writer", "needs_follow_up", "artifacts/shared-missing.md")],
-    [task("writer")],
-  );
-  const worker = await createWorker(
-    path.join(root, "shared-receipt-history"),
-    "first",
-    broken,
-  );
-  const output = path.dirname(worker.resultPath);
-  const archive = path.join(path.dirname(output), "attempts/attempt-01");
-  await mkdir(path.dirname(archive));
-  await rename(output, archive);
-  await mkdir(path.join(archive, "artifacts"));
-  await mkdir(path.join(output, "artifacts"), { recursive: true });
-  const archivedContext = workerContext(archive, root);
-  const context = { ...archivedContext, root: output };
-  await saveScanDraftCheckpoint(archivedContext, broken, false);
-  const previousNames = await readdir(path.join(archive, "checkpoints"));
-  for (const name of previousNames)
-    await utimes(path.join(archive, "checkpoints", name), 100, 100);
-  await writeFile(
-    path.join(archive, "artifacts/writer.md"),
-    "Previously completed writer review.\n",
-  );
-  const repaired = makeDraft(
-    [surface("writer", "no_issue_found", "artifacts/writer.md")],
-    [],
-    [close("writer")],
-  );
-  await saveScanDraftCheckpoint(archivedContext, repaired, false);
-  for (const name of await readdir(path.join(archive, "checkpoints"))) {
-    if (!previousNames.includes(name))
-      await utimes(path.join(archive, "checkpoints", name), 200, 200);
-  }
-  const latest = makeDraft(
-    [
-      surface("reader", "needs_follow_up", "artifacts/shared-missing.md"),
-      surface("writer", "no_issue_found", "artifacts/writer.md"),
-    ],
-    [task("reader")],
-    [close("writer")],
-  );
-  await writeResult(path.join(archive, "result.json"), latest);
-  await utimes(path.join(archive, "result.json"), 300, 300);
-  const original = await readFile(path.join(archive, "result.json"), "utf8");
-  await writeFile(
-    path.join(output, "artifacts/reader.md"),
-    "Current reader review.\n",
-  );
-  await recordCodexSecurityWorkerScanDraft(
-    context,
-    makeDraft(
-      [surface("reader", "no_issue_found", "artifacts/reader.md")],
-      [],
-      [close("reader")],
-    ),
-  );
-  const accepted = await validateWorker(worker);
-  assert.deepEqual(accepted.reviewState.deferred, []);
-  assert.equal(accepted.reviewState.surfaces.length, 2);
-  for (const row of accepted.reviewState.surfaces) {
-    assert.equal(row.disposition, "no_issue_found");
-    assert.equal(row.receiptRefs.length, 1);
-    const content = await readFile(
-      receiptPath(output, row.receiptRefs[0]),
-      "utf8",
-    );
-    assert.equal(
-      content,
-      row.id === "writer"
-        ? "Previously completed writer review.\n"
-        : "Current reader review.\n",
-    );
-  }
-  const retainedWriter = accepted.reviewState.surfaces.find(
-    (row: JsonObject) => row.id === "writer",
-  )!;
-  const retainedPath = receiptPath(output, retainedWriter.receiptRefs[0]);
-  await rm(retainedPath);
-  await recordCodexSecurityWorkerScanDraft(context, accepted);
-  await validateWorker(worker);
-  assert.equal(
-    await readFile(retainedPath, "utf8"),
-    "Previously completed writer review.\n",
-    "a saved reference must restore a missing copy from its intact archive",
-  );
-  await writeFile(retainedPath, "Updated writer review.\n");
-  await recordCodexSecurityWorkerScanDraft(context, accepted);
-  assert.equal(
-    await readFile(retainedPath, "utf8"),
-    "Updated writer review.\n",
-  );
-  await rm(path.join(archive, "artifacts/writer.md"));
-  await recordCodexSecurityWorkerScanDraft(context, accepted);
-  assert.equal(
-    await readFile(retainedPath, "utf8"),
-    "Updated writer review.\n",
-  );
-  assert.equal(
-    await readFile(path.join(archive, "result.json"), "utf8"),
-    original,
-  );
-}
-
-async function testCurrentAnonymousReceiptSelection(
-  root: string,
-  candidate: boolean,
-  reverse: boolean,
-) {
-  const selectedRef = reverse ? "artifacts/Review.md" : "artifacts/review.md";
-  const historicalRef = reverse ? "artifacts/review.md" : "artifacts/Review.md";
-  const old = draft([], {
-    complete: true,
-    reviewState: {
-      explicitExclusions: [],
-      surfaces: [
-        reviewSurface("writer", "Retained review", "needs_follow_up", [
-          historicalRef,
-        ]),
-      ],
-      deferred: [
-        { id: "review", reason: "Review remains.", surfaceIds: ["writer"] },
-      ],
-    },
-  });
-  const worker = await createWorker(
-    path.join(root, `anonymous-receipt-${candidate}-${reverse}`),
-    "first",
-    old,
-  );
-  const output = path.dirname(worker.resultPath);
-  await mkdir(path.join(output, "artifacts"));
-  await writeFile(path.join(output, historicalRef), "Historical review.\n");
-  await writeFile(
-    path.join(output, selectedRef),
-    "Current anonymous review.\n",
-  );
-  await writeFile(
-    path.join(output, "artifacts/replacement.md"),
-    "Replacement review.\n",
-  );
-  const originalReceipts = await Promise.all(
-    [selectedRef, historicalRef].map((ref) =>
-      readFile(receiptPath(output, ref)),
-    ),
-  );
-  const context = workerContext(output, root);
-  await saveScanDraftCheckpoint(context, old, false);
-  const checkpoints = await readdir(path.join(output, "checkpoints"));
-  const originals = await Promise.all(
-    checkpoints.map((name) => readFile(path.join(output, "checkpoints", name))),
-  );
-  const current = draft([], {
-    complete: true,
-    reviewState: {
-      explicitExclusions: [],
-      deferred: [],
-      resolvedDeferred: [{ id: "review", reason: "Review completed." }],
-      surfaces: [
-        reviewSurface("writer", "Retained review", "no_issue_found", [
-          "artifacts/replacement.md",
-        ]),
-        {
-          ...(candidate ? { candidateId: "anonymous" } : {}),
-          label: "Current anonymous review",
-          disposition: "no_issue_found",
-          receiptRefs: [selectedRef],
-        },
-      ],
-    },
-  });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    await recordCodexSecurityWorkerScanDraft(context, current);
-    const accepted = await validateWorker(worker);
-    assert.equal(accepted.reviewState.surfaces.length, 2);
-    const selected = accepted.reviewState.surfaces.find(
-      (row: JsonObject) => row.label === "Current anonymous review",
-    );
-    assert.deepEqual(selected.receiptRefs, [
-      workerReceiptRef(output, selectedRef),
-    ]);
-    assert.equal(selected.disposition, "no_issue_found");
-    const writer = accepted.reviewState.surfaces.find(
-      (row: JsonObject) => row.id === "writer",
-    );
-    assert.deepEqual(writer.receiptRefs, [
-      workerReceiptRef(output, "artifacts/replacement.md"),
-    ]);
-  }
-  assert.deepEqual(
-    await Promise.all(
-      checkpoints.map((name) =>
-        readFile(path.join(output, "checkpoints", name)),
-      ),
-    ),
-    originals,
-  );
-  assert.deepEqual(
-    await Promise.all(
-      [selectedRef, historicalRef].map((ref) =>
-        readFile(receiptPath(output, ref)),
-      ),
-    ),
-    originalReceipts,
-  );
-}
-
-async function testCurrentReceiptSelectionBeforeArchivedHistory(
-  root: string,
-  resolution: "generic" | "candidate" | "linked-candidate",
-) {
-  const candidate = resolution !== "generic";
-  for (const repairId of ["reader", "writer"]) {
-    for (const reverse of [false, true]) {
-      const refs = {
-        reader: "artifacts/review.md",
-        writer: "artifacts/Review.md",
-      };
-      const keptId = repairId === "reader" ? "writer" : "reader";
-      const old = draft([], {
-        complete: true,
-        reviewState: {
-          explicitExclusions: [],
-          deferred: [
-            {
-              id: resolution === "candidate" ? repairId : "review",
-              ...(candidate ? { candidateId: repairId } : {}),
-              reason: "Review remains.",
-              surfaceIds: [repairId],
-            },
-          ],
-          surfaces: Object.entries(refs).map(([id, ref]) => ({
-            id,
-            label: id,
-            disposition: id === repairId ? "needs_follow_up" : "no_issue_found",
-            ...(candidate && id === repairId ? { candidateId: repairId } : {}),
-            receiptRefs: [ref],
-          })),
-        },
-      });
-      if (reverse) old.reviewState.surfaces.reverse();
-      const worker = await createWorker(
-        path.join(root, `selected-${repairId}-${reverse}-${resolution}`),
-        "first",
-        old,
+for (const validCheckpoint of [false, true]) {
+  test(`an archived absolute receipt is discarded${validCheckpoint ? " in favor of its relative checkpoint" : ""}`, async (t) => {
+    const w = await worker(t);
+    const withReceipt = (ref: string) =>
+      review([apiSurface("no_issue_found", [ref])]);
+    await w.write(withReceipt("/" + receipt));
+    await w.put(receipt, "Original review");
+    if (validCheckpoint)
+      await saveScanDraftCheckpoint(
+        w.context,
+        { ...withReceipt(receipt), complete: false },
+        false,
       );
-      const output = path.dirname(worker.resultPath);
-      const archive = path.join(path.dirname(output), "attempts/attempt-01");
-      await mkdir(path.dirname(archive));
-      await rename(output, archive);
-      await mkdir(path.join(archive, "artifacts"));
-      for (const [id, ref] of Object.entries(refs))
-        await writeFile(path.join(archive, ref), `Original ${id} review.\n`);
-      const originals = await Promise.all(
-        Object.values(refs).map((ref) =>
-          readFile(path.join(archive, ref), "utf8"),
-        ),
-      );
-      const oldResult = await readFile(
-        path.join(archive, "result.json"),
-        "utf8",
-      );
-      await mkdir(path.join(output, "artifacts"), { recursive: true });
-      await writeFile(
-        path.join(output, "artifacts/replacement.md"),
-        "Corrected selected review.\n",
-      );
-      await recordCodexSecurityWorkerScanDraft(
-        workerContext(output, root),
-        draft(
-          candidate
-            ? [
-                {
-                  ...finding(repairId, "src/fixture.py"),
-                  provenance: { source: "local_plugin", candidateId: repairId },
-                },
-              ]
-            : [],
-          {
-            complete: true,
-            reviewState: {
-              explicitExclusions: [],
-              deferred: [],
-              surfaces: candidate
-                ? []
-                : [
-                    reviewSurface(repairId, repairId, "no_issue_found", [
-                      "artifacts/replacement.md",
-                    ]),
-                  ],
-              resolvedDeferred: candidate
-                ? []
-                : [{ id: "review", reason: "Review completed." }],
-            },
-          },
-        ),
-      );
-      const result = await validateWorker(worker);
-      assert.deepEqual(result.reviewState.deferred, []);
-      assert.equal(result.reviewState.surfaces.length, candidate ? 1 : 2);
-      assert.equal(result.findings.length, candidate ? 1 : 0);
-      const kept = result.reviewState.surfaces.find(
-        (row: JsonObject) => row.id === keptId,
-      );
-      assert.deepEqual(kept.receiptRefs, [
-        workerReceiptRef(
-          output,
-          `artifacts/archived-receipts/attempt-01/${refs[keptId]}`,
-        ),
-      ]);
+    const archive = await w.archive(1);
+    const saved = await snapshotFiles(archive);
+    await w.record(draft([]));
+    const { surfaces } = (await w.validate()).reviewState;
+    if (validCheckpoint) {
+      const copied =
+        prefix + "/artifacts/archived-receipts/attempt-01/" + receipt;
+      assert.deepEqual(surfaces[0].receiptRefs, [copied]);
       assert.equal(
-        await readFile(receiptPath(output, kept.receiptRefs[0]), "utf8"),
-        await readFile(path.join(archive, refs[keptId]), "utf8"),
+        await readFile(path.join(w.scanDir, copied), "utf8"),
+        "Original review",
       );
-      const repaired = result.reviewState.surfaces.find(
-        (row: JsonObject) => row.id === repairId,
-      );
-      if (candidate) assert.equal(repaired, undefined);
-      else
-        assert.deepEqual(repaired.receiptRefs, [
-          workerReceiptRef(output, "artifacts/replacement.md"),
-        ]);
-      assert.equal(
-        await readFile(path.join(archive, "result.json"), "utf8"),
-        oldResult,
-      );
-      assert.deepEqual(
-        await Promise.all(
-          Object.values(refs).map((ref) =>
-            readFile(path.join(archive, ref), "utf8"),
+    } else {
+      assert.deepEqual(surfaces, []);
+      await assert.rejects(
+        readFile(
+          path.join(
+            w.output,
+            "artifacts/archived-receipts/attempt-01",
+            receipt,
           ),
         ),
-        originals,
+        { code: "ENOENT" },
       );
     }
+    assert.deepEqual(await snapshotFiles(archive), saved);
+  });
+}
+
+for (const source of [
+  "archived result",
+  "active checkpoint",
+  "active result",
+]) {
+  test(`a repair replaces missing evidence in an ${source} and retains the valid shared review after a retry`, async (t) => {
+    const w = await worker(t);
+    const archived = source === "archived result";
+    const checkpoint = source === "active checkpoint";
+    const missing = "artifacts/missing.md";
+    const prior = apiSurface(
+      "needs_follow_up",
+      archived ? [receipt, missing] : [missing, receipt],
+    );
+    const second = {
+      ...reviewSurface("candidate", "Candidate", "needs_follow_up", [missing]),
+      candidateId: "candidate",
+    };
+    await w.put(receipt, "Original valid evidence");
+    const original = review(archived ? [prior, second] : [second, prior], {
+      deferred: [
+        task("api"),
+        { ...task("candidate"), candidateId: "candidate" },
+      ],
+    });
+    await w.record({ ...original, complete: !checkpoint });
+    await assert.rejects(
+      w.validate(),
+      checkpoint ? /only a checkpoint/ : /coverage receipt.*unavailable/,
+    );
+    const old = archived ? await w.archive(1) : w.output;
+    const files = await snapshotFiles(path.join(old, "checkpoints"));
+    const repair = {
+      ...review([apiSurface("no_issue_found", [replacement])], {
+        resolvedDeferred: [close("api")],
+      }),
+      findings: [candidate("candidate")],
+    };
+    if (archived)
+      await assert.rejects(
+        w.record(repair),
+        /replacement coverage receipt.*unavailable/,
+      );
+    await w.put(replacement, "Current evidence");
+    if (checkpoint)
+      await w.record({
+        ...review([{ ...prior, receiptRefs: [replacement] }], {
+          deferred: [task("api")],
+        }),
+        complete: false,
+      });
+    const { warnings } = await w.record(repair);
+    assert.match(
+      warnings.join("\n"),
+      archived
+        ? /Replaced missing archived coverage receipt/
+        : /Replaced missing saved coverage receipt/,
+    );
+    assert.equal(
+      await readFile(path.join(old, receipt), "utf8"),
+      "Original valid evidence",
+    );
+    for (const [file, bytes] of files)
+      assert.deepEqual(await readFile(file), bytes);
+    for (const retry of [false, true]) {
+      if (retry) {
+        await w.archive(2);
+        await w.record(draft([]));
+      }
+      const accepted = await w.validate();
+      assert.deepEqual(accepted.reviewState.deferred, []);
+      assert.equal(accepted.findings[0].provenance.candidateId, "candidate");
+      const [surface] = accepted.reviewState.surfaces;
+      assert.equal(surface.id, "api");
+      assert.equal(surface.disposition, "no_issue_found");
+      const bytes = await Promise.all(
+        surface.receiptRefs.map((ref: string) =>
+          readFile(path.join(w.scanDir, ref), "utf8"),
+        ),
+      );
+      if (!retry) assert.equal(bytes.length, 2);
+      assert.deepEqual(
+        new Set(bytes),
+        new Set(["Current evidence", "Original valid evidence"]),
+      );
+    }
+  });
+}
+
+test("a shared missing reference can be repaired independently in history and restored from its archive", async (t) => {
+  const w = await worker(t);
+  const absent = "artifacts/shared-missing.md";
+  const missing = (id: string) =>
+    reviewSurface(id, id, "needs_follow_up", [absent]);
+  const writer = reviewSurface("writer", "writer", "no_issue_found", [receipt]);
+  const reader = reviewSurface("reader", "reader", "no_issue_found", [
+    replacement,
+  ]);
+  const closed = { resolvedDeferred: [close("writer")] };
+  await saveScanDraftCheckpoint(
+    w.context,
+    review([missing("writer")], { deferred: [task("writer")] }),
+    false,
+  );
+  for (const [file] of await snapshotFiles(path.join(w.output, "checkpoints")))
+    await utimes(file, 100, 100);
+  await w.put(receipt, "Earlier writer review");
+  await saveScanDraftCheckpoint(w.context, review([writer], closed), false);
+  await w.write(
+    review([missing("reader"), writer], {
+      ...closed,
+      deferred: [task("reader")],
+    }),
+  );
+  const archive = await w.archive(1);
+  const original = await snapshotFiles(archive);
+  await w.put(replacement, "Current reader review");
+  await w.record(review([reader], { resolvedDeferred: [close("reader")] }));
+  const accepted = await w.validate();
+  assert.deepEqual(accepted.reviewState.deferred, []);
+  const restored = `${prefix}/artifacts/archived-receipts/attempt-01/${receipt}`;
+  const refs: Record<string, string[]> = {};
+  for (const row of accepted.reviewState.surfaces) {
+    assert.equal(row.disposition, "no_issue_found");
+    refs[row.id] = row.receiptRefs;
   }
-}
+  assert.deepEqual(refs, {
+    writer: [restored],
+    reader: [prefix + "/" + replacement],
+  });
+  assert.equal(
+    await readFile(path.join(w.scanDir, refs.reader[0]), "utf8"),
+    "Current reader review",
+  );
+  const copy = path.join(w.scanDir, restored);
+  await rm(copy);
+  await w.record(accepted);
+  assert.equal(await readFile(copy, "utf8"), "Earlier writer review");
+  await writeFile(copy, "Updated writer review");
+  await w.record(accepted);
+  assert.equal(await readFile(copy, "utf8"), "Updated writer review");
+  assert.deepEqual(await snapshotFiles(archive), original);
+  await rm(path.join(archive, receipt));
+  await w.record(accepted);
+  assert.equal(await readFile(copy, "utf8"), "Updated writer review");
+  await w.validate();
+});
 
-function workerReceiptRef(
-  output: string,
-  ref: string,
-  directory = "output",
-): string {
-  return `artifacts/deep_discovery/workers/${path.basename(path.dirname(output))}/${directory}/${ref}`;
-}
+test("anonymous current reviews own their selected case on replay after closing an older task", async (t) => {
+  const w = await worker(t);
+  const upper = "artifacts/Review.md";
+  const second = "artifacts/Evidence.md";
+  const old = review(
+    [apiSurface("needs_follow_up", [upper, second.toLowerCase()])],
+    { deferred: [task("api")] },
+  );
+  for (const ref of [upper, second.toLowerCase(), receipt, second, replacement])
+    await w.put(ref, ref);
+  await w.write(old);
+  await saveScanDraftCheckpoint(w.context, old, false);
+  const files = await snapshotFiles(path.join(w.output, "checkpoints"));
+  const saved = await snapshotFiles(path.join(w.output, "artifacts"));
+  const next = review(
+    [
+      apiSurface("no_issue_found", [replacement]),
+      {
+        label: "Current",
+        disposition: "no_issue_found",
+        receiptRefs: [receipt],
+      },
+      {
+        label: "Current candidate",
+        candidateId: "anon",
+        disposition: "no_issue_found",
+        receiptRefs: [second],
+      },
+    ],
+    { resolvedDeferred: [close("api")] },
+  );
+  for (const _ of [1, 2]) {
+    await w.record(next);
+    const { surfaces } = (await w.validate()).reviewState;
+    assert.equal(surfaces.length, 3);
+    const refs: Record<string, string[]> = {};
+    for (const row of surfaces) {
+      assert.equal(row.disposition, "no_issue_found");
+      refs[row.label] = row.receiptRefs;
+    }
+    assert.deepEqual(refs, {
+      API: [prefix + "/" + replacement],
+      Current: [prefix + "/" + receipt],
+      "Current candidate": [prefix + "/" + second],
+    });
+  }
+  for (const [file, bytes] of [...saved, ...files])
+    assert.deepEqual(await readFile(file), bytes);
+});
 
-function receiptPath(output: string, ref: string): string {
-  const root = ref.startsWith("artifacts/deep_discovery/workers/")
-    ? path.resolve(output, "../../../../..")
-    : output;
-  return path.join(root, ref);
-}
+test("archived case collisions preserve the independent receipt while a linked task closes or a candidate becomes a report", async (t) => {
+  const w = await worker(t);
+  const retained = [
+    "artifacts/Reader.md",
+    "artifacts/writer.md",
+    "artifacts/shared.md",
+  ];
+  const pending = [
+    "artifacts/reader.md",
+    "artifacts/Writer.md",
+    "artifacts/Shared.md",
+  ];
+  const keep = retained.map((ref, i) =>
+    reviewSurface("retained-" + i, ref, "no_issue_found", [ref]),
+  );
+  const old = pending.map((ref, i) => ({
+    ...reviewSurface("old-" + i, ref, "needs_follow_up", [ref]),
+    ...(i ? { candidateId: "old-" + i } : {}),
+  }));
+  for (const ref of [...pending, ...retained]) await w.put(ref, ref);
+  await w.write(
+    review([old[0], keep[0], keep[1], old[1], old[2], keep[2]], {
+      deferred: [
+        task("old-0"),
+        { ...task("old-1"), candidateId: "old-1" },
+        { ...task("old-2"), id: "linked", candidateId: "old-2" },
+      ],
+    }),
+  );
+  const archive = await w.archive(1);
+  const original = await snapshotFiles(archive);
+  await w.put(replacement, "Replacement");
+  await w.record({
+    ...review(
+      [reviewSurface("old-0", "Reader", "no_issue_found", [replacement])],
+      { resolvedDeferred: [close("old-0")] },
+    ),
+    findings: [candidate("old-1"), candidate("old-2")],
+  });
+  const accepted = await w.validate();
+  assert.deepEqual(
+    accepted.findings.map((row: JsonObject) => row.title).sort(),
+    ["Unsafe request output old-1", "Unsafe request output old-2"],
+  );
+  assert.deepEqual(accepted.reviewState.deferred, []);
+  const { surfaces } = accepted.reviewState;
+  assert.equal(surfaces.length, 4);
+  for (const surface of keep) {
+    const ref = surface.receiptRefs[0];
+    const copied = prefix + "/artifacts/archived-receipts/attempt-01/" + ref;
+    assert.deepEqual(
+      surfaces.find((s: JsonObject) => s.id === surface.id)?.receiptRefs,
+      [copied],
+    );
+    assert.equal(await readFile(path.join(w.scanDir, copied), "utf8"), ref);
+  }
+  assert.deepEqual(
+    surfaces.find((s: JsonObject) => s.id === "old-0")?.receiptRefs,
+    [prefix + "/" + replacement],
+  );
+  assert.deepEqual(await snapshotFiles(archive), original);
+});

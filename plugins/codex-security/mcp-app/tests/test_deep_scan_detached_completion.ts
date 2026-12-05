@@ -14,7 +14,7 @@ import {
 
 after(() => temporaryDirectories.cleanup());
 
-test("an adopted coordinator retains its completion observer after the RPC waiter detaches", async () => {
+test("an adopted coordinator retains its completion observer after the RPC waiter detaches", async (t) => {
   const fixture = await fixtureRun();
   const store = new FakeStore({
     ...fixture.run,
@@ -45,7 +45,8 @@ test("an adopted coordinator retains its completion observer after the RPC waite
     registry: new DeepScanCoordinatorRegistry(),
     options,
   });
-  observer.nextClaimAt = 0;
+  const afterLease = Date.now() + 60_000;
+  t.mock.method(Date, "now", () => afterLease);
 
   await assert.rejects(observer.wait(request.signal), { name: "AbortError" });
   assert.equal(starts, 1);
