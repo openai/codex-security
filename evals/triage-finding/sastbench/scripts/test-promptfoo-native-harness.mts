@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { parse } from "yaml";
+import { beforeAll } from "../assertions/sastbench-metrics.mts";
 
 const sastbenchRoot = path.resolve(import.meta.dirname, "..");
 const evalRoot = path.resolve(sastbenchRoot, "..");
@@ -50,9 +51,14 @@ assert.ok(
     "file://./assertions/sastbench-metrics.mts:afterEach",
   ),
 );
-const derivedMetrics = new Map<string, string>(
-  config.derivedMetrics.map(
-    ({ name, value }: { name: string; value: string }) => [name, value],
+assert.ok(
+  config.extensions.includes(
+    "file://./assertions/sastbench-metrics.mts:beforeAll",
+  ),
+);
+const derivedMetrics = new Map(
+  beforeAll({ suite: config }).suite.derivedMetrics.map(
+    ({ name, value }) => [name, value] as const,
   ),
 );
 for (const metric of [
@@ -73,9 +79,24 @@ for (const metric of [
 ]) {
   assert.ok(derivedMetrics.has(metric), `Missing aggregate metric: ${metric}`);
 }
+const strict = { strict_tp: 2, strict_tn: 3, strict_fp: 1, strict_fn: 2 };
 assert.equal(
-  derivedMetrics.get("strict_accuracy"),
-  "(strict_tp + strict_tn) / max(positive_cases + negative_cases, 1)",
+  derivedMetrics.get("strict_accuracy")?.({
+    ...strict,
+    positive_cases: 4,
+    negative_cases: 4,
+  }),
+  5 / 8,
+);
+assert.equal(derivedMetrics.get("strict_mcc")?.(strict), 4 / Math.sqrt(240));
+assert.equal(
+  derivedMetrics.get("strict_mcc")?.({
+    strict_tp: 0,
+    strict_tn: 0,
+    strict_fp: 0,
+    strict_fn: 0,
+  }),
+  0,
 );
 assert.equal(sampleConfig.$ref, entryConfig.$ref);
 assert.equal(
