@@ -135,9 +135,12 @@ try {
     ...source,
     destination: linear,
   });
-  assert.partialDeepStrictEqual(reused.receipts, [
-    { ...receipt, operation: "reuse", readback: { status: "verified" } },
-  ]);
+  assert.equal(reused.receipts.length, 1);
+  assert.partialDeepStrictEqual(reused.receipts[0], {
+    ...receipt,
+    operation: "reuse",
+    readback: { status: "verified" },
+  });
   assert.deepEqual(
     await readFile(path.join(scanDirectory, "scan-manifest.json")),
     manifestBytes,
