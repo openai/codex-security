@@ -120,7 +120,7 @@ export async function artifactFixture(
     clients.push(client);
     return tools(client);
   }
-  function workbench(args: string[], input?: string) {
+  function workbench(args: string[], input?: string | Buffer) {
     return JSON.parse(
       execFileSync(
         fixturePython,

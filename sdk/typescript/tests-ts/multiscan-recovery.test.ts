@@ -179,7 +179,13 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["success", "write failure", "sync failure", "close failure"])(
+  test.each([
+    "success",
+    "open failure",
+    "write failure",
+    "sync failure",
+    "close failure",
+  ])(
     "settles the first receipt before starting a queued append (%s)",
     async (outcome) => {
       const { paths, source } = await repositoryFixture("first");
@@ -204,6 +210,7 @@ describe("multiscan", () => {
       using _open = spyOn(filesystem, "open").mockImplementation(
         async (...args: Parameters<typeof open>) => {
           const first = String(args[0]) === ledger && ++opens === 1;
+          if (first && outcome === "open failure") await hold();
           const file = await open(...args);
           if (first) {
             if (outcome === "write failure") file.writeFile = hold;
@@ -262,7 +269,12 @@ describe("multiscan", () => {
         } else {
           await expect(operation).rejects.toBe(failure);
           expect(opens).toBe(1);
-          if (outcome === "write failure")
+          if (outcome === "open failure")
+            await expect(lstat(ledger)).rejects.toHaveProperty(
+              "code",
+              "ENOENT",
+            );
+          else if (outcome === "write failure")
             expect(await readFile(ledger, "utf8")).toBe("");
           else
             expect(await results(ledger)).toMatchObject([
@@ -1164,32 +1176,51 @@ describe("multiscan", () => {
     await expectCleanup(paths.output);
   });
 
-  test("forwards cancellation through plugin resolution and contract validation without rescanning", async () => {
-    const { paths } = await repositoryFixture("cancel");
-    const pluginPath = await customPlugin(paths.root, "zip");
-    const { ledger, run, configured } = await sealed(paths, {
-      config: { pluginPath },
-    });
-    const before = await readFile(ledger);
-    const reason = new Error("Resume canceled");
-    const controller = new AbortController();
-    const load = contracts.loadContract;
-    using resolution = spyOn(runtime, "resolvePluginPath");
-    using validation = spyOn(contracts, "loadContract").mockImplementation(
-      async (...args) => {
-        controller.abort(reason);
-        return load(...args);
-      },
-    );
-    await expect(
-      runMultiscan({ ...configured, signal: controller.signal }),
-    ).rejects.toBe(reason);
-    expect(resolution.mock.lastCall?.[2]).toBe(controller.signal);
-    expect(validation.mock.lastCall?.[1].signal).toBe(controller.signal);
-    expect(run).toHaveBeenCalledTimes(1);
-    expect(await readFile(ledger)).toEqual(before);
-    await expectCleanup(paths.output);
-  });
+  test.each(["plugin resolution", "contract validation"])(
+    "preserves cancellation during %s without rescanning",
+    async (phase) => {
+      const { paths } = await repositoryFixture("cancel");
+      const pluginPath = await customPlugin(paths.root, "zip");
+      const { ledger, run, configured } = await sealed(paths, {
+        config: { pluginPath },
+      });
+      const before = await readFile(ledger);
+      const reason = new Error("Resume canceled");
+      const controller = new AbortController();
+      const load = contracts.loadContract;
+      const resolve = runtime.resolvePluginPath;
+      using resolution = spyOn(runtime, "resolvePluginPath").mockImplementation(
+        (...args) => {
+          if (phase === "plugin resolution") controller.abort(reason);
+          return resolve(...args);
+        },
+      );
+      using validation = spyOn(contracts, "loadContract").mockImplementation(
+        async (...args) => {
+          if (phase === "contract validation") controller.abort(reason);
+          return load(...args);
+        },
+      );
+      await expect(
+        runMultiscan({ ...configured, signal: controller.signal }),
+      ).rejects.toBe(reason);
+      expect(resolution.mock.lastCall?.[2]).toBe(controller.signal);
+      if (phase === "plugin resolution") {
+        await expect(resolution.mock.results.at(-1)?.value).rejects.toBe(
+          reason,
+        );
+        expect(validation).not.toHaveBeenCalled();
+      } else {
+        await expect(validation.mock.results.at(-1)?.value).rejects.toBe(
+          reason,
+        );
+        expect(validation.mock.lastCall?.[1].signal).toBe(controller.signal);
+      }
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(await readFile(ledger)).toEqual(before);
+      await expectCleanup(paths.output);
+    },
+  );
 
   test("resolves the validation plugin only when consuming a completed receipt", async () => {
     const { paths } = await repositoryFixture("lazy");
