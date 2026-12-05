@@ -1665,16 +1665,7 @@ export async function prepareLocalImport(
       }
     }
   }
-  if (snyk)
-    storedSources.push({
-      url: snyk.url,
-      platform:
-        snyk.platform === "github"
-          ? "github"
-          : snyk.gitlab
-            ? "gitlab"
-            : undefined,
-    });
+  if (snyk) storedSources.push(snyk);
   return preparedLocalStorage(
     current,
     options,

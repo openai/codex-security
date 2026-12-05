@@ -451,31 +451,53 @@ export function sarifRunContextSelector(runContext: Record<string, unknown>) {
   };
 }
 
-type IndexedSarifRule = { rule: Record<string, unknown>; index: number };
+/** Return direct SARIF locations without resolving artifact indexes or base IDs. */
+export function directSarifLocation(location: unknown, label: string) {
+  const physical = record(
+    record(location, label)["physicalLocation"] ?? {},
+    "Physical location",
+  );
+  const artifact = record(
+    physical["artifactLocation"] ?? {},
+    "Artifact location",
+  );
+  if (artifact["index"] !== undefined || artifact["uriBaseId"] !== undefined)
+    return;
+  return { physical, uri: text(artifact["uri"]) };
+}
 
-/** Duplicate IDs cannot identify a single rule in this run. */
-export function indexSarifRules(
-  entries: Iterable<[number, Record<string, unknown>]>,
-) {
-  const byId = new Map<unknown, IndexedSarifRule | null>();
-  for (const [index, rule] of entries) {
+type SarifObject = Record<string, unknown>;
+type SarifProducer = "Endor" | "Semgrep" | "Snyk";
+
+function indexSarifRules(driver: SarifObject, producer: SarifProducer) {
+  const snyk = producer === "Snyk";
+  const label = snyk ? "SARIF" : producer;
+  const rules = array(
+    snyk ? driver["rules"] : (driver["rules"] ?? []),
+    `${label} rules`,
+  ).map((rule) => record(rule, `${label} rule`));
+  const byId = new Map<unknown, { rule: SarifObject; index: number } | null>();
+  for (const [index, rule] of rules.entries()) {
+    // Snyk allows sparse descriptor slots. Keep their original indexes.
+    if (snyk && !(index in rules)) continue;
     const id = rule["id"];
+    // Duplicate IDs cannot identify one descriptor.
     byId.set(id, byId.has(id) ? null : { rule, index });
   }
   return byId;
 }
 
-type SarifRun = Record<
-  "document" | "run" | "tool" | "driver",
-  Record<string, unknown>
->;
+function documentMetadata({ runs: _runs, ...context }: SarifObject) {
+  return context;
+}
 
-/** Unpack the common SARIF envelope; each reader qualifies its own producer. */
-export function readSarifRuns<T>(
+/** Qualify each run and prepare its shared context before projecting any results. */
+export function readSarifResults(
   input: unknown,
-  producer: "Semgrep" | "Snyk" | "Endor",
-  read: (context: SarifRun) => T[],
-): T[] {
+  producer: SarifProducer,
+  qualify: (driver: SarifObject, run: SarifObject) => void,
+  readProject?: (run: SarifObject) => string | null,
+) {
   const document = record(input, `${producer} SARIF`);
   if (document["version"] !== "2.1.0")
     throw new Error(`Expected ${producer} SARIF 2.1.0.`);
@@ -483,85 +505,107 @@ export function readSarifRuns<T>(
     const run = record(value, "SARIF run");
     const tool = record(run["tool"], "SARIF tool");
     const driver = record(tool["driver"], "SARIF driver");
-    return read({ document, run, tool, driver });
+    qualify(driver, run);
+    validateSarifRun(run, producer);
+
+    const rulesById = indexSarifRules(driver, producer);
+    const project = readProject?.(run) ?? null;
+    // Keep each scanner's original metadata traversal order for lazy SDK inputs.
+    const snyk = producer === "Snyk";
+    let documentContext = snyk ? undefined : documentMetadata(document);
+    const { results: _results, tool: _tool, ...runContext } = run;
+    const { rules: _rules, ...driverContext } = driver;
+    const { driver: _driver, ...toolContext } = tool;
+    if (snyk) runContext["tool"] = toolContext;
+    documentContext ??= documentMetadata(document);
+    const context = {
+      producer,
+      rulesById,
+      project,
+      runContext,
+      driver: driverContext,
+      tool: toolContext,
+      document: documentContext,
+      selectRun: sarifRunContextSelector(runContext),
+    };
+    const label = snyk ? "SARIF" : producer;
+    return optionalArray(run["results"], `${label} results`).map((result) => ({
+      result,
+      context,
+    }));
   });
 }
 
-/** Pair each result with its shared run context and original evidence. */
-export function sarifRunResults(
-  { document, run, tool, driver }: SarifRun,
-  producer: "Endor" | "Semgrep",
-) {
-  validateSarifRun(run, producer);
-  const rules = array(driver["rules"] ?? [], `${producer} rules`).map((rule) =>
-    record(rule, `${producer} rule`),
-  );
-  const rulesById = indexSarifRules(rules.entries());
-  const { runs: _runs, ...documentContext } = document;
-  const { results: _results, tool: _tool, ...runContext } = run;
-  const { rules: _rules, ...driverContext } = driver;
-  const { driver: _driver, ...toolContext } = tool;
-  const selectRunContext = sarifRunContextSelector(runContext);
-  // JS callers may supply lazy metadata. Preserve each adapter's original traversal order.
-  const metadataInReadOrder =
-    producer === "Semgrep"
-      ? [driverContext, toolContext, documentContext]
-      : [documentContext, driverContext, toolContext];
-  const context = {
-    rulesById,
-    runContext,
-    sourceData(
-      result: Record<string, unknown>,
-      rule?: Record<string, unknown>,
-    ) {
-      return structuredClone({
-        documentContext,
-        runContext: selectRunContext(result, rule, ...metadataInReadOrder),
-        driverContext,
-        toolContext,
-        ...(rule ? { rule } : {}),
-        result,
-      });
-    },
-  };
-  return optionalArray(run["results"], `${producer} results`).map((result) => ({
-    result,
-    context,
-  }));
-}
+type SarifContext = ReturnType<typeof readSarifResults>[number]["context"];
 
-/** The top-level index and nested descriptor must agree with the selected driver rule. */
-export function validateSarifRuleReference(
-  result: Record<string, unknown>,
-  ruleId: string,
-  selected: IndexedSarifRule | undefined,
-  producer: "Endor" | "Semgrep" | "Snyk",
-) {
-  // Snyk's original diagnostics use unqualified SARIF field names.
-  const label = producer === "Snyk" ? "Result" : producer;
+/** Bind a result to its driver rule and defer evidence capture until projection. */
+export function resolveSarifResult(context: SarifContext, result: SarifObject) {
+  const { rulesById, producer } = context;
+  const snyk = producer === "Snyk";
+  const resultLabel = snyk ? "Result" : `${producer} result`;
+  const ruleId = requiredText(
+    result["ruleId"],
+    snyk ? "Snyk advisory ruleId" : `${producer} ruleId`,
+  );
+  const selected = rulesById.get(ruleId);
+  if (!selected && (producer !== "Semgrep" || rulesById.size > 0))
+    throw new Error(
+      `${resultLabel} must reference exactly one rule in its run.`,
+    );
+  // The top-level index and nested descriptor must agree with the selected driver rule.
   if (
     result["ruleIndex"] !== undefined &&
     result["ruleIndex"] !== selected?.index
   )
-    throw new Error(`${label} ruleIndex and ruleId disagree.`);
-  if (result["rule"] === undefined) return;
-  const reference = record(
-    result["rule"],
-    producer === "Snyk" ? "Rule reference" : `${producer} rule reference`,
-  );
-  if (
-    reference["toolComponent"] !== undefined ||
-    (reference["id"] !== undefined && reference["id"] !== ruleId) ||
-    (reference["index"] !== undefined &&
-      reference["index"] !== selected?.index) ||
-    (reference["guid"] !== undefined &&
-      reference["guid"] !== selected?.rule["guid"])
-  )
     throw new Error(
-      producer === "Snyk"
-        ? "Result uses an inconsistent or external rule reference."
-        : `Inconsistent or external ${producer} rule reference.`,
+      `${snyk ? "Result" : producer} ruleIndex and ruleId disagree.`,
     );
+  if (result["rule"] !== undefined) {
+    const reference = record(
+      result["rule"],
+      snyk ? "Rule reference" : `${producer} rule reference`,
+    );
+    if (
+      reference["toolComponent"] !== undefined ||
+      (reference["id"] !== undefined && reference["id"] !== ruleId) ||
+      (reference["index"] !== undefined &&
+        reference["index"] !== selected?.index) ||
+      (reference["guid"] !== undefined &&
+        reference["guid"] !== selected?.rule["guid"])
+    )
+      throw new Error(
+        snyk
+          ? "Result uses an inconsistent or external rule reference."
+          : `Inconsistent or external ${producer} rule reference.`,
+      );
+  }
+  const rule = selected?.rule;
+  return {
+    ruleId,
+    rule,
+    sourceData() {
+      const { selectRun, document, driver, tool } = context;
+      if (snyk)
+        return structuredClone({
+          document,
+          run: selectRun(result, rule, driver, document),
+          driver,
+          rule,
+          result,
+        });
+      return structuredClone({
+        documentContext: document,
+        runContext:
+          producer === "Semgrep"
+            ? selectRun(result, rule, driver, tool, document)
+            : selectRun(result, rule, document, driver, tool),
+        driverContext: driver,
+        toolContext: tool,
+        ...(rule && { rule }),
+        result,
+      });
+    },
+  };
 }
 
 /** Append the evidence or its exclusion at the original input position. */

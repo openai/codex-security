@@ -259,7 +259,7 @@ export function ambiguousGitIpHost(url: string): boolean {
 
 /** Match a Git checkout to an independently selected hosted repository. */
 export function hostedRepositoryMatches(
-  source: { url: string; platform?: string; gitlab?: boolean },
+  source: { url: string; platform?: string },
   remote: string,
 ): boolean {
   if (!/^https?:\/\//iu.test(source.url)) return remote === source.url;
@@ -295,7 +295,7 @@ export function hostedRepositoryMatches(
         },
       ),
       github,
-      source.gitlab || source.platform === "gitlab",
+      source.platform === "gitlab",
     );
   return key(url) === key(source.url);
 }

@@ -2,7 +2,8 @@ import { waitForRetry } from "./deduplication/retry.js";
 import { canonicalNumber } from "./external-import-contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
-import { isRecord } from "./record.js";
+import { sortedJsonMembers } from "./record.js";
+import { record } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
 export interface HostedScannerHttpOptions {
@@ -12,7 +13,7 @@ export interface HostedScannerHttpOptions {
 }
 
 // Our minimum Node runtime provides source-aware JSON parsing. Our SDK targets ES2022 types.
-const wireJson = JSON as JSON & {
+export const wireJson = JSON as JSON & {
   rawJSON(source: string): { rawJSON: string };
   isRawJSON(value: unknown): value is { rawJSON: string };
 };
@@ -20,31 +21,37 @@ export function hostedNumberToken(value: unknown): string | undefined {
   return wireJson.isRawJSON(value) ? value.rawJSON : undefined;
 }
 
-/** Store native evidence by exact numeric value, independently of its wire spelling. */
-export function stringifyHostedEvidence(value: unknown): string {
-  return JSON.stringify(value, (_key, field: unknown) =>
-    wireJson.isRawJSON(field)
-      ? wireJson.rawJSON(canonicalNumber(field.rawJSON))
-      : field,
-  );
+// Raw JSON numbers are represented as JavaScript objects during lossless parsing.
+export function hostedResponseRecord(value: unknown, label: string) {
+  return record(hostedNumberToken(value) ?? value, label);
 }
 
 /** Keep vendor numeric IDs and evidence exact when a response is saved as JSON. */
 export function parseHostedScannerJson(source: string): unknown {
   return JSON.parse(
     source,
-    (_key: string, value: unknown, context?: { source?: string }) => {
-      if (typeof value === "number") return wireJson.rawJSON(context!.source!);
-      // Identical vendor evidence can arrive with a different member order on replay.
-      return isRecord(value)
-        ? Object.fromEntries(
-            Object.keys(value)
-              .sort()
-              .map((key) => [key, value[key]]),
-          )
-        : value;
-    },
+    (_key: string, value: unknown, context?: { source?: string }) =>
+      typeof value === "number" ? wireJson.rawJSON(context!.source!) : value,
   );
+}
+
+/** Order members on capture so replay ignores differences in vendor member order. */
+export function stringifyHostedResponse(
+  value: unknown,
+  formatNumber?: (token: string) => string,
+): string {
+  return JSON.stringify(value, (_key, field: unknown) => {
+    if (wireJson.isRawJSON(field))
+      return formatNumber
+        ? wireJson.rawJSON(formatNumber(field.rawJSON))
+        : field;
+    return sortedJsonMembers(field);
+  });
+}
+
+/** Store native evidence by exact numeric value, independently of its wire spelling. */
+export function stringifyHostedEvidence(value: unknown): string {
+  return stringifyHostedResponse(value, canonicalNumber);
 }
 
 export function hostedRepositoryUrl(value: unknown, label: string): string {

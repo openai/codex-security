@@ -249,6 +249,24 @@ test("an oversized trace leaves the publishable traces at its source occurrence"
       results.length,
     );
   }
+
+  const lazy = structuredClone(valid);
+  let reads = 0;
+  Object.defineProperty(lazy.extra, "lines", {
+    get() {
+      if (++reads > 2) throw new Error("Snippet unavailable");
+      return valid.extra.lines;
+    },
+  });
+  const trimmed = normalize(
+    { ...input, results: [lazy, valid, oversized] },
+    options,
+  );
+  expect(trimmed.excluded.map(({ position }) => position)).toEqual([3]);
+  expect(trimmed.findings[0]?.evidence.source_data?.["results"]).toEqual([
+    valid,
+    valid,
+  ]);
 });
 
 test("raw-only traces consume the space left by all independently publishable siblings", () => {
