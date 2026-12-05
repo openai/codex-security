@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import codecs
 import hashlib
 import json
 import os
@@ -16,7 +15,6 @@ import sys
 import tempfile
 import unicodedata
 from collections.abc import Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
@@ -98,111 +96,6 @@ def git_bytes(
         target, *args, text=False, git_dir=git_dir, work_tree=work_tree, offline=offline
     )
     return completed.stdout if completed.returncode == 0 else None
-
-
-def git_blob_binary_flags(
-    target: Path,
-    object_names: list[str],
-    *,
-    git_dir: Path | None = None,
-    work_tree: Path | None = None,
-) -> list[bool | None]:
-    """Classify ordered blobs without retaining their contents."""
-    if not object_names:
-        return []
-
-    # Git before 2.38 rejects -z, so only names with line breaks need it.
-    nul_input = any("\n" in name or "\r" in name for name in object_names)
-    separator = b"\0" if nul_input else b"\n"
-    request = separator.join(os.fsencode(name) for name in object_names) + separator
-    read_fd, write_fd = os.pipe()
-    with (
-        ThreadPoolExecutor(max_workers=1) as reader,
-        os.fdopen(read_fd, "rb") as output,
-        os.fdopen(write_fd, "wb") as sink,
-    ):
-
-        def read_samples() -> list[bool | None]:
-            # Closing the reader also unblocks Git if framing is invalid.
-            with output:
-                return _read_git_batch_flags(output, object_names)
-
-        samples = reader.submit(read_samples)
-        try:
-            completed = git_command(
-                target,
-                "cat-file",
-                "--batch",
-                *(["-z"] if nul_input else []),
-                text=False,
-                input_data=request,
-                git_dir=git_dir,
-                work_tree=work_tree,
-                stdout_file=sink,
-                offline=True,
-            )
-        finally:
-            # Git may fail before producing all requested records.
-            sink.close()
-        if completed.returncode != 0:
-            return [None] * len(object_names)
-        try:
-            return samples.result()
-        except ValueError:
-            return [None] * len(object_names)
-
-
-def _read_git_batch_flags(output: BinaryIO, object_names: list[str]) -> list[bool | None]:
-    """Read the older-Git-compatible -z protocol without buffering blob bodies."""
-    samples: list[bool | None] = []
-    for name in object_names:
-        header = output.readline()
-        raw_name = os.fsencode(name)
-        # Missing lookups echo the whole request, including any embedded newlines.
-        if header and raw_name.startswith(header):
-            header += output.read(len(raw_name) - len(header)) + output.readline()
-        if header in (raw_name + b" missing\n", raw_name + b" ambiguous\n"):
-            samples.append(None)
-            continue
-        fields = header.split(b" ")
-        if len(fields) != 3 or not header.endswith(b"\n"):
-            raise ValueError("invalid batch header")
-        size = int(fields[2])
-        if size < 0:
-            raise ValueError("invalid blob size")
-        # Consume non-blob objects too, so subsequent records stay aligned.
-        sample = _stream_is_binary(output, size, drain=True)
-        if output.read(1) != b"\n":
-            raise ValueError("missing blob terminator")
-        samples.append(sample if fields[1] == b"blob" else None)
-    return samples
-
-
-def _is_binary_sample(data: bytes) -> bool:
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return "\0" in data.decode("utf-16", errors="ignore")
-    return b"\0" in data
-
-
-def _stream_is_binary(output: BinaryIO, size: int, *, drain: bool = False) -> bool:
-    read_size = 64 * 1024
-    sample_size = min(size, read_size)
-    sample = output.read(sample_size)
-    if len(sample) != sample_size:
-        raise ValueError("truncated blob")
-    binary = _is_binary_sample(sample)
-    bom = sample[:2] if sample.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else b""
-    remaining = size - sample_size
-    while remaining and (drain or not binary):
-        chunk_size = min(remaining, read_size)
-        chunk = output.read(chunk_size)
-        if len(chunk) != chunk_size:
-            raise ValueError("truncated blob")
-        # Even-sized reads keep UTF-16 code units aligned; preserve the original byte order.
-        if not binary:
-            binary = _is_binary_sample(bom + chunk) if bom else b"\0" in chunk
-        remaining -= chunk_size
-    return binary
 
 
 def _protected_repository_root(target: Path) -> Path:
@@ -544,47 +437,6 @@ def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple
                     selected[name] = "A"
         return sorted((repo / name, status) for name, status in selected.items())
     raise SystemExit(f"Unknown diff mode: {mode}")
-
-
-def diff_scope_file_count(
-    target: Path, diff_target: dict[str, str], exclusions: tuple[str, ...] | list[str] = ()
-) -> int | None:
-    base, head = diff_target["baseRevision"], diff_target["headRevision"]
-    local = diff_target["kind"] == "working_tree"
-    selected: list[str] = []
-    committed: dict[str, str] = {}
-    try:
-        changes = git_changed_paths(target, base, head, "local-patch" if local else "revisions")
-    except subprocess.CalledProcessError:
-        # A partial clone can lack a tree needed even to enumerate the changed paths.
-        return None
-    for path, status in changes:
-        name = path.relative_to(target).as_posix()
-        if any(PurePosixPath(name).is_relative_to(PurePosixPath(scope)) for scope in exclusions):
-            continue
-        if not local or status == "D":
-            committed[name] = f"{base if status == 'D' else head}:{name}"
-        else:
-            try:
-                resolved = path.resolve(strict=True)
-                if not resolved.is_relative_to(target):
-                    continue
-                with resolved.open("rb") as stream:
-                    binary = _stream_is_binary(stream, os.fstat(stream.fileno()).st_size)
-            except (OSError, ValueError):
-                continue
-            if not binary:
-                selected.append(name)
-    for name, binary in zip(
-        committed, git_blob_binary_flags(target, list(committed.values())), strict=True
-    ):
-        if binary is None:
-            return None
-        if not binary:
-            selected.append(name)
-    if any("\n" in name or "\r" in name for name in selected):
-        return None
-    return len(selected)
 
 
 def candidate_source_lines(
@@ -1477,32 +1329,6 @@ def directory_snapshot_regular_files(target: Path) -> Iterator[Path]:
 
 def directory_snapshot_regular_file_count(target: Path) -> int:
     return sum(1 for _ in directory_snapshot_regular_files(target))
-
-
-def scoped_regular_file_count(
-    repository: Path, scopes: list[str], exclusions: tuple[str, ...] | list[str] = ()
-) -> int:
-    # Count directory entries once while retaining explicitly requested ignored files.
-    names: set[str] = set()
-    for scope in scopes:
-        selected = (repository / scope).resolve(strict=True)
-        if not selected.is_relative_to(repository):
-            raise SystemExit("Requested scope must be inside the repository.")
-        if not SOURCE_METADATA_DIRECTORIES.isdisjoint(selected.relative_to(repository).parts):
-            continue
-        if selected.is_file():
-            names.add(selected.as_posix())
-        elif selected.is_dir():
-            names.update(path.as_posix() for path in directory_snapshot_regular_files(selected))
-    return sum(
-        not any(
-            PurePosixPath(Path(name).relative_to(repository).as_posix()).is_relative_to(
-                PurePosixPath(scope)
-            )
-            for scope in exclusions
-        )
-        for name in names
-    )
 
 
 def copy_directory_excluding(
