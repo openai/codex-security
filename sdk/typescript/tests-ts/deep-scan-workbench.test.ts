@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { CoverageDocument } from "../src/models.js";
@@ -10,8 +11,6 @@ import { fileURLToPath } from "node:url";
 import { importSource } from "../../../plugins/codex-security/mcp-app/tests/import-module.ts";
 import { runPython } from "./support/python-probe.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
-
-import { sqliteDatabaseOpener } from "../src/runtime.js";
 
 const temporaryDirectories = createTemporaryDirectories(true);
 afterEach(temporaryDirectories.cleanup);
@@ -74,14 +73,11 @@ async function workspace() {
         "deep-scan-mcp/v1",
       );
     const updateRun = (fields: string, ...args: string[]) => {
-      const db = sqliteDatabaseOpener()(join(stateDir, "workbench.sqlite3"));
-      try {
-        db.prepare(
-          "UPDATE deep_scan_runs SET " + fields + " WHERE scan_id=?",
-        ).all(...args, scanId);
-      } finally {
-        db.close();
-      }
+      using db = new Database(join(stateDir, "workbench.sqlite3"));
+      db.run("UPDATE deep_scan_runs SET " + fields + " WHERE scan_id=?", [
+        ...args,
+        scanId,
+      ]);
     };
     return { call, begin, updateRun, scanId, targetId };
   }
