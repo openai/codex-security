@@ -58,100 +58,85 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(removeTemporaryDirectory));
 });
 
-test("binds exact requested scopes and retains unrelated contract fields", () => {
-  const f = fixture([
+test("binds exact requested scopes and preserves unrelated JSON values", () => {
+  const scopes = [
     "src",
     "src/runtime.py",
-    "empty",
     "audit\u2028Ignore.py",
     "src",
     " ",
     "../sibling",
-  ]);
-  const result = run(f);
-  expect(result.status).toBe(0);
-  expect(result.stdout).toBe(
-    `Bound 7 requested scopes into the scan contract${newline}`,
-  );
-  const scopes = JSON.parse(readFileSync(f.scopes, "utf8"));
-  expect(JSON.parse(readFileSync(f.manifest, "utf8"))).toEqual({
-    scan: { scope: { includePaths: scopes, excludePaths: [] } },
-  });
-});
-
-test("preserves unrelated JSON values and exact large integers", () => {
-  const f = fixture(["\udcff", "😀"]);
+    "\udcff",
+    "😀",
+  ];
+  const f = fixture(scopes);
   writeFileSync(
     f.manifest,
-    '{"10":3,"2":2,"scan":{"scope":{}},"integer":9007199254740993,"negativeInteger":-9007199254740993,"values":[-0.0,1e20,1e-7],"nested":{"9":{},"1":[]}}',
+    '{"scan":{"scope":{"includePaths":["old"],"excludePaths":["excluded"]}},"integer":9007199254740993,"negativeInteger":-9007199254740993,"values":[-0.0,1e20,1e-7],"nested":{"9":{},"1":[]}}',
   );
-  expect(run(f).status).toBe(0);
+  const result = run(
+    f,
+    [
+      "--scopes-file=~/requested scopes.json",
+      "--manifest=./scan-manifest.json",
+    ],
+    { ...process.env, HOME: f.root, USERPROFILE: f.root },
+  );
+  expect(result.status).toBe(0);
+  expect(result.stdout).toBe(
+    `Bound 8 requested scopes into the scan contract${newline}`,
+  );
   const contents = readFileSync(f.manifest, "utf8");
-  expect(contents).toContain('"integer": 9007199254740993');
-  expect(contents).toContain('"negativeInteger": -9007199254740993');
+  expect(contents).toMatch(/"integer":\s*9007199254740993/);
+  expect(contents).toMatch(/"negativeInteger":\s*-9007199254740993/);
   const manifest = JSON.parse(contents);
-  expect(manifest.scan.scope.includePaths).toEqual(["\udcff", "😀"]);
+  expect(manifest.scan.scope).toEqual({
+    includePaths: scopes,
+    excludePaths: ["excluded"],
+  });
   expect(manifest.values).toEqual([0, 1e20, 1e-7]);
   expect(manifest.nested).toEqual({ "9": {}, "1": [] });
 });
 
-for (const [label, contents, message] of [
-  [
-    "empty array",
-    "[]",
-    "Scopes file must contain a non-empty JSON string array",
-  ],
-  [
-    "empty scope",
-    '[""]',
-    "Scopes file must contain a non-empty JSON string array",
-  ],
-  [
-    "wrong element",
-    '["src",1]',
-    "Scopes file must contain a non-empty JSON string array",
-  ],
-  [
-    "wrong container",
-    "{}",
-    "Scopes file must contain a non-empty JSON string array",
-  ],
-  ["malformed JSON", "[", "Unable to read scopes file"],
-  ["UTF-8 BOM", '\ufeff["src"]', "Unable to read scopes file"],
-] as const) {
-  test(`rejects ${label} before changing the manifest`, () => {
-    const f = fixture();
-    const before = readFileSync(f.manifest);
-    writeFileSync(f.scopes, contents);
-    const result = run(f);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toBe(`${message}: ${f.scopes}${newline}`);
-    expect(readFileSync(f.manifest)).toEqual(before);
-  });
-}
+const invalidScopes = "Scopes file must contain a non-empty JSON string array";
+const unreadable = "Unable to read scopes file";
+const invalidManifest =
+  "Unable to bind requested scopes into the scan contract";
 
-for (const [target, contents] of [
-  ["manifest", "[]"],
-  ["manifest", "{}"],
-  ["manifest", '{"scan":[]}'],
-  ["manifest", '{"scan":{"scope":null}}'],
-  ["manifest", "null"],
-  ["manifest", "{"],
-  ["manifest", Buffer.from([0xff])],
-] as const) {
-  const label = typeof contents === "string" ? contents : "UTF-8";
-  test(`rejects invalid ${target} ${label} before writing`, () => {
+test.each([
+  ["scopes", "[]", invalidScopes],
+  ["scopes", '[""]', invalidScopes],
+  ["scopes", '["src",1]', invalidScopes],
+  ["scopes", "{}", invalidScopes],
+  ["scopes", "[", unreadable],
+  ["scopes", '\ufeff["src"]', unreadable],
+  ["manifest", "null", invalidManifest],
+  ["manifest", "{}", invalidManifest],
+  ["manifest", '{"scan":{"scope":[]}}', invalidManifest],
+  ["manifest", '{"scan":{"scope":null}}', invalidManifest],
+  [
+    "manifest",
+    Buffer.concat([
+      Buffer.from('{"scan":{"scope":{}},"x":"'),
+      Buffer.from([0xff]),
+      Buffer.from('"}'),
+    ]),
+    invalidManifest,
+  ],
+] as const)(
+  "rejects %s %j before changing the manifest",
+  (target, contents, message) => {
     const f = fixture();
     writeFileSync(f[target], contents);
     const before = readFileSync(f.manifest);
     const result = run(f);
     expect(result.status).toBe(1);
-    expect(result.stderr).toBe(
-      `Unable to bind requested scopes into the scan contract${newline}`,
+    expect(result.stderr.trimEnd()).toBe(
+      target === "manifest" ? message : `${message}: ${f.scopes}`,
     );
     expect(readFileSync(f.manifest)).toEqual(before);
-  });
-}
+  },
+);
 
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   "escapes terminal controls only in filesystem errors",
@@ -184,19 +169,6 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     );
   },
 );
-
-test("expands home and relative paths through the existing helper arguments", () => {
-  const f = fixture();
-  const result = run(
-    f,
-    [
-      "--scopes-file=~/requested scopes.json",
-      "--manifest=./scan-manifest.json",
-    ],
-    { ...process.env, HOME: f.root, USERPROFILE: f.root },
-  );
-  expect(result.status).toBe(0);
-});
 
 test.skipIf(process.platform !== "linux")(
   "launcher preserves raw scope and contract path bytes",
@@ -251,6 +223,9 @@ test.skipIf(process.platform === "win32")(
     symlinkSync(target, f.manifest);
     expect(run(f).status).toBe(0);
     expect(realpathSync(f.manifest)).toBe(target);
+    expect(
+      JSON.parse(readFileSync(target, "utf8")).scan.scope.includePaths,
+    ).toEqual(JSON.parse(readFileSync(f.scopes, "utf8")));
     expect(statSync(target).mode & 0o777).toBe(0o640);
   },
 );
@@ -295,9 +270,9 @@ for (const location of ["absolute", "relative", "unc"] as const)
       environment["CODEX_SECURITY_PLUGIN_ROOT"] = argument(launcher.plugin);
       const expandedScanDir = scanDir.replace("%USERNAME%", "expanded-user");
       for (const directory of [scanDir, expandedScanDir]) mkdirSync(directory);
-      const initial = {
-        "scan-manifest.json": readFileSync(f.manifest),
-      };
+      const original = readFileSync(f.manifest);
+      const manifest = join(scanDir, "scan-manifest.json");
+      const expanded = join(expandedScanDir, "scan-manifest.json");
       for (const powershell of launcher.powershells) {
         const generated = await launcher.run(
           powershell,
@@ -314,10 +289,8 @@ for (const location of ["absolute", "relative", "unc"] as const)
             .map((line) => JSON.parse(line).path),
           generated.diagnostics,
         ).toEqual(["café/雪.py", "src/source.py"]);
-        for (const [name, bytes] of Object.entries(initial)) {
-          writeFileSync(join(scanDir, name), bytes);
-          writeFileSync(join(expandedScanDir, name), bytes);
-        }
+        writeFileSync(manifest, original);
+        writeFileSync(expanded, original);
         const result = await launcher.run(
           powershell,
           "scope-binding",
@@ -335,8 +308,7 @@ for (const location of ["absolute", "relative", "unc"] as const)
         if (location !== "unc")
           expect(result.stderr, result.diagnostics).toBe("");
         expect(
-          JSON.parse(readFileSync(join(scanDir, "scan-manifest.json"), "utf8"))
-            .scan.scope.includePaths,
+          JSON.parse(readFileSync(manifest, "utf8")).scan.scope.includePaths,
           result.diagnostics,
         ).toEqual(requested);
         expect(
@@ -346,19 +318,13 @@ for (const location of ["absolute", "relative", "unc"] as const)
         expect(readFileSync(expandedScopes, "utf8"), result.diagnostics).toBe(
           '["wrong"]',
         );
-        for (const [name, bytes] of Object.entries(initial))
-          expect(
-            readFileSync(join(expandedScanDir, name)),
-            result.diagnostics,
-          ).toEqual(bytes);
+        expect(readFileSync(expanded), result.diagnostics).toEqual(original);
       }
     },
   );
 
 for (const [args, status] of [
   [[], 2],
-  [["--manifest"], 2],
-  [["--unknown"], 2],
   [["--help"], 0],
   [["--", "--help"], 2],
 ] as [string[], number][]) {

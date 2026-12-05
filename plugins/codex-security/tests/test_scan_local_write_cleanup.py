@@ -23,41 +23,53 @@ pytestmark = [
 ]
 
 
-def test_scan_directory_closes_descriptor_when_metadata_read_fails(tmp_path: Path) -> None:
-    failure = OSError(errno.EIO, "could not read directory metadata")
-    with (
-        mock.patch.object(os, "fstat", side_effect=failure) as fstat,
-        pytest.raises(OSError) as raised,
-    ):
-        FINALIZER._open_verified_scan_directory(tmp_path)
-    assert raised.value is failure
-    descriptor = fstat.call_args.args[0]
+def assert_closed(fd):
+    with pytest.raises(OSError) as failure:
+        os.fstat(fd)
+    assert failure.value.errno == errno.EBADF
+
+
+def test_scan_directory_closes_descriptor_when_metadata_read_fails(tmp_path):
+    error = OSError(errno.EIO, "directory metadata")
+    with mock.patch.object(os, "fstat", side_effect=error) as stats:
+        with pytest.raises(OSError, match="directory metadata"):
+            FINALIZER._open_verified_scan_directory(tmp_path)
+    assert_closed(stats.call_args.args[0])
+
+
+def test_directory_walk_closes_child_when_closing_parent_fails(tmp_path, monkeypatch):
+    child = tmp_path / "child"
+    child.mkdir()
+    root = os.open(tmp_path, os.O_RDONLY)
+    original_close = os.close
+    opened = os.open
+    children = []
+
+    def open_child(*args, **kwargs):
+        fd = opened(*args, **kwargs)
+        children.append(fd)
+        return fd
+
+    def fail_close(fd):
+        original_close(fd)
+        if fd not in children:
+            raise OSError(errno.EIO, "directory close")
+
     try:
-        os.fstat(descriptor)
-    except OSError as closed:
-        assert closed.errno == errno.EBADF
-    else:
-        os.close(descriptor)
-        pytest.fail("metadata read failure left the directory open")
-
-
-def test_directory_walk_closes_child_when_closing_parent_fails() -> None:
-    failure = OSError(errno.EIO, "could not close parent directory")
-    parent_fd, child_fd = 11, 12
-    with (
-        mock.patch.object(os, "dup", return_value=parent_fd),
-        mock.patch.object(os, "open", return_value=child_fd),
-        mock.patch.object(os, "close", side_effect=[failure, None]) as close,
-        pytest.raises(OSError) as raised,
-    ):
-        FINALIZER._open_scan_local_directory(10, ("child",), create=False)
-    assert raised.value is failure
-    assert close.call_args_list == [mock.call(parent_fd), mock.call(child_fd)]
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", open_child)
+            patch.setattr(os, "close", fail_close)
+            with pytest.raises(OSError, match="directory close"):
+                FINALIZER._open_scan_local_directory(root, ("child",), create=False)
+        (child_fd,) = children
+        assert_closed(child_fd)
+    finally:
+        original_close(root)
 
 
 def test_write_retries_after_umask_denies_owner_write(tmp_path: Path) -> None:
     relative_path = "remediation/request/generated.patch"
-    patch = b"--- a/source.txt\n+++ b/source.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    patch = b"generated patch"
     previous_umask = os.umask(0o200)
     try:
         with pytest.raises(FINALIZER.ScanLocalIOError):
@@ -71,96 +83,58 @@ def test_write_retries_after_umask_denies_owner_write(tmp_path: Path) -> None:
     assert (tmp_path / relative_path).read_bytes() == patch
 
 
-@pytest.mark.parametrize("failure", [None, "write", "write_and_unlink", "parent_close"])
-def test_atomic_write_closes_directories_after_cleanup_failures(
-    tmp_path: Path, failure: str | None
-) -> None:
+@pytest.mark.parametrize("failure", ["write", "unlink", "close"])
+def test_atomic_write_closes_directories_after_cleanup_failures(tmp_path, monkeypatch, failure):
     destination = tmp_path / "report.md"
     destination.write_bytes(b"original")
-    directory_fds: list[int] = []
-    open_root = FINALIZER._open_verified_scan_directory
-    open_parent = FINALIZER._open_scan_local_directory
+    descriptors = []
+
+    def tracked(open_directory):
+        def open_and_track(*args, **kwargs):
+            fd = open_directory(*args, **kwargs)
+            descriptors.append(fd)
+            return fd
+
+        return open_and_track
+
+    def fail_write(fd):
+        raise OSError(errno.ENOSPC, "write failed")
+
+    def fail_unlink(path, **kwargs):
+        raise OSError(errno.EIO, "unlink failed")
+
     close = os.close
-    fsync = os.fsync
-    unlink = os.unlink
-    write_error = OSError(errno.ENOSPC, "synthetic write failure")
-    unlink_error = OSError(errno.EIO, "synthetic temporary-file cleanup failure")
-    close_error = OSError(errno.EIO, "synthetic parent-directory close failure")
 
-    def record_root(*args, **kwargs):
-        descriptor = open_root(*args, **kwargs)
-        directory_fds.append(descriptor)
-        return descriptor
+    def fail_close(fd):
+        close(fd)
+        if fd == descriptors[-1]:
+            raise OSError(errno.EIO, "close failed")
 
-    def record_parent(*args, **kwargs):
-        descriptor = open_parent(*args, **kwargs)
-        directory_fds.append(descriptor)
-        return descriptor
-
-    def sync_file(descriptor: int) -> None:
-        if failure in {"write", "write_and_unlink"}:
-            raise write_error
-        fsync(descriptor)
-
-    def remove_temp(path, *, dir_fd=None) -> None:
-        if failure == "write_and_unlink":
-            raise unlink_error
-        unlink(path, dir_fd=dir_fd)
-
-    def close_directory(descriptor: int) -> None:
-        close(descriptor)
-        if failure == "parent_close" and descriptor == directory_fds[-1]:
-            raise close_error
-
-    try:
-        with (
-            mock.patch.object(FINALIZER, "_open_verified_scan_directory", record_root),
-            mock.patch.object(FINALIZER, "_open_scan_local_directory", record_parent),
-            mock.patch.object(os, "fsync", sync_file),
-            mock.patch.object(os, "unlink", remove_temp),
-            mock.patch.object(os, "supports_dir_fd", os.supports_dir_fd | {remove_temp}),
-            mock.patch.object(os, "close", close_directory),
-        ):
-            if failure is None:
-                FINALIZER.write_scan_local_bytes(tmp_path, "report.md", b"replacement")
-            else:
-                with pytest.raises(OSError) as raised:
-                    FINALIZER.write_scan_local_bytes(tmp_path, "report.md", b"replacement")
-                if failure == "write":
-                    assert raised.value is write_error
-                elif failure == "write_and_unlink":
-                    assert raised.value is unlink_error
-                    assert raised.value.__context__ is write_error
-                else:
-                    assert raised.value is close_error
-
-        assert len(directory_fds) == 2
-        for descriptor in directory_fds:
-            with pytest.raises(OSError) as closed:
-                os.fstat(descriptor)
-            assert closed.value.errno == errno.EBADF
-        if failure in {"write", "write_and_unlink"}:
-            assert destination.read_bytes() == b"original"
+    with monkeypatch.context() as patch:
+        for name in ("_open_verified_scan_directory", "_open_scan_local_directory"):
+            patch.setattr(FINALIZER, name, tracked(getattr(FINALIZER, name)))
+        if failure == "close":
+            patch.setattr(os, "close", fail_close)
         else:
-            assert destination.read_bytes() == b"replacement"
-        staging = list(tmp_path.glob(".*.tmp"))
-        assert len(staging) == (1 if failure == "write_and_unlink" else 0)
-    finally:
-        # Keep a failed regression assertion from leaking descriptors in the test runner.
-        for descriptor in directory_fds:
-            try:
-                os.fstat(descriptor)
-            except OSError as error:
-                if error.errno != errno.EBADF:
-                    raise
-            else:
-                close(descriptor)
+            patch.setattr(os, "fsync", fail_write)
+            if failure == "unlink":
+                patch.setattr(os, "unlink", fail_unlink)
+                patch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {fail_unlink})
+        with pytest.raises(OSError, match=f"{failure} failed") as error:
+            FINALIZER.write_scan_local_bytes(tmp_path, destination.name, b"replacement")
+    if failure == "unlink":
+        assert error.value.__context__.errno == errno.ENOSPC
+    assert len(descriptors) == 2
+    for fd in descriptors:
+        assert_closed(fd)
+    assert destination.read_bytes() == (b"replacement" if failure == "close" else b"original")
+    assert len(list(tmp_path.glob(".*.tmp"))) == int(failure == "unlink")
 
 
 @pytest.mark.parametrize("outcome", ["saved", "collision", "no-rename", "link-out-of-space"])
 def test_new_patch_on_a_filesystem_without_hardlinks(tmp_path, monkeypatch, outcome):
     destination = tmp_path / "generated.patch"
-    patch = b"--- a/source.txt\n+++ b/source.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    patch = b"generated patch"
     winner = b"concurrent patch"
     with ExitStack() as files:
         staged = None
@@ -256,13 +230,47 @@ def test_existing_temporary_file_survives_a_name_collision(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("name", ["a" * 251 + ".txt", "é" * 125 + "x.txt", ".0123456789abcdef.tmp"])
-def test_stage_and_replace_valid_artifact_names(tmp_path, monkeypatch, name):
+def test_stage_and_privately_replace_valid_artifact_names(tmp_path, monkeypatch, name):
     monkeypatch.setattr(secrets, "token_hex", lambda _: "0123456789abcdef")
     destination = tmp_path / name
     with FINALIZER.stage_scan_local_bytes(tmp_path, name, b"first") as publish:
         assert not destination.exists()
         publish()
     assert destination.read_bytes() == b"first"
+    destination.chmod(0o644)
+    before = destination.stat()
+    FINALIZER.write_scan_local_bytes(tmp_path, name, b"first")
+    after = destination.stat()
+    assert after.st_mode & 0o777 == 0o600
+    assert after.st_ino != before.st_ino
+    assert destination.read_bytes() == b"first"
     FINALIZER.write_scan_local_bytes(tmp_path, name, b"updated")
     assert destination.read_bytes() == b"updated"
     assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_restoration_renames_within_the_admitted_parent_after_a_directory_swap(
+    tmp_path, monkeypatch
+):
+    scan = tmp_path / "scan"
+    parent = scan / "artifacts"
+    parent.mkdir(parents=True)
+    canonical, identity = FINALIZER.scan_root_identity(scan)
+    moved = tmp_path / "moved"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (parent / "worker.bin").write_bytes(b"original")
+    (outside / "worker.bin").write_bytes(b"untouched")
+    replace = os.replace
+
+    def swap_parent(*args, **kwargs):
+        parent.rename(moved)
+        parent.symlink_to(outside, target_is_directory=True)
+        replace(*args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", swap_parent)
+    FINALIZER.write_scan_local_bytes(
+        canonical, "artifacts/worker.bin", b"replacement", expected_root_identity=identity
+    )
+    assert (outside / "worker.bin").read_bytes() == b"untouched"
+    assert (moved / "worker.bin").read_bytes() == b"replacement"

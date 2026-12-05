@@ -1,10 +1,12 @@
-import { chmod, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, test, spyOn } from "bun:test";
+import { afterEach, describe, expect, mock, test, spyOn } from "bun:test";
 import { SandboxUnavailableError } from "../src/index.js";
 import { probeCodexSandbox } from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import { TestClient } from "./support/api-client.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { throwing } from "./support/errors.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const SANDBOX_DENIAL =
@@ -17,16 +19,6 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 );
 
 afterEach(cleanup);
-
-async function syntheticPlugin(root: string): Promise<string> {
-  const path = join(root, "plugin");
-  await mkdir(join(path, ".codex-plugin"), { recursive: true });
-  await writeFile(
-    join(path, ".codex-plugin", "plugin.json"),
-    JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-  );
-  return path;
-}
 
 async function syntheticCodex(root: string, exitCode: number): Promise<string> {
   const command = join(root, "codex");
@@ -41,46 +33,54 @@ async function syntheticCodex(root: string, exitCode: number): Promise<string> {
       `exit ${exitCode}`,
       "",
     ].join("\n"),
+    { mode: 0o700 },
   );
-  await chmod(command, 0o700);
   return command;
 }
 
-describe("Codex sandbox probe", () => {
-  test.skipIf(process.platform === "win32")(
-    "reports its timeout without sandbox-denial advice",
-    async () => {
-      const timeout = spyOn(AbortSignal, "timeout").mockReturnValue(
+describe.skipIf(process.platform === "win32")(
+  "Unix Codex sandbox probe",
+  () => {
+    test("reports its timeout without sandbox-denial advice", async () => {
+      using _timeout = spyOn(AbortSignal, "timeout").mockReturnValue(
         AbortSignal.abort(
           new DOMException("Synthetic timeout", "TimeoutError"),
         ),
       );
-      try {
-        const root = await temporaryDirectory();
-        const command = await syntheticCodex(root, 0);
-        const failure = await probeCodexSandbox({ command }, {}).then(
-          () => null,
-          (error: Error) => error,
-        );
-        expect(failure).toBeInstanceOf(SandboxUnavailableError);
-        expect(failure?.cause).toBeDefined();
-        expect(failure?.message).toContain("timed out");
-        expect(failure?.message).not.toContain("user namespaces");
-      } finally {
-        timeout.mockRestore();
-      }
-    },
-  );
-
-  test.skipIf(process.platform === "win32")(
-    "reports what the sandbox said and how to reproduce it",
-    async () => {
       const root = await temporaryDirectory();
-      const command = await syntheticCodex(root, 1);
+      const command = await syntheticCodex(root, 0);
       const failure = await probeCodexSandbox({ command }, {}).then(
         () => null,
         (error: Error) => error,
       );
+      expect(failure).toBeInstanceOf(SandboxUnavailableError);
+      expect(failure?.cause).toBeDefined();
+      expect(failure?.message).toContain("timed out");
+      expect(failure?.message).not.toContain("user namespaces");
+    });
+
+    test("stops before starting a billed thread and explains the sandbox failure", async () => {
+      const root = await temporaryDirectory();
+      const command = await syntheticCodex(root, 1);
+      const repository = await temporaryDirectory();
+      const createCodex = mock(throwing("Unexpected Codex session"));
+      await using client = new TestClient(
+        { pluginPath: PLUGIN_ROOT },
+        {
+          environment: {
+            OPENAI_API_KEY: "synthetic-key",
+            CODEX_SECURITY_STATE_DIR: join(root, "state"),
+          },
+          resolveCodexCommand: () => ({ command }),
+          probeCodexSandbox,
+          createCodex,
+        },
+      );
+      const failure = await client.run(repository).then(
+        () => null,
+        (error: Error) => error,
+      );
+      expect(createCodex).not.toHaveBeenCalled();
       expect(failure).toBeInstanceOf(SandboxUnavailableError);
       expect(failure?.message).toContain(SANDBOX_DENIAL);
       expect(failure?.message).toContain(
@@ -95,12 +95,9 @@ describe("Codex sandbox probe", () => {
       expect(failure?.message.includes("user namespaces")).toBe(
         process.platform === "linux",
       );
-    },
-  );
+    });
 
-  test.skipIf(process.platform === "win32")(
-    "uses the resolved executable and preserves the scan environment",
-    async () => {
+    test("uses the resolved executable and preserves the scan environment", async () => {
       const root = await temporaryDirectory();
       const commandDirectory = join(root, "installed tools");
       await mkdir(commandDirectory);
@@ -131,49 +128,33 @@ describe("Codex sandbox probe", () => {
         probeCodexSandbox({ command: alias }, environment),
       );
       expect(await readFile(`${command}.args`, "utf8")).toBe(args + args);
-    },
-  );
+    });
 
-  test.skipIf(process.platform === "win32")(
-    "preserves cancellation before the probe starts",
-    async () => {
-      const root = await temporaryDirectory();
-      const reason = new Error("scan canceled");
-      const signal = AbortSignal.abort(reason);
-      await expect(
-        probeCodexSandbox(
-          { command: await syntheticCodex(root, 0) },
-          {},
-          signal,
-        ),
-      ).rejects.toBe(reason);
-    },
-  );
+    test.each(["before", "during"])(
+      "cancellation %s tool selection prevents launch",
+      async (when) => {
+        const tools = await temporaryDirectory();
+        const command = await syntheticCodex(tools, 0);
+        const controller = new AbortController();
+        const source = await temporaryDirectory();
+        const reason = new Error("Canceled scan");
+        if (when === "before") controller.abort(reason);
+        await withProtectedExecutableRoots([source], async () => {
+          const probe = probeCodexSandbox(
+            { command },
+            { PATH: tools },
+            controller.signal,
+          );
+          if (when === "during") controller.abort(reason);
+          await expect(probe).rejects.toBe(reason);
+        });
+        await expect(readFile(`${command}.args`)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      },
+    );
 
-  test.skipIf(process.platform === "win32")(
-    "does not launch a probe canceled during campaign tool selection",
-    async () => {
-      const tools = await temporaryDirectory();
-      const command = await syntheticCodex(tools, 0);
-      const controller = new AbortController();
-      const source = await temporaryDirectory();
-      await withProtectedExecutableRoots([source], async () => {
-        using timeout = spyOn(AbortSignal, "timeout");
-        const probe = probeCodexSandbox(
-          { command },
-          { PATH: tools },
-          controller.signal,
-        );
-        controller.abort(new Error("scan canceled"));
-        await expect(probe).rejects.toBe(controller.signal.reason);
-        expect(timeout).not.toHaveBeenCalled();
-      });
-    },
-  );
-
-  test.skipIf(process.platform === "win32")(
-    "reports an executable that cannot be started",
-    async () => {
+    test("reports an executable that cannot be started", async () => {
       const root = await temporaryDirectory();
       await expect(
         probeCodexSandbox({ command: join(root, "missing-codex") }, {}),
@@ -181,56 +162,16 @@ describe("Codex sandbox probe", () => {
         name: SandboxUnavailableError.name,
         message: expect.stringContaining("ENOENT"),
       });
-    },
-  );
+    });
+  },
+);
 
-  test.skipIf(process.platform !== "win32")(
-    "does not probe on Windows",
-    async () => {
-      const root = await temporaryDirectory();
-      await expect(
-        probeCodexSandbox({ command: join(root, "missing-codex.exe") }, {}),
-      ).resolves.toBeUndefined();
-    },
-  );
-
-  test.skipIf(process.platform === "win32")(
-    "stops a scan before it starts a billed Codex thread",
-    async () => {
-      const root = await temporaryDirectory();
-      const repository = join(root, "repository");
-      const state = join(root, "state");
-      const scanDir = join(root, "scan");
-      await mkdir(repository, { mode: 0o700 });
-      await mkdir(state, { mode: 0o700 });
-      await mkdir(scanDir, { mode: 0o700 });
-      await writeFile(join(repository, "app.py"), "print('synthetic')\n");
-      const command = await syntheticCodex(root, 1);
-      const client = new TestClient(
-        { pluginPath: await syntheticPlugin(root) },
-        {
-          environment: {
-            OPENAI_API_KEY: "synthetic-key",
-            CODEX_SECURITY_STATE_DIR: state,
-          },
-          resolveCodexCommand: () => ({ command }),
-          probeCodexSandbox,
-          resolvePluginPython: async () => "/managed/python",
-          prepareOutputDir: async () => scanDir,
-          repositoryRevision: async () => "deadbeef",
-        },
-      );
-      try {
-        await expect(client.run(repository)).rejects.toMatchObject({
-          name: SandboxUnavailableError.name,
-          message: expect.stringContaining(SANDBOX_DENIAL),
-        });
-        expect(await readFile(`${command}.args`, "utf8")).toBe(
-          ["sandbox", "--", command, "--version", ""].join("\n"),
-        );
-      } finally {
-        await client.close();
-      }
-    },
-  );
-});
+test.skipIf(process.platform !== "win32")(
+  "does not probe on Windows",
+  async () => {
+    const root = await temporaryDirectory();
+    await expect(
+      probeCodexSandbox({ command: join(root, "missing-codex.exe") }, {}),
+    ).resolves.toBeUndefined();
+  },
+);

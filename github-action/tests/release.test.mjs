@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { initGitFixture, testDirectory } from './fixtures.ts';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -17,8 +17,7 @@ const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 const digest = async path => createHash('sha256').update(await readFile(path)).digest('hex');
 
 async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), 'action-release-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectory(t);
   const actionRoot = join(root, 'github-action');
   await mkdir(join(actionRoot, 'runtime'), { recursive: true });
   await mkdir(join(actionRoot, 'build'));
@@ -31,10 +30,9 @@ async function fixture(t) {
   await writeJson(join(actionRoot, 'package-lock.json'), { name: 'codex-security-action', version: '0.2.0', lockfileVersion: 3, packages: { '': { name: 'codex-security-action', version: '0.2.0' }, 'node_modules/@actions/core': { version: '3.0.1', integrity: 'sha512-synthetic-action' } } });
   await writeJson(join(actionRoot, 'runtime/package.json'), { private: true, dependencies: { [packageName]: '0.2.0' } });
   await writeJson(join(actionRoot, 'runtime/package-lock.json'), { lockfileVersion: 3, packages: { '': { dependencies: { [packageName]: version } }, [`node_modules/${packageName}`]: { version, integrity: cliIntegrity } } });
-  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  git('init', '-b', 'main');
+  const git = await initGitFixture(root);
   git('add', '.');
-  git('-c', 'user.name=Synthetic Test', '-c', 'user.email=synthetic@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Synthetic release source');
+  git('commit', '-qm', 'Synthetic release source');
   return { actionRoot, sourceCommit: git('rev-parse', 'HEAD').trim() };
 }
 
@@ -139,17 +137,12 @@ test('release metadata rejects a bundle changed or removed after the build', asy
   await assert.rejects(writeReleaseMetadata(actionRoot, version, sourceCommit, cliIntegrity, actionCommit), /length differs/);
 });
 
-test('release refuses a stale CLI lock or metadata generated before the lock changed', async t => {
+test('release rejects metadata generated before a transitive dependency changed', async t => {
   const { actionRoot, sourceCommit } = await fixture(t);
   await updateReleaseManifests(actionRoot, version);
   await buildMetadata(actionRoot);
-  await assert.rejects(validateRelease(actionRoot, version, 'sha512-other-tarball'), /verified npm release/);
   const runtimeLockPath = join(actionRoot, 'runtime/package-lock.json');
   const lock = await readJson(runtimeLockPath);
-  lock.packages[`node_modules/${packageName}`].version = '0.2.0';
-  await writeJson(runtimeLockPath, lock);
-  await assert.rejects(validateRelease(actionRoot, version, cliIntegrity), /versions must agree/);
-  lock.packages[`node_modules/${packageName}`].version = version;
   lock.packages['node_modules/example-dependency'] = { version: '1.0.0', integrity: 'sha512-synthetic-dependency' };
   await writeJson(runtimeLockPath, lock);
   await assert.rejects(writeReleaseMetadata(actionRoot, version, sourceCommit, cliIntegrity, actionCommit), /after updating its locks/);

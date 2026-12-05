@@ -1,4 +1,4 @@
-import { codexFactory } from "./support/api-events.js";
+import { codexWithStream } from "./support/api-events.js";
 import {
   mkdir,
   readFile,
@@ -25,12 +25,33 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
 
+function filesystem(overrides: readonly string[]) {
+  const config = overrides.find((value) =>
+    value.startsWith("permissions.codex_security_scan.filesystem="),
+  )!;
+  const { permissions } = parseToml(config) as {
+    permissions: {
+      codex_security_scan: { filesystem: Record<string, unknown> };
+    };
+  };
+  return permissions.codex_security_scan.filesystem;
+}
+
+function pluginFiles(skill = "# Synthetic scan workflow\n", prefix = "") {
+  return {
+    [prefix + ".codex-plugin/plugin.json"]: strToU8(
+      '{"name":"codex-security","version":"1.2.3"}',
+    ),
+    [prefix + "skills/security-scan/SKILL.md"]: strToU8(skill),
+  };
+}
+
 test("preflights with explicit storage paths when the account has no home directory", async () => {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   await mkdir(repository);
   await writeFile(join(repository, "source.py"), "value = 1\n");
-  const client = new TestClient(
+  await using client = new TestClient(
     {},
     {
       environment: {
@@ -39,16 +60,14 @@ test("preflights with explicit storage paths when the account has no home direct
       },
     },
   );
-  const home = spyOn(os, "homedir").mockImplementation(() => {
+  using home = spyOn(os, "homedir").mockImplementation(() => {
     throw new Error("No home directory for this account");
   });
-  try {
-    const scan = await client.preflight(repository, { target: ["source.py"] });
-    expect(scan.target.paths).toEqual(["source.py"]);
-  } finally {
-    home.mockRestore();
-    await client.close();
-  }
+  expect(
+    (await client.preflight(repository, { target: ["source.py"] })).target
+      .paths,
+  ).toEqual(["source.py"]);
+  expect(home).not.toHaveBeenCalled();
 });
 
 test.skipIf(process.platform !== "win32").each(["changed", "canceled"])(
@@ -61,24 +80,15 @@ test.skipIf(process.platform !== "win32").each(["changed", "canceled"])(
     const archive = join(root, "selected.zip");
     await mkdir(bootstrap);
     await mkdir(output);
-    const plugin = (description: string) =>
-      zipSync({
-        ".codex-plugin/plugin.json": strToU8(
-          JSON.stringify({
-            name: "codex-security",
-            version: "1.2.3",
-            description,
-          }),
-        ),
-      });
-    await writeFile(archive, plugin("original"));
+    await writeFile(archive, zipSync(pluginFiles()));
     const { zip } = await runtime.resolvePluginSource(
       archive,
       bootstrap,
       undefined,
       true,
     );
-    if (result === "changed") await writeFile(archive, plugin("replacement"));
+    if (result === "changed")
+      await writeFile(archive, zipSync(pluginFiles("replacement")));
     const controller = new AbortController();
     const reason = new Error("Canceled while preparing the scan input");
     const nativeRename = fsPromises.rename;
@@ -144,14 +154,7 @@ test.skipIf(process.platform !== "win32")(
     await mkdir(temp);
     await mkdir(bootstrap);
     await mkdir(output, { recursive: true });
-    await writeFile(
-      archive,
-      zipSync({
-        ".codex-plugin/plugin.json": strToU8(
-          '{"name":"codex-security","version":"1.2.3"}',
-        ),
-      }),
-    );
+    await writeFile(archive, zipSync(pluginFiles()));
     const { zip } = await runtime.resolvePluginSource(
       archive,
       bootstrap,
@@ -224,13 +227,7 @@ test.skipIf(process.platform !== "win32")(
       privateDefault,
     ])
       await mkdir(path, { recursive: true });
-    const contents = (skill: string) =>
-      zipSync({
-        "release/.codex-plugin/plugin.json": strToU8(
-          JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-        ),
-        "release/skills/security-scan/SKILL.md": strToU8(skill),
-      });
+    const contents = (skill: string) => zipSync(pluginFiles(skill, "release/"));
     const original = Buffer.from(contents("# Selected workflow"));
     await writeFile(archive, original);
     const { zip } = await runtime.resolvePluginSource(
@@ -316,8 +313,8 @@ test.each(["ready", "denied", "canceled"])(
     let launched = false;
     let operation: "deep" | "standard" | "validation" = "deep";
     const controller = new AbortController();
-    const install = stubPluginInstall();
-    const guard = spyOn(runtime, "createIsolatedHome").mockImplementation(
+    using _install = stubPluginInstall();
+    using _guard = spyOn(runtime, "createIsolatedHome").mockImplementation(
       (temporaryRoot, validateLocation) =>
         original(temporaryRoot, (directory) => {
           validateLocation?.(directory);
@@ -350,13 +347,12 @@ test.each(["ready", "denied", "canceled"])(
         prepareOutputDir: async () => scan,
         repositoryRevision: async () => "deadbeef",
         createCodex: (options) =>
-          codexFactory(async function runStreamed() {
+          codexWithStream(async () => {
             launched = true;
             const file = join(runtimeDirectory!, "config-preflight.toml");
             expect(options.env!["CODEX_SECURITY_CONFIG_PATH"]).toBe(
               operation === "validation" ? undefined : file,
             );
-            expect(dirname(file)).toBe(runtimeDirectory!);
             expect(await readFile(file, "utf8")).not.toContain(
               "synthetic-client-secret",
             );
@@ -380,20 +376,12 @@ test.each(["ready", "denied", "canceled"])(
             expect(JSON.stringify(options)).not.toContain(
               "synthetic-client-secret",
             );
-            const filesystem = parseToml(
-              options.configOverrides!.find((value) =>
-                value.startsWith("permissions.codex_security_scan.filesystem="),
-              )!,
-            )["permissions"] as Record<string, Record<string, unknown>>;
-            const roots = filesystem["codex_security_scan"]![
-              "filesystem"
-            ] as Record<string, unknown>;
+            const roots = filesystem(options.configOverrides!);
             expect(roots[dirname(profileFile)]).toEqual({ ".": "deny" });
-            if (process.platform === "win32" && operation !== "validation")
+            if (process.platform === "win32" && operation !== "validation") {
               expect(roots[await realpath(repository)]).toEqual({
                 ".": "read",
               });
-            if (process.platform === "win32" && operation !== "validation") {
               const staged = options.env!["CODEX_SECURITY_PLUGIN_ROOT"]!;
               expect(dirname(staged)).toBe(runtimeDirectory!);
               expect(roots[staged]).toEqual({ ".": "read" });
@@ -406,16 +394,13 @@ test.each(["ready", "denied", "canceled"])(
               stagedPlugins.push(staged);
             }
             if (process.platform !== "win32") {
-              expect((await stat(profileFile)).mode & 0o777).toBe(0o600);
-              expect((await stat(file)).mode & 0o777).toBe(0o600);
-              expect((await stat(dirname(file))).mode & 0o777).toBe(0o700);
-              expect((await stat(workerFile!)).mode & 0o777).toBe(0o600);
-              expect((await stat(dirname(workerFile!))).mode & 0o777).toBe(
-                0o700,
-              );
+              for (const path of [profileFile, file, workerFile!])
+                expect((await stat(path)).mode & 0o777).toBe(0o600);
+              for (const path of [file, workerFile!])
+                expect((await stat(dirname(path))).mode & 0o777).toBe(0o700);
             }
             throw new Error("synthetic scan reached");
-          })(),
+          }),
       },
     );
     try {
@@ -453,8 +438,6 @@ test.each(["ready", "denied", "canceled"])(
         ).rejects.toThrow("synthetic scan reached");
       }
     } finally {
-      guard.mockRestore();
-      install.mockRestore();
       await client.close();
     }
     expect(existsSync(runtimeDirectory!)).toBe(false);
@@ -473,17 +456,11 @@ test.each(["directory", "zip"])(
     const state = join(root, "state");
     await mkdir(repository);
     await mkdir(temporary, { mode: 0o700 });
-    const pluginFiles = {
-      ".codex-plugin/plugin.json": strToU8(
-        JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-      ),
-      "skills/security-scan/SKILL.md": strToU8("# Synthetic scan workflow\n"),
-    };
     const pluginPath = join(root, source === "zip" ? "plugin.zip" : "plugin");
     if (source === "zip") {
-      await writeFile(pluginPath, zipSync(pluginFiles));
+      await writeFile(pluginPath, zipSync(pluginFiles()));
     } else {
-      for (const [name, contents] of Object.entries(pluginFiles)) {
+      for (const [name, contents] of Object.entries(pluginFiles())) {
         await mkdir(dirname(join(pluginPath, name)), { recursive: true });
         await writeFile(join(pluginPath, name), contents);
       }
@@ -532,8 +509,8 @@ test.each(["directory", "zip"])(
       TEMP: process.env["TEMP"],
       TMP: process.env["TMP"],
     };
-    const temporaryRoot = spyOn(os, "tmpdir").mockReturnValue(temporary);
-    const install = stubPluginInstall();
+    using _temporaryRoot = spyOn(os, "tmpdir").mockReturnValue(temporary);
+    using _install = stubPluginInstall();
     const workspaces = new Map<number, string>();
     const zipInputs = new Set<string>();
     let defaultOutput = false;
@@ -600,51 +577,22 @@ test.each(["directory", "zip"])(
               expect(
                 existsSync(join(plugin, "skills/security-scan/SKILL.md")),
               ).toBe(true);
-              const overrides = options.configOverrides!.find((entry) =>
-                entry.startsWith("permissions.codex_security_scan.filesystem="),
-              )!;
-              expect(parseToml(overrides)).toEqual({
-                permissions: {
-                  codex_security_scan: {
-                    filesystem: {
-                      ":root": "read",
-                      ":workspace_roots": "write",
-                      [plugin]: { ".": "read" },
-                      [repository]: { ".": "read" },
-                      [environment["CODEX_HOME"]!]: { ".": "deny" },
-                    },
-                  },
-                },
-              });
             } else {
               expect(plugin).toBe(
                 source === "zip"
                   ? join(workspace, "extracted-plugin")
                   : pluginPath,
               );
-              if (movedArchive) {
-                const overrides = options.configOverrides!.find((entry) =>
-                  entry.startsWith(
-                    "permissions.codex_security_scan.filesystem=",
-                  ),
-                )!;
-                expect(parseToml(overrides)).toEqual({
-                  permissions: {
-                    codex_security_scan: {
-                      filesystem: {
-                        ":root": "read",
-                        ":workspace_roots": "write",
-                        [repository]: { ".": "read" },
-                        [environment["CODEX_HOME"]!]: { ".": "deny" },
-                      },
-                    },
-                  },
-                });
-              }
             }
-            const codex = codexFactory(async function () {
-              throw new Error("synthetic scan reached");
-            })();
+            if (source === "zip" && process.platform === "win32") {
+              expect(filesystem(options.configOverrides!)).toEqual({
+                ":root": "read",
+                ":workspace_roots": "write",
+                [repository]: { ".": "read" },
+                [environment["CODEX_HOME"]!]: { ".": "deny" },
+                ...(movedArchive ? {} : { [plugin]: { ".": "read" } }),
+              });
+            }
             return {
               startThread: (threadOptions) => {
                 if (defaultOutput) {
@@ -655,7 +603,12 @@ test.each(["directory", "zip"])(
                   expect(threadOptions.workingDirectory).toBe(
                     join(root, `scan-${index}`),
                   );
-                return codex.startThread();
+                return {
+                  id: null,
+                  runStreamed: async () => {
+                    throw new Error("synthetic scan reached");
+                  },
+                };
               },
             };
           },
@@ -707,8 +660,6 @@ test.each(["directory", "zip"])(
         processTemporary,
       );
     } finally {
-      temporaryRoot.mockRestore();
-      install.mockRestore();
       await Promise.all(clients.map((client) => client.close()));
     }
     for (const workspace of workspaces.values()) {

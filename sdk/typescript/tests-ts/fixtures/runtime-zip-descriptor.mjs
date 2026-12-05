@@ -1,179 +1,123 @@
 import assert from "node:assert/strict";
-import { createRequire, syncBuiltinESMExports } from "node:module";
+import { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports, createRequire } from "node:module";
 import { join } from "node:path";
+import { strToU8, zipSync } from "fflate";
 
 const fs = createRequire(import.meta.url)("node:fs");
 const [root, scenario] = process.argv.slice(2);
 const archive = join(root, "plugin.zip");
 const destination = join(root, "extracted");
+const checked = join(root, "checked.zip");
+const manifest = ".codex-plugin/plugin.json";
 const controller = new AbortController();
-const operationError = new Error("Synthetic ZIP operation failure.");
-const closeError = new Error("Synthetic ZIP close failure.");
-const abortError = new Error("Synthetic ZIP cancellation.");
-const original = {
-  open: fs.open,
-  read: fs.read,
-  close: fs.close,
-  createWriteStream: fs.createWriteStream,
-  promiseOpen: fs.promises.open,
-};
+const fault = new Error(scenario);
 const descriptors = new Set();
-let replaced = false;
-let injected = false;
 
+function zip(version) {
+  return Buffer.from(
+    zipSync({
+      [manifest]: strToU8(JSON.stringify({ name: "codex-security", version })),
+    }),
+  );
+}
 if (scenario === "initial-fifo") {
-  fs.renameSync(join(root, "replacement.fifo"), archive);
-} else if (scenario === "constructor-error") {
-  const bytes = fs.readFileSync(archive);
-  bytes.writeUInt16LE(1, bytes.length - 22 + 4);
+  execFileSync("mkfifo", [archive]);
+} else {
+  const bytes = zip("1.2.3");
+  if (scenario === "constructor-error" || scenario === "close-error") {
+    // Validation accepts the central directory. The ZIP reader rejects disk 1.
+    bytes.writeUInt16LE(1, bytes.length - 22 + 4);
+  }
   fs.writeFileSync(archive, bytes);
 }
 
-function afterRead(buffer, bytesRead) {
-  if (!injected && (scenario === "read-error" || scenario === "close-error")) {
-    injected = true;
-    throw operationError;
-  }
-  if (
-    !replaced &&
-    scenario.startsWith("replace-") &&
-    bytesRead >= 4 &&
-    buffer.readUInt32LE(0) === 0x02014b50
-  ) {
-    // Move the open archive aside so replacement also works on Windows.
-    fs.renameSync(archive, join(root, "checked.zip"));
-    fs.renameSync(
-      join(
-        root,
-        scenario === "replace-fifo" ? "replacement.fifo" : "replacement.zip",
-      ),
-      archive,
-    );
-    replaced = true;
+function opened(path, fd) {
+  if (path !== archive) return;
+  descriptors.add(fd);
+  if (scenario.startsWith("replace-") && !fs.existsSync(checked)) {
+    // Move the held archive aside before recreating its name for Windows.
+    fs.renameSync(archive, checked);
+    if (scenario === "replace-fifo") execFileSync("mkfifo", [archive]);
+    else fs.writeFileSync(archive, zip("9.8.7"));
   }
 }
 
-// Instrument both APIs so the regression also exercises the previous opener.
-fs.promises.open = async function (path, ...args) {
-  const handle = await original.promiseOpen.call(this, path, ...args);
-  if (path !== archive) return handle;
-  const descriptor = handle.fd;
-  descriptors.add(descriptor);
-  const read = handle.read.bind(handle);
-  const close = handle.close.bind(handle);
-  handle.read = async (...readArgs) => {
-    const result = await read(...readArgs);
-    afterRead(result.buffer, result.bytesRead);
-    return result;
-  };
-  handle.close = async () => {
-    await close();
-    descriptors.delete(descriptor);
-    if (scenario === "close-error") throw closeError;
-  };
-  return handle;
-};
-fs.open = function (path, flags, ...args) {
+const { open, read, close, createWriteStream } = fs;
+const openHandle = fs.promises.open;
+fs.open = (path, ...args) => {
   const callback = args.pop();
-  return original.open.call(this, path, flags, ...args, (error, fd) => {
-    if (!error && path === archive) descriptors.add(fd);
+  open(path, ...args, (error, fd) => {
+    if (!error) opened(path, fd);
     callback(error, fd);
   });
 };
-fs.read = function (fd, buffer, ...args) {
-  const callback = args.pop();
-  return original.read.call(
-    this,
-    fd,
-    buffer,
-    ...args,
-    (error, bytesRead, output) => {
-      if (!error && descriptors.has(fd)) {
-        try {
-          afterRead(output, bytesRead);
-        } catch (failure) {
-          callback(failure);
-          return;
-        }
-      }
-      callback(error, bytesRead, output);
-    },
-  );
+// The vulnerable implementation validates with a FileHandle before reopening.
+fs.promises.open = async (path, ...args) => {
+  const handle = await openHandle(path, ...args);
+  opened(path, handle.fd);
+  return handle;
 };
-for (const symbol of Object.getOwnPropertySymbols(original.read)) {
-  Object.defineProperty(
-    fs.read,
-    symbol,
-    Object.getOwnPropertyDescriptor(original.read, symbol),
-  );
+if (scenario === "read-error") {
+  fs.read = (fd, ...args) => {
+    if (descriptors.has(fd)) args.at(-1)(fault);
+    else read(fd, ...args);
+  };
 }
-fs.close = function (fd, callback) {
-  const owned = descriptors.has(fd);
-  return original.close.call(this, fd, (error) => {
-    if (!error) descriptors.delete(fd);
-    callback(owned && scenario === "close-error" ? closeError : error);
-  });
-};
-fs.createWriteStream = function (...args) {
-  const stream = original.createWriteStream.apply(this, args);
-  if (scenario === "abort" || scenario === "write-error") {
+if (scenario === "close-error") {
+  fs.close = (fd, callback) =>
+    close(fd, (error) => callback(descriptors.has(fd) ? fault : error));
+}
+if (scenario === "abort" || scenario === "write-error") {
+  fs.createWriteStream = (...args) => {
+    const stream = createWriteStream(...args);
     stream.once("pipe", () => {
-      injected = true;
       queueMicrotask(() => {
-        if (scenario === "abort") controller.abort(abortError);
-        else stream.destroy(operationError);
+        if (scenario === "abort") controller.abort(fault);
+        else stream.destroy(fault);
       });
     });
-  }
-  return stream;
-};
+    return stream;
+  };
+}
 syncBuiltinESMExports();
 
 const { extractPluginZip } = await import("../../src/runtime.ts");
-let result;
-let failure;
-try {
-  result = await extractPluginZip(archive, destination, controller.signal);
-} catch (error) {
-  failure = error;
-}
+const extraction = extractPluginZip(archive, destination, controller.signal);
 if (scenario.startsWith("replace-")) {
-  if (failure !== undefined) throw failure;
-  assert.equal(replaced, true);
-  const manifest = JSON.parse(
-    fs.readFileSync(join(result, ".codex-plugin/plugin.json"), "utf8"),
+  const plugin = await extraction;
+  assert.deepEqual(fs.readdirSync(root).sort(), [
+    "checked.zip",
+    "extracted",
+    "plugin.zip",
+  ]);
+  assert.equal(
+    JSON.parse(fs.readFileSync(join(plugin, manifest), "utf8")).version,
+    "1.2.3",
   );
-  assert.equal(manifest.version, "1.2.3");
 } else {
-  assert.ok(failure);
-  assert.equal(fs.existsSync(destination), false);
-  if (scenario === "abort") {
-    assert.equal(failure, abortError);
-  } else {
-    assert.equal(failure.name, "PluginBootstrapError");
-    if (scenario === "initial-fifo") {
-      assert.match(failure.cause.message, /missing end of central directory/);
-    } else if (scenario === "constructor-error") {
-      assert.match(
-        failure.cause.message,
-        /multi-disk zip files are not supported/,
-      );
-    } else {
-      assert.equal(injected, true);
-      assert.equal(
-        failure.cause,
-        scenario === "close-error" ? closeError : operationError,
-      );
+  await assert.rejects(extraction, (error) => {
+    if (scenario === "abort") assert.equal(error, fault);
+    else {
+      assert.equal(error.name, "PluginBootstrapError");
+      if (scenario === "initial-fifo")
+        assert.match(error.cause.message, /missing end of central directory/);
+      else if (scenario === "constructor-error")
+        assert.match(
+          error.cause.message,
+          /multi-disk zip files are not supported/,
+        );
+      else assert.equal(error.cause, fault);
     }
-  }
+    return true;
+  });
+  assert.deepEqual(fs.readdirSync(root), ["plugin.zip"]);
 }
-assert.equal(
-  fs
-    .readdirSync(root)
-    .some((name) => name.startsWith(".codex-security-plugin-")),
-  false,
-);
+
+// Closing can finish after extraction settles. Check the actual archive descriptors.
 process.once("beforeExit", () => {
-  assert.equal(descriptors.size, 0);
-  process.stdout.write(JSON.stringify({ scenario, passed: true }) + "\n");
+  assert.ok(descriptors.size > 0);
+  for (const fd of descriptors)
+    assert.throws(() => fs.fstatSync(fd), { code: "EBADF" });
+  console.log("closed");
 });

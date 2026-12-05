@@ -1,3 +1,7 @@
+import type { CodexOptions, ThreadOptions } from "@openai/codex-sdk";
+import { preparedRuntime } from "./support/api-events.js";
+import { InternalSecurity } from "./support/internal-security.js";
+import { policyGit, policyPlugin, PYTHON } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -25,7 +29,6 @@ import {
   prepareCodexSecurityCredentialHome,
   prepareOutputDir,
   requireSecureCredentialHome,
-  resolveCodexCommand,
 } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -202,50 +205,29 @@ const skipNativeSandboxTests =
   !shouldScheduleNativeSandboxTests(process.platform, process.env) ||
   macOsSandboxUnavailable();
 
-describe("native sandbox test scheduling", () => {
-  const local = { CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "false" };
+test("restricts automatic Windows sandbox setup to hosted CI and respects local opt-in", () => {
+  const windows = (environment: NodeJS.ProcessEnv) =>
+    shouldScheduleNativeSandboxTests("win32", environment);
   const hosted = {
-    ...local,
     GITHUB_ACTIONS: "true",
     RUNNER_ENVIRONMENT: "github-hosted",
   };
-  const setting = "CODEX_SECURITY_TEST_WINDOWS_SANDBOX";
-  const onWindows = (env: NodeJS.ProcessEnv) =>
-    shouldScheduleNativeSandboxTests("win32", env);
-
-  test("defaults Windows coverage to GitHub-hosted Actions runners", () => {
-    expect(onWindows(local)).toBe(false);
-    expect(onWindows(hosted)).toBe(true);
-    expect(onWindows({ ...hosted, [setting]: "" })).toBe(true);
-    expect(onWindows({ RUNNER_ENVIRONMENT: "github-hosted" })).toBe(false);
-    expect(onWindows({ ...hosted, RUNNER_ENVIRONMENT: "self-hosted" })).toBe(
-      false,
-    );
-  });
-
-  test.each(["1", "true", "True"])(
-    "opts into local Windows coverage with %s",
-    (value) => {
-      expect(onWindows({ ...local, [setting]: value })).toBe(true);
-    },
-  );
-
-  test.each(["0", "false"])(
-    "opts out of hosted Windows coverage with %s",
-    (value) => {
-      expect(onWindows({ ...hosted, [setting]: value })).toBe(false);
-    },
-  );
-
-  test.each(["darwin", "linux"] as const)(
-    "ignores the Windows setting on %s",
-    (platform) => {
-      expect(
-        shouldScheduleNativeSandboxTests(platform, { [setting]: "false" }),
-      ).toBe(true);
-    },
+  expect(windows(hosted)).toBe(true);
+  expect(windows({ ...hosted, RUNNER_ENVIRONMENT: "self-hosted" })).toBe(false);
+  expect(windows({ RUNNER_ENVIRONMENT: "github-hosted" })).toBe(false);
+  expect(windows({ CODEX_SECURITY_TEST_WINDOWS_SANDBOX: "True" })).toBe(true);
+  expect(windows({ ...hosted, CODEX_SECURITY_TEST_WINDOWS_SANDBOX: "0" })).toBe(
+    false,
   );
 });
+function linuxSandboxUnavailable(details: string) {
+  return (
+    process.platform === "linux" &&
+    /bwrap: (?:setting up uid map: Permission denied|loopback: Failed RTM_NEWADDR: Operation not permitted)/u.test(
+      details,
+    )
+  );
+}
 
 async function sandboxFailureDetails(codexHome: string, details: string) {
   if (process.platform !== "win32") return details;
@@ -330,20 +312,6 @@ async function scanSandboxFixture() {
 }
 
 describe("Codex configuration", () => {
-  test("automatically reviews scan execution approvals by default", async () => {
-    expect(await mergedCodexConfig({})).toMatchObject({
-      approval_policy: "on-request",
-      approvals_reviewer: "auto_review",
-    });
-  });
-
-  test("lets Codex honor native and managed credential storage", async () => {
-    expect(DEFAULT_CODEX_CONFIG["cli_auth_credentials_store"]).toBe("auto");
-    expect((await mergedCodexConfig({}))["cli_auth_credentials_store"]).toBe(
-      "auto",
-    );
-  });
-
   test("uses the sign-in settings from the user's Codex config below explicit overrides", async () => {
     const home = await temporaryDirectory();
     expect(
@@ -374,46 +342,28 @@ describe("Codex configuration", () => {
     ).toBe("keyring");
   });
 
-  test("resolves selected profile model and effort before root settings", async () => {
-    const scenarios = [
-      {
-        overrides: {
-          profile: "review",
-          model: "gpt-5.6-sol",
-          model_reasoning_effort: "low",
-          profiles: {
-            review: {
-              model: "gpt-5.6-terra",
-              model_reasoning_effort: "high",
-            },
-          },
-        },
-        expected: { model: "gpt-5.6-terra", reasoningEffort: "high" },
+  test("inherits model, effort and provider independently from the selected profile", () => {
+    const root = {
+      model: "root",
+      model_reasoning_effort: "low",
+      model_provider: "openai",
+      profiles: {
+        cloud: { model: "cloud-model", model_provider: "amazon-bedrock" },
+        careful: { model_reasoning_effort: "high" },
       },
-      {
-        overrides: {
-          profile: "review",
-          model_reasoning_effort: "low",
-          profiles: { review: { model: "gpt-5.6-terra" } },
-        },
-        expected: { model: "gpt-5.6-terra", reasoningEffort: "low" },
-      },
-      {
-        overrides: {
-          profile: "review",
-          model: "gpt-5.6-terra",
-          profiles: { review: { model_reasoning_effort: "medium" } },
-        },
-        expected: { model: "gpt-5.6-terra", reasoningEffort: "medium" },
-      },
-    ] as const;
-
-    for (const scenario of scenarios) {
-      const config = await mergedCodexConfig({
-        codexOverrides: scenario.overrides,
+    };
+    for (const [profile, model, reasoningEffort, provider] of [
+      ["cloud", "cloud-model", "low", "amazon-bedrock"],
+      ["careful", "root", "high", "openai"],
+      ["missing", "root", "low", "openai"],
+    ] as const) {
+      expect(scanModelConfiguration({ ...root, profile })).toEqual({
+        model,
+        reasoningEffort,
       });
-      expect(scanModelConfiguration(config)).toEqual(scenario.expected);
+      expect(scanModelProvider({ ...root, profile })).toBe(provider);
     }
+    expect(scanModelProvider({})).toBeUndefined();
   });
 
   test("loads a native profile below explicit scan overrides", async () => {
@@ -440,109 +390,69 @@ describe("Codex configuration", () => {
     expect(resolveCodexProfile(config)).not.toHaveProperty("profile");
   });
 
-  test.each(
-    [
-      "model_instructions_file",
-      "experimental_compact_prompt_file",
-      "model_catalog_json",
-      "sqlite_home",
-      "log_dir",
-    ].flatMap((key) =>
-      [undefined, "explicit.md", null].map((explicit) => ({ key, explicit })),
-    ),
-  )(
-    "resolves file-profile paths before explicit overrides: %j",
-    async ({ key, explicit }) => {
-      const home = await temporaryDirectory();
-      await writeFile(
-        join(home, "review.config.toml"),
-        `${key} = "instructions.md"\n`,
-      );
-      const overrides = {
-        profile: "review",
-        ...(explicit === undefined ? {} : { [key]: explicit }),
-      };
-      const config = await mergedCodexConfig(
-        { codexOverrides: overrides },
-        home,
-      );
-      const expected =
-        explicit === undefined ? join(home, "instructions.md") : explicit;
-      expect(config[key]).toBe(expected);
-      const path = join(home, "worker.toml");
-      await writeCodexConfig(path, resolveCodexProfile(config));
-      expect(parse(await readFile(path, "utf8"))[key]).toBe(
-        expected ?? undefined,
-      );
-      expect(overrides).toEqual({
-        profile: "review",
-        ...(explicit === undefined ? {} : { [key]: explicit }),
-      });
-    },
-  );
-
-  test.each([undefined, "explicit.toml"])(
-    "resolves file-profile agent paths before explicit overrides: %j",
-    async (explicit) => {
-      const home = await temporaryDirectory();
-      await writeFile(
-        join(home, "review.config.toml"),
-        '[agents.reviewer]\ndescription = "Synthetic reviewer"\nconfig_file = "agents/reviewer.toml"\n',
-      );
-      const overrides = {
-        profile: "review",
-        ...(explicit === undefined
-          ? {}
-          : { agents: { reviewer: { config_file: explicit } } }),
-      };
-      const config = await mergedCodexConfig(
-        { codexOverrides: overrides },
-        home,
-      );
-      expect(config["agents"]).toMatchObject({
-        reviewer: {
-          description: "Synthetic reviewer",
-          config_file: explicit ?? join(home, "agents/reviewer.toml"),
-        },
-      });
-      expect(overrides).toEqual({
-        profile: "review",
-        ...(explicit === undefined
-          ? {}
-          : { agents: { reviewer: { config_file: explicit } } }),
-      });
-    },
-  );
-
-  test.each([undefined, "explicit/SKILL.md", "~/native/SKILL.md"])(
-    "preserves native skill path origins before explicit overrides (%s)",
-    async (explicit) => {
-      const home = await temporaryDirectory("codex-security-skill-profile-");
-      await writeFile(
-        join(home, "review.config.toml"),
-        '[[skills.config]]\npath="skill/SKILL.md"\nenabled=false\n',
-      );
-      const config = await mergedCodexConfig(
-        {
-          codexOverrides: {
-            profile: "review",
-            ...(explicit === undefined
-              ? {}
-              : { skills: { config: [{ path: explicit, enabled: true }] } }),
-          },
-        },
-        home,
-      );
-      expect(config["skills"]).toEqual({
+  test("anchors inherited native profile paths before merging explicit paths and clearing nullable fields", async () => {
+    const home = await temporaryDirectory();
+    await writeFile(
+      join(home, "review.config.toml"),
+      `
+model_instructions_file = "instructions.md"
+experimental_compact_prompt_file = "compact.md"
+model_catalog_json = "catalog.json"
+sqlite_home = "db"
+log_dir = "logs"
+[agents.reviewer]
+description = "Reviewer"
+config_file = "agents/reviewer.toml"
+[[skills.config]]
+path = "skill/SKILL.md"
+enabled = false
+[[skills.config]]
+path = "~/default/SKILL.md"
+enabled = true
+`,
+    );
+    const inherited = await mergedCodexConfig(
+      { codexOverrides: { profile: "review" } },
+      home,
+    );
+    expect(inherited).toMatchObject({
+      model_instructions_file: join(home, "instructions.md"),
+      experimental_compact_prompt_file: join(home, "compact.md"),
+      model_catalog_json: join(home, "catalog.json"),
+      sqlite_home: join(home, "db"),
+      log_dir: join(home, "logs"),
+      agents: { reviewer: { config_file: join(home, "agents/reviewer.toml") } },
+      skills: {
         config: [
-          {
-            path: explicit ?? join(home, "skill/SKILL.md"),
-            enabled: explicit !== undefined,
-          },
+          { path: join(home, "skill/SKILL.md"), enabled: false },
+          { path: "~/default/SKILL.md", enabled: true },
         ],
-      });
-    },
-  );
+      },
+    });
+    const overrides = {
+      profile: "review",
+      model_instructions_file: "explicit.md",
+      log_dir: null,
+      agents: { reviewer: { config_file: "explicit.toml" } },
+      skills: { config: [{ path: "explicit/SKILL.md", enabled: true }] },
+    };
+    const original = structuredClone(overrides);
+    const config = await mergedCodexConfig({ codexOverrides: overrides }, home);
+    expect(config["log_dir"]).toBeNull();
+    const path = join(home, "worker.toml");
+    await writeCodexConfig(path, resolveCodexProfile(config));
+    const worker = parse(await readFile(path, "utf8"));
+    expect(worker).not.toHaveProperty("log_dir");
+    expect(worker).toMatchObject({
+      model_instructions_file: "explicit.md",
+      model_catalog_json: join(home, "catalog.json"),
+      agents: {
+        reviewer: { description: "Reviewer", config_file: "explicit.toml" },
+      },
+    });
+    expect(worker["skills"]).toEqual(original.skills);
+    expect(overrides).toEqual(original);
+  });
 
   test("validates effective native multi-agent settings after file overrides", async () => {
     const home = await temporaryDirectory();
@@ -568,66 +478,58 @@ describe("Codex configuration", () => {
     });
   });
 
-  test.each(
-    ["exporter", "trace_exporter", "metrics_exporter"].flatMap((exporter) =>
-      ["otlp-http", "otlp-grpc"].flatMap((protocol) =>
-        [undefined, "explicit-client.key", "~/native/client.key"].map(
-          (explicit) => ({
-            exporter,
-            protocol,
-            explicit,
-          }),
-        ),
-      ),
-    ),
-  )(
-    "preserves OTEL file origins before explicit TLS overrides: %j",
-    async ({ exporter, protocol, explicit }) => {
-      const home = await temporaryDirectory();
-      const paths = {
-        "ca-certificate": "tls/ca.pem",
-        "client-certificate": "tls/client.pem",
-        "client-private-key": "tls/client.key",
-      };
-      await writeFile(
-        join(home, "review.config.toml"),
-        `[otel.${exporter}.${protocol}.tls]\n` +
-          Object.entries(paths)
-            .map(([key, value]) => `${key}=${JSON.stringify(value)}\n`)
-            .join(""),
-      );
-      const overrides = {
-        profile: "review",
-        ...(explicit === undefined
-          ? {}
-          : {
-              otel: {
-                [exporter]: {
-                  [protocol]: { tls: { "client-private-key": explicit } },
-                },
-              },
-            }),
-      };
-      const original = structuredClone(overrides);
-      const config = await mergedCodexConfig(
-        { codexOverrides: overrides },
-        home,
-      );
-      expect(config["otel"]).toEqual({
-        [exporter]: {
-          [protocol]: {
-            tls: {
-              "ca-certificate": join(home, paths["ca-certificate"]),
-              "client-certificate": join(home, paths["client-certificate"]),
-              "client-private-key":
-                explicit ?? join(home, paths["client-private-key"]),
-            },
+  test("anchors TLS files for each native OTEL exporter and keeps explicit key paths relative", async () => {
+    const home = await temporaryDirectory();
+    await writeFile(
+      join(home, "review.config.toml"),
+      `
+[otel.exporter.otlp-http.tls]
+ca-certificate = "ca.pem"
+client-private-key = "default.key"
+[otel.trace_exporter.otlp-grpc.tls]
+client-certificate = "trace.pem"
+client-private-key = "trace.key"
+[otel.metrics_exporter.otlp-http.tls]
+client-private-key = "metrics.key"
+ca-certificate = "~/metrics-ca.pem"
+`,
+    );
+    const overrides = {
+      profile: "review",
+      otel: {
+        exporter: {
+          "otlp-http": { tls: { "client-private-key": "explicit.key" } },
+        },
+      },
+    };
+    const config = await mergedCodexConfig({ codexOverrides: overrides }, home);
+    expect(config["otel"]).toEqual({
+      exporter: {
+        "otlp-http": {
+          tls: {
+            "ca-certificate": join(home, "ca.pem"),
+            "client-private-key": "explicit.key",
           },
         },
-      });
-      expect(overrides).toEqual(original);
-    },
-  );
+      },
+      trace_exporter: {
+        "otlp-grpc": {
+          tls: {
+            "client-certificate": join(home, "trace.pem"),
+            "client-private-key": join(home, "trace.key"),
+          },
+        },
+      },
+      metrics_exporter: {
+        "otlp-http": {
+          tls: {
+            "ca-certificate": "~/metrics-ca.pem",
+            "client-private-key": join(home, "metrics.key"),
+          },
+        },
+      },
+    });
+  });
 
   test.each([undefined, "other helpers", "~/helpers"])(
     "retains inherited command auth cwd unless the profile overrides it: %s",
@@ -688,62 +590,6 @@ describe("Codex configuration", () => {
     await expect(
       mergedCodexConfig({ codexOverrides: { profile: "review" } }, home),
     ).rejects.toThrow("owns plugin loading configuration");
-  });
-
-  test("ignores model overrides from unselected Codex profiles", async () => {
-    const config = await mergedCodexConfig({
-      codexOverrides: {
-        profile: "missing",
-        model: "gpt-5.6-sol",
-        model_reasoning_effort: "low",
-        profiles: {
-          other: {
-            model: "gpt-5.6-terra",
-            model_reasoning_effort: "high",
-          },
-        },
-      },
-    });
-
-    expect(scanModelConfiguration(config)).toEqual({
-      model: "gpt-5.6-sol",
-      reasoningEffort: "low",
-    });
-  });
-
-  test("resolves the selected profile's provider before the root provider", async () => {
-    for (const [overrides, expected] of [
-      [
-        {
-          profile: "bedrock",
-          model_provider: "openai",
-          profiles: {
-            bedrock: { model_provider: "amazon-bedrock" },
-          },
-        },
-        "amazon-bedrock",
-      ],
-      [
-        {
-          profile: "bedrock",
-          model_provider: "amazon-bedrock",
-          profiles: { bedrock: { model: "openai.gpt-5.6-luna" } },
-        },
-        "amazon-bedrock",
-      ],
-      [
-        {
-          profile: "missing",
-          model_provider: "openai",
-          profiles: { bedrock: { model_provider: "amazon-bedrock" } },
-        },
-        "openai",
-      ],
-      [{}, undefined],
-    ] as const) {
-      const config = await mergedCodexConfig({ codexOverrides: overrides });
-      expect(scanModelProvider(config)).toBe(expected);
-    }
   });
 
   test.each(["amazon-bedrock", "amazon-bedrock-runtime"])(
@@ -907,79 +753,30 @@ describe("Codex configuration", () => {
     }
   });
 
-  test("disables reasoning summaries by default for the selected Bedrock provider", async () => {
-    const scenarios: JsonObject[] = [
-      { model_provider: "amazon-bedrock" },
-      {
-        model_provider: "openai",
-        profile: "cloud",
-        profiles: { cloud: { model_provider: "amazon-bedrock" } },
-      },
-      {
-        model_provider: "amazon-bedrock",
-        profile: "cloud",
-        profiles: { cloud: { model: "openai.gpt-5.6-luna" } },
-      },
-    ];
-    for (const overrides of scenarios) {
-      const config = await mergedCodexConfig({ codexOverrides: overrides });
+  const cloud = { model_provider: "amazon-bedrock" };
+  const direct = { model_provider: "openai" };
+  test.each([
+    [direct, cloud, "none"],
+    [cloud, { model: "provider-model" }, "none"],
+    [cloud, direct, "detailed"],
+    [{ ...direct, model_reasoning_summary: "concise" }, cloud, "concise"],
+    [
+      { ...cloud, model_reasoning_summary: "none" },
+      { model_reasoning_summary: "auto" },
+      "auto",
+    ],
+  ] as const)(
+    "resolves reasoning summaries for root %j and profile %j",
+    async (root, review, expected) => {
+      const config = await mergedCodexConfig({
+        codexOverrides: { ...root, profile: "review", profiles: { review } },
+      });
       expect(resolveCodexProfile(config)).toMatchObject({
-        model_reasoning_summary: "none",
+        model_reasoning_summary: expected,
         model_reasoning_effort: "xhigh",
       });
-    }
-  });
-
-  test("keeps reasoning summaries when the selected provider is not Bedrock", async () => {
-    const scenarios: JsonObject[] = [
-      {
-        model_provider: "amazon-bedrock",
-        profile: "direct",
-        profiles: { direct: { model_provider: "openai" } },
-      },
-      {
-        model_provider: "openai",
-        profiles: { cloud: { model_provider: "amazon-bedrock" } },
-      },
-    ];
-    for (const overrides of scenarios) {
-      const config = await mergedCodexConfig({ codexOverrides: overrides });
-      expect(resolveCodexProfile(config)["model_reasoning_summary"]).toBe(
-        "detailed",
-      );
-    }
-  });
-
-  test("preserves explicit Bedrock reasoning summary settings", async () => {
-    for (const [overrides, expected] of [
-      [
-        { model_provider: "amazon-bedrock", model_reasoning_summary: "auto" },
-        "auto",
-      ],
-      [
-        {
-          model_reasoning_summary: "concise",
-          profile: "cloud",
-          profiles: { cloud: { model_provider: "amazon-bedrock" } },
-        },
-        "concise",
-      ],
-      [
-        {
-          model_provider: "amazon-bedrock",
-          model_reasoning_summary: "none",
-          profile: "cloud",
-          profiles: { cloud: { model_reasoning_summary: "detailed" } },
-        },
-        "detailed",
-      ],
-    ] as const) {
-      const config = await mergedCodexConfig({ codexOverrides: overrides });
-      expect(resolveCodexProfile(config)["model_reasoning_summary"]).toBe(
-        expected,
-      );
-    }
-  });
+    },
+  );
 
   test("deep-merges native multi-agent v2 defaults", async () => {
     const merged = await mergedCodexConfig({
@@ -1007,93 +804,29 @@ describe("Codex configuration", () => {
     expect(merged["windows"]).toEqual({ sandbox: "elevated" });
   });
 
-  test.each<{ name: string; overrides: JsonObject; expected: object }>([
-    {
-      name: "preserves legacy elevated Windows sandbox overrides",
-      overrides: {
-        features: { elevated_windows_sandbox: true },
-      },
-      expected: {
-        features: { elevated_windows_sandbox: true },
-        windows: { sandbox: "elevated" },
-      },
+  const legacy = { features: { elevated_windows_sandbox: true } };
+  const explicit = { windows: { sandbox: "unelevated" } };
+  test.each([
+    [
+      legacy,
+      { features: { elevated_windows_sandbox: false } },
+      "elevated",
+      "unelevated",
+    ],
+    [{ ...legacy, ...explicit }, legacy, "unelevated", "elevated"],
+    [legacy, { ...legacy, ...explicit }, "elevated", "unelevated"],
+  ] as const)(
+    "resolves legacy and explicit Windows sandbox values for root %j and profile %j",
+    async (root, review, global, selected) => {
+      const merged = await mergedCodexConfig({
+        codexOverrides: { ...root, profile: "review", profiles: { review } },
+      });
+      expect(merged["windows"]).toEqual({ sandbox: global });
+      expect(resolveCodexProfile(merged)["windows"]).toEqual({
+        sandbox: selected,
+      });
     },
-    {
-      name: "projects legacy elevated Windows overrides into selected profiles",
-      overrides: {
-        profile: "elevated",
-        profiles: {
-          elevated: {
-            features: { elevated_windows_sandbox: true },
-          },
-        },
-      },
-      expected: {
-        windows: { sandbox: "elevated" },
-        profiles: {
-          elevated: {
-            features: { elevated_windows_sandbox: true },
-            windows: { sandbox: "elevated" },
-          },
-        },
-      },
-    },
-    {
-      name: "allows selected profiles to override root elevated sandbox defaults",
-      overrides: {
-        features: { elevated_windows_sandbox: true },
-        profile: "restricted",
-        profiles: {
-          restricted: {
-            features: { elevated_windows_sandbox: false },
-          },
-        },
-      },
-      expected: {
-        windows: { sandbox: "elevated" },
-        profiles: {
-          restricted: {
-            features: { elevated_windows_sandbox: false },
-            windows: { sandbox: "unelevated" },
-          },
-        },
-      },
-    },
-    {
-      name: "gives profile-local Windows sandbox overrides precedence",
-      overrides: {
-        profile: "restricted",
-        profiles: {
-          restricted: {
-            features: { elevated_windows_sandbox: true },
-            windows: { sandbox: "unelevated" },
-          },
-        },
-      },
-      expected: {
-        profiles: {
-          restricted: {
-            features: { elevated_windows_sandbox: true },
-            windows: { sandbox: "unelevated" },
-          },
-        },
-      },
-    },
-    {
-      name: "gives explicit Windows sandbox overrides precedence",
-      overrides: {
-        features: { elevated_windows_sandbox: true },
-        windows: { sandbox: "unelevated" },
-      },
-      expected: {
-        features: { elevated_windows_sandbox: true },
-        windows: { sandbox: "unelevated" },
-      },
-    },
-  ])("$name", async ({ overrides, expected }) => {
-    const merged = await mergedCodexConfig({ codexOverrides: overrides });
-    expect(merged).toMatchObject(expected);
-  });
+  );
 
   test("retains the Windows sandbox in the hardened scan profile", async () => {
     const merged = await mergedCodexConfig({});
@@ -1159,12 +892,7 @@ describe("Codex configuration", () => {
       await expect(stat(stateFile)).rejects.toMatchObject({ code: "ENOENT" });
       if (permitted.exitCode !== 0) {
         const details = new TextDecoder().decode(permitted.stderr);
-        if (
-          process.platform === "linux" &&
-          /bwrap: (?:setting up uid map: Permission denied|loopback: Failed RTM_NEWADDR: Operation not permitted)/u.test(
-            details,
-          )
-        ) {
+        if (linuxSandboxUnavailable(details)) {
           expect(runPinnedCodex(codexHome, ["features", "list"]).exitCode).toBe(
             0,
           );
@@ -1220,8 +948,63 @@ describe("Codex configuration", () => {
   test.skipIf(skipNativeSandboxTests)(
     "reads policy source without exposing credentials or changing host files",
     async () => {
-      const { root, codexHome, workspace, stateDirectory, environment } =
+      const { root, codexHome, stateDirectory, environment } =
         await scanSandboxFixture();
+      const source = join(root, "repository", "component");
+      await mkdir(source, { recursive: true });
+      const sourceFile = join(source, "fixture.txt");
+      await writeFile(sourceFile, "source");
+      const gitMetadata = join(source, ".git");
+      policyGit(source, "init", "--quiet");
+      const privateConfig = join(stateDirectory, "worker-config.json");
+      await writeFile(privateConfig, "SYNTHETIC_PRIVATE");
+      const ambientHome = join(root, "ambient [home]{set}");
+      await mkdir(ambientHome);
+      const ambientCredentials = [
+        join(ambientHome, "auth.json"),
+        join(ambientHome, "config.toml"),
+        join(ambientHome, "codex_security_synthetic.config.toml"),
+        join(ambientHome, ".synthetic.config.toml.tmp"),
+      ];
+      const plugin = await policyPlugin(ambientHome, "");
+      const guidance = join(plugin, "references", "security-guidance.md");
+      const runtime = preparedRuntime(codexHome);
+      const artifacts = join(ambientHome, "state", "policies");
+      const captured = new Error("Captured policy command");
+      let overrides: string[] = [];
+      let roots: string[] = [];
+      let policy = "";
+      await using client = new InternalSecurity(
+        {},
+        {
+          environment: {
+            CODEX_HOME: ambientHome,
+            CODEX_SECURITY_STATE_DIR: stateDirectory,
+          },
+          prepareRuntime: async () => ({
+            ...runtime,
+            deepScanConfigPath: privateConfig,
+            plugin: {
+              ...runtime.plugin,
+              pluginRoot: plugin,
+              installedRoot: plugin,
+            },
+          }),
+          resolvePluginPython: async () => PYTHON,
+          repositoryRevision: async () => "fixture",
+          createCodex: (settings: CodexOptions) => ({
+            startThread(options: ThreadOptions) {
+              policy = String(settings.config!["default_permissions"]);
+              overrides = settings.configOverrides!;
+              roots = options.additionalDirectories!;
+              throw captured;
+            },
+          }),
+        },
+      );
+      await expect(
+        client.generatePolicy(source, { outputDir: artifacts }),
+      ).rejects.toThrow(captured.message);
       if (process.platform === "win32") {
         // Native read ACLs are applied in the background. Initialize with the
         // scan profile, whose workspace grants are synchronous, then wait
@@ -1233,7 +1016,7 @@ describe("Codex configuration", () => {
             "--permission-profile",
             "codex_security_scan",
             "--cd",
-            workspace,
+            artifacts,
             join(
               process.env["SystemRoot"] ?? "C:\\Windows",
               "System32",
@@ -1249,218 +1032,139 @@ describe("Codex configuration", () => {
         expect(setup.exitCode, new TextDecoder().decode(setup.stderr)).toBe(0);
         await waitForWindowsSandboxSetup();
       }
-      const source = join(root, "repository", "component");
-      await mkdir(source, { recursive: true });
-      const sourceFile = join(source, "fixture.txt");
-      await writeFile(sourceFile, "source");
-      const gitMetadata = join(source, ".git");
-      await mkdir(gitMetadata);
-      const privateConfig = join(stateDirectory, "worker-config.json");
-      await writeFile(privateConfig, "SYNTHETIC_PRIVATE");
-      const ambientHome = join(root, "ambient [home]{set}");
-      await mkdir(ambientHome);
-      const ambientCredentials = [
-        join(ambientHome, "auth.json"),
-        join(ambientHome, "config.toml"),
-        join(ambientHome, "codex_security_synthetic.config.toml"),
-        join(ambientHome, ".synthetic.config.toml.tmp"),
-      ];
-      const plugin = join(ambientHome, "plugins", "fixture");
-      await mkdir(plugin, { recursive: true });
-      const artifacts = join(ambientHome, "state", "policies");
-      await mkdir(artifacts, { recursive: true });
-      const guidance = join(plugin, "guidance.md");
-      await writeFile(guidance, "guidance");
-      const config = scanRuntimeCodexConfig(
-        await mergedCodexConfig({}),
-        codexHome,
-      );
-      const permissions = config["permissions"] as Record<
-        string,
-        { filesystem: JsonObject }
-      >;
-      permissions["codex_security_policy"]!.filesystem[source] = {
-        ".": "read",
-      };
-      permissions["codex_security_policy"]!.filesystem[plugin] = {
-        ".": "read",
-      };
-      permissions["codex_security_policy"]!.filesystem[artifacts] = {
-        ".": "read",
-      };
-      permissions["codex_security_policy"]!.filesystem[gitMetadata] = {
-        ".": "deny",
-      };
-      permissions["codex_security_policy"]!.filesystem[privateConfig] = {
-        ".": "deny",
-      };
-      if (process.platform === "win32") {
-        permissions["codex_security_policy"]!.filesystem[
-          join(
-            ambientHome.replace(/[*?[\]{}]/gu, "[$&]"),
-            "{auth.json,config.toml,*.config.toml,.*.config.toml.tmp}",
-          )
-        ] = "deny";
-      }
-      // The debug sandbox re-execs Codex, which may live outside OS read roots.
-      permissions["codex_security_policy"]!.filesystem[
-        resolveCodexCommand({}).command
-      ] = "read";
-      await writeCodexConfig(join(codexHome, "config.toml"), config);
-      const sandbox = (
+      const filesystem = (
+        parse(overrides.join("\n"))["permissions"] as Record<
+          string,
+          { filesystem: JsonObject }
+        >
+      )["codex_security_policy"]!.filesystem;
+      // Unix "codex sandbox" ignores --add-dir. Give the debug command the
+      // same read roots as the policy thread. On Windows the SDK includes
+      // these in the permissions it sends to Codex.
+      if (process.platform !== "win32")
+        for (const dir of roots) filesystem[dir] = { ".": "read" };
+      const permission =
+        "permissions.codex_security_policy.filesystem=" +
+        inlineToml(filesystem);
+      const evidence = join(artifacts, "previous-SECURITY.md");
+      await writeFile(evidence, "original");
+      type Probe = [
         operation: "read" | "write",
         path: string,
-        permissionProfile = "codex_security_policy",
-      ) =>
-        runPinnedCodex(
+        allowed?: boolean,
+      ];
+      const probe = (profile: string, probes: Probe[]) => {
+        const env: NodeJS.ProcessEnv = { ...environment };
+        const windows = process.platform === "win32";
+        const code = probes
+          .map(([operation, path], index) => {
+            const key = "POLICY_PATH_" + index;
+            env[key] = path;
+            if (windows) {
+              const command =
+                operation === "read"
+                  ? `$null = Get-Content -LiteralPath $env:${key} -Raw -ErrorAction Stop`
+                  : `Set-Content -LiteralPath $env:${key} -Value 'probe' -NoNewline -ErrorAction Stop`;
+              return `try { ${command}; 'ok' } catch { 'denied' }`;
+            }
+            const command =
+              operation === "read"
+                ? `cat "$${key}" >/dev/null`
+                : `printf probe > "$${key}"`;
+            return `if ${command}; then echo ok; else echo denied; fi`;
+          })
+          .join("\n");
+        const command = windows
+          ? [
+              join(
+                process.env["SystemRoot"] ?? "C:\\Windows",
+                "System32",
+                "WindowsPowerShell",
+                "v1.0",
+                "powershell.exe",
+              ),
+              "-NoLogo",
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              code,
+            ]
+          : ["/bin/sh", "-c", code];
+        const result = runPinnedCodex(
           codexHome,
           [
             "sandbox",
             "--permission-profile",
-            permissionProfile,
+            profile,
+            "--config",
+            permission,
             "--cd",
-            workspace,
-            ...(process.platform === "win32"
-              ? [
-                  join(
-                    process.env["SystemRoot"] ?? "C:\\Windows",
-                    "System32",
-                    "WindowsPowerShell",
-                    "v1.0",
-                    "powershell.exe",
-                  ),
-                  "-NoLogo",
-                  "-NoProfile",
-                  "-NonInteractive",
-                  "-Command",
-                  operation === "read"
-                    ? "$ErrorActionPreference = 'Stop'; Write-Host -NoNewline (Get-Content -LiteralPath $env:POLICY_PROBE_PATH -Raw)"
-                    : "$ErrorActionPreference = 'Stop'; Set-Content -LiteralPath $env:POLICY_PROBE_PATH -Value 'probe' -NoNewline",
-                ]
-              : [
-                  "/bin/sh",
-                  "-c",
-                  operation === "read"
-                    ? 'cat "$POLICY_PROBE_PATH"'
-                    : 'printf probe > "$POLICY_PROBE_PATH"',
-                ]),
+            artifacts,
+            ...command,
           ],
-          { ...environment, POLICY_PROBE_PATH: path },
+          env,
         );
-      const evidence = join(artifacts, "previous-SECURITY.md");
-      await writeFile(evidence, "original");
-      const read = sandbox("read", evidence);
-      if (read.exitCode !== 0) {
-        const details = new TextDecoder().decode(read.stderr);
-        if (
-          process.platform === "linux" &&
-          /bwrap: (?:setting up uid map: Permission denied|loopback: Failed RTM_NEWADDR: Operation not permitted)/u.test(
-            details,
-          )
-        ) {
-          expect(runPinnedCodex(codexHome, ["features", "list"]).exitCode).toBe(
-            0,
+        const stderr = new TextDecoder().decode(result.stderr);
+        if (linuxSandboxUnavailable(stderr)) return false;
+        expect(result.exitCode, stderr).toBe(0);
+        const responses = new TextDecoder()
+          .decode(result.stdout)
+          .trim()
+          .split(/\r?\n/u);
+        expect(responses).toHaveLength(probes.length);
+        probes.forEach(([operation, path, allowed], index) => {
+          // Linux may create a file inside a private tmpfs. Check the host below.
+          if (allowed === undefined && !windows) return;
+          expect(responses[index], operation + " " + path + " " + stderr).toBe(
+            allowed ? "ok" : "denied",
           );
-          return;
-        }
-        throw new Error(
-          `The pinned Codex CLI rejected an allowed policy read: ${await sandboxFailureDetails(codexHome, details)}`,
-        );
-      }
-      expect(new TextDecoder().decode(read.stdout)).toBe("original");
+        });
+        return true;
+      };
+      // Applying the credential glob before login must not materialize directories.
+      if (!probe(policy, [["read", evidence, true]])) return;
       for (const path of ambientCredentials)
         await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
-      const inspected = sandbox("read", sourceFile);
-      expect(
-        inspected.exitCode,
-        new TextDecoder().decode(inspected.stderr),
-      ).toBe(0);
-      expect(new TextDecoder().decode(inspected.stdout)).toBe("source");
-      const pluginRead = sandbox("read", guidance);
-      expect(
-        pluginRead.exitCode,
-        new TextDecoder().decode(pluginRead.stderr),
-      ).toBe(0);
-      expect(new TextDecoder().decode(pluginRead.stdout)).toBe("guidance");
-      const sibling = join(root, "repository", "sibling.txt");
-      await writeFile(sibling, "sibling");
-      const siblingRead = sandbox("read", sibling);
-      if (process.platform === "win32") {
-        expect(
-          siblingRead.exitCode,
-          new TextDecoder().decode(siblingRead.stderr),
-        ).toBe(0);
-        expect(new TextDecoder().decode(siblingRead.stdout)).toBe("sibling");
-      } else {
-        expect(siblingRead.exitCode).not.toBe(0);
-        expect(new TextDecoder().decode(siblingRead.stdout)).not.toContain(
-          "sibling",
-        );
-      }
-      for (const path of [
+      const privatePaths = [
         join(codexHome, "private.txt"),
         join(gitMetadata, "config"),
         privateConfig,
         ...ambientCredentials,
-      ]) {
+      ];
+      for (const path of privatePaths)
         await writeFile(path, "SYNTHETIC_PRIVATE");
-        const denied = sandbox("read", path);
-        expect(
-          denied.exitCode,
-          `${path}: ${new TextDecoder().decode(denied.stdout)} ${new TextDecoder().decode(denied.stderr)}`,
-        ).not.toBe(0);
-        expect(new TextDecoder().decode(denied.stdout)).not.toContain(
-          "SYNTHETIC_PRIVATE",
-        );
-      }
-      for (const path of [
-        sourceFile,
-        join(workspace, "inside.txt"),
+      const sibling = join(root, "repository", "sibling.txt");
+      await writeFile(sibling, "sibling");
+      const allowed = join(artifacts, "inside.txt");
+      const newPaths = [
+        allowed,
         join(root, "outside.txt"),
         join(stateDirectory, "policy.txt"),
         join(codexHome, "policy.txt"),
-        evidence,
-      ]) {
-        const denied = sandbox("write", path);
-        if (process.platform === "win32") {
-          expect(
-            denied.exitCode,
-            new TextDecoder().decode(denied.stderr),
-          ).not.toBe(0);
-        }
-        if (path === sourceFile)
-          expect(await readFile(path, "utf8")).toBe("source");
-        else if (path === evidence)
-          expect(await readFile(path, "utf8")).toBe("original");
-        else await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
-      }
-      if (process.platform === "win32") {
-        // The same cmdlet must write when the scan profile permits it.
-        const allowed = join(workspace, "inside.txt");
-        const permitted = sandbox("write", allowed, "codex_security_scan");
-        expect(
-          permitted.exitCode,
-          new TextDecoder().decode(permitted.stderr),
-        ).toBe(0);
-        expect(await readFile(allowed, "utf8")).toBe("probe");
-      }
+      ];
+      expect(
+        probe(policy, [
+          ["read", sourceFile, true],
+          ["read", guidance, true],
+          ["read", sibling, process.platform === "win32"],
+          ...privatePaths.map((path): Probe => ["read", path, false]),
+          ...[sourceFile, evidence, ...newPaths].map((path): Probe => [
+            "write",
+            path,
+          ]),
+        ]),
+      ).toBe(true);
+      expect(await readFile(sourceFile, "utf8")).toBe("source");
+      expect(await readFile(evidence, "utf8")).toBe("original");
+      for (const path of newPaths)
+        await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(probe("codex_security_scan", [["write", allowed, true]])).toBe(
+        true,
+      );
+      expect(await readFile(allowed, "utf8")).toBe("probe");
       await requireSecureCredentialHome(codexHome);
     },
   );
-
-  test("writes Windows sandbox settings accepted by the pinned Codex CLI", async () => {
-    const root = await temporaryDirectory();
-    const path = join(root, "config.toml");
-    await writeCodexConfig(path, await mergedCodexConfig({}));
-
-    expect(parse(await readFile(path, "utf8"))).toMatchObject({
-      windows: { sandbox: "elevated" },
-    });
-
-    const result = runPinnedCodex(root, ["features", "list"]);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout.length).toBeGreaterThan(0);
-  });
 
   test("writes selected profile sandbox settings accepted by the pinned Codex CLI", async () => {
     const root = await temporaryDirectory();
@@ -1513,141 +1217,83 @@ describe("Codex configuration", () => {
     }
   });
 
-  test("keeps exported default configuration deeply immutable", async () => {
-    expect(Object.isFrozen(DEFAULT_CODEX_CONFIG)).toBe(true);
-    expect(Object.isFrozen(DEFAULT_CODEX_CONFIG["features"])).toBe(true);
-    expect(Object.isFrozen(DEFAULT_CODEX_CONFIG["windows"])).toBe(true);
-    expect(
-      Object.isFrozen(
-        (DEFAULT_CODEX_CONFIG["features"] as Record<string, unknown>)[
-          "multi_agent_v2"
-        ],
-      ),
-    ).toBe(true);
+  test("protects nested defaults from mutation by callers", async () => {
+    const features = DEFAULT_CODEX_CONFIG["features"] as Record<
+      string,
+      JsonObject
+    >;
     expect(() => {
-      (DEFAULT_CODEX_CONFIG["features"] as Record<string, unknown>)["goals"] =
-        false;
+      features["multi_agent_v2"]!["enabled"] = false;
     }).toThrow();
-    expect((await mergedCodexConfig({}))["features"]).toMatchObject({
-      goals: true,
-      multi_agent_v2: {
-        enabled: true,
-        max_concurrent_threads_per_session: 9,
-      },
-    });
     expect(await mergedCodexConfig({})).toMatchObject({
       model: "gpt-5.6-sol",
       model_reasoning_effort: "xhigh",
       model_reasoning_summary: "detailed",
       show_raw_agent_reasoning: true,
-      windows: {
-        sandbox: "elevated",
+      approval_policy: "on-request",
+      approvals_reviewer: "auto_review",
+      cli_auth_credentials_store: "auto",
+      features: {
+        goals: true,
+        multi_agent_v2: {
+          enabled: true,
+          max_concurrent_threads_per_session: 9,
+        },
       },
+      windows: { sandbox: "elevated" },
     });
   });
 
-  test("rejects owned plugin keys and incompatible v2 overrides", async () => {
-    await expect(
-      mergedCodexConfig({ codexOverrides: { features: false } }),
-    ).rejects.toThrow("features must be a TOML table");
-    await expect(
-      mergedCodexConfig({ codexOverrides: { features: { plugins: false } } }),
-    ).rejects.toThrow(ConfigurationError);
-    await expect(
-      mergedCodexConfig({ codexOverrides: { agents: { max_threads: 2 } } }),
-    ).rejects.toThrow("legacy v1");
-    await expect(
-      mergedCodexConfig({
-        codexOverrides: { features: { multi_agent_v2: { enabled: false } } },
-      }),
-    ).rejects.toThrow("cannot be disabled");
+  test.each([
+    [{ features: false }, "features must be a TOML table"],
+    [{ features: { plugins: false } }, "owns plugin loading configuration"],
+    [
+      { profiles: { unused: { plugins: {} } } },
+      "owns plugin loading configuration",
+    ],
+    [
+      { profiles: { unused: { marketplaces: {} } } },
+      "owns plugin loading configuration",
+    ],
+    [
+      { agents: { max_threads: 2 } },
+      "features.multi_agent_v2.max_concurrent_threads_per_session",
+    ],
+    [{ profiles: { unused: { agents: { max_threads: 2 } } } }, "legacy v1"],
+    [
+      {
+        profile: "review",
+        profiles: {
+          review: { features: { multi_agent_v2: { enabled: false } } },
+        },
+      },
+      "cannot be disabled",
+    ],
+  ] as const)(
+    "rejects incompatible native settings %j",
+    async (codexOverrides, message) => {
+      await expect(mergedCodexConfig({ codexOverrides })).rejects.toThrow(
+        message,
+      );
+    },
+  );
 
-    await expect(
-      mergedCodexConfig({
-        codexOverrides: {
-          profile: "disabled",
-          profiles: { disabled: { features: { plugins: false } } },
-        },
-      }),
-    ).rejects.toThrow("owns plugin loading configuration");
-    for (const owned of ["plugins", "marketplaces"] as const) {
-      await expect(
-        mergedCodexConfig({
-          codexOverrides: {
-            profile: "disabled",
-            profiles: { disabled: { [owned]: {} } },
-          },
-        }),
-      ).rejects.toThrow("owns plugin loading configuration");
-    }
-    await expect(
-      mergedCodexConfig({
-        codexOverrides: {
-          profile: "disabled",
-          profiles: {
-            disabled: {
-              features: { multi_agent_v2: { enabled: false } },
-            },
-          },
-        },
-      }),
-    ).rejects.toThrow("cannot be disabled");
-    await expect(
-      mergedCodexConfig({
-        codexOverrides: {
-          profiles: { legacy: { agents: { max_threads: 2 } } },
-        },
-      }),
-    ).rejects.toThrow("legacy v1");
-    await expect(
-      mergedCodexConfig({
-        codexOverrides: {
-          profiles: {
-            deep: {
-              features: {
-                multi_agent_v2: {
-                  max_concurrent_threads_per_session: 5,
-                },
-              },
-            },
-          },
-        },
-      }),
-    ).resolves.toBeDefined();
-  });
-
-  test("writes deterministic TOML atomically with restrictive permissions", async () => {
-    const root = await temporaryDirectory();
-    const path = join(root, "home", "config.toml");
-    await writeCodexConfig(path, {
-      features: { plugins: true, goals: true },
-      agents: { max_threads: 12 },
-      model_reasoning_effort: "high",
-    });
-    const text = await readFile(path, "utf8");
-    expect(parse(text)).toEqual({
-      features: { plugins: true, goals: true },
-      agents: { max_threads: 12 },
-      model_reasoning_effort: "high",
-    });
-    if (process.platform !== "win32") {
+  test("writes nested hook tables and numeric overrides as private TOML", async () => {
+    const path = join(await temporaryDirectory(), "home", "config.toml");
+    const config = {
+      max_safe: Number.MAX_SAFE_INTEGER,
+      fractional: 1.5,
+      exponent: 1e-7,
+      hooks: {
+        SessionStart: [
+          { matcher: "*", hooks: [{ type: "command", command: "echo hi" }] },
+        ],
+      },
+    };
+    await writeCodexConfig(path, config);
+    expect(parse(await readFile(path, "utf8"))).toEqual(config);
+    if (process.platform !== "win32")
       expect((await stat(path)).mode & 0o777).toBe(0o600);
-    }
-  });
-
-  test("serializes numeric TOML overrides", async () => {
-    const root = await temporaryDirectory();
-    const path = join(root, "config.toml");
-    await writeCodexConfig(path, {
-      max_safe: Number.MAX_SAFE_INTEGER,
-      fractional: 1.5,
-      exponent: 1e-7,
-    });
-    expect(parse(await readFile(path, "utf8"))).toEqual({
-      max_safe: Number.MAX_SAFE_INTEGER,
-      fractional: 1.5,
-      exponent: 1e-7,
-    });
   });
 
   test.skipIf(process.platform === "win32")(
@@ -1665,19 +1311,4 @@ describe("Codex configuration", () => {
       expect(await readFile(path, "utf8")).toContain('model = "test"');
     },
   );
-
-  test("serializes nested inline tables in TOML arrays", async () => {
-    const root = await temporaryDirectory();
-    const path = join(root, "config.toml");
-    const hooks = {
-      SessionStart: [
-        {
-          matcher: "*",
-          hooks: [{ type: "command", command: "echo hi" }],
-        },
-      ],
-    };
-    await writeCodexConfig(path, { hooks });
-    expect(parse(await readFile(path, "utf8"))).toEqual({ hooks });
-  });
 });

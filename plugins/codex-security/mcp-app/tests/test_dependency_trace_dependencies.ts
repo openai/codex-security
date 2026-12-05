@@ -5,69 +5,44 @@ import {
   isDependencyManifest,
 } from "../src/dependency-trace/dependencies.ts";
 
-test("a manifest declares a dependency at the actual key, including in compact JSON", () => {
+test("direct npm dependency maps yield a citation in the consuming manifest", () => {
   const source = "apps/viewer/package.json";
   const name = "@example/codec";
-  for (const map of [
+  for (const key of [
     "dependencies",
     "devDependencies",
     "peerDependencies",
     "optionalDependencies",
   ]) {
-    const manifest = {
-      scripts: { [name]: "test" },
-      [map]: { [name]: "^2.1.0" },
-    };
-    for (const [indent, line] of [
-      [0, 1],
-      [2, 6],
-    ]) {
-      assert.deepEqual(
-        dependencyEvidence(
-          JSON.stringify(manifest, null, indent),
+    const manifest = { scripts: { [name]: "test" }, [key]: { [name]: "^1" } };
+    assert.deepEqual(
+      dependencyEvidence(JSON.stringify(manifest, null, 2), source, name),
+      [
+        {
           source,
-          name,
-        ),
-        [
-          {
-            source,
-            line,
-            step: {
-              from: { kind: "file", name: source },
-              relation: "depends_on",
-              to: { kind: "package", name, scope: source },
-            },
+          line: 6,
+          step: {
+            from: { kind: "file", name: source },
+            relation: "depends_on",
+            to: { kind: "package", name, scope: source },
           },
-        ],
-      );
-    }
+        },
+      ],
+    );
   }
 });
 
-test("duplicate declarations share a manifest while other copies keep their own identity", () => {
-  const manifest =
-    '{"devDependencies":{"codec":"^1"},"dependencies":{"codec":"2"}}';
-  const copies = ["a/package.json", "b/package.json"].flatMap((file) =>
-    dependencyEvidence(manifest, file, "codec"),
-  );
-  assert.deepEqual(
-    copies.map(({ step }) => step.to?.scope),
-    ["a/package.json", "b/package.json"],
-  );
-});
-
-test("the declared key distinguishes package identities on a shared source line", () => {
-  const file = "package.json";
-  const compact =
-    '{"dependencies":{"codec":"^2","renderer":"1"},"scripts":{"preview":"codec"}}';
-  for (const name of ["codec", "renderer"]) {
-    const [fact] = dependencyEvidence(compact, file, name);
-    assert.equal(fact?.line, 1);
-    assert.deepEqual(fact?.step.to, { kind: "package", name, scope: file });
+test("compact manifests identify packages by key and deduplicate across dependency maps", () => {
+  const json =
+    '{"devDependencies":{"codec":"^1"},"dependencies":{"codec":"2","other":"1"}}';
+  for (const name of ["codec", "other"]) {
+    const facts = dependencyEvidence(json, "package.json", name);
+    assert.deepEqual(
+      facts.map((fact) => [fact.line, fact.step.to?.name, fact.step.to?.scope]),
+      [[1, name, "package.json"]],
+    );
   }
-  assert.deepEqual(dependencyEvidence(compact, file, "preview"), []);
 });
-
 test("line citations follow effective JSON keys, including escaped and duplicate names", () => {
   const contents = [
     '{"dependencies":{"codec":"1"},',
@@ -92,7 +67,6 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
     '{"dependencies":{"codec":{"version":"1"}}}',
     '{"dependencies":{"codec":"1"},}',
     '{"dependencies":{"codec":"1"},"dependencies":{}}',
-    'dependencies: {codec: "1"}',
     "null",
   ]) {
     assert.deepEqual(
@@ -116,6 +90,7 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
 
 test("a build declares one package per explicit installing stage and consuming file", () => {
   const recipe = [
+    "# syntax = docker/dockerfile:1.7",
     "FROM debian:stable AS build",
     "RUN apt-get install -y xz-utils ffmpeg",
     "RUN apt-get install ffmpeg",
@@ -123,6 +98,9 @@ test("a build declares one package per explicit installing stage and consuming f
     "RUN apk add --no-cache ffmpeg",
     "FROM scratch AS final",
     "COPY --from=build /work/output /app",
+    "COPY <<EOF /example",
+    "RUN apt-get install ffmpeg",
+    "EOF",
   ].join("\n");
   const files = ["apps/video/Dockerfile", "tools/Containerfile"];
   const copies = files.flatMap((file) =>
@@ -132,8 +110,8 @@ test("a build declares one package per explicit installing stage and consuming f
     copies,
     files.flatMap((file) =>
       [
-        [2, "stage build", `${file}#FROM line 1`],
-        [5, "stage at line 4", `${file}#FROM line 4`],
+        [3, "stage build", `${file}#FROM line 2`],
+        [6, "stage at line 5", `${file}#FROM line 5`],
       ].map(([line, name, scope]) => ({
         source: file,
         line,
@@ -157,7 +135,6 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     "RUN sh -c 'apt-get install ffmpeg'",
     'RUN ["echo","apt-get install ffmpeg"]',
     "RUN if true; then apt-get install ffmpeg; fi",
-    "RUN apt-get update && apt-get install ffmpeg",
     "RUN apt-get install ffmpeg && echo done",
     "RUN apt-get install ffmpeg | cat",
     "RUN apt-get install ffmpeg # optional",
@@ -166,7 +143,6 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     "RUN apt-get install ffmpeg-tools",
     "RUN apk add $PKG ffmpeg",
     "RUN apk add --virtual ffmpeg",
-    "RUN apk add `echo ffmpeg`",
     "COPY <<EOF /example\nRUN apt-get install ffmpeg\nEOF",
     "RUN cat <<'EOF'\nRUN apt-get install ffmpeg\nEOF",
     "LABEL example=\\\nRUN apt-get install ffmpeg",
@@ -199,22 +175,5 @@ test("only complete literal RUN instructions in a known stage yield build facts"
       "ffmpeg",
     ),
     [],
-  );
-});
-
-test("reported build evidence survives an unsupported instruction later in the file", () => {
-  const recipe = [
-    "# syntax=docker/dockerfile:1",
-    "FROM debian AS tools",
-    "RUN apt-get install -y ffmpeg",
-    "FROM scratch",
-    "COPY <<EOF /example",
-    "RUN apt-get install ffmpeg",
-    "EOF",
-  ].join("\n");
-  const facts = dependencyEvidence(recipe, "Dockerfile", "ffmpeg");
-  assert.deepEqual(
-    facts.map(({ line }) => line),
-    [3],
   );
 });

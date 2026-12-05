@@ -1,4 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import * as processes from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import * as files from "node:fs/promises";
 import {
   cp,
@@ -10,576 +13,468 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { text } from "node:stream/consumers";
 import * as timers from "node:timers/promises";
-import * as executable from "../src/codex-sdk-environment.js";
-import { PluginBootstrapError } from "../src/errors.js";
-import { bootstrapPlugin, createMarketplace } from "../src/runtime.js";
+import { resolveBundledCodexExecutable } from "../src/codex-sdk-environment.js";
+import { bootstrapPlugin } from "../src/runtime.js";
 import { nodeCommand } from "./support/shell.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
-
+const testWindows = test.skipIf(process.platform !== "win32");
+const migration = join(".codex-plugin", "migrated-command-skills");
+const sample = "source-command-sample";
+const command = "---\ndescription: local test\n---\nReview a local file.";
 const denied =
   "Error: failed to activate updated plugin cache entry: Access is denied. (os error 5)";
-const backup = denied.replace("activate updated", "back up");
-const rollback =
-  "Error: failed to activate updated plugin cache entry at target: Access is denied. (os error 5); failed to restore previous cache entry";
-const unrelated = "Error: could not enable the plugin";
+const restoreError = "failed to restore previous cache entry";
+const bundled = resolveBundledCodexExecutable();
+type Source = "plain" | "stale" | "uppercase" | "removed";
 
-type Step = {
-  stderr?: string;
-  stdout?: string;
-  exit?: number;
-  stale?: boolean;
-  replaceMarketplace?: boolean;
-  extraSkill?: "marketplace" | "installed";
-  invalidMigrationFile?: boolean;
-};
-
-// Exercise the real subprocess/error boundary. A successful native install can
-// add files of its own when it migrates a plugin's commands.
-const fakeCli = `
-  const fs = require("node:fs");
-  const { join } = require("node:path");
-  const home = process.env.CODEX_HOME;
-  const args = process.argv.slice(1);
-  if (args.join(" ") !== "plugin add --json codex-security@codex-security-sdk")
-    throw new Error("Unexpected fixture command " + JSON.stringify(args));
-  const plan = join(home, "steps.json");
-  const steps = JSON.parse(fs.readFileSync(plan, "utf8"));
-  const step = steps.shift();
-  if (!step) throw new Error("Unexpected extra install");
-  fs.writeFileSync(plan, JSON.stringify(steps));
-  const staged = join(home, "sdk-marketplace", "plugins", "codex-security");
-  const addSkill = (root, name) => {
-    const path = join(root, name);
-    fs.mkdirSync(path, { recursive: true });
-    fs.writeFileSync(join(path, "SKILL.md"), "synthetic skill");
-  };
-  if (step.extraSkill === "marketplace") addSkill(staged, "skills/unselected");
-  if (step.replaceMarketplace)
-    fs.writeFileSync(join(home, "sdk-marketplace", "plugins", "codex-security", "marker.txt"), "different selection");
-  if (step.exit) {
-    process.stderr.write(step.stderr ?? "");
-    process.stdout.write(step.stdout ?? "");
-    process.exit(step.exit);
-  }
-  const installedPath = join(home, "installed");
-  fs.rmSync(installedPath, { recursive: true, force: true });
-  fs.cpSync(staged, installedPath, { recursive: true });
-  if (step.stale) fs.writeFileSync(join(installedPath, "marker.txt"), "previous");
-  if (step.extraSkill === "installed") addSkill(installedPath, "skills/unselected");
-  const migrated = join(installedPath, ".codex-plugin", "migrated-command-skills");
-  fs.rmSync(migrated, { recursive: true, force: true });
-  if (step.invalidMigrationFile) fs.writeFileSync(migrated, "unexpected file");
-  else if (fs.existsSync(join(staged, "commands", "sample.md"))) addSkill(migrated, "source-command-sample");
-  process.stdout.write(JSON.stringify({ installedPath, version: "1.2.3" }));
-`;
-
-function mockBundledExecutable(path: string) {
-  return spyOn(executable, "resolveBundledCodexExecutable").mockReturnValue(
-    path,
-  );
-}
-
-async function fixture(
-  steps: Step[],
-  staleMigration?: "regenerated" | "removed" | "case-preserved",
-) {
+async function fixture(source: Source = "stale") {
   const root = await temporaryDirectory();
-  const selected = join(root, "selected");
   const home = join(root, "home");
-  await mkdir(join(selected, ".codex-plugin"), { recursive: true });
+  const selected = join(root, "plugin");
+  const manifest = join(selected, ".codex-plugin", "plugin.json");
+  await mkdir(dirname(manifest), { recursive: true });
   await writeFile(
-    join(selected, ".codex-plugin", "plugin.json"),
+    manifest,
     JSON.stringify({ name: "codex-security", version: "1.2.3" }),
   );
   await writeFile(join(selected, "marker.txt"), "selected");
-  if (staleMigration !== "removed") {
+  if (source !== "removed") {
     await mkdir(join(selected, "commands"));
-    await writeFile(
-      join(selected, "commands", "sample.md"),
-      "---\ndescription: local test\n---\nSample.",
-    );
+    await writeFile(join(selected, "commands", "sample.md"), command);
   }
-  if (staleMigration) {
-    const retired = join(
-      selected,
-      ".codex-plugin",
-      staleMigration === "case-preserved"
-        ? "MIGRATED-COMMAND-SKILLS"
-        : "migrated-command-skills",
-      "source-command-retired",
-    );
-    await mkdir(retired, { recursive: true });
-    await writeFile(join(retired, "SKILL.md"), "retired");
-  }
-  const marketplace = await createMarketplace(home, selected);
-  await writeFile(
-    join(home, "config.toml"),
-    `[marketplaces.codex-security-sdk]\nsource_type="local"\nsource=${JSON.stringify(marketplace)}\n[plugins."codex-security@codex-security-sdk"]\nenabled=true\n`,
-  );
-  const previous = join(home, "previous");
-  await cp(selected, previous, { recursive: true });
-  await writeFile(join(previous, "marker.txt"), "previous");
-  const record = join(marketplace, "installed-plugin.json");
-  const previousReceipt = JSON.stringify({
-    installedPath: previous,
-    version: "1.2.3",
-  });
-  await writeFile(record, previousReceipt);
-  const plan = join(home, "steps.json");
-  await writeFile(plan, JSON.stringify(steps));
-  const command = nodeCommand().command;
-  return {
-    command,
+  const old = join(
     selected,
-    previous,
-    record,
-    previousReceipt,
-    remaining: async () => JSON.parse(await readFile(plan, "utf8")) as Step[],
-    install: (signal?: AbortSignal) =>
-      bootstrapPlugin(home, selected, {
-        codexCommand: { command, args: ["--eval", fakeCli, "--"] },
-        environment: { SystemRoot: process.env["SystemRoot"] },
-        signal,
-      }),
+    source === "uppercase"
+      ? join(".codex-plugin", "MIGRATED-COMMAND-SKILLS")
+      : migration,
+    "retired",
+    "SKILL.md",
+  );
+  if (source !== "plain") {
+    await mkdir(dirname(old), { recursive: true });
+    await writeFile(old, "retired");
+  }
+  const install = (signal?: AbortSignal, executable = bundled) =>
+    bootstrapPlugin(home, selected, {
+      codexCommand: { command: executable },
+      signal,
+    });
+  const { marketplaceRoot, installedRoot } = await install();
+  const generated = join(installedRoot, migration);
+  return {
+    install,
+    selected,
+    home,
+    old,
+    marketplaceRoot,
+    installedRoot,
+    generated,
+    skill: join(generated, sample, "SKILL.md"),
+    record: join(marketplaceRoot, "installed-plugin.json"),
+    staged: join(marketplaceRoot, "plugins", "codex-security"),
   };
 }
 
-test("only Windows retries a rolled-back bundled plugin activation and records the selected bytes", async () => {
-  const f = await fixture([{ exit: 1, stderr: denied }, {}]);
-  using resolver = mockBundledExecutable(f.command);
-  if (process.platform !== "win32") {
-    await expect(f.install()).rejects.toThrow(denied);
-    expect(resolver).not.toHaveBeenCalled();
-    expect(await f.remaining()).toHaveLength(1);
-    expect(await readFile(f.record, "utf8")).toBe(f.previousReceipt);
-    return;
-  }
-  const installed = await f.install();
-  expect(resolver).toHaveBeenCalled();
-  expect(await f.remaining()).toHaveLength(0);
-  expect(
-    await readFile(join(installed.installedRoot, "marker.txt"), "utf8"),
-  ).toBe("selected");
-  expect(
-    await readFile(
-      join(
-        installed.installedRoot,
-        ".codex-plugin",
-        "migrated-command-skills",
-        "source-command-sample",
-        "SKILL.md",
-      ),
-      "utf8",
-    ),
-  ).toBe("synthetic skill");
-  expect(JSON.parse(await readFile(f.record, "utf8"))).toEqual({
-    installedPath: installed.installedRoot,
-    version: "1.2.3",
-  });
-  expect((await f.install()).installedRoot).toBe(installed.installedRoot);
-});
-
-test
-  .skipIf(process.platform !== "win32")
-  .each(["regenerated", "removed", "case-preserved"] as const)(
-  "accepts stale native command output that is %s during recovery",
-  async (mode) => {
-    const f = await fixture([{ exit: 1, stderr: denied }, {}], mode);
-    using resolver = mockBundledExecutable(f.command);
-    const result = await f.install();
-    const migration = join(".codex-plugin", "migrated-command-skills");
-    expect(
-      await readFile(
-        join(
-          result.pluginRoot,
-          mode === "case-preserved"
-            ? join(".codex-plugin", "MIGRATED-COMMAND-SKILLS")
-            : migration,
-          "source-command-retired",
-          "SKILL.md",
-        ),
-        "utf8",
-      ),
-    ).toBe("retired");
-    const installedEntries = await readdir(
-      join(result.installedRoot, migration),
-    ).catch((error: NodeJS.ErrnoException) => error.code);
-    expect(installedEntries).toEqual(
-      mode === "removed" ? "ENOENT" : ["source-command-sample"],
-    );
-    expect(JSON.parse(await readFile(f.record, "utf8")).installedPath).toBe(
-      result.installedRoot,
-    );
-    expect(await f.remaining()).toHaveLength(0);
-    expect((await f.install()).installedRoot).toBe(result.installedRoot);
-    expect(resolver).toHaveBeenCalled();
-  },
-);
-
-test("only the bundled installer reuses its regenerated command output", async () => {
-  const f = await fixture([{}, {}, {}], "regenerated");
-  using resolver = mockBundledExecutable(f.previous);
-  await f.install();
-  expect(await f.remaining()).toHaveLength(2);
-
-  resolver.mockReturnValue(f.command);
-  const installed = await f.install();
-  expect(await f.remaining()).toHaveLength(1);
-  expect((await f.install()).installedRoot).toBe(installed.installedRoot);
-  expect(await f.remaining()).toHaveLength(1);
-
-  resolver.mockReturnValue(f.previous);
-  await f.install();
-  expect(await f.remaining()).toHaveLength(0);
-});
-
-test("rechecks the full marketplace selection and the recovered installed files", async () => {
-  const f = await fixture([{}, {}, {}], "regenerated");
-  using resolver = mockBundledExecutable(f.command);
-  const { installedRoot } = await f.install();
-  const staleSkill = join(
-    f.selected,
-    ".codex-plugin",
-    "migrated-command-skills",
-    "source-command-retired",
-    "SKILL.md",
+test("repairs marketplace metadata while workers keep their original installation", async () => {
+  const f = await fixture("plain");
+  const manifest = join(
+    f.marketplaceRoot,
+    ".agents",
+    "plugins",
+    "marketplace.json",
   );
-  await writeFile(staleSkill, "revised stale source");
-  await f.install();
-  expect(await f.remaining()).toHaveLength(1);
-
-  await mkdir(join(installedRoot, "skills", "other-selection"), {
-    recursive: true,
-  });
-  await writeFile(
-    join(installedRoot, "skills", "other-selection", "SKILL.md"),
-    "other",
+  const original = await readFile(manifest);
+  const worker = processes.spawn(
+    nodeCommand().command,
+    [
+      "--eval",
+      'process.stdin.once("data", () => process.stdout.write(require("node:fs").readFileSync("marker.txt")))',
+    ],
+    { cwd: f.installedRoot, windowsHide: true },
   );
-  await f.install();
-  expect(await f.remaining()).toHaveLength(0);
-  expect(resolver).toHaveBeenCalled();
-});
-
-test("preserves runtime files when the selection already contains the native command output", async () => {
-  const f = await fixture([{}, {}, {}, {}]);
-  using resolver = mockBundledExecutable(f.command);
-  const { installedRoot } = await f.install();
-  const migration = join(".codex-plugin", "migrated-command-skills");
-  const generated = join(installedRoot, migration);
-  await cp(generated, join(f.selected, migration), { recursive: true });
-  await f.install();
-  const receipt = await readFile(f.record, "utf8");
-  expect(JSON.parse(receipt).nativeCommandMigration).toMatch(/^sha256:/u);
-  const bytecode = join(installedRoot, "scripts", "__pycache__");
-  await mkdir(bytecode, { recursive: true });
-  const cached = join(bytecode, "helper.cpython-312.pyc");
-  await writeFile(cached, "runtime-generated");
-
-  expect((await f.install()).installedRoot).toBe(installedRoot);
-  expect(await f.remaining()).toHaveLength(2);
-  expect(await readFile(cached, "utf8")).toBe("runtime-generated");
-  expect(await readFile(f.record, "utf8")).toBe(receipt);
-
-  const skill = join(generated, "source-command-sample", "SKILL.md");
-  await rm(skill);
-  await f.install();
-  expect(await f.remaining()).toHaveLength(1);
-  expect(await readFile(skill, "utf8")).toBe("synthetic skill");
-  await mkdir(join(generated, "foreign-command"));
-  await writeFile(join(generated, "foreign-command", "SKILL.md"), "foreign");
-  await f.install();
-  expect(await f.remaining()).toHaveLength(0);
-  expect(await readdir(generated)).toEqual(["source-command-sample"]);
-  expect(resolver).toHaveBeenCalled();
-});
-
-test("a link replacing the installed command migration directory requires reinstall", async () => {
-  const f = await fixture([{}, {}], "regenerated");
-  using resolver = mockBundledExecutable(f.command);
-  const { installedRoot } = await f.install();
-  const migration = join(
-    installedRoot,
-    ".codex-plugin",
-    "migrated-command-skills",
-  );
-  const outside = await temporaryDirectory();
-  await writeFile(join(outside, "marker.txt"), "unrelated");
-  await rm(migration, { recursive: true });
-  await symlink(
-    outside,
-    migration,
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  await f.install();
-  expect(await f.remaining()).toHaveLength(0);
-  expect(await readFile(join(outside, "marker.txt"), "utf8")).toBe("unrelated");
-  expect(resolver).toHaveBeenCalled();
-});
-
-test.each([
-  "missing file",
-  "changed bytes",
-  "renamed skill",
-  "changed file type",
-  "restored source with changed output",
-  "extra output",
-  "missing directory",
-  "nested link",
-  "previously absent",
-] as const)(
-  "repairs %s in a recorded native command migration",
-  async (damage) => {
-    const absent = damage === "previously absent";
-    const f = await fixture([{}, {}], absent ? "removed" : "regenerated");
-    using resolver = mockBundledExecutable(f.command);
-    const { installedRoot } = await f.install();
-    const migration = join(
-      installedRoot,
-      ".codex-plugin",
-      "migrated-command-skills",
-    );
-    const skill = join(migration, "source-command-sample");
-    const file = join(skill, "SKILL.md");
-    const outside = await temporaryDirectory();
-    const sentinel = join(outside, "SKILL.md");
-    await writeFile(sentinel, "outside");
-    switch (damage) {
-      case "missing file":
-        await rm(file);
-        break;
-      case "restored source with changed output":
-        await cp(
-          join(f.selected, ".codex-plugin", "migrated-command-skills"),
-          migration,
-          { recursive: true },
-        );
-        await writeFile(file, "different skill");
-        break;
-      case "changed bytes":
-        await writeFile(file, "different skill");
-        break;
-      case "renamed skill":
-        await rename(skill, join(migration, "other-command-name"));
-        break;
-      case "changed file type":
-        await rm(file);
-        await mkdir(file);
-        break;
-      case "extra output":
-        await writeFile(join(skill, "extra.md"), "unselected");
-        break;
-      case "missing directory":
-        await rm(migration, { recursive: true });
-        break;
-      case "nested link":
-        await rm(skill, { recursive: true });
-        await symlink(
-          outside,
-          skill,
-          process.platform === "win32" ? "junction" : "dir",
-        );
-        break;
-      case "previously absent":
-        await mkdir(migration);
-        break;
+  const closed = once(worker, "close");
+  try {
+    const output = text(worker.stdout);
+    await once(worker, "spawn");
+    await writeFile(manifest, "{");
+    const publish = files.rename;
+    const refused = Object.assign(new Error("failed to publish"), {
+      code: "EPERM",
+    });
+    {
+      let repairMissing = false;
+      let otherPublisher: Promise<unknown> | undefined;
+      using _rename = spyOn(files, "rename").mockImplementation(
+        async (from, to) => {
+          if (String(to) !== manifest || otherPublisher)
+            return publish(from, to);
+          if (repairMissing) {
+            // A competing installer publishes while this writer holds its temporary file.
+            otherPublisher = f.install();
+            await otherPublisher;
+          }
+          throw refused;
+        },
+      );
+      await expect(f.install()).rejects.toBe(refused);
+      expect(await readFile(manifest, "utf8")).toBe("{");
+      expect(await readdir(dirname(manifest))).toEqual(["marketplace.json"]);
+      await rm(manifest);
+      repairMissing = true;
+      await f.install();
+      expect(otherPublisher).toBeDefined();
     }
+    expect(await readFile(manifest)).toEqual(original);
     await f.install();
-    expect(await f.remaining()).toHaveLength(0);
-    if (absent) {
-      await expect(readdir(migration)).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-    } else {
-      expect(await readdir(migration)).toEqual(["source-command-sample"]);
-      expect(await readdir(skill)).toEqual(["SKILL.md"]);
-      expect(await readFile(file, "utf8")).toBe("synthetic skill");
-    }
-    expect(await readFile(sentinel, "utf8")).toBe("outside");
-    expect(resolver).toHaveBeenCalled();
+    worker.stdin.end("read");
+    expect(await output).toBe("selected");
+  } finally {
+    worker.kill();
+    await closed;
+  }
+});
+
+test("only the bundled installer trusts its own regenerated command skills", async () => {
+  const f = await fixture();
+  {
+    using _unexpected = inject([]);
+    await f.install();
+  }
+  {
+    using _caller = inject([{ stderr: "caller installer ran" }]);
+    await expect(f.install(undefined, nodeCommand().command)).rejects.toThrow(
+      "caller installer ran",
+    );
+  }
+  await writeFile(f.old, "selected source changed");
+  await f.install();
+  expect(
+    await readFile(join(f.staged, migration, "retired", "SKILL.md"), "utf8"),
+  ).toBe("selected source changed");
+  expect(await readdir(f.generated)).toEqual([sample]);
+});
+
+test("repairs a corrupt receipt and registration independently", async () => {
+  const f = await fixture();
+  const receipt = JSON.parse(await readFile(f.record, "utf8"));
+  await writeFile(f.record, "{");
+  await f.install();
+  expect(JSON.parse(await readFile(f.record, "utf8"))).toEqual(receipt);
+
+  const config = join(f.home, "config.toml");
+  const original = await readFile(config, "utf8");
+  const disabled = original.replace("enabled = true", "enabled = false");
+  expect(disabled).not.toBe(original);
+  for (const value of [
+    disabled,
+    '[plugins."codex-security@codex-security-sdk"]\nenabled = true\n',
+  ]) {
+    await writeFile(config, value);
+    await f.install();
+    const restored = Bun.TOML.parse(await readFile(config, "utf8"));
+    expect(restored).toMatchObject({
+      plugins: { "codex-security@codex-security-sdk": { enabled: true } },
+      marketplaces: {
+        "codex-security-sdk": {
+          source_type: "local",
+          source: expect.any(String),
+        },
+      },
+    });
+    using _unexpected = inject([]);
+    await f.install();
+  }
+});
+
+test("refreshes same-version contents after a source rename and after damage in each cache", async () => {
+  const f = await fixture();
+  await rename(join(f.selected, "marker.txt"), join(f.selected, "renamed"));
+  await f.install();
+  const installed = join(f.installedRoot, "renamed");
+  expect(await readFile(installed, "utf8")).toBe("selected");
+  await expect(
+    readFile(join(f.installedRoot, "marker.txt")),
+  ).rejects.toHaveProperty("code", "ENOENT");
+  const stale = join(f.staged, "foreign");
+  await writeFile(stale, "stale");
+  await f.install();
+  await expect(readFile(stale)).rejects.toHaveProperty("code", "ENOENT");
+  await writeFile(installed, "tampered");
+  await f.install();
+  expect(await readFile(installed, "utf8")).toBe("selected");
+});
+
+test("reuse checks both generated skill contents and the selection", async () => {
+  const f = await fixture();
+  const expected = await readFile(f.skill, "utf8");
+  expect(expected).toContain("Review a local file.");
+  await writeFile(f.skill, expected.replace("local", "other"));
+  await f.install();
+  expect(await readFile(f.skill, "utf8")).toBe(expected);
+  await rename(dirname(f.skill), join(f.generated, "renamed"));
+  await f.install();
+  expect(await readdir(f.generated)).toEqual([sample]);
+
+  const foreign = join(f.installedRoot, "skills", "unexpected");
+  await mkdir(foreign, { recursive: true });
+  await writeFile(join(foreign, "SKILL.md"), "unselected");
+  await f.install();
+  await expect(readdir(foreign)).rejects.toHaveProperty("code", "ENOENT");
+});
+
+test("runtime files may accompany an exact source migration but unselected skill files require repair", async () => {
+  const f = await fixture("plain");
+  await cp(f.generated, join(f.selected, migration), { recursive: true });
+  await f.install();
+  const cache = join(f.installedRoot, "scripts", "__pycache__", "helper.pyc");
+  await mkdir(dirname(cache), { recursive: true });
+  await writeFile(cache, "runtime");
+  await f.install();
+  expect(await readFile(cache, "utf8")).toBe("runtime");
+  const extra = join(dirname(f.skill), "reference.md");
+  await writeFile(extra, "unselected instructions");
+  await f.install();
+  await expect(readFile(extra)).rejects.toHaveProperty("code", "ENOENT");
+  await rm(f.generated, { recursive: true });
+  await f.install();
+  expect(await readFile(f.skill, "utf8")).toContain("Review a local file.");
+});
+
+test("removes an unexpected generated directory when the command has been retired", async () => {
+  const f = await fixture("removed");
+  await mkdir(f.generated);
+  await f.install();
+  await expect(readdir(f.generated)).rejects.toHaveProperty("code", "ENOENT");
+});
+
+test.each(["root", "nested"])(
+  "replaces a %s link even if the target has valid skill bytes",
+  async (depth) => {
+    const f = await fixture();
+    const path = depth === "root" ? f.generated : dirname(f.skill);
+    const outside = join(f.home, "outside");
+    const file =
+      depth === "root"
+        ? join(outside, sample, "SKILL.md")
+        : join(outside, "SKILL.md");
+    await rename(path, outside);
+    const expected = await readFile(file);
+    await symlink(outside, path, "junction");
+    await f.install();
+    expect((await files.lstat(path)).isDirectory()).toBe(true);
+    expect(await readFile(file)).toEqual(expected);
   },
 );
 
-test("canceling a generated skill read leaves its native receipt and caller reason intact", async () => {
-  const f = await fixture([{}], "regenerated");
-  using resolver = mockBundledExecutable(f.command);
-  const { installedRoot } = await f.install();
-  const generated = join(
-    installedRoot,
-    ".codex-plugin",
-    "migrated-command-skills",
-    "source-command-sample",
-    "SKILL.md",
-  );
+test("canceling a generated skill read preserves the receipt and caller reason", async () => {
+  const f = await fixture();
   const receipt = await readFile(f.record);
   const controller = new AbortController();
-  const reason = new Error(
-    "synthetic cancellation while reading generated skill",
-  );
-  const prior = files.open;
-  using opening = spyOn(files, "open").mockImplementation(async (...args) => {
-    const result = await prior(...args);
-    if (String(args[0]) === generated) controller.abort(reason);
-    return result;
+  const reason = new Error("canceled reading generated skill");
+  const open = files.open;
+  using _opening = spyOn(files, "open").mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    if (String(args[0]) === f.skill) controller.abort(reason);
+    return handle;
   });
   await expect(f.install(controller.signal)).rejects.toBe(reason);
-  expect(await f.remaining()).toHaveLength(0);
   expect(await readFile(f.record)).toEqual(receipt);
-  expect(opening).toHaveBeenCalled();
-  expect(resolver).toHaveBeenCalled();
 });
 
 test("checks the generated output and selected files in the same installation", async () => {
-  const f = await fixture([{}, {}], "regenerated");
-  using resolver = mockBundledExecutable(f.command);
-  const { installedRoot } = await f.install();
-  const previous = join(await temporaryDirectory(), "previous");
+  const f = await fixture();
+  const previous = join(f.home, "previous");
   const original = files.realpath;
   let replaced = false;
-  using resolving = spyOn(files, "realpath").mockImplementation((async (
+  using _resolve = spyOn(files, "realpath").mockImplementation((async (
     ...args: Parameters<typeof original>
   ) => {
-    if (!replaced && args[0] === installedRoot) {
+    if (!replaced && args[0] === f.installedRoot) {
       replaced = true;
-      await rename(installedRoot, previous);
-      await cp(previous, installedRoot, { recursive: true });
-      await writeFile(join(installedRoot, "marker.txt"), "other selection");
+      await rename(f.installedRoot, previous);
+      await cp(previous, f.installedRoot, { recursive: true });
+      await writeFile(join(f.installedRoot, "marker.txt"), "other selection");
     }
     return original(...args);
   }) as typeof original);
   await f.install();
   expect(replaced).toBe(true);
-  expect(await f.remaining()).toHaveLength(0);
-  expect(await readFile(join(installedRoot, "marker.txt"), "utf8")).toBe(
+  expect(await readFile(join(f.installedRoot, "marker.txt"), "utf8")).toBe(
     "selected",
   );
-  expect(resolving).toHaveBeenCalled();
-  expect(resolver).toHaveBeenCalled();
 });
 
-test.skipIf(process.platform !== "win32").each([
-  [
-    "persistent denial",
-    [
-      { exit: 1, stderr: denied + "\nfirst detail" },
-      {
-        exit: 1,
-        stderr:
-          denied.replace("Access is denied.", "Zugriff verweigert.") +
-          "\nsecond detail",
-      },
-    ],
-    "first detail",
-    0,
-  ],
-  [
-    "different retry failure",
-    [
-      { exit: 1, stderr: denied },
-      { exit: 1, stderr: unrelated },
-    ],
-    unrelated,
-    0,
-  ],
-  [
-    "stale same-version result",
-    [{ exit: 1, stderr: denied }, { stale: true }],
-    "selected plugin contents",
-    0,
-  ],
-  [
-    "marketplace replaced before retry",
-    [{ exit: 1, stderr: denied, replaceMarketplace: true }, {}],
-    "changed before the native installation could be retried",
-    1,
-  ],
-  [
-    "marketplace replaced during retry",
-    [{ exit: 1, stderr: denied }, { replaceMarketplace: true }],
-    "selected plugin contents",
-    0,
-  ],
-  [
-    "additional marketplace skill during retry",
-    [{ exit: 1, stderr: denied }, { extraSkill: "marketplace" }],
-    "selected plugin contents",
-    0,
-  ],
-  [
-    "additional installed skill after the original marketplace is restored",
-    [{ exit: 1, stderr: denied }, { extraSkill: "installed" }],
-    "selected plugin contents",
-    0,
-  ],
-  [
-    "regular file at the native migration directory",
-    [{ exit: 1, stderr: denied }, { invalidMigrationFile: true }],
-    "selected plugin contents",
-    0,
-  ],
-  ["backup failure", [{ exit: 1, stderr: backup }, {}], backup, 1],
-  ["rollback failure", [{ exit: 1, stderr: rollback }, {}], rollback, 1],
-  [
-    "rollback failure in the cause chain",
-    [
-      { exit: 1, stderr: denied + "\nfailed to restore previous cache entry" },
-      {},
-    ],
-    "failed to restore previous cache entry",
-    1,
-  ],
-  [
-    "different native error",
-    [{ exit: 1, stderr: unrelated }, {}],
-    unrelated,
-    1,
-  ],
-  ["stdout alone", [{ exit: 1, stdout: denied }, {}], denied, 1],
-  ["different exit status", [{ exit: 2, stderr: denied }, {}], denied, 1],
-  ["caller executable", [{ exit: 1, stderr: denied }, {}], denied, 1],
-] as const)(
-  "%s keeps the previous installation receipt",
-  async (scenario, steps, message, remaining) => {
-    const f = await fixture([...steps]);
-    using resolver = mockBundledExecutable(
-      scenario === "caller executable" ? f.previous : f.command,
-    );
-    const error = await f.install().catch((cause: unknown) => cause);
-    expect(error).toBeInstanceOf(PluginBootstrapError);
-    expect((error as Error).message).toContain(message);
-    if (scenario === "persistent denial")
-      expect(((error as Error).cause as Error).message).toBe(
-        denied + "\nfirst detail",
+async function staleInstall(source?: Source) {
+  const f = await fixture(source);
+  const previous = join(f.home, "previous");
+  await rename(f.installedRoot, previous);
+  await writeFile(join(previous, "marker.txt"), "previous");
+  const receipt = JSON.stringify({ installedPath: previous, version: "1.2.3" });
+  await writeFile(f.record, receipt);
+  return { ...f, previous, receipt };
+}
+
+type Step = {
+  stderr?: string;
+  stdout?: string;
+  exit?: number;
+  after?: () => void;
+};
+const failure = { stderr: denied };
+function inject(steps: Step[]) {
+  const spawn = processes.spawn;
+  return spyOn(processes, "spawn").mockImplementation(((
+    executable: string,
+    args: readonly string[],
+    options: processes.SpawnOptions,
+  ) => {
+    if (args[0] !== "plugin" || args[1] !== "add")
+      return spawn(executable, args, options);
+    const step = steps.shift();
+    if (!step) throw new Error("unexpected plugin install");
+    // Fail at the CLI boundary, allowing successful attempts to run the bundled installer.
+    const child =
+      step.stderr || step.stdout
+        ? spawn(
+            nodeCommand().command,
+            [
+              "--eval",
+              'const {stdout, stderr, exit} = JSON.parse(process.argv[1]); process.stdout.write(stdout ?? ""); process.stderr.write(stderr ?? ""); process.exitCode = exit ?? 1;',
+              JSON.stringify(step),
+            ],
+            options,
+          )
+        : spawn(executable, args, options);
+    if (step.after) child.once("close", step.after);
+    return child;
+  }) as typeof spawn);
+}
+
+test("only Windows retries access denial after rollback", async () => {
+  const f = await staleInstall("plain");
+  using _inject = inject([failure, {}]);
+  if (process.platform !== "win32") {
+    await expect(f.install()).rejects.toThrow(denied);
+    expect(await readFile(f.record, "utf8")).toBe(f.receipt);
+    return;
+  }
+  await f.install();
+  expect(await readFile(f.skill, "utf8")).toContain("Review a local file.");
+  expect(JSON.parse(await readFile(f.record, "utf8")).installedPath).toBe(
+    f.installedRoot,
+  );
+  await f.install();
+});
+
+testWindows.each(["uppercase", "removed"] as const)(
+  "recovers %s command migrations with the bundled installer",
+  async (source) => {
+    const f = await staleInstall(source);
+    using _inject = inject([failure, {}]);
+    await f.install();
+    expect(await readFile(f.old, "utf8")).toBe("retired");
+    if (source === "removed")
+      await expect(readdir(f.generated)).rejects.toHaveProperty(
+        "code",
+        "ENOENT",
       );
-    expect(await f.remaining()).toHaveLength(remaining);
-    expect(await readFile(f.record, "utf8")).toBe(f.previousReceipt);
-    expect(await readFile(join(f.previous, "marker.txt"), "utf8")).toBe(
-      "previous",
-    );
-    if (scenario === "caller executable") expect(resolver).toHaveBeenCalled();
+    else expect(await readdir(f.generated)).toEqual([sample]);
+    await f.install();
   },
 );
 
-test.skipIf(process.platform !== "win32")(
-  "cancellation during the native activation retry delay preserves the caller's reason",
+const localized = {
+  stderr: denied.replace("Access is denied.", "Zugriff verweigert."),
+};
+const backup = denied.replace("activate updated", "back up");
+const unrelated = "Error: could not enable the plugin";
+
+testWindows.each([
+  ["backup", [{ stderr: backup }], backup],
+  ["failed rollback", [{ stderr: denied + "; " + restoreError }], restoreError],
+  ["rollback cause", [{ stderr: denied + "\n" + restoreError }], restoreError],
+  ["stdout only", [{ stdout: denied }], denied],
+  ["exit 2", [{ ...failure, exit: 2 }], denied],
+  ["caller executable", [failure], denied],
+  ["other error", [{ stderr: unrelated }], unrelated],
+  ["persistent denial", [localized, failure], localized.stderr],
+  ["different retry failure", [failure, { stderr: unrelated }], unrelated],
+] as const)(
+  "%s preserves the previous installation and receipt",
+  async (scenario, plan, message) => {
+    const f = await staleInstall();
+    const steps = [...plan];
+    using _inject = inject(steps);
+    const executable =
+      scenario === "caller executable" ? nodeCommand().command : bundled;
+    await expect(f.install(undefined, executable)).rejects.toThrow(message);
+    expect(steps).toHaveLength(0);
+    expect(await readFile(join(f.previous, "marker.txt"), "utf8")).toBe(
+      "previous",
+    );
+    expect(await readFile(f.record, "utf8")).toBe(f.receipt);
+  },
+);
+
+testWindows("rejects a replaced marketplace before retry", async () => {
+  const f = await staleInstall();
+  using _inject = inject([
+    {
+      ...failure,
+      after: () => writeFileSync(join(f.staged, "marker.txt"), "changed"),
+    },
+  ]);
+  await expect(f.install()).rejects.toThrow(
+    "changed before the native installation could be retried",
+  );
+  expect(await readFile(f.record, "utf8")).toBe(f.receipt);
+});
+
+testWindows.each([
+  "changed bytes",
+  "extra marketplace skill",
+  "extra installed skill",
+  "replaced directory",
+] as const)("refuses %s after retry", async (damage) => {
+  const f = await staleInstall("plain");
+  const after = () => {
+    if (damage === "changed bytes") {
+      writeFileSync(join(f.installedRoot, "marker.txt"), "previous");
+    } else if (damage === "replaced directory") {
+      rmSync(f.generated, { recursive: true });
+      writeFileSync(f.generated, "not a directory");
+    } else {
+      const root =
+        damage === "extra marketplace skill" ? f.staged : f.installedRoot;
+      const path = join(root, "skills", "extra");
+      mkdirSync(path, { recursive: true });
+      writeFileSync(join(path, "SKILL.md"), "foreign");
+    }
+  };
+  using _inject = inject([failure, { after }]);
+  await expect(f.install()).rejects.toThrow("selected plugin contents");
+  expect(await readFile(f.record, "utf8")).toBe(f.receipt);
+});
+
+testWindows(
+  "canceling the native retry preserves the caller reason",
   async () => {
-    const f = await fixture([{ exit: 1, stderr: denied }, {}]);
+    const f = await staleInstall();
     const controller = new AbortController();
-    const reason = new Error("synthetic canceled recovery");
-    using resolver = mockBundledExecutable(f.command);
-    const originalDelay = timers.setTimeout;
-    using delay = spyOn(timers, "setTimeout").mockImplementation((...args) => {
+    const reason = new Error("canceled recovery");
+    using _inject = inject([failure]);
+    const delay = timers.setTimeout;
+    using _delay = spyOn(timers, "setTimeout").mockImplementation((...args) => {
       if (args[2]?.signal === controller.signal) controller.abort(reason);
-      return originalDelay(...args);
+      return delay(...args);
     });
     await expect(f.install(controller.signal)).rejects.toBe(reason);
-    expect(resolver).toHaveBeenCalled();
-    expect(delay).toHaveBeenCalled();
-    expect(await f.remaining()).toHaveLength(1);
-    expect(await readFile(f.record, "utf8")).toBe(f.previousReceipt);
+    expect(await readFile(f.record, "utf8")).toBe(f.receipt);
   },
 );
