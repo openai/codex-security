@@ -75,16 +75,20 @@ function assertPairedAttempts(
   const finishes = events.filter((event) => event.event === "worker_finished");
   assert.equal(starts.length, receipts.length);
   assert.equal(finishes.length, starts.length);
-  for (const receipt of receipts)
+  for (const receipt of receipts) {
     assert.equal(receipt.usageScope, "thread_cumulative");
-  for (const start of starts) {
+    const start = starts.find((event) => event.attemptId === receipt.attemptId);
     const finish = finishes.find(
-      (event) => event.attemptId === start.attemptId,
+      (event) => event.attemptId === receipt.attemptId,
     );
+    assert.ok(start);
     assert.ok(finish);
-    assert.equal(finish.kind, start.kind);
-    assert.equal(finish.retry, start.retry);
-    assert.equal(finish.resumed, start.resumed);
+    assert.equal(finish.outcome, receipt.outcome);
+    for (const event of [start, finish]) {
+      assert.equal(event.kind, receipt.kind);
+      assert.equal(event.resumed, receipt.resumed);
+      assert.equal(event.retry, receipt.attempt > 1);
+    }
     assert.ok(Number.isFinite(Date.parse(start.timestamp!)));
     assert.ok(Number.isFinite(Date.parse(finish.timestamp!)));
     assert.ok(finish.durationMs! >= 0);
@@ -94,11 +98,10 @@ function assertPairedAttempts(
 export async function assertWorkerRetryReceipts(
   directory: string,
   events: DeepScanLogEvent[],
-  kind: "discovery" | "dedup" = "discovery",
 ) {
   const receipts = await workerReceipts(directory);
   const workers = receipts
-    .filter((receipt) => receipt.kind === kind)
+    .filter((receipt) => receipt.kind === "discovery")
     .sort((left, right) => left.attempt - right.attempt);
   assert.equal(workers.length, 2);
   assert.notEqual(workers[0].attemptId, workers[1].attemptId);
@@ -130,9 +133,5 @@ export async function assertCanceledWorkerReceipts(
     assert.equal(receipts[0].turnId, "synthetic-turn");
   } else assert.equal(receipts[0].usage, null);
   assert.ok(receipts[0].threadId);
-  assert.equal(
-    events.find((event) => event.event === "worker_finished")?.outcome,
-    "canceled",
-  );
   assertPairedAttempts(receipts, events);
 }

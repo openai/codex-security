@@ -534,7 +534,7 @@ jobs:
         env: *windows-shard-env
         run: >-
           node --experimental-strip-types --test --test-reporter=tap
-          --test-name-pattern="^(testAbortKillsPreflightChild|testDiscoveryDeadlineReducesSingleBufferedFinding)$"
+          --test-name-pattern="reaps .*worker|deadline"
           tests/test_deep_scan_permission_profile_preflight.ts tests/test_deep_scan_coordinator.ts
       - name: Test Deep Scan worker settings and executable selection on Windows
         if: matrix.shard == 3
