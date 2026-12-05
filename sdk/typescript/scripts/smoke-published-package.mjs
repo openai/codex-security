@@ -21,6 +21,18 @@ function run(command, args, options) {
   });
 }
 
+export function installedCli(consumer, environment, name, argument) {
+  const options = { cwd: consumer, env: environment };
+  const bin = join(consumer, "node_modules", ".bin", name);
+  if (process.platform === "win32")
+    return run(
+      environment.ComSpec ?? "cmd.exe",
+      ["/d", "/s", "/c", `""${bin}.cmd" ${argument}"`],
+      { ...options, windowsVerbatimArguments: true },
+    );
+  return run(bin, [argument], options);
+}
+
 /**
  * @param {string} consumer
  * @param {NodeJS.ProcessEnv} environment
@@ -47,21 +59,8 @@ export async function verifyInstalledPackage(
     `Checking ${packageName}@${manifest.version} on ${process.platform}/${process.arch}, Node ${process.version}.`,
   );
   const options = { cwd: consumer, env: environment };
-  const shim = join(
-    consumer,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
-  );
-  function cli(argument) {
-    return process.platform === "win32"
-      ? run(
-          environment.ComSpec ?? "cmd.exe",
-          ["/d", "/s", "/c", `""${shim}" ${argument}"`],
-          { ...options, windowsVerbatimArguments: true },
-        )
-      : run(shim, [argument], options);
-  }
+  const cli = (arg) =>
+    installedCli(consumer, environment, "codex-security", arg);
   assert.equal(cli("--version").trim(), manifest.version);
   assert.match(cli("--help"), /Usage: codex-security\b/u);
 
