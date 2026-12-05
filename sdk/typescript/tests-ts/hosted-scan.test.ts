@@ -669,7 +669,7 @@ async function hostedDraftTool(
     "hosted-draft-test",
   );
   return {
-    [Symbol.asyncDispose]: client.close,
+    [Symbol.asyncDispose]: () => client.close(),
     read(threadId: string) {
       return client.callTool({
         name: "read_codex_security_artifact",

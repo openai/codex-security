@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import os
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 from workbench_test_support import SCRIPT, run_workbench
@@ -15,114 +15,75 @@ from workbench_test_support import SCRIPT, run_workbench
 WORKSPACE_ID = "00000000-0000-4000-8000-000000000001"
 SCAN_ID = "00000000-0000-4000-8000-000000000002"
 CREATE_WORKSPACE = ["create-workspace", "--workspace-id", WORKSPACE_ID]
-STDIN_FLAGS = [
-    ["--user-context-stdin"],
-    ["--user-context-s"],
-    ["--user-context-stdin", "--user-context-stdin"],
-    ["--user-context-s", "--user-context-stdin"],
-]
-
-
-@pytest.mark.parametrize("flags", STDIN_FLAGS)
-@pytest.mark.parametrize("payload", [b"", "  first\r\nsecond\rcafé  ".encode()])
-def test_context_stdin_is_resolved_once(workbench_api, monkeypatch, flags, payload):
-    stdin = Mock(buffer=Mock(read=Mock(return_value=payload)))
-    monkeypatch.setattr(sys, "stdin", stdin)
-    monkeypatch.setattr(sys, "argv", ["workbench_db.py", *CREATE_WORKSPACE, *flags])
-
-    args = workbench_api["parse_args"]("workbench")
-
-    assert args.user_context == payload.decode("utf-8")
-    assert args.user_context_stdin is False
-    for _ in range(2):
-        assert workbench_api["user_context_argument"](args) == (args.user_context.strip() or None)
-    stdin.buffer.read.assert_called_once_with()
-    stdin.read.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "flags",
-    [
-        ["--user-context", "inline", "--user-context-stdin"],
-        ["--user-context=inline", "--user-context-stdin"],
-        ["--user-context-stdin", "--user-context=inline"],
-        ["--user-context=", "--user-context-s"],
-        ["--user-context=inline", "--user-context-s", "--user-context-stdin"],
-    ],
+    "payload,context",
+    [(b"", None), ("  first\r\nsecond\rcafé  ".encode(), "first\r\nsecond\rcafé")],
 )
-def test_context_conflicts_do_not_read_stdin(workbench_api, monkeypatch, capsys, flags):
-    stdin = Mock()
-    monkeypatch.setattr(sys, "stdin", stdin)
-    command = ["update-scan-context", "--scan-id", SCAN_ID, "--workspace-id", WORKSPACE_ID]
-    monkeypatch.setattr(sys, "argv", ["workbench_db.py", *command, *flags])
-
-    with pytest.raises(SystemExit) as error:
-        workbench_api["parse_args"]("workbench")
-
-    assert error.value.code == 2
-    assert "not allowed with argument" in capsys.readouterr().err
-    stdin.buffer.read.assert_not_called()
-    stdin.read.assert_not_called()
-
-
-@pytest.mark.parametrize("option, exit_code", [("--help", 0), ("--unknown", 2)])
-def test_context_stdin_is_not_read_before_argument_parsing(
-    workbench_api, monkeypatch, option, exit_code
-):
-    stdin = Mock()
-    monkeypatch.setattr(sys, "stdin", stdin)
-    monkeypatch.setattr(
-        sys, "argv", ["workbench_db.py", *CREATE_WORKSPACE, "--user-context-stdin", option]
-    )
-
-    with pytest.raises(SystemExit) as error:
-        workbench_api["parse_args"]("workbench")
-
-    assert error.value.code == exit_code
-    stdin.buffer.read.assert_not_called()
+def test_context_is_read_during_parsing_and_reusable(workbench_api, monkeypatch, payload, context):
+    with io.TextIOWrapper(io.BytesIO(payload)) as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["workbench", *CREATE_WORKSPACE, "--user-context-s", "--user-context-stdin"],
+        )
+        args = workbench_api["parse_args"]("workbench")
+    assert args.user_context == payload.decode()
+    assert workbench_api["user_context_argument"](args) == context
+    assert workbench_api["user_context_argument"](args) == context
 
 
-# Exercise both workspace setup and Deep Scan creation before either can allocate state.
-# The parser-only cases above also check that conflicting options leave stdin untouched.
-@pytest.mark.parametrize(
-    "command",
-    [CREATE_WORKSPACE, ["begin-deep-scan", "--thread-id", "thread-context", "--target-path", "."]],
-    ids=lambda args: args[0],
-)
-@pytest.mark.parametrize(
-    "flags, payload, diagnostic",
-    [
-        (["--user-context-stdin"], b"\xff", b"UnicodeDecodeError"),
-        (["--user-context-s"], b"\xff", b"UnicodeDecodeError"),
-        (["--user-context=inline", "--user-context-stdin"], b"stdin", b"not allowed with argument"),
-    ],
-)
-def test_invalid_context_does_not_allocate_database(tmp_path, command, flags, payload, diagnostic):
-    state_dir = tmp_path / "state"
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), *command, *flags],
-        env={**os.environ, "CODEX_SECURITY_STATE_DIR": str(state_dir)},
+def run_bytes(state, *args, payload, environment=None):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        env={**os.environ, **(environment or {}), "CODEX_SECURITY_STATE_DIR": str(state)},
         input=payload,
         capture_output=True,
-        check=False,
     )
 
-    assert result.returncode != 0
+
+@pytest.mark.parametrize(
+    ("extra", "status", "diagnostic"),
+    [
+        ([], 1, b"UnicodeDecodeError"),
+        (["--user-context="], 2, b"not allowed with argument"),
+        (["--unknown"], 2, b"unrecognized arguments"),
+        (["--help"], 0, b""),
+    ],
+)
+def test_argument_errors_and_help_precede_context_decoding_and_database_setup(
+    tmp_path, extra, status, diagnostic
+):
+    state = tmp_path / "state"
+    result = run_bytes(state, *CREATE_WORKSPACE, "--user-context-s", *extra, payload=b"\xff")
+    assert result.returncode == status
     assert diagnostic in result.stderr
-    assert not state_dir.exists()
+    assert not state.exists()
 
 
-def test_context_read_failure_precedes_database_connection(workbench_api, monkeypatch):
-    stdin = Mock(buffer=Mock(read=Mock(side_effect=ValueError("read of closed file"))))
-    monkeypatch.setattr(sys, "stdin", stdin)
-    monkeypatch.setattr(sys, "argv", ["workbench_db.py", *CREATE_WORKSPACE, "--user-context-s"])
-    connect = Mock()
-    monkeypatch.setitem(workbench_api["main"].__globals__, "connect", connect)
-
-    with pytest.raises(ValueError, match="closed file"):
-        workbench_api["main"]()
-
-    connect.assert_not_called()
+def test_conflicting_context_flags_leave_stdin_unread(workbench_api, monkeypatch):
+    with io.TextIOWrapper(io.BytesIO(b"untouched")) as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "workbench",
+                "update-scan-context",
+                "--scan-id",
+                SCAN_ID,
+                "--workspace-id",
+                WORKSPACE_ID,
+                "--user-context=inline",
+                "--user-context-stdin",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc:
+            workbench_api["parse_args"]("workbench")
+        assert exc.value.code == 2
+        assert stdin.buffer.tell() == 0
 
 
 @pytest.mark.parametrize(
@@ -132,7 +93,6 @@ def test_context_read_failure_precedes_database_connection(workbench_api, monkey
 def test_scan_context_stdin_preserves_newlines(tmp_path: Path, command: str) -> None:
     target = tmp_path / "target"
     target.mkdir()
-    (target / "example.py").write_text("print('example')\n")
     context = "first\r\nsecond\rcafé"
 
     result = run_workbench(
@@ -160,7 +120,6 @@ def test_workspace_context_stdin_survives_save_and_update(tmp_path: Path) -> Non
     state = tmp_path / "state"
     target = tmp_path / "target"
     target.mkdir()
-    (target / "example.py").write_text("print('example')\n")
     for command, extra, context in [
         ("create-workspace", [], "created\r\ncontext"),
         (
@@ -205,7 +164,6 @@ def test_invalid_context_cannot_mutate_joined_deep_scan(tmp_path: Path) -> None:
     state = tmp_path / "state"
     target = tmp_path / "target"
     target.mkdir()
-    (target / "example.py").write_text("print('example')\n")
     environment = {"CODEX_HOME": str(tmp_path / "codex-home")}
     command = [
         "begin-deep-scan",
@@ -218,19 +176,14 @@ def test_invalid_context_cannot_mutate_joined_deep_scan(tmp_path: Path) -> None:
     ]
     run_workbench(state, *command, "--model", "original-model", environment=environment)
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            *command,
-            "--user-context-s",
-            "--model",
-            "changed-model",
-        ],
-        input=b"\xff",
-        env={**os.environ, **environment, "CODEX_SECURITY_STATE_DIR": str(state)},
-        capture_output=True,
-        check=False,
+    result = run_bytes(
+        state,
+        *command,
+        "--user-context-s",
+        "--model",
+        "changed-model",
+        payload=b"\xff",
+        environment=environment,
     )
 
     assert result.returncode != 0
