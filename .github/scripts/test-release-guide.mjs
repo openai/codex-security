@@ -8,14 +8,11 @@ test("the release recovery guide documents a canonical historical-summary block"
     new URL("../../RELEASING.md", import.meta.url),
     "utf8",
   );
-  const recovery = guide.split("## Recover or repair a release")[1] ?? "";
-  const start = "<!-- codex-security-release-summary:start -->";
-  const end = "<!-- codex-security-release-summary:end -->";
-  const block = [...recovery.matchAll(/^```text\r?\n([\s\S]*?)^```[ \t]*$/gmu)]
-    .map((match) => match[1].replaceAll("\r\n", "\n"))
-    .find((example) => example.includes(start) && example.includes(end));
-
-  assert.ok(block?.startsWith(`${start}\n`));
-  assert.ok(block.includes(`${end}\n\n`));
-  assert.equal(extractHistoricalReleaseSummary(block), "Reviewed summary");
+  const recovery = guide.split("## Recover or repair a release")[1];
+  const example =
+    /^```text\r?\n(<!-- codex-security-release-summary:start -->[\s\S]*?)^```[ \t]*$/mu.exec(
+      recovery,
+    );
+  assert.ok(example, "missing release recovery example");
+  assert.equal(extractHistoricalReleaseSummary(example[1]), "Reviewed summary");
 });

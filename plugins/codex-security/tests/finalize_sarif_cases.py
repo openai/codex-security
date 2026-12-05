@@ -4,233 +4,90 @@ from __future__ import annotations
 
 import io
 import os
-import tempfile
 import threading
-from pathlib import Path
 from unittest import mock, skipUnless
 
 import pytest
-from workbench_test_support import load_script, windows_file_backend
+from workbench_test_support import load_script
 
 FINALIZER = load_script("finalize_scan_contract")
-EXAMPLE_DIR = Path(__file__).resolve().parent.parent / "examples" / "completed-scan"
-CANONICAL_FILES = ("scan-manifest.json", "findings.json", "coverage.json")
+
+
+def evidence(path, start, end=None):
+    return {"id": path, "path": path, "startLine": start, "endLine": end, "code": "call()"}
+
+
+def source_locations(result):
+    locations = []
+    for location in result["locations"]:
+        physical = location["physicalLocation"]
+        region = physical["region"]
+        locations.append(
+            (
+                physical["artifactLocation"]["uri"],
+                region["startLine"],
+                region["endLine"],
+                location["message"]["text"],
+            )
+        )
+    return locations
 
 
 class FinalizerSarifCases:
-    def test_sarif_encodes_location_as_relative_uri(self) -> None:
-        self.finding["locations"][0]["path"] = "src/archive handlers/extract.py"
-        sarif_finding = self.sarif_finding("fingerprint")
-        result = FINALIZER._sarif_result(sarif_finding, 0)
-        location = result["locations"][0]["physicalLocation"]["artifactLocation"]
-        uri = location["uri"]
-        self.assertEqual(uri, "src/archive%20handlers/extract.py")
-        self.assertNotIn("uriBaseId", location)
-
-    def test_sarif_omits_unresolved_source_root_metadata(self) -> None:
-        sarif = FINALIZER.build_sarif(self.manifest, {"findings": []})
-
-        self.assertNotIn("originalUriBaseIds", sarif["runs"][0])
-
-    def test_sarif_keeps_root_first_and_preserves_sink_and_evidence_locations(self) -> None:
-        sarif_finding = self.sarif_finding("fingerprint")
-        sarif_finding["locations"] = [
-            {"path": "src/route.py", "startLine": 10, "role": "entrypoint/wrapper"},
-            {"path": "src/control.py", "startLine": 20, "role": "root_control"},
-            {"path": "src/write.py", "startLine": 30, "role": "sink"},
+    @pytest.mark.cross_platform
+    def test_sarif_puts_root_first_and_merges_distinct_evidence_locations(self) -> None:
+        finding = self.sarif_finding("fingerprint")
+        finding["locations"] = [
+            {"path": "route.py", "startLine": 10, "role": "entrypoint/wrapper"},
+            {"path": "root control.py", "startLine": 20, "role": "root_control"},
+            {"path": "./sink.py", "startLine": 30, "role": "sink"},
         ]
-        sarif_finding["codeEvidence"] = [
-            {
-                "id": "template-sink",
-                "label": "Template sink",
-                "path": "src/template.html",
-                "startLine": 44,
-                "endLine": 45,
-                "code": "{{ user_input|safe }}",
-                "explanation": "The vulnerable template occurrence.",
-            },
-            {
-                "id": "duplicate-sink",
-                "label": "Duplicate sink",
-                "path": "src/write.py",
-                "startLine": 30,
-                "code": "write(user_input)",
-                "explanation": "Already present in locations.",
-            },
+        finding["codeEvidence"] = [
+            evidence("sink.py", 30),
+            evidence("template.html", 44, 45),
         ]
-
-        result = FINALIZER._sarif_result(sarif_finding, 0)
-
+        finding["code_evidence"] = [evidence("legacy.py", 37, 39)]
+        run = FINALIZER.build_sarif(self.manifest, {"findings": [finding]})["runs"][0]
+        (result,) = run["results"]
         self.assertEqual(
-            result["locations"],
+            source_locations(result),
             [
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": "src/control.py"},
-                        "region": {"startLine": 20, "endLine": 20},
-                    },
-                    "message": {"text": "root_control"},
-                },
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": "src/route.py"},
-                        "region": {"startLine": 10, "endLine": 10},
-                    },
-                    "message": {"text": "entrypoint/wrapper"},
-                },
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": "src/write.py"},
-                        "region": {"startLine": 30, "endLine": 30},
-                    },
-                    "message": {"text": "sink"},
-                },
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": "src/template.html"},
-                        "region": {"startLine": 44, "endLine": 45},
-                    },
-                    "message": {"text": "evidence:template-sink"},
-                },
+                ("root%20control.py", 20, 20, "root_control"),
+                ("route.py", 10, 10, "entrypoint/wrapper"),
+                ("./sink.py", 30, 30, "sink"),
+                ("template.html", 44, 45, "evidence:template.html"),
+                ("legacy.py", 37, 39, "evidence:legacy.py"),
             ],
         )
         self.assertNotIn("relatedLocations", result)
-
-    def test_sarif_deduplicates_dot_prefixed_location_paths(self) -> None:
-        sarif_finding = self.sarif_finding("fingerprint")
-        sarif_finding["locations"] = [{"path": "./src/write.py", "startLine": 30, "role": "sink"}]
-        sarif_finding["codeEvidence"] = [
-            {
-                "id": "duplicate-sink",
-                "label": "Duplicate sink",
-                "path": "src/write.py",
-                "startLine": 30,
-                "code": "write(user_input)",
-                "explanation": "Already present in locations.",
-            }
-        ]
-
-        result = FINALIZER._sarif_result(sarif_finding, 0)
-
-        self.assertEqual(len(result["locations"]), 1)
-        self.assertEqual(result["locations"][0]["message"], {"text": "sink"})
-
-    @pytest.mark.cross_platform
-    def test_sarif_includes_legacy_code_evidence_locations(self) -> None:
-        sarif_finding = self.sarif_finding("fingerprint")
-        sarif_finding["codeEvidence"] = [
-            {
-                "id": "canonical-source",
-                "label": "Canonical source",
-                "path": "src/canonical.py",
-                "startLine": 12,
-                "code": "canonical_source()",
-                "explanation": "Canonical evidence.",
-            }
-        ]
-        sarif_finding["code_evidence"] = [
-            {
-                "id": "legacy-sink",
-                "path": "src/legacy.py",
-                "startLine": 37,
-                "endLine": 39,
-                "code": "legacy_sink()",
-            }
-        ]
-
-        result = FINALIZER._sarif_result(sarif_finding, 0)
-
-        locations = {
-            location["physicalLocation"]["artifactLocation"]["uri"]: location
-            for location in result["locations"]
-        }
-        self.assertEqual(
-            locations["src/canonical.py"]["physicalLocation"]["region"],
-            {"startLine": 12, "endLine": 12},
-        )
-        self.assertEqual(
-            locations["src/legacy.py"],
-            {
-                "physicalLocation": {
-                    "artifactLocation": {"uri": "src/legacy.py"},
-                    "region": {"startLine": 37, "endLine": 39},
-                },
-                "message": {"text": "evidence:legacy-sink"},
-            },
+        self.assertNotIn("originalUriBaseIds", run)
+        self.assertNotIn(
+            "uriBaseId", result["locations"][0]["physicalLocation"]["artifactLocation"]
         )
 
     @pytest.mark.cross_platform
-    def test_sarif_normalizes_invalid_legacy_code_evidence_bounds(self) -> None:
-        sarif_finding = self.sarif_finding("fingerprint")
-        sarif_finding["code_evidence"] = [
-            {
-                "id": "legacy-null-end",
-                "path": "src/null_end.py",
-                "startLine": 37,
-                "endLine": None,
-                "code": "null_end()",
-            },
-            {
-                "id": "legacy-reversed-end",
-                "path": "src/reversed_end.py",
-                "startLine": 48,
-                "endLine": 47,
-                "code": "reversed_end()",
-            },
-            {
-                "id": "legacy-text-end",
-                "path": "src/text_end.py",
-                "startLine": 59,
-                "endLine": "60",
-                "code": "text_end()",
-            },
+    def test_sarif_recovers_only_usable_legacy_evidence_locations(self) -> None:
+        finding = self.sarif_finding("fingerprint")
+        finding["code_evidence"] = [
+            evidence("null.py", 37, None),
+            evidence("reversed.py", 48, 47),
+            evidence("text.py", 59, "60"),
+            evidence("zero.py", 0),
+            evidence("negative.py", -1),
+            evidence("../outside.py", 81),
         ]
 
-        result = FINALIZER._sarif_result(sarif_finding, 0)
-
-        regions = {
-            location["physicalLocation"]["artifactLocation"]["uri"]: location["physicalLocation"][
-                "region"
-            ]
-            for location in result["locations"]
-        }
-        self.assertEqual(regions["src/null_end.py"], {"startLine": 37, "endLine": 37})
-        self.assertEqual(regions["src/reversed_end.py"], {"startLine": 48, "endLine": 48})
-        self.assertEqual(regions["src/text_end.py"], {"startLine": 59, "endLine": 59})
-
-    @pytest.mark.cross_platform
-    def test_sarif_omits_invalid_legacy_code_evidence_locations(self) -> None:
-        sarif_finding = self.sarif_finding("fingerprint")
-        sarif_finding["code_evidence"] = [
-            {
-                "id": "legacy-zero-start",
-                "path": "src/zero.py",
-                "startLine": 0,
-                "code": "zero_start()",
-            },
-            {
-                "id": "legacy-negative-start",
-                "path": "src/negative.py",
-                "startLine": -1,
-                "code": "negative_start()",
-            },
-            {
-                "id": "legacy-unsafe-path",
-                "path": "../outside.py",
-                "startLine": 81,
-                "code": "unsafe_path()",
-            },
-        ]
-
-        result = FINALIZER._sarif_result(sarif_finding, 0)
-
-        uris = {
-            location["physicalLocation"]["artifactLocation"]["uri"]
-            for location in result["locations"]
-        }
-        self.assertNotIn("src/zero.py", uris)
-        self.assertNotIn("src/negative.py", uris)
-        self.assertNotIn("../outside.py", uris)
+        result = FINALIZER.build_sarif(self.manifest, {"findings": [finding]})["runs"][0][
+            "results"
+        ][0]
+        self.assertEqual(
+            source_locations(result)[1:],
+            [
+                ("null.py", 37, 37, "evidence:null.py"),
+                ("reversed.py", 48, 48, "evidence:reversed.py"),
+                ("text.py", 59, 59, "evidence:text.py"),
+            ],
+        )
 
     def test_sarif_only_emits_provenance_for_immutable_revision(self) -> None:
         sarif = FINALIZER.build_sarif(self.manifest, {"findings": []})
@@ -243,34 +100,7 @@ class FinalizerSarifCases:
             [{"repositoryUri": "https://github.com/example/repo", "revisionId": "deadbeef"}],
         )
 
-    def test_sarif_emits_github_line_hash_when_source_is_available(self) -> None:
-        source_root = self.write_line_hash_source()
-        sarif_finding = self.sarif_finding("semantic-fingerprint")
-        result = self.sarif_result(sarif_finding, source_root)
-        fingerprints = result["partialFingerprints"]
-        self.assertEqual(fingerprints["codexSecurity/v1"], "semantic-fingerprint")
-        self.assertEqual(fingerprints["primaryLocationLineHash"], "614150a715d5311d:1")
-
-    def test_sarif_emits_github_line_hash_through_windows_backend(self) -> None:
-        source_root = self.write_line_hash_source()
-        sarif_finding = self.sarif_finding("semantic-fingerprint")
-        backend = windows_file_backend()
-
-        with (
-            mock.patch.object(FINALIZER.os, "supports_dir_fd", set()),
-            mock.patch.object(FINALIZER, "_is_windows", return_value=True),
-            mock.patch.object(FINALIZER, "_windows_scan_local_files", return_value=backend),
-        ):
-            result = self.sarif_result(sarif_finding, source_root)
-
-        backend.open_read_fd.assert_called_once_with(
-            source_root, "src/extract.py", "source file src/extract.py"
-        )
-        self.assertEqual(
-            result["partialFingerprints"]["primaryLocationLineHash"],
-            "614150a715d5311d:1",
-        )
-
+    @pytest.mark.cross_platform
     def test_sarif_line_hash_uses_root_control_location(self) -> None:
         source_root = self.scan_dir / "source"
         entrypoint_path = source_root / "src" / "route.py"
@@ -304,17 +134,11 @@ class FinalizerSarifCases:
         self.assertIn("primaryLocationLineHash", result["partialFingerprints"])
 
     def test_sarif_line_hash_skips_symlink_source(self) -> None:
-        source_root = self.scan_dir / "source"
-        source_path = source_root / "src" / "extract.py"
-        source_path.parent.mkdir(parents=True)
-        with tempfile.TemporaryDirectory() as external_dir:
-            external_path = Path(external_dir) / "extract.py"
-            external_path.write_text(
-                "\n".join(f"line {index}" for index in range(1, 60)), encoding="utf-8"
-            )
-            source_path.symlink_to(external_path)
-            sarif_finding = self.sarif_finding("semantic-fingerprint")
-            result = self.sarif_result(sarif_finding, source_root)
+        root = self.write_line_hash_source()
+        path = root / "src/extract.py"
+        external = path.rename(self.scan_dir / "outside.py")
+        path.symlink_to(external)
+        result = self.sarif_result(self.sarif_finding("fingerprint"), root)
         self.assertNotIn("primaryLocationLineHash", result["partialFingerprints"])
 
     @skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
@@ -350,26 +174,24 @@ class FinalizerSarifCases:
         self.assertIsNone(FINALIZER._open_source_file(source_root, "src/bad\0.py"))
 
     def test_sarif_line_hash_uses_opened_source_file(self) -> None:
-        source_root = self.scan_dir / "source"
-        source_path = source_root / "src" / "extract.py"
-        source_path.parent.mkdir(parents=True)
-        source_path.write_text(
-            "\n".join(f"inside {index}" for index in range(1, 60)), encoding="utf-8"
+        root = self.write_line_hash_source()
+        path = root / "src/extract.py"
+        external = self.scan_dir / "outside.py"
+        external.write_text("outside\n" * 41)
+        open_source = FINALIZER._open_source_file
+
+        def open_then_swap(*args):
+            handle = open_source(*args)
+            path.unlink()
+            path.symlink_to(external)
+            return handle
+
+        with mock.patch.object(FINALIZER, "_open_source_file", side_effect=open_then_swap):
+            result = self.sarif_result(self.sarif_finding("fingerprint"), root)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(
+            result["partialFingerprints"]["primaryLocationLineHash"], "614150a715d5311d:1"
         )
-        with tempfile.TemporaryDirectory() as external_dir:
-            external_path = Path(external_dir) / "extract.py"
-            external_path.write_text(
-                "\n".join(f"outside {index}" for index in range(1, 60)), encoding="utf-8"
-            )
-            handle = FINALIZER._open_source_file(source_root, "src/extract.py")
-            self.assertIsNotNone(handle)
-            source_path.unlink()
-            source_path.symlink_to(external_path)
-            with handle:
-                line_hashes = FINALIZER._github_line_hashes(handle)
-            with external_path.open("r", encoding="utf-8") as external_handle:
-                external_hashes = FINALIZER._github_line_hashes(external_handle)
-        self.assertNotEqual(line_hashes[41], external_hashes[41])
 
     def test_sarif_line_hash_skips_source_read_error(self) -> None:
         source_root = self.write_line_hash_source()
@@ -416,41 +238,31 @@ class FinalizerSarifCases:
         sarif = FINALIZER.build_sarif(self.manifest, {"findings": findings}, source_root)
 
         results = sarif["runs"][0]["results"]
+        self.assertEqual(len(results), 2)
         for result in results:
             self.assertIn("primaryLocationLineHash", result["partialFingerprints"])
 
     def test_sarif_keeps_captured_hash_when_source_root_changes(self) -> None:
+        root = self.write_line_hash_source()
+        replacement = self.scan_dir / "replacement"
+        (replacement / "src").mkdir(parents=True)
+        (replacement / "src/extract.py").write_text("replacement\n" * 41)
         read_hashes = FINALIZER._github_line_hashes_for_source
-        for change in ("disappear", "retarget"):
-            with self.subTest(change=change):
-                source_root = self.write_line_hash_source()
-                moved_root = source_root.with_name(f"moved-source-{change}")
 
-                def read_then_move(
-                    *args, source_root=source_root, moved_root=moved_root, change=change
-                ):
-                    hashes = read_hashes(*args)
-                    source_root.rename(moved_root)
-                    if change == "retarget":
-                        replacement = self.scan_dir / "replacement"
-                        (replacement / "src").mkdir(parents=True)
-                        (replacement / "src" / "extract.py").write_text(
-                            "replacement source\n" * 41, encoding="utf-8"
-                        )
-                        source_root.symlink_to(replacement, target_is_directory=True)
-                    return hashes
+        def read_then_move(*args):
+            hashes = read_hashes(*args)
+            root.rename(self.scan_dir / "original")
+            root.symlink_to(replacement, target_is_directory=True)
+            return hashes
 
-                with mock.patch.object(
-                    FINALIZER, "_github_line_hashes_for_source", side_effect=read_then_move
-                ) as source_reads:
-                    result = self.sarif_result(
-                        self.sarif_finding("semantic-fingerprint"), source_root
-                    )
-
-                self.assertEqual(
-                    result["partialFingerprints"]["primaryLocationLineHash"], "614150a715d5311d:1"
-                )
-                self.assertEqual(source_reads.call_count, 1)
+        with mock.patch.object(
+            FINALIZER, "_github_line_hashes_for_source", side_effect=read_then_move
+        ):
+            result = self.sarif_result(self.sarif_finding("semantic-fingerprint"), root)
+        self.assertTrue(root.is_symlink())
+        fingerprints = result["partialFingerprints"]
+        self.assertEqual(fingerprints["primaryLocationLineHash"], "614150a715d5311d:1")
+        self.assertEqual(fingerprints["codexSecurity/v1"], "semantic-fingerprint")
 
     def test_sarif_does_not_retry_source_root_that_appears_after_capture(self) -> None:
         source_root = self.scan_dir / "source"

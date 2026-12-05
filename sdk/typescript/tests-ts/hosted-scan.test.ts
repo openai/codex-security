@@ -671,7 +671,7 @@ async function hostedDraftTool(
   return {
     [Symbol.asyncDispose]: client.close,
     read(threadId: string) {
-      return client.request("tools/call", {
+      return client.callTool({
         name: "read_codex_security_artifact",
         _meta: { "openai/threadId": threadId },
         arguments: {
@@ -682,7 +682,7 @@ async function hostedDraftTool(
       });
     },
     draft(threadId?: string) {
-      return client.request("tools/call", {
+      return client.callTool({
         name: "record_codex_security_scan_draft",
         _meta: { "openai/threadId": threadId },
         arguments: {

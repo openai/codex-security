@@ -1,16 +1,12 @@
 import { spawn } from "node:child_process";
-import {
-  existsSync,
-  readSync,
-  renameSync,
-  writeFileSync,
-  writeSync,
-} from "node:fs";
+import { existsSync, readSync, writeFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const [mode, release, role] = process.argv.slice(2);
+// Bound both processes if the test runner itself exits.
+setTimeout(() => process.exit(1), 30_000).unref();
 if (role === "holder") {
   process.send("ready");
   const finish = () => {
@@ -23,9 +19,11 @@ if (role === "holder") {
     if (!["late", "command-late", "archive-committed"].includes(mode)) finish();
     const diagnostic = Buffer.from("late café 日本語 😀\n");
     process.stderr.write(diagnostic.subarray(0, 9), () => {
-      setImmediate(() => {
+      const tail = setInterval(() => {
+        if (!existsSync(release + ".tail")) return;
+        clearInterval(tail);
         process.stderr.write(diagnostic.subarray(9), finish);
-      });
+      }, 10);
     });
   }, 10);
 } else {
@@ -40,12 +38,14 @@ if (role === "holder") {
     },
   );
   await new Promise((resolve) => holder.once("message", resolve));
+  if (!mode.startsWith("command-") && !mode.startsWith("archive-")) {
+    process.on("SIGTERM", () => {
+      if (mode === "active") writeFileSync(`${release}.ignored`, "");
+      else process.exit(0);
+    });
+  }
+  writeFileSync(`${release}.ready`, "");
   if (mode.startsWith("command-") || mode.startsWith("archive-")) {
-    writeFileSync(
-      `${release}.ready.tmp`,
-      JSON.stringify({ parentPid: process.pid, holderPid: holder.pid }),
-    );
-    renameSync(`${release}.ready.tmp`, `${release}.ready`);
     if (mode === "command-active" || mode === "archive-pending") {
       setInterval(() => {}, 1000);
       await new Promise(() => {});
@@ -65,16 +65,6 @@ if (role === "holder") {
     );
     process.exit(mode === "command-failure" ? 7 : 0);
   }
-  process.on("SIGTERM", () => {
-    if (mode === "active") process.send("ignored-term");
-    else process.exit(0);
-  });
-  process.send({ holderPid: holder.pid });
-  // Exit and IPC delivery can race; wait until the parent observes readiness.
-  await new Promise((resolve) => {
-    process.once("message", resolve);
-    process.send("ready");
-  });
   if (mode === "abandoned" || mode === "late") process.exit(0);
   setInterval(() => {}, 1000);
   const send = (message, completeLine = true) => {

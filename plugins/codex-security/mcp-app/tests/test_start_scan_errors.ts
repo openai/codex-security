@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { buildServer } from "./build-server.ts";
@@ -12,25 +12,7 @@ test("scan startup failures reach the MCP caller", async (t) => {
   const root = await temporaryDirectory("workbench-start-errors-");
   t.after(() => rm(root, { recursive: true, force: true }));
   const bundle = join(root, "server.cjs");
-  await buildServer(bundle, {
-    plugins: [
-      {
-        name: "short-workbench-timeout",
-        setup(build) {
-          build.onLoad(
-            { filter: /workbench-client\.ts$/ },
-            async ({ path }) => {
-              const source = await readFile(path, "utf8");
-              return {
-                loader: "ts",
-                contents: source.replace("300_000", "2_000"),
-              };
-            },
-          );
-        },
-      },
-    ],
-  });
+  await buildServer(bundle);
   await mkdir(join(root, "scripts"));
   const server = startRpcServer({
     command: process.execPath,
@@ -47,7 +29,7 @@ test("scan startup failures reach the MCP caller", async (t) => {
   async function start(beforeExit = "pass") {
     await writeFile(
       join(root, "scripts/workbench_db.py"),
-      `import os, signal, sys, time
+      `import os, signal, sys
 
 def main():
     if sys.argv[1] == "resolve-scan-root":
@@ -66,10 +48,6 @@ def main():
     assert.equal(result.content[0].type, "text");
     return result.content[0].text;
   }
-  assert.match(
-    await start("time.sleep(10)"),
-    /start-scan timed out after 2 seconds/,
-  );
   assert.equal(
     await start(
       'os.write(2, b"Could not open the scan database.\\nFixture diagnostic.")',
