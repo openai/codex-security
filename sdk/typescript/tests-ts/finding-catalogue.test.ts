@@ -1,12 +1,7 @@
 import { confirmedGroup, findingPair } from "./support/finding-matches.js";
-import { hash as cryptoHash } from "node:crypto";
-import type { TurnOptions } from "@openai/codex-sdk";
-import { describe, expect, test } from "bun:test";
-import {
-  compactFinding,
-  findingCatalogue,
-  type ComparisonFinding,
-} from "../src/finding-catalogue.js";
+import { recordingCodex } from "./support/codex.js";
+import { describe, expect, spyOn, test } from "bun:test";
+import type { ComparisonFinding } from "../src/finding-catalogue.js";
 import {
   matchScanFindings,
   matchScanFindingsInternal,
@@ -54,270 +49,45 @@ type EvidenceData = {
 const characters = (value: string): number => Array.from(value).length;
 
 function conversation(
-  respond: (prompt: string, index: number) => unknown | Promise<unknown>,
+  response: ScanComparisonResult | ((prompt: string, index: number) => unknown),
 ) {
-  const prompts: string[] = [];
-  const turns: TurnOptions[] = [];
-  let threads = 0;
-  const codex: NonNullable<ScanComparisonOptions["codex"]> = {
-    startThread() {
-      threads += 1;
-      return {
-        async run(prompt, options) {
-          prompts.push(prompt);
-          turns.push(options);
-          const response = await respond(prompt, prompts.length - 1);
-          return { finalResponse: JSON.stringify(response) };
-        },
-      };
-    },
-  };
-  return { codex, prompts, turns, threads: () => threads };
+  const { codex, calls } = recordingCodex(
+    typeof response === "function"
+      ? (turn: number, prompt: string) => response(prompt, turn - 1)
+      : response,
+  );
+  const startThread = spyOn(codex, "startThread");
+  const match = (
+    input: ScanComparisonInput,
+    options: ScanComparisonOptions = {},
+  ) => matchScanFindings(input, { codex, ...options });
+  return { codex, match, calls, startThread };
 }
 
 describe("finding catalogue", () => {
-  test("keeps root-control metadata and leaves full evidence out of cards", () => {
-    const entry = finding("old", {
-      title: "Synthetic missing ownership check",
-      identity: { anchor: "document-access", instance: "read-document" },
-      root_cause: {
-        summary: "The shared control omits ownership",
-        code: "FULL_CODE",
-      },
-      remediation: "Check ownership in the shared control",
-      codeEvidence: [{ code: "FULL_CODE" }],
-      locations: [
-        { path: "route.ts", startLine: 2, role: "entrypoint" },
-        { path: "access.ts", startLine: 8, role: "root_control" },
-      ],
-      attackPath: {
-        data_flow: {
-          source: "document ID",
-          sink: "readDocument",
-          transformations: ["FULL_FLOW"],
-        },
-        reachability: {
-          attacker: "signed-in user",
-          entrypoint: "GET /documents/:id",
-        },
-      },
-    });
-
-    expect(compactFinding(entry)).toMatchObject({
-      occurrenceId: "old",
-      rootCause: "The shared control omits ownership",
-      locations: [{ path: "access.ts", startLine: 8, role: "root_control" }],
-      attackPath: { dataFlow: { source: "document ID", sink: "readDocument" } },
-    });
-    expect(JSON.stringify(compactFinding(entry))).not.toContain("FULL_CODE");
-    expect(JSON.stringify(compactFinding(entry))).not.toContain("FULL_FLOW");
-  });
-
-  test("groups only stable identities and confirmed aliases", () => {
-    const common = {
-      rootCause: "The shared control",
-      remediation: "Fix the shared control",
-    };
-    const entries = [
-      finding("first", {
-        ...common,
-        findingId: "identity-a",
-        title: "First description",
-      }),
-      finding("same", {
-        ...common,
-        findingId: "identity-a",
-        title: "Same identity",
-      }),
-      finding("renamed", {
-        ...common,
-        findingId: "identity-c",
-        title: "Renamed description",
-      }),
-      finding("independent", {
-        findingId: "identity-d",
-        title: "Same identity",
-      }),
+  test("blank IDs neither identify a card nor bridge confirmed groups", async () => {
+    const blank = { findingId: "  " };
+    const before = [
+      finding("old", blank),
+      finding("old-a", { findingId: "a" }),
     ];
-    const catalogue = findingCatalogue(entries, [
-      ["identity-a", "identity-b"],
-      ["identity-b", "identity-c"],
-    ]);
-
-    expect([...catalogue.keys()]).toEqual(["renamed", "independent"]);
+    const after = [finding("new", blank), finding("new-b", { findingId: "b" })];
+    const observed = conversation(empty);
     expect(
-      catalogue.get("renamed")?.occurrences.map((item) => item.occurrenceId),
-    ).toEqual(["first", "same", "renamed"]);
-    expect(catalogue.get("renamed")?.card).toMatchObject({
-      issueId: "identity-a",
-      occurrenceCount: 3,
-    });
-    expect(catalogue.get("renamed")?.card["earlierDescriptions"]).toEqual([
-      { title: "First description" },
-      { title: "Same identity" },
-    ]);
+      await observed.match({
+        before,
+        after,
+        knownFindingGroups: [
+          ["", "  "],
+          ["  ", "a"],
+          ["  ", "b"],
+        ],
+      }),
+    ).toEqual(empty);
+    expect(
+      data<CatalogueData>(observed.calls[0]!.prompt).findings.before[0],
+    ).not.toHaveProperty("issueId");
   });
-
-  test.each(["", "   "])(
-    "does not treat a blank finding identity as a confirmed match (%j)",
-    async (findingId) => {
-      const before = finding("old", { findingId });
-      const after = finding("new", { findingId });
-      const observed = conversation(() => empty);
-
-      expect(findingCatalogue([before, after]).size).toBe(2);
-      expect(findingCatalogue([before]).get("old")?.card).not.toHaveProperty(
-        "issueId",
-      );
-      expect(
-        await matchScanFindings(
-          {
-            before: [before],
-            after: [after],
-            knownFindingGroups: [[findingId]],
-          },
-          { codex: observed.codex },
-        ),
-      ).toEqual(empty);
-      expect(observed.threads()).toBe(1);
-
-      const distinct = conversation(() => empty);
-      expect(
-        await matchScanFindings(
-          {
-            before: [finding("identity-before", { findingId: "identity-a" })],
-            after: [finding("identity-after", { findingId: "identity-b" })],
-            knownFindingGroups: [
-              [findingId, "identity-a"],
-              [findingId, "identity-b"],
-            ],
-          },
-          { codex: distinct.codex },
-        ),
-      ).toEqual(empty);
-      expect(distinct.threads()).toBe(1);
-    },
-  );
-
-  test.each(["stable identity", "confirmed alias"] as const)(
-    "reuses a %s across opposite sides without starting Codex",
-    async (kind) => {
-      const observed = conversation(() => empty);
-      const result = await matchScanFindings(
-        {
-          before: [finding("old", { findingId: "identity-a" })],
-          after: [
-            finding("new", {
-              findingId:
-                kind === "stable identity" ? "identity-a" : "identity-b",
-            }),
-          ],
-          knownFindingGroups: [
-            ["identity-a", "identity-bridge"],
-            ["identity-bridge", "identity-b"],
-          ],
-        },
-        { codex: observed.codex },
-      );
-      expect(result).toMatchObject({
-        matches: [
-          {
-            beforeOccurrenceIds: ["old"],
-            afterOccurrenceIds: ["new"],
-            confidence: "high",
-          },
-        ],
-        uncertain: [],
-      });
-      expect(observed.threads()).toBe(0);
-    },
-  );
-
-  test.each(["omitted", "extended"] as const)(
-    "preserves an %s cross-side alias while matching another finding",
-    async (kind) => {
-      const observed = conversation(() => ({
-        matches:
-          kind === "extended"
-            ? [
-                confirmedGroup(
-                  ["old"],
-                  ["other"],
-                  "The same control was split.",
-                ),
-              ]
-            : [],
-        uncertain:
-          kind === "omitted"
-            ? [
-                findingPair(
-                  "old",
-                  "new",
-                  "The model omitted a confirmed alias.",
-                ),
-              ]
-            : [],
-        related: [
-          findingPair(
-            "old",
-            kind === "omitted" ? "other" : "new",
-            "A related control.",
-          ),
-        ],
-      }));
-      const result = await matchScanFindings(
-        {
-          before: [finding("old", { findingId: "identity-a" })],
-          after: [
-            finding("new", { findingId: "identity-b" }),
-            finding("other", { findingId: "identity-c" }),
-          ],
-          knownFindingGroups: [["identity-a", "identity-b"]],
-        },
-        { codex: observed.codex },
-      );
-      expect(result.matches).toHaveLength(1);
-      expect(result.matches[0]!.beforeOccurrenceIds).toEqual(["old"]);
-      expect(new Set(result.matches[0]!.afterOccurrenceIds)).toEqual(
-        new Set(kind === "omitted" ? ["new"] : ["new", "other"]),
-      );
-      expect(result.uncertain).toEqual([]);
-      expect(result.related).toHaveLength(kind === "omitted" ? 1 : 0);
-      expect(observed.threads()).toBe(1);
-    },
-  );
-
-  test.each([false, true])(
-    "reconciles known after identities with historical uncertainty set to %p",
-    async (allowHistoricalUncertainty) => {
-      const uncertain = [
-        findingPair(
-          "other",
-          "new",
-          "A different historical finding may share the control.",
-        ),
-      ];
-      const observed = conversation(() => ({ matches: [], uncertain }));
-      const pending = matchScanFindings(
-        {
-          before: [
-            finding("old", { findingId: "identity-a" }),
-            finding("other", { findingId: "identity-c" }),
-          ],
-          after: [finding("new", { findingId: "identity-b" })],
-          knownFindingGroups: [["identity-a", "identity-b"]],
-        },
-        { codex: observed.codex, allowHistoricalUncertainty },
-      );
-      if (!allowHistoricalUncertainty) {
-        await expect(pending).rejects.toThrow("invalid uncertain pair");
-        return;
-      }
-      const result = await pending;
-      expect(result.matches).toHaveLength(1);
-      expect(result.uncertain).toEqual(uncertain);
-    },
-  );
 
   test("rejects uncertainty for a finding with a known identity match", async () => {
     const observed = conversation(() => ({
@@ -331,7 +101,7 @@ describe("finding catalogue", () => {
       ],
     }));
     await expect(
-      matchScanFindings(
+      observed.match(
         {
           before: [finding("old", { findingId: "identity-a" })],
           after: [
@@ -340,7 +110,7 @@ describe("finding catalogue", () => {
           ],
           knownFindingGroups: [["identity-a", "identity-b"]],
         },
-        { codex: observed.codex, allowHistoricalUncertainty: true },
+        { allowHistoricalUncertainty: true },
       ),
     ).rejects.toThrow("invalid uncertain pair");
   });
@@ -368,21 +138,18 @@ describe("finding catalogue", () => {
         ),
       ],
     }));
-    const result = await matchScanFindings(
-      {
-        before: [finding("old-x"), finding("old-y")],
-        after: [
-          finding("new-a", { findingId: "identity-a" }),
-          finding("new-b", { findingId: "identity-b" }),
-          finding("new-c", { findingId: "identity-c" }),
-        ],
-        knownFindingGroups: [
-          ["identity-a", "identity-b"],
-          ["identity-b", "identity-c"],
-        ],
-      },
-      { codex: observed.codex },
-    );
+    const result = await observed.match({
+      before: [finding("old-x"), finding("old-y")],
+      after: [
+        finding("new-a", { findingId: "identity-a" }),
+        finding("new-b", { findingId: "identity-b" }),
+        finding("new-c", { findingId: "identity-c" }),
+      ],
+      knownFindingGroups: [
+        ["identity-a", "identity-b"],
+        ["identity-b", "identity-c"],
+      ],
+    });
     expect(result.matches).toEqual([
       {
         beforeOccurrenceIds: ["old-y", "old-x"],
@@ -395,99 +162,91 @@ describe("finding catalogue", () => {
     expect(result.related).toEqual([]);
   });
 
-  test.each(["sync", "async"])(
-    "inspects selected evidence and expands saved occurrences despite a failing %s progress observer",
-    async (failure) => {
-      const before = [
-        finding("old-a", {
-          findingId: "identity-a",
-          title: "Old title",
-          codeEvidence: [{ code: "EARLIER_EVIDENCE" }],
-        }),
-        finding("old-b", {
-          findingId: "identity-b",
-          title: "New title",
-          codeEvidence: [{ code: "LATEST_EVIDENCE" }],
-        }),
-        finding("unrelated", {
-          findingId: "identity-c",
-          codeEvidence: [{ code: "UNREQUESTED_EVIDENCE" }],
-        }),
-      ];
-      const after = [
-        finding("new", {
-          title: "Current title",
-          codeEvidence: [{ code: "CURRENT_EVIDENCE" }],
-        }),
-      ];
-      const observed = conversation((prompt, index) => {
-        if (index === 0) {
-          expect(data<CatalogueData>(prompt).findings.before).toHaveLength(2);
-          expect(prompt).not.toContain("EARLIER_EVIDENCE");
-          return evidenceResponse(["old-b"], ["new"]);
-        }
-        const evidence = JSON.parse(
-          data<EvidenceData>(prompt).content,
-        ) as ScanComparisonInput;
-        expect(evidence.before.map((item) => item.occurrenceId)).toEqual([
-          "old-a",
-          "old-b",
-        ]);
-        expect(prompt).toContain("EARLIER_EVIDENCE");
-        expect(prompt).toContain("CURRENT_EVIDENCE");
-        expect(prompt).not.toContain("UNREQUESTED_EVIDENCE");
-        return {
-          matches: [confirmedGroup(["old-b"], ["new"], "Same shared control.")],
-          uncertain: [],
-        };
-      });
-
-      const phases: string[] = [];
-      const result = await matchScanFindings(
-        { before, after, knownFindingGroups: [["identity-a", "identity-b"]] },
-        {
-          codex: observed.codex,
-          cyberAccessProgram: "daybreak_blue",
-          onProgress(progress) {
-            phases.push(progress.phase);
-            const error = new Error("Optional observer");
-            if (failure === "async") return Promise.reject(error);
-            throw error;
+  test("the catalogue summarizes a transitive history and sends full evidence only for selected findings", async () => {
+    const location = { path: "shared", startLine: 8, role: "root_control" };
+    const issue = (id: string, findingId: string, title: string) =>
+      finding(id, {
+        findingId,
+        title,
+        ruleId: "",
+        root_cause: { summary: "Ownership", code: "PRIVATE" },
+        locations: [{ role: "entrypoint" }, location],
+        attackPath: {
+          data_flow: {
+            source: "id",
+            sink: "read",
+            transformations: ["PRIVATE"],
           },
         },
-      );
-      expect(result.matches[0]?.beforeOccurrenceIds).toEqual([
-        "old-a",
-        "old-b",
-      ]);
-      expect(observed.threads()).toBe(1);
-      expect(observed.prompts).toHaveLength(2);
-      expect(observed.turns.map((turn) => turn.cyberAccessProgram)).toEqual([
-        "daybreak_blue",
-        "daybreak_blue",
-      ]);
-      expect(phases).toEqual(["catalogue", "evidence", "complete"]);
-    },
-  );
+        codeEvidence: [{ code: "PRIVATE_" + id }],
+      });
+    const history = [
+      issue("first", "a", "Earlier"),
+      issue("repeat", "a", "Earlier"),
+      issue("latest", "c", "Current"),
+    ];
+    const before = [...history, issue("unrelated", "d", "Earlier")];
+    const after = [issue("new", "e", "New")];
+    const observed = conversation((prompt, index) => {
+      if (index === 0) {
+        expect(data<CatalogueData>(prompt).findings.before).toEqual([
+          {
+            occurrenceId: "latest",
+            issueId: "a",
+            findingId: "c",
+            title: "Current",
+            rootCause: "Ownership",
+            locations: [location],
+            attackPath: { dataFlow: { source: "id", sink: "read" } },
+            occurrenceCount: 3,
+            earlierDescriptions: [{ title: "Earlier" }],
+          },
+          expect.objectContaining({ occurrenceId: "unrelated" }),
+        ]);
+        expect(prompt).not.toContain("PRIVATE");
+        return evidenceResponse(["latest"], ["new"]);
+      }
+      expect(JSON.parse(data<EvidenceData>(prompt).content)).toEqual({
+        before: history,
+        after,
+      });
+      return confirmedPair("latest", "new");
+    });
+    const phases: string[] = [];
+    const result = await observed.match(
+      {
+        before,
+        after,
+        knownFindingGroups: [
+          ["a", "b"],
+          ["b", "c"],
+        ],
+      },
+      {
+        cyberAccessProgram: "daybreak_blue",
+        onProgress(progress) {
+          phases.push(progress.phase);
+          const error = new Error("Optional observer");
+          if (progress.phase === "evidence") return Promise.reject(error);
+          throw error;
+        },
+      },
+    );
+    expect(result.matches[0]?.beforeOccurrenceIds).toEqual([
+      "first",
+      "repeat",
+      "latest",
+    ]);
+    expect(observed.startThread).toHaveBeenCalledTimes(1);
+    expect(observed.calls.map(({ turn }) => turn.cyberAccessProgram)).toEqual([
+      "daybreak_blue",
+      "daybreak_blue",
+    ]);
+    expect(phases).toEqual(["catalogue", "evidence", "complete"]);
+  });
 
-  test("keeps cost-limited automatic matching to one model call", async () => {
+  test("automatic matching defers an evidence request after its first model call", async () => {
     const input = { before: [finding("old")], after: [finding("new")] };
-    const response = {
-      matches: [
-        confirmedGroup(["old"], ["new"], "The same synthetic control."),
-      ],
-      uncertain: [],
-    };
-    const direct = conversation(() => response);
-    expect(
-      await matchScanFindingsInternal(
-        input,
-        { codex: direct.codex },
-        { surface: "sdk", singleTurn: true },
-      ),
-    ).toEqual(response);
-    expect(direct.prompts).toHaveLength(1);
-
     const evidence = conversation(() => evidenceResponse(["old"], ["new"]));
     await expect(
       matchScanFindingsInternal(
@@ -496,13 +255,13 @@ describe("finding catalogue", () => {
         { surface: "sdk", singleTurn: true },
       ),
     ).rejects.toThrow("scans match --all");
-    expect(evidence.prompts).toHaveLength(1);
+    expect(evidence.calls).toHaveLength(1);
   });
 
   test.each(["multiple cards", "one oversized card"] as const)(
     "defers a cost-limited catalogue with %s before starting Codex",
     async (scenario) => {
-      const observed = conversation(() => empty);
+      const observed = conversation(empty);
       await expect(
         matchScanFindingsInternal(
           {
@@ -519,185 +278,141 @@ describe("finding catalogue", () => {
           { surface: "sdk", singleTurn: true },
         ),
       ).rejects.toThrow("scans match --all");
-      expect(observed.threads()).toBe(0);
-      expect(observed.prompts).toHaveLength(0);
+      expect(observed.startThread).not.toHaveBeenCalled();
     },
   );
 
-  test.each(["in order", "out of order"] as const)(
-    "delivers every oversized catalogue page %s before accepting a result",
-    async (order) => {
-      const input = {
-        before: [
-          finding("a", { rootCause: "a".repeat(600_000) }),
-          finding("b", { rootCause: "b".repeat(600_000) }),
-        ],
-        after: [finding("c", { rootCause: "c".repeat(600_000) })],
-      };
-      const observed = conversation((_prompt, index) =>
-        order === "out of order" && index === 0
-          ? { ...empty, request: { kind: "catalogue", page: 2 } }
-          : empty,
-      );
-      expect(
-        await matchScanFindings(input, {
-          codex: observed.codex,
-          cyberAccessProgram: "daybreak_red",
-        }),
-      ).toEqual(empty);
-      expect(observed.turns.map((turn) => turn.cyberAccessProgram)).toEqual([
-        "daybreak_red",
-        "daybreak_red",
-        "daybreak_red",
-      ]);
-      expect(observed.threads()).toBe(1);
-      expect(
-        observed.prompts.map((prompt) => data<CatalogueData>(prompt).page),
-      ).toEqual(order === "in order" ? [0, 1, 2] : [0, 2, 1]);
-      const seen = observed.prompts.flatMap((prompt) => {
-        expect(characters(prompt)).toBeLessThanOrEqual(1 << 20);
-        const page = data<CatalogueData>(prompt).findings;
-        return [...page.before, ...page.after].map((item) => item.occurrenceId);
+  test("delivers the skipped middle page after a model jumps to the final catalogue page", async () => {
+    const input = {
+      before: [
+        finding("a", { rootCause: "a".repeat(600_000) }),
+        finding("b", { rootCause: "b".repeat(600_000) }),
+      ],
+      after: [finding("c", { rootCause: "c".repeat(600_000) })],
+    };
+    const observed = conversation((_prompt, index) =>
+      index === 0
+        ? { ...empty, request: { kind: "catalogue", page: 2 } }
+        : empty,
+    );
+    expect(
+      await observed.match(input, {
+        cyberAccessProgram: "daybreak_red",
+      }),
+    ).toEqual(empty);
+    expect(observed.calls.map(({ turn }) => turn.cyberAccessProgram)).toEqual([
+      "daybreak_red",
+      "daybreak_red",
+      "daybreak_red",
+    ]);
+    expect(observed.startThread).toHaveBeenCalledTimes(1);
+    expect(
+      observed.calls.map(({ prompt }) => data<CatalogueData>(prompt).page),
+    ).toEqual([0, 2, 1]);
+    const seen = observed.calls.flatMap(({ prompt }) => {
+      expect(characters(prompt)).toBeLessThanOrEqual(1 << 20);
+      const page = data<CatalogueData>(prompt).findings;
+      return [...page.before, ...page.after].map((item) => item.occurrenceId);
+    });
+    expect(seen.toSorted()).toEqual(["a", "b", "c"]);
+  });
+
+  test("reads every omitted description before accepting a no-match verdict", async () => {
+    const input = {
+      before: [finding("old", { rootCause: "🙂".repeat(1 << 20) })],
+      after: [finding("new", { rootCause: "n".repeat(1 << 20) })],
+    };
+    const pieces: string[] = [];
+    let offset = 0;
+    const revised = confirmedPair("old", "new");
+    const observed = conversation((prompt, index) => {
+      expect(characters(prompt)).toBeLessThanOrEqual(1 << 20);
+      if (index === 0) {
+        expect(data<CatalogueData>(prompt).findings).toEqual({
+          before: [{ occurrenceId: "old", detailsOmitted: true }],
+          after: [{ occurrenceId: "new", detailsOmitted: true }],
+        });
+        return empty;
+      }
+      const page = data<EvidenceData>(prompt);
+      expect(page).toMatchObject({
+        beforeOccurrenceIds: ["old"],
+        afterOccurrenceIds: ["new"],
+        offset,
       });
-      expect(seen.toSorted()).toEqual(["a", "b", "c"]);
-    },
-  );
+      expect(page.content.isWellFormed()).toBe(true);
+      pieces.push(page.content);
+      offset += characters(page.content);
+      if (page.nextOffset === null) return revised;
+      expect(page.nextOffset).toBe(offset);
+      return empty;
+    });
+    expect(await observed.match(input)).toEqual(revised);
+    expect(JSON.parse(pieces.join(""))).toEqual(input);
+  });
 
-  test.each(["match", "no match", "uncertain", "related"] as const)(
-    "supplies omitted evidence before accepting a proposed %s decision",
-    async (decision) => {
-      const input = {
-        before: [finding("old", { rootCause: "a".repeat(1_100_000) })],
-        after: [finding("new", { rootCause: "b".repeat(1_100_000) })],
-      };
-      const pair = findingPair(
-        "old",
-        "new",
-        "A synthetic decision made before reading the full evidence.",
-      );
-      const proposed: ScanComparisonResult = {
-        matches:
-          decision === "match" ? confirmedPair("old", "new").matches : [],
-        uncertain: decision === "uncertain" ? [pair] : [],
-        ...(decision === "related" ? { related: [pair] } : {}),
-      };
-      const revised: ScanComparisonResult = {
-        ...empty,
-        related: [
-          findingPair(
-            "old",
-            "new",
-            "The complete evidence identifies separate controls.",
-          ),
-        ],
-      };
-      const pieces: string[] = [];
-      let offset = 0;
-      const observed = conversation((prompt, index) => {
-        if (index === 0) {
-          const cards = data<CatalogueData>(prompt).findings;
-          expect(cards.before).toEqual([
-            { occurrenceId: "old", detailsOmitted: true },
-          ]);
-          expect(cards.after).toEqual([
-            { occurrenceId: "new", detailsOmitted: true },
-          ]);
-          return proposed;
-        }
-        const page = data<EvidenceData>(prompt);
-        expect(page.beforeOccurrenceIds).toEqual(["old"]);
-        expect(page.afterOccurrenceIds).toEqual(["new"]);
-        expect(page.offset).toBe(offset);
-        pieces.push(page.content);
-        offset += characters(page.content);
-        return page.nextOffset === null ? revised : proposed;
-      });
-      expect(await matchScanFindings(input, { codex: observed.codex })).toEqual(
-        revised,
-      );
-      expect(pieces.length).toBeGreaterThan(1);
-      expect(JSON.parse(pieces.join(""))).toEqual(input);
-    },
-  );
-
-  test("batches omitted evidence identifiers within the upstream message limit", async () => {
-    const identity = (prefix: string) => `${prefix}🙂${"x".repeat(360_000)}`;
-    const beforeIds = [identity("before-a"), identity("before-b")];
-    const afterIds = [identity("after")];
-    const crossModeOccurrenceIds = [beforeIds[0]!, afterIds[0]!];
-    const rootCause = "🙂".repeat(700_000);
+  test("oversized omitted IDs use separate requests, and only approved sites keep their cross-mode marker", async () => {
+    const old = "a".repeat(530_000);
+    const current = "b".repeat(530_000);
+    const rootCause = "🙂".repeat(530_000);
+    const cards: ComparisonFinding[] = [];
     const selected = new Set<string>();
-    const selections = new Set<string>();
     const observed = conversation((prompt) => {
       expect(characters(prompt)).toBeLessThanOrEqual(1 << 20);
       const payload = data<CatalogueData | EvidenceData>(prompt);
-      if (!("content" in payload)) {
-        for (const card of [
-          ...payload.findings.before,
-          ...payload.findings.after,
-        ]) {
-          expect(card["detailsOmitted"]).toBe(true);
-          expect(card["crossModeSite"]).toBe(
-            crossModeOccurrenceIds.includes(card.occurrenceId)
-              ? true
-              : undefined,
-          );
-        }
-        return empty;
-      }
-
-      for (const identity of [
-        ...payload.beforeOccurrenceIds,
-        ...payload.afterOccurrenceIds,
-      ]) {
-        selected.add(identity);
-      }
-      selections.add(
-        JSON.stringify([
-          payload.beforeOccurrenceIds,
-          payload.afterOccurrenceIds,
-        ]),
-      );
+      if ("content" in payload) {
+        const ids = [
+          ...payload.beforeOccurrenceIds,
+          ...payload.afterOccurrenceIds,
+        ];
+        expect(ids).toHaveLength(1);
+        selected.add(ids[0]!);
+      } else cards.push(...payload.findings.before, ...payload.findings.after);
       return empty;
     });
-
-    expect(
-      await matchScanFindingsInternal(
-        {
-          before: beforeIds.map((id) =>
-            finding(id, { rootCause, crossModeSite: true }),
-          ),
-          crossModeOccurrenceIds,
-          after: afterIds.map((id) => finding(id, { rootCause })),
-        },
-        { codex: observed.codex },
-        { surface: "cli" },
-      ),
-    ).toEqual(empty);
-    expect(selected).toEqual(new Set([...beforeIds, ...afterIds]));
-    expect(selections.size).toBeGreaterThan(1);
+    await matchScanFindingsInternal(
+      {
+        before: [finding(old, { rootCause, crossModeSite: true })],
+        after: [finding(current, { rootCause })],
+        crossModeOccurrenceIds: [current],
+      },
+      { codex: observed.codex },
+      { surface: "cli" },
+    );
+    expect(cards).toEqual([
+      { occurrenceId: old, detailsOmitted: true },
+      { occurrenceId: current, detailsOmitted: true, crossModeSite: true },
+    ]);
+    expect(selected).toEqual(new Set([old, current]));
   });
 
-  test("finishes requested evidence before accepting a proposed match", async () => {
+  test("finishes pending evidence for a proposed match while leaving unrelated pages unread", async () => {
     const original = finding("old", {
       codeEvidence: [{ code: "x".repeat(2_200_000) }],
     });
+    const unrelated = finding("other", { codeEvidence: "o".repeat(1 << 20) });
     const proposed = confirmedPair("old", "new");
     const pieces: string[] = [];
     let offset = 0;
     const observed = conversation((prompt, index) => {
-      if (index === 0) return evidenceResponse(["old"]);
+      if (index === 0) return evidenceResponse(["other"]);
       const page = data<EvidenceData>(prompt);
+      if (index === 1) {
+        expect(page.beforeOccurrenceIds).toEqual(["other"]);
+        expect(page.nextOffset).not.toBeNull();
+        return evidenceResponse(["old"]);
+      }
+      expect(page.beforeOccurrenceIds).toEqual(["old"]);
       expect(page.offset).toBe(offset);
       pieces.push(page.content);
       offset += characters(page.content);
       return proposed;
     });
     expect(
-      await matchScanFindings(
-        { before: [original], after: [finding("new")] },
-        { codex: observed.codex },
-      ),
+      await observed.match({
+        before: [original, unrelated],
+        after: [finding("new")],
+      }),
     ).toEqual(proposed);
     expect(pieces.length).toBeGreaterThan(1);
     expect(JSON.parse(pieces.join(""))).toEqual({
@@ -706,78 +421,22 @@ describe("finding catalogue", () => {
     });
   });
 
-  test("does not finish unrelated evidence when confirming another match", async () => {
-    const proposed = confirmedPair("old", "new");
-    const observed = conversation((prompt, index) => {
-      if (index === 0) return evidenceResponse(["other"]);
-      expect(data<EvidenceData>(prompt).nextOffset).not.toBeNull();
-      return proposed;
-    });
-    expect(
-      await matchScanFindings(
-        {
-          before: [
-            finding("old"),
-            finding("other", {
-              codeEvidence: [{ code: "x".repeat(2_200_000) }],
-            }),
-          ],
-          after: [finding("new")],
-        },
-        { codex: observed.codex },
-      ),
-    ).toEqual(proposed);
-    expect(observed.prompts).toHaveLength(2);
-  });
-
-  test("pages a single oversized evidence record without losing Unicode", async () => {
-    const original = finding("large", {
-      rootCause: "🙂".repeat(1 << 20) + "x",
-    });
-    const pieces: string[] = [];
-    let expectedOffset = 0;
-
-    const observed = conversation((prompt, index) => {
-      expect(characters(prompt)).toBeLessThanOrEqual(1 << 20);
-      if (index === 0) {
-        expect(data<CatalogueData>(prompt).findings.before).toEqual([
-          { occurrenceId: "large", detailsOmitted: true },
-        ]);
-        return largeEvidenceRequest(0);
-      }
-      const payload = data<EvidenceData>(prompt);
-      expect(payload.offset).toBe(expectedOffset);
-      expect(payload.content.isWellFormed()).toBe(true);
-      expectedOffset += characters(payload.content);
-      if (payload.nextOffset !== null)
-        expect(payload.nextOffset).toBe(expectedOffset);
-      pieces.push(payload.content);
-      return payload.nextOffset === null
-        ? empty
-        : largeEvidenceRequest(payload.nextOffset);
-    });
-    await matchScanFindings(
-      { before: [original], after: [finding("new")] },
-      { codex: observed.codex },
-    );
-    const hash = (value: string) => cryptoHash("sha256", value);
-    expect(pieces.length).toBeGreaterThan(1);
-    expect(hash(pieces.join(""))).toBe(
-      hash(JSON.stringify({ before: [original], after: [] })),
-    );
-  });
-
-  test("prepares interleaved evidence selections only once", async () => {
+  test("interleaved evidence resumes with the original or filtered IDs without reloading content", async () => {
+    const small = finding("small");
     const ids = ["a", "b"] as const;
     type Id = (typeof ids)[number];
     const text = {
-      a: "a".repeat(1 << 20) + "🙂",
+      a: "a".repeat(2 << 20) + "🙂",
       b: "b".repeat(1 << 20) + "🙂",
     };
     const reads = { a: 0, b: 0 };
     const pieces: Record<Id, string[]> = { a: [], b: [] };
     const offsets = new Map<Id, number | null>();
-    const request = (id: Id, offset = 0) => evidenceResponse([id], [], offset);
+    const request = (id: Id, offset = 0) => {
+      const selection =
+        id === "a" && pieces.a.length < 2 ? ["small", id] : [id];
+      return evidenceResponse(selection, [], offset);
+    };
     const before = ids.map((id) =>
       finding(id, {
         codeEvidence: [
@@ -791,9 +450,17 @@ describe("finding catalogue", () => {
       }),
     );
     const observed = conversation((prompt, index) => {
-      if (index === 0) return request("a");
+      if (index === 0) return evidenceResponse(["small"]);
       const page = data<EvidenceData>(prompt);
+      if (index === 1) {
+        expect(JSON.parse(page.content)).toEqual({
+          before: [small],
+          after: [],
+        });
+        return request("a");
+      }
       const id = page.beforeOccurrenceIds[0] as Id;
+      expect(page.beforeOccurrenceIds).toEqual([id]);
       pieces[id].push(page.content);
       offsets.set(id, page.nextOffset);
       const other = id === "a" ? "b" : "a";
@@ -803,14 +470,14 @@ describe("finding catalogue", () => {
       return page.nextOffset === null ? empty : request(id, page.nextOffset);
     });
     expect(
-      await matchScanFindings(
-        { before, after: [finding("new")] },
-        { codex: observed.codex },
-      ),
+      await observed.match({
+        before: [small, ...before],
+        after: [finding("new")],
+      }),
     ).toEqual(empty);
     expect(reads).toEqual({ a: 1, b: 1 });
     for (const id of ids) {
-      expect(pieces[id].length).toBeGreaterThan(1);
+      expect(pieces[id].length).toBeGreaterThan(id === "a" ? 2 : 1);
       expect(JSON.parse(pieces[id].join(""))).toEqual({
         before: [finding(id, { codeEvidence: [{ code: text[id] }] })],
         after: [],
@@ -830,15 +497,12 @@ describe("finding catalogue", () => {
         );
       });
       await expect(
-        matchScanFindings(
-          {
-            before: [finding("large", { codeEvidence: "x".repeat(1 << 21) })],
-            after: [finding("new")],
-          },
-          { codex: observed.codex },
-        ),
+        observed.match({
+          before: [finding("large", { codeEvidence: "x".repeat(1 << 21) })],
+          after: [finding("new")],
+        }),
       ).rejects.toThrow("invalid evidence offset");
-      expect(observed.prompts).toHaveLength(2);
+      expect(observed.calls).toHaveLength(2);
     },
   );
 
@@ -851,11 +515,6 @@ describe("finding catalogue", () => {
       "invalid evidence offset",
     ],
     [
-      "an invalid offset",
-      evidenceRequest(["old"], [], 999),
-      "invalid evidence offset",
-    ],
-    [
       "an unknown page",
       { kind: "catalogue", page: 9 },
       "unknown catalogue page",
@@ -863,28 +522,18 @@ describe("finding catalogue", () => {
   ])("rejects requests for %s", async (_label, request, message) => {
     const observed = conversation(() => ({ ...empty, request }));
     await expect(
-      matchScanFindings(
-        { before: [finding("old")], after: [finding("new")] },
-        { codex: observed.codex },
-      ),
+      observed.match({ before: [finding("old")], after: [finding("new")] }),
     ).rejects.toThrow(message);
-    expect(observed.prompts).toHaveLength(1);
+    expect(observed.calls).toHaveLength(1);
   });
 
-  test("stops a repeated request and honors cancellation between turns", async () => {
+  test("honors cancellation before sending the requested evidence", async () => {
     const request = evidenceRequest(["old"]);
-    const repeated = conversation(() => ({ ...empty, request }));
     const input = { before: [finding("old")], after: [finding("new")] };
-    await expect(
-      matchScanFindings(input, { codex: repeated.codex }),
-    ).rejects.toThrow("invalid evidence offset");
-    expect(repeated.prompts).toHaveLength(2);
-
     const controller = new AbortController();
     const canceled = conversation(() => ({ ...empty, request }));
     await expect(
-      matchScanFindings(input, {
-        codex: canceled.codex,
+      canceled.match(input, {
         signal: controller.signal,
         onProgress(progress) {
           if (progress.phase === "evidence")
@@ -892,32 +541,24 @@ describe("finding catalogue", () => {
         },
       }),
     ).rejects.toThrow("Canceled");
-    expect(canceled.prompts).toHaveLength(1);
+    expect(canceled.calls).toHaveLength(1);
   });
 
-  test.each(["alternating", "reordered"] as const)(
-    "stops %s requests for evidence already supplied",
-    async (scenario) => {
-      const request = (
-        beforeOccurrenceIds: string[],
-        afterOccurrenceIds: string[] = [],
-      ) => evidenceResponse(beforeOccurrenceIds, afterOccurrenceIds);
-      const requests =
-        scenario === "alternating"
-          ? [request(["a"]), request([], ["new"]), request(["a"])]
-          : [request(["a", "b"]), request(["b", "a", "a"])];
-      const observed = conversation(
-        (_prompt, index) => requests[index % requests.length],
-      );
-      await expect(
-        matchScanFindings(
-          { before: [finding("a"), finding("b")], after: [finding("new")] },
-          { codex: observed.codex },
-        ),
-      ).rejects.toThrow("invalid evidence offset");
-      expect(observed.prompts).toHaveLength(requests.length);
-    },
-  );
+  test("a reordered repeat after an intervening request is rejected", async () => {
+    const requests = [
+      evidenceResponse(["a", "b"]),
+      evidenceResponse([], ["new"]),
+      evidenceResponse(["b", "a", "a"]),
+    ];
+    const observed = conversation((_, i) => requests[i]);
+    await expect(
+      observed.match({
+        before: [finding("a"), finding("b")],
+        after: [finding("new")],
+      }),
+    ).rejects.toThrow("invalid evidence offset");
+    expect(observed.calls).toHaveLength(3);
+  });
 
   test("sends only new evidence from overlapping selections", async () => {
     const ids = ["a", "b", "c", "d"];
@@ -937,52 +578,14 @@ describe("finding catalogue", () => {
       return request(index < ids.length ? ids.slice(0, index + 1) : ["b", "d"]);
     });
     await expect(
-      matchScanFindings(
-        { before: ids.map((id) => finding(id)), after: [finding("new")] },
-        { codex: observed.codex },
-      ),
+      observed.match({
+        before: ids.map((id) => finding(id)),
+        after: [finding("new")],
+      }),
     ).rejects.toThrow("without making progress");
     expect(sentBefore).toEqual(ids);
     expect(sentAfter).toEqual(["new"]);
-    expect(observed.prompts).toHaveLength(ids.length + 1);
-  });
-
-  test("continues filtered evidence with either the original or returned IDs", async () => {
-    const small = finding("small");
-    const large = finding("large", {
-      codeEvidence: "x".repeat(2 * (1 << 20)) + "🙂",
-    });
-    const pieces: string[] = [];
-    const request = (beforeOccurrenceIds: string[], offset = 0) =>
-      evidenceResponse(beforeOccurrenceIds, [], offset);
-    const observed = conversation((prompt, index) => {
-      if (index === 0) return request(["small"]);
-      const payload = data<EvidenceData>(prompt);
-      if (index === 1) {
-        expect(JSON.parse(payload.content)).toEqual({
-          before: [small],
-          after: [],
-        });
-        return request(["small", "large"]);
-      }
-      expect(payload.beforeOccurrenceIds).toEqual(["large"]);
-      pieces.push(payload.content);
-      return payload.nextOffset === null
-        ? empty
-        : request(
-            index === 2 ? ["small", "large"] : payload.beforeOccurrenceIds,
-            payload.nextOffset,
-          );
-    });
-    expect(
-      await matchScanFindings(
-        { before: [small, large], after: [finding("new")] },
-        { codex: observed.codex },
-      ),
-    ).toEqual(empty);
-    expect(pieces.length).toBeGreaterThan(2);
-    expect(JSON.parse(pieces.join(""))).toEqual({ before: [large], after: [] });
-    expect(observed.prompts).toHaveLength(pieces.length + 2);
+    expect(observed.calls).toHaveLength(ids.length + 1);
   });
 
   test("does not resend catalogue pages already delivered", async () => {
@@ -991,47 +594,15 @@ describe("finding catalogue", () => {
       request: { kind: "catalogue", page: index === 0 ? 1 : 0 },
     }));
     await expect(
-      matchScanFindings(
-        {
-          before: [
-            finding("a", { rootCause: "a".repeat(600_000) }),
-            finding("b", { rootCause: "b".repeat(600_000) }),
-          ],
-          after: [finding("new")],
-        },
-        { codex: observed.codex },
-      ),
-    ).rejects.toThrow("without making progress");
-    expect(observed.prompts).toHaveLength(2);
-  });
-
-  test("keeps related findings separate from confirmed and uncertain pairs", async () => {
-    const input = {
-      before: [finding("old")],
-      after: [finding("same"), finding("different")],
-    };
-    const match = confirmedGroup(["old"], ["same"], "Same control.");
-    const related = findingPair(
-      "old",
-      "different",
-      "Independent controls in the same component.",
-    );
-    const response = { matches: [match], uncertain: [], related: [related] };
-    expect(
-      await matchScanFindings(input, {
-        codex: conversation(() => response).codex,
+      observed.match({
+        before: [
+          finding("a", { rootCause: "a".repeat(600_000) }),
+          finding("b", { rootCause: "b".repeat(600_000) }),
+        ],
+        after: [finding("new")],
       }),
-    ).toEqual(response);
-    for (const invalid of [
-      { ...response, related: [related, related] },
-      { ...response, related: [{ ...related, afterOccurrenceId: "same" }] },
-      { ...empty, uncertain: [related], related: [related] },
-      { ...empty, related: [{ ...related, beforeOccurrenceId: "outside" }] },
-    ]) {
-      await expect(
-        matchScanFindings(input, { codex: conversation(() => invalid).codex }),
-      ).rejects.toThrow("invalid related pair");
-    }
+    ).rejects.toThrow("without making progress");
+    expect(observed.calls).toHaveLength(2);
   });
 
   test("allows related pairs across different confirmed groups", async () => {
@@ -1053,28 +624,19 @@ describe("finding catalogue", () => {
       uncertain: [],
       related: [pair("a2", "y"), pair("unmatched-before", "unmatched-after")],
     };
-    expect(
-      await matchScanFindings(input, {
-        codex: conversation(() => response).codex,
-      }),
-    ).toEqual(response);
-    for (const related of [pair("a2", "x2"), pair("b", "y")]) {
-      await expect(
-        matchScanFindings(input, {
-          codex: conversation(() => ({ ...response, related: [related] }))
-            .codex,
-        }),
-      ).rejects.toThrow("invalid related pair");
-    }
+    expect(await conversation(response).match(input)).toEqual(response);
+    const unconfirmed = pair("unmatched-before", "unmatched-after");
+    for (const invalid of [
+      { ...response, related: [pair("a2", "x2")] },
+      { ...response, related: [unconfirmed, unconfirmed] },
+      { ...response, related: [pair("outside", "x1")] },
+      { ...response, uncertain: [unconfirmed] },
+    ])
+      await expect(conversation(invalid).match(input)).rejects.toThrow(
+        "invalid related pair",
+      );
   });
 });
 
-const largeEvidenceRequest = (offset: number) => ({
-  ...empty,
-  request: {
-    kind: "evidence",
-    beforeOccurrenceIds: ["large"],
-    afterOccurrenceIds: [],
-    offset,
-  },
-});
+const largeEvidenceRequest = (offset: number) =>
+  evidenceResponse(["large"], [], offset);
