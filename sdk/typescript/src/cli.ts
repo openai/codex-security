@@ -814,6 +814,27 @@ function publicationIssueUrl(value: string | undefined): string | undefined {
   return value;
 }
 
+function importedPackageAdvisory({
+  provider,
+  evidence,
+}: StoredExternalFinding): string | null {
+  if (
+    (provider !== "trivy" && provider !== "grype") ||
+    !evidence.packages?.length
+  )
+    return null;
+  const ids = evidence.advisory_ids?.filter((id) => id.trim()) ?? [];
+  // A normalized import may reorder or omit the scanner's primary ID.
+  const data = evidence.source_data;
+  const match = provider === "grype" ? asRecord(data?.["match"]) : undefined;
+  const vulnerability = asRecord((match ?? data)?.["vulnerability"]);
+  const primary =
+    vulnerability?.[provider === "grype" ? "id" : "VulnerabilityID"];
+  if (typeof primary === "string" && primary.trim())
+    return ids.includes(primary) ? primary : null;
+  return ids.length === 1 ? ids[0]! : null;
+}
+
 function renderImportedFindings(
   repository: string,
   findings: readonly StoredExternalFinding[],
@@ -822,7 +843,10 @@ function renderImportedFindings(
   const lines = [
     `${formatItemCount(findings.length, "imported finding")} in ${diagnosticValue(repository)}`,
   ];
-  for (const { provider, sourceKey, sourceFindingId, evidence } of findings) {
+  function appendFinding(
+    { provider, sourceKey, sourceFindingId, evidence }: StoredExternalFinding,
+    showGuidance: boolean,
+  ) {
     lines.push("", `[${evidence.severity}] ${diagnosticValue(evidence.title)}`);
     if (evidence.title === evidence.details?.rule?.id) {
       const message = evidence.description?.trim().split(/[\r\n]/u, 1)[0];
@@ -838,18 +862,29 @@ function renderImportedFindings(
       `  Source: ${diagnosticValue(provider)} (${diagnosticValue(sourceKey)})  Finding ID: ${diagnosticValue(sourceFindingId)}`,
     );
 
-    const pkg = evidence.packages?.[0];
-    if (pkg) {
+    for (const pkg of evidence.packages ?? []) {
       const parts = [`  Package: ${diagnosticValue(pkg.name)}`];
+      const fixedVersions = pkg.fixed_versions?.filter((version) =>
+        version.trim(),
+      );
       if (pkg.installed_version)
         parts.push(`Installed: ${diagnosticValue(pkg.installed_version)}`);
       if (pkg.vulnerable_version_range)
         parts.push(
           `Affected: ${diagnosticValue(pkg.vulnerable_version_range)}`,
         );
-      if (pkg.fixed_versions?.length)
-        parts.push(`Fixed: ${diagnosticValue(pkg.fixed_versions.join(", "))}`);
+      if (fixedVersions?.length)
+        parts.push(`Fixed: ${diagnosticValue(fixedVersions.join(", "))}`);
       lines.push(parts.join("  "));
+      if (!showGuidance) continue;
+      lines.push(
+        pkg.manifest_path
+          ? `  Source to confirm: ${diagnosticValue(pkg.manifest_path)}`
+          : "  Next: Identify the consuming repository and build input.",
+        fixedVersions?.length
+          ? "  Once confirmed: Generate a patch for the reported upgrade and test it."
+          : "  Once confirmed: Investigate exposure and check for a vendor fix.",
+      );
     }
     const location = evidence.locations?.[0];
     if (location)
@@ -862,6 +897,20 @@ function renderImportedFindings(
     if (fileUrl && fileUrl !== evidence.url)
       lines.push(`  File: ${diagnosticValue(fileUrl)}`);
   }
+
+  const groups = Map.groupBy(findings, importedPackageAdvisory);
+  const otherFindings = groups.get(null) ?? [];
+  groups.delete(null);
+  for (const [advisory, occurrences] of groups) {
+    lines.push(
+      "",
+      `${diagnosticValue(advisory)} · ${formatItemCount(occurrences.length, "package finding")}`,
+    );
+    for (const finding of occurrences) appendFinding(finding, true);
+  }
+  if (groups.size && otherFindings.length)
+    lines.push("", "Other imported findings");
+  for (const finding of otherFindings) appendFinding(finding, false);
   if (findings.length)
     lines.push(
       "",
