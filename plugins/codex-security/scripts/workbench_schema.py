@@ -3,7 +3,9 @@
 import argparse
 import json
 import sqlite3
+from collections import deque
 from collections.abc import Callable
+from itertools import count
 from pathlib import Path
 
 _SHARED = Path(__file__).resolve().parents[1] / "shared"
@@ -260,11 +262,14 @@ def repair_deep_scan_failure_counter_migration(connection: sqlite3.Connection) -
 
 
 def repair_stable_targets_migration(connection: sqlite3.Connection) -> bool:
-    """Repair a partial target-ID migration and return whether the schema required repair.
+    """Repair target tables and references, returning whether to backfill target IDs."""
 
-    Create missing target tables, columns, and indexes. Clear scan references
-    to missing target records so they can be backfilled.
-    """
+    def missing_target(owner: str) -> str:
+        return (
+            "NOT EXISTS (SELECT 1 FROM security_targets "
+            f"WHERE security_targets.id = {owner}.target_id)"
+        )
+
     workspace_columns = {row["name"] for row in connection.execute("PRAGMA table_info(workspaces)")}
     scan_columns = {row["name"] for row in connection.execute("PRAGMA table_info(scans)")}
     existing_objects = {
@@ -278,36 +283,21 @@ def repair_stable_targets_migration(connection: sqlite3.Connection) -> bool:
         and "target_id" in scan_columns
         and existing_objects == {"security_targets", "scans_by_target"}
     ):
-        validated_workspace = (
+        validated = (
             "workspace.target_path_unvalidated = 0 AND "
             if "target_path_unvalidated" in workspace_columns
             else ""
         )
-        needs_backfill = bool(
-            connection.execute(
-                f"""
-                SELECT EXISTS (
-                    SELECT 1 FROM workspaces AS workspace
-                    WHERE ({validated_workspace}workspace.target_id IS NULL
-                           AND workspace.target_path IS NOT NULL)
-                        OR (
-                            workspace.target_id IS NOT NULL
-                            AND NOT EXISTS (
-                                SELECT 1 FROM security_targets
-                                WHERE security_targets.id = workspace.target_id
-                            )
-                        )
-                ) OR EXISTS (
-                    SELECT 1 FROM scans AS scan
-                    WHERE scan.target_id IS NULL
-                        OR NOT EXISTS (
-                            SELECT 1 FROM security_targets
-                            WHERE security_targets.id = scan.target_id
-                        )
-                )
-                """
-            ).fetchone()[0]
-        )
+        needs_backfill = connection.execute(
+            f"""
+            SELECT EXISTS (
+                SELECT 1 FROM workspaces AS workspace
+                WHERE (workspace.target_id IS NOT NULL
+                       OR ({validated}workspace.target_path IS NOT NULL))
+                    AND {missing_target("workspace")}
+            ) OR EXISTS (SELECT 1 FROM scans AS scan WHERE {missing_target("scan")})
+            """
+        ).fetchone()[0]
         if not needs_backfill:
             return False
     else:
@@ -315,15 +305,8 @@ def repair_stable_targets_migration(connection: sqlite3.Connection) -> bool:
 
     for table in ("workspaces", "scans"):
         connection.execute(
-            f"""
-            UPDATE {table}
-            SET target_id = NULL
-            WHERE target_id IS NOT NULL
-                AND NOT EXISTS (
-                    SELECT 1 FROM security_targets
-                    WHERE security_targets.id = {table}.target_id
-                )
-            """
+            f"UPDATE {table} SET target_id = NULL "
+            f"WHERE target_id IS NOT NULL AND {missing_target(table)}"
         )
     return True
 
@@ -350,16 +333,7 @@ def repair_repository_identity_migration(connection: sqlite3.Connection) -> bool
         from workbench_target_state import normalize_pre_release_repository_identities
 
         normalize_pre_release_repository_identities(connection)
-    migration_sql = next(sql for version, _, sql in MIGRATIONS if version == 67)
-    for statement in sql_statements(migration_sql):
-        if statement.startswith(("ALTER TABLE security_targets", "ALTER TABLE scans")):
-            add_migration_column(connection, statement)
-            continue
-        for prefix in ("CREATE UNIQUE INDEX ", "CREATE INDEX ", "CREATE TRIGGER "):
-            if statement.startswith(prefix):
-                statement = statement.replace(prefix, f"{prefix}IF NOT EXISTS ", 1)
-                break
-        connection.execute(statement)
+    repair_schema(connection, 67)
 
     from workbench_scan_history import _scan_completion_order
 
@@ -377,29 +351,21 @@ def repair_repository_identity_migration(connection: sqlite3.Connection) -> bool
             "SELECT id, started_at, completed_at FROM scans "
             "WHERE status = 'complete' AND completion_sequence IS NULL"
         ).fetchall()
-        pending = iter(sorted(unsequenced, key=_scan_completion_order))
-        candidate = next(pending, None)
-        completed = []
+        pending = deque(sorted(unsequenced, key=_scan_completion_order))
+        completed_ids = []
         for scan in recorded:
-            while candidate is not None and _scan_completion_order(
-                candidate
-            ) <= _scan_completion_order(scan):
-                completed.append(candidate)
-                candidate = next(pending, None)
-            completed.append(scan)
-        if candidate is not None:
-            completed.append(candidate)
-            completed.extend(pending)
+            while pending and _scan_completion_order(pending[0]) <= _scan_completion_order(scan):
+                completed_ids.append(pending.popleft()["id"])
+            completed_ids.append(scan["id"])
+        completed_ids.extend(scan["id"] for scan in pending)
         connection.execute("UPDATE scans SET completion_sequence = NULL WHERE status = 'complete'")
         sequence = connection.execute(
             "SELECT COALESCE(MAX(completion_sequence), 0) FROM scans"
         ).fetchone()[0]
-        for scan in completed:
-            sequence += 1
-            connection.execute(
-                "UPDATE scans SET completion_sequence = ? WHERE id = ?",
-                (sequence, scan["id"]),
-            )
+        connection.executemany(
+            "UPDATE scans SET completion_sequence = ? WHERE id = ?",
+            zip(count(sequence + 1), completed_ids),
+        )
     return identity_changed
 
 
@@ -412,7 +378,7 @@ def apply_repair_statement(connection: sqlite3.Connection, statement: str) -> No
     if statement.startswith("ALTER TABLE "):
         add_migration_column(connection, statement)
         return
-    for prefix in ("CREATE UNIQUE INDEX ", "CREATE INDEX ", "CREATE TABLE "):
+    for prefix in ("CREATE UNIQUE INDEX ", "CREATE INDEX ", "CREATE TABLE ", "CREATE TRIGGER "):
         if statement.startswith(prefix):
             statement = statement.replace(prefix, f"{prefix}IF NOT EXISTS ", 1)
             break
