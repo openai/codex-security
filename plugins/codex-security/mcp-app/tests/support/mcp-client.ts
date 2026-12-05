@@ -3,7 +3,6 @@ import {
   StdioClientTransport,
   type StdioServerParameters,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { ResultSchema } from "@modelcontextprotocol/sdk/types.js";
 
 export async function startMcpClient(
   parameters: StdioServerParameters,
@@ -16,10 +15,5 @@ export async function startMcpClient(
     await client.close();
     throw error;
   }
-  return {
-    request(method: string, params: Record<string, unknown>) {
-      return client.request({ method, params }, ResultSchema);
-    },
-    close: () => client.close(),
-  };
+  return client;
 }
