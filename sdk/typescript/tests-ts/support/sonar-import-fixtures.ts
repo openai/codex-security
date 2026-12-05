@@ -1,16 +1,26 @@
-import { fileURLToPath } from "node:url";
-
-/** Use only the temporary checkout's Git configuration in Sonar import tests. */
-export function sonarGitTestEnvironment(base: NodeJS.ProcessEnv = process.env) {
+export function sonarCapture(repositoryUrl: string) {
   return {
-    ...Object.fromEntries(
-      Object.entries(base).filter(
-        ([name]) => !name.toUpperCase().startsWith("GIT_"),
-      ),
-    ),
-    GIT_CONFIG_GLOBAL: fileURLToPath(
-      new URL("./empty.gitconfig", import.meta.url),
-    ),
-    GIT_CONFIG_NOSYSTEM: "1",
+    format: "sonar-issues/v1" as const,
+    server: "https://sonarcloud.io",
+    organization: "example",
+    project: "example_project",
+    branch: "main",
+    repositoryUrl,
+    pages: [
+      {
+        paging: { pageIndex: 1, pageSize: 100, total: 1 },
+        issues: [
+          {
+            key: "issue-1",
+            project: "example_project",
+            component: "example_project:service.ts",
+            rule: "example:R1",
+            type: "VULNERABILITY",
+            severity: "CRITICAL",
+            message: "Reviewed evidence",
+          },
+        ],
+      },
+    ],
   };
 }
