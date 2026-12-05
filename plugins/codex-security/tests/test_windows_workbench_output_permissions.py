@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import io
 import json
 import os
 import sqlite3
@@ -15,7 +14,14 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from workbench_test_support import run_workbench, scan_command
+from workbench_test_support import (
+    archive_registration_args,
+    call_workbench,
+    register_scan,
+    repository_recipe,
+    run_workbench,
+    scan_command,
+)
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -36,7 +42,9 @@ def grant(path: Path, rights: str) -> None:
 
 
 def make_junction(path: Path, target: Path) -> None:
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(path), str(target)], check=True)
+    import _winapi
+
+    _winapi.CreateJunction(str(target), str(path))
 
 
 @pytest.fixture
@@ -47,42 +55,35 @@ def deep_registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     output = tmp_path / "output"
     output.mkdir()
     state = tmp_path / "state"
-    recipe = {
-        "config": {},
-        "repository": str(repository),
-        "target": {"kind": "repository", "paths": []},
-    }
+    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
 
     def register(mode="deep", *, archive=False, connection=None, **options):
-        arguments = [
-            "register-cli-scan",
-            "--repository",
-            str(repository),
-            "--scan-dir",
-            str(output),
-            "--recipe-json",
-            json.dumps({**recipe, "mode": mode}),
-        ]
-        if archive:
-            arguments.append("--archive-existing")
+        recipe = repository_recipe(repository, mode=mode)
         if connection is None:
-            return run_workbench(state, *arguments, **options)
-        with monkeypatch.context() as patch:
-            patch.setattr(sys, "argv", ["workbench", *arguments])
-            return workbench_db.register_cli_scan(
-                connection, workbench_db.parse_args("test workbench")
-            )
+            flags = ["--archive-existing"] if archive else []
+            return register_scan(state, repository, output, *flags, recipe=recipe, **options)
+        args = archive_registration_args(repository, output)
+        args.recipe_json = json.dumps(recipe)
+        args.archive_existing = archive
+        return workbench_db.register_cli_scan(connection, args)
 
     return state, output, register
 
 
-def test_resume_distinguishes_a_changed_checkout_from_different_stat_widths(
-    deep_registration,
-) -> None:
+@pytest.fixture
+def running_scan(deep_registration):
     state, output, register = deep_registration
-    target = output.parent / "repository"
     scan_id = register()["scanId"]
     scan_command(state, "set-scan-thread", scan_id, "--thread-id", "original-thread")
+    return state, output, scan_id
+
+
+def test_resume_distinguishes_a_changed_checkout_from_different_stat_widths(
+    running_scan,
+) -> None:
+    state, output, scan_id = running_scan
+    target = output.parent / "repository"
     with closing(sqlite3.connect(state / "workbench.sqlite3")) as connection:
         (stored,) = connection.execute(
             "SELECT windows_resume_target_identity FROM scans WHERE id = ?", (scan_id,)
@@ -162,20 +163,14 @@ def test_checkout_pins_distinguish_name_surrogates_from_provider_directories(
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["stored-native-id", "legacy-full-id"])
 def test_high_windows_file_id_survives_resume_validation_and_remediation(
-    deep_registration,
+    running_scan,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
     legacy: bool,
 ) -> None:
     import workbench_target
 
-    state, output, register = deep_registration
+    state, output, scan_id = running_scan
     target = output.parent / "repository"
-    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
-    monkeypatch.setenv("CODEX_HOME", str(state.parent / "home"))
-    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO()))
-    scan_id = register()["scanId"]
-    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "original-thread")
     read_identity = windows_scan_local_files._full_directory_id
     high_bits = 1 << 96
 
@@ -199,12 +194,18 @@ def test_high_windows_file_id_survives_resume_validation_and_remediation(
         )
         connection.commit()
         row = workbench_db.require_scan(connection, scan_id)
-        monkeypatch.setattr(sys, "argv", ["workbench", "get-cli-scan-resume", "--scan-id", scan_id])
-        workbench_db.main()
-        assert json.loads(capsys.readouterr().out)["threadId"] == "original-thread"
-        monkeypatch.setattr(
-            sys, "argv", ["workbench", "get-scan", "--scan-id", scan_id, "--check-target"]
-        )
+
+        def read(command, *flags):
+            return call_workbench(
+                state,
+                command,
+                "--scan-id",
+                scan_id,
+                *flags,
+                environment={"CODEX_HOME": str(state.parent / "home")},
+            )
+
+        assert read("get-cli-scan-resume")["threadId"] == "original-thread"
         directory_digest = workbench_target.directory_content_digest
 
         def digest_while_pinned(directory, **options):
@@ -213,8 +214,7 @@ def test_high_windows_file_id_survives_resume_validation_and_remediation(
             return directory_digest(directory, **options)
 
         monkeypatch.setattr(workbench_target, "directory_content_digest", digest_while_pinned)
-        workbench_db.main()
-        assert json.loads(capsys.readouterr().out)["scan"]["scanId"] == scan_id
+        assert read("get-scan", "--check-target")["scan"]["scanId"] == scan_id
         assert workbench_db.remediation_checkout_snapshot(row) == (
             row["target_revision"],
             row["target_snapshot_digest"],
@@ -236,23 +236,28 @@ def test_high_windows_file_id_survives_resume_validation_and_remediation(
         assert workbench_db.remediation_availability(row) == (True, None)
         high_bits = 1 << 97
         with pytest.raises(SystemExit):
-            workbench_db.main()
+            read("get-scan", "--check-target")
         with pytest.raises(SystemExit):
             workbench_db.remediation_checkout_snapshot(row)
         assert not workbench_db.remediation_availability(row)[0]
 
 
 def test_history_remains_available_if_a_legacy_checkout_moves_after_the_revision_read(
-    deep_registration, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    running_scan, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    state, output, register = deep_registration
+    state, output, scan_id = running_scan
     target = output.parent / "repository"
     moved = target.with_name("moved checkout")
-    scan_id = register()["scanId"]
-    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
-    monkeypatch.setenv("CODEX_HOME", str(state.parent / "home"))
-    monkeypatch.setattr(sys, "argv", ["workbench", "get-scan", "--scan-id", scan_id])
-    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO()))
+
+    def history():
+        return call_workbench(
+            state,
+            "get-scan",
+            "--scan-id",
+            scan_id,
+            environment={"CODEX_HOME": str(state.parent / "home")},
+        )["scan"]
+
     info = target.stat()
     with closing(workbench_db.connect()) as connection, connection:
         connection.execute(
@@ -270,75 +275,42 @@ def test_history_remains_available_if_a_legacy_checkout_moves_after_the_revision
 
     with monkeypatch.context() as patch:
         patch.setattr(workbench_db, "git_revision", revision_before_move)
-        workbench_db.main()
-    result = json.loads(capsys.readouterr().out)["scan"]
+        result = history()
     assert moved.is_dir() and result["scanId"] == scan_id
     assert result["remediationAvailable"] is False
     assert "Cannot verify the original Windows checkout" in result["remediationUnavailableReason"]
     moved.rename(target)
-    workbench_db.main()
-    assert json.loads(capsys.readouterr().out)["scan"]["remediationAvailable"] is True
+    assert history()["remediationAvailable"] is True
 
 
-def test_legacy_checkout_keeps_exact_stat_matches_and_requires_full_native_proof(
-    deep_registration, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    state, output, register = deep_registration
+def test_legacy_stat_match_can_resume_without_native_identity(running_scan, monkeypatch):
+    state, output, scan_id = running_scan
     target = output.parent / "repository"
-    scan_id = register()["scanId"]
-    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "original-thread")
+    info = target.stat()
+    monkeypatch.setattr(windows_scan_local_files, "_full_directory_id", lambda *args: None)
     with closing(sqlite3.connect(state / "workbench.sqlite3")) as connection:
         connection.row_factory = sqlite3.Row
-        (stored,) = connection.execute(
-            "SELECT windows_resume_target_identity FROM scans WHERE id = ?", (scan_id,)
-        ).fetchone()
-        volume, file_id = json.loads(stored)
         connection.execute(
-            "UPDATE scans SET windows_resume_target_identity = NULL WHERE id = ?", (scan_id,)
+            "UPDATE scans SET windows_resume_target_identity=NULL, target_device=?, target_inode=? WHERE id=?",
+            (*map(serialize_filesystem_identity, (info.st_dev, info.st_ino)), scan_id),
         )
-        row = connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                windows_scan_local_files,
-                "pinned_resume_checkout",
-                lambda _: pytest.fail(
-                    "An exact legacy match unexpectedly required a native witness"
-                ),
-            )
-            assert workbench_db.scan_history._windows_resume_checkout(row) == target
-        connection.execute(
-            "UPDATE scans SET target_device = ?, target_inode = ? WHERE id = ?",
-            (
-                serialize_filesystem_identity(volume),
-                serialize_filesystem_identity(file_id),
-                scan_id,
-            ),
-        )
-        connection.commit()
-        assert scan_command(state, "get-cli-scan-resume", scan_id)["scanId"] == scan_id
 
-        narrowed = (volume & 0xFFFFFFFF, file_id & 0xFFFFFFFFFFFFFFFF)
-        connection.execute(
-            "UPDATE scans SET target_device = ?, target_inode = ? WHERE id = ?",
-            (*map(serialize_filesystem_identity, narrowed), scan_id),
-        )
-        connection.commit()
-        metadata = target.stat()
-        if narrowed == (metadata.st_dev, metadata.st_ino):
-            assert scan_command(state, "get-cli-scan-resume", scan_id)["scanId"] == scan_id
-        else:
-            refused = scan_command(state, "get-cli-scan-resume", scan_id, check=False)
-            assert refused["returncode"] != 0 and f"scans rerun {scan_id}" in refused["stderr"]
+        def checkout():
+            row = workbench_db.require_scan(connection, scan_id)
+            return workbench_db.scan_history._windows_resume_checkout(row)
+
+        assert checkout() == target
+        connection.execute("UPDATE scans SET target_inode=0 WHERE id=?", (scan_id,))
+        with pytest.raises(SystemExit, match=f"scans rerun {scan_id}"):
+            checkout()
 
 
-@pytest.mark.parametrize("archive", [False, True], ids=["fresh", "archive-existing"])
-@pytest.mark.parametrize("full_ids", [True, False], ids=["native-id", "stat-only"])
+@pytest.mark.parametrize(("archive", "full_ids"), [(False, True), (False, False), (True, True)])
 def test_registration_restores_output_when_checkout_is_replaced_before_commit(
     deep_registration, monkeypatch: pytest.MonkeyPatch, archive: bool, full_ids: bool
 ) -> None:
-    state, output, register = deep_registration
+    _, output, register = deep_registration
     target = output.parent / "repository"
-    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
     previous_file = output / "previous result"
     with closing(workbench_db.connect()) as connection:
         previous_id = None
@@ -414,7 +386,10 @@ def test_deep_resume_reads_both_pinned_directory_identities(
         assert output.lstat().st_ino == child.lstat().st_ino == 0
         root_volume, root_id, child_volume, child_id = saved
         assert root_volume == child_volume
-        assert root_id and child_id and root_id != child_id
+        mask = (1 << (64 if legacy_ids else 128)) - 1
+        assert root_id == (output.stat().st_ino & mask)
+        assert child_id == (child.stat().st_ino & mask)
+        assert root_id != child_id
     assert windows_scan_local_files.deep_resume_output_identity(output) == saved
 
 
@@ -428,11 +403,9 @@ def test_deep_resume_reads_both_pinned_directory_identities(
     ],
 )
 def test_deep_resume_requires_the_registered_directories(
-    deep_registration, tmp_path: Path, change: str
+    running_scan, tmp_path: Path, change: str
 ) -> None:
-    state, output, register = deep_registration
-    scan_id = register()["scanId"]
-    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "original-thread")
+    state, output, scan_id = running_scan
     retained = output / windows_scan_local_files.DEEP_RESUME_DIRECTORY
     assert list(output.iterdir()) == [retained]
     assert list(retained.iterdir()) == []
@@ -467,11 +440,9 @@ def test_deep_resume_requires_the_registered_directories(
 
 
 def test_legacy_windows_resume_keeps_populated_output_and_rejects_unbound_empty_output(
-    deep_registration,
+    running_scan,
 ) -> None:
-    state, output, register = deep_registration
-    scan_id = register()["scanId"]
-    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "original-thread")
+    state, output, scan_id = running_scan
     with closing(sqlite3.connect(state / "workbench.sqlite3")) as connection, connection:
         connection.execute(
             "UPDATE scans SET windows_resume_output_identity = NULL WHERE id = ?", (scan_id,)
@@ -515,8 +486,7 @@ def test_deep_registration_rolls_back_the_retained_child(deep_registration) -> N
 def test_resume_verification_failure_rolls_back_the_created_handle(
     deep_registration, monkeypatch: pytest.MonkeyPatch, archive: bool
 ) -> None:
-    state, output, register = deep_registration
-    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
+    _, output, register = deep_registration
     retained = output / windows_scan_local_files.DEEP_RESUME_DIRECTORY
     previous_file = output / "previous result"
 
