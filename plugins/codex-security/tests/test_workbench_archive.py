@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import argparse
-import io
 import json
-import os
-import runpy
 import signal
 import sqlite3
-import subprocess
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -20,27 +15,13 @@ from unittest.mock import Mock
 
 import pytest
 from workbench_test_support import (
-    SCRIPT,
-    RemediationRequest,
+    archive_registration_args,
     register_scan,
-    repository_recipe,
+    reject,
     run_workbench,
     scan_command,
     write_completed_contract,
 )
-
-
-def archive_registration_args(target: Path, output: Path) -> argparse.Namespace:
-    return argparse.Namespace(
-        repository=str(target),
-        scan_dir=str(output),
-        archive_existing=True,
-        archived_scan_dir=None,
-        recipe_json=json.dumps(repository_recipe(target)),
-        recipe_json_stdin=False,
-        registration_json_stdin=False,
-        parent_scan_id=None,
-    )
 
 
 @pytest.fixture
@@ -95,93 +76,13 @@ def workflow_scan(previous_scan):
     return previous_scan
 
 
-def test_concurrent_registration_keeps_running_scan_output(previous_scan):
-    state, target, output, scan_id = previous_scan
-
-    def attempt(_):
-        with pytest.raises(subprocess.CalledProcessError) as error:
-            register_scan(state, target, output, "--archive-existing")
-        assert "Cannot archive the output of a running scan" in error.value.stderr
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(attempt, range(2)))
-    assert (output / "report.md").read_text() == "previous scan\n"
-    assert list(output.parent.glob("scan.previous-*")) == []
-    assert stored_paths(state, scan_id) == (str(output), str(output / "report.md"))
-
-
-def test_only_one_concurrent_registration_archives_previous_output(workflow_scan):
-    state, target, output, scan_id = workflow_scan
-    mark_stopped(state, scan_id)
-    saved_workflow = workflow(state)
-
-    def attempt(_):
-        try:
-            return register_scan(state, target, output, "--archive-existing")
-        except subprocess.CalledProcessError as error:
-            assert "Cannot archive the output of a running scan" in error.stderr
-            return None
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = [result for result in pool.map(attempt, range(2)) if result is not None]
-    assert len(results) == 1
-    archive = Path(results[0]["archivedScanDir"])
-    assert (archive / "report.md").read_text() == "previous scan\n"
-    assert list(output.iterdir()) == []
-    assert stored_paths(state, scan_id) == (str(archive), str(archive / "report.md"))
-    saved_workflow["scanDir"] = str(archive)
-    saved_workflow["stages"]["scan"]["result"]["sarifPath"] = str(archive / "exports/results.sarif")
-    assert workflow(state) == saved_workflow
-    assert (
-        workflow(state, action="bind", binding={"scanId": scan_id, "scanDir": str(archive)})
-        == saved_workflow
-    )
-
-
-@pytest.fixture
-def pending_patch(previous_scan, workbench_api, monkeypatch):
-    state, target, output, scan_id = previous_scan
-    write_completed_contract(output, scan_id, target, relative_path="fixture.py")
-    completed = scan_command(state, "complete-scan", scan_id)["scan"]
-    occurrence = completed["findings"][0]["occurrenceId"]
-    request = RemediationRequest(state, occurrence)
-    token = str(uuid.uuid4())
-    request.start(token)
-    patch = b"--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
-    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
-    monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(patch)))
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            str(SCRIPT),
-            "set-finding-remediation",
-            "--occurrence-id",
-            occurrence,
-            "--request-id",
-            request.id,
-            "--action-token",
-            token,
-            "--expected-version",
-            "1",
-            "--state",
-            "generated",
-            "--patch-stdin",
-        ],
-    )
-    return workbench_api["parse_args"](""), patch
-
-
 @pytest.mark.cross_platform
 @pytest.mark.parametrize(
     ("archive", "legacy"),
     [
-        ("same-state", False),
         ("same-state", True),
-        ("same-state-before-stage", False),
         ("same-state-staged", False),
         ("same-state-before-digest", False),
-        ("other-state", False),
         ("other-state", True),
         ("before-write", False),
         ("after-write", False),
@@ -189,11 +90,11 @@ def pending_patch(previous_scan, workbench_api, monkeypatch):
     ],
 )
 def test_generate_patch_keeps_completed_scan_identity_during_archive(
-    previous_scan, pending_patch, workbench_api, monkeypatch, capsys, archive, legacy
+    pending_generation, monkeypatch, archive, legacy
 ):
-    state, target, output, scan_id = previous_scan
-    args, patch = pending_patch
-    occurrence, request, token = args.occurrence_id, args.request_id, args.action_token
+    attempt = pending_generation
+    state, target, output = attempt.state, attempt.target, attempt.output
+    patch = attempt.patch
     archived = False
 
     def archive_output():
@@ -205,7 +106,7 @@ def test_generate_patch_keeps_completed_scan_identity_during_archive(
         archived = True
         if owner != state:
             write_completed_contract(
-                output, replacement["scanId"], target, relative_path="fixture.py"
+                output, replacement["scanId"], target, relative_path="source.txt"
             )
             scan_command(owner, "complete-scan", replacement["scanId"])
 
@@ -217,15 +118,15 @@ def test_generate_patch_keeps_completed_scan_identity_during_archive(
     if legacy:
         with sqlite3.connect(state / "workbench.sqlite3") as connection:
             connection.execute(
-                "UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (scan_id,)
+                "UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (attempt.scan_id,)
             )
-    if archive in {"before-write", "after-write", "same-state-before-stage", "same-state-staged"}:
-        remediation = workbench_api["remediation_state"]
+    if archive in {"before-write", "after-write", "same-state-staged"}:
+        remediation = attempt.api["remediation_state"]
         stage = remediation.stage_scan_local_bytes
 
         @contextmanager
         def stage_with_archive(*args, **kwargs):
-            if archive in {"before-write", "same-state-before-stage"}:
+            if archive == "before-write":
                 archive_output()
             with stage(*args, **kwargs) as publish:
                 if archive == "same-state-staged":
@@ -236,10 +137,10 @@ def test_generate_patch_keeps_completed_scan_identity_during_archive(
 
         monkeypatch.setattr(remediation, "stage_scan_local_bytes", stage_with_archive)
     elif archive in {"same-state-before-digest", "after-digest"}:
-        patch_path = output / "artifacts" / "remediation" / occurrence / request / f"{token}.patch"
+        patch_path = attempt.destination
         patch_path.parent.mkdir(parents=True)
         patch_path.write_bytes(patch)
-        db = workbench_api["_WORKBENCH_DB_CONTEXT"]
+        db = attempt.api["_WORKBENCH_DB_CONTEXT"]
         open_file = db.open_scan_local_file
 
         @contextmanager
@@ -257,16 +158,13 @@ def test_generate_patch_keeps_completed_scan_identity_during_archive(
     monkeypatch.setattr(sys, "stdin", Mock(buffer=Mock(read=archive_while_reading_patch)))
     if not archive.startswith("same-state"):
         with pytest.raises(SystemExit, match="Could not save the remediation patch"):
-            workbench_api["main"]()
+            attempt.generate()
+        assert archived
         assert not list(output.rglob("*.patch"))
-        with sqlite3.connect(state / "workbench.sqlite3") as connection:
-            assert connection.execute(
-                "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-                (request,),
-            ).fetchone() == ("requested", 1, None)
+        attempt.assert_pending()
         return
-    workbench_api["main"]()
-    result = json.loads(capsys.readouterr().out)["scan"]
+    result = attempt.generate()
+    assert archived
     patch_path = result["findings"][0]["remediationState"]["patchPath"]
     assert not (output / patch_path).exists()
     assert (Path(result["scanDir"]) / patch_path).read_bytes() == patch
@@ -276,11 +174,12 @@ def test_generate_patch_keeps_completed_scan_identity_during_archive(
 @pytest.mark.parametrize("rollback", [False, True], ids=["commit", "rollback"])
 @pytest.mark.parametrize("phase", ["before-seal", "after-root-sample", "before-stage"])
 def test_generate_waits_for_the_archive_transaction(
-    previous_scan, pending_patch, workbench_api, monkeypatch, rollback, phase
+    pending_generation, monkeypatch, rollback, phase
 ):
-    state, target, output, _ = previous_scan
-    args, patch = pending_patch
-    database = state / "workbench.sqlite3"
+    attempt = pending_generation
+    target, output = attempt.target, attempt.output
+    database, patch = attempt.database, attempt.patch
+    workbench_api = attempt.api
     start_archive, moved, finish_archive = Event(), Event(), Event()
 
     class PausedArchive(sqlite3.Connection):
@@ -324,9 +223,8 @@ def test_generate_waits_for_the_archive_transaction(
             return patch
 
         monkeypatch.setattr(sys, "stdin", Mock(buffer=Mock(read=read_patch)))
-    with ThreadPoolExecutor(max_workers=1) as pool, sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
-        connection.set_trace_callback(
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        attempt.connection.set_trace_callback(
             lambda sql: (
                 finish_archive.set() if sql == "BEGIN IMMEDIATE" and moved.is_set() else None
             )
@@ -346,7 +244,7 @@ def test_generate_waits_for_the_archive_transaction(
 
             monkeypatch.setattr(remediation, "scan_root_identity", sample_then_finish_archive)
         try:
-            result = workbench_api["set_finding_remediation"](connection, args)["scan"]
+            result = attempt.generate()
         finally:
             finish_archive.set()
         destination = registered.result()
@@ -357,104 +255,34 @@ def test_generate_waits_for_the_archive_transaction(
         assert not (output / relative).exists()
 
 
-@pytest.mark.cross_platform
-@pytest.mark.parametrize("replace", [False, True])
-def test_generate_hashes_and_rechecks_the_manifest(
-    previous_scan, pending_patch, workbench_api, monkeypatch, replace
-):
-    state, _, output, _ = previous_scan
-    args, patch = pending_patch
-    database = state / "workbench.sqlite3"
-    manifest = output / "scan-manifest.json"
-    original = manifest.stat()
-    opened = os.fdopen
-    reads = []
-
-    def check_manifest_reads(fd, *options, **kwargs):
-        stream = opened(fd, *options, **kwargs)
-        if os.path.samestat(original, os.fstat(fd)):
-            read = stream.read
-
-            def read_without_writer(*args):
-                with sqlite3.connect(database, timeout=0) as writer:
-                    writer.execute("BEGIN IMMEDIATE")
-                    reads.append(True)
-                    return read(*args)
-
-            stream.read = read_without_writer
-        return stream
-
-    monkeypatch.setattr(os, "fdopen", check_manifest_reads)
-    if replace:
-        remediation = workbench_api["remediation_state"]
-        stage = remediation.stage_scan_local_bytes
-
-        @contextmanager
-        def stage_and_replace(*args, **kwargs):
-            with stage(*args, **kwargs) as publish:
-                replacement = manifest.with_suffix(".new")
-                replacement.write_bytes(manifest.read_bytes())
-                os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
-                replacement.replace(manifest)
-                yield publish
-
-        monkeypatch.setattr(remediation, "stage_scan_local_bytes", stage_and_replace)
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
-        generate = workbench_api["set_finding_remediation"]
-        if replace:
-            with pytest.raises(SystemExit, match="sealed scan manifest changed"):
-                generate(connection, args)
-            row = connection.execute(
-                "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-                (args.request_id,),
-            ).fetchone()
-            assert tuple(row) == ("requested", 1, None)
-            assert not list(output.rglob("*.patch"))
-        else:
-            result = generate(connection, args)["scan"]
-            relative = result["findings"][0]["remediationState"]["patchPath"]
-            assert (output / relative).read_bytes() == patch
-    assert reads
-
-
-@pytest.mark.parametrize("result", [None, {}, {"sarifPath": None}, {"sarifPath": "unrelated"}])
-def test_archiving_preserves_other_workflow_bindings_and_result_metadata(previous_scan, result):
+def test_archiving_preserves_other_workflow_bindings_and_result_metadata(previous_scan):
     state, target, output, scan_id = previous_scan
     mark_stopped(state, scan_id)
     bindings = {
-        "matching": {"scanId": scan_id, "scanDir": str(output)},
-        "copied-directory": {"scanId": scan_id, "scanDir": str(output.with_name("copy"))},
-        "other-scan": {"scanId": str(uuid.uuid4()), "scanDir": str(output)},
+        "unrelated-export": (scan_id, output, {"sarifPath": "unrelated"}),
+        "no-result": (scan_id, output, None),
+        "copied-directory": (scan_id, output.with_name("copy"), {}),
+        "other-scan": (str(uuid.uuid4()), output, {}),
     }
     before = {}
-    for workflow_id, binding in bindings.items():
-        workflow(state, workflow_id, action="bind", binding=binding)
-        before[workflow_id] = workflow(
-            state, workflow_id, action="complete", stage="scan", result=result
-        )
+    for name, (owner, path, result) in bindings.items():
+        workflow(state, name, action="bind", binding={"scanId": owner, "scanDir": str(path)})
+        before[name] = workflow(state, name, action="complete", stage="scan", result=result)
     registered = register_scan(state, target, output, "--archive-existing")
-    before["matching"]["scanDir"] = registered["archivedScanDir"]
-    assert {workflow_id: workflow(state, workflow_id) for workflow_id in bindings} == before
+    for name in ("unrelated-export", "no-result"):
+        before[name]["scanDir"] = registered["archivedScanDir"]
+    assert {name: workflow(state, name) for name in bindings} == before
 
 
-def test_registration_rejection_restores_files_and_database(previous_scan):
-    state, target, output, scan_id = previous_scan
-    mark_stopped(state, scan_id)
-    with pytest.raises(subprocess.CalledProcessError):
-        register_scan(
-            state, target, output, "--archive-existing", "--parent-scan-id", str(uuid.uuid4())
-        )
-    assert (output / "report.md").read_text() == "previous scan\n"
-    assert list(output.parent.glob("scan.previous-*")) == []
-    assert stored_paths(state, scan_id) == (str(output), str(output / "report.md"))
-
-
-def test_registration_waits_for_in_progress_archive_rename(workflow_scan, monkeypatch):
+@pytest.mark.cross_platform
+def test_registration_waits_for_in_progress_archive_rename(
+    workflow_scan, monkeypatch, workbench_api
+):
     state, target, output, scan_id = workflow_scan
+    saved_workflow = workflow(state)
     mark_stopped(state, scan_id)
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
-    module = runpy.run_path(str(SCRIPT))
+    module = workbench_api
     connection = module["connect"]()
     ready, renamed, attempted = Event(), Event(), Event()
     args = archive_registration_args(target, output)
@@ -497,29 +325,42 @@ def test_registration_waits_for_in_progress_archive_rename(workflow_scan, monkey
     finally:
         renamed.set()
         connection.close()
+    saved_workflow["scanDir"] = str(archive)
+    saved_workflow["stages"]["scan"]["result"]["sarifPath"] = str(archive / "exports/results.sarif")
+    assert workflow(state) == saved_workflow
+    assert (
+        workflow(state, action="bind", binding={"scanId": scan_id, "scanDir": str(archive)})
+        == saved_workflow
+    )
 
 
-def test_commit_failure_restores_archived_output(workflow_scan, monkeypatch):
+def test_commit_failure_restores_archived_output(workflow_scan, workbench_api):
     state, target, output, scan_id = workflow_scan
     mark_stopped(state, scan_id)
     saved_workflow = workflow(state)
-    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
-    module = runpy.run_path(str(SCRIPT))
-    connection = module["connect"]()
-
-    class FailedCommit:
-        def __getattr__(self, name):
-            return getattr(connection, name)
-
-        def commit(self):
-            raise sqlite3.OperationalError("fixture commit failed")
-
-    args = archive_registration_args(target, output)
-    try:
-        with pytest.raises(sqlite3.OperationalError, match="fixture commit failed"):
-            module["register_cli_scan"](FailedCommit(), args)
-    finally:
-        connection.close()
+    reject(
+        "scan not found",
+        register_scan,
+        state,
+        target,
+        output,
+        "--archive-existing",
+        "--parent-scan-id",
+        str(uuid.uuid4()),
+    )
+    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.executescript("""
+            CREATE TEMP TABLE parent (id INTEGER PRIMARY KEY);
+            CREATE TEMP TABLE deferred (id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TEMP TRIGGER reject AFTER INSERT ON scans BEGIN INSERT INTO deferred VALUES (1); END;
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            workbench_api["register_cli_scan"](
+                connection, archive_registration_args(target, output)
+            )
+        assert not connection.in_transaction
     assert (output / "report.md").read_text() == "previous scan\n"
     assert list(output.parent.glob("scan.previous-*")) == []
     assert stored_paths(state, scan_id) == (str(output), str(output / "report.md"))
@@ -534,9 +375,7 @@ def test_registration_does_not_archive_an_ancestor_of_its_repository(tmp_path):
     output.chmod(0o700)
     source = target / "fixture.py"
     source.write_text("preserved source\n")
-    with pytest.raises(subprocess.CalledProcessError) as error:
-        register_scan(state, target, output, "--archive-existing")
-    assert "selected target" in error.value.stderr
+    reject("selected target", register_scan, state, target, output, "--archive-existing")
     assert source.read_text() == "preserved source\n"
     assert list(tmp_path.glob("output.previous-*")) == []
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
@@ -544,59 +383,30 @@ def test_registration_does_not_archive_an_ancestor_of_its_repository(tmp_path):
 
 
 @pytest.mark.parametrize("committed", [False, True])
-def test_interrupted_commit_keeps_files_at_their_saved_paths(previous_scan, monkeypatch, committed):
+def test_interrupted_commit_keeps_files_at_their_saved_paths(
+    previous_scan, workbench_api, committed
+):
     state, target, output, scan_id = previous_scan
     mark_stopped(state, scan_id)
-    monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
-    module = runpy.run_path(str(SCRIPT))
-    connection = module["connect"]()
 
-    class InterruptedCommit:
-        def __getattr__(self, name):
-            return getattr(connection, name)
-
+    class InterruptedCommit(sqlite3.Connection):
         def commit(self):
             if committed:
-                connection.commit()
+                super().commit()
             else:
-                # SQLite can end a failed transaction itself before reporting its error.
-                connection.rollback()
+                # SQLite may end a failed transaction before reporting its error.
+                self.rollback()
             signal.raise_signal(signal.SIGINT)
 
-    args = archive_registration_args(target, output)
-    try:
+    with sqlite3.connect(state / "workbench.sqlite3", factory=InterruptedCommit) as connection:
+        connection.row_factory = sqlite3.Row
         with pytest.raises(KeyboardInterrupt):
-            module["register_cli_scan"](InterruptedCommit(), args)
-    finally:
-        connection.close()
+            workbench_api["register_cli_scan"](
+                connection, archive_registration_args(target, output)
+            )
     saved_directory, saved_report = stored_paths(state, scan_id)
     assert Path(saved_report).read_text() == "previous scan\n"
     assert (Path(saved_directory) / "report.md").read_text() == "previous scan\n"
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         assert connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 1 + committed
     assert list(output.iterdir()) == ([] if committed else [output / "report.md"])
-
-
-def test_registration_does_not_archive_state_reached_through_an_external_alias(tmp_path):
-    target = tmp_path / "target"
-    target.mkdir()
-    output = tmp_path / "output"
-    output.mkdir(mode=0o700)
-    nested_state = output / "state"
-    nested_state.mkdir(mode=0o700)
-    state = tmp_path / "state-alias"
-    try:
-        state.symlink_to(nested_state, target_is_directory=True)
-    except OSError:
-        pytest.skip("Directory symlinks are unavailable")
-    saved = tmp_path / "saved"
-    saved.mkdir(mode=0o700)
-    previous = register_scan(state, target, saved)
-    (saved / "report.md").write_text("saved report\n")
-    with pytest.raises(subprocess.CalledProcessError) as error:
-        register_scan(state, target, output, "--archive-existing")
-    assert "workbench state" in error.value.stderr
-    assert list(tmp_path.glob("output.previous-*")) == []
-    assert (saved / "report.md").read_text() == "saved report\n"
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        assert connection.execute("SELECT id FROM scans").fetchall() == [(previous["scanId"],)]

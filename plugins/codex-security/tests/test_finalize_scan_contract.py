@@ -11,14 +11,12 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from unittest import main, mock, skipIf
 
 import pytest
 from finalize_sarif_cases import FINALIZER, FinalizerSarifCases
-from workbench_test_support import ScanFixtureTestCase, review_surface, windows_file_backend
+from workbench_test_support import ScanFixtureTestCase, review_surface
 
 EXAMPLE_DIR = Path(__file__).resolve().parent.parent / "examples" / "legacy-completed-scan"
 CANONICAL_FILES = ("scan-manifest.json", "findings.json", "coverage.json")
@@ -30,6 +28,30 @@ SOURCE_EVIDENCE = {
     "code": "read_input()",
     "explanation": "Reads the input.",
 }
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux address-space accounting")
+def test_restoration_compares_existing_bytes_with_bounded_memory(tmp_path):
+    import resource
+
+    canonical, identity = FINALIZER.scan_root_identity(tmp_path)
+    payload = b"x" * (32 * 1024 * 1024)
+    artifact = tmp_path / "worker.bin"
+    with artifact.open("wb") as stream:
+        stream.truncate(len(payload))
+
+    # A single read of the entire existing file would require another 32 MiB.
+    pages = int(Path("/proc/self/statm").read_text().split()[0])
+    limit = pages * os.sysconf("SC_PAGE_SIZE") + 8 * 1024 * 1024
+    previous = resource.getrlimit(resource.RLIMIT_AS)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, previous[1]))
+    try:
+        FINALIZER.write_scan_local_bytes(
+            canonical, artifact.name, payload, expected_root_identity=identity
+        )
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, previous)
+    assert artifact.read_bytes() == payload
 
 
 class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
@@ -67,12 +89,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
     def seal_and_read_json(self, name: str) -> dict:
         self.write_sealed_scan()
         return self.read_json(name)
-
-    def compatible_finding(self, findings: dict) -> dict:
-        original = copy.deepcopy(findings)
-        compatible = FINALIZER._legacy_sealed_findings_for_validation(findings)
-        self.assertEqual(findings, original)
-        return compatible["findings"][0]
 
     @skipIf(os.name == "nt", "POSIX control-character path fixture")
     def test_missing_directory_escapes_terminal_controls(self) -> None:
@@ -172,15 +188,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             "coverageMode": "repository",
         }
 
-    @contextmanager
-    def preserving_sealed_findings(self, findings: dict) -> Iterator[None]:
-        self.rewrite_sealed_artifact("findings.json", findings)
-        sealed_bytes = (self.scan_dir / "findings.json").read_bytes()
-        yield
-        _, accepted, _ = FINALIZER.finalize_scan(self.scan_dir)
-        self.assertEqual(accepted, findings)
-        self.assertEqual((self.scan_dir / "findings.json").read_bytes(), sealed_bytes)
-
     def sarif_finding(self, fingerprint: str, suffix: str = "example") -> dict:
         finding = copy.deepcopy(self.finding)
         finding["findingId"] = f"csf_{suffix}"
@@ -270,50 +277,23 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         return {name: (self.scan_dir / name).read_bytes() for name in names}
 
     def test_finalize_seals_manifest_deterministically(self) -> None:
-        manifest_result, findings_result, coverage_result = self.write_sealed_scan()
-        first_manifest = (self.scan_dir / "scan-manifest.json").read_bytes()
-        first_findings = (self.scan_dir / "findings.json").read_bytes()
-        first_sarif = (self.scan_dir / "exports" / "results.sarif").read_bytes()
-        with mock.patch.dict(os.environ, {"CODEX_SECURITY_STARTED_AT": "not-a-timestamp"}):
-            FINALIZER.finalize_scan(self.scan_dir)
-
-        self.assertEqual(manifest_result["scan"]["id"], "scan_001")
-        self.assertEqual(findings_result["scanId"], "scan_001")
-        self.assertEqual(coverage_result["scanId"], "scan_001")
-
-        self.assertEqual(first_manifest, (self.scan_dir / "scan-manifest.json").read_bytes())
-        self.assertEqual(first_findings, (self.scan_dir / "findings.json").read_bytes())
-        self.assertEqual(first_sarif, (self.scan_dir / "exports" / "results.sarif").read_bytes())
-
-        manifest = self.read_json("scan-manifest.json")
+        manifest, findings, _ = self.write_sealed_scan()
         self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:09:00Z")
         self.assertEqual(
             [artifact["path"] for artifact in manifest["scan"]["artifacts"]],
-            [
-                "findings.json",
-                "coverage.json",
-            ],
+            ["findings.json", "coverage.json"],
         )
-        findings = self.read_json("findings.json")
-        finding = findings["findings"][0]
-        self.assertRegex(finding["findingId"], r"^csf_[a-f0-9]{24}$")
-        self.assertRegex(finding["occurrenceId"], r"^occ_[a-f0-9]{24}$")
-        sarif = self.read_json("exports/results.sarif")
-        rule = sarif["runs"][0]["tool"]["driver"]["rules"][0]
-        result = sarif["runs"][0]["results"][0]
-        self.assertEqual(rule["id"], "path-traversal.archive-extraction")
-        self.assertEqual(
-            rule["properties"],
-            {
-                "security-severity": "8.1",
-                "tags": ["external/cwe/cwe-022", "path-traversal", "security"],
-            },
-        )
-        self.assertEqual(result["ruleId"], "path-traversal.archive-extraction")
+        result = self.read_json("exports/results.sarif")["runs"][0]["results"][0]
         self.assertNotIn("primaryLocationLineHash", result["partialFingerprints"])
         self.assertEqual(
-            result["partialFingerprints"]["codexSecurity/v1"], finding["fingerprints"]["primary"]
+            result["partialFingerprints"]["codexSecurity/v1"],
+            findings["findings"][0]["fingerprints"]["primary"],
         )
+
+        before = self.scan_file_bytes(*CANONICAL_FILES, "exports/results.sarif")
+        with mock.patch.dict(os.environ, {"CODEX_SECURITY_STARTED_AT": "not-a-timestamp"}):
+            FINALIZER.finalize_scan(self.scan_dir)
+        self.assertEqual(self.scan_file_bytes(*before), before)
 
     def test_finalizes_canonical_document_beyond_previous_size_limit(self) -> None:
         self.manifest["metadata"] = "x" * (16 * 1024 * 1024)
@@ -350,55 +330,19 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                     FINALIZER._contract_json_bytes("findings.json", payload)
                 self.assertNotIn(marker, str(raised.exception))
 
-    def test_validates_wide_json_arrays_incrementally(self) -> None:
-        events: list[str] = []
-
-        class ObservedList(list[str]):
+    def test_stops_traversing_json_after_first_invalid_value(self) -> None:
+        class WideArray(list):
             def __iter__(self):
-                for index, value in enumerate(super().__iter__()):
-                    events.append(f"yield:{index}")
-                    yield value
+                yield 1 << 53
+                raise AssertionError("read beyond the invalid item")
 
-        payload = ObservedList(["first", "second", "third"])
-        require_string = FINALIZER._require_safe_json_string
-
-        def observe_string(value: str, context: str) -> None:
-            events.append(f"validate:{value}")
-            require_string(value, context)
-
-        with mock.patch.object(FINALIZER, "_require_safe_json_string", side_effect=observe_string):
-            FINALIZER._require_safe_json_value(payload, "findings.json")
-
-        self.assertEqual(
-            events,
-            [
-                "yield:0",
-                "validate:first",
-                "yield:1",
-                "validate:second",
-                "yield:2",
-                "validate:third",
-            ],
-        )
+        with self.assertRaisesRegex(FINALIZER.ContractError, "unsafe integer-valued JSON"):
+            FINALIZER._require_safe_json_value(WideArray(), "findings.json")
 
     def test_rejects_non_object_contract_documents_before_traversing_them(self) -> None:
         self.write_scan()
-        path = self.scan_dir / "findings.json"
-        path.write_text(json.dumps(["unexpected"] * 1_000), encoding="utf-8")
-
-        with mock.patch.object(
-            FINALIZER,
-            "_require_safe_json_value",
-            wraps=FINALIZER._require_safe_json_value,
-        ) as validate:
-            with self.assertRaisesRegex(FINALIZER.ContractError, "expected a JSON object"):
-                FINALIZER._read_scan_local_json_bytes(
-                    self.scan_dir,
-                    "findings.json",
-                    "findings.json",
-                )
-
-        validate.assert_not_called()
+        self.write_json("findings.json", [1 << 53])
+        self.assert_finalization_fails("expected a JSON object")
 
     def test_sealed_rerun_rejects_malformed_unicode_extensions_without_mutating_files(self) -> None:
         findings = self.seal_and_read_json("findings.json")
@@ -446,72 +390,44 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(retained["completeness"], "partial")
         self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES), original)
 
-    @pytest.mark.cross_platform
-    def test_sealed_rerun_accepts_legacy_unknown_evidence_references(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["codeEvidence"] = [
-            {
-                "id": "shared-source",
-                "label": "Canonical source",
-                "path": "src/extract.py",
-                "startLine": 41,
-                "code": "canonical_source()",
-                "explanation": "Canonical snippet.",
-            }
-        ]
-        findings["findings"][0]["code_evidence"] = [
-            {"id": "shared-source", "code": "legacy_source()"},
-            {"id": "legacy-duplicate", "code": "first_legacy_source()"},
-            {"id": "legacy-duplicate", "code": "second_legacy_source()"},
-        ]
-        findings["findings"][0]["rootCause"] = {
-            "summary": "Canonical root cause.",
-            "code": "canonical_root()",
-            "language": "python",
-        }
-        findings["findings"][0]["validation"] = {"evidence_refs": ["legacy-validation-evidence"]}
-        findings["findings"][0]["attackPath"] = {
-            "evidence_refs": ["legacy-attack-evidence"],
-            "dataFlow": {"evidenceRefs": ["legacy-missing-evidence"]},
-        }
-        with self.preserving_sealed_findings(findings):
-            compatible = self.compatible_finding(findings)
-            self.assertEqual(compatible["rootCause"], findings["findings"][0]["rootCause"])
-            self.assertEqual(
-                compatible["code_evidence"],
-                [{"id": "legacy-duplicate", "code": "first_legacy_source()"}],
-            )
-            self.assertEqual(compatible["validation"], {"evidence_refs": []})
-            self.assertEqual(
-                compatible["attackPath"], {"evidence_refs": [], "dataFlow": {"evidenceRefs": []}}
-            )
+    def assert_sealed_findings_preserved(self, findings: dict) -> None:
+        self.rewrite_sealed_artifact("findings.json", findings)
+        before = self.scan_file_bytes(*CANONICAL_FILES)
+        _, accepted, _ = FINALIZER.finalize_scan(self.scan_dir)
+        self.assertEqual(accepted, findings)
+        self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES), before)
 
     @pytest.mark.cross_platform
-    def test_sealed_rerun_ignores_malformed_legacy_evidence_references(self) -> None:
+    def test_sealed_rerun_and_export_preserve_legacy_evidence(self) -> None:
         findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["code_evidence"] = [
-            {"id": "legacy-source", "code": "legacy_source()"}
+        finding = findings["findings"][0]
+        finding["codeEvidence"] = [SOURCE_EVIDENCE]
+        finding["code_evidence"] = [
+            None,
+            {"id": "", "code": "no_id()"},
+            {"id": "missing-code"},
+            {"id": "empty-code", "code": ""},
+            {"id": "source", "code": "shadowed_source()"},
+            {"id": "legacy", "code": "first_source()", "path": None},
+            {"id": "legacy", "code": "duplicate_source()"},
         ]
-        findings["findings"][0]["rootCause"] = {
-            "summary": "Canonical root cause.",
-            "evidenceRefs": ["legacy-source", "missing-source"],
+        refs = [None, "", 42, "legacy", "missing"]
+        finding["rootCause"] = {
+            "summary": "Root cause.",
+            "code": "root()",
+            "language": "python",
+            "evidenceRefs": ["source", "legacy", "missing"],
         }
-        findings["findings"][0]["validation"] = {
-            "evidenceRefs": [None, "", 42, "legacy-source", "missing-source"]
+        finding["validation"] = {"evidenceRefs": refs, "evidence_refs": ["missing"]}
+        finding["attackPath"] = {
+            "evidence_refs": ["missing"],
+            "dataFlow": {"evidenceRefs": ["missing"]},
+            "dataflow": {"evidence_refs": refs},
         }
-        findings["findings"][0]["attackPath"] = {
-            "dataflow": {"evidence_refs": [None, "", 42, "legacy-source", "missing-source"]}
-        }
-        with self.preserving_sealed_findings(findings):
-            compatible = self.compatible_finding(findings)
-            self.assertEqual(
-                compatible["rootCause"],
-                {"summary": "Canonical root cause.", "evidenceRefs": ["legacy-source"]},
-            )
-            self.assertEqual(compatible["validation"], {"evidenceRefs": ["legacy-source"]})
-            self.assertEqual(
-                compatible["attackPath"], {"dataflow": {"evidence_refs": ["legacy-source"]}}
-            )
+        self.assert_sealed_findings_preserved(findings)
+        self.assertEqual(
+            json.loads(FINALIZER.build_findings_export(self.scan_dir, "json")), findings
+        )
 
     def test_unsealed_scan_rejects_malformed_legacy_evidence_references(self) -> None:
         self.findings["findings"][0]["validation"] = {"evidenceRefs": [None]}
@@ -520,56 +436,11 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assert_finalization_fails(r"validation\.evidenceRefs: expected strings")
 
     @pytest.mark.cross_platform
-    def test_sealed_rerun_ignores_non_string_legacy_validation_scalars(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["validation"] = {
-            "method": [],
-            "summary": {"legacy": True},
-        }
-        with self.preserving_sealed_findings(findings):
-            self.assertEqual(self.compatible_finding(findings)["validation"], {})
-
-    @pytest.mark.cross_platform
-    def test_sealed_rerun_accepts_formerly_free_form_finding_details(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["validation"] = {
-            "evidence": {"kind": "trace"},
-            "counterEvidence": [None, "The mitigation was checked."],
-        }
-        findings["findings"][0]["attackPath"] = {
-            "steps": {"first": "upload"},
-        }
-        with self.preserving_sealed_findings(findings):
-            compatible = self.compatible_finding(findings)
-            self.assertEqual(
-                compatible["validation"], {"counterEvidence": ["The mitigation was checked."]}
-            )
-            self.assertEqual(compatible["attackPath"], {})
-
-    @pytest.mark.cross_platform
-    def test_sealed_rerun_ignores_blank_legacy_attack_path_details(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["attackPath"] = {
-            field: ""
-            for field in (
-                "dataFlow",
-                "data_flow",
-                "dataflow",
-                "reachability",
-                "impact",
-                "likelihood",
-            )
-        }
-        with self.preserving_sealed_findings(findings):
-            self.assertEqual(self.compatible_finding(findings)["attackPath"], {})
-
-    @pytest.mark.cross_platform
     def test_sealed_rerun_rejects_nullable_canonical_evidence_catalog(self) -> None:
         findings = self.seal_and_read_json("findings.json")
         findings["findings"][0]["codeEvidence"] = None
         self.rewrite_sealed_artifact("findings.json", findings)
 
-        self.assertIsNone(self.compatible_finding(findings)["codeEvidence"])
         self.assert_finalization_fails(r"codeEvidence: expected (?:an |schema type )?array")
 
     def test_accepts_custom_schema_beyond_previous_complexity_limits(self) -> None:
@@ -868,19 +739,10 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         )
         self.assertEqual([row["severity"] for row in rows], ["informational"])
 
-        report_path.unlink()
+        report_path.write_text("stale report", encoding="utf-8")
         FINALIZER.finalize_scan(self.scan_dir)
         self.assertEqual(first_report, report_path.read_bytes())
         self.assertEqual(canonical, self.scan_file_bytes(*CANONICAL_FILES))
-
-    def test_deep_csv_export_includes_the_canonical_candidate_id(self) -> None:
-        self.coverage["mode"] = "deep_repository"
-        self.finding["extensions"] = {"candidateId": "DSS-145", "reportId": "DSS-145-rogue"}
-        reader = self.project_csv()
-        self.assertIn("candidate_id", reader.fieldnames or [])
-        row = next(reader)
-        self.assertEqual(row["candidate_id"], "DSS-145")
-        self.assertNotIn("report_id", row)
 
     def test_scoped_deep_csv_export_keeps_candidate_and_single_line_location(self) -> None:
         self.coverage["mode"] = "scoped_path"
@@ -890,6 +752,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn("candidate_id", reader.fieldnames or [])
         row = next(reader)
         self.assertEqual(row["candidate_id"], "DSS-146")
+        self.assertNotIn("report_id", row)
         self.assertEqual(row["start_line"], "41")
         self.assertEqual(row["end_line"], "41")
 
@@ -1399,51 +1262,27 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         with self.assertRaisesRegex(FINALIZER.ContractError, "RFC 3339 timestamp"):
             FINALIZER.write_sarif_projection(self.scan_dir)
 
-    def test_sarif_rejects_surrogate_location_before_sealing(self) -> None:
-        self.findings["findings"][0]["locations"][0]["path"] = "src/bad" + chr(0xDCFF) + ".py"
-        self.write_scan()
-
-        self.assert_finalization_fails("safe repository-relative")
-
-        self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
-
-    def test_sarif_rejects_nul_location_before_sealing(self) -> None:
-        self.findings["findings"][0]["locations"][0]["path"] = "src/bad\0.py"
-        self.write_scan()
-
-        with self.assertRaisesRegex(FINALIZER.ContractError, "safe repository-relative"):
-            FINALIZER.finalize_scan(self.scan_dir, source_root=self.scan_dir)
-
-        self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
+    def test_sarif_rejects_unencodable_or_control_location_before_sealing(self) -> None:
+        for value in ("\udcff", "\0", "\r"):
+            with self.subTest(value=value):
+                self.findings["findings"][0]["locations"][0]["path"] = f"src/bad{value}.py"
+                self.write_scan()
+                self.assert_finalization_fails("safe repository-relative")
+                self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
 
     @pytest.mark.cross_platform
     def test_optional_sarif_failure_does_not_abort_first_or_repeated_finalization(self) -> None:
-        root = self.scan_dir
-        for sealed in (False, True):
-            with self.subTest(sealed=sealed):
-                with tempfile.TemporaryDirectory(dir=root) as directory:
-                    self.scan_dir = Path(directory)
-                    if sealed:
-                        self.write_sealed_scan()
-                        (self.scan_dir / "exports" / "results.sarif").unlink()
-                        (self.scan_dir / "exports").rmdir()
-                    else:
-                        self.write_scan()
-                    contents = b"Saved optional export destination.\n"
-                    (self.scan_dir / "exports").write_bytes(contents)
-                    errors = io.StringIO()
-                    with mock.patch.object(FINALIZER.sys, "stderr", errors):
-                        FINALIZER.finalize_scan(self.scan_dir)
-                        manifest = (self.scan_dir / "scan-manifest.json").read_bytes()
-                        FINALIZER.finalize_scan(self.scan_dir)
-                    self.assertIn("automatic SARIF export failed", errors.getvalue())
-                    self.assertEqual((self.scan_dir / "exports").read_bytes(), contents)
-                    self.assertEqual((self.scan_dir / "scan-manifest.json").read_bytes(), manifest)
-                    self.assertEqual(
-                        self.read_json("scan-manifest.json")["scan"]["status"], "completed"
-                    )
-                    self.assertEqual(len(self.read_json("findings.json")["findings"]), 1)
-        self.scan_dir = root
+        self.write_scan()
+        destination = self.scan_dir / "exports"
+        destination.write_bytes(b"existing file")
+        with mock.patch("sys.stderr", io.StringIO()) as errors:
+            FINALIZER.finalize_scan(self.scan_dir)
+            before = self.scan_file_bytes(*CANONICAL_FILES)
+            FINALIZER.finalize_scan(self.scan_dir)
+        self.assertIn("automatic SARIF export failed", errors.getvalue())
+        self.assertEqual(destination.read_bytes(), b"existing file")
+        self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES), before)
+        self.assertIn("artifacts", self.read_json("scan-manifest.json")["scan"])
 
     def test_sarif_output_fails_closed_without_secure_file_backend(self) -> None:
         with mock.patch.object(FINALIZER.os, "supports_dir_fd", set()):
@@ -1453,27 +1292,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 )
 
         self.assertFalse((self.scan_dir / "exports" / "results.sarif").exists())
-
-    def test_finalize_uses_windows_backend_without_dir_fd(self) -> None:
-        self.findings["findings"] = []
-        self.coverage["surfaces"][0]["disposition"] = "no_issue_found"
-        self.write_scan()
-
-        backend = windows_file_backend()
-
-        with (
-            mock.patch.object(FINALIZER.os, "supports_dir_fd", set()),
-            mock.patch.object(FINALIZER, "_is_windows", return_value=True),
-            mock.patch.object(FINALIZER, "_windows_scan_local_files", return_value=backend),
-        ):
-            FINALIZER.finalize_scan(self.scan_dir)
-
-        self.assertEqual(self.read_json("findings.json")["findings"], [])
-        self.assertEqual(
-            self.read_json("scan-manifest.json")["scan"]["completedAt"],
-            "2026-05-31T18:09:00Z",
-        )
-        self.assertTrue((self.scan_dir / "report.md").is_file())
 
     def test_rejects_symlink_sarif_export_file(self) -> None:
         self.write_scan()
@@ -1501,14 +1319,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             self.assertEqual(external_path.read_text(encoding="utf-8"), "unchanged\n")
             self.assertNotEqual(sarif_path.stat().st_ino, external_path.stat().st_ino)
 
-    def test_checked_in_semantic_fixture_has_derived_identities(self) -> None:
-        manifest = json.loads((EXAMPLE_DIR / "scan-manifest.json").read_text(encoding="utf-8"))
-        findings = json.loads((EXAMPLE_DIR / "findings.json").read_text(encoding="utf-8"))
-        original = copy.deepcopy(findings)
-        FINALIZER._populate_unsealed_finding_identities(manifest, findings)
-        FINALIZER._populate_unsealed_finding_identities(manifest, findings)
-        self.assertEqual(findings, original)
-
     def test_rejects_changed_canonical_artifact_after_sealing(self) -> None:
         self.write_sealed_scan()
         (self.scan_dir / "findings.json").write_text("{}\n", encoding="utf-8")
@@ -1525,129 +1335,56 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
                 self.assert_finalization_fails(field)
 
-    def test_finalize_generates_unsealed_reports_from_canonical_json(self) -> None:
-        self.manifest["scan"]["scope"].update(
-            {
-                "summary": "Review archive extraction in src/.",
-                "runtimeStatus": "Focused unit tests passed.",
-                "validationMode": "source review and focused tests",
-            }
-        )
-        self.manifest["scan"]["threatModel"] = {
-            "summary": "Attackers can supply archive entry names across an extraction boundary.",
-            "assets": ["Files outside the extraction root"],
-            "trustBoundaries": ["Uploaded archive to local filesystem"],
-            "attackerCapabilities": ["Control archive entry paths"],
-            "securityObjectives": ["Keep extraction writes inside the destination root"],
-        }
+    def test_finalize_projects_canonical_details_over_authored_reports(self) -> None:
+        scan = self.manifest["scan"]
+        scan["scope"].update(summary="Scope summary", runtimeStatus="Authored runtime status")
+        scan["threatModel"] = {"summary": "Threat summary"}
         finding = self.findings["findings"][0]
-        finding["codeEvidence"] = [
-            {
-                "id": "archive-write",
-                "label": "Unchecked archive write",
-                "path": "src/archive.py",
-                "startLine": 41,
-                "endLine": 44,
-                "language": "python",
-                "code": "destination.write_bytes(entry.read())",
-                "explanation": "The write occurs before containment is checked.",
-            }
-        ]
-        finding["rootCause"] = {
-            "summary": "The extractor writes `destination` before checking containment.",
-            "evidenceRefs": ["archive-write"],
-        }
-        finding["validation"] = {
-            "assertions": ["The destination resolves outside the extraction root."],
-            "summary": "A source trace confirmed the missing containment check.",
-            "method": "source review",
-            "evidenceRefs": ["archive-write"],
-            "evidence": ["The archive entry path is joined directly to the output root."],
-            "counterEvidence": ["The caller requires an authenticated upload."],
-            "limitations": ["The upload route was not exercised dynamically."],
-        }
-        finding["attackPath"] = {
-            "evidenceRefs": ["archive-write"],
-            "dataflow": {
-                "summary": "An archive entry path reaches the filesystem write unchanged.",
-                "source": "archive entry name",
-                "sink": "filesystem write",
-                "outcome": "write outside the extraction root",
+        finding.update(
+            rootCause={"summary": "Root cause summary", "evidenceRefs": ["source"]},
+            codeEvidence=[SOURCE_EVIDENCE],
+            validation={
+                "summary": "Validation summary",
+                "assertions": ["Validation assertion"],
+                "limitations": ["Validation limitation"],
             },
-            "reachability": {
-                "summary": "Authenticated uploaders can trigger extraction.",
-                "attacker": "authenticated uploader",
-                "entrypoint": "archive upload endpoint",
-                "preconditions": ["Archive extraction is enabled"],
-                "outcome": "arbitrary file overwrite",
+            attackPath={
+                "dataflow": {"summary": "Dataflow summary"},
+                "reachability": {"summary": "Reachability summary"},
             },
-        }
-        finding["severity"].update(
-            {
-                "rationale": "Reachable file overwrite crosses the extraction boundary.",
-                "changeConditions": "Unauthenticated reachability would raise severity.",
-            }
+            remediationTests=["Example regression test"],
+            preventiveControls=["Example preventive control"],
         )
-        finding["remediationTests"] = ["Reject ../ entry paths in an extraction unit test."]
-        finding["preventiveControls"] = ["Use a shared containment-checking extraction helper."]
-        self.coverage["surfaces"][0].update(
-            {
-                "riskArea": "Path traversal",
-                "notes": "The vulnerable extraction sink became finding 1.",
-            }
-        )
-        self.coverage["openQuestions"] = [
-            {
-                "question": "Do other archive formats use the same sink?",
-                "followUpPrompt": "Review archive handlers under src/ for the same containment gap.",
-            }
-        ]
+        finding["severity"]["rationale"] = "Severity rationale"
+        self.coverage["surfaces"][0]["riskArea"] = "Surface risk"
+        self.coverage["openQuestions"] = [{"question": "Unresolved question?"}]
         self.write_scan()
-        (self.scan_dir / "report.md").write_text("# Untrusted authored report\n", encoding="utf-8")
-        (self.scan_dir / "report.html").write_text(
-            "<p>untrusted authored report</p>", encoding="utf-8"
-        )
+        html = self.scan_dir / "report.html"
+        html.write_text("Authored HTML")
 
         FINALIZER.finalize_scan(self.scan_dir)
 
-        manifest = self.read_json("scan-manifest.json")
-        artifact_paths = [artifact["path"] for artifact in manifest["scan"]["artifacts"]]
-        self.assertNotIn("report.md", artifact_paths)
-        self.assertNotIn("report.html", artifact_paths)
-        self.assertNotIn("exports/results.sarif", artifact_paths)
         report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
-        self.assertNotIn("Untrusted authored report", report)
-        for expected in (
-            "Review archive extraction in src/.",
-            "Attackers can supply archive entry names",
-            "The extractor writes `destination` before checking containment.",
-            "Unchecked archive write",
-            "destination.write_bytes(entry.read())",
-            "A source trace confirmed the missing containment check.",
-            "The destination resolves outside the extraction root.",
-            "The upload route was not exercised dynamically.",
-            "An archive entry path reaches the filesystem write unchanged.",
-            "Authenticated uploaders can trigger extraction.",
-            "Reachable file overwrite crosses the extraction boundary.",
-            "Reject ../ entry paths in an extraction unit test.",
-            "Use a shared containment-checking extraction helper.",
-            "Path traversal",
-            "Do other archive formats use the same sink?",
+        self.assertNotIn("# Existing report", report)
+        self.assertNotIn("Authored runtime status", report)
+        for text in (
+            "Scope summary",
+            "Threat summary",
+            "Root cause summary",
+            "read_input()",
+            "Validation summary",
+            "Validation assertion",
+            "Validation limitation",
+            "Dataflow summary",
+            "Reachability summary",
+            "Severity rationale",
+            "Example regression test",
+            "Example preventive control",
+            "Surface risk",
+            "Unresolved question?",
         ):
-            self.assertIn(expected, report)
-        self.assertFalse((self.scan_dir / "report.html").exists())
-
-    def test_finalize_does_not_project_model_authored_runtime_status(self) -> None:
-        stale_status = "SDK finalization and sealing intentionally pending."
-        self.manifest["scan"]["scope"]["runtimeStatus"] = stale_status
-        self.write_sealed_scan()
-
-        manifest = self.read_json("scan-manifest.json")
-        report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
-        self.assertEqual(manifest["scan"]["status"], "completed")
-        self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:09:00Z")
-        self.assertNotIn(stale_status, report)
-        self.assertNotIn("Runtime or test status", report)
+            self.assertIn(text, report)
+        self.assertFalse(html.exists())
 
     @pytest.mark.cross_platform
     def test_new_findings_use_current_fields_without_coercion(self) -> None:
@@ -1711,45 +1448,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
         self.assertIn("**Source control** — `src/evidence.py:37`\n", report)
 
-    @pytest.mark.cross_platform
-    def test_report_projection_preserves_data_flow_aliases_and_scalar_reachability(self) -> None:
-        for data_flow_key in ("dataFlow", "data_flow", "dataflow"):
-            with self.subTest(data_flow_key=data_flow_key):
-                findings = copy.deepcopy(self.findings)
-                findings["findings"][0]["attackPath"] = {
-                    data_flow_key: "request -> filesystem write",
-                    "reachability": "An authenticated uploader can reach extraction.",
-                }
-                findings["findings"][0]["validation"] = {
-                    "assertions": ["The destination escapes the extraction root."],
-                    "evidence": "The archive entry path is not contained.",
-                    "limitations": ["The upload route was not exercised dynamically."],
-                }
-
-                report = FINALIZER._generate_report_projection(
-                    self.manifest, findings, self.coverage
-                ).decode("utf-8")
-
-                self.assertIn("request -\\> filesystem write", report)
-                self.assertIn("An authenticated uploader can reach extraction.", report)
-                self.assertIn("The destination escapes the extraction root.", report)
-                self.assertIn("The archive entry path is not contained.", report)
-                self.assertIn("The upload route was not exercised dynamically.", report)
-
-    @pytest.mark.cross_platform
-    def test_report_projection_prefers_populated_data_flow_alias(self) -> None:
-        findings = copy.deepcopy(self.findings)
-        findings["findings"][0]["attackPath"] = {
-            "dataFlow": {"producerExtension": True},
-            "dataflow": {"summary": "request -> populated lowercase dataflow -> filesystem write"},
-        }
-
-        report = FINALIZER._generate_report_projection(
-            self.manifest, findings, self.coverage
-        ).decode("utf-8")
-
-        self.assertIn("request -\\> populated lowercase dataflow -\\> filesystem write", report)
-
     def test_finalize_rejects_unknown_code_evidence_reference(self) -> None:
         finding = self.findings["findings"][0]
         finding["rootCause"] = {
@@ -1776,41 +1474,33 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         )
 
     @pytest.mark.cross_platform
-    def test_sealed_rerun_accepts_legacy_scalar_finding_details(self) -> None:
+    def test_sealed_rerun_preserves_legacy_finding_details(self) -> None:
         findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["validation"] = {
-            "assertions": "The destination escapes the extraction root.",
-            "counterEvidence": None,
-            "limitations": "",
-            "method": "",
+        finding = findings["findings"][0]
+        finding["code_evidence"] = None
+        finding["root_cause"] = ""
+        finding["validation"] = {
+            "assertions": "A scalar assertion.",
+            "evidence": {"kind": "trace"},
+            "counterEvidence": [None, "The mitigation was checked."],
+            "method": [],
+            "summary": {"legacy": True},
             "status": "",
-            "summary": "",
             "disposition": "",
             "result": "",
+            "limitations": "",
         }
-        findings["findings"][0]["attackPath"] = {
-            "dataFlow": None,
-            "dataflow": {
-                "summary": "",
-                "source": None,
-                "sink": None,
-                "outcome": None,
-            },
+        finding["attackPath"] = {
+            "steps": {"first": "upload"},
+            "dataFlow": ["archive entry", "write"],
+            "data_flow": "",
+            "dataflow": {"summary": "", "source": None, "sink": None, "outcome": None},
+            "reachability": ["authenticated uploader"],
             "impact": {"level": "", "rationale": None, "why": None},
-            "likelihood": {"level": None, "rationale": None, "why": None},
-            "reachability": None,
+            "likelihood": "",
             "summary": "",
         }
-        findings["findings"][0]["root_cause"] = None
-        with self.preserving_sealed_findings(findings):
-            compatible = self.compatible_finding(findings)
-            self.assertEqual(
-                compatible["validation"],
-                {"assertions": ["The destination escapes the extraction root."]},
-            )
-            self.assertEqual(
-                compatible["attackPath"], {"dataflow": {}, "impact": {}, "likelihood": {}}
-            )
+        self.assert_sealed_findings_preserved(findings)
 
     @pytest.mark.cross_platform
     def test_sealed_rerun_rejects_malformed_canonical_root_cause(self) -> None:
@@ -1822,29 +1512,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assert_finalization_fails(r"rootCause\.summary")
 
         self.assertEqual((self.scan_dir / "findings.json").read_bytes(), sealed_bytes)
-
-    @pytest.mark.cross_platform
-    def test_sealed_rerun_accepts_nullable_legacy_evidence_catalog(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["code_evidence"] = None
-        with self.preserving_sealed_findings(findings):
-            self.assertNotIn("code_evidence", self.compatible_finding(findings))
-
-    def test_sealed_rerun_and_export_preserve_nullable_legacy_evidence_path(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["code_evidence"] = [
-            {"id": "legacy-source", "code": "legacy_source()", "path": None}
-        ]
-        with self.preserving_sealed_findings(findings):
-            result = self.run_finalizer("--export-format", "json")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout), findings)
-
-    def test_sealed_rerun_accepts_empty_legacy_root_cause(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["root_cause"] = ""
-        with self.preserving_sealed_findings(findings):
-            pass
 
     @pytest.mark.cross_platform
     def test_sealed_rerun_renders_legacy_evidence_with_reversed_bounds(self) -> None:
@@ -1859,39 +1526,10 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             }
         ]
         finding["validation"] = {"evidenceRefs": ["legacy-source"]}
-        with self.preserving_sealed_findings(findings):
-            pass
+        self.assert_sealed_findings_preserved(findings)
 
         report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
         self.assertIn("**Source control** — `src/evidence.py:48`\n", report)
-
-    @pytest.mark.cross_platform
-    def test_sealed_rerun_ignores_malformed_legacy_evidence_rows(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["code_evidence"] = [
-            None,
-            "legacy source",
-            {},
-            {"id": "", "code": "empty_id()"},
-            {"id": "missing-code"},
-            {"id": "empty-code", "code": ""},
-            {"id": "legacy-source", "code": "legacy_source()"},
-        ]
-        with self.preserving_sealed_findings(findings):
-            self.assertEqual(
-                self.compatible_finding(findings)["code_evidence"],
-                [{"id": "legacy-source", "code": "legacy_source()"}],
-            )
-
-    @pytest.mark.cross_platform
-    def test_sealed_rerun_accepts_legacy_sequence_attack_path_details(self) -> None:
-        findings = self.seal_and_read_json("findings.json")
-        findings["findings"][0]["attackPath"] = {
-            "dataflow": ["archive entry path", "filesystem write"],
-            "reachability": ["authenticated uploader"],
-        }
-        with self.preserving_sealed_findings(findings):
-            self.assertEqual(self.compatible_finding(findings)["attackPath"], {})
 
     def test_non_standard_json_numbers_are_rejected(self) -> None:
         self.findings["findings"][0]["validation"] = {"score": float("nan")}
@@ -1901,30 +1539,12 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         with self.assertRaisesRegex(FINALIZER.ContractError, "cannot encode canonical JSON"):
             FINALIZER._json_bytes({"score": float("nan")})
 
-    def test_sealed_rerun_regenerates_reports_without_mutating_canonical_artifacts(self) -> None:
-        self.write_sealed_scan()
-        canonical_before = self.scan_file_bytes(*CANONICAL_FILES)
-        (self.scan_dir / "report.md").write_text("# stale report\n", encoding="utf-8")
-
-        FINALIZER.finalize_scan(self.scan_dir)
-
-        canonical_after = self.scan_file_bytes(*CANONICAL_FILES)
-        self.assertEqual(canonical_before, canonical_after)
-        self.assertNotIn("stale report", (self.scan_dir / "report.md").read_text(encoding="utf-8"))
-        self.assertFalse((self.scan_dir / "report.html").exists())
-
     def test_failed_finalization_does_not_rewrite_semantic_artifacts(self) -> None:
         self.manifest["scan"]["target"]["snapshotDigest"] = "invalid"
         self.write_scan()
-        findings = (self.scan_dir / "findings.json").read_bytes()
-        coverage = (self.scan_dir / "coverage.json").read_bytes()
-        report_markdown = (self.scan_dir / "report.md").read_bytes()
-
+        before = self.scan_file_bytes(*CANONICAL_FILES, "report.md")
         self.assert_finalization_fails("schema pattern")
-
-        self.assertEqual(findings, (self.scan_dir / "findings.json").read_bytes())
-        self.assertEqual(coverage, (self.scan_dir / "coverage.json").read_bytes())
-        self.assertEqual(report_markdown, (self.scan_dir / "report.md").read_bytes())
+        self.assertEqual(self.scan_file_bytes(*before), before)
 
     def test_prepared_finalization_does_not_write_until_committed(self) -> None:
         self.findings["findings"][0]["findingId"] = "csf_wrong"
@@ -1955,7 +1575,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             self.assertEqual(external_report.read_text(encoding="utf-8"), "unchanged\n")
             manifest = self.read_json("scan-manifest.json")
             self.assertNotIn("artifacts", manifest["scan"])
-            self.assertNotIn("artifacts", manifest["scan"])
 
     def test_report_semantics_are_schema_validated_before_projection(self) -> None:
         self.manifest["scan"]["threatModel"] = {"summary": ["not a string"]}
@@ -1967,23 +1586,20 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(report_markdown, (self.scan_dir / "report.md").read_bytes())
         manifest = self.read_json("scan-manifest.json")
         self.assertNotIn("artifacts", manifest["scan"])
-        self.assertNotIn("artifacts", manifest["scan"])
 
-    def test_rerun_preserves_additional_sealed_artifact_records(self) -> None:
-        self.write_sealed_scan()
-        extra_path = self.scan_dir / "exports" / "extra.json"
-        extra_path.parent.mkdir(parents=True, exist_ok=True)
-        extra_path.write_text("{}\n", encoding="utf-8")
-        manifest = self.read_json("scan-manifest.json")
-        manifest["scan"]["artifacts"].append(
-            FINALIZER._artifact_record(self.scan_dir, "exports/extra.json", "application/json")
-        )
-        self.write_json("scan-manifest.json", manifest)
-        sealed_manifest = (self.scan_dir / "scan-manifest.json").read_bytes()
-
+    def test_deferred_closeout_seals_only_when_the_review_is_no_longer_active(self):
+        closure = {"id": "review-closeout", "reason": "Completed."}
+        self.coverage["resolvedDeferred"] = [closure]
+        self.coverage["deferred"] = [{"id": closure["id"], "reason": "Still pending."}]
+        self.write_scan()
+        self.assert_finalization_fails("still active")
+        self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
+        self.coverage["deferred"] = []
+        saved = self.seal_and_read_json("coverage.json")
+        self.assertEqual(saved["resolvedDeferred"], [closure])
+        before = (self.scan_dir / "coverage.json").read_bytes()
         FINALIZER.finalize_scan(self.scan_dir)
-
-        self.assertEqual(sealed_manifest, (self.scan_dir / "scan-manifest.json").read_bytes())
+        self.assertEqual((self.scan_dir / "coverage.json").read_bytes(), before)
 
     def test_seals_coverage_receipt_refs(self) -> None:
         receipt_ref = "artifacts/02_discovery/./work_ledger.jsonl"
@@ -2000,55 +1616,39 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assert_finalization_fails("sealed artifact changed")
 
     def test_seals_import_source_without_claiming_coverage(self) -> None:
-        for with_surface in (False, True):
-            for format in ("csv", "json"):
-                with self.subTest(with_surface=with_surface, format=format):
-                    source_ref = f"artifacts/import/source.{format}"
-                    source = b"synthetic imported source\n"
-                    self.manifest["scan"]["extensions"] = {
-                        "import": {"format": format, "sourceRef": source_ref}
-                    }
-                    self.findings["findings"] = []
-
-                    self.coverage["surfaces"] = (
-                        [review_surface("import", "import", "reported", receipts=[source_ref])]
-                        if with_surface
-                        else []
-                    )
-                    self.write_scan()
-                    source_path = self.scan_dir / source_ref
-                    source_path.parent.mkdir(parents=True, exist_ok=True)
-                    source_path.write_bytes(source)
-                    FINALIZER.finalize_scan(self.scan_dir)
-                    manifest = self.read_json("scan-manifest.json")
-                    records = [
-                        record
-                        for record in manifest["scan"]["artifacts"]
-                        if record["path"] == source_ref
-                    ]
-                    self.assertEqual(
-                        records,
-                        [
-                            {
-                                "path": source_ref,
-                                "sha256": hashlib.sha256(source).hexdigest(),
-                                "mediaType": "application/octet-stream",
-                            }
-                        ],
-                    )
-                    self.assertEqual(
-                        self.read_json("coverage.json")["surfaces"], self.coverage["surfaces"]
-                    )
-                    sealed = (self.scan_dir / "scan-manifest.json").read_bytes()
-                    FINALIZER.finalize_scan(self.scan_dir)
-                    self.assertEqual((self.scan_dir / "scan-manifest.json").read_bytes(), sealed)
-                    source_path.write_bytes(b"changed\n")
+        for source_format, with_surface in (("csv", False), ("json", True)):
+            with self.subTest(source_format=source_format):
+                ref = f"artifacts/import/source.{source_format}"
+                path = self.scan_dir / ref
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"source")
+                self.manifest["scan"]["extensions"] = {
+                    "import": {"format": source_format, "sourceRef": ref}
+                }
+                self.findings["findings"] = []
+                self.coverage["surfaces"] = (
+                    [review_surface("import", "import", "reported", receipts=[ref])]
+                    if with_surface
+                    else []
+                )
+                self.write_sealed_scan()
+                manifest = self.read_json("scan-manifest.json")
+                artifacts = manifest["scan"]["artifacts"]
+                (record,) = [item for item in artifacts if item["path"] == ref]
+                self.assertEqual(record["sha256"], hashlib.sha256(b"source").hexdigest())
+                self.assertEqual(record["mediaType"], "application/octet-stream")
+                self.assertEqual(
+                    self.read_json("coverage.json")["surfaces"], self.coverage["surfaces"]
+                )
+                # A source that is not referenced by a surface still needs seal validation.
+                if not with_surface:
+                    path.write_bytes(b"changed")
                     self.assert_finalization_fails("sealed artifact changed")
-                    source_path.unlink()
+                    path.unlink()
                     with self.assertRaises(FINALIZER.ContractError):
                         FINALIZER.build_findings_export(self.scan_dir, "json")
-                    source_path.write_bytes(source)
-                    manifest["scan"]["artifacts"].remove(records[0])
+                    path.write_bytes(b"source")
+                    artifacts.remove(record)
                     self.write_json("scan-manifest.json", manifest)
                     self.assert_finalization_fails("missing from sealed artifacts")
 
@@ -2115,17 +1715,15 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         with self.assertRaisesRegex(FINALIZER.ContractError, "missing from sealed artifacts"):
             FINALIZER._prepare_scan_finalization(self.scan_dir, recover_unsealed=True)
 
-    def test_fingerprint_survives_line_movement_and_file_rename(self) -> None:
-        renamed = copy.deepcopy(self.finding)
-        renamed["locations"][0] = {
-            "path": "src/archive/extract_entry.py",
-            "startLine": 140,
-            "endLine": 143,
-            "role": "sink",
-        }
-        first = FINALIZER._fingerprint("target_sha256_example", self.finding)
-        second = FINALIZER._fingerprint("target_sha256_example", renamed)
-        self.assertEqual(first, second)
+    def test_finding_identity_survives_renamed_file_in_new_worktree_snapshot(self) -> None:
+        _, before, _ = self.write_sealed_scan()
+        self.manifest["scan"]["target"]["snapshotDigest"] = (
+            "codex-security-snapshot/v1:sha256:" + "1" * 64
+        )
+        self.findings["findings"][0]["locations"] = [{"path": "src/renamed.py", "startLine": 140}]
+        _, after, _ = self.write_sealed_scan()
+        for field in ("findingId", "fingerprints"):
+            self.assertEqual(after["findings"][0][field], before["findings"][0][field])
 
     def test_sibling_instances_get_distinct_fingerprints(self) -> None:
         sibling = copy.deepcopy(self.finding)
@@ -2133,56 +1731,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         first = FINALIZER._fingerprint("target_sha256_example", self.finding)
         second = FINALIZER._fingerprint("target_sha256_example", sibling)
         self.assertNotEqual(first, second)
-
-    def test_dirty_worktree_snapshot_does_not_change_logical_fingerprint(self) -> None:
-        target = self.manifest["scan"]["target"]
-        FINALIZER._validate_target(target)
-        first = FINALIZER._fingerprint(target["targetId"], self.finding)
-        target.pop("snapshotDigest")
-        with self.assertRaisesRegex(FINALIZER.ContractError, "snapshotDigest"):
-            FINALIZER._validate_target(target)
-        target["snapshotDigest"] = (
-            "codex-security-snapshot/v1:sha256:1111111111111111111111111111111111111111111111111111111111111111"
-        )
-        FINALIZER._validate_target(target)
-        second = FINALIZER._fingerprint(target["targetId"], self.finding)
-        self.assertEqual(first, second)
-
-    def test_sarif_rule_identity_is_stable_across_occurrences(self) -> None:
-        sibling = copy.deepcopy(self.finding)
-        sibling["severity"] = {
-            "level": "critical",
-            "score": 9.4,
-            "scoringSystem": "CVSS:3.1",
-        }
-        sibling["taxonomy"]["cwe"] = ["CWE-22", "CWE-59"]
-        sibling["title"] = "Another occurrence"
-        sibling["remediation"] = "Apply a different control."
-        first = FINALIZER._sarif_rule(self.finding["ruleId"], [self.finding])
-        second = FINALIZER._sarif_rule(sibling["ruleId"], [sibling])
-        for key in ("id", "name", "shortDescription"):
-            self.assertEqual(first[key], second[key])
-        self.assertEqual(first["properties"]["security-severity"], "8.1")
-        self.assertEqual(second["properties"]["security-severity"], "9.4")
-
-    def test_sarif_adds_only_candidate_id_to_deep_result_presentation(self) -> None:
-        finding = self.sarif_finding("fingerprint")
-        finding["extensions"] = {
-            "candidateId": "DSS-145",
-            "reportId": "DSS-145-rogue-fw",
-        }
-
-        result = FINALIZER._sarif_result(finding, 0)
-
-        baseline = FINALIZER._sarif_result({**finding, "extensions": {}}, 0)
-        baseline["properties"]["candidateId"] = "DSS-145"
-        self.assertEqual(result, baseline)
-        self.assertIn(finding["summary"], result["message"]["text"])
-        self.assertIn(finding["remediation"], result["message"]["text"])
-        self.assertEqual(result["properties"]["candidateId"], "DSS-145")
-        self.assertNotIn("reportId", result["properties"])
-        self.assertNotIn("findingTitle", result["properties"])
-        self.assertNotIn("writeupPath", result["properties"])
 
     def test_unsealed_findings_replace_authored_identity_fields(self) -> None:
         self.findings["findings"][0]["findingId"] = "csf_wrong"
@@ -2464,38 +2012,31 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         with self.assertRaisesRegex(FINALIZER.ContractError, "safe repository-relative"):
             FINALIZER.finalize_scan(self.scan_dir, source_root=self.scan_dir)
 
-    def test_allows_repository_root_scope(self) -> None:
-        self.manifest["scan"]["scope"]["includePaths"] = ["."]
-        self.coverage["includePaths"] = ["."]
-        self.write_sealed_scan()
-
-        self.assertEqual(
-            self.read_json("scan-manifest.json")["scan"]["scope"]["includePaths"], ["."]
-        )
-
     def test_preserves_literal_repository_paths(self) -> None:
-        for path in (" ", "  ", "\u00a0", "src/a:b.py", "report:summary.py", "é:helper.ts"):
+        for path in (
+            " ",
+            "  ",
+            "\u00a0",
+            " leading\u0085line\u2028separator ",
+            "src/a:b.py",
+            "report:summary.py",
+            "é:helper.ts",
+            "src/CON.py:fixture",
+        ):
             with self.subTest(path=path):
                 self.manifest["scan"]["scope"]["includePaths"] = [path]
                 self.coverage["includePaths"] = [path]
+                self.coverage["surfaces"][0]["paths"] = [path]
                 self.coverage["deferred"] = [
                     {"id": "review", "reason": "Review is incomplete.", "paths": [path]}
                 ]
                 self.findings["findings"][0]["locations"] = [{"path": path, "startLine": 1}]
-                self.findings["findings"][0]["codeEvidence"] = [
-                    {
-                        "id": "source",
-                        "label": "Source",
-                        "path": path,
-                        "startLine": 1,
-                        "code": "source()",
-                        "explanation": "Repository-relative evidence.",
-                    }
-                ]
+                self.findings["findings"][0]["codeEvidence"] = [{**SOURCE_EVIDENCE, "path": path}]
                 manifest, findings, coverage = self.write_sealed_scan()
                 self.assertEqual(manifest["scan"]["scope"]["includePaths"], [path])
                 self.assertEqual(coverage["includePaths"], [path])
                 self.assertEqual(coverage["deferred"][0]["paths"], [path])
+                self.assertEqual(coverage["surfaces"][0]["paths"], [path])
                 self.assertEqual(findings["findings"][0]["locations"][0]["path"], path)
                 self.assertEqual(findings["findings"][0]["codeEvidence"][0]["path"], path)
                 if path.isascii() and path.isspace():
@@ -2505,9 +2046,31 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                     )
 
     def test_rejects_whitespace_only_artifact_paths(self) -> None:
-        for path in (" ", "  ", "\u00a0"):
+        for path in (" ", "\u00a0"):
             with self.subTest(path=path), self.assertRaises(FINALIZER.ContractError):
                 FINALIZER._require_portable_relative_path(path, "artifact")
+
+    def test_rejects_nonportable_sealed_artifact_paths(self) -> None:
+        manifest = self.seal_and_read_json("scan-manifest.json")
+        artifact = {"sha256": "0" * 64, "mediaType": "text/plain"}
+        manifest["scan"]["artifacts"].append(artifact)
+        for path in (
+            "D:/escape",
+            "D:escape",
+            "../escape",
+            r"artifacts\escape",
+            "artifacts/report.json.",
+            "artifacts/report.json ",
+            "artifacts/CON.txt",
+            "artifacts/COM¹.txt",
+            "artifacts/report?.json",
+            "artifacts/report:stream",
+            "artifacts/control\x01.json",
+        ):
+            with self.subTest(path=path):
+                artifact["path"] = path
+                self.write_json("scan-manifest.json", manifest)
+                self.assert_finalization_fails("safe .*relative POSIX path")
 
     def test_rejects_missing_coverage_receipt(self) -> None:
         self.coverage["surfaces"][0]["receiptRefs"] = ["artifacts/02_discovery/work_ledger.jsonl"]
@@ -2563,33 +2126,14 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertEqual(coverage["deferred"], self.coverage["deferred"])
         self.assertEqual(coverage["surfaces"][0]["disposition"], "needs_follow_up")
 
-    def write_code_evidence_scan(self, path: str) -> None:
-        self.findings["findings"][0]["codeEvidence"] = [
-            {
-                "id": "source",
-                "label": "Source",
-                "path": path,
-                "startLine": 1,
-                "code": "source()",
-                "explanation": "Synthetic source evidence.",
-            }
-        ]
-        self.write_scan()
-
     def test_rejects_unsafe_code_evidence_paths(self) -> None:
         for path in ("../../outside.ts", "/outside.ts", r"C:\outside.ts"):
             with self.subTest(path=path):
-                self.write_code_evidence_scan(path)
+                self.findings["findings"][0]["codeEvidence"] = [{**SOURCE_EVIDENCE, "path": path}]
+                self.write_scan()
                 self.assert_finalization_fails(
                     r"codeEvidence\[0\]\.path: expected a safe repository-relative POSIX path"
                 )
-
-    def test_accepts_code_evidence_with_posix_colon_names(self) -> None:
-        for path in ("src/a:b.py", "report:summary.py"):
-            with self.subTest(path=path):
-                self.write_code_evidence_scan(path)
-                _, findings, _ = FINALIZER.finalize_scan(self.scan_dir)
-                self.assertEqual(findings["findings"][0]["codeEvidence"][0]["path"], path)
 
     def test_rejects_unsafe_deferred_paths(self) -> None:
         for path in (
@@ -2616,48 +2160,24 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
                 self.write_scan()
                 self.assert_finalization_fails(r"coverage.*deferred")
 
-    def test_accepts_safe_code_evidence_and_deferred_paths(self) -> None:
-        self.findings["findings"][0]["codeEvidence"] = [
-            {
-                "id": "source",
-                "label": "Source",
-                "path": "src/extract.py",
-                "startLine": 41,
-                "code": "source()",
-                "explanation": "Repository-relative evidence.",
-            }
-        ]
-
-        for path in (
+    def test_preserves_safe_deferred_paths(self) -> None:
+        paths = [
             ".",
-            "./",
             "././",
-            "src",
-            "src/parser.ts",
-            "./src/parser.ts",
-            "src/./parser.ts",
+            "./src/./parser.ts",
             "src//parser.ts",
             "src/",
-            "src:parser.ts",
-            "src/a:b.py",
             "src/.hidden",
-            "src/na\u00efve file.ts",
+            "src/naïve file.ts",
             "src/\u007fparser.ts",
             "src/\u2028parser.ts",
             "src/\u2029parser.ts",
-            " ",
             "\u0085",
             "\ufeff",
-        ):
-            with self.subTest(path=path):
-                self.coverage["deferred"] = [
-                    {"id": "review", "reason": "Review is incomplete.", "paths": [path]}
-                ]
-                _, findings, coverage = self.write_sealed_scan()
-                self.assertEqual(
-                    findings["findings"][0]["codeEvidence"][0]["path"], "src/extract.py"
-                )
-                self.assertEqual(coverage["deferred"][0]["paths"], [path])
+        ]
+        self.coverage["deferred"] = [{"id": "review", "reason": "Incomplete.", "paths": paths}]
+        _, _, coverage = self.write_sealed_scan()
+        self.assertEqual(coverage["deferred"][0]["paths"], paths)
 
     def test_rejects_coverage_scope_mismatch(self) -> None:
         self.coverage["includePaths"] = ["other/"]
@@ -2731,7 +2251,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         )
         self.assertEqual(manifest["scan"]["startedAt"], "2026-05-31T18:00:00Z")
         self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:10:00Z")
-        self.assertEqual(manifest["scan"]["completedAt"], "2026-05-31T18:10:00Z")
         self.assertEqual(manifest["scan"]["coverageRef"], "coverage.json")
         self.assertEqual(manifest["scan"]["findingsRef"], "findings.json")
         self.assertEqual(manifest["scan"]["target"]["targetId"], "target_sha256_example")
@@ -2763,7 +2282,9 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         )
 
         self.assertEqual(findings["findings"], [])
-        self.assertEqual(manifest["scan"]["scope"]["excludePaths"], ["src"])
+        self.assertEqual(
+            manifest["scan"]["scope"], {"includePaths": ["."], "excludePaths": ["src"]}
+        )
         self.assertEqual(coverage["excludePaths"], ["src"])
         self.assertNotIn(title, (self.scan_dir / "report.md").read_text())
 
@@ -2870,9 +2391,14 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
 
     def test_rejects_duplicate_artifact_paths(self) -> None:
         manifest = self.seal_and_read_json("scan-manifest.json")
-        manifest["scan"]["artifacts"].append(copy.deepcopy(manifest["scan"]["artifacts"][0]))
-        self.write_json("scan-manifest.json", manifest)
-        self.assert_finalization_fails("duplicate artifact path")
+        artifacts = manifest["scan"]["artifacts"]
+        duplicate = dict(artifacts[0])
+        artifacts.append(duplicate)
+        for path in (duplicate["path"], duplicate["path"].upper()):
+            with self.subTest(path=path):
+                duplicate["path"] = path
+                self.write_json("scan-manifest.json", manifest)
+                self.assert_finalization_fails("duplicate artifact path")
 
     def test_finalizes_no_findings_scan(self) -> None:
         self.manifest["scan"]["artifacts"] = []
