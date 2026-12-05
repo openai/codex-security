@@ -10,94 +10,57 @@ const { normalizeCandidateBatch, normalizeCandidatesCommand } =
     define: bundledMcpDefine("helpers"),
   });
 
-const cases = [
-  {
-    name: "accepts LF inventories and preserves filename whitespace",
-    files: [" file.ts", "other.ts"],
-    inventory: "\n file.ts\nother.ts\n",
-    candidate: " file.ts",
-  },
-  {
-    name: "accepts CRLF inventories",
-    files: ["file", "other"],
-    inventory: "\r\nfile\r\nother\r\n",
-    candidate: "file",
-  },
-  {
-    name: "accepts an unterminated final row",
-    files: ["file", "other"],
-    inventory: "other\nfile",
-    candidate: "file",
-  },
-  {
-    name: "keeps missing diff-scope files with CRLF inventories",
-    files: ["file"],
-    inventory: "file\r\ndeleted\r\n",
-    candidate: "file",
-    allowMissing: true,
-  },
-  {
-    name: "rejects a missing file outside diff mode",
-    files: ["file"],
-    inventory: "deleted\nfile\n",
-    candidate: "file",
-    error: /in-scope file row 1:.*(?:ENOENT|Windows filesystem error 2:)/u,
-  },
-];
+test("normalizer preserves filename whitespace and accepts a missing scope file only with the diff option", async (t) => {
+  const root = await temporaryDirectory("normalize-candidates-");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  const file = " file.ts";
+  await writeFile(join(repo, file), "source\n");
+  const inventory = join(root, "inventory.txt");
+  const input = join(root, "input.jsonl");
+  const output = join(root, "output.jsonl");
+  await writeFile(
+    input,
+    JSON.stringify({
+      cwe_ids: ["CWE-20"],
+      locations: [{ path: file, start_line: 1, role: "entrypoint" }],
+      summary: "Synthetic candidate",
+      evidence: "Synthetic evidence",
+    }),
+  );
+  const args = [
+    "--input",
+    input,
+    "--out",
+    output,
+    "--repo-root",
+    repo,
+    "--in-scope-files",
+    inventory,
+  ];
+  const errors: string[] = [];
+  t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", (message: string) => errors.push(message));
 
-for (const fixture of cases) {
-  test(fixture.name, async (t) => {
-    const root = await temporaryDirectory("normalize-candidates-");
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const repo = join(root, "repo");
-    await mkdir(repo);
-    for (const name of fixture.files)
-      await writeFile(join(repo, name), "source\n");
-    const inventory = join(root, "inventory.txt");
-    await writeFile(inventory, fixture.inventory);
-    const input = join(root, "input.jsonl");
-    await writeFile(
-      input,
-      JSON.stringify({
-        cwe_ids: ["CWE-20"],
-        locations: [
-          {
-            path: fixture.candidate,
-            start_line: 1,
-            end_line: 1,
-            role: "entrypoint",
-          },
-        ],
-        summary: "Synthetic candidate",
-        evidence: "Synthetic evidence",
-      }) + "\n",
-    );
-    const output = join(root, "output.jsonl");
-    const errors: string[] = [];
-    t.mock.method(console, "log", () => {});
-    t.mock.method(console, "error", (message: string) => errors.push(message));
-    const status = normalizeCandidatesCommand([
-      "--input",
-      input,
-      "--out",
-      output,
-      "--repo-root",
-      repo,
-      "--in-scope-files",
-      inventory,
-      ...(fixture.allowMissing ? ["--allow-missing-in-scope"] : []),
-    ]);
-    if (fixture.error) {
-      assert.equal(status, 2);
-      assert.match(errors.join("\n"), fixture.error);
-      await assert.rejects(readFile(output), { code: "ENOENT" });
-    } else {
-      assert.equal(status, 0, errors.join("\n"));
-      const normalized = JSON.parse(await readFile(output, "utf8"));
-      assert.equal(normalized.locations[0].path, fixture.candidate);
-    }
-  });
-}
+  await writeFile(inventory, "\ndeleted\r\n" + file);
+  assert.equal(normalizeCandidatesCommand(args), 2);
+  assert.match(
+    errors.join("\n"),
+    /in-scope file row 2:.*(?:ENOENT|Windows filesystem error 2:)/u,
+  );
+  await assert.rejects(readFile(output), { code: "ENOENT" });
+  assert.equal(
+    normalizeCandidatesCommand([...args, "--allow-missing-in-scope"]),
+    0,
+  );
+  assert.equal(
+    JSON.parse(await readFile(output, "utf8")).locations[0].path,
+    file,
+  );
+  await writeFile(inventory, file + "\r\n");
+  assert.equal(normalizeCandidatesCommand(args), 0);
+});
 
 test("reports the candidate field that invalidates the second batch row", async (t) => {
   const root = await temporaryDirectory("normalize-candidates-");
@@ -123,6 +86,14 @@ test("reports the candidate field that invalidates the second batch row", async 
     [{ cwe_ids: ["CWE-0"] }, 'cwe_ids: unsupported value "CWE-0"'],
     [{ locations: [] }, "locations: expected a non-empty array"],
     [{ locations: [null] }, "locations: expected location objects"],
+    [
+      { locations: [{ ...location, start_line: "2" }] },
+      "start_line: expected a positive integer",
+    ],
+    [
+      { locations: [{ ...location, start_line: 1.5 }] },
+      "start_line: expected a positive integer",
+    ],
     [
       { locations: [{ ...location, end_line: 1 }] },
       "end_line: must be greater than or equal to start_line",

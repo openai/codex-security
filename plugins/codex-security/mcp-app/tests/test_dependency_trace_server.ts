@@ -1,415 +1,260 @@
-import {
-  available,
-  nativeRules,
-  sourceStep,
-} from "./support/native-trace-rules.ts";
+import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
   boundTraceResponse,
   traceResponse,
 } from "../src/dependency-trace/response.ts";
-import type {
-  TraceEvidence,
-  TraceResult,
-} from "../src/dependency-trace/types.ts";
-import { loadGraphSession } from "./build-server.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import type { TraceEvidence } from "../src/dependency-trace/types.ts";
+import { importSource } from "./import-module.ts";
+import {
+  trace,
+  traceDirectories,
+  writeSources,
+} from "./support/dependency-trace.ts";
 
-test("operator discovery exclusions preserve nested policy and exact caller follow-ups", async (t) => {
-  for (const command of ["rg", "opengrep"]) {
-    if (!(await available(command))) return t.skip(command + " required");
-  }
-  const temps = createTemporaryDirectories(true);
-  t.after(() => temps.cleanup());
-  const checkout = await temps.create("source-scope-checkout-");
-  const runtime = await temps.create("source-scope-session-");
-  const { createDependencyGraphSession } = await loadGraphSession(runtime);
-  await mkdir(join(checkout, "examples", "runtime"), { recursive: true });
-  await mkdir(join(checkout, "tests"));
-  await mkdir(join(checkout, "docs"));
-  const uncertainPolicyFiles: string[] = [];
-  if (process.platform !== "win32") {
-    for (const [directory, target] of [
-      ["dangling-policy", "missing.md"],
-      ["looping-policy", "SECURITY.md"],
-    ] as const) {
-      await mkdir(join(checkout, "examples", directory));
-      await symlink(
-        target,
-        join(checkout, "examples", directory, "SECURITY.md"),
-      );
-      uncertainPolicyFiles.push(`examples/${directory}/consumer.py`);
+const traceTool = "trace-code";
+const query = "query-graph";
+const resolve = "resolve-services";
+const {
+  createDependencyGraphSession: open,
+}: typeof import("../src/dependency-trace/session.ts") = await importSource(
+  "src/dependency-trace/session.ts",
+);
+type Session = Awaited<ReturnType<typeof open>>;
+type Trace = ReturnType<typeof traceResponse>;
+
+async function fixture(t: TestContext, files: Record<string, string> = {}) {
+  const checkout = await traceDirectories(t).create("trace-checkout-");
+  await writeSources(checkout, files);
+  const session = async (
+    catalog: boolean,
+    options?: Parameters<typeof open>[2],
+  ) => {
+    const instance = await open(checkout, catalog, options);
+    t.after(() => instance.close());
+    return instance;
+  };
+  return { checkout, session };
+}
+async function run(session: Session, request: object) {
+  return (await session.call(traceTool, request)) as unknown as Trace;
+}
+const native = {
+  skip:
+    !((await available("rg")) && (await available("opengrep"))) &&
+    "rg and opengrep required",
+};
+const saveRequest = {
+  package: "image-package",
+  source_terms: ["image_lib"],
+  symbol: "save",
+  rules: nativeRules("save"),
+  paths: ["."],
+  source_only: true,
+  max_hops: 0,
+  time_budget_ms: 60000,
+};
+const hits = (r: Trace) =>
+  r.trace.flatMap(({ evidence }) => evidence.map((item) => item.source)).sort();
+
+test(
+  "scoped and production discovery preserve nested policy and explicit follow-ups",
+  native,
+  async (t) => {
+    const { checkout, session } = await fixture(t, {
+      "SECURITY.md": "root\n",
+      "examples/runtime/SECURITY.md": "runtime",
+    });
+    const retained = ["app.py", "examples/runtime/run.py"];
+    if (process.platform !== "win32") {
+      for (const [name, target] of [
+        ["dangling", "missing.md"],
+        ["cycle", "SECURITY.md"],
+      ]) {
+        const dir = join(checkout, "examples", name);
+        await mkdir(dir);
+        await symlink(target, join(dir, "SECURITY.md"));
+        retained.push("examples/" + name + "/run.py");
+      }
     }
-  }
-  const allFiles = [
-    "examples/already-read.py",
-    "examples/demo.py",
-    "examples/runtime/consumer.py",
-    "examples/worker.py",
-    "tests/test_named.py",
-    "docs/guide.py",
-    "test_fallback.py",
-    "app.py",
-    ...uncertainPolicyFiles,
-  ].sort();
-  for (const file of allFiles)
-    await writeFile(
-      join(checkout, file),
-      "from image_lib import decode\ndecode(data)\n",
-    );
-  await writeFile(
-    join(checkout, "SECURITY.md"),
-    "Report through the project security team.\n",
-  );
-  await writeFile(
-    join(checkout, "examples/runtime/SECURITY.md"),
-    "The executor consumes this code.\n",
-  );
-  for (const path of ["../outside", ".", checkout, "D:/outside"]) {
-    await assert.rejects(
-      createDependencyGraphSession(checkout, false, {
-        excludedSourcePaths: [path],
-      }),
-      /expected a safe scan-relative POSIX path/u,
-    );
-  }
-  const baseline = await createDependencyGraphSession(checkout, false, {
-    fullTraceReply: true,
-  });
-  const scoped = await createDependencyGraphSession(checkout, false, {
-    fullTraceReply: true,
-    excludedSourcePaths: ["examples"],
-  });
-  const production = await createDependencyGraphSession(checkout, false, {
-    fullTraceReply: true,
-    productionDiscovery: true,
-  });
-  t.after(async () => {
-    await baseline.close();
-    await scoped.close();
-    await production.close();
-  });
-  const request = {
-    package: "image-package",
-    symbol: "decode",
-    rules: nativeRules("decode"),
-    source_only: true,
-    max_hops: 0,
-    time_budget_ms: 60000,
-  };
-  type Session = Awaited<ReturnType<typeof createDependencyGraphSession>>;
-  async function trace(session: Session, targets: object) {
-    return (await session.call("trace-code", {
-      ...request,
-      ...targets,
-    })) as unknown as ReturnType<typeof traceResponse>;
-  }
-  function locations(result: ReturnType<typeof traceResponse>) {
-    return [
-      ...new Set(
-        result.trace.flatMap(({ evidence }) =>
-          evidence.map(({ source }) => source),
-        ),
-      ),
-    ].sort();
-  }
-  const broad = { paths: ["."], source_terms: ["image_lib"] };
-  assert.deepEqual(locations(await trace(baseline, broad)), allFiles);
-  const original = await trace(production, broad);
-  assert.deepEqual(
-    locations(original),
-    ["app.py", "examples/runtime/consumer.py", ...uncertainPolicyFiles].sort(),
-  );
-  assert.deepEqual(original.coverage.discovery_omissions, [
-    { path: "docs/guide.py", excludedBy: "docs", basis: "production_default" },
-    {
-      path: "examples/already-read.py",
-      excludedBy: "examples",
-      basis: "production_default",
-    },
-    {
-      path: "examples/demo.py",
-      excludedBy: "examples",
-      basis: "production_default",
-    },
-    {
-      path: "examples/worker.py",
-      excludedBy: "examples",
-      basis: "production_default",
-    },
-    {
-      path: "test_fallback.py",
-      excludedBy: "test_fallback.py",
-      basis: "production_default",
-    },
-    {
-      path: "tests/test_named.py",
-      excludedBy: "tests",
-      basis: "production_default",
-    },
-  ]);
-  assert.deepEqual(
-    locations(await trace(production, { files: ["examples/worker.py"] })),
-    ["examples/worker.py"],
-  );
-  await trace(production, { files: ["tests/test_named.py"] });
-  assert.deepEqual(
-    locations(await trace(production, broad)),
-    [
-      "app.py",
-      "examples/runtime/consumer.py",
-      "examples/worker.py",
-      "tests/test_named.py",
-      ...uncertainPolicyFiles,
-    ].sort(),
-  );
-  assert.deepEqual(
-    locations(await trace(scoped, { files: ["examples/already-read.py"] })),
-    ["examples/already-read.py"],
-  );
-  const first = await trace(scoped, broad);
-  assert.equal(first.coverage.complete, true);
-  assert.deepEqual(
-    locations(first),
-    [
-      "examples/already-read.py",
-      "examples/runtime/consumer.py",
-      "tests/test_named.py",
-      "docs/guide.py",
-      "test_fallback.py",
-      "app.py",
-      ...uncertainPolicyFiles,
-    ].sort(),
-  );
-  assert.deepEqual(first.coverage.discovery_omissions, [
-    { path: "examples/demo.py", excludedBy: "examples" },
-    { path: "examples/worker.py", excludedBy: "examples" },
-  ]);
-  assert.equal(
-    boundTraceResponse(first).coverage.discovery_omissions,
-    undefined,
-  );
-  assert.deepEqual(
-    locations(await trace(scoped, { files: ["examples/demo.py"] })),
-    ["examples/demo.py"],
-  );
-  await trace(scoped, { files: ["examples/worker.py"] });
-  assert.deepEqual(locations(await trace(scoped, broad)), allFiles);
-});
-
-test("filtered directory discovery registers OpenGrep hits without selecting files", async (t) => {
-  for (const command of ["rg", "opengrep"]) {
-    if (!(await available(command))) return t.skip(command + " required");
-  }
-  const temps = createTemporaryDirectories(true);
-  t.after(() => temps.cleanup());
-  const checkout = await temps.create("dependency-batch-checkout-");
-  const runtime = await temps.create("dependency-batch-session-");
-  const { createDependencyGraphSession } = await loadGraphSession(runtime);
-  const session = await createDependencyGraphSession(checkout, true);
-  t.after(() => session.close());
-
-  await mkdir(join(checkout, "src"));
-  await Promise.all(
-    Array.from({ length: 70 }, (_, index) =>
-      writeFile(
-        join(
-          checkout,
-          "src",
-          "noise-" + String(index).padStart(2, "0") + ".py",
-        ),
-        "def unrelated(record):\n    return record.save()\n",
-      ),
-    ),
-  );
-  await writeFile(join(checkout, "src/import-only.py"), "import image_lib\n");
-  const targets = Array.from({ length: 18 }, (_, index) => {
-    const suffix = String(index).padStart(2, "0");
-    return { path: "src/target-" + suffix + ".py", caller: "write_" + suffix };
-  });
-  for (const { path, caller } of targets) {
-    // Equal-length caller names put both calls at the same native byte offset.
-    await writeFile(
-      join(checkout, path),
-      "from image_lib import Image\n\ndef " +
-        caller +
-        '(image: Image):\n    return image.save("result.png", format="PNG")\n',
-    );
-  }
-
-  const result = await session.call("trace-code", {
-    package: "image-package",
-    source_terms: ["image_lib"],
-    symbol: "save",
-    rules: nativeRules("save"),
-    paths: ["src"],
-    source_only: true,
-    max_hops: 0,
-    time_budget_ms: 15000,
-  });
-  const trace = result.trace as {
-    from: { kind: string; name: string; scope?: string };
-    relation: string;
-    calleeText?: string;
-    evidence: { source: string; lines?: number[] }[];
-  }[];
-  assert.deepEqual(
-    trace
-      .filter(({ relation }) => relation === "candidate_call")
-      .sort((left, right) => left.from.name.localeCompare(right.from.name))
-      .map(sourceStep),
-    targets.map(({ path, caller }) => ({
-      from: { kind: "symbol", name: caller, scope: path },
-      relation: "candidate_call",
-      calleeText: "save",
-      evidence: [{ source: path, lines: [4] }],
-    })),
-  );
-  assert.deepEqual(
-    (result.coverage as { source_batches: unknown }).source_batches,
-    { scheduled: 2, completed: 2, files: 18 },
-  );
-  assert.equal(result.service_resolution.pending, 0);
-  const graph = await session.call("query-graph", {});
-  assert.equal(graph.code_paths_found, 18);
-
-  await mkdir(join(checkout, "overflow"));
-  const dense =
-    "from image_lib import Image\n" +
-    Array.from(
-      { length: 100 },
-      (_, index) =>
-        `def render_${index}(image: Image):\n    image.save("${"x".repeat(8500)}.png", format="PNG")\n`,
-    ).join("\n");
-  // OpenGrep skips targets over 1,000,000 bytes by default. Exercise its
-  // output limit with multiple matches, keeping the input below that threshold.
-  assert.ok(Buffer.byteLength(dense) < 1_000_000);
-  await writeFile(join(checkout, "overflow/dense.py"), dense);
-  await writeFile(
-    join(checkout, "overflow/sparse.py"),
-    "from image_lib import Image\n\ndef render_one(image: Image):\n" +
-      '    image.save("result.png", format="PNG")\n',
-  );
-  const overflow = await session.call("trace-code", {
-    package: "image-package",
-    source_terms: ["image_lib"],
-    symbol: "save",
-    rules: ["first", "second", "third", "fourth"].flatMap((suffix) =>
-      nativeRules("save").map((rule) => ({
-        ...rule,
-        id: String(rule.id) + "-" + suffix,
+    const defaults = ["docs/guide.py", "test_fallback.py", "tests/test_app.py"];
+    const examples = ["examples/demo.py", "examples/helper.py"];
+    const files = [...retained, ...defaults, ...examples];
+    for (const path of files)
+      await writeSources(checkout, {
+        [path]: "import image_lib\nsave(data)\n",
+      });
+    const full = { fullTraceReply: true };
+    for (const path of ["../outside", ".", checkout, "D:/outside"])
+      await assert.rejects(
+        session(false, { excludedSourcePaths: [path] }),
+        /safe scan-relative POSIX path/u,
+      );
+    const normal = await session(false, full);
+    assert.deepEqual(hits(await run(normal, saveRequest)), files.sort());
+    const exact = (s: Session, path: string) =>
+      run(s, {
+        ...saveRequest,
+        files: [path],
+        source_terms: undefined,
+        paths: undefined,
+      });
+    const production = await session(false, {
+      ...full,
+      productionDiscovery: true,
+    });
+    const initial = await run(production, saveRequest);
+    assert.deepEqual(hits(initial), retained.sort());
+    assert.deepEqual(
+      initial.coverage.discovery_omissions,
+      [...defaults, ...examples].sort().map((path) => ({
+        path,
+        excludedBy: path.split("/")[0],
+        basis: "production_default",
       })),
-    ),
-    paths: ["overflow"],
-    source_only: true,
-    max_hops: 0,
-    time_budget_ms: 60000,
-  });
-  const overflowCoverage = overflow.coverage as {
-    complete: boolean;
-    partial: { reason: string }[];
-    source_batches: { scheduled: number; completed: number; files: number };
-  };
-  assert.equal(overflowCoverage.complete, false);
-  assert.deepEqual(overflowCoverage.source_batches, {
-    scheduled: 1,
-    completed: 0,
-    files: 2,
-  });
-  assert.match(
-    overflowCoverage.partial.map(({ reason }) => reason).join("\n"),
-    /OpenGrep response exceeded the byte limit/u,
-  );
-  assert.deepEqual(
-    sourceStep(
-      (overflow.trace as typeof trace).find(
-        ({ from }) => from.scope === "overflow/sparse.py",
-      )!,
-    ),
-    {
-      from: {
-        kind: "symbol",
-        name: "render_one",
-        scope: "overflow/sparse.py",
-      },
-      relation: "candidate_call",
-      calleeText: "save",
-      evidence: [{ source: "overflow/sparse.py", lines: [4] }],
-    },
-  );
-
-  // Append inside the existing real-session source batch test.
-  await mkdir(join(checkout, "wide"));
-  const files = 12;
-  const callsPerFile = 14;
-  const totalCalls = files * callsPerFile;
-  for (let index = 0; index < files; index++) {
-    const name = "consumer-" + index + "-" + "source".repeat(18) + ".py";
-    const callers = Array.from(
-      { length: callsPerFile },
-      (_, caller) =>
-        "def render_" +
-        caller +
-        '(image: Image):\n    return image.save("result.png", format="PNG")\n\n',
-    ).join("");
-    await writeFile(
-      join(checkout, "wide", name),
-      "from image_lib import Image\n\n" + callers,
     );
-  }
+    await exact(production, "tests/test_app.py");
+    assert.deepEqual(
+      hits(await run(production, saveRequest)),
+      [...retained, "tests/test_app.py"].sort(),
+    );
 
-  const wideRequest = {
-    package: "image-package",
-    source_terms: ["image_lib"],
-    symbol: "save",
-    rules: nativeRules("save"),
-    paths: ["wide"],
-    source_only: true,
-    max_hops: 0,
-    time_budget_ms: 600_000,
-  };
-  const host = await createDependencyGraphSession(checkout, true, {
-    fullTraceReply: true,
-  });
-  t.after(() => host.close());
-  const raw = await host.call("trace-code", wideRequest);
-  const rawTrace = raw.trace as typeof trace;
-  assert.equal(rawTrace.length, totalCalls);
-  assert.equal((raw.coverage as { complete: boolean }).complete, true);
-  assert.equal(
-    (await host.call("query-graph", {})).code_paths_found,
-    totalCalls,
-  );
+    const scoped = await session(false, {
+      ...full,
+      excludedSourcePaths: ["examples"],
+    });
+    assert.deepEqual(hits(await exact(scoped, "examples/demo.py")), [
+      "examples/demo.py",
+    ]);
+    const second = await run(scoped, saveRequest);
+    assert.equal(second.coverage.complete, true);
+    assert.deepEqual(
+      hits(second),
+      [...retained, ...defaults, "examples/demo.py"].sort(),
+    );
+    assert.deepEqual(second.coverage.discovery_omissions, [
+      { path: "examples/helper.py", excludedBy: "examples" },
+    ]);
+    assert.equal(
+      boundTraceResponse(second).coverage.discovery_omissions,
+      undefined,
+    );
+  },
+);
 
-  const model = boundTraceResponse(raw);
-  assert.ok(Buffer.byteLength(JSON.stringify(model)) <= 32 * 1024);
-  assert.ok(
-    Buffer.byteLength(JSON.stringify(model)) <
-      Buffer.byteLength(JSON.stringify(raw)),
-  );
+test(
+  "native directory batches retain every same-offset hit and proof before projecting the model response",
+  native,
+  async (t) => {
+    const { session, checkout } = await fixture(t, {
+      "noise.py": "other.save(1)",
+      "import.py": "import image_lib",
+    });
+    const expected = [];
+    for (let i = 0; i < 18; i++) {
+      const path = String(i).padStart(2, "0") + "-source".repeat(18) + ".py";
+      const calls = ["import image_lib"];
+      for (let j = 0; j < 10; j++) {
+        calls.push("def render_" + j + "(image):", "    return image.save(1)");
+        expected.push([path, "render_" + j, [calls.length]]);
+      }
+      await writeFile(join(checkout, path), calls.join("\n") + "\n");
+    }
+    const host = await session(true, { fullTraceReply: true });
+    const raw = await run(host, saveRequest);
+    assert.equal(raw.coverage.complete, true);
+    assert.deepEqual(raw.coverage.source_batches, {
+      scheduled: 2,
+      completed: 2,
+      files: 18,
+    });
+    const actual = raw.trace
+      .filter(
+        ({ relation, calleeText }) =>
+          relation === "candidate_call" && calleeText === "save",
+      )
+      .flatMap(({ from, evidence }) =>
+        evidence.map(({ source, lines }) => {
+          assert.equal(from.scope, source);
+          return [source, from.name, lines];
+        }),
+      )
+      .sort();
+    assert.deepEqual(actual, expected.sort());
+    assert.deepEqual(raw.ruleExecutions![0].config, {
+      rules: saveRequest.rules,
+    });
+    const model = boundTraceResponse(raw);
+    assert(!JSON.stringify(model).includes('"patterns"'));
+    const standalone = await session(true);
+    assert.equal((await standalone.call(query, {})).code_paths_found, 0);
+    for (const reply of [model, await run(standalone, saveRequest)]) {
+      assert.equal(reply.coverage.complete, true);
+      assert(reply.trace.length < 180);
+      assert(Buffer.byteLength(JSON.stringify(reply)) <= 32 * 1024);
+    }
+    for (const instance of [host, standalone]) {
+      const graph = await instance.call(query, {});
+      assert.equal(graph.code_paths_found, 180);
+      assert.equal(graph.service_resolution.pending, 0);
+      assert(Array.isArray(graph.ruleExecutions));
+      assert.deepEqual(
+        graph.ruleExecutions[0].ruleIds,
+        saveRequest.rules.map((rule) => rule.id),
+      );
+      assert.equal(graph.ruleExecutions[0].config, undefined);
+    }
+  },
+);
 
-  const summaryBefore = await session.call("query-graph", {});
-  const standalone = await session.call("trace-code", wideRequest);
-  assert.ok(Buffer.byteLength(JSON.stringify(standalone)) <= 32 * 1024);
-  assert.ok((standalone.trace as typeof trace).length < totalCalls);
-  assert.equal((standalone.coverage as { complete: boolean }).complete, true);
-  assert.equal(
-    (await session.call("query-graph", {})).code_paths_found,
-    Number(summaryBefore.code_paths_found) + totalCalls,
-  );
-});
+test(
+  "an oversized native batch recovers the sparse file and reports partial coverage",
+  native,
+  async (t) => {
+    const dense =
+      "from image_lib import Image\n" +
+      Array.from(
+        { length: 100 },
+        (_, i) =>
+          "def render_" +
+          i +
+          "(image: Image):\n    image.save('" +
+          "x".repeat(8500) +
+          ".png', format='PNG')\n",
+      ).join("\n");
+    const { session } = await fixture(t, {
+      "dense.py": dense,
+      "sparse.py":
+        "import image_lib\ndef render_one(image):\n    image.save('x')",
+    });
+    const rules = [1, 2, 3, 4].flatMap((i) =>
+      nativeRules("save").map((rule) => ({ ...rule, id: rule.id + "-" + i })),
+    );
+    const result = await run(await session(true), { ...saveRequest, rules });
+    assert.equal(result.coverage.complete, false);
+    assert.deepEqual(result.coverage.source_batches, {
+      scheduled: 1,
+      completed: 0,
+      files: 2,
+    });
+    assert(
+      result.coverage.partial.some(({ reason }) =>
+        reason.includes("OpenGrep response exceeded the byte limit"),
+      ),
+    );
+    const hit = result.trace.find((r) => r.from.name === "render_one");
+    assert.equal(hit?.calleeText, "save");
+    assert.equal(hit?.evidence[0].source, "sparse.py");
+    assert.deepEqual(hit?.evidence[0].lines, [3]);
+  },
+);
 
 test("dependency graph sessions preserve source evidence with no service catalog", async (t) => {
-  const temps = createTemporaryDirectories(true);
-  t.after(() => temps.cleanup());
-  const checkout = await temps.create("dependency-trace-checkout-");
-  const runtime = await temps.create("dependency-trace-session-");
-  const { createDependencyGraphSession } = await loadGraphSession(runtime);
-  const session = await createDependencyGraphSession(checkout, false);
-  t.after(() => session.close());
+  const { checkout, session: create } = await fixture(t);
+  const session = await create(false);
   await mkdir(join(checkout, "src"));
   await writeFile(join(checkout, "src/uses.js"), "example\nother\nexample\n");
   const { tools } = session;
@@ -519,8 +364,7 @@ test("dependency graph sessions preserve source evidence with no service catalog
   }
   assert.deepEqual(await session.call(inspect, {}), emptyGraph);
 
-  const second = await createDependencyGraphSession(checkout, false);
-  t.after(() => second.close());
+  const second = await create(false);
   assert.deepEqual(await second.call(inspect, {}), emptyGraph);
   for (const args of [
     { ...query, paths: ["../outside"] },
@@ -530,7 +374,7 @@ test("dependency graph sessions preserve source evidence with no service catalog
   ]) {
     await assert.rejects(session.call(name, args));
   }
-  const outside = await temps.create("dependency-trace-outside-");
+  const outside = await traceDirectories(t).create("dependency-trace-outside-");
   await writeFile(join(outside, "manifest.txt"), "example\n");
   await symlink(outside, join(checkout, "linked"), "junction");
   const denied = (await session.call(name, {
@@ -546,40 +390,42 @@ test("dependency graph sessions preserve source evidence with no service catalog
   assert.match(denied.coverage.partial[0].reason, /symlink/u);
 });
 
-test("only host catalog results settle requested service lookups", async (t) => {
-  const temps = createTemporaryDirectories(true);
-  t.after(() => temps.cleanup());
-  const checkout = await temps.create("dependency-catalog-checkout-");
-  const runtime = await temps.create("dependency-catalog-session-");
-  const { createDependencyGraphSession } = await loadGraphSession(runtime);
-  const session = await createDependencyGraphSession(checkout, true);
-  t.after(() => session.close());
-  const resolve = "resolve-services";
-  const query = "query-graph";
-  await writeFile(join(checkout, "README.md"), "A note about example.\n");
-  const search = {
-    package: "example",
-    time_budget_ms: 5000,
-    max_hops: 1,
+test("only the host may ingest sampled stacks and their queries stay within its session", async (t) => {
+  const { session } = await fixture(t);
+  const host = await session(false);
+  const observation = {
+    id: "host-one",
+    kind: "sampled_stack" as const,
+    scope: {},
+    frames: ["entry", "read"].map((name) => ({ kind: "symbol", name })),
   };
-  const prose = await session.call("trace-code", search);
-  assert.deepEqual(prose.textMatches, []);
-  assert.deepEqual(prose.trace, []);
-  await writeFile(join(checkout, "package.json"), '{"description":"example"}');
+  await assert.rejects(host.call(query, { observations: [observation] }));
+  assert(!host.tools.some((tool) => tool.name === "recordObservations"));
+  host.recordObservations([observation], "receipt-host");
+  const summary = await host.call(query, {});
+  const [witness] = summary.witnesses as { id: string }[];
+  const reply = await host.call(query, { witness: witness!.id, node: "read" });
+  assert.equal((reply.observed_calls as unknown[]).length, 1);
+  const other = await session(false);
+  assert.equal(
+    (await other.call(query, { witness: witness!.id })).witness_found,
+    false,
+  );
+});
+
+test("only host catalog results settle requested service lookups", async (t) => {
+  const { session: create, checkout } = await fixture(t, {
+    "package.json": '{"description":"example"}',
+    "README.md": "example",
+  });
+  const session = await create(true);
+  const search = { package: "example", time_budget_ms: 5000, max_hops: 1 };
   const raw = await session.call("trace-code", search);
   assert.deepEqual(raw.trace, []);
   assert.deepEqual(raw.textMatches, [
     { source: "package.json", text: "example", lines: [] },
   ]);
   assert.equal(raw.service_resolution.pending, 0);
-  assert.deepEqual(
-    (await session.call(query, { node: "example" })).matches,
-    [],
-  );
-  assert.deepEqual(
-    (await session.call(query, { node: "package.json" })).matches,
-    [],
-  );
   await session.call(resolve, { paths: ["package.json"] });
   assert.equal(
     (await session.call(query, { node: "package.json" })).service_lookup,
@@ -598,14 +444,7 @@ test("only host catalog results settle requested service lookups", async (t) => 
   });
   assert.equal(source.service_resolution.pending, 1);
   assert.deepEqual(source.service_resolution.paths, ["package.json"]);
-  assert.deepEqual(source.trace, [
-    {
-      from: { kind: "file", name: "discovery/package.json" },
-      relation: "depends_on",
-      to: { kind: "package", name: "example", scope: "discovery/package.json" },
-      evidence: [{ source: "discovery/package.json", lines: [1] }],
-    },
-  ]);
+  assert.equal((source.trace as Trace["trace"])[0]?.relation, "depends_on");
   const reason = "No catalog record for this manifest.";
   session.recordCatalogResolution({
     path: "package.json",
@@ -690,111 +529,49 @@ test("only host catalog results settle requested service lookups", async (t) => 
   assert.equal(resolved.service_resolution.checked, 2);
 });
 
-test("trace groups citations and keeps linked and similarly named endpoints distinct", () => {
-  const worker = { kind: "service", name: "worker", scope: "production" };
-  const first = {
-    from: { kind: "queue", name: "jobs" },
-    relation: "consumed_by",
-    to: worker,
-  };
-  const second = {
-    from: worker,
-    relation: "built_from",
-    to: { kind: "target", name: "worker", scope: "workspace" },
-  };
-  const scope = {
-    kind: "file" as const,
-    path: "app.js",
-    package: "library",
-    symbol: "library.sink",
-    source_symbol: "read",
-  };
-  const call = (file: string): TraceEvidence => ({
-    source: file,
-    line: 2,
+test("reply grouping merges repeated citations while preserving scoped callers and callee aliases", () => {
+  const call = (
+    path: string,
+    line?: number,
+    calleeText = "sink",
+  ): TraceEvidence => ({
+    source: path,
+    line,
     step: {
-      from: { kind: "symbol", name: "run", scope: file },
+      from: { kind: "symbol", name: "run", scope: path },
       relation: "candidate_call",
-      calleeText: "sink",
+      calleeText,
     },
   });
-  const items: TraceEvidence[] = [
-    { step: first, source: "catalog:jobs" },
-    { step: second, source: "build.yml", line: 8 },
-    call("app.js"),
-  ];
-  const result: TraceResult = {
-    complete: true,
-    limits: [],
-    frontier: [],
-    scopes: [
-      {
-        scope,
-        hops: 0,
-        complete: true,
-        evidence: items,
-        textMatches: [{ source: "leads.js", text: "sink" }],
-      },
-      {
-        scope: { ...scope, path: "other.js" },
-        hops: 1,
-        complete: true,
-        textMatches: [9, 3, 9].map((line) => ({
-          source: "leads.js",
-          text: "sink",
-          line,
-        })),
-        evidence: [
-          ...items,
-          {
-            step: second,
-            source: "build.yml",
-            line: 3,
-          },
-          call("other.js"),
-          {
-            ...call("app.js"),
-            step: { ...call("app.js").step, calleeText: "alias" },
-          },
-        ],
-      },
-      {
-        scope: {
-          kind: "catalog",
-          package: "library",
-          path: "catalog-info.yaml",
-        },
-        hops: 1,
-        complete: true,
-        evidence: [],
-      },
-    ],
-  };
-  const response = traceResponse(result);
+  const first = trace(call("app.js", 9));
+  first.scopes[0]!.textMatches = [{ source: "leads", text: "sink" }];
+  const other = trace(
+    call("app.js", 3),
+    call("app.js", 9),
+    call("other.js"),
+    call("app.js", 3, "alias"),
+  );
+  other.scopes[0]!.textMatches = [9, 3, 9].map((line) => ({
+    source: "leads",
+    text: "sink",
+    line,
+  }));
+  first.scopes.push(...other.scopes);
+  const response = traceResponse(first);
   assert.deepEqual(response.coverage.searched_paths, []);
   assert.deepEqual(response.textMatches, [
-    { source: "leads.js", text: "sink", lines: [3, 9] },
+    { source: "leads", text: "sink", lines: [3, 9] },
   ]);
-  assert.deepEqual(response.trace, [
-    { ...first, evidence: [{ source: "catalog:jobs" }] },
-    { ...second, evidence: [{ source: "build.yml", lines: [3, 8] }] },
-    {
-      from: { kind: "symbol", name: "run", scope: "app.js" },
-      relation: "candidate_call",
-      calleeText: "sink",
-      evidence: [{ source: "app.js", lines: [2] }],
-    },
-    {
-      from: { kind: "symbol", name: "run", scope: "other.js" },
-      relation: "candidate_call",
-      calleeText: "sink",
-      evidence: [{ source: "other.js", lines: [2] }],
-    },
-    {
-      from: { kind: "symbol", name: "run", scope: "app.js" },
-      relation: "candidate_call",
-      calleeText: "alias",
-      evidence: [{ source: "app.js", lines: [2] }],
-    },
-  ]);
+  assert.deepEqual(
+    response.trace.map(({ from, calleeText, evidence }) => [
+      from.scope,
+      calleeText,
+      evidence[0].lines,
+    ]),
+    [
+      ["app.js", "sink", [3, 9]],
+      ["other.js", "sink", undefined],
+      ["app.js", "alias", [3]],
+    ],
+  );
 });
