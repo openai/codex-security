@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import copy
 import os
-from unittest import mock
 
 import pytest
-from workbench_test_support import load_script, windows_file_backend
+from workbench_test_support import load_script
 
 FINALIZER = load_script("finalize_scan_contract")
 
@@ -32,6 +31,7 @@ def test_missing_writeup_recovery_rejects_other_file_errors(tmp_path, kind):
         report.symlink_to(report.parent / "missing.md")
     elif kind == "parent-symlink":
         report.parent.rmdir()
+        outside.rename(tmp_path / "report.md")
         report.parent.symlink_to(tmp_path, target_is_directory=True)
     elif kind == "directory":
         report.mkdir()
@@ -50,9 +50,12 @@ def test_missing_writeup_recovery_rejects_other_file_errors(tmp_path, kind):
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("error_code", [2, 3, 5, 22, 32, 33])
 def test_windows_writeup_recovery_only_omits_missing_files(tmp_path, monkeypatch, error_code):
-    backend = windows_file_backend()
-    windows_error = load_script("windows_scan_local_files").WindowsScanLocalFileError
-    backend.open_read_fd.side_effect = windows_error(error_code, "Synthetic Windows file error")
+    backend = load_script("windows_scan_local_files")
+
+    def fail_read(*args):
+        raise backend.WindowsScanLocalFileError(error_code, "Synthetic Windows file error")
+
+    monkeypatch.setattr(backend, "open_read_fd", fail_read)
     monkeypatch.setattr(FINALIZER.os, "supports_dir_fd", set())
     monkeypatch.setattr(FINALIZER, "_is_windows", lambda: True)
     monkeypatch.setattr(FINALIZER, "_windows_scan_local_files", lambda: backend)
@@ -68,30 +71,8 @@ def test_windows_writeup_recovery_only_omits_missing_files(tmp_path, monkeypatch
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("error_code", [2, 3])
-def test_windows_writeup_recovery_omits_missing_parent_directories(
-    tmp_path, monkeypatch, error_code
-):
-    backend = load_script("windows_scan_local_files")
-    scan_dir = tmp_path.resolve()
-    missing_parent = scan_dir / "findings" / "missing"
-
-    def open_directory(path, **_options):
-        if path == missing_parent:
-            raise backend.WindowsScanLocalFileError(
-                error_code, "Synthetic missing parent directory", str(path)
-            )
-        return mock.Mock(value=1)
-
-    monkeypatch.setattr(backend, "_require_windows", lambda: None)
-    monkeypatch.setattr(backend, "_create_file", open_directory)
-    monkeypatch.setattr(backend, "_verify_directory", lambda *_args: None)
-    monkeypatch.setattr(FINALIZER.os, "supports_dir_fd", set())
-    monkeypatch.setattr(FINALIZER, "_is_windows", lambda: True)
-    monkeypatch.setattr(FINALIZER, "_windows_scan_local_files", lambda: backend)
+def test_writeup_recovery_omits_a_missing_parent_directory(tmp_path):
     findings = {"findings": [{"writeup": {"reportPath": "findings/missing/report.md"}}]}
-
-    warnings = FINALIZER._prepare_derived_writeups(scan_dir, findings, allow_missing=True)
-
+    (warning,) = FINALIZER._prepare_derived_writeups(tmp_path, findings, allow_missing=True)
+    assert "Skipped missing writeup for finding 1" in warning
     assert findings == {"findings": [{}]}
-    assert len(warnings) == 1

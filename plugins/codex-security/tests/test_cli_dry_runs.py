@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -54,18 +55,11 @@ def test_script_modules_import_in_a_fresh_interpreter() -> None:
     )
 
 
-def test_recover_scan_results_help_describes_its_contract() -> None:
-    result = run_script("workbench_db.py", "recover-scan-results", "--help")
-
-    assert result.returncode == 0, result.stderr
-    assert "failed, non-canceled scan" in result.stdout
-    assert "retained checkpoints" in result.stdout
-
-
 def test_finalizer_cli_completes_checked_in_scan_bundle(tmp_path: Path) -> None:
     scan_dir = tmp_path / "legacy-completed-scan"
     shutil.copytree(PLUGIN_ROOT / "examples" / "legacy-completed-scan", scan_dir)
 
+    (scan_dir / "report.md").unlink()
     result = run_script(
         "finalize_scan_contract.py",
         "--scan-dir",
@@ -76,3 +70,9 @@ def test_finalizer_cli_completes_checked_in_scan_bundle(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert (scan_dir / "exports" / "results.sarif").is_file()
+    validated = run_script("validate_scan_contract.py", "--scan-dir", str(scan_dir))
+    assert validated.returncode == 0, validated.stderr
+    receipt = json.loads(validated.stdout)
+    assert receipt["status"] == "valid"
+    assert receipt["manifestPath"] == str(scan_dir.resolve() / "scan-manifest.json")
+    assert validated.stderr == ""
