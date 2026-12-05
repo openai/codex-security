@@ -575,21 +575,35 @@ describe("CLI", () => {
     }
   });
 
-  test("requires a reason before marking a finding as a false positive", async () => {
-    const { stderr, runCli } = createCliTest(main);
-
-    const onWorkbench = mock<() => {}>().mockReturnValue({});
-
-    expect(
-      await runCli(
-        ["findings", "false-positive", "occurrence-1", "--json"],
-        dependencies({
-          onWorkbench,
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("reason");
+  test("requires a reason and sends it as a note when closing a false positive", async () => {
+    const args = ["findings", "false-positive", "occurrence-1", "--json"];
+    const response = { scan: { scanId: "scan-1" } };
+    const onWorkbench = mock((_args: readonly string[]) => response);
+    const onConfig = mock();
+    const deps = dependencies({ onWorkbench, onConfig });
+    const error = captureCli(main, "stderr");
+    expect(await error.run(args, deps)).toBe(2);
+    expect(error.text()).toContain("reason");
     expect(onWorkbench).not.toHaveBeenCalled();
+
+    const output = captureCli(main, "stdout");
+    const reason = "--dry-run";
+    expect(await output.run([...args, "--reason", `  ${reason}  `], deps)).toBe(
+      0,
+    );
+    expect(onWorkbench).toHaveBeenCalledTimes(1);
+    expect(onWorkbench.mock.calls[0]?.[0]).toEqual([
+      "set-finding-triage",
+      "--occurrence-id",
+      "occurrence-1",
+      "--status",
+      "closed",
+      "--close-reason",
+      "false_positive",
+      `--note=${reason}`,
+    ]);
+    expect(JSON.parse(output.text())).toEqual(response);
+    expect(onConfig).not.toHaveBeenCalled();
   });
 
   test("preserves false-positive workbench failures", async () => {
