@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_saved_deferred_identity import recover, save_worker
+from test_saved_deferred_identity import replayed, save_worker
 from test_workbench_standard_deep_results import accepted_standard_worker, deep_scan_fixture
 from workbench_test_support import (
     fail_deep_scan,
@@ -19,7 +19,6 @@ from workbench_test_support import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import workbench_saved_results as saved
 
 SURROGATE_IDS = (
     ("\ud800", "deferred-7b02db7069064f21"),
@@ -48,15 +47,12 @@ def test_recovery_accepts_unicode_ids_from_legacy_writers(
     )
     worker = save_worker(
         tmp_path,
-        saved,
         "reviewer",
         [saved_draft("identity-scan", deferred=[pending])],
         closed,
     )
-    result = recover(tmp_path, saved, [worker])
+    result = replayed(tmp_path, [worker])
     assert {row["id"] for row in result[2]["deferred"]} == {"scan-stopped"}
-    replay = recover(tmp_path, saved, [worker], result[0]["scan"]["preservedSources"])
-    assert replay[2] == result[2]
 
 
 def test_stopped_publication_recovers_after_unicode_reviews_are_closed(tmp_path: Path) -> None:
