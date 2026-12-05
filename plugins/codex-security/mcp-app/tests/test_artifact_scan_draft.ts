@@ -1,1902 +1,755 @@
-import { workerDraft } from "./scan-draft-fixture.ts";
-import { readJson, snapshotScanDraft, writeJsonLine } from "./support/json.ts";
-import { mock } from "node:test";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
-import type { ArtifactContext } from "../src/artifact-context.js";
-type FixtureFinding = Record<string, unknown> & {
-  provenance: Record<string, unknown>;
-  identity?: { anchor: string; instance?: string };
-};
-
-import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import { promises as fsPromises } from "node:fs";
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
 import {
   mkdir,
   readdir,
   readFile,
-  rename,
   rm,
   symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import test from "node:test";
+import { importSource } from "./import-module.ts";
 import {
+  fixture,
   claimToken,
-  draftApi,
-  draftFixture,
-  recordCodexSecurityScanDraft,
   scanId,
-  surfaceDisposition,
+  draftApi,
+  snapshotFiles,
 } from "./scan-draft-recovery-fixture.ts";
+import { reviewSurface } from "./scan-draft-fixture.ts";
+import { readJson, writeJson, snapshotScanDraft } from "./support/json.ts";
 
+const { archiveDirectory } = await importSource("src/deep-scan/artifacts.ts");
 const {
-  completedScanInputSchema,
-  getCodexSecurityCompletedScan,
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
   saveScanDraftCheckpoint,
+  getCodexSecurityCompletedScan,
   scanDraftInputSchema,
 } = draftApi;
+const finding = {
+  ruleId: "path-traversal.archive-extraction",
+  title: "Unsafe archive extraction",
+  summary: "An untrusted archive entry reaches a filesystem write.",
+  severity: { level: "high", score: 8.1, scoringSystem: "CVSS:3.1" },
+  confidence: {
+    level: "high",
+    rationale: "Source evidence establishes reachability.",
+  },
+  taxonomy: { category: "path-traversal", cwe: ["CWE-22"] },
+  locations: [{ path: "src/extract.py", startLine: 41, endLine: 44 }],
+  remediation: "Validate each output path before writing.",
+  provenance: {
+    source: "local_plugin",
+    candidateId: "candidate-b5b7a3d14a148f6a",
+    workerId: "discovery-worker-1",
+  },
+  extensions: {
+    preserved: "semantic extension",
+    candidateId: "candidate-b5b7a3d14a148f6a",
+  },
+};
 
-const root = await temporaryDirectory("codex-security-scan-draft-", true);
-
-try {
-  const { context } = draftFixture(root, "standard");
-
-  const finding = {
-    ruleId: "path-traversal.archive-extraction",
-    title: "Unsafe archive extraction",
-    summary: "An untrusted archive entry reaches a filesystem write.",
-    severity: { level: "high", score: 8.1, scoringSystem: "CVSS:3.1" },
-    confidence: {
-      level: "high",
-      rationale: "Source evidence establishes reachability.",
+const reviewState = {
+  surfaces: [
+    {
+      id: "surface_archive-extraction",
+      label: "Archive extraction",
+      disposition: "reported",
+      notes: "Reviewed.",
+      receiptRefs: [],
     },
-    taxonomy: { category: "path-traversal", cwe: ["CWE-22"] },
-    locations: [{ path: "src/extract.py", startLine: 41, endLine: 44 }],
-    remediation: "Validate each output path before writing.",
-    provenance: {
-      source: "local_plugin",
-      candidateId: "candidate-b5b7a3d14a148f6a",
-      workerId: "discovery-worker-1",
-    },
-    extensions: {
-      preserved: "semantic extension",
-      candidateId: "candidate-b5b7a3d14a148f6a",
-    },
-  };
+  ],
+  explicitExclusions: [],
+  deferred: [],
+  extensions: { preserved: true },
+};
 
-  const reviewState = {
-    surfaces: [
-      {
-        id: "surface_archive-extraction",
-        label: "Archive extraction",
-        disposition: "reported",
-        notes: "Reviewed.",
-        receiptRefs: [],
-      },
-    ],
-    explicitExclusions: [],
-    deferred: [],
-    extensions: { preserved: true },
-  };
+const input = {
+  scanId,
+  handoffClaimToken: claimToken,
+  scope: { summary: "Archive handling" },
+  threatModel: { summary: "Untrusted users may upload archives." },
+  findings: [finding],
+  reviewState,
+};
 
-  const input = {
-    scanId,
-    handoffClaimToken: claimToken,
-    scope: { summary: "Archive handling" },
-    threatModel: { summary: "Untrusted users may upload archives." },
-    findings: [finding],
-    reviewState,
-  };
+const findingInput = (changes: Record<string, unknown>) => ({
+  ...input,
+  findings: [{ ...finding, ...changes }],
+});
+const coverageInput = (changes: Record<string, unknown>) => ({
+  ...input,
+  reviewState: { ...reviewState, ...changes },
+});
 
-  const findingInput = (changes: Record<string, unknown>) => ({
-    ...input,
-    findings: [{ ...finding, ...changes }],
-  });
-  const coverageInput = (changes: Record<string, unknown>) => ({
-    ...input,
-    reviewState: { ...reviewState, ...changes },
-  });
+const candidateId = finding.provenance.candidateId;
+const elsewhere = "d7caa0cf-b785-47ef-95e7-e753dc288608";
+const workerInput = {
+  scanId,
+  findings: [finding],
+  reviewState,
+  scope: input.scope,
+  threatModel: input.threatModel,
+};
+const rejection = {
+  candidateId,
+  label: "Archive extraction",
+  disposition: "rejected",
+};
+const evidence = {
+  id: "archive-sink",
+  label: "Extraction sink",
+  path: "src/extract.py",
+  startLine: 41,
+  code: "extract_archive_entry(untrusted_entry, output_path)",
+  explanation: "The reviewed entry reaches a filesystem write.",
+};
+const independent = {
+  ...finding,
+  title: "Checkpoint-only finding",
+  identity: { anchor: "second" },
+  provenance: { ...finding.provenance, candidateId: "independent" },
+  extensions: { candidateId: "independent" },
+};
 
-  const rejectsDraft = (
-    input: unknown,
-    error: RegExp,
-    boundContext: ArtifactContext = context,
-  ) => assert.rejects(recordCodexSecurityScanDraft(boundContext, input), error);
+async function readHead(root: string) {
+  const head = await readJson(root, "checkpoint-head.json");
+  return readJson(root, "checkpoints", head.checkpoint);
+}
+const archive = (root: string, name = "attempt-01") =>
+  archiveDirectory(root, path.join(path.dirname(root), "attempts", name));
 
-  const workerRoot = path.join(root, "worker-output");
-  await mkdir(workerRoot);
-  const workerContext = {
-    root: workerRoot,
-    repoRoot: root,
-    layout: "worker",
-    scanId,
-  };
-  const createWorkerContext = async (name: string) => {
-    const directory = path.join(root, name);
-    await mkdir(directory);
-    return { ...workerContext, root: directory };
-  };
-
-  const createRetryWorker = async (name: string) => {
-    const directory = path.join(root, name, "output");
-    await mkdir(directory, { recursive: true });
-    const context = { ...workerContext, root: directory };
-    await recordCodexSecurityWorkerScanDraft(context, {
-      ...workerInput,
-      complete: false,
-    });
-    return context;
-  };
-
-  const workerInput = {
-    scanId,
-    scope: { summary: "Archive handling" },
-    threatModel: { summary: "Untrusted users may upload archives." },
-    findings: [finding],
-    reviewState,
-  };
-  const partialWorkerInput = (
-    deferred: Record<string, unknown>,
-    surfaces: Record<string, unknown>[] = [],
-  ) => ({
-    ...workerInput,
-    complete: false,
-    findings: [],
-    reviewState: {
-      ...reviewState,
-
-      surfaces,
-      deferred: [deferred],
-    },
-  });
-  const workerResultPath = path.join(workerRoot, "result.json");
-
-  const checkpointContext = await createWorkerContext("checkpoint-worker");
-  const checkpointRoot = checkpointContext.root;
+test("a worker retains accepted findings and context until an explicit terminal rejection", async (t) => {
+  const f = await fixture(t, "worker");
   const checkpoint = { ...workerInput, complete: false };
-  await recordCodexSecurityWorkerScanDraft(checkpointContext, checkpoint);
-  const checkpointFiles = await readdir(
-    path.join(checkpointRoot, "checkpoints"),
+  await f.write(checkpoint);
+  const originals = await snapshotFiles(path.join(f.root, "checkpoints"));
+  assert.deepEqual(await readHead(f.root), checkpoint);
+  const result = await f.writeReviewState({}, true);
+  assert.equal(result.findingCount, 1);
+  const saved = await readJson(f.findingsPath);
+  assert.deepEqual(saved.findings, [finding]);
+  assert.deepEqual(saved.threatModel, input.threatModel);
+  assert.deepEqual(saved.scope, input.scope);
+  assert.deepEqual(result.reviewState, saved.reviewState);
+  const pending = { candidateId: "later", reason: "New review" };
+  await f.writeReviewState({ surfaces: [rejection], deferred: [pending] });
+  const late = await readHead(f.root);
+  assert.equal(late.complete, false);
+  assert.deepEqual(late.findings, [finding]);
+  assert.ok(
+    late.reviewState.deferred.some(
+      (row: { candidateId: string }) => row.candidateId === "later",
+    ),
   );
-  assert.equal(checkpointFiles.length, 1);
-  assert.deepEqual(
-    await readJson(checkpointRoot, "checkpoints", checkpointFiles[0]),
-    checkpoint,
-  );
-  const checkpointBytes = await readFile(
-    path.join(checkpointRoot, "checkpoints", checkpointFiles[0]),
-  );
-  await recordCodexSecurityWorkerScanDraft(checkpointContext, {
-    ...workerInput,
-    findings: [],
+  await f.writeReviewState({ surfaces: [rejection] }, true);
+  const rejected = await readJson(f.findingsPath);
+  assert.deepEqual(rejected.findings, []);
+  assert.deepEqual(rejected.reviewState.surfaces[0].finding, finding);
+  for (const [filename, bytes] of originals)
+    assert.deepEqual(await readFile(filename), bytes);
+  assert.deepEqual(await snapshotScanDraft(f.root), [null, null, null]);
+});
+
+for (const layout of ["standard", "worker"] as const) {
+  test(`${layout} restores an unselected checkpoint after the initial publication was interrupted`, async (t) => {
+    const f = await fixture(t, layout);
+    const task = {
+      id: "pending",
+      candidateId: "pending",
+      reason: "Review was interrupted.",
+    };
+    await f.checkpoint({
+      ...f.draft({ deferred: [task] }),
+      findings: [independent],
+      scope: input.scope,
+      threatModel: input.threatModel,
+    });
+    await f.writeReviewState({}, true);
+    assert.deepEqual((await readJson(f.findingsPath)).findings, [independent]);
+    assert.deepEqual((await f.read()).deferred, [task]);
+    const scan =
+      layout === "worker"
+        ? await readJson(f.findingsPath)
+        : (await readJson(f.root, "scan-manifest.json")).scan;
+    assert.equal(scan.scope.summary, input.scope.summary);
+    assert.deepEqual(scan.threatModel, input.threatModel);
+    const saved = await snapshotFiles(path.join(f.root, "checkpoints"));
+    assert.ok(saved.length);
+    for (const [, bytes] of saved) assert.ok(!bytes.includes(claimToken));
   });
-  assert.deepEqual(
-    (await readJson(checkpointRoot, "result.json")).findings,
-    [finding],
-    "a later write cannot silently remove a saved validated finding",
-  );
-  assert.deepEqual(
-    await readFile(
-      path.join(checkpointRoot, "checkpoints", checkpointFiles[0]),
-    ),
-    checkpointBytes,
-  );
-  assert.equal(
-    (await readdir(path.join(checkpointRoot, "checkpoints"))).length,
-    3,
-    "raw and reconciled drafts remain immutable while the head selects the accepted result",
-  );
+}
 
-  const interruptedContext = await createWorkerContext(
-    "interrupted-checkpoint-worker",
-  );
-  const interruptedRoot = interruptedContext.root;
-  const interruptedFinding: typeof finding & { identity?: { anchor: string } } =
-    structuredClone(finding);
-  interruptedFinding.identity = { anchor: "interrupted-checkpoint" };
-  interruptedFinding.provenance.candidateId = "interrupted-checkpoint";
-  interruptedFinding.extensions.candidateId = "interrupted-checkpoint";
-  await saveScanDraftCheckpoint(
-    interruptedContext,
-    {
-      ...workerInput,
-      complete: false,
-      findings: [interruptedFinding],
-      reviewState: {
-        ...reviewState,
-        deferred: [
-          {
-            candidateId: "interrupted-review",
-            reason: "Review was checkpointed.",
-          },
-        ],
-      },
-    },
-    false,
-  );
-  await recordCodexSecurityWorkerScanDraft(interruptedContext, {
-    ...workerInput,
-    findings: [],
+test("a worker’s validated replacement supersedes renamed pending surfaces and questions, including a stale checkpoint", async (t) => {
+  const f = await fixture(t, "worker");
+  const stale = [
+    { label: "ZIP entry", disposition: "needs_follow_up" },
+    reviewSurface("old", "Original handler", "needs_follow_up"),
+  ];
+  const validated = reviewSurface("validated", "Extracted archive", "reported");
+  await f.writeReviewState({
+    surfaces: stale,
+    deferred: [{ candidateId, reason: "Pending" }],
+    openQuestions: ["Alternate handler?"],
   });
-  const interruptedResult = await readJson(interruptedRoot, "result.json");
-  assert.deepEqual(interruptedResult.findings, [interruptedFinding]);
-  assert.equal(
-    interruptedResult.reviewState.deferred.some(
-      (item: FixtureFinding) => item.candidateId === "interrupted-review",
-    ),
-    true,
-  );
-
-  const rejectedIncompleteContext = await createWorkerContext(
-    "rejected-incomplete-worker",
-  );
-  const rejectedIncompleteRoot = rejectedIncompleteContext.root;
-  await recordCodexSecurityWorkerScanDraft(
-    rejectedIncompleteContext,
-    workerInput,
-  );
-  await recordCodexSecurityWorkerScanDraft(
-    rejectedIncompleteContext,
-    partialWorkerInput(
-      {
-        candidateId: "late-incomplete-review",
-        reason: "This arrived after the worker completed.",
-      },
-      [
-        {
-          candidateId: finding.provenance.candidateId,
-          label: "Archive extraction",
-          disposition: "rejected",
-          notes: "The incomplete writer rejected this candidate.",
-        },
-      ],
-    ),
-  );
-  const acceptedHead = await readJson(
-    rejectedIncompleteRoot,
-    "checkpoint-head.json",
-  );
-  const acceptedHeadDraft = await readJson(
-    rejectedIncompleteRoot,
-    "checkpoints",
-    acceptedHead.checkpoint,
-  );
-  assert.equal(
-    acceptedHeadDraft.complete,
-    false,
-    "new late work must remain incomplete in the authoritative checkpoint",
-  );
-  assert.deepEqual(acceptedHeadDraft.findings, [finding]);
-  const acceptedResult = await readJson(rejectedIncompleteRoot, "result.json");
-  assert.equal(
-    acceptedResult.reviewState.deferred.some(
-      (item: FixtureFinding) => item.candidateId === "late-incomplete-review",
-    ),
-    true,
-    "new late work must survive alongside the completed candidate",
-  );
-
-  const deferredDoesNotRejectContext = await createWorkerContext(
-    "deferred-does-not-reject-worker",
-  );
-  const deferredDoesNotRejectRoot = deferredDoesNotRejectContext.root;
-  await recordCodexSecurityWorkerScanDraft(
-    deferredDoesNotRejectContext,
-    workerInput,
-  );
-  await recordCodexSecurityWorkerScanDraft(
-    deferredDoesNotRejectContext,
-    partialWorkerInput({
-      candidateId: finding.provenance.candidateId,
-      reason: "A stale worker row still says validation is pending.",
-    }),
-  );
-  const deferredDoesNotReject = await readJson(
-    deferredDoesNotRejectRoot,
-    "result.json",
-  );
-  assert.deepEqual(
-    deferredDoesNotReject.findings,
-    [finding],
-    "deferred reviewState is not an explicit rejection of an already validated finding",
-  );
-
-  const rejection = {
-    candidateId: finding.provenance.candidateId,
-    label: "Archive extraction",
-    disposition: "rejected",
-    notes: "The source enforces containment before the write.",
+  const reported = {
+    ...f.draft({ surfaces: [validated] }),
+    findings: [finding],
   };
-  await recordCodexSecurityWorkerScanDraft(checkpointContext, {
-    ...workerInput,
-    findings: [],
-    reviewState: { ...reviewState, surfaces: [rejection] },
+  await f.write(reported);
+  assert.deepEqual((await f.read()).surfaces, [validated]);
+  await f.checkpoint({
+    ...f.draft({ surfaces: [validated, ...stale] }),
+    findings: [finding],
   });
-  const rejectedCheckpoint = await readJson(checkpointRoot, "result.json");
-  assert.equal(rejectedCheckpoint.findings.length, 0);
-  assert.deepEqual(rejectedCheckpoint.reviewState.surfaces[0].finding, finding);
+  await f.write({ ...reported, complete: true });
+  const saved = await f.read();
+  assert.deepEqual(saved.surfaces, [validated]);
+  assert.deepEqual(saved.openQuestions ?? [], []);
+});
 
-  const rejectionWithoutNotesContext = await createWorkerContext(
-    "rejection-without-notes-worker",
+test("a finding anchor and the literal candidate 'undefined' cannot consume unrelated deferred items", async (t) => {
+  const f = await fixture(t, "worker");
+  const anchored = {
+    ...finding,
+    identity: { anchor: "anchor" },
+    extensions: {},
+    provenance: { source: "local_plugin" },
+  };
+  const literal = {
+    ...finding,
+    extensions: { candidateId: "undefined" },
+    provenance: { ...finding.provenance, candidateId: "undefined" },
+  };
+  const tasks = [
+    { id: "anchor", reason: "Named task" },
+    { reason: "Anonymous task" },
+  ];
+  await f.writeFindings([anchored]);
+  await f.writeReviewState({ deferred: tasks });
+  await f.writeFindings([literal]);
+  const saved = await readJson(f.findingsPath);
+  assert.ok(
+    saved.findings.some(
+      (row: typeof anchored) => row.identity?.anchor === "anchor",
+    ),
   );
-  const rejectionWithoutNotesRoot = rejectionWithoutNotesContext.root;
-  await recordCodexSecurityWorkerScanDraft(
-    rejectionWithoutNotesContext,
-    checkpoint,
-  );
-  const { notes: _notes, ...rejectionWithoutNotes } = rejection;
-  await recordCodexSecurityWorkerScanDraft(rejectionWithoutNotesContext, {
-    ...workerInput,
-    findings: [],
-    reviewState: { ...reviewState, surfaces: [rejectionWithoutNotes] },
-  });
-  const rejectedWithoutNotes = await readJson(
-    rejectionWithoutNotesRoot,
-    "result.json",
-  );
-  assert.equal(rejectedWithoutNotes.findings.length, 0);
   assert.deepEqual(
-    rejectedWithoutNotes.reviewState.surfaces[0].finding,
-    finding,
-  );
-
-  const carriedContext = await createWorkerContext("carried-context-worker");
-  const carriedContextRoot = carriedContext.root;
-  await recordCodexSecurityWorkerScanDraft(carriedContext, {
-    ...workerInput,
-    complete: false,
-  });
-  await recordCodexSecurityWorkerScanDraft(
-    carriedContext,
-    withoutScanContext(workerInput),
-  );
-  const carriedWorker = await readJson(carriedContextRoot, "result.json");
-  assert.deepEqual(carriedWorker.scope, workerInput.scope);
-  assert.deepEqual(carriedWorker.threatModel, workerInput.threatModel);
-
-  const coverageProgressContext = await createWorkerContext(
-    "reviewState-progress-worker",
-  );
-  const coverageProgressRoot = coverageProgressContext.root;
-  const pendingQuestion =
-    "Does the alternate archive handler enforce containment?";
-  await recordCodexSecurityWorkerScanDraft(coverageProgressContext, {
-    ...workerInput,
-    complete: false,
-    reviewState: {
-      ...reviewState,
-      surfaces: [
-        {
-          id: "surface-archive",
-          label: "Archive extraction",
-          disposition: "needs_follow_up",
-          notes: "Containment review is pending.",
-        },
+    saved.reviewState.deferred.map(
+      ({ reason, finding }: { reason: string; finding?: unknown }) => [
+        reason,
+        finding,
       ],
-      openQuestions: [pendingQuestion],
-    },
-  });
-  await recordCodexSecurityWorkerScanDraft(coverageProgressContext, {
-    ...workerInput,
-    reviewState: {
-      ...reviewState,
-      surfaces: [
-        {
-          id: "surface-archive",
-          label: "Archive extraction",
-          disposition: "reported",
-          notes: "The reachable extraction path lacks containment.",
-        },
-      ],
-    },
-  });
-  const progressedCoverage = (
-    await readJson(coverageProgressRoot, "result.json")
-  ).reviewState;
-  assert.deepEqual(progressedCoverage.surfaces.map(surfaceDisposition), [
-    { id: "surface-archive", disposition: "reported" },
+    ),
+    [
+      ["Named task", undefined],
+      ["Anonymous task", undefined],
+    ],
+  );
+});
+
+test("reporting then rejecting a candidate transfers both partial proofs from its pending tasks", async (t) => {
+  const f = await fixture(t, "worker");
+  const candidate = { summary: "Original candidate", evidence: "Source trace" };
+  const partial = { summary: "Partial evidence" };
+  const pending = [
+    { id: "first", candidateId, reason: "Verify caller", candidate },
+    { id: "second", candidateId, reason: "Check sink", finding: partial },
+  ];
+  await f.writeReviewState({ deferred: pending });
+  await f.write(workerInput);
+  const reported = await readJson(f.findingsPath);
+  assert.deepEqual(reported.reviewState.deferred, []);
+  assert.deepEqual(reported.findings[0].provenance.originalCandidates, [
+    candidate,
   ]);
-  assert.deepEqual(progressedCoverage.openQuestions ?? [], []);
+  assert.deepEqual(reported.findings[0].provenance.previousFindings, [partial]);
+  await rm(f.findingsPath);
+  await f.writeReviewState({ deferred: pending });
+  await f.writeReviewState({ surfaces: [rejection] }, true);
+  const rejected = await f.read();
+  assert.deepEqual(rejected.deferred, []);
+  assert.deepEqual(rejected.surfaces[0].candidate, candidate);
+});
 
-  const renamedProgressContext = await createWorkerContext(
-    "renamed-reviewState-progress-worker",
+test("opaque legacy history stays in its immutable checkpoint while the revised finding retains its proof", async (t) => {
+  const f = await fixture(t, "worker");
+  const original = { ...finding, summary: "Earlier proof" };
+  const opaque = {
+    ...original,
+    provenance: { ...original.provenance, previousFindings: { opaque: true } },
+  };
+  await f.writeFindings([opaque]);
+  const head = await readJson(f.root, "checkpoint-head.json");
+  await f.writeFindings([finding]);
+  assert.deepEqual(
+    (await readJson(f.findingsPath)).findings[0].provenance.previousFindings,
+    [original],
   );
-  const renamedProgressRoot = renamedProgressContext.root;
-  const staleSurfaces = [
-    {
-      label: "ZIP entry candidate awaiting validation",
-      disposition: "needs_follow_up",
-      notes: "The archive candidate still needs validation.",
-    },
-    {
-      id: "surface-legacy-archive",
-      label: "Original archive extraction surface",
-      disposition: "needs_follow_up",
-      notes: "The archive candidate still needs validation.",
-    },
+  assert.deepEqual(
+    (await readJson(f.root, "checkpoints", head.checkpoint)).findings,
+    [opaque],
+  );
+});
+
+test("two worker retries reconcile archived evidence, context and a repeated checkpoint after a stale deferral", async (t) => {
+  const f = await fixture(t, "worker");
+  const initial = { ...workerInput, complete: false };
+  await f.write(initial);
+  const head = await readJson(f.root, "checkpoint-head.json");
+  const stale = { candidateId, reason: "Validation pending" };
+  await f.write({
+    ...f.draft({ deferred: [stale] }),
+    scope: { summary: "Outdated scope" },
+  });
+  await utimes(path.join(f.root, "checkpoints", head.checkpoint), 1, 1);
+  await saveScanDraftCheckpoint(f.context, initial);
+  assert.deepEqual(await readHead(f.root), initial);
+  await f.checkpoint({ ...initial, findings: [independent] });
+  // Archive replay prefers the selected checkpoint over a result saved in the same clock tick.
+  const checkpoints = path.join(f.root, "checkpoints");
+  for (const name of await readdir(checkpoints))
+    await utimes(path.join(checkpoints, name), 1, 1);
+  await utimes(f.findingsPath, 2, 2);
+  await utimes(path.join(f.root, "checkpoint-head.json"), 2, 2);
+  await archive(f.root);
+  await f.writeReviewState({ deferred: [stale] });
+  await archive(f.root, "attempt-02");
+  await f.writeReviewState({}, true);
+  const result = await readJson(f.findingsPath);
+  assert.deepEqual(new Set(result.findings), new Set([finding, independent]));
+  assert.deepEqual(result.reviewState.deferred, []);
+  assert.deepEqual(result.scope, input.scope);
+  assert.deepEqual(result.threatModel, input.threatModel);
+});
+
+test("a valid checkpoint survives a malformed archived result", async (t) => {
+  const f = await fixture(t, "worker");
+  await f.write(workerInput);
+  await writeFile(f.findingsPath, "{broken");
+  await archive(f.root);
+  await f.writeReviewState();
+  assert.deepEqual((await readJson(f.findingsPath)).findings, [finding]);
+});
+
+test("a worker rejects foreign results in both authored and archived drafts", async (t) => {
+  const f = await fixture(t, "worker");
+  const foreign = { ...workerInput, scanId: elsewhere };
+  await assert.rejects(f.write(foreign), /scanId does not match/);
+  assert.deepEqual(await readdir(f.root), []);
+  await f.write(workerInput);
+  await writeJson(f.findingsPath, foreign);
+  await archive(f.root);
+  await assert.rejects(f.writeReviewState(), /scanId does not match/);
+  await assert.rejects(readFile(f.findingsPath), { code: "ENOENT" });
+});
+
+test("worker recovery surfaces permission failures reading archived checkpoints", async (t) => {
+  const f = await fixture(t, "worker");
+  await f.checkpoint(workerInput);
+  await archive(f.root);
+  const blocked = path.join(f.root, "../attempts/attempt-01/checkpoints");
+  const lstat = fs.lstat;
+  t.mock.method(fs, "lstat", async (...args: Parameters<typeof lstat>) => {
+    if (args[0] === blocked)
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    return lstat(...args);
+  });
+  await assert.rejects(f.writeReviewState(), /permission denied/);
+  await assert.rejects(readFile(f.findingsPath), { code: "ENOENT" });
+});
+
+test("a generic closure leaves independent tasks active and cannot close candidate-backed work", async (t) => {
+  const f = await fixture(t, "standard");
+  const generic = { id: "generic", reason: "Check caller" };
+  const pending = [
+    { id: "other", reason: "Check dependency" },
+    { id: "candidate", candidateId: "candidate", reason: "Check source" },
+    { id: "payload", candidate: { title: "Caller" }, reason: "Validate" },
+    { id: "previous", finding, reason: "Check evidence" },
   ];
-  const resolvedCoverage = {
-    ...reviewState,
-    surfaces: [
-      {
-        id: "surface-validated-archive",
-        label: "Validated archive path traversal",
-        disposition: "reported",
-        notes: "The archive candidate was validated.",
-        receiptRefs: [],
-      },
-    ],
-  };
-  await recordCodexSecurityWorkerScanDraft(
-    renamedProgressContext,
-    partialWorkerInput(
-      {
-        candidateId: finding.provenance.candidateId,
-        reason: "Archive path traversal validation is pending.",
-      },
-      staleSurfaces,
-    ),
-  );
-  await recordCodexSecurityWorkerScanDraft(renamedProgressContext, {
-    ...workerInput,
-    complete: false,
-    reviewState: resolvedCoverage,
+  const close = (id: string) => ({
+    resolvedDeferred: [{ id, reason: "Verified" }],
   });
-  const resolvedProgress = await readJson(renamedProgressRoot, "result.json");
-  assert.deepEqual(
-    resolvedProgress.reviewState.surfaces,
-    resolvedCoverage.surfaces,
+  await f.writeReviewState({ deferred: [generic, ...pending] });
+  await f.writeReviewState(close(generic.id), true);
+  assert.deepEqual((await f.read()).deferred, pending);
+  const before = await snapshotFiles(f.root);
+  await assert.rejects(
+    f.writeReviewState(close("other")),
+    /only on a terminal draft/,
   );
-
-  await saveScanDraftCheckpoint(
-    renamedProgressContext,
-    {
-      ...workerInput,
-      complete: false,
-      reviewState: {
-        ...resolvedCoverage,
-        surfaces: [...resolvedCoverage.surfaces, ...staleSurfaces],
-      },
-    },
-    false,
+  await assert.rejects(
+    f.writeReviewState(close("missing"), true),
+    /no saved generic deferral/,
   );
-  await recordCodexSecurityWorkerScanDraft(renamedProgressContext, {
-    ...workerInput,
-    complete: true,
-    reviewState: resolvedCoverage,
-  });
-  const finalProgress = await readJson(renamedProgressRoot, "result.json");
-  assert.deepEqual(
-    finalProgress.reviewState.surfaces,
-    resolvedCoverage.surfaces,
+  await assert.rejects(
+    f.writeReviewState({ ...close("other"), deferred: [pending[0]] }, true),
+    /still active/,
   );
-
-  const anchorContext = await createWorkerContext(
-    "anchor-is-not-candidate-worker",
-  );
-  const anchorRoot = anchorContext.root;
-  const anchor = "shared-finding-and-deferred-label";
-  const { candidateId: _provenanceCandidate, ...anchorProvenance } =
-    finding.provenance;
-  const { candidateId: _extensionCandidate, ...anchorExtensions } =
-    finding.extensions;
-  const anchoredFinding = {
-    ...finding,
-    identity: { anchor },
-    provenance: anchorProvenance,
-    extensions: anchorExtensions,
-  };
-  await recordCodexSecurityWorkerScanDraft(anchorContext, {
-    ...workerInput,
-    complete: false,
-    findings: [anchoredFinding],
-  });
-  await recordCodexSecurityWorkerScanDraft(
-    anchorContext,
-    partialWorkerInput({
-      id: anchor,
-      reason: "An unrelated review item remains pending.",
-    }),
-  );
-  const anchorResult = await readJson(anchorRoot, "result.json");
-  assert.equal(anchorResult.findings.length, 1);
-  assert.deepEqual(anchorResult.findings[0].identity, { anchor });
-  assert.equal("finding" in anchorResult.reviewState.deferred[0], false);
-
-  const parentCheckpointRoot = path.join(root, "checkpoint-parent");
-  await mkdir(parentCheckpointRoot);
-  await recordCodexSecurityScanDraft(
-    { ...context, root: parentCheckpointRoot },
-    { ...input, complete: false },
-  );
-  const parentSnapshots = await Promise.all(
-    (await readdir(path.join(parentCheckpointRoot, "checkpoints"))).map(
-      (name) => readJson(parentCheckpointRoot, "checkpoints", name),
-    ),
-  );
-  const parentSnapshot = parentSnapshots.find(
-    (snapshot) => !snapshot.findings[0].identity,
-  );
-  assert.ok(parentSnapshot);
-  assert.equal(parentSnapshot.handoffClaimToken, undefined);
-  assert.equal(parentSnapshot.complete, false);
-  assert.deepEqual(parentSnapshot.findings, [finding]);
-  await recordCodexSecurityScanDraft(
-    { ...context, root: parentCheckpointRoot },
-    { ...input, findings: [] },
-  );
-  assert.equal(
-    (await readJson(parentCheckpointRoot, "findings.json")).findings.length,
-    1,
-  );
-
-  const unresolvedRoot = path.join(root, "resolved-deferred-retains-work");
-  await mkdir(unresolvedRoot);
-  const unresolvedContext = { ...context, root: unresolvedRoot };
-  const closeout = {
-    id: "review-closeout",
-    reason: "Final submission remains.",
-  };
-  const unresolved = {
-    id: "unavailable-library",
-    reason: "Dependency implementation is unavailable.",
-  };
-  const pendingCandidates = [
-    {
-      candidateId: "candidate-still-pending",
-      reason: "Source validation remains.",
-    },
-    {
-      id: "candidate-with-payload",
-      reason: "Source validation remains.",
-      candidate: { title: "Archive path needs review." },
-    },
-    {
-      id: "finding-with-payload",
-      reason: "The previous finding needs review.",
-      finding,
-    },
-  ];
-  const pendingCoverage = {
-    ...reviewState,
-    deferred: [closeout, unresolved, ...pendingCandidates],
-  };
-  await recordCodexSecurityScanDraft(unresolvedContext, {
-    ...input,
-    complete: false,
-    findings: [],
-    reviewState: pendingCoverage,
-  });
-  const closingDraft = {
-    ...input,
-    complete: true,
-    findings: [],
-    reviewState: {
-      ...reviewState,
-      resolvedDeferred: [
-        { id: closeout.id, reason: "Final review decisions are recorded." },
-      ],
-    },
-  };
-  await recordCodexSecurityScanDraft(unresolvedContext, closingDraft);
-  const retained = await readJson(unresolvedRoot, "coverage.json");
-
-  assert.deepEqual(
-    retained.deferred
-      .map(
-        (row: { candidateId?: string; id?: string }) =>
-          row.candidateId ?? row.id,
-      )
-      .sort(),
-    [
-      ...pendingCandidates.map(
-        (row: { candidateId?: string; id?: string }) =>
-          row.candidateId ?? row.id,
-      ),
-      unresolved.id,
-    ].sort(),
-  );
-  for (const [draft, message] of [
-    [{ ...closingDraft, complete: false }, /only on a terminal draft/],
-    [
-      {
-        ...closingDraft,
-        reviewState: {
-          ...reviewState,
-          resolvedDeferred: [{ id: "unknown-review", reason: "Done." }],
-        },
-      },
-      /no saved generic deferral/,
-    ],
-    ...pendingCandidates.map((row: { candidateId?: string; id?: string }) => [
-      {
-        ...closingDraft,
-        reviewState: {
-          ...reviewState,
-          resolvedDeferred: [
-            { id: row.candidateId ?? row.id, reason: "Done." },
-          ],
-        },
-      },
-      /cannot close candidate/,
-    ]),
-    [
-      {
-        ...closingDraft,
-        reviewState: {
-          ...pendingCoverage,
-          resolvedDeferred: closingDraft.reviewState.resolvedDeferred,
-        },
-      },
-      /still active/,
-    ],
-  ] as const) {
-    const before = await readFile(
-      path.join(unresolvedRoot, "coverage.json"),
-      "utf8",
-    );
-    const checkpoints = await readdir(path.join(unresolvedRoot, "checkpoints"));
+  for (const candidate of pending.slice(1))
     await assert.rejects(
-      recordCodexSecurityScanDraft(unresolvedContext, draft),
-      message,
+      f.writeReviewState(close(candidate.id), true),
+      /cannot close candidate/,
     );
-    assert.equal(
-      await readFile(path.join(unresolvedRoot, "coverage.json"), "utf8"),
-      before,
-    );
-    assert.deepEqual(
-      await readdir(path.join(unresolvedRoot, "checkpoints")),
-      checkpoints,
-    );
-  }
-  await rejectsDraft(
-    closingDraft,
+  f.context.mode = "deep";
+  await assert.rejects(
+    f.writeReviewState(close("other"), true),
     /terminal Deep drafts cannot resolve child deferred work/,
-    { ...unresolvedContext, mode: "deep" },
   );
+  assert.deepEqual(await snapshotFiles(f.root), before);
+});
 
-  const interruptedParentRoot = path.join(
-    root,
-    "interrupted-checkpoint-parent",
-  );
-  await mkdir(interruptedParentRoot);
-  const interruptedParentContext = { ...context, root: interruptedParentRoot };
-  await saveScanDraftCheckpoint(
-    interruptedParentContext,
-    {
-      ...input,
-      complete: false,
-      findings: [interruptedFinding],
-      reviewState: {
-        ...reviewState,
-        deferred: [
-          {
-            candidateId: "interrupted-parent-review",
-            reason: "Review was checkpointed.",
-          },
-        ],
-      },
-    },
-    false,
-  );
-  await recordCodexSecurityScanDraft(interruptedParentContext, {
-    ...input,
-    findings: [],
+test("terminal Deep publication replaces obsolete history and stages coordinator ownership separately", async (t) => {
+  const f = await fixture(t, "deep");
+  const scope = { includePaths: ["src", "lib"], excludePaths: ["vendor"] };
+  Object.assign(f.context.targetContract!.scope as object, {
+    requiredIncludePaths: scope.includePaths,
+    requiredExcludePaths: scope.excludePaths,
   });
-  assert.deepEqual(
-    (await readJson(interruptedParentRoot, "findings.json")).findings,
-    [interruptedFinding],
-  );
-  assert.equal(
-    (await readJson(interruptedParentRoot, "coverage.json")).deferred.some(
-      (item: FixtureFinding) =>
-        item.candidateId === "interrupted-parent-review",
-    ),
-    true,
-  );
-
-  await recordCodexSecurityScanDraft(
-    { ...context, root: parentCheckpointRoot },
-    withoutScanContext(input),
-  );
-  const carriedParentManifest = await readJson(
-    parentCheckpointRoot,
-    "scan-manifest.json",
-  );
-  assert.deepEqual(
-    carriedParentManifest.scan.scope.summary,
-    input.scope.summary,
-  );
-  assert.deepEqual(carriedParentManifest.scan.threatModel, input.threatModel);
-
-  const deepParentRoot = path.join(root, "accepted-deep-parent");
-  await mkdir(deepParentRoot);
-  const deepParentContext = {
-    ...context,
-    root: deepParentRoot,
-    mode: "deep",
-    scope: "src",
-    targetContract: {
-      ...context.targetContract,
-      scope: {
-        requiredIncludePaths: ["src", "lib"],
-        requiredExcludePaths: ["vendor"],
-      },
-    },
-  };
-  const obsoleteFinding = {
-    ...finding,
-    identity: { anchor: "obsolete-parent-finding" },
-    provenance: {
-      ...finding.provenance,
-      candidateId: "obsolete-parent-candidate",
-    },
-    extensions: { candidateId: "obsolete-parent-candidate" },
-  };
-  const obsoleteDeepDraft = {
-    ...input,
-    complete: false,
-    findings: [obsoleteFinding],
-    reviewState: {
-      ...reviewState,
-      surfaces: [
-        {
-          label: "Old upload handler",
-          disposition: "needs_follow_up",
-          notes: "An earlier parent draft left this review unfinished.",
-        },
-      ],
-      deferred: [
-        { candidateId: "obsolete-review", reason: "Earlier review work." },
-      ],
-    },
-  };
-  await recordCodexSecurityScanDraft(deepParentContext, obsoleteDeepDraft);
-  await saveScanDraftCheckpoint(deepParentContext, {
-    ...obsoleteDeepDraft,
-    findings: [interruptedFinding],
+  const obsolete = f.draft({
+    surfaces: [reviewSurface("old", "Obsolete", "needs_follow_up")],
+    deferred: [{ candidateId: "stale", reason: "Review" }],
   });
-  await recordCodexSecurityScanDraft(deepParentContext, {
-    ...input,
-    complete: false,
-    findings: [],
-  });
+  await f.write({ ...obsolete, findings: [finding] });
+  await f.checkpoint({ ...obsolete, findings: [independent] });
+  await f.writeReviewState();
+  const previous = await readJson(f.findingsPath);
   assert.deepEqual(
     new Set(
-      (await readJson(deepParentRoot, "findings.json")).findings.map(
-        (item: FixtureFinding) => item.provenance.candidateId,
+      previous.findings.map(
+        (row: typeof finding) => row.provenance.candidateId,
       ),
     ),
-    new Set(["obsolete-parent-candidate", "interrupted-checkpoint"]),
-    "an unfinished Deep parent checkpoint still preserves earlier validated findings",
+    new Set([candidateId, "independent"]),
   );
-  assert.equal(
-    (await readJson(deepParentRoot, "scan-manifest.json")).scan.complete,
-    false,
-  );
-
-  const savedDeepCheckpoints = await Promise.all(
-    (await readdir(path.join(deepParentRoot, "checkpoints"))).map(
-      async (name) => [
-        name,
-        await readFile(path.join(deepParentRoot, "checkpoints", name), "utf8"),
-      ],
-    ),
-  );
-  const acceptedDeepDraft = {
-    ...input,
-    complete: true,
-    reviewState: workerDraft([]).reviewState,
+  assert.equal(await f.readComplete(), false);
+  const checkpoints = path.join(f.root, "checkpoints");
+  const saved = await snapshotFiles(checkpoints);
+  await writeFile(path.join(checkpoints, "obsolete.json"), "{broken");
+  const accepted = {
+    ...f.findingsDraft([finding], { complete: true }),
+    threatModel: input.threatModel,
   };
-  await recordCodexSecurityScanDraft(deepParentContext, acceptedDeepDraft);
-  const acceptedDeepFindings = await readJson(deepParentRoot, "findings.json");
-  const acceptedDeepCoverage = await readJson(deepParentRoot, "coverage.json");
-  const acceptedDeepManifest = await readJson(
-    deepParentRoot,
-    "scan-manifest.json",
-  );
-  assert.equal(acceptedDeepFindings.findings.length, 1);
-  assert.deepEqual(
-    acceptedDeepFindings.findings[0].provenance,
-    finding.provenance,
-  );
-
-  assert.deepEqual(acceptedDeepCoverage.deferred, []);
-  assert.deepEqual(
-    acceptedDeepCoverage.surfaces,
-    [],
-    "accepted Deep reviewState does not inherit obsolete parent review work",
-  );
-  assert.deepEqual(acceptedDeepCoverage.explicitExclusions, []);
-  assert.deepEqual(acceptedDeepCoverage.includePaths, ["src", "lib"]);
-  assert.deepEqual(acceptedDeepCoverage.excludePaths, ["vendor"]);
-  assert.deepEqual(acceptedDeepManifest.scan.scope.includePaths, [
-    "src",
-    "lib",
-  ]);
-  assert.deepEqual(acceptedDeepManifest.scan.scope.excludePaths, ["vendor"]);
-  for (const [name, contents] of savedDeepCheckpoints) {
-    assert.equal(
-      await readFile(path.join(deepParentRoot, "checkpoints", name), "utf8"),
-      contents,
-    );
-  }
-
-  const obsoleteCheckpointPath = path.join(
-    deepParentRoot,
-    "checkpoints",
-    "obsolete.json",
-  );
-  await writeFile(obsoleteCheckpointPath, "{malformed obsolete checkpoint\n");
-  const deepPublication = {
+  const publication = {
     coordinatorGeneration: 3,
-    resultPath: path.join(deepParentRoot, "workers", "reducer", "result.json"),
+    resultPath: path.join(f.root, "reducer/result.json"),
   };
-  const deepWorkbenchWrites = mock.fn(async (arguments_: string[]) => {
-    assert.deepEqual(arguments_.slice(0, 3), [
-      "write-scan-draft",
-      "--scan-id",
-      scanId,
+  const write = t.mock.fn(async (args: string[]) => {
+    const draft = await readJson(args[args.indexOf("--draft-path") + 1]);
+    const checkpoint = await readJson(
+      args[args.indexOf("--checkpoint-path") + 1],
+    );
+    assert.deepEqual(draft.deepScanPublication, publication);
+    assert.equal(args[args.indexOf("--claim-token") + 1], claimToken);
+    assert.ok(!args.includes("--expected-draft-digest"));
+    assert.equal(checkpoint.deepScanPublication, undefined);
+    assert.equal(checkpoint.handoffClaimToken, undefined);
+    assert.deepEqual(checkpoint.findings, [finding]);
+    assert.deepEqual(draft.findings.findings, [
+      { ...finding, identity: { anchor: candidateId } },
     ]);
-    assert.equal(arguments_.includes("--expected-draft-digest"), false);
-    assert.deepEqual(arguments_.slice(-2), ["--claim-token", claimToken]);
-    const draftPath = arguments_[arguments_.indexOf("--draft-path") + 1];
-    const checkpointPath =
-      arguments_[arguments_.indexOf("--checkpoint-path") + 1];
-    const staged = await readJson(draftPath);
-    const stagedCheckpoint = await readJson(checkpointPath);
-    assert.deepEqual(staged.deepScanPublication, deepPublication);
-    assert.equal(stagedCheckpoint.deepScanPublication, undefined);
-    assert.deepEqual(staged.findings, acceptedDeepFindings);
-    assert.deepEqual(staged.reviewState, acceptedDeepCoverage);
-    assert.deepEqual(stagedCheckpoint.findings, acceptedDeepDraft.findings);
-    assert.equal(stagedCheckpoint.handoffClaimToken, undefined);
+    assert.deepEqual(draft.reviewState.surfaces, []);
+    assert.deepEqual(draft.reviewState.deferred, []);
+    for (const projected of [draft.reviewState, draft.manifest.scan.scope]) {
+      assert.deepEqual(projected.includePaths, scope.includePaths);
+      assert.deepEqual(projected.excludePaths, scope.excludePaths);
+    }
   });
   await recordCodexSecurityScanDraftViaWorkbench(
-    deepParentContext,
-    acceptedDeepDraft,
-    deepWorkbenchWrites,
+    f.context,
+    accepted,
+    write,
     undefined,
-    deepPublication,
+    publication,
   );
-  assert.equal(
-    deepWorkbenchWrites.mock.callCount(),
-    1,
-    "terminal Deep drafts still publish through the workbench lock despite obsolete malformed checkpoints",
-  );
-  assert.deepEqual(await readdir(path.join(deepParentRoot, "drafts")), []);
+  assert.equal(write.mock.callCount(), 1);
+  for (const [filename, bytes] of saved)
+    assert.deepEqual(await readFile(filename), bytes);
+  assert.deepEqual(await readdir(path.join(f.root, "drafts")), []);
+});
 
-  const pendingContext = await createWorkerContext("pending-worker");
-  const pendingRoot = pendingContext.root;
-  const candidate = {
-    summary: "An unvalidated archive extraction candidate.",
-    evidence: "Original nested-worker source trace.",
-  };
-  const pending = partialWorkerInput({
-    candidateId: finding.provenance.candidateId,
-    reason: "Pending parent validation",
-    candidate,
-  });
-  await recordCodexSecurityWorkerScanDraft(pendingContext, pending);
-  await recordCodexSecurityWorkerScanDraft(pendingContext, workerInput);
-  const resolved = await readJson(pendingRoot, "result.json");
-  assert.deepEqual(resolved.reviewState.deferred, []);
-
-  assert.deepEqual(resolved.findings[0].provenance.originalCandidates, [
-    candidate,
-  ]);
-
-  await rm(path.join(pendingRoot, "result.json"));
-  await recordCodexSecurityWorkerScanDraft(pendingContext, pending);
-  await recordCodexSecurityWorkerScanDraft(pendingContext, {
-    ...workerInput,
-    findings: [],
-    reviewState: { ...reviewState, surfaces: [rejection] },
-  });
-  const resolvedRejection = await readJson(pendingRoot, "result.json");
-  assert.deepEqual(resolvedRejection.reviewState.deferred, []);
-  assert.deepEqual(
-    resolvedRejection.reviewState.surfaces[0].candidate,
-    candidate,
-  );
-
-  const undefinedCandidateContext = await createWorkerContext(
-    "undefined-candidate-worker",
-  );
-  const undefinedCandidateRoot = undefinedCandidateContext.root;
-  await recordCodexSecurityWorkerScanDraft(
-    undefinedCandidateContext,
-    partialWorkerInput({
-      reason: "An unrelated anonymous review item remains pending.",
-    }),
-  );
-  const literalUndefinedFinding = structuredClone(finding);
-  literalUndefinedFinding.provenance.candidateId = "undefined";
-  literalUndefinedFinding.extensions.candidateId = "undefined";
-  await recordCodexSecurityWorkerScanDraft(undefinedCandidateContext, {
-    ...workerInput,
-    complete: false,
-    findings: [literalUndefinedFinding],
-    reviewState: { ...reviewState, surfaces: [] },
-  });
-  const undefinedCandidateResult = await readJson(
-    undefinedCandidateRoot,
-    "result.json",
-  );
-  assert.equal(undefinedCandidateResult.reviewState.deferred.length, 1);
-  assert.equal(
-    undefinedCandidateResult.reviewState.deferred[0].reason,
-    "An unrelated anonymous review item remains pending.",
-  );
-
-  for (const [index, previousFindings] of [
-    "legacy metadata",
-    { opaque: true },
-    7,
-  ].entries()) {
-    const historyContext = await createWorkerContext(`legacy-history-${index}`);
-    const historyRoot = historyContext.root;
-    const earlierFinding = {
-      ...finding,
-      summary: "Earlier verified source proof.",
-      provenance: { ...finding.provenance, previousFindings },
-    };
-    await recordCodexSecurityWorkerScanDraft(historyContext, {
-      ...workerInput,
-      findings: [earlierFinding],
-    });
-    await recordCodexSecurityWorkerScanDraft(historyContext, workerInput);
-    const savedHistory = await readJson(historyRoot, "result.json");
-    const original = structuredClone(earlierFinding);
-    delete (original.provenance as { previousFindings?: unknown })
-      .previousFindings;
-    assert.deepEqual(
-      savedHistory.findings[0].provenance.previousFindings,
-      [original],
-      "opaque legacy metadata is not interpreted as finding history, but the original proof survives",
-    );
-    const snapshots = await Promise.all(
-      (await readdir(path.join(historyRoot, "checkpoints"))).map(
-        async (name) => await readJson(historyRoot, "checkpoints", name),
-      ),
-    );
-    assert.deepEqual(
-      snapshots.find(
-        (snapshot) => snapshot.findings[0].summary === earlierFinding.summary,
-      ).findings[0].provenance.previousFindings,
-      previousFindings,
-      "the immutable snapshot retains otherwise opaque legacy data",
-    );
-  }
-
-  await assert.rejects(
-    recordCodexSecurityWorkerScanDraft(workerContext, {
-      ...workerInput,
-      scanId: "d7caa0cf-b785-47ef-95e7-e753dc288608",
-    }),
-    /scanId does not match/,
-  );
-  await assert.rejects(readFile(workerResultPath), { code: "ENOENT" });
-  const limitedWorkerContext = await createWorkerContext("limited-review");
-  const limitedWorker = await recordCodexSecurityWorkerScanDraft(
-    limitedWorkerContext,
-    {
-      ...workerInput,
-      reviewState: {
-        ...reviewState,
-        explicitExclusions: [
-          { pattern: "vendor/**", reason: "Third-party source." },
-        ],
-        deferred: [
-          { reason: "The archive upload runtime remains unavailable." },
-        ],
-      },
-    },
-  );
-
-  assert.equal((limitedWorker.reviewState.deferred as unknown[]).length, 1);
-  assert.equal(
-    (limitedWorker.reviewState.explicitExclusions as unknown[]).length,
-    1,
-  );
-  assert.deepEqual(
-    await recordCodexSecurityWorkerScanDraft(workerContext, workerInput),
-    {
-      scanId,
-      findingCount: 1,
-      surfaceCount: 1,
-      reviewState: (await readJson(workerResultPath)).reviewState,
-      operation: "replace",
-      status: "draft_written",
-    },
-  );
-  assert.deepEqual(await readJson(workerResultPath), workerInput);
-  const outOfScopeFinding = {
-    ...finding,
-    title: "Outside the selected scope",
-    locations: [{ path: "outside/secret.py", startLine: 12 }],
-  };
-  const misleadingPrefixFinding = {
-    ...finding,
-    title: "Sibling path is not in scope",
-    locations: [{ path: "src-private/secret.py", startLine: 14 }],
-  };
-  const supportedScopedFinding = {
-    ...finding,
-    title: "In-scope finding with outside supporting code",
-    locations: [
-      { path: "outside/support.py", startLine: 8 },
-      { path: "./src/extract.py", startLine: 41 },
-    ],
-  };
-  const scopedWorkerInput = {
-    ...workerInput,
-    findings: [
-      outOfScopeFinding,
-      supportedScopedFinding,
-      misleadingPrefixFinding,
-    ],
-  };
-  const originalScopedWorkerInput = structuredClone(scopedWorkerInput);
-  // Scope-filtering cases are independent scans, not revisions of the saved audit above.
-  const resetWorkerDraft = async () =>
-    Promise.all([
-      rm(workerResultPath, { force: true }),
-      rm(path.join(workerRoot, "checkpoints"), {
-        recursive: true,
-        force: true,
-      }),
-      rm(path.join(workerRoot, "checkpoint-head.json"), { force: true }),
-    ]);
-  for (const [scope, findingCount] of [
-    ["src", 1],
-    ["src/extract.py", 1],
-    [".", 3],
-  ] as const) {
-    await resetWorkerDraft();
-    assert.deepEqual(
-      await recordCodexSecurityWorkerScanDraft(
-        { ...workerContext, scope },
-        scopedWorkerInput,
-      ),
-      {
-        scanId,
-        findingCount,
-        surfaceCount: 1,
-        reviewState: (await readJson(workerResultPath)).reviewState,
-        operation: "replace",
-        status: "draft_written",
-      },
-    );
-    assert.deepEqual(
-      await readJson(workerResultPath),
-      scope === "."
-        ? scopedWorkerInput
-        : { ...scopedWorkerInput, findings: [supportedScopedFinding] },
-    );
-    assert.deepEqual(scopedWorkerInput, originalScopedWorkerInput);
-  }
-  for (const name of ["scan-manifest.json", "findings.json", "coverage.json"]) {
-    await assert.rejects(readFile(path.join(workerRoot, name)), {
-      code: "ENOENT",
-    });
-  }
-  await assert.rejects(
-    recordCodexSecurityWorkerScanDraft(context, workerInput),
-    /bound worker context/,
-  );
-
-  const semanticFinding = {
-    ...finding,
-    remediationTests: [
-      "Reject an archive entry containing ../ in a regression test.",
-    ],
-    preventiveControls: ["Use the shared archive-path containment helper."],
-  };
-  const semanticCoverage = {
-    ...reviewState,
-    deferred: [
-      {
-        candidateId: "candidate-deferred-archive",
-        reason: "The archive upload runtime was unavailable.",
-        paths: ["src/extract.py"],
-        evidence: "Preserve the original deferred-candidate metadata.",
-      },
-      {
-        candidateId: "candidate-reserved-archive",
-        reason: "A neighboring archive entry still needs validation.",
-      },
-      {
-        id: "candidate-reserved-archive",
-        candidateId: "candidate-explicit-archive",
-        reason: "Preserve this explicitly supplied deferred identity.",
-        surfaceIds: ["surface_archive-extraction"],
-      },
-      {
-        candidateId: "candidate-deferred-archive",
-        reason: "A second archive path requires a distinct deferred identity.",
-      },
-      {
-        candidateId: "candidate-reserved-archive",
-        reason:
-          "Another reserved candidate requires the next available suffix.",
-      },
-    ],
-    openQuestions: [
-      "  Can archive entries reach another extraction sink?  ",
-      {
-        question: "Does upload authorization protect the extraction path?",
-        followUpPrompt: "Trace authorization from the upload endpoint.",
-        source: "preserve-existing-question-metadata",
-      },
-    ],
-  };
-  const semanticInput = {
-    ...input,
-    findings: [semanticFinding],
-    reviewState: semanticCoverage,
-  };
-
-  const reasonOnlyDeferred = [
-    {
-      reason: "The archive upload runtime was unavailable.",
-    },
-    {
-      reason: "The archive upload runtime was unavailable.",
-      paths: [],
-      surfaceIds: [],
-    },
-    {
-      reason: "The archive upload runtime was unavailable.",
-      paths: ["src/extract.py"],
-      surfaceIds: ["surface_archive-extraction"],
-      evidence: "Preserve this caller evidence.",
-    },
-    {
-      reason: "The archive upload runtime was unavailable during replay.",
-      paths: ["src/extract.py"],
-      surfaceIds: ["surface_archive-extraction"],
-    },
-    {
-      reason: "The archive upload runtime was unavailable.",
-      paths: ["src/alternate.py"],
-      surfaceIds: ["surface_archive-extraction"],
-    },
-    {
-      reason: "The archive upload runtime was unavailable.",
-      paths: ["src/extract.py"],
-      surfaceIds: ["surface_upload-entry"],
-    },
-    {
-      reason: "The archive upload runtime was unavailable.",
-      paths: ["src/extract.py"],
-      surfaceIds: ["surface_archive-extraction"],
-      evidence: "A separate caller needs review.",
-    },
-  ];
-  const reasonOnlyInput = coverageInput({
-    deferred: reasonOnlyDeferred,
-  });
-
-  const incompleteCodeEvidence = {
-    id: "evidence-archive-sink",
-    label: "Archive extraction sink",
-    path: "src/extract.py",
-    startLine: 41,
-    code: "",
-    explanation: "The reviewed archive entry reaches a filesystem write.",
-  };
-
-  const rejectedDraftInputs: [string, unknown][] = [
-    [
-      "finding rule IDs must describe a lowercase vulnerability family, not a CWE",
-      findingInput({ ruleId: "CWE-1321" }),
-    ],
-    [
-      "finding taxonomy must use the candidate's canonical cwe array",
-      findingInput({
-        taxonomy: { category: "prototype-pollution", cweIds: ["CWE-1321"] },
-      }),
-    ],
-    [
-      "finding provenance must identify the actual source",
-      findingInput({
-        provenance: { candidateId: "candidate-b5b7a3d14a148f6a" },
-      }),
-    ],
-    [
-      "provided code evidence must contain the verified source snippet",
-      findingInput({ codeEvidence: [incompleteCodeEvidence] }),
-    ],
-    [
-      "new writes reject legacy code-evidence fields",
-      findingInput({ code_evidence: [{ id: "legacy", code: "source()" }] }),
-    ],
-    ...[
-      { root_cause: "Legacy root cause" },
-      { rootCause: { summary: "Current root cause", evidence_refs: [] } },
-      { validation: { evidence_refs: [] } },
-      { attackPath: { dataFlow: "Legacy flow" } },
-      { attackPath: { data_flow: "Legacy flow" } },
-      { attackPath: { evidence_refs: [] } },
-      { attackPath: { dataflow: { evidence_refs: [] } } },
-      { attackPath: { reachability: { evidence_refs: [] } } },
-    ].map((fields): [string, unknown] => [
-      "new writes reject legacy aliases instead of silently accepting them",
-      findingInput(fields),
-    ]),
-    [
-      "new root-cause snippets belong in codeEvidence",
-      findingInput({
-        rootCause: { summary: "Root cause.", code: "source()" },
-      }),
-    ],
-    [
-      "new root-cause snippet language belongs in codeEvidence",
-      findingInput({
-        rootCause: { summary: "Root cause.", language: "python" },
-      }),
-    ],
-    [
-      "reviewState surfaces must use canonical labels and dispositions",
-      coverageInput({
-        surfaces: [{ surface: "Archive extraction", outcome: "reported" }],
-      }),
-    ],
-    [
-      "reason-only deferred reviewState rejects a missing reason",
-      coverageInput({
-        deferred: [{ paths: ["src/extract.py"] }],
-      }),
-    ],
-    [
-      "reason-only deferred reviewState rejects a whitespace-only reason",
-      coverageInput({
-        deferred: [{ reason: "  \t\n  " }],
-      }),
-    ],
-    [
-      "explicit deferred identities do not bypass the required reason",
-      coverageInput({
-        deferred: [{ id: "deferred-explicit-archive" }],
-      }),
-    ],
-    [
-      "deferred candidate identities must not contain only whitespace",
-      coverageInput({
-        deferred: [
-          {
-            candidateId: "   ",
-            reason: "The upload runtime was unavailable.",
-          },
-        ],
-      }),
-    ],
-    [
-      "plain-string open questions must contain meaningful text",
-      coverageInput({ openQuestions: ["  \t  "] }),
-    ],
-    [
-      "structured open questions require a question",
-      coverageInput({
-        openQuestions: [{ followUpPrompt: "Trace the upload boundary." }],
-      }),
-    ],
-    [
-      "structured open questions must not contain only whitespace",
-      coverageInput({ openQuestions: [{ question: "  \n  " }] }),
-    ],
-    [
-      "included scope paths are supplied by the authoritative scan",
-      { ...input, scope: { includePaths: ["src"] } },
-    ],
-    [
-      "excluded scope paths are supplied by the authoritative scan",
-      { ...input, scope: { excludePaths: ["vendor"] } },
-    ],
-    [
-      "reviewState mode is derived by the authoritative scan",
-      coverageInput({ mode: "repository" }),
-    ],
-    [
-      "inventory strategy is derived by the authoritative scan",
-      coverageInput({ inventoryStrategy: "repository" }),
-    ],
-    [
-      "reviewState included paths are derived from the authoritative scope",
-      coverageInput({ includePaths: ["src"] }),
-    ],
-    [
-      "reviewState excluded paths are derived from the authoritative scope",
-      coverageInput({ excludePaths: ["vendor"] }),
-    ],
-    [
-      "top-level receipt references are not semantic reviewState inputs",
-      coverageInput({
-        receiptRefs: ["artifacts/02_discovery/candidate_ledger.jsonl"],
-      }),
-    ],
-    [
-      "finding IDs are generated during finalization",
-      findingInput({ findingId: "csf_0123456789abcdef01234567" }),
-    ],
-    [
-      "occurrence IDs are generated during finalization",
-      findingInput({ occurrenceId: "cso_0123456789abcdef01234567" }),
-    ],
-    [
-      "finding fingerprints are generated during finalization",
-      findingInput({
-        fingerprints: {
-          algorithm: "codex-security/v1",
-          primary:
-            "codex-security/v1:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        },
-      }),
-    ],
-  ];
-
-  for (const [description, candidateId] of [
-    ["path traversal", ".."],
-    ["forward slash", "candidate/nested"],
-    ["backslash", "candidate\\nested"],
-    ["control character", "candidate\u0001nested"],
-    ["oversized identity", "a".repeat(513)],
-  ] as const) {
-    rejectedDraftInputs.push([
-      `deferred candidate identities reject ${description}`,
-      coverageInput({
-        deferred: [
-          { candidateId, reason: "The candidate identity must remain safe." },
-        ],
-      }),
-    ]);
-    rejectedDraftInputs.push([
-      `explicit deferred identities do not bypass invalid candidate ${description}`,
-      coverageInput({
-        deferred: [
-          {
-            id: "deferred-explicit-archive",
-            candidateId,
-            reason:
-              "The candidate identity must remain safe even with an explicit identity.",
-          },
-        ],
-      }),
-    ]);
-  }
-
-  assert.equal(scanDraftInputSchema.safeParse(input).success, true);
-  assert.equal(
-    scanDraftInputSchema.safeParse(semanticInput).success,
-    true,
-    "semantic reviewState accepts candidate-only deferred rows and plain-string open questions",
-  );
-  assert.equal(
-    scanDraftInputSchema.safeParse(reasonOnlyInput).success,
-    true,
-    "semantic reviewState accepts meaningful reason-only deferred rows",
-  );
-  for (const [description, rejectedInput] of rejectedDraftInputs) {
-    assert.equal(
-      scanDraftInputSchema.safeParse(rejectedInput).success,
-      false,
-      description,
-    );
-  }
-  assert.equal(
-    scanDraftInputSchema.safeParse(
-      findingInput({ taxonomy: { category: "path-traversal", cwe: [] } }),
-    ).success,
-    true,
-    "do not invent a CWE when the reviewed candidate has none",
-  );
-  assert.equal(
-    completedScanInputSchema.safeParse({
-      scanId,
-      handoffClaimToken: claimToken,
-    }).success,
-    true,
-  );
-
-  for (const [field, rejectedInput] of [
-    ["missing review state", { ...input, reviewState: undefined }],
-    ["missing findings", { ...input, findings: undefined }],
-    ["invalid scan ID", { ...input, scanId: "not-a-scan-id" }],
-    ["severity", findingInput({ severity: { level: "moderate" } })],
-    ["confidence", findingInput({ confidence: "high" })],
-    [
-      "disposition",
-      coverageInput({
-        surfaces: [{ label: "surface", disposition: "unreviewed" }],
-      }),
-    ],
-    [
-      "location",
-      findingInput({ locations: [{ path: "../outside.py", startLine: 1 }] }),
-    ],
-    ["scope", { ...input, scope: { includePaths: ["outside"] } }],
-    ["inventory strategy", coverageInput({ inventoryStrategy: "directory" })],
-    ["mode", coverageInput({ mode: "repository" })],
-    ["included paths", coverageInput({ includePaths: ["outside"] })],
-    ["excluded paths", coverageInput({ excludePaths: ["outside"] })],
-    ["finding ID", findingInput({ findingId: "csf_0123456789abcdef01234567" })],
-  ] as const) {
-    assert.equal(
-      scanDraftInputSchema.safeParse(rejectedInput).success,
-      false,
-      field,
-    );
-  }
-
-  for (const [receipt, accepted] of [
-    ["artifacts/02_discovery/candidate_ledger.jsonl", true],
-    ["artifacts/../../outside.jsonl", false],
-  ] as const) {
-    const draft = coverageInput({
-      surfaces: [
-        { label: "surface", disposition: "reported", receiptRefs: [receipt] },
-      ],
-    });
-    assert.equal(
-      scanDraftInputSchema.safeParse(draft).success,
-      accepted,
-      receipt,
-    );
-  }
-
-  let checkpointsVisibleBeforePublication: string[] = [];
+test("no checkpoint or canonical artifact becomes visible before the workbench accepts publication", async (t) => {
+  const f = await fixture(t, "standard");
+  const stop = new Error("Scan stopped");
   await assert.rejects(
     recordCodexSecurityScanDraftViaWorkbench(
-      context,
+      f.context,
       input,
-      async (arguments_: string[]) => {
-        checkpointsVisibleBeforePublication = await readdir(
-          path.join(root, "checkpoints"),
-        ).catch((error) => {
-          if (error?.code === "ENOENT") return [];
-          throw error;
-        });
-        assert.deepEqual(arguments_.slice(0, 3), [
+      async (args: string[]) => {
+        assert.deepEqual(args.slice(0, 3), [
           "write-scan-draft",
           "--scan-id",
           scanId,
         ]);
-        const draftPathIndex = arguments_.indexOf("--draft-path");
-        assert.notEqual(draftPathIndex, -1);
-        assert.deepEqual(arguments_.slice(-2), ["--claim-token", claimToken]);
-        const staged = await readJson(arguments_[draftPathIndex + 1]);
-        assert.equal(staged.findings.findings.length, 1);
-        assert.deepEqual(
-          staged.findings.findings[0].taxonomy,
-          finding.taxonomy,
+        assert.equal(args[args.indexOf("--claim-token") + 1], claimToken);
+        const draft = await readJson(args[args.indexOf("--draft-path") + 1]);
+        const checkpoint = await readJson(
+          args[args.indexOf("--checkpoint-path") + 1],
         );
-        assert.deepEqual(staged.manifest.scan.threatModel, input.threatModel);
-
-        throw new Error(
-          "The scan stopped before the staged draft was published.",
+        assert.deepEqual(draft.manifest.scan.threatModel, input.threatModel);
+        assert.equal(checkpoint.handoffClaimToken, undefined);
+        assert.deepEqual(checkpoint.findings, [finding]);
+        const files = await snapshotFiles(f.root);
+        assert.ok(
+          files.every(([filename]) =>
+            path.relative(f.root, filename).startsWith("drafts" + path.sep),
+          ),
         );
+        throw stop;
       },
     ),
-    /scan stopped before the staged draft was published/,
+    (e) => e === stop,
   );
-  assert.deepEqual(
-    checkpointsVisibleBeforePublication,
-    [],
-    "checkpoint publication must share the workbench's terminal-transition lock",
-  );
-  for (const name of ["scan-manifest.json", "findings.json", "coverage.json"]) {
-    await assert.rejects(readFile(path.join(root, name)), { code: "ENOENT" });
-  }
-  assert.deepEqual(await readdir(path.join(root, "drafts")), []);
+  assert.deepEqual(await snapshotFiles(f.root), []);
+});
 
-  let conflictAttempts = 0;
-  const retried = await recordCodexSecurityScanDraftViaWorkbench(
-    context,
-    input,
-    async () => {
-      conflictAttempts += 1;
-      if (conflictAttempts <= 9) {
-        throw Object.assign(new Error("scan_draft_conflict"), {
-          code: "scan_draft_conflict",
+const conflict = Object.assign(new Error("Conflict"), {
+  stderr: "scan_draft_conflict",
+});
+test("repeated publication conflicts re-read the winning terminal and never revert it to stale progress", async (t) => {
+  const f = await fixture(t, "standard");
+  const pending = reviewSurface("api", "API", "needs_follow_up");
+  const stale = { ...f.draft({ surfaces: [pending] }), findings: [finding] };
+  const terminal = { ...pending, disposition: "reported" };
+  let attempts = 0;
+  const result = await recordCodexSecurityScanDraftViaWorkbench(
+    f.context,
+    stale,
+    async (args: string[]) => {
+      if (++attempts <= 8) throw conflict;
+      if (attempts === 9) {
+        await f.write({
+          ...f.draft({ surfaces: [terminal] }, true),
+          findings: [finding],
         });
-      }
-    },
-  );
-  assert.equal(conflictAttempts, 10);
-  assert.equal(retried.status, "draft_written");
-  assert.deepEqual(await readdir(path.join(root, "drafts")), []);
-
-  const conflictAbort = new AbortController();
-  const abortedConflictAttempts = mock.fn(async () => {
-    conflictAbort.abort(new Error("draft publication canceled"));
-    throw Object.assign(new Error("scan_draft_conflict"), {
-      code: "scan_draft_conflict",
-    });
-  });
-  await assert.rejects(
-    recordCodexSecurityScanDraftViaWorkbench(
-      context,
-      input,
-      abortedConflictAttempts,
-      conflictAbort.signal,
-    ),
-    (error) => error === conflictAbort.signal.reason,
-  );
-  assert.equal(abortedConflictAttempts.mock.callCount(), 1);
-  assert.deepEqual(await readdir(path.join(root, "drafts")), []);
-
-  const monotonicRoot = path.join(root, "monotonic-final-draft");
-  await mkdir(monotonicRoot);
-  const monotonicContext = { ...context, root: monotonicRoot };
-  const staleCheckpoint = {
-    ...input,
-    complete: false,
-    reviewState: {
-      ...reviewState,
-      surfaces: [
-        {
-          id: "surface-archive",
-          label: "Archive extraction",
-          disposition: "needs_follow_up",
-          notes: "The stale writer has not finished validation.",
-        },
-      ],
-    },
-  };
-  const finalDraft = {
-    ...input,
-    complete: true,
-    reviewState: {
-      ...reviewState,
-      surfaces: [
-        {
-          id: "surface-archive",
-          label: "Archive extraction",
-          disposition: "reported",
-          notes: "The final writer completed validation.",
-        },
-      ],
-    },
-  };
-  let monotonicWrites = 0;
-  await recordCodexSecurityScanDraftViaWorkbench(
-    monotonicContext,
-    staleCheckpoint,
-    async (arguments_: string[]) => {
-      const draftPath = arguments_[arguments_.indexOf("--draft-path") + 1];
-      const staged = await readJson(draftPath);
-      monotonicWrites += 1;
-      if (monotonicWrites === 1) {
-        await recordCodexSecurityScanDraft(monotonicContext, finalDraft);
         throw new Error(
           "scan_draft_conflict: final draft won the canonical write",
         );
       }
+      const staged = await readJson(args[args.indexOf("--draft-path") + 1]);
       assert.notEqual(staged.manifest.scan.complete, false);
-      assert.deepEqual(staged.reviewState.surfaces.map(surfaceDisposition), [
-        { id: "surface-archive", disposition: "reported" },
-      ]);
+      assert.deepEqual(staged.reviewState.surfaces, [terminal]);
     },
   );
-  assert.equal(monotonicWrites, 2);
+  assert.equal(result.status, "draft_written");
+  assert.equal(attempts, 10);
+  assert.deepEqual(await readdir(path.join(f.root, "drafts")), []);
+});
 
-  const archivedRetry = await createRetryWorker("archived-retry-worker");
-  const checkpointOnlyFinding: typeof finding & {
-    identity?: { anchor: string };
-  } = structuredClone(finding);
-  checkpointOnlyFinding.title = "Checkpoint-only finding";
-  checkpointOnlyFinding.identity = { anchor: "checkpoint-only-finding" };
-  checkpointOnlyFinding.provenance.candidateId = "checkpoint-only-candidate";
-  checkpointOnlyFinding.extensions.candidateId = "checkpoint-only-candidate";
-  await saveScanDraftCheckpoint(archivedRetry, {
-    ...workerInput,
-    complete: false,
-    findings: [finding, checkpointOnlyFinding],
+test("aborting a conflicted publication releases staged files and stops the retry", async (t) => {
+  const f = await fixture(t, "standard");
+  const controller = new AbortController();
+  const write = t.mock.fn(async () => {
+    controller.abort(new Error("Canceled"));
+    throw conflict;
   });
-  await archiveFirstWorkerAttempt(archivedRetry.root);
-  await recordCodexSecurityWorkerScanDraft(archivedRetry, {
-    ...withoutScanContext(workerInput),
-    findings: [],
-  });
-  const archivedRetryResult = await readJson(archivedRetry.root, "result.json");
-  assert.deepEqual(
-    new Set(
-      archivedRetryResult.findings.map(
-        (item: FixtureFinding) => item.provenance.candidateId,
-      ),
-    ),
-    new Set([finding.provenance.candidateId, "checkpoint-only-candidate"]),
-    "a replacement attempt must reconcile newer checkpoints with an older archived result",
-  );
-  assert.deepEqual(
-    archivedRetryResult.scope,
-    workerInput.scope,
-    "a replacement attempt must retain the scope from archived checkpoints",
-  );
-  assert.deepEqual(
-    archivedRetryResult.threatModel,
-    workerInput.threatModel,
-    "a replacement attempt must retain the threat model from archived checkpoints",
-  );
-
-  const archivedResolution = await createRetryWorker(
-    "archived-resolution-worker",
-  );
-  const demotedCandidate = {
-    candidateId: finding.provenance.candidateId,
-    reason: "The later attempt demoted this candidate for more review.",
-  };
-  await recordCodexSecurityWorkerScanDraft(
-    archivedResolution,
-    partialWorkerInput(demotedCandidate),
-  );
-  await archiveFirstWorkerAttempt(archivedResolution.root);
-  await recordCodexSecurityWorkerScanDraft(archivedResolution, {
-    ...withoutScanContext(workerInput),
-    findings: [],
-  });
-  const archivedResolutionResult = await readJson(
-    archivedResolution.root,
-    "result.json",
-  );
-  assert.deepEqual(
-    archivedResolutionResult.findings,
-    [finding],
-    "deferred reviewState does not reject a validated finding from an archived attempt",
-  );
-  assert.deepEqual(archivedResolutionResult.reviewState.deferred, []);
-
-  const repeatedCheckpoint = await createRetryWorker(
-    "repeated-checkpoint-worker",
-  );
-  const [findingCheckpointName] = await readdir(
-    path.join(repeatedCheckpoint.root, "checkpoints"),
-  );
-  const repeatedFindingDraft = await readJson(
-    repeatedCheckpoint.root,
-    "checkpoints",
-    findingCheckpointName,
-  );
-  await recordCodexSecurityWorkerScanDraft(
-    repeatedCheckpoint,
-    partialWorkerInput(demotedCandidate),
-  );
-  const demotionCheckpointName = (
-    await readdir(path.join(repeatedCheckpoint.root, "checkpoints"))
-  ).find((name) => name !== findingCheckpointName);
-  assert.ok(demotionCheckpointName);
-  const oldCheckpointTime = new Date("2026-01-01T00:00:00.000Z");
-  const newerDemotionTime = new Date("2026-01-01T00:00:10.000Z");
-  await utimes(
-    path.join(repeatedCheckpoint.root, "checkpoints", findingCheckpointName),
-    oldCheckpointTime,
-    oldCheckpointTime,
-  );
-  for (const path_ of [
-    path.join(repeatedCheckpoint.root, "checkpoints", demotionCheckpointName),
-    path.join(repeatedCheckpoint.root, "result.json"),
-  ]) {
-    await utimes(path_, newerDemotionTime, newerDemotionTime);
-  }
-  await saveScanDraftCheckpoint(repeatedCheckpoint, repeatedFindingDraft);
-  await archiveFirstWorkerAttempt(repeatedCheckpoint.root);
-  await recordCodexSecurityWorkerScanDraft(repeatedCheckpoint, {
-    ...withoutScanContext(workerInput),
-    findings: [],
-  });
-  const repeatedCheckpointResult = await readJson(
-    repeatedCheckpoint.root,
-    "result.json",
-  );
-  assert.deepEqual(
-    repeatedCheckpointResult.findings.map(
-      (item: FixtureFinding) => item.provenance.candidateId,
-    ),
-    [finding.provenance.candidateId],
-    "a byte-identical repeated checkpoint must supersede an intervening demotion",
-  );
-
-  const multiAttempt = await createRetryWorker(
-    "multi-attempt-resolution-worker",
-  );
-  const multiAttemptArchive = path.join(
-    path.dirname(multiAttempt.root),
-    "attempts",
-  );
-  await archiveFirstWorkerAttempt(multiAttempt.root);
-  await recordCodexSecurityWorkerScanDraft(multiAttempt, {
-    ...withoutScanContext(workerInput),
-    complete: false,
-    findings: [],
-    reviewState: {
-      ...reviewState,
-      surfaces: [],
-      deferred: [demotedCandidate],
-    },
-  });
-  await rename(multiAttempt.root, path.join(multiAttemptArchive, "attempt-02"));
-  await mkdir(multiAttempt.root);
-  await recordCodexSecurityWorkerScanDraft(multiAttempt, {
-    ...withoutScanContext(workerInput),
-    findings: [],
-  });
-  const multiAttemptResult = await readJson(multiAttempt.root, "result.json");
-  assert.deepEqual(
-    multiAttemptResult.findings,
-    [finding],
-    "a newer archived deferred row cannot reject an older validated finding",
-  );
-  assert.deepEqual(
-    multiAttemptResult.reviewState.deferred,
-    [],
-    "the retained finding resolves the stale archived deferred row",
-  );
-
-  const malformedArchived = await createRetryWorker(
-    "malformed-archived-result-worker",
-  );
-  await writeFile(
-    path.join(malformedArchived.root, "result.json"),
-    "{malformed",
-  );
-  await archiveFirstWorkerAttempt(malformedArchived.root);
-  await recordCodexSecurityWorkerScanDraft(malformedArchived, {
-    ...withoutScanContext(workerInput),
-    findings: [],
-  });
-  assert.deepEqual(
-    (await readJson(malformedArchived.root, "result.json")).findings,
-    [finding],
-    "valid checkpoints must recover evidence when an archived result is malformed",
-  );
-
-  const crossScanRetry = await createRetryWorker("cross-scan-retry-worker");
-  const crossScanAttempts = path.join(
-    path.dirname(crossScanRetry.root),
-    "attempts",
-  );
-  const crossScanAttempt = path.join(crossScanAttempts, "attempt-01");
-  await mkdir(crossScanAttempts);
-  await rename(crossScanRetry.root, crossScanAttempt);
-  const crossScanResultPath = path.join(crossScanAttempt, "result.json");
-  const crossScanResult = await readJson(crossScanResultPath);
-  crossScanResult.scanId = "11111111-1111-4111-8111-111111111111";
-  await writeFile(crossScanResultPath, JSON.stringify(crossScanResult));
-  await mkdir(crossScanRetry.root);
   await assert.rejects(
-    recordCodexSecurityWorkerScanDraft(crossScanRetry, {
-      ...withoutScanContext(workerInput),
-      findings: [],
-    }),
-    /scanId does not match the authoritative workbench scan/u,
-    "a retry must reject archived findings from another scan",
+    recordCodexSecurityScanDraftViaWorkbench(
+      f.context,
+      input,
+      write,
+      controller.signal,
+    ),
+    (e) => e === controller.signal.reason,
   );
+  assert.equal(write.mock.callCount(), 1);
+  assert.deepEqual(await snapshotFiles(f.root), []);
+});
 
-  const unreadableRetryRoot = path.join(root, "unreadable-retry-worker");
-  const unreadableRetryOutput = path.join(unreadableRetryRoot, "output");
-  const unreadableAttempt = path.join(
-    unreadableRetryRoot,
-    "attempts",
-    "attempt-01",
+test("the parent rejects an unbound owner, scan or target before replacing its saved draft", async (t) => {
+  const f = await fixture(t, "standard");
+  await f.write(input);
+  const before = await snapshotFiles(f.root);
+  const rejected = { ...input, findings: [independent] };
+  await assert.rejects(
+    f.write({ ...rejected, scanId: elsewhere }),
+    /scanId does not match/,
   );
-  const unreadableCheckpointRoot = path.join(unreadableAttempt, "checkpoints");
-  await mkdir(unreadableCheckpointRoot, { recursive: true });
-  await mkdir(unreadableRetryOutput);
-  const originalLstat = fsPromises.lstat;
-  fsPromises.lstat = (async (
-    candidate: Parameters<typeof originalLstat>[0],
-    ...arguments_: [options?: import("node:fs").StatOptions]
-  ) => {
-    if (
-      path.resolve(String(candidate)) === path.resolve(unreadableCheckpointRoot)
-    ) {
-      throw Object.assign(new Error("permission denied by test filesystem"), {
-        code: "EACCES",
-      });
-    }
-    return originalLstat(candidate, ...arguments_);
-  }) as typeof fsPromises.lstat;
-  try {
-    await assert.rejects(
-      recordCodexSecurityWorkerScanDraft(
-        { ...workerContext, root: unreadableRetryOutput },
-        workerInput,
-      ),
-      /EACCES|permission denied/u,
-      "an unreadable archived attempt must not be treated as an empty archive",
-    );
-  } finally {
-    fsPromises.lstat = originalLstat;
-  }
+  await assert.rejects(
+    f.write({ ...rejected, handoffClaimToken: elsewhere }),
+    /handoffClaimToken/,
+  );
+  await assert.rejects(
+    recordCodexSecurityWorkerScanDraft(f.context, workerInput),
+    /bound worker context/,
+  );
+  f.context.layout = "worker";
+  await assert.rejects(f.write(rejected), /authoritative parent scan context/);
+  f.context.layout = "scan";
+  f.context.status = "complete";
+  await assert.rejects(f.write(rejected), /running workbench scan/);
+  f.context.status = "running";
+  Object.assign(f.context.targetContract!.target as object, {
+    allowedKinds: [],
+  });
+  await assert.rejects(f.write(rejected), /no allowed target kind/);
+  assert.deepEqual(await snapshotFiles(f.root), before);
+});
 
-  const partialDeferredContext = await createWorkerContext(
-    "partial-deferred-worker",
-  );
-  const partialDeferredRoot = partialDeferredContext.root;
-  const partialDeferredFinding = {
-    summary: "Partial evidence captured before validation.",
-  };
-  const partialDeferredDraft = {
-    ...workerInput,
-    complete: false,
-    findings: [],
-    reviewState: {
-      ...reviewState,
-      completeness: "partial",
-      surfaces: [],
-      deferred: [
-        {
-          id: "first-gap",
-          candidateId: finding.provenance.candidateId,
-          reason: "Validation is pending.",
-          finding: partialDeferredFinding,
+test("malformed semantic inputs and host-owned fields fail at the schema and preserve prior files", async (t) => {
+  const f = await fixture(t, "standard");
+  await f.write(input);
+  const before = await snapshotFiles(f.root);
+  const invalid = [
+    { ...input, reviewState: undefined },
+    { ...input, findings: undefined },
+    { ...input, scanId: "invalid" },
+    { ...input, scope: { includePaths: ["outside"] } },
+    { ...input, scope: { excludePaths: ["vendor"] } },
+    ...[
+      { ruleId: "CWE-1321" },
+      { taxonomy: { category: "prototype-pollution", cweIds: ["CWE-1321"] } },
+      { provenance: { candidateId } },
+      { severity: { level: "moderate" } },
+      { confidence: "high" },
+      { locations: [{ path: "../outside.py", startLine: 1 }] },
+      { codeEvidence: [{ ...evidence, code: "" }] },
+      { code_evidence: [{ id: "legacy", code: "source()" }] },
+      { root_cause: "Legacy" },
+      { rootCause: { summary: "Cause", code: "source()" } },
+      { rootCause: { summary: "Cause", language: "python" } },
+      { rootCause: { summary: "Cause", evidence_refs: [] } },
+      { validation: { evidence_refs: [] } },
+      { attackPath: { dataFlow: "Legacy" } },
+      { attackPath: { data_flow: "Legacy" } },
+      { attackPath: { evidence_refs: [] } },
+      { attackPath: { dataflow: { evidence_refs: [] } } },
+      { attackPath: { reachability: { evidence_refs: [] } } },
+      { findingId: "csf_0123456789abcdef01234567" },
+      { occurrenceId: "cso_0123456789abcdef01234567" },
+      {
+        fingerprints: {
+          algorithm: "codex-security/v1",
+          primary: "codex-security/v1:sha256:" + "a".repeat(64),
         },
-        {
-          id: "second-gap",
-          candidateId: finding.provenance.candidateId,
-          reason: "The second boundary also needs validation.",
-        },
-      ],
-    },
-  };
-  await recordCodexSecurityWorkerScanDraft(
-    partialDeferredContext,
-    partialDeferredDraft,
-  );
-  await recordCodexSecurityWorkerScanDraft(partialDeferredContext, workerInput);
-  const resolvedPartialDeferred = await readJson(
-    partialDeferredRoot,
-    "result.json",
-  );
-  assert.deepEqual(
-    resolvedPartialDeferred.findings[0].provenance.previousFindings,
-    [partialDeferredFinding],
-  );
-  assert.deepEqual(resolvedPartialDeferred.reviewState.deferred, []);
-
-  for (const disposition of ["rejected", "not_applicable"]) {
-    const dispositionRoot = path.join(root, `${disposition}-deferred-worker`);
-    await mkdir(dispositionRoot);
-    const dispositionContext = { ...workerContext, root: dispositionRoot };
-    await recordCodexSecurityWorkerScanDraft(
-      dispositionContext,
-      partialDeferredDraft,
-    );
-    await recordCodexSecurityWorkerScanDraft(dispositionContext, {
-      ...workerInput,
-      findings: [],
-      reviewState: {
-        ...reviewState,
-        surfaces: [{ ...rejection, disposition }],
       },
-    });
-    const resolved = JSON.parse(
-      await readFile(path.join(dispositionRoot, "result.json"), "utf8"),
-    );
-    assert.deepEqual(resolved.reviewState.deferred, []);
-    assert.equal(resolved.reviewState.completeness, undefined);
-    assert.equal(resolved.reviewState.surfaces[0].disposition, disposition);
+    ].map(findingInput),
+    ...[
+      { mode: "repository" },
+      { inventoryStrategy: "directory" },
+      { includePaths: ["src"] },
+      { excludePaths: ["vendor"] },
+      { receiptRefs: ["artifacts/review.jsonl"] },
+      { surfaces: [{ surface: "API", outcome: "reported" }] },
+      { surfaces: [{ label: "API", disposition: "unreviewed" }] },
+      {
+        surfaces: [
+          reviewSurface("api", "API", "reported", [
+            "artifacts/../../outside.jsonl",
+          ]),
+        ],
+      },
+      { deferred: [{ id: "explicit" }] },
+      { deferred: [{ reason: "  \t\n  " }] },
+      { openQuestions: ["  \t  "] },
+      { openQuestions: [{ followUpPrompt: "Check caller" }] },
+      { openQuestions: [{ question: "  \n  " }] },
+    ].map(coverageInput),
+    ...[
+      "   ",
+      "..",
+      "candidate/nested",
+      "candidate\\nested",
+      "control\u0001character",
+      "a".repeat(513),
+    ].map((candidateId) =>
+      coverageInput({
+        deferred: [{ id: "explicit", candidateId, reason: "Check source" }],
+      }),
+    ),
+  ];
+  for (const draft of invalid) {
+    const message = JSON.stringify(draft);
+    assert.equal(scanDraftInputSchema.safeParse(draft).success, false, message);
+    await assert.rejects(f.write(draft), Error, message);
   }
+  assert.deepEqual(await snapshotFiles(f.root), before);
+});
 
-  const recorded = await recordCodexSecurityScanDraft(context, input);
-  assert.deepEqual(recorded, {
+test("semantic validation rejects inconsistent scores, reversed ranges and dangling evidence", async (t) => {
+  const f = await fixture(t, "standard");
+  const missing = { evidenceRefs: ["missing"] };
+  for (const [change, error] of [
+    [{ severity: { level: "high", score: 8.1 } }, /severity\.scoringSystem/],
+    [
+      { locations: [{ path: "src/extract.py", startLine: 8, endLine: 2 }] },
+      /endLine.*precede startLine/,
+    ],
+    [
+      { codeEvidence: [{ ...evidence, endLine: 40 }] },
+      /codeEvidence\[0\]\.endLine.*precede startLine/,
+    ],
+    [
+      { codeEvidence: [evidence, evidence] },
+      /codeEvidence\[1\]\.id duplicates/,
+    ],
+    [{ validation: missing }, /evidenceRefs must refer/],
+    [
+      { rootCause: { summary: "Cause", ...missing } },
+      /rootCause\.evidenceRefs must refer/,
+    ],
+    [
+      { attackPath: { dataflow: missing } },
+      /attackPath\.dataflow\.evidenceRefs must refer/,
+    ],
+  ] as const)
+    await assert.rejects(f.write(findingInput(change)), error);
+  assert.deepEqual(await snapshotFiles(f.root), []);
+});
+
+test("parent publication builds the bound target and retains semantic finding, evidence and review fields", async (t) => {
+  const f = await fixture(t, "standard");
+  const refs = { evidenceRefs: [evidence.id] };
+  const semantic = {
+    ...finding,
+    taxonomy: { category: "path-traversal", cwe: [] },
+    remediationTests: ["Reject traversal"],
+    preventiveControls: ["Use containment helper"],
+    codeEvidence: [evidence],
+    rootCause: { summary: "Unconstrained sink", ...refs },
+    validation: refs,
+    attackPath: refs,
+  };
+  const surface = {
+    ...reviewState.surfaces[0],
+    receiptRefs: ["artifacts/02_discovery/candidate_ledger.jsonl"],
+  };
+  const question = {
+    question: "Does authorization protect uploads?",
+    followUpPrompt: "Trace authorization",
+    source: "review",
+  };
+  const state = {
+    ...reviewState,
+    completeness: "complete",
+    surfaces: [surface],
+    openQuestions: ["  Another sink?  ", question],
+    deferred: [
+      { id: "pending", reason: "Check runtime", paths: ["src/extract.py"] },
+    ],
+    explicitExclusions: [{ pattern: "vendor", reason: "Dependency" }],
+  };
+  const result = await f.write({
+    ...input,
+    findings: [semantic],
+    reviewState: state,
+  });
+  const published = await f.read();
+  assert.deepEqual(result, {
     scanId,
     findingCount: 1,
     surfaceCount: 1,
-    reviewState: await readJson(root, "coverage.json"),
+    reviewState: published,
     operation: "replace",
     status: "draft_written",
   });
-
-  const manifest = await readJson(root, "scan-manifest.json");
-  const findings = await readJson(root, "findings.json");
-  const writtenCoverage = await readJson(root, "coverage.json");
-
+  const manifest = await readJson(f.root, "scan-manifest.json");
   assert.deepEqual(manifest.scan.target, {
     kind: "git_worktree",
     targetId: "target_example",
@@ -1916,190 +769,116 @@ try {
   assert.equal("producer" in manifest.scan, false);
   assert.equal("hardening" in manifest.scan, false);
 
-  assert.equal(findings.findings.length, 1);
-  assert.deepEqual(findings.findings[0].taxonomy, finding.taxonomy);
-  assert.deepEqual(findings.findings[0].provenance, finding.provenance);
-  assert.deepEqual(findings.findings[0].severity, finding.severity);
-  assert.deepEqual(findings.findings[0].confidence, finding.confidence);
-  assert.deepEqual(findings.findings[0].extensions, finding.extensions);
-  assert.deepEqual(findings.findings[0].identity, {
-    anchor: "candidate-b5b7a3d14a148f6a",
-  });
-  assert.equal("findingId" in findings.findings[0], false);
-  assert.equal("occurrenceId" in findings.findings[0], false);
-  assert.equal("fingerprints" in findings.findings[0], false);
-
-  assert.equal(writtenCoverage.mode, "repository");
-  assert.equal(writtenCoverage.inventoryStrategy, "repository");
-  assert.deepEqual(writtenCoverage.includePaths, ["."]);
-  assert.deepEqual(writtenCoverage.excludePaths, []);
-  assert.deepEqual(writtenCoverage.surfaces, [
-    {
-      label: "Archive extraction",
-      disposition: "reported",
-      notes: "Reviewed.",
-      id: "surface_archive-extraction",
-      receiptRefs: [],
-    },
+  assert.deepEqual((await readJson(f.findingsPath)).findings, [
+    { ...semantic, identity: { anchor: candidateId } },
   ]);
-  assert.deepEqual(writtenCoverage.extensions, reviewState.extensions);
-
-  await recordCodexSecurityScanDraft(context, semanticInput);
-  const normalizedSemanticCoverage = await readJson(root, "coverage.json");
-
-  assert.deepEqual(normalizedSemanticCoverage.deferred, [
-    {
-      ...semanticCoverage.deferred[0],
-      id: "candidate-deferred-archive",
-    },
-    {
-      ...semanticCoverage.deferred[1],
-      id: "candidate-reserved-archive-2",
-    },
-    semanticCoverage.deferred[2],
-    {
-      ...semanticCoverage.deferred[3],
-      id: "candidate-deferred-archive-2",
-    },
-    {
-      ...semanticCoverage.deferred[4],
-      id: "candidate-reserved-archive-3",
-    },
+  assert.equal(published.mode, "repository");
+  assert.equal(published.inventoryStrategy, "repository");
+  assert.deepEqual(published.includePaths, ["."]);
+  assert.deepEqual(published.excludePaths, []);
+  assert.deepEqual(published.surfaces, [surface]);
+  assert.deepEqual(published.extensions, reviewState.extensions);
+  assert.deepEqual(published.openQuestions, [
+    { question: "Another sink?" },
+    question,
   ]);
-  assert.deepEqual(normalizedSemanticCoverage.openQuestions, [
-    { question: "Can archive entries reach another extraction sink?" },
-    semanticCoverage.openQuestions[1],
-  ]);
-  const preservedSemanticFinding = (await readJson(root, "findings.json"))
-    .findings[0];
-  assert.equal(
-    preservedSemanticFinding.remediation,
-    semanticFinding.remediation,
-  );
-  assert.deepEqual(
-    preservedSemanticFinding.remediationTests,
-    semanticFinding.remediationTests,
-  );
-  assert.deepEqual(
-    preservedSemanticFinding.preventiveControls,
-    semanticFinding.preventiveControls,
-  );
-  assert.deepEqual(
-    preservedSemanticFinding.provenance,
-    semanticFinding.provenance,
-  );
-  assert.deepEqual(
-    preservedSemanticFinding.extensions,
-    semanticFinding.extensions,
-  );
-  assert.equal("id" in semanticCoverage.deferred[0], false);
-  assert.equal(typeof semanticCoverage.openQuestions[0], "string");
+  assert.equal(typeof state.openQuestions[0], "string");
+  assert.deepEqual(published.deferred, state.deferred);
+  assert.equal(published.completeness, undefined);
+  assert.equal(published.explicitExclusions[0].pattern, "vendor");
+});
 
-  const originalReasonOnlyDeferred = structuredClone(reasonOnlyDeferred);
-  await recordFreshScanDraft(context, reasonOnlyInput);
-  const normalizedReasonOnlyCoverage = await readJson(root, "coverage.json");
-  const generatedIds = normalizedReasonOnlyCoverage.deferred.map(
-    ({ id }: { id: string }) => id,
-  );
-  assert.ok(generatedIds.every((id: string) => typeof id === "string"));
-  assert.equal(new Set(generatedIds).size, reasonOnlyDeferred.length);
-  assert.deepEqual(
-    normalizedReasonOnlyCoverage.deferred.map(
-      ({ id, ...row }: { id: string; [key: string]: unknown }) => row,
-    ),
-    reasonOnlyDeferred,
-    "assigning IDs preserves every distinct ID-less observation",
-  );
-  for (const name of await readdir(path.join(root, "checkpoints"))) {
-    const checkpoint = await readJson(path.join(root, "checkpoints"), name);
-    assert.deepEqual(
-      checkpoint.reviewState.deferred.map(({ id }: { id: string }) => id),
-      generatedIds,
-      "the first saved checkpoint already contains the published IDs",
-    );
-  }
-  assert.deepEqual(
-    reasonOnlyDeferred,
-    originalReasonOnlyDeferred,
-    "generating deferred identities does not mutate the caller's semantic input",
-  );
-  await recordCodexSecurityScanDraft(context, reasonOnlyInput);
-  assert.deepEqual(
-    (await readJson(root, "coverage.json")).deferred,
-    normalizedReasonOnlyCoverage.deferred,
-    "repeating the same semantic draft produces the same canonical deferred identities",
-  );
-
-  const collidingWithExplicit = {
-    reason:
-      "A later explicit deferred record already owns this semantic identity.",
+test("candidate-derived task IDs skip later explicit IDs and preserve every repeated candidate", async (t) => {
+  const f = await fixture(t, "standard");
+  const task = {
+    candidateId: "reserved",
+    reason: "First",
+    evidence: "Keep evidence",
   };
-  const collidingWithCandidate = {
-    reason:
-      "A later candidate-backed deferred record already owns this semantic identity.",
+  const explicit = {
+    id: "reserved",
+    candidateId: "other",
+    reason: "Explicit",
+    surfaceIds: ["api"],
   };
-  await recordFreshScanDraft(
-    context,
-    coverageInput({
-      deferred: [collidingWithExplicit, collidingWithCandidate],
-    }),
-  );
-  const [reservedExplicitId, reservedCandidateId] = (
-    await readJson(root, "coverage.json")
-  ).deferred.map(({ id }: { id: string }) => id);
-  const reservedDeferred = [
-    collidingWithExplicit,
-    collidingWithCandidate,
-    {
-      id: reservedExplicitId,
-      reason: "Keep the later explicitly owned deferred identity unchanged.",
-    },
-    {
-      candidateId: reservedCandidateId,
-      reason: "Keep the later candidate-backed deferred identity unchanged.",
-    },
+  const second = { candidateId: "reserved", reason: "Second" };
+  const original = { candidateId: "unreserved", reason: "First submission" };
+  await f.writeReviewState({ deferred: [task, explicit, second, original] });
+  assert.deepEqual((await f.read()).deferred, [
+    { ...task, id: "reserved-2" },
+    explicit,
+    { ...second, id: "reserved-3" },
+    { ...original, id: "unreserved" },
+  ]);
+  assert.equal("id" in task, false);
+});
+
+test("anonymous tasks remain distinct across reordered drafts and their first checkpoints", async (t) => {
+  const f = await fixture(t, "standard");
+  const base = {
+    reason: "Check caller",
+    paths: ["src/extract.py"],
+    surfaceIds: ["api"],
+  };
+  const tasks = [
+    { reason: base.reason },
+    { reason: base.reason, paths: [], surfaceIds: [] },
+    base,
+    { ...base, reason: "Check caller again" },
+    { ...base, paths: ["src/other.py"] },
+    { ...base, surfaceIds: ["upload"] },
+    { ...base, evidence: "Separate caller" },
   ];
-  await recordFreshScanDraft(
-    context,
-    coverageInput({ deferred: reservedDeferred }),
-  );
+  const original = structuredClone(tasks);
+  await f.writeReviewState({ deferred: tasks });
+  const { deferred } = await f.read();
+  const ids = deferred.map(({ id }: { id: string }) => id);
+  assert.ok(ids.every((id: unknown) => typeof id === "string"));
+  assert.equal(new Set(ids).size, tasks.length);
   assert.deepEqual(
-    (await readJson(root, "coverage.json")).deferred,
-    [
-      { ...collidingWithExplicit, id: `${reservedExplicitId}-2` },
-      { ...collidingWithCandidate, id: `${reservedCandidateId}-2` },
-      reservedDeferred[2],
-      { ...reservedDeferred[3], id: reservedCandidateId },
-    ],
-    "generated deferred identities never take later explicit or candidate identities",
+    deferred.map(({ id, ...row }: { id: string }) => row),
+    original,
   );
-  assert.equal("id" in collidingWithExplicit, false);
-  assert.equal("id" in collidingWithCandidate, false);
-  assert.equal("id" in reservedDeferred[3], false);
+  assert.deepEqual(tasks, original);
+  const checkpoints = await snapshotFiles(path.join(f.root, "checkpoints"));
+  assert.ok(checkpoints.length);
+  for (const [, bytes] of checkpoints)
+    assert.deepEqual(
+      JSON.parse(bytes.toString()).reviewState.deferred,
+      deferred,
+    );
+  await f.writeReviewState({ deferred: [...tasks].reverse() });
+  assert.deepEqual((await f.read()).deferred, deferred.reverse());
+});
 
-  const existingReceiptRefs = ["artifacts/02_discovery/candidate_ledger.jsonl"];
-  await recordFreshScanDraft(
-    context,
-    coverageInput({
-      surfaces: [
-        {
-          label: "Archive extraction",
-          disposition: "reported",
-          receiptRefs: existingReceiptRefs,
-        },
-      ],
-    }),
-  );
-  assert.deepEqual(
-    (await readJson(root, "coverage.json")).surfaces[0].receiptRefs,
-    existingReceiptRefs,
-  );
+test("generated tasks reserve later explicit and candidate owners even when the IDs are genuine collisions", async (t) => {
+  const first = { reason: "Check first caller" },
+    second = { reason: "Check second caller" };
+  const previous = await fixture(t, "standard");
+  await previous.writeReviewState({ deferred: [first, second] });
+  const [{ id: reserved }, { id: candidate }] = (await previous.read())
+    .deferred;
+  const explicit = { id: reserved, reason: "Authored task" };
+  const owned = { candidateId: candidate, reason: "Candidate task" };
+  const f = await fixture(t, "standard");
+  await f.writeReviewState({ deferred: [first, second, explicit, owned] });
+  assert.deepEqual((await f.read()).deferred, [
+    { ...first, id: reserved + "-2" },
+    { ...second, id: candidate + "-2" },
+    explicit,
+    { ...owned, id: candidate },
+  ]);
+  for (const row of [first, second, owned]) assert.ok(!("id" in row));
+});
 
+test("the manifest references an existing regular, readable hardening portfolio", async (t) => {
+  const f = await fixture(t, "standard");
+  const { root } = f;
   const hardeningDirectory = path.join(root, "hardening");
   const hardeningPortfolio = path.join(hardeningDirectory, "hardening.md");
   await mkdir(hardeningDirectory);
   await writeFile(hardeningPortfolio, "# Optional existing hardening\n");
-  await recordFreshScanDraft(context, input);
+  await f.write(input);
   assert.deepEqual(
     (await readJson(root, "scan-manifest.json")).scan.hardening,
     {
@@ -2114,23 +893,20 @@ try {
       [hardeningPortfolio, 0o000, /requested artifact cannot be read.*EACCES/],
     ] as const) {
       try {
-        await fsPromises.chmod(file, mode);
-        await rejectsDraft(input, message);
+        await fs.chmod(file, mode);
+        await assert.rejects(f.write(input), message);
         assert.deepEqual(
           await snapshotScanDraft(root),
           beforePermissionFailure,
         );
       } finally {
-        await fsPromises.chmod(
-          file,
-          file === hardeningDirectory ? 0o700 : 0o600,
-        );
+        await fs.chmod(file, file === hardeningDirectory ? 0o700 : 0o600);
       }
     }
   }
 
   await rm(hardeningPortfolio);
-  await recordFreshScanDraft(context, input);
+  await f.write(input);
   assert.equal(
     "hardening" in (await readJson(root, "scan-manifest.json")).scan,
     false,
@@ -2146,846 +922,321 @@ try {
     path.join(root, "scan-manifest.json"),
     "utf8",
   );
-  await rejectsDraft(input, /hardening portfolio.*safe regular file/);
+  await assert.rejects(
+    f.write(input),
+    /hardening portfolio.*safe regular file/,
+  );
   assert.equal(
     await readFile(path.join(root, "scan-manifest.json"), "utf8"),
     beforeUnsafeHardening,
   );
-  await rm(hardeningPortfolio);
-  await rm(externalHardeningPortfolio);
+});
 
-  const explicitIdentity = { anchor: "preserve-the-existing-finding-identity" };
-  await recordFreshScanDraft(
-    context,
-    findingInput({ identity: explicitIdentity }),
-  );
-  assert.deepEqual(
-    (await readJson(root, "findings.json")).findings[0].identity,
-    explicitIdentity,
-  );
-
-  const identityContext = await createWorkerContext(
-    "preserved-finding-identity-worker",
-  );
-  const identityRoot = identityContext.root;
-  await recordCodexSecurityWorkerScanDraft(identityContext, {
-    ...workerInput,
-    findings: [{ ...finding, identity: explicitIdentity }],
-  });
-  await recordCodexSecurityWorkerScanDraft(identityContext, workerInput);
-  assert.deepEqual(
-    (await readJson(identityRoot, "result.json")).findings[0].identity,
-    explicitIdentity,
-    "a later refinement inherits the stable identity of the matched saved finding",
-  );
-
-  const withExtensions = (extensions: Record<string, string>) => ({
-    ...finding,
-    extensions: { ...finding.extensions, ...extensions },
-  });
-  await recordFreshScanDraft(context, {
-    ...input,
-    findings: [
-      withExtensions({ candidateId: "candidate-a" }),
-      withExtensions({ candidateId: "candidate-b" }),
-    ],
-  });
-  assert.deepEqual(
-    (await readJson(root, "findings.json")).findings.map(
-      (item: FixtureFinding) => item.identity!.anchor,
-    ),
-    ["candidate-a", "candidate-b"],
-  );
-
-  await recordFreshScanDraft(
-    context,
-    findingInput({
-      extensions: {
-        ...finding.extensions,
-        candidateId: "candidate-singleton",
-        reportId: "DSS-144-A",
-      },
-    }),
-  );
-  assert.deepEqual(
-    (await readJson(root, "findings.json")).findings[0].identity,
-    { anchor: "candidate-singleton", instance: "dss-144-a" },
-    "stable report-backed instances do not depend on sibling count",
-  );
-
-  await recordFreshScanDraft(context, {
-    ...input,
-    findings: [
-      {
-        ...finding,
-        identity: {
-          anchor: "candidate-cross-rule",
-          instance: "shared-report",
-        },
-        ruleId: "path-traversal.archive-upload",
-      },
-      withExtensions({
-        candidateId: "candidate-cross-rule",
-        reportId: "shared-report",
-      }),
-      withExtensions({
-        candidateId: "candidate-cross-rule",
-        reportId: "second-report",
-      }),
-    ],
-  });
-  assert.deepEqual(
-    (await readJson(root, "findings.json")).findings.map(
-      (item: FixtureFinding) => item.identity,
-    ),
-    [
-      { anchor: "candidate-cross-rule", instance: "shared-report" },
-      { anchor: "candidate-cross-rule", instance: "shared-report" },
-      { anchor: "candidate-cross-rule", instance: "second-report" },
-    ],
-    "sibling identities are scoped by rule ID and anchor",
-  );
-
-  await recordFreshScanDraft(context, {
-    ...input,
-    findings: [
-      withExtensions({
-        candidateId: "candidate-shared",
-        reportId: "DSS-145-A",
-      }),
-      withExtensions({
-        candidateId: "candidate-shared",
-        ledgerRowId: "ledger-row-b",
-      }),
-    ],
-  });
-  assert.deepEqual(
-    (await readJson(root, "findings.json")).findings.map(
-      (item: FixtureFinding) => item.identity,
-    ),
-    [
-      { anchor: "candidate-shared", instance: "dss-145-a" },
-      { anchor: "candidate-shared", instance: "ledger-row-b" },
-    ],
-  );
-
-  await recordFreshScanDraft(context, {
-    ...input,
-    findings: [
-      {
-        ...finding,
-        identity: { anchor: "candidate-authored-collision" },
-      },
-      withExtensions({
-        candidateId: "candidate-authored-collision",
-        reportId: "DSS-146-A",
-      }),
-    ],
-  });
-  assert.deepEqual(
-    (await readJson(root, "findings.json")).findings.map(
-      (item: FixtureFinding) => item.identity,
-    ),
-    [
-      { anchor: "candidate-authored-collision" },
-      { anchor: "candidate-authored-collision", instance: "dss-146-a" },
-    ],
-  );
-
-  await recordFreshScanDraft(context, {
-    ...input,
-    findings: [
-      {
-        ...finding,
-        identity: {
-          anchor: "candidate-authored-instance",
-          instance: "dss-147-a",
-        },
-      },
-      withExtensions({
-        candidateId: "candidate-authored-instance",
-        reportId: "DSS-147-A",
-      }),
-      withExtensions({
-        candidateId: "candidate-authored-instance",
-        ledgerRowId: "ledger-row-c",
-      }),
-    ],
-  });
-  assert.deepEqual(
-    (await readJson(root, "findings.json")).findings.map(
-      (item: FixtureFinding) => item.identity,
-    ),
-    [
-      { anchor: "candidate-authored-instance", instance: "dss-147-a" },
-      { anchor: "candidate-authored-instance", instance: "dss-147-a-2" },
-      {
-        anchor: "candidate-authored-instance",
-        instance: "ledger-row-c",
-      },
-    ],
-    "generated instances avoid an existing authored identity",
-  );
-
-  const collisionFindings = [
-    "src/upload.py",
-    "src/import.py",
-    "src/restore.py",
-  ].map((location) => ({
-    ...finding,
-    locations: [{ path: location, startLine: 41, endLine: 44 }],
-    provenance: { source: "local_plugin" },
-    extensions: {},
-  }));
-  const authoredCollisionIdentity = { anchor: "shared-archive-review" };
-  const reservedCollisionIdentity = {
-    ...authoredCollisionIdentity,
-    instance: "parser",
-  };
-  const collisionCases = [
-    {
-      label: "authored",
-      findings: collisionFindings.map((item: FixtureFinding) => ({
-        ...item,
-        identity: authoredCollisionIdentity,
-      })),
-      originalIdentity: authoredCollisionIdentity,
-    },
-    {
-      label: "generated",
-      findings: collisionFindings,
-      originalIdentity: {
-        anchor: "unsafe-archive-extraction",
-        instance: "unsafe-archive-extraction",
-      },
-    },
-    {
-      label: "authored with reserved suffixes",
-      findings: [
-        ...collisionFindings.map((item: FixtureFinding) => ({
-          ...item,
-          identity: reservedCollisionIdentity,
-        })),
-        ...collisionFindings.slice(0, 2).map((item: FixtureFinding, index) => ({
-          ...item,
-          identity: {
-            ...reservedCollisionIdentity,
-            instance: `parser-${index + 2}`,
-          },
-        })),
-      ],
-      originalIdentity: reservedCollisionIdentity,
-      expectedIdentities: [
-        reservedCollisionIdentity,
-        { ...reservedCollisionIdentity, instance: "parser-4" },
-        { ...reservedCollisionIdentity, instance: "parser-5" },
-        { ...reservedCollisionIdentity, instance: "parser-2" },
-        { ...reservedCollisionIdentity, instance: "parser-3" },
-      ],
-    },
-  ];
-  for (const collisionCase of collisionCases) {
-    const collisionInput = { ...input, findings: collisionCase.findings };
-    await recordFreshScanDraft(context, collisionInput);
-    const standardFindings = (await readJson(root, "findings.json")).findings;
-    assert.deepEqual(
-      standardFindings.map((item: FixtureFinding) => item.identity),
-      collisionCase.findings.map(
-        (item: FixtureFinding, index) =>
-          item.identity ?? {
-            ...collisionCase.originalIdentity,
-            ...(index === 0
-              ? {}
-              : {
-                  instance: `${(collisionCase.originalIdentity as { instance?: string }).instance}-${index + 1}`,
-                }),
-          },
-      ),
-      `${collisionCase.label} identities preserve authored values and split generated collisions`,
-    );
-    assert.deepEqual(
-      standardFindings.map((item: FixtureFinding) => item.provenance),
-      collisionCase.findings.map((item: FixtureFinding) => item.provenance),
-    );
-
-    const deepIdentityContext = { ...context, mode: "deep" };
-    await recordFreshScanDraft(deepIdentityContext, collisionInput);
-    const deepFindings = (await readJson(root, "findings.json")).findings;
-    const deepIdentities = deepFindings.map(
-      (item: FixtureFinding) => item.identity,
-    );
-    assert.equal(
-      deepFindings.length,
-      collisionCase.findings.length,
-      `${collisionCase.label} identity collisions must retain every Deep finding`,
-    );
-    assert.deepEqual(
-      deepIdentities,
-      collisionCase.expectedIdentities ??
-        collisionCase.findings.map((_, index) =>
-          index === 0
-            ? collisionCase.originalIdentity
-            : {
-                ...collisionCase.originalIdentity,
-                instance: `${(collisionCase.originalIdentity as { instance?: string }).instance ?? "saved"}-${index + 1}`,
-              },
-        ),
-      `${collisionCase.label} collisions receive successive numeric suffixes without replacing authored identities`,
-    );
-    assert.deepEqual(
-      deepFindings.map((item: FixtureFinding) => item.provenance),
-      collisionCase.findings.map((item: FixtureFinding, index) =>
-        item.identity !== undefined && (index === 1 || index === 2)
-          ? {
-              ...item.provenance,
-              preservedIdentity: collisionCase.originalIdentity,
-            }
-          : item.provenance,
-      ),
-    );
-    assert.deepEqual(
-      deepFindings.map((item: FixtureFinding) => item.locations),
-      collisionCase.findings.map((item: FixtureFinding) => item.locations),
-    );
-
-    await recordCodexSecurityScanDraft(deepIdentityContext, collisionInput);
-    assert.deepEqual(
-      (await readJson(root, "findings.json")).findings.map(
-        (item: FixtureFinding) => item.identity,
-      ),
-      deepIdentities,
-      `${collisionCase.label} Deep finding identities remain stable when the accepted aggregate is republished`,
-    );
-  }
-
-  const completeCodeEvidence = {
-    ...incompleteCodeEvidence,
-    code: "extract_archive_entry(untrusted_entry, output_path)",
-  };
-  for (const literalPath of ["\u2028", "\u2029", " ", "\u00A0", "\uFEFF"]) {
-    const literalRoot = path.join(
-      root,
-      `literal-path-${literalPath.codePointAt(0)}`,
-    );
-    await mkdir(literalRoot);
-    const { context: literalContext } = draftFixture(literalRoot, "standard");
-    const literalFinding = {
-      ...finding,
-      locations: [{ ...finding.locations[0], path: literalPath }],
-      codeEvidence: [{ ...completeCodeEvidence, path: literalPath }],
-    };
-    await recordCodexSecurityScanDraft(literalContext, {
-      ...input,
-      findings: [literalFinding],
-    });
-    assert.equal(
-      (await readJson(literalRoot, "findings.json")).findings[0].locations[0]
-        .path,
-      literalPath,
-    );
-    await recordCodexSecurityScanDraft(literalContext, {
-      ...input,
-      findings: [{ ...literalFinding, summary: "Updated finding summary." }],
-    });
-    const reloaded = draftApi.parseCanonicalScanDraft({
-      scanId,
-      manifest: await readJson(literalRoot, "scan-manifest.json"),
-      findings: await readJson(literalRoot, "findings.json"),
-      reviewState: await readJson(literalRoot, "coverage.json"),
-    });
-    assert.equal(reloaded.findings[0].summary, "Updated finding summary.");
-    assert.equal(reloaded.findings[0].locations[0].path, literalPath);
-    assert.equal(reloaded.findings[0].codeEvidence[0].path, literalPath);
-  }
-  const evidencedFinding = {
-    ...finding,
-    codeEvidence: [completeCodeEvidence],
-    rootCause: {
-      summary: "The extraction sink does not constrain the archive entry.",
-      evidenceRefs: [completeCodeEvidence.id],
-    },
-    validation: { evidenceRefs: [completeCodeEvidence.id] },
-    attackPath: { evidenceRefs: [completeCodeEvidence.id] },
-  };
-  await recordFreshScanDraft(context, {
-    ...input,
-    findings: [evidencedFinding],
-  });
-  const evidencedOutput = (await readJson(root, "findings.json")).findings[0];
-  assert.deepEqual(evidencedOutput.codeEvidence, [completeCodeEvidence]);
-  assert.deepEqual(evidencedOutput.rootCause, evidencedFinding.rootCause);
-  assert.deepEqual(evidencedOutput.validation, evidencedFinding.validation);
-  assert.deepEqual(evidencedOutput.attackPath, evidencedFinding.attackPath);
-  assert.deepEqual(evidencedOutput.provenance, finding.provenance);
-  assert.deepEqual(evidencedOutput.extensions, finding.extensions);
-
-  await recordFreshScanDraft(
-    context,
-    findingInput({ taxonomy: { category: "path-traversal", cwe: [] } }),
-  );
-  assert.deepEqual(
-    (await readJson(root, "findings.json")).findings[0].taxonomy,
-    { category: "path-traversal", cwe: [] },
-  );
-
-  const directoryContext = {
-    ...context,
-    targetRevision: "unversioned",
-    targetContract: {
-      ...context.targetContract,
-      target: {
-        ...(context.targetContract!.target as Record<string, unknown>),
-        allowedKinds: ["directory_snapshot"],
-      },
-    },
-  };
-  await recordFreshScanDraft(directoryContext, input);
-  const directoryManifest = await readJson(root, "scan-manifest.json");
-  assert.equal(directoryManifest.scan.target.kind, "directory_snapshot");
-  assert.equal("revision" in directoryManifest.scan.target, false);
-  assert.equal(
-    (await readJson(root, "coverage.json")).inventoryStrategy,
-    "directory",
-  );
-
-  await recordFreshScanDraft({ ...context, mode: "deep" }, input);
-  assert.equal((await readJson(root, "coverage.json")).mode, "deep_repository");
-  assert.equal(
-    (await readJson(root, "coverage.json")).inventoryStrategy,
-    "repository",
-  );
-
-  await recordFreshScanDraft({ ...directoryContext, mode: "deep" }, input);
-  assert.equal(
-    (await readJson(root, "scan-manifest.json")).scan.target.kind,
-    "directory_snapshot",
-  );
-  assert.equal((await readJson(root, "coverage.json")).mode, "deep_repository");
-  assert.equal(
-    (await readJson(root, "coverage.json")).inventoryStrategy,
-    "repository",
-  );
-
-  const scopedContext = {
-    ...context,
-    scope: "src",
-    targetContract: {
-      ...context.targetContract,
-      scope: {
-        requiredIncludePaths: ["src", "lib"],
-        requiredExcludePaths: ["vendor"],
-      },
-    },
-  };
-  await recordFreshScanDraft(scopedContext, input);
-  const scopedCoverage = await readJson(root, "coverage.json");
-  assert.equal(scopedCoverage.mode, "scoped_path");
-  assert.equal(scopedCoverage.inventoryStrategy, "scoped_path");
-  assert.deepEqual(scopedCoverage.includePaths, ["src", "lib"]);
-  assert.deepEqual(scopedCoverage.excludePaths, ["vendor"]);
-
-  const diffDigest =
-    "codex-security-snapshot/v1:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-  const diffContext = {
-    ...context,
-    mode: "diff",
-    targetContract: {
-      ...context.targetContract,
-      target: {
-        allowedKinds: ["git_diff"],
-        targetId: "target_diff",
-        displayName: "example",
-      },
-      diffTarget: {
-        kind: "working_tree",
-        baseRevision: "base123",
-        headRevision: "head456",
-        contentDigest: diffDigest,
-      },
-    },
-  };
-  await recordFreshScanDraft(diffContext, input);
-  assert.deepEqual((await readJson(root, "scan-manifest.json")).scan.target, {
-    kind: "git_diff",
-    targetId: "target_diff",
-    displayName: "example",
-    baseRevision: "base123",
-    headRevision: "head456",
-    snapshotDigest: diffDigest,
-  });
-  const diffCoverage = await readJson(root, "coverage.json");
-  assert.equal(diffCoverage.mode, "working_tree");
-  assert.equal(diffCoverage.inventoryStrategy, "diff");
-
-  for (const kind of ["commit", "range"]) {
-    const committedDiff = {
-      ...diffContext,
-      targetContract: {
-        ...diffContext.targetContract,
-        diffTarget: {
-          kind,
-          baseRevision: "base123",
-          headRevision: "head456",
-        },
-      },
-    };
-    await recordFreshScanDraft(committedDiff, input);
-    const expectedDigest = hash(
-      "sha256",
-      `codex-security-diff/v1\0${kind}\0base123\0head456`,
-    );
-    assert.equal(
-      (await readJson(root, "scan-manifest.json")).scan.target.snapshotDigest,
-      `codex-security-snapshot/v1:sha256:${expectedDigest}`,
-    );
-    assert.equal(
-      (await readJson(root, "coverage.json")).mode,
-      kind === "commit" ? "commit" : "branch_diff",
-    );
-  }
-
-  await recordFreshScanDraft(context, input);
-
-  const originalDraft = await snapshotScanDraft(root);
-  assert.ok(originalDraft.every((artifact) => artifact !== null));
-
-  for (const [description, rejectedInput] of rejectedDraftInputs) {
-    await assert.rejects(
-      recordCodexSecurityScanDraft(context, rejectedInput),
-      Error,
-      description,
-    );
-    const currentDraft = await snapshotScanDraft(root);
-    for (const [index, artifact] of [
-      "scan manifest",
-      "findings",
-      "reviewState",
-    ].entries()) {
-      assert.equal(
-        currentDraft[index],
-        originalDraft[index],
-        `${description}: ${artifact} must not be modified`,
-      );
-    }
-  }
-
-  await rejectsDraft(
-    findingInput({ severity: { level: "high", score: 8.1 } }),
-    /severity\.scoringSystem/,
-  );
-  await rejectsDraft(
-    findingInput({
-      locations: [{ path: "src/extract.py", startLine: 8, endLine: 2 }],
-    }),
-    /endLine.*precede startLine/,
-  );
-  await rejectsDraft(
-    findingInput({
-      codeEvidence: [completeCodeEvidence, completeCodeEvidence],
-    }),
-    /codeEvidence\[1\]\.id duplicates/,
-  );
-  for (const legacy of [undefined, "complete", "partial", "unknown"]) {
-    const parsed = draftApi.parseScanDraft(
-      coverageInput({
-        ...(legacy === undefined ? {} : { completeness: legacy }),
-        deferred: [{ id: "deferred-upload", reason: "Runtime unavailable." }],
-        surfaces: [{ label: "Uploads", disposition: "needs_follow_up" }],
-        explicitExclusions: [
-          { pattern: "vendor/**", reason: "Third-party source." },
-        ],
-      }),
-    );
-    assert.equal(parsed.reviewState.completeness, undefined);
-    assert.equal(parsed.reviewState.deferred.length, 1);
-    assert.equal(parsed.reviewState.surfaces[0].disposition, "needs_follow_up");
-    assert.equal(parsed.reviewState.explicitExclusions.length, 1);
-  }
-  assert.deepEqual(await snapshotScanDraft(root), originalDraft);
-  await rejectsDraft(
-    findingInput({ validation: { evidenceRefs: ["missing-evidence"] } }),
-    /evidenceRefs must refer/,
-  );
-  await rejectsDraft(
-    findingInput({
-      rootCause: {
-        summary: "Current root cause",
-        evidenceRefs: ["missing-root-cause-evidence"],
-      },
-    }),
-    /rootCause\.evidenceRefs must refer/,
-  );
-  await rejectsDraft(
-    findingInput({
-      attackPath: {
-        dataflow: { evidenceRefs: ["missing-dataflow-evidence"] },
-      },
-    }),
-    /attackPath\.dataflow\.evidenceRefs must refer/,
-  );
-  await assert.rejects(
-    recordCodexSecurityScanDraft(context, {
-      ...input,
-      handoffClaimToken: "c1a0c0de-c0de-4c0d-8c0d-c0dec0dec0de",
-    }),
-    /handoffClaimToken/,
-  );
-  await assert.rejects(
-    recordCodexSecurityScanDraft({ ...context, layout: "worker" }, input),
-    /authoritative parent scan context/,
-  );
-  await assert.rejects(
-    recordCodexSecurityScanDraft({ ...context, status: "complete" }, input),
-    /running workbench scan/,
-  );
-  await rejectsDraft(input, /scanId does not match/, {
-    ...context,
-    scanId: "d7caa0cf-b785-47ef-95e7-e753dc288608",
-  });
-  await rejectsDraft(input, /no allowed target kind/, {
-    ...context,
-    targetContract: {
-      ...context.targetContract,
-      target: {
-        ...(context.targetContract!.target as Record<string, unknown>),
-        allowedKinds: [],
-      },
-    },
-  });
-
-  assert.deepEqual(await snapshotScanDraft(root), originalDraft);
-
-  const duplicateSurfaceCoverage = {
-    ...reviewState,
-    surfaces: [
-      {
-        id: "surface-web-ui",
-        label: "Web UI",
-        disposition: "reported",
-        receiptRefs: ["artifacts/primary.json"],
-      },
-      { id: "surface-web-ui", label: "Admin UI", disposition: "reported" },
-      { id: "surface-web-ui-2", label: "Existing UI", disposition: "reported" },
-      { label: "Uploads", disposition: "reported" },
-      {
-        id: "surface_uploads",
-        label: "Existing uploads",
-        disposition: "reported",
-      },
-      { label: "Archive extraction", disposition: "reported" },
-      { label: "Archive extraction", disposition: "reported" },
-    ],
-    deferred: [
-      {
-        id: "deferred-web-ui",
-        reason: "The web UI requires follow-up.",
-        surfaceIds: ["surface-web-ui"],
-      },
-    ],
-  };
-  const originalDuplicateSurfaceCoverage = structuredClone(
-    duplicateSurfaceCoverage,
-  );
-  await recordFreshScanDraft(context, {
-    ...input,
-    reviewState: duplicateSurfaceCoverage,
-  });
-  const normalizedDuplicateCoverage = await readJson(root, "coverage.json");
-  const surfaceIds = normalizedDuplicateCoverage.surfaces.map(
-    ({ id }: { id: string }) => id,
-  );
-  assert.equal(
-    new Set(surfaceIds).size,
-    duplicateSurfaceCoverage.surfaces.length,
-  );
-  assert.deepEqual(surfaceIds.slice(0, 3), [
-    "surface-web-ui",
-    "surface-web-ui-3",
-    "surface-web-ui-2",
+test("a worker refinement inherits the saved stable identity", async (t) => {
+  const f = await fixture(t, "worker");
+  const identity = { anchor: "authored" };
+  await f.writeFindings([{ ...finding, identity }]);
+  await f.writeFindings([finding]);
+  assert.deepEqual((await readJson(f.findingsPath)).findings, [
+    { ...finding, identity },
   ]);
-  assert.equal(surfaceIds[4], "surface_uploads");
-  assert.ok(
-    surfaceIds.every((id: string) => /^[a-z0-9][a-z0-9._/-]*$/u.test(id)),
-  );
+});
+
+test("sibling instances honor authored reservations within a rule and use report and ledger IDs", async (t) => {
+  const f = await fixture(t, "standard");
+  const authored = { anchor: "shared", instance: "report" };
+  const tagged = (extensions: Record<string, string>) => ({
+    ...finding,
+    extensions: { candidateId: "shared", ...extensions },
+  });
+  const report = tagged({ reportId: "Report" });
+  await f.writeFindings([
+    { ...finding, identity: authored },
+    report,
+    tagged({ ledgerRowId: "Ledger" }),
+    { ...report, ruleId: "path-traversal.other" },
+    tagged({ candidateId: "singleton", reportId: "DSS-144-A" }),
+  ]);
+  const rows = (await readJson(f.findingsPath)).findings;
   assert.deepEqual(
-    normalizedDuplicateCoverage.deferred,
-    duplicateSurfaceCoverage.deferred,
+    rows.map((r: { identity: unknown }) => r.identity),
+    [
+      authored,
+      { anchor: "shared", instance: "report-2" },
+      { anchor: "shared", instance: "ledger" },
+      authored,
+      { anchor: "singleton", instance: "dss-144-a" },
+    ],
   );
+});
+
+for (const layout of ["standard", "deep"] as const) {
+  test(`${layout} preserves authored evidence and resolves identity collisions according to publication mode`, async (t) => {
+    const f = await fixture(t, layout);
+    const base = {
+      ...finding,
+      title: "Review",
+      provenance: { source: "local_plugin" },
+      extensions: {},
+    };
+    const anchor = { anchor: "authored" };
+    const parser = { anchor: "handler", instance: "parser" };
+    const parser2 = { ...parser, instance: "parser-2" };
+    const identities = [
+      undefined,
+      undefined,
+      anchor,
+      anchor,
+      parser,
+      parser,
+      parser,
+      parser2,
+    ];
+    const findings = identities.map((identity, i) => ({
+      ...base,
+      locations: [{ path: "src/" + i + ".py", startLine: 1 }],
+      ...(identity ? { identity } : {}),
+    }));
+    const generated = [
+      { anchor: "review", instance: "review" },
+      { anchor: "review", instance: "review-2" },
+    ];
+    const expected =
+      layout === "deep"
+        ? [
+            ...generated,
+            anchor,
+            { ...anchor, instance: "saved-2" },
+            parser,
+            { ...parser, instance: "parser-3" },
+            { ...parser, instance: "parser-4" },
+            parser2,
+          ]
+        : [...generated, anchor, anchor, parser, parser, parser, parser2];
+    const preserved =
+      layout === "deep"
+        ? [
+            undefined,
+            undefined,
+            undefined,
+            anchor,
+            undefined,
+            parser,
+            parser,
+            undefined,
+          ]
+        : Array(8).fill(undefined);
+    await f.writeFindings(findings, { complete: true });
+    const rows = (await readJson(f.findingsPath)).findings;
+    assert.deepEqual(
+      rows.map((r: { identity: unknown }) => r.identity),
+      expected,
+    );
+    assert.deepEqual(
+      rows.map(
+        (r: { provenance: { preservedIdentity?: unknown } }) =>
+          r.provenance.preservedIdentity,
+      ),
+      preserved,
+    );
+    assert.deepEqual(
+      rows.map((r: { locations: unknown }) => r.locations),
+      findings.map((r) => r.locations),
+    );
+    if (layout === "deep") {
+      await f.writeFindings(findings, { complete: true });
+      assert.deepEqual((await readJson(f.findingsPath)).findings, rows);
+    }
+  });
+}
+
+test("literal whitespace paths survive canonical finding revisions in locations and code evidence", async (t) => {
+  const f = await fixture(t, "standard");
+  const paths = ["\u2028", "\u2029", " ", "\u00a0", "\ufeff"];
+  const rows = paths.map((path, index) => ({
+    ...finding,
+    ruleId: "review.path-" + index,
+    locations: [{ path, startLine: 1 }],
+    codeEvidence: [{ ...evidence, path }],
+  }));
+  await f.writeFindings(rows);
+  await f.writeFindings(rows.map((row) => ({ ...row, summary: "Revised" })));
+  const reloaded = draftApi.parseCanonicalScanDraft({
+    scanId,
+    manifest: await readJson(f.root, "scan-manifest.json"),
+    findings: await readJson(f.findingsPath),
+    reviewState: await f.read(),
+  });
   assert.deepEqual(
-    normalizedDuplicateCoverage.surfaces.map(
-      (surface: { disposition: string; label: string }) => surface.label,
-    ),
-    duplicateSurfaceCoverage.surfaces.map(
-      (surface: { disposition: string; label: string }) => surface.label,
-    ),
+    reloaded.findings.map((row: (typeof rows)[number]) => [
+      row.locations[0].path,
+      row.codeEvidence[0].path,
+      row.summary,
+    ]),
+    paths.map((p) => [p, p, "Revised"]),
   );
-  assert.deepEqual(normalizedDuplicateCoverage.surfaces[0].receiptRefs, [
+});
+
+test("duplicate surfaces reserve later explicit IDs and keep tasks linked to the first observation", async (t) => {
+  const f = await fixture(t, "standard");
+  const named = reviewSurface("api", "First API", "reported", [
     "artifacts/primary.json",
   ]);
-  assert.deepEqual(normalizedDuplicateCoverage.surfaces[1].receiptRefs, []);
-  assert.deepEqual(duplicateSurfaceCoverage, originalDuplicateSurfaceCoverage);
-
-  const partialCoverage = {
-    surfaces: [
-      {
-        label: "Archive extraction",
-        disposition: "needs_follow_up",
-        notes: "The runtime extraction behavior remains unverified.",
-      },
-    ],
-    explicitExclusions: [],
-    deferred: [
-      {
-        id: "deferred-archive-runtime",
-        reason:
-          "The repository does not include its runtime extraction dependency.",
-        paths: ["src/extract.py"],
-      },
-    ],
-  };
-  const repairedPartial = await recordFreshScanDraft(context, {
-    ...input,
-    reviewState: partialCoverage,
-  });
-  assert.deepEqual(repairedPartial, {
-    scanId,
-    findingCount: 1,
-    surfaceCount: 1,
-    reviewState: await readJson(root, "coverage.json"),
-    operation: "replace",
-    status: "draft_written",
-  });
-  const repairedCoverage = await readJson(root, "coverage.json");
-
-  assert.deepEqual(repairedCoverage.deferred, partialCoverage.deferred);
-  assert.equal(repairedCoverage.surfaces[0].disposition, "needs_follow_up");
-  assert.deepEqual(
-    (await readJson(root, "findings.json")).findings[0].provenance,
-    finding.provenance,
+  const other = { id: "api", label: "Other API", disposition: "reported" };
+  const reserved = reviewSurface("api-2", "Reserved", "reported");
+  const anonymous = { label: "Uploads", disposition: "reported" };
+  const linked = { id: "task", reason: "Follow up", surfaceIds: ["api"] };
+  const surfaces = [named, other, reserved, anonymous, anonymous];
+  const before = structuredClone(surfaces);
+  await f.writeReviewState({ surfaces, deferred: [linked] });
+  const saved = await f.read();
+  assert.deepEqual(saved.surfaces.slice(0, 3), [
+    named,
+    { ...other, id: "api-3", receiptRefs: [] },
+    reserved,
+  ]);
+  assert.equal(
+    new Set(saved.surfaces.map((s: { id: string }) => s.id)).size,
+    5,
   );
+  for (const row of saved.surfaces.slice(3))
+    assert.match(row.id, /^[a-z0-9][a-z0-9._/-]*$/u);
+  assert.deepEqual(saved.deferred, [linked]);
+  assert.deepEqual(surfaces, before);
+});
 
-  const noFindings = {
-    ...input,
-    findings: [],
-    reviewState: workerDraft([]).reviewState,
-  };
-  const clean = await recordFreshScanDraft(context, noFindings);
-  assert.equal(clean.findingCount, 0);
-  assert.deepEqual((await readJson(root, "findings.json")).findings, []);
+for (const [layout, mode, strategy] of [
+  ["standard", "repository", "directory"],
+  ["deep", "deep_repository", "repository"],
+] as const) {
+  test(`${layout} binds an unversioned directory snapshot to the ${strategy} inventory`, async (t) => {
+    const f = await fixture(t, layout);
+    f.context.targetRevision = "unversioned";
+    Object.assign(f.context.targetContract!.target as object, {
+      allowedKinds: ["directory_snapshot"],
+    });
+    const clean = await f.writeReviewState({}, true);
+    assert.equal(clean.findingCount, 0);
+    assert.deepEqual((await readJson(f.findingsPath)).findings, []);
+    const target = (await readJson(f.root, "scan-manifest.json")).scan.target;
+    assert.equal(target.kind, "directory_snapshot");
+    assert.equal(target.revision, undefined);
+    const saved = await f.read();
+    assert.equal(saved.mode, mode);
+    assert.equal(saved.inventoryStrategy, strategy);
+  });
+}
+test("standard coverage reflects the bound include and exclude paths", async (t) => {
+  const f = await fixture(t, "standard");
+  const included = ["src", "lib"];
+  Object.assign(f.context.targetContract!.scope as object, {
+    requiredIncludePaths: included,
+    requiredExcludePaths: ["vendor"],
+  });
+  await f.write(input);
+  const saved = await f.read();
+  assert.equal(saved.mode, "scoped_path");
+  assert.equal(saved.inventoryStrategy, "scoped_path");
+  assert.deepEqual(saved.includePaths, included);
+  assert.deepEqual(saved.excludePaths, ["vendor"]);
+});
 
-  await assert.rejects(
-    getCodexSecurityCompletedScan(context, {
+for (const [kind, mode, digest] of [
+  ["working_tree", "working_tree", "b".repeat(64)],
+  [
+    "commit",
+    "commit",
+    "b3a139db81c88119234e25dacdfc3a37bd1da506831e0158af18b4ea213e2470",
+  ],
+  [
+    "range",
+    "branch_diff",
+    "ef022f152e521ecd776addfe710387f3cb68724d3c7218212ead069f3b723f4f",
+  ],
+]) {
+  test(`${kind} binds its snapshot and both revisions in the diff manifest`, async (t) => {
+    const f = await fixture(t, "diff");
+    const revisions = { baseRevision: "base123", headRevision: "head456" };
+    const snapshotDigest = "codex-security-snapshot/v1:sha256:" + digest;
+    f.context.targetContract = {
+      ...f.context.targetContract,
+      diffTarget: {
+        kind,
+        ...revisions,
+        ...(kind === "working_tree" ? { contentDigest: snapshotDigest } : {}),
+      },
+    };
+    await f.write(input);
+    assert.deepEqual(
+      (await readJson(f.root, "scan-manifest.json")).scan.target,
+      {
+        kind: "git_diff",
+        targetId: "target_example",
+        displayName: "example",
+        ...revisions,
+        snapshotDigest,
+      },
+    );
+    const saved = await f.read();
+    assert.equal(saved.mode, mode);
+    assert.equal(saved.inventoryStrategy, "diff");
+  });
+}
+
+test("completed scan reads use matching sealed documents and project legacy exclusions", async (t) => {
+  const f = await fixture(t, "standard");
+  const read = () =>
+    getCodexSecurityCompletedScan(f.context, {
       scanId,
       handoffClaimToken: claimToken,
-    }),
-    /has not completed/,
-  );
-
+    });
   const pluginRoot = path.resolve(import.meta.dirname, "../..");
   const example = path.join(pluginRoot, "examples", "legacy-completed-scan");
-  const sealedManifest = await readJson(example, "scan-manifest.json");
-  sealedManifest.scan.id = scanId;
-  delete sealedManifest.scan.sealedAt;
-  const sealedFindings = {
+  f.context.pluginRoot = pluginRoot;
+  const manifest = await readJson(example, "scan-manifest.json");
+  manifest.scan.id = scanId;
+  delete manifest.scan.sealedAt;
+  const findings = {
     documentType: "codex-security.findings",
     schemaVersion: "1.0",
     scanId,
     findings: [],
   };
-  const sealedCoverage = await readJson(example, "coverage.json");
-  sealedCoverage.scanId = scanId;
-  sealedCoverage.surfaces[0].disposition = "no_issue_found";
-  await writeJsonLine(path.join(root, "findings.json"), sealedFindings);
-  await writeJsonLine(path.join(root, "coverage.json"), sealedCoverage);
-  for (const record of sealedManifest.scan.artifacts) {
+  const coverage = {
+    ...(await readJson(example, "coverage.json")),
+    scanId,
+    explicitExclusions: [{ pattern: "vendor", reason: "Third-party files" }],
+  };
+  coverage.surfaces[0].disposition = "no_issue_found";
+  const coveragePath = path.join(f.root, "coverage.json");
+  await writeJson(f.findingsPath, findings);
+  await writeJson(coveragePath, coverage);
+  for (const record of manifest.scan.artifacts) {
     record.sha256 = hash(
       "sha256",
-      await readFile(path.join(root, record.path)),
+      await readFile(path.join(f.root, record.path)),
     );
   }
-  await writeJsonLine(path.join(root, "scan-manifest.json"), sealedManifest);
-
-  const completeContext = { ...context, pluginRoot, status: "complete" };
-  assert.deepEqual(
-    await getCodexSecurityCompletedScan(completeContext, {
-      scanId,
-      handoffClaimToken: claimToken,
-    }),
-    {
-      scanId,
-      manifest: sealedManifest,
-      findings: sealedFindings,
-      review: { excludedPaths: [] },
-    },
-  );
-
-  await writeJsonLine(path.join(root, "findings.json"), {
-    ...sealedFindings,
-    scanId: "d7caa0cf-b785-47ef-95e7-e753dc288608",
-    findings: [],
+  await writeJson(path.join(f.root, "scan-manifest.json"), manifest);
+  await assert.rejects(read(), /has not completed/);
+  f.context.status = "complete";
+  assert.deepEqual(await read(), {
+    scanId,
+    manifest,
+    findings,
+    review: { excludedPaths: ["vendor"] },
   });
+  await writeJson(f.findingsPath, { ...findings, scanId: elsewhere });
+  await assert.rejects(read(), /scan IDs do not match/);
+  await writeJson(f.findingsPath, findings);
+  await writeFile(coveragePath, "{broken");
+  await assert.rejects(read(), /malformed|invalid JSON/i);
+  await writeJson(coveragePath, coverage);
+  const external = path.join(f.root, "../other.json");
+  await fs.rename(f.findingsPath, external);
+  await symlink(external, f.findingsPath);
   await assert.rejects(
-    getCodexSecurityCompletedScan(completeContext, {
-      scanId,
-      handoffClaimToken: claimToken,
-    }),
-    /scan IDs do not match/,
-  );
-
-  await writeJsonLine(path.join(root, "findings.json"), sealedFindings);
-  await writeFile(path.join(root, "coverage.json"), "{not valid JSON\n");
-  await assert.rejects(
-    getCodexSecurityCompletedScan(completeContext, {
-      scanId,
-      handoffClaimToken: claimToken,
-    }),
-    /malformed|invalid JSON/i,
-  );
-
-  await writeJsonLine(path.join(root, "coverage.json"), sealedCoverage);
-  const external = path.join(root, "external.json");
-  await writeJsonLine(external, sealedFindings);
-  await rm(path.join(root, "findings.json"));
-  await symlink(external, path.join(root, "findings.json"));
-  await assert.rejects(
-    getCodexSecurityCompletedScan(completeContext, {
-      scanId,
-      handoffClaimToken: claimToken,
-    }),
+    read(),
     /file inside the scan directory|regular file|symbolic link/,
   );
-} finally {
-  await rm(root, { recursive: true, force: true });
-}
-
-console.log("Codex Security scan draft artifact tests passed");
-
-async function archiveFirstWorkerAttempt(output: string) {
-  const workerRoot = path.dirname(output);
-  await mkdir(path.join(workerRoot, "attempts"));
-  await rename(output, path.join(workerRoot, "attempts", "attempt-01"));
-  await mkdir(output);
-}
-
-// Projection cases below use the same fixture root but model independent scans.
-async function recordFreshScanDraft(context: ArtifactContext, input: unknown) {
-  await Promise.all([
-    ...[
-      "scan-manifest.json",
-      "findings.json",
-      "coverage.json",
-      "checkpoint-head.json",
-    ].map((name) => rm(path.join(context.root, name), { force: true })),
-    rm(path.join(context.root, "checkpoints"), {
-      recursive: true,
-      force: true,
-    }),
-  ]);
-  return recordCodexSecurityScanDraft(context, input);
-}
-
-function withoutScanContext<
-  Input extends { scope?: unknown; threatModel?: unknown },
->({ scope: _scope, threatModel: _threatModel, ...input }: Input) {
-  return input;
-}
+});
