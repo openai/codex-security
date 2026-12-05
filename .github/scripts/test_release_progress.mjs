@@ -436,6 +436,12 @@ test("backfills a saved progress comment after GitHub deletes workflow runs", as
   delete f.responses["actions/runs/2"];
   delete f.responses["actions/runs/3"];
   assert.equal((await f.update(4)).action, "unchanged");
+
+  f.responses["actions/runs/1"] = missing;
+  f.setRun(5, "node-release");
+  await f.update(5);
+  assert.match(f.body(), /Post-merge CI \| Not recorded/u);
+  assert.match(f.body(), /Final release status \| Running/u);
 });
 
 test("surfaces other errors loading saved runs and any missing incoming run", async () => {
