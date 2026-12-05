@@ -709,14 +709,17 @@ time.sleep(30)
       await symlink(join(actual, "child"), entry);
       scanDirs.push(`${entry}/../scan`);
     }
-    for (const input of scanDirs) {
+    for (const [input, output] of [
+      ...scanDirs.map((dir) => [dir, "-"] as const),
+      [selected, join(directory, "results.sarif")] as const,
+    ]) {
       const deps = dependencies();
       const exporter = mock<typeof deps.exportFindings>(
         async () => new Uint8Array(),
       );
       deps.exportFindings = exporter;
       expect(
-        await runCapturedCli(main, ["export", input, "--output", "-"], deps),
+        await runCapturedCli(main, ["export", input, "--output", output], deps),
       ).toBe(0);
       expect(exporter.mock.calls[0]?.[0].scanDir).toBe(await realpath(scan));
     }

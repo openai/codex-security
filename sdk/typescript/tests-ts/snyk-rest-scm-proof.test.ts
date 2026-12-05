@@ -17,6 +17,7 @@ const clone = "git@scm.example.invalid:Team/Repo.git";
 
 test.each([
   ["cli", "github"],
+  ["github", "github"],
   ["github-app", "github"],
   ["api", "gitlab"],
   ["gitlab", "gitlab"],
