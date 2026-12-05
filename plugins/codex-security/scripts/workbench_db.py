@@ -1323,10 +1323,10 @@ def complete_scan_locked(
     wrote = False
     try:
         with (
-            saved_results.preserve_parent_head_on_error(scan_dir)
+            saved_results.discard_rejected_checkpoints(scan_dir)
             if merge_parent_draft
             else nullcontext()
-        ):
+        ) as created_paths:
             draft_documents = (
                 saved_results.merge_saved_results(
                     scan_dir,
@@ -1337,6 +1337,7 @@ def complete_scan_locked(
                     stopped=False,
                     scan_mode=scan["mode"],
                     reason="",
+                    created_paths=created_paths,
                 )
                 if merge_parent_draft
                 else None

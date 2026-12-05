@@ -1307,6 +1307,8 @@ def test_claimed_report_does_not_resolve_an_independent_recovery_match(
 def test_latest_eligible_worker_revision_survives_out_of_scope_result(
     tmp_path, saved_results, monkeypatch, reverse_checkpoints
 ):
+    from workbench import retained_coverage
+
     first = saved_finding(
         "Synthetic review",
         summary="Older assessment 0",
@@ -1332,9 +1334,9 @@ def test_latest_eligible_worker_revision_survives_out_of_scope_result(
         [saved_draft("identity-scan", findings=[row]) for row in (first, latest)],
         saved_draft("identity-scan", findings=[excluded]),
     )
-    checkpoint_paths = saved_results._checkpoint_paths
+    checkpoint_paths = retained_coverage._checkpoint_paths
     monkeypatch.setattr(
-        saved_results,
+        retained_coverage,
         "_checkpoint_paths",
         lambda *args: sorted(checkpoint_paths(*args), reverse=reverse_checkpoints),
     )
