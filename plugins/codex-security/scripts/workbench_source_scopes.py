@@ -9,6 +9,7 @@ import re
 import sqlite3
 import stat
 import sys
+from collections.abc import Iterable, Iterator
 from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -130,24 +131,6 @@ def tree_entries(repository: Path, tree: str) -> dict[str, tuple[tuple[str, str,
     return {name: tuple(matches) for name, matches in entries.items()}
 
 
-def exact_tree_path(repository: Path, tree: str, value: str) -> tuple[str, str, str] | None:
-    path = relative_path(value)
-    if path is None:
-        return None
-    kind, object_id = "directory", tree
-    for name in path.parts:
-        if kind != "directory":
-            return None
-        entries = tree_entries(repository, object_id) or {}
-        aliases = entries.get(normalized_path_component(name), ())
-        if len(aliases) != 1:
-            return None
-        entry_name, kind, object_id = aliases[0]
-        if entry_name != name:
-            return None
-    return path.as_posix(), kind, object_id
-
-
 def ordinary_path(metadata: os.stat_result) -> bool:
     return not (
         getattr(metadata, "st_file_attributes", 0)
@@ -156,7 +139,8 @@ def ordinary_path(metadata: os.stat_result) -> bool:
 
 
 def filesystem_alias(selected: Path, candidate: Path) -> bool:
-    if normalized_path_component(selected.name) != normalized_path_component(candidate.name):
+    normalized = normalized_path_component(selected.name)
+    if normalized != normalized_path_component(candidate.name):
         return False
     try:
         if not all(ordinary_path(path.lstat()) for path in (selected, candidate)):
@@ -165,20 +149,16 @@ def filesystem_alias(selected: Path, candidate: Path) -> bool:
             return False
         with os.scandir(selected.parent) as entries:
             return (
-                sum(
-                    normalized_path_component(entry.name)
-                    == normalized_path_component(selected.name)
-                    for entry in entries
-                )
-                == 1
+                sum(normalized_path_component(entry.name) == normalized for entry in entries) == 1
             )
     except OSError:
         return False
 
 
 def existing_tree_path(
-    repository: Path, tree: str, value: str, filesystem_root: Path
+    repository: Path, tree: str, value: str, filesystem_root: Path | None = None
 ) -> tuple[str, str, str] | None:
+    """Resolve an exact, unambiguous Git name or use a filesystem witness for every component."""
     path = relative_path(value)
     if path is None:
         return None
@@ -189,6 +169,12 @@ def existing_tree_path(
             return None
         entries = tree_entries(repository, object_id) or {}
         aliases = entries.get(normalized_path_component(name), ())
+        if filesystem_root is None:
+            if len(aliases) != 1 or aliases[0][0] != name:
+                return None
+            _, kind, object_id = aliases[0]
+            canonical.append(name)
+            continue
         selected = filesystem_root / PurePosixPath(*path.parts[:index])
         matches = []
         try:
@@ -215,6 +201,9 @@ def existing_tree_path(
 
 def target_tree(target: Path, revision: str) -> tuple[Path, str] | None:
     repository, prefix = git_worktree_context(target)
+    if offline_git_bytes(repository, "replace", "--list") != b"":
+        # A revision alone does not identify the replacement view scanned.
+        return None
     raw_tree = offline_git_bytes(repository, "rev-parse", "--verify", f"{revision}^{{tree}}")
     tree = raw_tree.decode("ascii").strip() if raw_tree is not None else ""
     if not OBJECT_ID.fullmatch(tree):
@@ -223,6 +212,34 @@ def target_tree(target: Path, revision: str) -> tuple[Path, str] | None:
     if selected is None or selected[1] != "directory":
         return None
     return repository, selected[2]
+
+
+def source_scope_records(
+    repository: Path, tree: str, paths: Iterable[str], filesystem_root: Path | None = None
+) -> Iterator[dict[str, str]]:
+    for requested in paths:
+        selected = None
+        if filesystem_root is not None:
+            selected = safe_source_path(filesystem_root, requested)
+            if selected is None:
+                continue
+        entry = existing_tree_path(repository, tree, requested, filesystem_root)
+        if entry is None or entry[1] not in {"file", "directory"}:
+            continue
+        canonical, kind, object_id = entry
+        if selected is not None:
+            try:
+                metadata = selected.stat()
+            except OSError:
+                continue
+            if (kind == "directory") != stat.S_ISDIR(metadata.st_mode):
+                continue
+        yield {
+            "path": PurePosixPath(requested).as_posix(),
+            "canonicalPath": canonical,
+            "kind": kind,
+            "objectId": object_id,
+        }
 
 
 def capture_source_scopes(
@@ -248,36 +265,12 @@ def capture_source_scopes(
     ):
         return result
     try:
-        repository, _ = git_worktree_context(target)
-        if offline_git_bytes(repository, "replace", "--list") != b"":
-            # A revision alone does not identify the replacement view scanned.
-            return result
         context = target_tree(target, revision)
         if context is None:
             return result
         repository, tree = context
         result["targetTree"] = tree
-        for requested in paths:
-            selected = safe_source_path(target, requested)
-            if selected is None:
-                continue
-            canonical = existing_tree_path(repository, tree, requested, target)
-            if canonical is None or canonical[1] not in {"file", "directory"}:
-                continue
-            try:
-                metadata = selected.stat()
-            except OSError:
-                continue
-            if (canonical[1] == "directory") != stat.S_ISDIR(metadata.st_mode):
-                continue
-            result["scopes"].append(
-                {
-                    "path": PurePosixPath(requested).as_posix(),
-                    "canonicalPath": canonical[0],
-                    "kind": canonical[1],
-                    "objectId": canonical[2],
-                }
-            )
+        result["scopes"].extend(source_scope_records(repository, tree, paths, target))
     except (OSError, RuntimeError, SystemExit, UnicodeError, ValueError):
         # Excerpts are optional. Failure to bind a scope never widens it and
         # must not prevent the scan itself from starting.
@@ -337,32 +330,16 @@ def load_source_scopes(
     legacy_files = (
         legacy_recipe.get("_codexSecurityFileScopes") if isinstance(legacy_recipe, dict) else None
     )
-    repository, _ = git_worktree_context(target)
-    if offline_git_bytes(repository, "replace", "--list") != b"":
-        # Old records do not say which replacement view was scanned.
-        return None
     context = target_tree(target, scan["target_revision"])
     if context is None:
         return None
     repository, tree = context
-    scopes = []
-    for path in paths:
-        entry = exact_tree_path(repository, tree, path)
-        if entry is None or entry[1] not in {"file", "directory"}:
-            continue
-        kind = entry[1]
-        if isinstance(legacy_files, list) and kind != (
-            "file" if path in legacy_files else "directory"
-        ):
-            continue
-        scopes.append(
-            {
-                "path": path,
-                "canonicalPath": path,
-                "kind": kind,
-                "objectId": entry[2],
-            }
-        )
+    scopes = [
+        record
+        for record in source_scope_records(repository, tree, paths)
+        if not isinstance(legacy_files, list)
+        or record["kind"] == ("file" if record["path"] in legacy_files else "directory")
+    ]
     return (repository, tree, scopes) if scopes else None
 
 
@@ -394,7 +371,7 @@ def source_object_for_path(
     if scope["kind"] == "file":
         return scope["objectId"] if not suffix else None
     relative = PurePosixPath(*suffix).as_posix()
-    entry = exact_tree_path(repository, scope["objectId"], relative)
+    entry = existing_tree_path(repository, scope["objectId"], relative)
     if entry is None:
         selected = safe_source_path(target, scope["canonicalPath"])
         if selected is not None:

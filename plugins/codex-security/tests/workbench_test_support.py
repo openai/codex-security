@@ -838,8 +838,18 @@ def empty_target_scan(tmp_path: Path) -> tuple[Path, Path, str, Path]:
     return state_dir, target, scan_id, scan_dir
 
 
-def git_in(directory: Path, *arguments: str) -> None:
-    subprocess.run(["git", *arguments], cwd=directory, check=True)
+def git_in(directory: Path, *arguments: str, input: bytes | None = None) -> None:
+    subprocess.run(["git", *arguments], cwd=directory, input=input, check=True)
+
+
+def git_stdout(directory: Path, *arguments: str, input: bytes | None = None) -> bytes:
+    return subprocess.run(
+        ["git", *arguments], cwd=directory, input=input, stdout=subprocess.PIPE, check=True
+    ).stdout
+
+
+def git_head(directory: Path) -> str:
+    return git_stdout(directory, "rev-parse", "HEAD").decode("ascii").strip()
 
 
 def add_detached_worktree(repository: Path, linked: Path) -> None:
@@ -857,13 +867,7 @@ def initialize_git_repository(target: Path) -> str:
     git_in(target, "add", "README.md")
     git_in(target, "commit", "-qm", "Initial commit")
     git_in(target, "branch", "-M", "main")
-    return subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=target,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    return git_head(target)
 
 
 def configure_git_command(target: Path, key: str, script: Path) -> None:

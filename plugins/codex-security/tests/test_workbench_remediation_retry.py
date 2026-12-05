@@ -20,7 +20,9 @@ from workbench_test_support import (
     RemediationRequest,
     close_finding,
     empty_target_paths,
+    git_head,
     git_in,
+    git_stdout,
     initialize_git_repository,
     scan_command,
     set_triage,
@@ -158,22 +160,26 @@ def test_generated_patch_with_quoted_no_stat_header(
     initialize_git_repository(repo)
     git_in(repo, "config", "core.autocrlf", "false")
 
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=repo)
-
     path = repo / "file"
     path.write_bytes(old)
-    git("add", "file")
-    git("commit", "-qm", "Baseline")
+    git_stdout(repo, "add", "file")
+    git_stdout(repo, "commit", "-qm", "Baseline")
     if new is None:
         path.unlink()
     else:
         path.write_bytes(new)
-    git("add", "-A", "--", "file")
+    git_stdout(repo, "add", "-A", "--", "file")
     if make_executable:
-        git("update-index", "--chmod=+x", "file")
-    git("commit", "-qm", "Change", "-m", "diff --git a/file b/file\nThis header is an example.")
-    mail = git("format-patch", "--no-stat", "--binary", "-1", "--stdout")
+        git_stdout(repo, "update-index", "--chmod=+x", "file")
+    git_stdout(
+        repo,
+        "commit",
+        "-qm",
+        "Change",
+        "-m",
+        "diff --git a/file b/file\nThis header is an example.",
+    )
+    mail = git_stdout(repo, "format-patch", "--no-stat", "--binary", "-1", "--stdout")
     target = tmp_path / "target"
     target.mkdir()
     restored = target / "file"
@@ -186,12 +192,7 @@ def test_generated_patch_with_quoted_no_stat_header(
         return
     validate(target, mail)
     for flags, expected in (([], new), (["--reverse"], old)):
-        subprocess.run(
-            ["git", "-c", "core.autocrlf=false", "apply", "--no-index", *flags, "-"],
-            cwd=target,
-            input=mail,
-            check=True,
-        )
+        git_in(target, "-c", "core.autocrlf=false", "apply", "--no-index", *flags, "-", input=mail)
         assert restored.read_bytes() == expected
         if make_executable and os.name != "nt":
             assert bool(restored.stat().st_mode & 0o100) == (not flags)
@@ -209,18 +210,14 @@ def test_generated_patch_compares_decoded_git_paths(tmp_path: Path, workbench_ap
             old,
             new,
         )
-        subprocess.run(
-            ["git", "apply", "--no-index", "--check", "-"], input=patch, cwd=tmp_path, check=True
-        )
+        git_in(tmp_path, "apply", "--no-index", "--check", "-", input=patch)
         workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
 
     # Git uses the unified paths even if the Git header names another file.
     # A suffix following a space in a directory name is still a different target.
     for header in (b"a/other b/source file", b"a/source file b/other dir/source file"):
         unrelated = patch.replace(patch.splitlines()[0], b"diff --git " + header)
-        numstat = subprocess.check_output(
-            ["git", "apply", "--numstat", "-z", "-"], input=unrelated, cwd=tmp_path
-        )
+        numstat = git_stdout(tmp_path, "apply", "--numstat", "-z", "-", input=unrelated)
         assert numstat.endswith(b"\tsource file\0")
         with pytest.raises(SystemExit, match="omits file content"):
             workbench_api["remediation_state"].require_valid_patch(tmp_path, unrelated)
@@ -234,15 +231,13 @@ def test_generated_patch_rejects_truncated_hunk_header(tmp_path: Path, workbench
     path.write_bytes(b"before first\n" + b"context\n" * 12 + b"before last\n")
     git_in(repo, "add", "source")
     path.write_bytes(path.read_bytes().replace(b"before", b"after"))
-    patch = subprocess.check_output(["git", "diff", "--", "source"], cwd=repo)
+    patch = git_stdout(repo, "diff", "--", "source")
     first, last = patch.rsplit(b"\n@@ -", 1)
     assert b"@@ -" in first and b"after last" in last
     validate = workbench_api["remediation_state"].require_valid_patch
     validate(repo, patch)
     truncated = first + b"\n@@ -"
-    numstat = subprocess.check_output(
-        ["git", "apply", "--numstat", "-z", "-"], input=truncated, cwd=repo
-    )
+    numstat = git_stdout(repo, "apply", "--numstat", "-z", "-", input=truncated)
     assert numstat == b"1\t1\tsource\0"
     for tail in (b"", b"12,2 +", b"12,2 +12,2 @\n"):
         with pytest.raises(SystemExit, match="omits file content"):
@@ -299,12 +294,7 @@ def test_generated_patch_requires_complete_file_sections(tmp_path: Path, workben
     validate(tmp_path, hunk + copy)
     (tmp_path / "one").write_bytes(b"old\n")
     (tmp_path / "two").write_bytes(b"original\n")
-    subprocess.run(
-        ["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
-        cwd=tmp_path,
-        input=hunk + copy,
-        check=True,
-    )
+    git_in(tmp_path, "-c", "core.autocrlf=false", "apply", "--no-index", "-", input=hunk + copy)
     assert (tmp_path / "three").read_bytes() == (tmp_path / "two").read_bytes() == b"original\n"
 
 
@@ -313,17 +303,14 @@ def test_generated_patch_rejects_gitlink_changes(tmp_path: Path, workbench_api) 
     target = tmp_path / "repo"
     before = initialize_git_repository(target)
 
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=target)
-
-    git("update-index", "--add", "--cacheinfo", f"160000,{before},dependency")
-    added = git("diff", "--cached")
-    git("commit", "-qm", "Add gitlink")
-    after = git("rev-parse", "HEAD").decode().strip()
-    git("update-index", "--cacheinfo", f"160000,{after},dependency")
-    modified = git("diff", "--cached")
-    git("update-index", "--force-remove", "dependency")
-    deleted = git("diff", "--cached")
+    git_stdout(target, "update-index", "--add", "--cacheinfo", f"160000,{before},dependency")
+    added = git_stdout(target, "diff", "--cached")
+    git_stdout(target, "commit", "-qm", "Add gitlink")
+    after = git_head(target)
+    git_stdout(target, "update-index", "--cacheinfo", f"160000,{after},dependency")
+    modified = git_stdout(target, "diff", "--cached")
+    git_stdout(target, "update-index", "--force-remove", "dependency")
+    deleted = git_stdout(target, "diff", "--cached")
     for patch in (added, modified, deleted, modified.replace(b" 160000\n", b" 0160000 \n")):
         with pytest.raises(SystemExit, match="cannot update Git submodules"):
             workbench_api["remediation_state"].require_valid_patch(target, patch)
@@ -341,39 +328,36 @@ def test_generated_patch_rejects_submodule_summaries(
     dep = target / "a dependency"
     initialize_git_repository(dep)
 
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=target)
-
     validate = workbench_api["remediation_state"].require_valid_patch
     note = target / "note"
     prose = "Submodule dep 1234567..89abcde (rewind):"
     note.write_bytes(prose.encode() + b"\n")
-    git("add", "note")
-    git("commit", "-qm", "Add note", "-m", prose)
+    git_stdout(target, "add", "note")
+    git_stdout(target, "commit", "-qm", "Add note", "-m", prose)
     # A commit message, signature and changed file can all quote a real summary.
     email = ("format-patch", "-1", "--stdout", "--relative", "--signature", prose)
-    validate(target, git(*email))
-    validate(target, git(*email, "--no-stat"))
+    validate(target, git_stdout(target, *email))
+    validate(target, git_stdout(target, *email, "--no-stat"))
 
-    git("config", "diff.submodule", style)
+    git_stdout(target, "config", "diff.submodule", style)
     note.write_bytes(b"updated\n")
-    git("add", "note", "a dependency")
-    added = git("diff", "--cached", "--relative")
+    git_stdout(target, "add", "note", "a dependency")
+    added = git_stdout(target, "diff", "--cached", "--relative")
     assert b"(new submodule)" in added
-    git("commit", "-qm", "Add dependency")
-    mail = git(*email, f"--submodule={style}")
-    mail_no_stat = git(*email, f"--submodule={style}", "--no-stat")
+    git_stdout(target, "commit", "-qm", "Add dependency")
+    mail = git_stdout(target, *email, f"--submodule={style}")
+    mail_no_stat = git_stdout(target, *email, f"--submodule={style}", "--no-stat")
     assert mail.index(b"Submodule nested/a dependency") < mail.index(b"diff --git ")
 
     (dep / "README.md").write_bytes(b"new version\n")
-    git("-C", str(dep), "commit", "-qam", "Update dependency")
+    git_stdout(target, "-C", str(dep), "commit", "-qam", "Update dependency")
     note.write_bytes(b"another update\n")
-    moved = git("diff", "--relative")
+    moved = git_stdout(target, "diff", "--relative")
     if style == "diff":
         assert b"diff --git a/nested/a dependency/README.md" in moved
-    git("add", "a dependency")
+    git_stdout(target, "add", "a dependency")
     (dep / "README.md").write_bytes(b"worktree change\n")
-    dirty = git("diff", "--relative")
+    dirty = git_stdout(target, "diff", "--relative")
     assert b"contains modified content" in dirty
     for patch in (added, mail, mail_no_stat, moved, dirty):
         with pytest.raises(SystemExit, match="cannot update Git submodules"):
@@ -393,15 +377,12 @@ def test_generated_patch_preserves_deletions_and_uses_target_binary_ids(
             ["git", "init", "-q", f"--object-format={directory.name}", directory], check=True
         )
 
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=repo)
-
     (repo / "text").write_bytes(b"old\n")
     (repo / "empty").touch()
     (repo / "asset").write_bytes(b"\0old")
-    git("add", ".")
-    added = git("diff", "--cached", "--", "text")
-    added_empty = git("diff", "--cached", "--abbrev=4", "--", "empty")
+    git_stdout(repo, "add", ".")
+    added = git_stdout(repo, "diff", "--cached", "--", "text")
+    added_empty = git_stdout(repo, "diff", "--cached", "--abbrev=4", "--", "empty")
     (repo / "text").unlink()
     (repo / "empty").unlink()
     (repo / "asset").write_bytes(b"\0new")
@@ -410,20 +391,20 @@ def test_generated_patch_preserves_deletions_and_uses_target_binary_ids(
         with pytest.raises(SystemExit, match="omits file content"):
             validate(repo, added.partition(marker)[0])
     with pytest.raises(SystemExit, match="omits file content"):
-        validate(repo, git("diff", "--irreversible-delete", "--", "text"))
-    text = git("diff", "--full-index", "--", "text")
-    empty = git("diff", "--abbrev=4", "--", "empty")
+        validate(repo, git_stdout(repo, "diff", "--irreversible-delete", "--", "text"))
+    text = git_stdout(repo, "diff", "--full-index", "--", "text")
+    empty = git_stdout(repo, "diff", "--abbrev=4", "--", "empty")
     for target in (repo, other, tmp_path):
         validate(target, text)
         validate(target, empty)
         validate(target, added)
         validate(target, added_empty)
 
-    binary = git("diff", "--binary", "--", "asset")
+    binary = git_stdout(repo, "diff", "--binary", "--", "asset")
     forward_only = binary.partition(b"\n\n")[0] + b"\n\n"
     validate(repo, forward_only)
     (repo / "asset").write_bytes(b"\0old")
-    subprocess.run(["git", "apply", "--no-index", "-"], cwd=repo, input=forward_only, check=True)
+    git_in(repo, "apply", "--no-index", "-", input=forward_only)
     assert (repo / "asset").read_bytes() == b"\0new"
     index = next(line for line in binary.splitlines() if line.startswith(b"index "))
     with pytest.raises(SystemExit, match="full object IDs"):
