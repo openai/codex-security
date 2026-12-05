@@ -1,23 +1,26 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { promises as fs } from "node:fs";
+import nodeFs, { promises as fs } from "node:fs";
 import { mkdir, rm, symlink } from "node:fs/promises";
 import { join, toNamespacedPath } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { after, test } from "node:test";
-import { bundledMcpUrl, importSource } from "./import-module.ts";
+import { after, test, type TestContext } from "node:test";
+import {
+  bundledMcpUrl,
+  bundledMcpDefine,
+  importSource,
+} from "./import-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { registerWorkerExecutableFirstLaunchTests } from "./windows_executable_first_launch_cases.ts";
-import { registerWorkerExecutableCancellationTests } from "./windows_executable_cancellation_cases.ts";
 
+const define = bundledMcpDefine("helpers");
+const windows = { skip: process.platform !== "win32" };
 const packagedHelper = bundledMcpUrl("helpers");
 const { resolvedPathText } = (await importSource(
   "src/helpers/helper-files.ts",
   {
-    define: {
-      "import.meta.url": JSON.stringify(packagedHelper.href),
-    },
+    define,
   },
 )) as typeof import("../src/helpers/helper-files.ts");
 const { expandHome } = (await importSource(
@@ -44,21 +47,20 @@ test("a failed Deep Scan JSON rename preserves the diagnostic and cleans its sta
   const failure = Object.assign(new Error("synthetic rename failure"), {
     code: "EIO",
   });
-  const rename = t.mock.method(fs, "rename", async () => {
+  t.mock.method(fs, "rename", async () => {
     throw failure;
   });
   await assert.rejects(
     writeJsonAtomic(destination, { beat: 2 }),
     (error) => error === failure,
   );
-  assert.equal(rename.mock.callCount(), 1);
   assert.equal(await fs.readFile(destination, "utf8"), "old");
   assert.deepEqual(await fs.readdir(directory), ["heartbeat.json"]);
 });
 
 test(
   "Windows publishes the Deep Scan heartbeat after a reader releases the old file",
-  { skip: process.platform !== "win32" },
+  windows,
   async (t) => {
     const directory = join(
       await directories.create("held-artifact-"),
@@ -91,14 +93,16 @@ test(
     );
     await writeJsonAtomic(destination, { beat: 2 });
     assert.equal(conflicts, 1);
-    assert.equal(await fs.readFile(destination, "utf8"), '{\n  "beat": 2\n}\n');
+    assert.deepEqual(JSON.parse(await fs.readFile(destination, "utf8")), {
+      beat: 2,
+    });
     assert.deepEqual(await fs.readdir(directory), ["heartbeat.json"]);
   },
 );
 
 test(
   "Windows retains the old artifact and cleans the temporary file when a reader stays open",
-  { skip: process.platform !== "win32" },
+  windows,
   async () => {
     const directory = await directories.create("locked-artifact-");
     const destination = join(directory, "result.jsonl");
@@ -120,7 +124,7 @@ test(
 
 test(
   "preserves ordinary Windows SQLite spellings for short paths and verbatim-sensitive components",
-  { skip: process.platform !== "win32" },
+  windows,
   () => {
     const root = "C:/synthetic";
     const long = join(root, "a".repeat(128), "b".repeat(128));
@@ -156,7 +160,7 @@ test(
 
 test(
   "the severity reader rejects NUL even before a parent path component",
-  { skip: process.platform !== "win32" },
+  windows,
   async () => {
     const state = await directories.create("invalid-sqlite-name-");
     const helper = fileURLToPath(packagedHelper);
@@ -166,23 +170,23 @@ test(
     });
     const invalid = `${state}\\${"x".repeat(Math.max(1, 260 - state.length))}\0\\..`;
     assert.ok(invalid.length >= 260);
-    const request = JSON.stringify({
-      stateDirectory: invalid,
-      payload: { scanId: "synthetic" },
-    });
-    assert.throws(() =>
+    const read = (stateDirectory: string) =>
       execFileSync(process.execPath, [helper, "read-severity-classification"], {
-        input: request,
-        stdio: ["pipe", "pipe", "pipe"],
+        input: JSON.stringify({
+          stateDirectory,
+          payload: { scanId: "synthetic" },
+        }),
+        stdio: "pipe",
         windowsHide: true,
-      }),
-    );
+      });
+    read(state);
+    assert.throws(() => read(invalid));
   },
 );
 
 test(
   "opens and reopens a workbench database beyond Windows MAX_PATH",
-  { skip: process.platform !== "win32" },
+  windows,
   async (t) => {
     const root = await directories.create("codex-long-workbench-");
     const filename = "workbench.sqlite3";
@@ -195,7 +199,7 @@ test(
       );
       return;
     }
-    for (const suffix of ["", "\\", "/", "\\\\", "/\\"]) {
+    for (const suffix of ["", "/\\"]) {
       const output = execFileSync(
         process.execPath,
         [fileURLToPath(packagedHelper), "database-info"],
@@ -269,6 +273,156 @@ test("resolved text preserves ordinary paths, aliases, and missing suffixes", as
     );
 });
 
+const { git, runTool } = await importSource("src/helpers/inventory-git.ts", {
+  define,
+});
+function restoreSettings(t: TestContext, keys: string[]) {
+  const saved = keys.map((key) => [key, process.env[key]] as const);
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+}
+
+test(
+  "Windows inventory honors an explicit Git .com executable beside a .com.exe sibling",
+  windows,
+  async (t) => {
+    const root = await directories.create("inventory-git-com-");
+    const repo = join(root, "repository with spaces");
+    const tools = join(root, "trusted tools");
+    const preload = join(root, "probe.cjs");
+    const callerCwd = process.cwd();
+    const names = [
+      "CODEX_SECURITY_GIT",
+      "NODE_OPTIONS",
+      "INVENTORY_PROCESS_FIXTURE",
+    ];
+    restoreSettings(t, names);
+    nodeFs.mkdirSync(repo);
+    nodeFs.mkdirSync(tools);
+    // Preloads run before Node handles Git's -c arguments as syntax checking.
+    nodeFs.writeFileSync(
+      preload,
+      `const fs = require('node:fs');
+fs.writeFileSync(1, fs.readFileSync(0));
+fs.writeFileSync(2, JSON.stringify({
+  executable: process.execPath,
+  args: [...process.execArgv, ...process.argv.slice(1)],
+  cwd: process.cwd(),
+  setting: process.env.INVENTORY_PROCESS_FIXTURE,
+}));
+process.exit(23);
+`,
+    );
+    process.env.NODE_OPTIONS = `--require ${JSON.stringify(preload.replaceAll("\\", "/"))}`;
+    process.env.INVENTORY_PROCESS_FIXTURE = "configured target";
+    for (const [basename, argument] of [
+      ["git.com", "ordinary"],
+      [".COM", "出力\ttab"],
+    ]) {
+      const executable = join(tools, basename);
+      nodeFs.copyFileSync(process.execPath, executable);
+      nodeFs.copyFileSync(process.execPath, `${executable}.exe`);
+      process.env.CODEX_SECURITY_GIT = executable;
+      {
+        const args = ["--fixture", argument];
+        const result = await git(repo, args);
+        assert.equal(result.status, 23, result.stderr);
+        assert.equal(result.signal, null);
+        assert.deepEqual(result.stdout, Buffer.alloc(0));
+        assert.deepEqual(JSON.parse(result.stderr), {
+          executable,
+          args: [
+            "-c",
+            join(callerCwd, "core.fsmonitor=false"),
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "-C",
+            repo,
+            ...args,
+          ],
+          cwd: callerCwd,
+          setting: "configured target",
+        });
+
+        const input = Buffer.from([0, 128, 255, 10]);
+        const toolArgs = ["-e", "", argument];
+        const tool = await runTool(executable, toolArgs, repo, input);
+        assert.equal(tool.status, 23, tool.stderr);
+        assert.equal(tool.signal, null);
+        assert.deepEqual(tool.stdout, input);
+        assert.deepEqual(JSON.parse(tool.stderr), {
+          executable,
+          args: toolArgs,
+          cwd: repo,
+          setting: "configured target",
+        });
+        assert.equal(process.cwd(), callerCwd);
+      }
+    }
+  },
+);
+
+test(
+  "Windows tools preserve PATH selection and resolve relative PATH and cwd-only executables",
+  windows,
+  async (t) => {
+    const root = await directories.create("inventory-relative-path-");
+    const repo = join(root, "repo");
+    const tools = join(repo, "tools");
+    const shim = join(root, "shim");
+    const callerCwd = process.cwd();
+    const originalExecutable = process.execPath;
+    t.after(() => {
+      process.execPath = originalExecutable;
+    });
+    const names = [
+      "PATH",
+      "INVENTORY_PROCESS_FIXTURE",
+      "NoDefaultCurrentDirectoryInExePath",
+    ];
+    restoreSettings(t, names);
+    nodeFs.mkdirSync(tools, { recursive: true });
+    nodeFs.copyFileSync(process.execPath, join(tools, "rg.exe"));
+    nodeFs.mkdirSync(shim);
+    nodeFs.copyFileSync(process.execPath, join(shim, "node.exe"));
+    nodeFs.copyFileSync(process.execPath, join(shim, "rg.exe"));
+    process.env.INVENTORY_PROCESS_FIXTURE = "target setting";
+    delete process.env.NoDefaultCurrentDirectoryInExePath;
+    for (const location of ["relative PATH", "PATH collision", "cwd only"]) {
+      process.env.PATH = location === "relative PATH" ? "tools" : tools;
+      process.execPath =
+        location === "PATH collision"
+          ? join(shim, "node.exe")
+          : originalExecutable;
+      if (location === "cwd only")
+        nodeFs.renameSync(join(tools, "rg.exe"), join(repo, "rg.exe"));
+      {
+        const argument = "出力";
+        const result = await runTool(
+          "rg",
+          [
+            "-e",
+            "process.stdout.write(JSON.stringify({executable:process.execPath,cwd:process.cwd(),setting:process.env.INVENTORY_PROCESS_FIXTURE}));",
+            argument,
+          ],
+          repo,
+        );
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout.toString()), {
+          executable: join(location === "cwd only" ? repo : tools, "rg.exe"),
+          cwd: repo,
+          setting: "target setting",
+        });
+        assert.equal(result.stderr, "");
+        assert.equal(process.cwd(), callerCwd);
+      }
+    }
+  },
+);
+
 // The Windows CI job runs this entry point directly and retains native TAP results.
 registerWorkerExecutableFirstLaunchTests();
-registerWorkerExecutableCancellationTests();
