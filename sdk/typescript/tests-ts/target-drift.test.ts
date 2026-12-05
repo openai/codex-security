@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, mock, test } from "bun:test";
 import { startHeadDriftMonitor } from "../src/target-drift.js";
 import { repositoryRevision } from "../src/targets.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { gitText } from "./support/shell.js";
+import { git } from "./git-fixture.js";
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures("target-drift-");
 afterEach(cleanup);
@@ -13,38 +13,31 @@ describe("head drift monitor", () => {
     async (operation) => {
       const parent = new AbortController();
       const started = Promise.withResolvers<AbortSignal>();
-      const cancelled = Promise.withResolvers<unknown>();
-      let warnings = 0;
+      const revision = Promise.withResolvers<string>();
+      const onDrift = mock();
       const stop = startHeadDriftMonitor({
         expectedRevision: "before",
         signal: parent.signal,
         readRevision: (signal) => {
           started.resolve(signal);
-          return new Promise((_resolve, reject) => {
-            signal.addEventListener(
-              "abort",
-              () => {
-                cancelled.resolve(signal.reason);
-                reject(signal.reason);
-              },
-              { once: true },
-            );
-          });
+          return revision.promise;
         },
-        onDrift: () => {
-          warnings++;
-        },
+        onDrift,
       });
       try {
         const signal = await started.promise;
-        const reason = new Error("Synthetic scan cancellation");
-        if (operation === "stop") stop();
-        else parent.abort(reason);
-        const actualReason = await cancelled.promise;
-        expect(signal.aborted).toBe(true);
-        if (operation === "abort") expect(actualReason).toBe(reason);
-        else expect(parent.signal.aborted).toBe(false);
-        expect(warnings).toBe(0);
+        const reason = new Error("Scan cancellation");
+        if (operation === "abort") {
+          parent.abort(reason);
+          expect(signal.reason).toBe(reason);
+        } else {
+          stop();
+          expect(signal.aborted).toBe(true);
+          expect(parent.signal.aborted).toBe(false);
+        }
+        revision.resolve("after");
+        await revision.promise;
+        expect(onDrift).not.toHaveBeenCalled();
       } finally {
         stop();
       }
@@ -91,27 +84,14 @@ describe("head drift monitor", () => {
 
   test("warns after a real Git HEAD change", async () => {
     const repository = await temporaryDirectory();
-    gitText(["init", "-q"], { cwd: repository });
+    git(repository, "init", "-q");
     const commit = () =>
-      gitText(
-        [
-          "-c",
-          "user.name=Synthetic Test",
-          "-c",
-          "user.email=synthetic@example.com",
-          "commit",
-          "--allow-empty",
-          "-qm",
-          "Synthetic revision",
-        ],
-        { cwd: repository },
-      );
+      git(repository, "commit", "--allow-empty", "-qm", "Change revision");
     commit();
-    const expectedRevision = await repositoryRevision(repository);
-    expect(expectedRevision).not.toBeNull();
+    const expectedRevision = git(repository, "rev-parse", "HEAD");
     const warned = Promise.withResolvers<void>();
     const stop = startHeadDriftMonitor({
-      expectedRevision: expectedRevision!,
+      expectedRevision,
       readRevision: (signal) => repositoryRevision(repository, signal),
       signal: new AbortController().signal,
       onDrift: () => warned.resolve(),
