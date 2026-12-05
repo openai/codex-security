@@ -19,6 +19,7 @@ import {
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
 import { buildTemporaryServer } from "./build-server.ts";
+import { importSource } from "./import-module.ts";
 import { reviewSurface, workerDraft } from "./scan-draft-fixture.ts";
 
 const sourceServer = await buildTemporaryServer();
@@ -182,10 +183,27 @@ test("supplemental writes respect reserved files and a sealed scan awaiting acce
   });
   assert.ok((await inspect()).content.startsWith(final));
 
+  const { createScanArtifactContext } = await importSource(
+    "src/artifact-context.ts",
+  );
+  const { saveCodexSecurityArtifact } = await importSource(
+    "src/artifact-storage.ts",
+  );
+  const admitted = await createScanArtifactContext(scanId, workbench, {
+    requireRunning: true,
+    requireClaim: true,
+    handoffClaimToken,
+  });
   workbench(["prepare-scan-completion", ...credentials]);
   const sealed = /sealed|stopped/;
-  // A client admitted before preparation can still send a write directly to the workbench.
-  assert.throws(() => write("artifacts/after-seal/proof.txt"), sealed);
+  await assert.rejects(
+    saveCodexSecurityArtifact(
+      admitted,
+      { ...at("artifacts/after-seal/proof.txt"), content },
+      workbench,
+    ),
+    sealed,
+  );
   await assert.rejects(stat(path.join(scanDir, "artifacts/after-seal")), {
     code: "ENOENT",
   });

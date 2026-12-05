@@ -24,17 +24,30 @@ async function checkpoints(root: string) {
   return Promise.all(names.map((name) => readJson(root, "checkpoints", name)));
 }
 
-test("deep progress rejects overflow even outside scope before saving the authored checkpoint", async (t) => {
-  const f = await fixture(t, "deep");
-  Object.assign(f.context.targetContract!.scope as object, {
-    requiredIncludePaths: ["api"],
+for (const layout of ["standard", "deep"] as const) {
+  test(`${layout} progress rejects overflow even outside scope before saving the authored checkpoint`, async (t) => {
+    const f = await fixture(t, layout);
+    Object.assign(f.context.targetContract!.scope as object, {
+      requiredExcludePaths: ["outside"],
+    });
+    await assert.rejects(
+      f.writeFindings([measuredFinding("outside/source.py")]),
+      /non-finite/,
+    );
+    assert.deepEqual(await readdir(f.root), []);
   });
-  await assert.rejects(
-    f.writeFindings([measuredFinding("outside/source.py")]),
-    /non-finite/,
-  );
-  assert.deepEqual(await readdir(f.root), []);
-});
+}
+
+for (const layout of ["standard", "diff"] as const) {
+  test(`${layout} rejects a terminal finding with nested overflow before publishing it`, async (t) => {
+    const f = await fixture(t, layout);
+    await assert.rejects(
+      f.writeFindings([measuredFinding("api/source.py")], { complete: true }),
+      /non-finite/,
+    );
+    assert.deepEqual(await readdir(f.root), []);
+  });
+}
 
 for (const layout of ["worker", "deep"] as const) {
   test(`${layout} terminal drafts reject overflow precisely when the finding survives scoping`, async (t) => {

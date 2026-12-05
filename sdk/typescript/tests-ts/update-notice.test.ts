@@ -1,5 +1,4 @@
 import { createCliTest } from "./support/cli-run.js";
-import { once } from "node:events";
 import {
   copyFileSync,
   existsSync,
@@ -57,7 +56,7 @@ test("interactive update checks read the latest tag from the selected registry a
   }
 });
 
-test("finishing the command aborts the pending registry request", async () => {
+test("finishing the command aborts the registry request without waiting for it to settle", async () => {
   let requestSignal: AbortSignal | undefined;
   const cli = createCliTest(main, { stderr: true });
   const code = await cli.runCli(
@@ -67,16 +66,17 @@ test("finishing the command aborts the pending registry request", async () => {
         checkForUpdate({
           environment: {},
           signal,
-          fetch: async (_url, options) => {
+          fetch: (_url, options) => {
             requestSignal = options!.signal!;
-            await once(requestSignal, "abort");
-            throw requestSignal.reason;
+            return new Promise<Response>(() => {});
           },
         }),
     }),
   );
   expect(code).toBe(0);
   expect(requestSignal?.aborted).toBe(true);
+  expect(requestSignal?.reason.name).toBe("AbortError");
+  expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
   expect(cli.stderr.text()).toBe("");
 });
 
