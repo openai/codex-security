@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 
 const { commandTimeoutMs } = packageSmokeTimeouts();
@@ -53,7 +53,7 @@ export async function verifyInstalledCli(
   version,
   { cwd, env, comSpec = env.ComSpec ?? "cmd.exe" },
 ) {
-  const shim = join(
+  const shim = resolve(
     cwd,
     "node_modules",
     ".bin",
@@ -64,6 +64,15 @@ export async function verifyInstalledCli(
     true,
     `npm must create the published ${name} executable shim.`,
   );
+  if (
+    process.platform === "win32" &&
+    /[&^]/u.test(shim) &&
+    /^SET dp0=%~dp0$/imu.test(await readFile(shim, "utf8"))
+  ) {
+    throw new Error(
+      "npm's Windows CLI shim expands its directory without quotes. Set TEMP to a path without '&' or '^' and rerun the package smoke test.",
+    );
+  }
   function cli(argument) {
     return runSmokeCommand(shim, [argument], {
       cwd,
