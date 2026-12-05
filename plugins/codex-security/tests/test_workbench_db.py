@@ -160,9 +160,12 @@ def budget_scan_fixture(
     paths: list[str] | None = None,
     terminal: bool = True,
     terminal_reason: str = "saturated",
+    extra_files: dict[str, str] | None = None,
 ) -> tuple[Path, Path, Path, str, Path]:
     state_dir, target = empty_target_paths(tmp_path)
     (target / "app.py").write_text("value = request.args['value']\n")
+    for relative_path, content in (extra_files or {}).items():
+        (target / relative_path).write_text(content)
     scan_dir = tmp_path / "scan"
     scan_dir.mkdir(mode=0o700)
     registered = register_scan(
@@ -183,7 +186,9 @@ def budget_scan_fixture(
     )
     discovery = scan_dir / "artifacts" / "02_discovery"
     discovery.mkdir(parents=True, exist_ok=True)
-    (discovery / "in_scope_files.txt").write_text("app.py\n")
+    (discovery / "in_scope_files.txt").write_text(
+        "\n".join(["app.py", *(extra_files or {})]) + "\n"
+    )
     ledger = discovery / "candidate_ledger.jsonl"
     rows = [budget_candidate()] if candidates is None else candidates
     ledger.write_text("".join(f"{json.dumps(row)}\n" for row in rows))
@@ -281,6 +286,8 @@ def test_budget_exhaustion_preserves_unvalidated_discovery_as_deferred_work(
 
     assert coverage["deferred"][0]["id"] == "candidate-1"
     assert coverage["deferred"][0]["paths"] == ["app.py"]
+    assert coverage["deferred"][0]["candidate"] == json.loads(original_ledger)
+    assert coverage["surfaces"][0]["candidateId"] == "candidate-1"
     assert "cost limit" in coverage["deferred"][0]["reason"]
     assert "User input reaches a SQL statement" in coverage["deferred"][0]["reason"]
     assert coverage["surfaces"][0]["disposition"] == "needs_follow_up"
@@ -290,8 +297,11 @@ def test_budget_exhaustion_preserves_unvalidated_discovery_as_deferred_work(
 
 
 def test_budget_exhaustion_preserves_authored_validated_findings(tmp_path: Path) -> None:
-    state_dir, target, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path)
+    state_dir, target, scan_dir, scan_id, ledger = budget_scan_fixture(tmp_path)
     write_deep_contract(scan_dir, scan_id, target, relative_path="app.py")
+    coverage = json.loads((scan_dir / "coverage.json").read_text())
+    coverage["deferred"] = [{"id": "candidate-1", "reason": "Authored review gap."}]
+    (scan_dir / "coverage.json").write_text(json.dumps(coverage))
 
     manifest_path = scan_dir / "scan-manifest.json"
     draft = json.loads(manifest_path.read_text())
@@ -304,8 +314,15 @@ def test_budget_exhaustion_preserves_authored_validated_findings(tmp_path: Path)
     assert completed["findingCount"] == 1
     assert "Unsafe archive extraction" in completed["findings"][0]["title"]
     coverage = read_review_state(state_dir, scan_dir)
+    assert coverage["deferred"][0] == {
+        "id": "candidate-1",
+        "reason": "Authored review gap.",
+    }
+    pending = next(item for item in coverage["deferred"] if item.get("candidateId"))
+    assert pending["id"] != "candidate-1"
+    assert pending["candidateId"] == "candidate-1"
+    assert pending["candidate"] == json.loads(ledger.read_text())
 
-    assert coverage["deferred"][0]["id"] == "candidate-1"
     limitation = "Validation was deferred because the scan reached its cost limit."
     assert json.loads(manifest_path.read_text())["scan"]["scope"]["limitations"] == [
         "The deployment configuration was unavailable.",
@@ -356,7 +373,7 @@ def test_budget_exhaustion_preserves_existing_candidate_decisions(
         assert coverage["deferred"][0]["id"] == "scan-cost-limit"
 
 
-def test_budget_exhaustion_preserves_existing_terminal_surface(tmp_path: Path) -> None:
+def test_budget_exhaustion_preserves_generic_terminal_surface_id_collision(tmp_path: Path) -> None:
     candidate = budget_candidate(validation={"disposition": "suppressed"})
     state_dir, target, scan_dir, scan_id, _ = budget_scan_fixture(tmp_path, candidates=[candidate])
     write_deep_contract(scan_dir, scan_id, target, relative_path="app.py")
@@ -372,8 +389,12 @@ def test_budget_exhaustion_preserves_existing_terminal_surface(tmp_path: Path) -
     assert completed["findingCount"] == 1
     preserved = read_review_state(state_dir, scan_dir)
     assert sum(row["id"] == "candidate-candidate-1" for row in preserved["surfaces"]) == 1
-    assert preserved["surfaces"][1]["disposition"] == "rejected"
-    assert not any(row["id"] == "candidate-1" for row in preserved["deferred"])
+    assert preserved["surfaces"][1] == coverage["surfaces"][1]
+    decision = next(row for row in preserved["surfaces"] if row.get("candidateId"))
+    assert decision["id"] != "candidate-candidate-1"
+    assert decision["candidateId"] == "candidate-1"
+    assert decision["disposition"] == "rejected"
+    assert not any(row.get("candidateId") == "candidate-1" for row in preserved["deferred"])
 
 
 @pytest.mark.parametrize(
@@ -797,7 +818,7 @@ def test_workbench_persists_progress_and_indexes_completed_findings(tmp_path: Pa
         "filesTotal": None,
         "worklistRows": 31,
     }
-    assert updated["scan"]["progress"]["candidates"] == {"reportable": 1}
+    assert updated["scan"]["progress"]["candidates"] == {"reportable": 1, "unresolved": 0}
 
     write_completed_contract(scan_dir, scan_id, target)
     completed = scan_claim_command(state_dir, "complete-scan", scan_id, claim_token)

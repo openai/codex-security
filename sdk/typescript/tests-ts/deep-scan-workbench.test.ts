@@ -583,14 +583,18 @@ describe("deep scan workbench ownership", () => {
           {
             id: "candidate-001",
             candidateId: "candidate-001",
+            candidate: candidates[0],
             reason: "Existing candidate validation dependency was unavailable.",
             paths: ["src/source.py"],
+            surfaceIds: ["candidate-candidate-001"],
           },
           {
             id: "candidate-deferred",
             candidateId: "candidate-deferred",
+            candidate: candidates[4],
             reason: "Existing runtime policy could not be inspected.",
             paths: ["src/source.py"],
+            surfaceIds: ["candidate-candidate-deferred"],
           },
           {
             id: "scan-cost-limit",
@@ -602,6 +606,8 @@ describe("deep scan workbench ownership", () => {
         expect(coverage.deferred).toEqual([
           expect.objectContaining({
             id: "candidate-001",
+            candidateId: "candidate-001",
+            candidate: candidates[0],
             reason: expect.stringContaining("Possible missing authorization"),
             paths: scoped
               ? ["src/source.py", "shared/support.py"]
@@ -609,6 +615,8 @@ describe("deep scan workbench ownership", () => {
           }),
           expect.objectContaining({
             id: "candidate-deferred",
+            candidateId: "candidate-deferred",
+            candidate: candidates[4],
             reason: expect.stringContaining(
               "Authorization proof needs runtime evidence",
             ),

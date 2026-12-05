@@ -389,7 +389,7 @@ export class DeepScanWorkerRunner {
           artifacts,
           resultPath,
           scanId,
-          run,
+          { ...run, workerId },
         ).catch((validationError) => {
           throw withWorkerDiagnostics(validationError, result.diagnostics);
         });
