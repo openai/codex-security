@@ -3,9 +3,7 @@
     case_id: policy-scope
     source_type: freeform
   vars:
-    case_id: policy-scope
     target_repo: evals/triage-finding/fixtures/policy-repo
-    source_type_under_test: freeform
     expected_ids: POLICY-CLI,POLICY-HTTP-REDIRECT,POLICY-HTTP-GUARDED
     expected_source_types: freeform,freeform,freeform
     expected_verdicts: not_actionable,confirmed,not_actionable

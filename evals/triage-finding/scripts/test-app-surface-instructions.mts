@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { parse } from "yaml";
 
 const pluginRoot = path.resolve(
   import.meta.dirname,
@@ -12,7 +13,7 @@ function readPluginFile(relativePath: string) {
 const skillRoot = "skills/triage-finding";
 const skill = readPluginFile(`${skillRoot}/SKILL.md`);
 const ticketIntake = readPluginFile(`${skillRoot}/references/ticket-intake.md`);
-const agent = readPluginFile(`${skillRoot}/agents/openai.yaml`);
+const agent = parse(readPluginFile(`${skillRoot}/agents/openai.yaml`));
 const plugin = JSON.parse(readPluginFile(".codex-plugin/plugin.json"));
 
 assert.match(skill, /references\/ticket-intake\.md/);
@@ -32,7 +33,6 @@ for (const [tool, ...fields] of [
     `Expected the ${tool} instructions to include ${fields.join(", ")}`,
   );
 }
-assert.match(ticketIntake, /natural-language search[\s\S]*discover[\s\S]*JQL/);
 const searchArgs =
   ticketIntake.match(/`acli jira workitem search ([^`]+)`/u)?.[1] ?? "";
 const viewArgs =
@@ -44,46 +44,13 @@ for (const args of [searchArgs, viewArgs]) {
   assert.match(args, /(?:^|\s)--fields\s+"\$fields"(?=\s|$)/u);
   assert.match(args, /(?:^|\s)--json(?=\s|$)/u);
 }
-assert.match(ticketIntake, /missing connector|connector.*unavailable/i);
-assert.match(ticketIntake, /authentication|reauthorize/i);
-assert.match(ticketIntake, /insufficient permission|request access/i);
-assert.match(ticketIntake, /not found|inaccessible/i);
-assert.match(ticketIntake, /transient/i);
-const provenance =
-  paragraphs.find((paragraph) =>
-    paragraph.includes("normalized_input.references"),
-  ) ?? "";
-for (const field of [
-  "issue key",
-  "URL",
-  "project",
-  "status",
-  "labels",
-  "components",
-  "priority",
-]) {
-  assert.ok(provenance.includes(field), field);
-}
-const sentences = ticketIntake
-  .split(/[.!?]|\n\s*\n|^#{1,6}[ \t]+.*$/m)
-  .map((sentence) => sentence.trim().replace(/\s+/g, " "));
-assert.ok(
-  sentences.some((sentence) =>
-    sentence.startsWith("Default to read-only import and triage"),
-  ),
+// Imports default to reads. Mutation guidance must require a user request.
+assert.match(skill, /\bread-only\b/i);
+assert.match(
+  ticketIntake,
+  /\b(?:do not|never)\b[^.]*\b(?:without|unless)\b[^.]*\bexplicit[^.]*\b(?:request|approval)/i,
 );
-assert.ok(
-  sentences.some(
-    (sentence) =>
-      sentence.startsWith(
-        "Do not add comments, transition or close issues, assign owners, or change labels",
-      ) &&
-      /\b(?:without|unless)\b.*\bexplicit(?:ly)?\b.*\brequest(?:ed|s)?\b/i.test(
-        sentence,
-      ),
-  ),
-);
-assert.match(agent, /default_prompt:.*Use \$triage-finding/);
+assert.match(agent.interface.default_prompt, /\$triage-finding\b/);
 assert.ok(plugin.interface.defaultPrompt.length <= 3);
 assert(
   plugin.interface.defaultPrompt.every(

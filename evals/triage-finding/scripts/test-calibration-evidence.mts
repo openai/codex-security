@@ -1,27 +1,14 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import calibrationEvidence from "../assertions/calibration-evidence.mts";
+import grade from "../assertions/calibration-evidence.mts";
 
 const context = {
-  vars: {
-    expected_evidence_terms: ["src/example.js", "abc123"],
-  },
+  vars: { expected_evidence_terms: "src/parser.ts, src/Guard.ts" },
 };
-
-const passing = calibrationEvidence(
-  "The finding is affected. Evidence includes src/example.js and the fixed commit abc123.",
-  context,
-);
-assert.equal(passing.pass, true, passing.reason);
-assert.equal(passing.score, 1);
-
-const failing = calibrationEvidence(
-  "The finding is affected. Evidence includes src/example.js.",
-  context,
-);
-assert.equal(failing.pass, false, "missing evidence terms should fail");
-assert.match(failing.reason, /abc123/);
-assert.ok(failing.score > 0);
-assert.ok(failing.score < 1);
-
-console.log("calibration evidence assertion tests passed");
+const partial = grade("Checked src/parser.ts", context);
+assert.equal(partial.pass, false);
+assert.equal(partial.score, 0.5);
+assert.match(partial.reason, /src\/Guard.ts/);
+const full = grade("Checked src/parser.ts and src/guard.ts", context);
+assert.equal(full.pass, true);
+assert.equal(full.score, 1);
