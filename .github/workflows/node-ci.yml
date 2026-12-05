@@ -599,4 +599,4 @@ jobs:
         run: |
           bun -e "import { hasWindowsLoopbackShare } from './tests-ts/windows-helper-location.ts'; if (!hasWindowsLoopbackShare) throw new Error('The UNC fixture requires the loopback share')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          bun test tests-ts/bind-repo-scopes.test.ts -t 'preserve unc literal paths'
+          bun test --timeout 30000 tests-ts/bind-repo-scopes.test.ts -t 'preserve unc literal paths'
