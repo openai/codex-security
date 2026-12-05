@@ -483,16 +483,18 @@ test("reports cancelled verification shards even when the overall run fails", as
 });
 
 test("the handoff reports its own outcome after successful npm publication", async () => {
-  const f = fixture();
-  f.setRun(2, "node-release", { conclusion: "failure" });
-  f.jobs(2, [job("publish"), job("dispatch GitHub release", "failure")]);
-  await f.update(2);
-  assert.match(f.body(), /Start GitHub publication \| Failed/u);
-  f.jobs(2, [job("publish"), job("dispatch GitHub release", "cancelled")]);
-  await f.update(2);
-  assert.match(f.body(), /Protected npm publication \| Passed/u);
-  assert.match(f.body(), /Start GitHub publication \| Cancelled/u);
-  assert.doesNotMatch(f.body(), /## Automated release complete/u);
+  for (const [conclusion, expected] of [
+    ["failure", /Start GitHub publication \| Failed/u],
+    ["cancelled", /Start GitHub publication \| Cancelled/u],
+  ]) {
+    const f = fixture();
+    f.setRun(2, "node-release", { conclusion: "failure" });
+    f.jobs(2, [job("publish"), job("dispatch GitHub release", conclusion)]);
+    await f.update(2);
+    assert.match(f.body(), /Protected npm publication \| Passed/u);
+    assert.match(f.body(), expected);
+    assert.doesNotMatch(f.body(), /## Automated release complete/u);
+  }
 });
 
 test("resolves publication to the annotated tag and the matching bump", async () => {
