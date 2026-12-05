@@ -1,3 +1,5 @@
+import { normalizeSemgrepFindings } from "../../src/semgrep-findings.js";
+
 // Synthetic scanner output; no Semgrep rule implementations or real findings.
 export function semgrepJson() {
   return {
@@ -74,13 +76,27 @@ export function semgrepSarif() {
   };
 }
 
-export function semgrepPercentPathReports() {
-  const paths = [
+export function projectedSemgrepSarif(
+  repositoryUri: string,
+  sourceRepositoryUrl = repositoryUri,
+  branch?: string,
+) {
+  const input = semgrepSarif();
+  Object.assign(input.runs[0]!, {
+    versionControlProvenance: [{ repositoryUri, branch }],
+  });
+  return normalizeSemgrepFindings(input, { sourceRepositoryUrl }, "local")
+    .findings[0]!;
+}
+
+export function semgrepPercentPathReports(
+  paths = [
     "src/my file.ts",
     "src/my%20file.ts",
     "src/100%.ts",
     "src/100%25.ts",
-  ];
+  ],
+) {
   const json = semgrepJson();
   const jsonResult = json.results[0]!;
   const { fingerprint: _fingerprint, ...extra } = jsonResult.extra;

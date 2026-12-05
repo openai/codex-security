@@ -1,183 +1,102 @@
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { gzipSync } from "node:zlib";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import {
-  listLocalExternalFindings,
-  prepareNormalizedLocalImport,
-} from "../src/external-findings-local.js";
-import { normalizeGitHubDependabotAlerts } from "../src/github-dependabot-findings.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
-import { githubDependabotAlert } from "./support/github-dependabot-fixtures.js";
+import { normalizeGitHubDependabotAlerts as normalize } from "../src/github-dependabot-findings.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
+import { githubDependabotAlert as alert } from "./support/github-dependabot-fixtures.js";
 
-test("two Dependabot alerts for one advisory retain separate repository histories", async () => {
-  await using fixture = await localFindingsFixture({
-    remote: "git@github.com:example/project.git",
-  });
-  const path = join(fixture.root, "dependabot.json.gz");
-  const options = {
-    repository: fixture.repository,
-    provider: "github" as const,
-    sourceKey: "github.com/example/project/dependabot",
+function checkout(remote = "git@github.com:example/project.git") {
+  return localReportFixture(
+    "alerts",
+    { provider: "github", sourceKey: "alerts" },
+    { remote },
+  );
+}
+
+test("two Dependabot occurrences for one GHSA retain independent histories through a move", async () => {
+  await using f = await checkout();
+  const first = { ...alert(1), source: "extra" };
+  const second = alert(2);
+  const save = async (rows: unknown[]) => {
+    await f.writeJson(rows);
+    return (await (await f.prepare()).import()).counts;
   };
-  const dependencies = { environment: fixture.environment };
-  const prepare = async (findings: unknown[]) => {
-    await writeFile(path, gzipSync(JSON.stringify(findings)));
-    return prepareLocalExternalImport(path, options, dependencies);
-  };
-  const importCounts = async (alerts: unknown[]) => {
-    const prepared = await prepare(alerts);
-    return (await prepared.import()).counts;
-  };
-  const first = { ...githubDependabotAlert(1), source: "extra" };
-  const second = githubDependabotAlert(2);
-  const saved = await prepare([first, second]);
-  expect((await saved.import()).counts.created).toBe(2);
-  expect((await importCounts([second, first])).unchanged).toBe(2);
-  const fixed = {
-    ...first,
-    state: "fixed",
-    fixed_at: "2026-01-03T00:00:00Z",
-  };
-  expect((await importCounts([fixed])).updated).toBe(1);
-  expect(await importCounts([])).toEqual({
+  expect((await save([first, second])).created).toBe(2);
+  first.dependency.manifest_path = "moved/package-lock.json";
+  first.state = "fixed";
+  expect(await save([second, first])).toEqual({
     created: 0,
-    updated: 0,
-    unchanged: 0,
+    updated: 1,
+    unchanged: 1,
   });
-  const records = await listLocalExternalFindings(options, dependencies);
-  expect(records.map((record) => record.version).sort()).toEqual([1, 2]);
-  expect(
-    records.every(({ assessment }) => assessment.state === "not_assessed"),
-  ).toBe(true);
-  const other = {
-    ...githubDependabotAlert(3, "example/other"),
-    source: "extra",
-  };
-  await expect(prepare([other])).rejects.toThrow(/configured remote/);
-  const altered = structuredClone(saved.preview);
-  altered.findings[0]!.evidence.details = {
+  await f.writeJson([alert(3, "example/other")]);
+  await expect(f.prepare()).rejects.toThrow("configured remote");
+  const rows = (await f.read()).sort((a, b) =>
+    a.sourceFindingId.localeCompare(b.sourceFindingId),
+  );
+  expect(rows).toMatchObject([
+    {
+      sourceFindingId: "github.com/example/project/dependabot/1",
+      version: 2,
+      evidence: { source_data: first },
+      assessment: { state: "not_assessed" },
+    },
+    {
+      sourceFindingId: "github.com/example/project/dependabot/2",
+      version: 1,
+      evidence: { source_data: second },
+    },
+  ]);
+});
+
+test("normalized Dependabot occurrences bind native and projected rows to the same checkout", async () => {
+  await using f = await checkout();
+  const first = normalize(alert(), "local"),
+    second = normalize(alert(2, "example/other"), "local");
+  const row = first.findings[0]!;
+  const replay = () => f.prepareNormalized(first);
+  row.evidence.details = {
     kind: "sast",
     repository: { url: "https://github.com/example/other" },
   };
+  await expect(replay()).rejects.toThrow("original Dependabot alert");
+  delete row.evidence.details;
+  delete row.evidence.source_data;
   await expect(
-    prepareNormalizedLocalImport(altered, options, dependencies),
-  ).rejects.toThrow(/original Dependabot alert/i);
-  const relabeled = structuredClone(saved.preview);
-  relabeled.findings.splice(1);
-  relabeled.findings[0]!.source_finding_id =
-    saved.preview.findings[1]!.source_finding_id;
-  await expect(
-    prepareNormalizedLocalImport(relabeled, options, dependencies),
-  ).rejects.toThrow(/occurrence|source finding|identity|alert ID/i);
-  const foreign = normalizeGitHubDependabotAlerts(other, "local");
-  await expect(
-    prepareNormalizedLocalImport(foreign, options, dependencies),
-  ).rejects.toThrow(/configured remote/);
-  expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-    records,
-  );
+    f.prepareNormalized({
+      ...first,
+      read: 2,
+      findings: [row, second.findings[0]!],
+    }),
+  ).rejects.toThrow("one GitHub host and repository");
+  row.source_finding_id = second.findings[0]!.source_finding_id;
+  await expect(replay()).rejects.toThrow("source finding ID");
 });
 
-test("normalized local imports bind projected Dependabot occurrences to a single repository", async () => {
-  await using fixture = await localFindingsFixture();
-  const options = {
-    repository: fixture.repository,
-    provider: "github" as const,
-    sourceKey: "alerts",
-  };
-  const deps = { environment: fixture.environment };
-  const first = normalizeGitHubDependabotAlerts(
-    githubDependabotAlert(1),
-    "local",
+test("replaying a partial HTTP Enterprise alert preserves its historical opaque ID and scheme", async () => {
+  await using f = await checkout("http://git.example.test/example/project");
+  const native = alert(1, "example/project", "git.example.test");
+  const url = native.url.replace("https:", "http:");
+  const html_url = native.html_url.replace("https:", "http:");
+  expect(() => normalize({ ...native, html_url }, "local")).toThrow(
+    "API url and html_url",
   );
-  const second = normalizeGitHubDependabotAlerts(
-    githubDependabotAlert(2, "example/other"),
-    "local",
-  );
-  delete first.findings[0]!.evidence.source_data;
-  await expect(
-    prepareNormalizedLocalImport(
-      {
-        ...first,
-        read: 2,
-        findings: [...first.findings, ...second.findings],
-      },
-      options,
-      deps,
-    ),
-  ).rejects.toThrow(/one GitHub host and repository/);
-  first.findings[0]!.source_finding_id = second.findings[0]!.source_finding_id;
-  await expect(
-    prepareNormalizedLocalImport(first, options, deps),
-  ).rejects.toThrow(/source finding ID/);
-});
-
-test("replaying normalized Dependabot evidence keeps the caller's stored ID", async () => {
-  await using fixture = await localFindingsFixture({
-    remote: "https://github.com/example/project",
-  });
-  const alert = githubDependabotAlert();
-  const selection = normalizeGitHubDependabotAlerts(alert, "local");
-  const finding = selection.findings[0]!;
-  finding.source_finding_id = "alert-1";
-  finding.evidence.url = alert.url;
-  const options = {
-    repository: fixture.repository,
-    provider: "github" as const,
-    sourceKey: "alerts",
+  const rows = normalize({ ...native, url, html_url }, "local");
+  const row = rows.findings[0]!;
+  row.source_finding_id = "alert-1";
+  row.evidence.url = url;
+  const replay = () => f.prepareNormalized(rows);
+  await (await replay()).import();
+  row.evidence.source_data = {
+    security_vulnerability: native.security_vulnerability,
   };
-  const deps = { environment: fixture.environment };
-  const importCounts = async () => {
-    const prepared = await prepareNormalizedLocalImport(
-      selection,
-      options,
-      deps,
-    );
-    return (await prepared.import()).counts;
-  };
-  expect((await importCounts()).created).toBe(1);
-  finding.evidence.source_data = {
-    security_vulnerability: alert.security_vulnerability,
-  };
-  expect((await importCounts()).updated).toBe(1);
-  expect((await importCounts()).unchanged).toBe(1);
-  expect(
-    (await listLocalExternalFindings(options, deps)).map(
-      (row) => row.sourceFindingId,
-    ),
-  ).toEqual(["alert-1"]);
-});
-
-test("binds offline HTTP Enterprise alert URLs without changing the repository scheme", async () => {
-  const repository = "git.example.test/example/project";
-  await using fixture = await localFindingsFixture({
-    remote: `http://${repository}`,
-  });
-  const alert = githubDependabotAlert(1, "example/project", "git.example.test");
-  const http = {
-    ...alert,
-    html_url: alert.html_url.replace("https:", "http:"),
-    url: alert.url.replace("https:", "http:"),
-  };
-  const normalized = normalizeGitHubDependabotAlerts(http, "local");
-  const options = {
-    repository: fixture.repository,
-    provider: "github" as const,
-    sourceKey: "alerts",
-  };
-  const deps = { environment: fixture.environment };
-  expect(
-    (await prepareNormalizedLocalImport(normalized, options, deps)).preview
-      .findings[0]!.evidence.url,
-  ).toBe(http.html_url);
-  delete normalized.findings[0]!.evidence.source_data;
-  normalized.findings[0]!.evidence.url = alert.html_url;
-  await expect(
-    prepareNormalizedLocalImport(normalized, options, deps),
-  ).rejects.toThrow(/does not match a configured remote/);
-  expect(() =>
-    normalizeGitHubDependabotAlerts({ ...http, url: alert.url }, "local"),
-  ).toThrow(/API url and html_url/);
+  await (await replay()).import();
+  expect(await f.read()).toMatchObject([
+    {
+      sourceFindingId: "alert-1",
+      version: 2,
+      evidence: { url, source_data: row.evidence.source_data },
+    },
+  ]);
+  delete row.evidence.source_data;
+  row.evidence.url = native.html_url;
+  await expect(replay()).rejects.toThrow("does not match a configured remote");
 });

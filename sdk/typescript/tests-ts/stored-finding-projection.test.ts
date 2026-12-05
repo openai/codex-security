@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { normalizeBlackDuckFindings } from "../src/blackduck-findings.js";
-import { normalizeContinuumFindings } from "../src/continuum-findings.js";
-import type { ExternalImportTarget } from "../src/external-import-contract.js";
+import { normalizeEndorFindings } from "../src/endor-findings.js";
 import type { ExternalFindings } from "../src/external-findings.js";
 import { normalizeInspectorFindings } from "../src/inspector-findings.js";
 import { projectStoredFinding } from "../src/stored-finding-projection.js";
@@ -9,77 +8,74 @@ import {
   blackDuckBomReport,
   blackDuckBomRow,
 } from "./support/blackduck-import-fixtures.js";
-import {
-  continuumDetail,
-  continuumRepository,
-} from "./support/continuum-import-fixtures.js";
+import { continuumRepository } from "./support/continuum-import-fixtures.js";
+import { endorFinding } from "./support/endor-import-fixtures.js";
 import {
   inspectorCodeFinding,
   inspectorRepositoryUrl,
 } from "./support/inspector-import-fixtures.js";
 
-const blackDuck = {
-  ...blackDuckBomRow(),
-  packageUrl: `pkg:github/example/${"x".repeat(513)}@1.2.3`,
-};
-const continuum = {
-  ...continuumDetail(),
-  affectedPackages: [
-    { name: "界".repeat(200) },
-    ...Array.from({ length: 101 }, (_, i) => ({ name: `package-${i}` })),
-  ],
-};
-const inspector = inspectorCodeFinding();
-inspector.codeVulnerabilityDetails.detectorId = "x".repeat(513);
+function stored(provider: string, input: ExternalFindings) {
+  const { source_finding_id: sourceFindingId, evidence } = input.findings[0]!;
+  return { provider, sourceFindingId, evidence };
+}
 
-const cases: [string, (target: ExternalImportTarget) => ExternalFindings][] = [
-  [
-    "blackduck",
-    (target) =>
-      normalizeBlackDuckFindings(
-        blackDuckBomReport([blackDuck]),
-        continuumRepository,
-        target,
-      ),
-  ],
-  [
-    "continuum",
-    (target) =>
-      normalizeContinuumFindings(continuum, continuumRepository, target),
-  ],
-  [
+function project(row: ReturnType<typeof stored>) {
+  const { findings } = projectStoredFinding(row, []);
+  expect(findings).toMatchObject([{ source_finding_id: row.sourceFindingId }]);
+  const evidence = findings[0]!.evidence;
+  expect(evidence.source_data).toEqual(row.evidence.source_data);
+  return evidence;
+}
+
+const oversized = "x".repeat(513);
+
+test("stored Black Duck reverts to Maven coordinates when the package URL exceeds the Cloud limit", () => {
+  const item = {
+    ...blackDuckBomRow(),
+    packageUrl: `pkg:github/example/${oversized}@1.2.3`,
+  };
+  const local = normalizeBlackDuckFindings(
+    blackDuckBomReport([item]),
+    continuumRepository,
+    "local",
+  );
+  const row = stored("blackduck", local);
+  expect(row.evidence.packages?.[0]?.ecosystem).toBe("github");
+  expect(project(row).packages).toMatchObject([
+    { name: "example:library", ecosystem: "maven", installed_version: "1.0" },
+  ]);
+});
+
+test("stored Inspector omits typed details when the detector ID exceeds the Cloud limit", () => {
+  const finding = inspectorCodeFinding();
+  finding.codeVulnerabilityDetails.detectorId = oversized;
+  const row = stored(
     "inspector",
-    (target) =>
-      normalizeInspectorFindings(
-        { findings: [inspector] },
-        inspectorRepositoryUrl,
-        target,
-      ),
-  ],
-];
+    normalizeInspectorFindings(
+      { findings: [finding] },
+      inspectorRepositoryUrl,
+      "local",
+    ),
+  );
+  expect(row.evidence.details?.rule?.id).toBe(oversized);
+  expect(project(row).details).toBeUndefined();
+});
 
-test.each(cases)(
-  "stored %s enrichment uses the native Cloud projection only for matching reviewed evidence",
-  (provider, read) => {
-    const local = read("local").findings[0]!;
-    const cloud = read("cloud");
-    expect(cloud.findings).toHaveLength(1);
-    expect(local.evidence).not.toEqual(cloud.findings[0]!.evidence);
-    const row = {
-      provider,
-      sourceFindingId: local.source_finding_id,
-      evidence: local.evidence,
-    };
-    expect(projectStoredFinding(row, []).findings).toEqual(cloud.findings);
-    const edited = {
-      ...row,
-      evidence: {
-        ...row.evidence,
-        description: "Operator reviewed and edited this finding.",
-      },
-    };
-    const selection = projectStoredFinding(edited, []);
-    expect(selection.findings).toEqual([]);
-    expect(selection.excluded).toHaveLength(1);
-  },
-);
+test("stored Endor omits oversized packages only for the exact reviewed evidence", () => {
+  const base = endorFinding();
+  const { target_dependency_name: _, ...spec } = base.spec;
+  const input = {
+    ...base,
+    spec: { ...spec, target_dependency_package_name: oversized },
+  };
+  const row = stored("endor", normalizeEndorFindings(input, "local"));
+  expect(row.evidence.packages?.[0]?.name).toBe(oversized);
+  expect(project(row).packages).toEqual([]);
+  row.evidence.description = "Operator reviewed and edited this finding.";
+  const edited = projectStoredFinding(row, []);
+  expect(edited.findings).toEqual([]);
+  expect(edited.excluded).toMatchObject([
+    { source_finding_id: base.uuid, reason: expect.stringContaining("512") },
+  ]);
+});

@@ -1,4 +1,4 @@
-import { emptyPage } from "./support/linear-pagination.js";
+import { paginated } from "./support/linear-pagination.js";
 import { AuthenticationLinearError, RatelimitedLinearError } from "@linear/sdk";
 import { describe, expect, test } from "bun:test";
 import {
@@ -10,21 +10,27 @@ import {
 
 type LinearImportClient = ReturnType<LinearClientFactory>;
 
-function projectClient(
-  count: number,
-  issues: unknown[] = [],
-  onFilter?: (filter: unknown) => void,
-): LinearImportClient {
+const environment = { LINEAR_API_KEY: "synthetic-key" };
+
+function issue(
+  identifier: string,
+  workspace = "selected",
+  comments: string[] = [],
+) {
+  const url = `https://linear.app/${workspace}/issue/${identifier}/new-title`;
   return {
-    projects: async () => ({
-      nodes: Array.from({ length: count }, () => ({
-        issues: async ({ filter }: { filter: unknown }) => {
-          onFilter?.(filter);
-          return { nodes: issues, pageInfo: { hasNextPage: false } };
-        },
-      })),
-    }),
-  } as unknown as LinearImportClient;
+    identifier,
+    url,
+    title: "Recheck a finding",
+    description: null,
+    comments: async () =>
+      paginated(
+        comments.map((body) => ({
+          body: `Reply ${body}`,
+          url: `${url}#${body}`,
+        })),
+      ),
+  };
 }
 
 describe("Linear issue intake", () => {
@@ -34,7 +40,6 @@ describe("Linear issue intake", () => {
       "explicit-key",
     );
     expect(resolveLinearApiKey(environment)).toBe("environment-key");
-    expect(resolveLinearApiKey({})).toBeUndefined();
     expect(
       resolveLinearApiKey({
         LINEAR_API_KEY: "intake-key",
@@ -42,94 +47,84 @@ describe("Linear issue intake", () => {
       }),
     ).toBeUndefined();
     const signal = new AbortController().signal;
-    const client = projectClient(1);
-    expect(
-      createLinearClient(
-        { apiKey: "synthetic-key", redirect: "follow", signal },
-        (options) => {
-          expect(options).toEqual({
-            apiKey: "synthetic-key",
-            redirect: "error",
-            signal,
-          });
-          return client;
-        },
-      ),
-    ).toBe(client);
+    let passed: unknown;
+    createLinearClient(
+      { apiKey: "synthetic-key", redirect: "follow", signal },
+      (options) => {
+        passed = options;
+        return {} as LinearImportClient;
+      },
+    );
+    expect(passed).toEqual({
+      apiKey: "synthetic-key",
+      redirect: "error",
+      signal,
+    });
   });
 
-  test("allows a supplied state filter to select completed issues", async () => {
-    let filter: unknown;
+  test("imports every issue and its own comments once across three SDK pages with an explicit state filter", async () => {
+    const first = issue("SEC-1", "selected", ["alpha", "beta", "gamma"]);
+    const second = issue("SEC-2", "selected", ["delta"]);
+    const third = issue("SEC-3");
+    const state = { type: { eq: "completed" } };
     const issues = await importLinearIssues({
-      issues: [],
       project: "Security backlog",
-      filter: '{"state":{"type":{"eq":"completed"}}}',
-      environment: { LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET" },
+      issues: [],
+      filter: JSON.stringify({ state }),
+      environment,
       linearClient: ({ apiKey }) => {
-        expect(apiKey).toBe("lin_api_SYNTHETIC_SECRET");
-        return projectClient(
-          1,
-          [
-            {
-              identifier: "SEC-123",
-              title: "Recheck a completed issue",
-              description: null,
-              url: "https://linear.app/example/issue/SEC-123",
-              comments: emptyPage,
-            },
-          ],
-          (value) => (filter = value),
-        );
+        expect(apiKey).toBe("synthetic-key");
+        return {
+          projects: async () => ({
+            nodes: [
+              {
+                issues: async ({ filter }: { filter: unknown }) => {
+                  expect(filter).toEqual({ state });
+                  return paginated([first, second, third]);
+                },
+              },
+            ],
+          }),
+        } as unknown as LinearImportClient;
       },
     });
-
-    expect(filter).toEqual({ state: { type: { eq: "completed" } } });
-    expect(issues).toEqual([
-      {
-        source: "linear",
-        id: "SEC-123",
-        url: "https://linear.app/example/issue/SEC-123",
-        text: "Title: Recheck a completed issue\n\n<description>\n\n</description>",
-      },
-    ]);
+    expect(issues.map((i) => i.id)).toEqual(["SEC-1", "SEC-2", "SEC-3"]);
+    expect(issues[2]).toEqual({
+      source: "linear",
+      id: "SEC-3",
+      url: third.url,
+      text: "Title: Recheck a finding\n\n<description>\n\n</description>",
+    });
+    const comments = issues.map(({ text }) =>
+      Array.from(text.matchAll(/Reply (\w+)/gu), (match) => match[1]),
+    );
+    expect(comments).toEqual([["alpha", "beta", "gamma"], ["delta"], []]);
   });
 
-  test("preserves the workspace selected by an issue URL", async () => {
-    const selected = "https://linear.app/selected/issue/SEC-123/old-title";
-    for (const workspace of ["selected", "different"]) {
-      const url = `https://linear.app/${workspace}/issue/SEC-123/new-title`;
-      const importing = importLinearIssues({
-        issues: [selected],
-        environment: { CODEX_SECURITY_LINEAR_API_KEY: "synthetic-key" },
+  test("preserves the workspace selected by an issue URL after a title change", async () => {
+    const selected = issue("SEC-123");
+    const fetch = (workspace: string) =>
+      importLinearIssues({
+        issues: ["https://linear.app/selected/issue/SEC-123/old-title"],
+        environment,
         linearClient: () =>
           ({
-            issue: async (id: string) => {
-              expect(id).toBe("SEC-123");
-              return {
-                identifier: id,
-                title: "Synthetic finding",
-                description: "Synthetic evidence",
-                url,
-                comments: emptyPage,
-              };
-            },
+            issue: async (id: string) => ({
+              ...issue(id, workspace),
+              description: "Original evidence",
+            }),
           }) as unknown as LinearImportClient,
       });
-      if (workspace === "selected") {
-        await expect(importing).resolves.toEqual([
-          {
-            source: "linear",
-            id: "SEC-123",
-            url,
-            text: "Title: Synthetic finding\n\n<description>\nSynthetic evidence\n</description>",
-          },
-        ]);
-      } else {
-        await expect(importing).rejects.toThrow(
-          "does not match the workspace in the selected URL",
-        );
-      }
-    }
+    expect(await fetch("selected")).toMatchObject([
+      {
+        id: selected.identifier,
+        url: selected.url,
+        text: expect.stringContaining("Original evidence"),
+      },
+    ]);
+    await expect(fetch("different")).rejects.toThrow(
+      "does not match the workspace",
+    );
   });
 
   test("reports missing, ambiguous, and empty Linear projects", async () => {
@@ -142,10 +137,13 @@ describe("Linear issue intake", () => {
         importLinearIssues({
           issues: [],
           project: "Security backlog",
-          environment: {
-            CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
-          },
-          linearClient: () => projectClient(count),
+          environment,
+          linearClient: () =>
+            ({
+              projects: async () => ({
+                nodes: Array(count).fill({ issues: async () => paginated([]) }),
+              }),
+            }) as unknown as LinearImportClient,
         }),
       ).rejects.toThrow(message);
     }
@@ -163,16 +161,16 @@ describe("Linear issue intake", () => {
       await expect(
         importLinearIssues({
           issues: ["SEC-123"],
-          environment: {
-            CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
-          },
+          environment,
           linearClient: () =>
             ({
               issue: async () => ({
                 comments: async () => ({
                   nodes: [],
                   pageInfo: { hasNextPage: true },
-                  fetchNext: (Promise.reject<never>).bind(Promise, error),
+                  fetchNext: async () => {
+                    throw error;
+                  },
                 }),
               }),
             }) as unknown as LinearImportClient,

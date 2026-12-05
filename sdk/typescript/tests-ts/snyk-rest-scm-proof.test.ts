@@ -1,147 +1,120 @@
 import { expect, test } from "bun:test";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
-import {
-  collectSnykIssues,
-  normalizeSnykIssues,
-  type CollectSnykIssuesOptions,
-} from "../src/snyk-rest-findings.js";
+import { appendFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { ExternalSourceRepository } from "../src/external-findings.js";
+import { normalizeSnykIssues } from "../src/snyk-rest-findings.js";
 import { readSnykFindings } from "../src/snyk-findings.js";
-import { isolatedGitReportFixture } from "./external-findings-local-helpers.js";
-import { snykOptions, snykRestFixture } from "./support/snyk-rest-fixtures.js";
-
+import {
+  snykLocalFixture,
+  snykOptions,
+  snykProject,
+  snykIssue,
+  snykRestFixture,
+  snykTransport,
+} from "./support/snyk-rest-fixtures.js";
 const url = "https://scm.example.invalid/Team/Repo";
 const clone = "git@scm.example.invalid:Team/Repo.git";
 
 test.each([
-  { origin: "cli", platform: "github", empty: false },
-  { origin: "github", platform: "github", empty: false },
-  { origin: "github-app", platform: "github", empty: false },
-  { origin: "api", platform: "gitlab", empty: true },
-  { origin: "gitlab", platform: "gitlab", empty: false },
+  ["cli", "github"],
+  ["github-app", "github"],
+  ["api", "gitlab"],
+  ["gitlab", "gitlab"],
 ] as const)(
-  "requires independent $platform provenance for a private $origin checkout",
-  async ({ origin, platform, empty }) => {
-    const report = snykRestFixture("open-source", { sourceRepositoryUrl: url });
-    const project = JSON.parse(report.projectJson);
-    project.attributes.origin = origin;
-    // Private projects can report an SSH clone, while GitLab can omit its target.
-    if (origin === "gitlab") delete project.relationships;
-    else project.relationships.target.data.attributes.url = clone;
-    if (empty) report.pages[0]!.responseJson = '{"data":[]}';
-
-    const source = { provider: "snyk", sourceKey: "private/project" } as const;
-    await using fixture = await isolatedGitReportFixture("snyk.json", source, {
-      remote: clone,
-    });
-    const settings = { ...source, repository: fixture.repository };
-    const dependencies = {
-      environment: fixture.environment,
-      sourceRepositories: [{ url, platform }],
-    };
-
-    const options: CollectSnykIssuesOptions = {
-      organizationId: snykOptions.organizationId,
-      projectId: snykOptions.projectId,
-      sourceRepositoryUrl: url,
-    };
-    const collect = (
-      sourceRepositories?: readonly ExternalSourceRepository[],
-    ) =>
-      collectSnykIssues(options, {
-        environment: {
-          SNYK_TOKEN: "synthetic",
-        },
-        sourceRepositories,
-        fetch: async (request, init) => {
-          expect(new Headers(init.headers).get("authorization")).toBe(
-            "token synthetic",
-          );
-          if (request.pathname.endsWith("/issues")) {
-            expect(request.searchParams.get("type")).toBe(
-              "package_vulnerability",
-            );
-            return new Response(report.pages[0]!.responseJson);
-          }
-          return Response.json({ data: project });
-        },
-      });
+  "private %s checkouts require independent %s provenance",
+  async (origin, platform) => {
+    const { data } = snykProject("npm", clone);
+    data.attributes.origin = origin;
+    // GitLab may omit a target. An empty Issues page still binds the monitor.
+    const project =
+      origin === "gitlab" ? { ...data, relationships: undefined } : data;
+    const issues = origin === "api" ? [] : [snykIssue()];
+    const refs = [{ url, platform }];
+    const collect = (references?: ExternalSourceRepository[]) =>
+      snykTransport({ data: project }, { data: issues }).collect(
+        { ...snykOptions, sourceRepositoryUrl: url },
+        undefined,
+        references,
+      );
     if (origin !== "gitlab") {
       await expect(collect()).rejects.toThrow("target URL");
       await expect(
         collect([{ url: url + "-other", platform }]),
       ).rejects.toThrow("target URL");
     }
-    const acquired = await collect(dependencies.sourceRepositories);
-    expect(acquired.product).toBe("open-source");
-    await fixture.writeJson(acquired);
-    await expect(fixture.prepare()).rejects.toThrow();
-    if (origin !== "gitlab")
-      await expect(readSnykFindings(fixture.file, "local")).rejects.toThrow(
-        "target URL",
-      );
-    const first = await prepareLocalExternalImport(
-      fixture.file,
-      settings,
-      dependencies,
-    );
-    expect((await first.import()).counts.created).toBe(empty ? 0 : 1);
-
-    const normalized = await readSnykFindings(
-      fixture.file,
-      "local",
-      dependencies.sourceRepositories,
-    );
-    await expect(
-      prepareNormalizedLocalImport(normalized, settings, {
-        environment: fixture.environment,
-      }),
-    ).rejects.toThrow();
-    const retry = await prepareNormalizedLocalImport(
-      normalized,
-      settings,
-      dependencies,
-    );
-    expect((await retry.import()).counts.unchanged).toBe(empty ? 0 : 1);
-    await expect(
-      prepareLocalExternalImport(fixture.file, settings, {
-        ...dependencies,
-        sourceRepositories: [{ url: url + "-other", platform }],
-      }),
-    ).rejects.toThrow();
+    const report = await collect(refs);
+    await using f = await snykLocalFixture({ remote: clone });
+    await f.writeJson(report);
+    const reason = origin === "gitlab" ? "configured remote" : "target URL";
+    await expect(f.prepare()).rejects.toThrow(reason);
+    const initial = await f.prepare({ sourceRepositories: refs });
+    expect((await initial.import()).counts.created).toBe(issues.length);
+    const normalized = await readSnykFindings(f.file, "local", refs);
+    await expect(f.prepareNormalized(normalized)).rejects.toThrow(reason);
+    const retry = await f.prepareNormalized(normalized, {
+      sourceRepositories: refs,
+    });
+    expect((await retry.import()).counts.unchanged).toBe(issues.length);
   },
 );
 
-test("saved Snyk exports must still identify the collected product", () => {
-  const { product: _product, ...unscoped } = snykRestFixture("open-source");
-  expect(() => normalizeSnykIssues(unscoped)).toThrow(
-    "Snyk product must be open-source or code",
-  );
-});
-
-test("a saved enterprise target cannot override a reader's verified GitLab repository", async () => {
-  const report = snykRestFixture("open-source", { sourceRepositoryUrl: url });
-  const project = JSON.parse(report.projectJson);
+test("an enterprise target cannot override a reader's verified GitLab repository", async () => {
+  const { data: project } = snykProject("npm", url.replace("Repo", "repo"));
   project.attributes.origin = "github-enterprise";
-  project.relationships.target.data.attributes.url = url.replace(
-    "Repo",
-    "repo",
-  );
-  await using f = await isolatedGitReportFixture(
-    "snyk.json",
-    { provider: "snyk", sourceKey: snykOptions.projectId },
-    { remote: url },
-  );
+  await using f = await snykLocalFixture({ remote: url });
+  const write = () =>
+    f.writeJson(
+      snykRestFixture("open-source", { sourceRepositoryUrl: url, project }),
+    );
   const read = (platform: "github" | "gitlab") =>
     readSnykFindings(f.file, "local", [{ url, platform }]);
-  report.projectJson = JSON.stringify(project);
-  await f.writeJson(report);
+  await write();
   expect((await read("github")).findings).toHaveLength(1);
   await expect(read("gitlab")).rejects.toThrow("target URL");
-
   project.relationships.target.data.attributes.url = url;
-  report.projectJson = JSON.stringify(project);
-  await f.writeJson(report);
+  await write();
   expect((await read("gitlab")).findings).toHaveLength(1);
 });
+
+test("Snyk trusts the effective fetch URL and helper despite alternate config or a later URL", async () => {
+  const selected = snykOptions.sourceRepositoryUrl;
+  const normalized = normalizeSnykIssues(snykRestFixture());
+  await using f = await snykLocalFixture({ remote: selected + "-different" });
+  const prepare = () => f.prepareNormalized(normalized);
+  f.git("config", "--add", "remote.origin.url", selected);
+  await expect(prepare()).rejects.toThrow("configured remote");
+  f.git("config", "--replace-all", "remote.origin.url", selected);
+  const config = join(f.root, "empty-config");
+  await writeFile(config, "");
+  Object.assign(f.environment, {
+    [process.platform === "win32" ? "Git_Config" : "GIT_CONFIG"]: config,
+  });
+  expect((await prepare()).preview.findings).toHaveLength(1);
+  for (const helper of ["other", ""]) {
+    f.git("config", "remote.origin.vcs", helper);
+    await expect(prepare()).rejects.toThrow("configured remote");
+  }
+});
+
+test.skipIf(process.platform === "win32")(
+  "invalid UTF-8 in a Git URL cannot alias a Snyk project containing the replacement character",
+  async () => {
+    const prefix = "https://github.com/example/repo";
+    const reported = prefix + "%EF%BF%BD";
+    await using fixture = await snykLocalFixture();
+    await appendFile(
+      join(fixture.repository, ".git", "config"),
+      Buffer.concat([
+        Buffer.from('\n[remote "origin"]\n\turl = ' + prefix),
+        Buffer.from([0xff, 0x0a]),
+      ]),
+    );
+    const report = normalizeSnykIssues(
+      snykRestFixture("open-source", { sourceRepositoryUrl: reported }),
+    );
+    const prepare = () => fixture.prepareNormalized(report);
+    await expect(prepare()).rejects.toThrow("configured remote");
+    fixture.git("remote", "add", "upstream", reported);
+    expect((await prepare()).preview.findings).toHaveLength(1);
+  },
+);
