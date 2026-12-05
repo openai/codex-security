@@ -9,22 +9,16 @@ import {
   completedVulnerability,
   type AnalyzerBatch,
 } from "../../src/exploitability/check-output.js";
-import { exploitabilityAnalysisSchema } from "../../src/exploitability/report/schema.js";
-import type { DependencyTarget } from "../../src/exploitability/source-identity.js";
+import type { ExploitabilityAnalysis } from "../../src/exploitability/report/schema.js";
 import type {
   DependencyReviewReference,
-  Finding,
-} from "../../src/exploitability/report/model.js";
-type DependencyCoverageDisposition = Extract<
-  Finding,
-  { kind: "coverage" }
->["item"];
-type ReviewedDependencyUse = Extract<Finding, { kind: "use" }>["item"];
+  ReviewedDependencyUse,
+} from "../../src/exploitability/reachability.js";
+type Coverage = NonNullable<ExploitabilityAnalysis["coverage"]>;
+type DependencyCoverageDisposition = Coverage["dispositions"][number];
+type SourceRef = Extract<DependencyReviewReference, { kind: "source" }>;
 
-export const sourceRef = (
-  path = "src/handler.ts",
-  line = 5,
-): Extract<DependencyReviewReference, { kind: "source" }> => ({
+export const sourceRef = (path = "src/handler.ts", line = 5): SourceRef => ({
   kind: "source",
   path,
   startLine: line,
@@ -55,6 +49,14 @@ export const service = (
   name: string,
   ref: DependencyReviewReference = sourceRef(),
 ) => ({ id, name, source: "synthetic service catalog", evidence: [ref] });
+function cited({ path, startLine, endLine }: SourceRef) {
+  return {
+    evidence: [{ path, startLine, endLine, supports: [] }],
+    observations: [],
+    trace: [],
+    services: [],
+  };
+}
 export function reviewed(
   n: number,
   override: Partial<ReviewedDependencyUse> = {},
@@ -67,17 +69,7 @@ export function reviewed(
     verdict: "unknown",
     deployment: "unknown",
     reason: `Handler ${n} reaches the codec; its selected runtime setting is unverified.`,
-    evidence: [
-      {
-        path: ref.path,
-        startLine: n + 1,
-        endLine: n + 1,
-        supports: [],
-      },
-    ],
-    observations: [],
-    trace: [],
-    services: [],
+    ...cited(ref),
     place: place(),
     decidingEvidence: [ref],
     ...override,
@@ -92,75 +84,58 @@ export function unresolved(
     kind: "unresolved",
     location: `Parser ${n}`,
     reason: `The parser ${n} handoff to the affected decoder is unverified.`,
-    evidence: [
-      {
-        path: ref.path,
-        startLine: n + 1,
-        endLine: n + 1,
-        supports: [],
-      },
-    ],
-    observations: [],
-    trace: [],
-    services: [],
+    ...cited(ref),
     decidingEvidence: [ref],
     ...override,
   };
 }
+type RepositoryFixture = Coverage & {
+  cve: string;
+  findings: ReviewedDependencyUse[];
+  target?: AnalyzerBatch["target"];
+  claims?: ExploitabilityAnalysis["claims"];
+  claimEvidence?: ExploitabilityAnalysis["evidence"];
+  advisoryDetails?: NonNullable<
+    ExploitabilityAnalysis["audit"]
+  >["advisoryDetails"];
+};
 export function report(
-  uses: ReviewedDependencyUse[],
-  coverage: DependencyCoverageDisposition[] = [],
-) {
+  findings: ReviewedDependencyUse[],
+  dispositions: DependencyCoverageDisposition[] = [],
+): RepositoryFixture {
   return {
     cve: "CVE-2099-44001",
-    usage: null,
-    uses,
-    coverage,
-    limitations: [] as string[],
-    assumptions: [] as string[],
+    findings,
+    dispositions,
+    limitations: [],
+    assumptions: [],
     searches: [],
   };
 }
-type RepositoryFixture = ReturnType<typeof report> & {
-  target?: DependencyTarget;
-  claims?: unknown;
-  claimEvidence?: unknown;
-  advisoryDetails?: unknown;
-};
-export function repositoryBatch(input: RepositoryFixture): AnalyzerBatch {
-  const {
-    cve,
-    target,
-    uses,
-    coverage,
-    limitations,
-    assumptions,
-    searches,
-    claims,
-    claimEvidence,
-    usage,
-    advisoryDetails,
-  } = input;
+export function repositoryBatch({
+  cve,
+  target,
+  findings,
+  claims,
+  claimEvidence,
+  advisoryDetails,
+  ...coverage
+}: RepositoryFixture): AnalyzerBatch {
   return {
     status: "complete",
     target,
     vulnerabilities: [
       completedVulnerability(
         { kind: "advisory", id: cve },
-        exploitabilityAnalysisSchema.parse({
+        {
           analyzer: "repository",
           status: "complete",
           claims,
           evidence: claimEvidence,
-          coverage: {
-            dispositions: coverage,
-            limitations,
-            assumptions,
-            searches,
-          },
-          audit: { advisoryDetails, usage },
-        }),
-        uses,
+          coverage,
+          audit: { advisoryDetails, usage: null },
+        },
+        findings,
       ),
     ],
   };
@@ -204,23 +179,18 @@ export function synthesisAnswer(prompt: string) {
 
 // Attach each excerpt via the same claim and source references as saved reports.
 export function withExcerpts(
-  input: ReturnType<typeof report>,
+  input: RepositoryFixture,
   ...excerpts: string[][]
 ) {
-  const items = [...input.uses, ...input.coverage];
-  const sources: Record<
-    string,
-    {
-      path: string;
-      startLine: number;
-      endLine: number;
-      commit?: string;
-      excerpt: string;
-    }
-  > = {};
+  const findings = input.findings.map((item) => ({ ...item }));
+  const dispositions = input.dispositions.map((item) => ({ ...item }));
+  const items = [...findings, ...dispositions];
+  const sources: Record<string, Omit<SourceRef, "kind"> & { excerpt: string }> =
+    {};
   const claims = excerpts.map((texts, i) => {
     const item = items[i]!;
     const ref = { id: `evidence-${i}`, revision: 1, hash: "b".repeat(64) };
+    item.supportingClaims = [ref];
     const sourceIds = texts.map((excerpt, j) => {
       const id = `cite-${i}-${j}`;
       const cite = item.evidence[j];
@@ -230,28 +200,17 @@ export function withExcerpts(
     });
     return {
       ...ref,
-      state: "approved",
+      state: "approved" as const,
       payload: { fact: "Source range reviewed." },
       dependencies: [],
       decision: { reason: "Source verified", evidenceKeys: [] },
       evidence: { sourceIds, receiptIds: [] },
     };
   });
-  const bind = <
-    T extends ReviewedDependencyUse | DependencyCoverageDisposition,
-  >(
-    item: T,
-    i: number,
-  ) => {
-    const claim = claims[i];
-    if (!claim) return item;
-    const { id, revision, hash } = claim;
-    return { ...item, supportingClaims: [{ id, revision, hash }] };
-  };
   return {
     ...input,
-    uses: input.uses.map(bind),
-    coverage: input.coverage.map((c, i) => bind(c, input.uses.length + i)),
+    findings,
+    dispositions,
     claims,
     claimEvidence: { sources, receipts: {} },
   };
