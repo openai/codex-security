@@ -323,23 +323,31 @@ for (const operation of ["patch", "validation"] as const) {
   test.each([
     ["valid result", "completed", true],
     ["invalid JSON", "failed", true],
+    ["invalid schema", "failed", true],
     ["canceled on completion", "canceled", true],
     ["canceled after completion", "canceled", true],
     ["nonzero exit before completion", "failed", false],
     ["nonzero exit after completion", "failed", true],
     ["absent usage", "completed", false],
+    ["null usage", "completed", false],
   ] as const)(
     `preserves SDK ${operation} usage with %s`,
     async (ending, outcome, measured) => {
       const result = operation === "patch" ? patchResult : validationResult;
-      const response =
-        ending === "invalid JSON" ? "not JSON" : JSON.stringify(result);
+      let response = JSON.stringify(result);
+      if (ending === "invalid JSON") response = "not JSON";
+      if (ending === "invalid schema")
+        response = JSON.stringify(
+          operation === "patch"
+            ? { ...patchResult, verificationReport: " " }
+            : { ...validationResult, disposition: "invalid" },
+        );
       const fixture = await completedUsageFixture(
         await temporaryDirectory(),
         operation,
         ending,
         response,
-        completionUsage,
+        ending === "null usage" ? null : completionUsage,
       );
       await using client = fixture.client;
       const onMeasurement = mock();
@@ -362,7 +370,7 @@ for (const operation of ["patch", "validation"] as const) {
         await expect(pending).rejects.toBeInstanceOf(ScanInterruptedError);
       } else {
         const error =
-          ending === "invalid JSON"
+          ending === "invalid JSON" || ending === "invalid schema"
             ? `Finding ${operation} returned an invalid result.`
             : `Codex Exec exited with code 17: Synthetic ${operation} child exit diagnostic.`;
         await expect(pending).rejects.toThrow(error);

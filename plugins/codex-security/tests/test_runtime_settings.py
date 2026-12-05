@@ -11,6 +11,13 @@ deep = load_script("deep_scan_config")
 storage = load_script("workbench/storage")
 
 
+def test_toml_backport_parses_settings_without_stdlib_parser(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tomli", deep.tomllib)
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    parser = load_script("workbench/runtime_toml").tomllib
+    assert parser.loads("[deep_scan]\nworkers = 4") == {"deep_scan": {"workers": 4}}
+
+
 @pytest.mark.parametrize("configured", [None, "  "])
 def test_config_and_state_share_blank_home_semantics(tmp_path, monkeypatch, configured):
     monkeypatch.setenv("HOME", str(tmp_path))

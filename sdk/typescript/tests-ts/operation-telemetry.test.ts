@@ -166,57 +166,63 @@ test("rejected workflow state paths leave sealed artifacts unchanged", async () 
   });
 });
 
-test("saved workflow artifacts cannot become the journal directory", async () => {
-  await using fixture = await workflowFixture();
-  const state = fixture.environment.CODEX_SECURITY_STATE_DIR;
-  await mkdir(state, { mode: 0o700 });
-  const scanDir = join(state, "telemetry");
-  await rename(fixture.scanDir, scanDir);
-  const entries = await readdir(scanDir, { recursive: true });
-  const observed: OperationTelemetryEvent[] = [];
-  const warnings: string[] = [];
-  await using client = trackedClient(fixture.environment, {
-    runWorkbench: async () => ({
-      workflow: {
-        id: "synthetic-workflow",
-        scanId: fixture.document.scanId,
-        scanDir,
-        stages: {
-          scan: {
-            status: "completed",
-            result: {
-              threadId: "synthetic-thread",
-              turnResult: { status: "completed" },
+test.each(["saved", "requested"])(
+  "%s workflow artifacts cannot become the journal directory",
+  async (source) => {
+    await using fixture = await workflowFixture();
+    const state = fixture.environment.CODEX_SECURITY_STATE_DIR;
+    await mkdir(state, { mode: 0o700 });
+    const journalDir = join(state, "telemetry");
+    const scanDir = source === "saved" ? journalDir : fixture.scanDir;
+    if (source === "saved") await rename(fixture.scanDir, journalDir);
+    else await mkdir(journalDir, { mode: 0o700 });
+    const entries = await readdir(journalDir, { recursive: true });
+    const observed: OperationTelemetryEvent[] = [];
+    const warnings: string[] = [];
+    await using client = trackedClient(fixture.environment, {
+      runWorkbench: async () => ({
+        workflow: {
+          id: "synthetic-workflow",
+          scanId: fixture.document.scanId,
+          scanDir,
+          stages: {
+            scan: {
+              status: "completed",
+              result: {
+                threadId: "synthetic-thread",
+                turnResult: { status: "completed" },
+              },
             },
+            publish: { status: "pending" },
+            dedupe: { status: "pending" },
           },
-          publish: { status: "pending" },
-          dedupe: { status: "pending" },
         },
-      },
-    }),
-  });
+      }),
+    });
 
-  const result = await client.run(fixture.repository, {
-    mode: "standard",
-    workflowId: "synthetic-workflow",
-    onTelemetry: (event) => observed.push(event),
-    onWarning: (message) => warnings.push(message),
-  });
-  expect(result.manifest.scan.id).toBe(fixture.document.scanId);
-  expect((await readdir(scanDir, { recursive: true })).sort()).toEqual(
-    entries.sort(),
-  );
-  expect(observed.map((event) => event.type)).toEqual([
-    "attempt_started",
-    "attempt_finished",
-  ]);
-  expect(observed[1]).toMatchObject({
-    outcome: "completed",
-    reusedResult: true,
-    collection: { persisted: 0, writeFailures: 1 },
-  });
-  expect(warnings).toHaveLength(1);
-});
+    const result = await client.run(fixture.repository, {
+      mode: "standard",
+      workflowId: "synthetic-workflow",
+      outputDir: source === "requested" ? journalDir : undefined,
+      onTelemetry: (event) => observed.push(event),
+      onWarning: (message) => warnings.push(message),
+    });
+    expect(result.manifest.scan.id).toBe(fixture.document.scanId);
+    expect((await readdir(journalDir, { recursive: true })).sort()).toEqual(
+      entries.sort(),
+    );
+    expect(observed.map((event) => event.type)).toEqual([
+      "attempt_started",
+      "attempt_finished",
+    ]);
+    expect(observed[1]).toMatchObject({
+      outcome: "completed",
+      reusedResult: true,
+      collection: { persisted: 0, writeFailures: 1 },
+    });
+    expect(warnings).toHaveLength(1);
+  },
+);
 
 test("reports corrupt records, including an interrupted final write, while retaining valid receipts", async () => {
   const directory = await temporaryDirectory();
