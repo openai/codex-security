@@ -2,7 +2,9 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Codex } from "@openai/codex-sdk";
 import { afterEach, expect, test } from "bun:test";
+import { DiffTarget } from "../src/index.js";
 import { resolveCodexCommand } from "../src/runtime.js";
+import { initGitFixture } from "./git-fixture.js";
 import { TestClient } from "./support/api-client.js";
 import { scanRuntimeDependencies } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -11,15 +13,22 @@ const { temporaryDirectory, cleanup } =
   createApiTestFixtures("scan-mcp-startup-");
 afterEach(cleanup);
 
-test.each(["standard", "deep"] as const)(
+test.each([
+  ["standard", {}],
+  ["deep", { mode: "deep" }],
+  ["diff", { target: DiffTarget.refs({ base: "HEAD", head: "HEAD" }) }],
+  ["custom", { validationPrompt: "Validate the synthetic candidates." }],
+] as const)(
   "the %s scan exposes a slow MCP tool in its first model request",
-  async (mode) => {
+  async (scenario, options) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const home = join(root, "codex-home");
     const scanDir = join(root, "scan");
     for (const path of [repository, home, scanDir])
       await mkdir(path, { mode: 0o700 });
+    if (scenario === "diff")
+      initGitFixture(repository, { "fixture.ts": "export {};\n" });
     let firstRequest: { tools: unknown } | undefined;
     using server = Bun.serve({
       hostname: "127.0.0.1",
@@ -114,7 +123,7 @@ test.each(["standard", "deep"] as const)(
           }),
       }),
     });
-    await expect(client.run(repository, { mode })).rejects.toThrow(
+    await expect(client.run(repository, options)).rejects.toThrow(
       "Captured the model request",
     );
     expect(JSON.stringify(firstRequest?.tools)).toContain("synthetic_ready");

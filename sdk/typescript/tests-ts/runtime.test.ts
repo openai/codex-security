@@ -1811,11 +1811,15 @@ describe("runtime directories and plugin Python boundary", () => {
       const controller = new AbortController();
       const kill = process.kill;
       let inspections = 0;
+      const now = Date.now();
+      using clock = spyOn(Date, "now").mockReturnValue(now);
       using _probe = spyOn(process, "kill").mockImplementation(
         (pid, signal) => {
           if (pid === process.pid && signal === 0) {
-            // The second inspection is reached only if the first poll left the owner alone.
-            if (++inspections === 2) controller.abort();
+            // Let the unchanged owner survive a poll beyond the old five-second grace.
+            inspections++;
+            if (inspections === 2) clock.mockReturnValue(now + 6_000);
+            if (inspections === 4) controller.abort();
             if (state === "inaccessible")
               throw Object.assign(new Error("inaccessible"), { code: "EPERM" });
           }
