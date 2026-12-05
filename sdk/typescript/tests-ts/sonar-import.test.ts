@@ -104,7 +104,7 @@ test("a saved preview retains its original bytes and rejects tampering through e
 });
 
 test.skipIf(process.platform !== "linux")(
-  "an unlinked maximum-length filename is readable through its surviving descriptor",
+  "an open capture survives unlinking its maximum-length name and its last hard link",
   async () => {
     await using f = await fixture();
     const longest = join(f.root, "x".repeat(255));
@@ -112,8 +112,14 @@ test.skipIf(process.platform !== "linux")(
     await using file = await open(longest, "r");
     await rm(longest);
     // The kernel appends " (deleted)", making stat on the displayed name fail with ENAMETOOLONG.
-    const preview = await f.prepare({ capture: "/proc/self/fd/" + file.fd });
-    expect(preview.local.findings[0]?.source_finding_id).toBe("issue-1");
+    const issueId = async () => {
+      const preview = await f.prepare({ capture: "/proc/self/fd/" + file.fd });
+      return preview.local.findings[0]?.source_finding_id;
+    };
+    expect(await issueId()).toBe("issue-1");
+    await rm(f.capture);
+    expect((await file.stat()).nlink).toBe(0);
+    expect(await issueId()).toBe("issue-1");
   },
 );
 

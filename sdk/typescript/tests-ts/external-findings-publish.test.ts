@@ -5041,6 +5041,7 @@ test("saved GitHub JSONL and gzip preserve evidence while malformed UTF-8 cannot
 
 test("normalized publication omits only new null fields to match canonical Cloud readback", async () => {
   const f = await fixture();
+  f.state.materializeDefaults = true;
   const evidence = {
     title: "Synthetic advisory without known package range",
     severity: "unknown" as const,
