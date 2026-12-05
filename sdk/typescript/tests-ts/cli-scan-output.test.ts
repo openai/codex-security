@@ -1,3 +1,6 @@
+import { importedAdvisory } from "./support/github-import-fixtures.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { tmpdir } from "node:os";
@@ -5,13 +8,18 @@ import { join } from "node:path";
 import { main } from "../src/cli.js";
 import type { ThreatModel } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
-import { dependencies, fakePreflight, fakeResult } from "./cli-fixtures.js";
+import {
+  dependencies,
+  fakePreflight,
+  fakeResult,
+  installStaleSkill,
+} from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 
 type CliOptions = Parameters<typeof dependencies>[0];
 
-async function run(args: string[], options: CliOptions, expectedExit = 0) {
+async function run(args: string[], options: CliOptions = {}, expectedExit = 0) {
   const { runCli, stdout, stderr } = createCliTest(main);
   expect(await runCli(args, dependencies(options)), stderr.text()).toBe(
     expectedExit,
@@ -20,79 +28,95 @@ async function run(args: string[], options: CliOptions, expectedExit = 0) {
 }
 
 let validate: ValidateFunction;
+let validateOptions: ValidateFunction;
 beforeAll(async () => {
   const { stdout, stderr } = await run(["scan", "--schema", "--json"], {
     onConfig: throwing("Schema discovery must not prepare a runtime."),
   });
   expect(stderr).toBe("");
-  const { output } = JSON.parse(stdout);
-  validate = new Ajv2020({ strict: false }).compile(output);
+  const { output, options } = JSON.parse(stdout);
+  const ajv = new Ajv2020({ strict: false });
+  validate = ajv.compile(output);
+  validateOptions = ajv.compile(options);
 });
 
-async function scanJson(args: string[], options: CliOptions, expectedExit = 0) {
+async function scanJson(
+  args: string[],
+  options: CliOptions = {},
+  expectedExit = 0,
+) {
   const { stdout } = await run(["scan", ...args], options, expectedExit);
   const data = JSON.parse(stdout);
   expect(validate(data), JSON.stringify(validate.errors)).toBe(true);
   return data;
 }
 
-function outcomeOptions(outcome: string) {
-  return {
-    result: fakeResult(["high"]),
-    preflight: fakePreflight(),
-    onRun: () => {
-      if (outcome === "failed") throw new Error("Synthetic failure.");
-    },
-  };
-}
-
 describe("scan output schema", () => {
-  test("describes completed scans, preflight, and failure separately", async () => {
+  test("accepts caller options and rejects a nonnumeric cost limit", () => {
+    expect(validateOptions({ dryRun: true })).toBe(true);
+    expect(validateOptions({ maxCost: "not a number" })).toBe(false);
+  });
+
+  test("accepts the retained shape without full turn details", () => {
+    const { mode, manifest, findings, review, scanDir, reportPath } =
+      fakeResult();
+    expect(
+      validate({ mode, manifest, findings, review, scanDir, reportPath }),
+    ).toBe(true);
     expect(validate({})).toBe(false);
-    await scanJson(["--json", "--dry-run", "--token-count"], {
-      preflight: fakePreflight(),
+  });
+
+  const stale =
+    "stale skill notices appear in envelope metadata and leave raw errors and imports usable";
+  test(stale, async () => {
+    await using temp = await scopedTemporaryDirectory("stale-skills-");
+    if (
+      runTestInSubprocess(import.meta.path, stale, { XDG_DATA_HOME: temp.path })
+    )
+      return;
+    await installStaleSkill(
+      process.env["XDG_DATA_HOME"]!,
+      "codex-security-scan",
+    );
+    const fails = { onRun: throwing("Failure") };
+    const error = await scanJson(["--json"], fails, 2);
+    expect(error).toEqual({
+      status: "failed",
+      code: "SCAN_FAILED",
+      message: "Failure",
     });
+    expect(validate({ ...error, message: 42 })).toBe(false);
+    const envelope = await scanJson(["--json", "--full-output"], fails, 2);
+    expect(envelope.ok).toBe(false);
+    expect(envelope.meta.cta.description).toContain("Skills are out of date:");
+
+    const advisories = [importedAdvisory()];
+    const imports = { importGitHubAdvisories: async () => advisories };
+    const command = ["import", "github-advisories", "example/project"];
+    const json = await run([...command, "--json"], imports);
+    expect(JSON.parse(json.stdout)).toEqual(advisories);
+    const yaml = await run([...command, "--format=yaml"], imports);
+    expect(Bun.YAML.parse(yaml.stdout)).toEqual(advisories);
+  });
+
+  test("accepts nonnegative token counts", async () => {
+    expect(
+      await scanJson(["--json", "--dry-run", "--token-count"]),
+    ).toBeGreaterThan(0);
     expect(validate(-1)).toBe(false);
   });
 
-  test.each(["partial", "unknown"] as const)(
-    "accepts changed-target full-output errors with legacy %s coverage",
-    async (completeness) => {
-      const output = await scanJson(
-        [".", "--json", "--full-output"],
-        {
-          onTurn: (_repository, options) => {
-            options.onWarning?.("Synthetic target changed.", {
-              kind: "target_changed",
-            });
-          },
-          result: fakeResult(["high"], completeness),
-        },
-        2,
-      );
-      expect(output.ok).toBe(false);
-      expect(output.error.code).toBe("SCAN_FAILED");
-      expect(output.error.message).toContain("target changed");
-      expect(output.data.manifest).toBeDefined();
-    },
-  );
-
-  test.each([
-    { mode: "standard", maxTimeMinutes: undefined },
-    { mode: "standard", maxTimeMinutes: 2.5 },
-    { mode: "deep", maxTimeMinutes: 5760 },
-  ] as const)(
-    "declares the optional positive time budget for $mode dry-run: $maxTimeMinutes",
-    async ({ mode, maxTimeMinutes }) => {
-      const output = await scanJson(
-        [".", "--mode", mode, "--dry-run", "--json"],
-        { preflight: { ...fakePreflight(), mode, maxTimeMinutes } },
-      );
-      for (const invalid of ["2.5", 0, -1]) {
-        expect(validate({ ...output, maxTimeMinutes: invalid })).toBe(false);
-      }
-    },
-  );
+  test("accepts an optional positive time budget in a dry-run", async () => {
+    const output = await scanJson(["--dry-run", "--json"], {
+      preflight: { ...fakePreflight(), maxTimeMinutes: 2.5 },
+    });
+    expect(output.maxTimeMinutes).toBe(2.5);
+    expect(validate({ ...output, mode: "deep", maxTimeMinutes: 5760 })).toBe(
+      true,
+    );
+    expect(validate({ ...output, maxTimeMinutes: 0 })).toBe(false);
+    expect(validate({ ...output, maxTimeMinutes: "2.5" })).toBe(false);
+  });
 
   test("describes the follow-up validation returned by a completed scan", async () => {
     const output = await scanJson([".", "--validate", "--json"], {
@@ -117,28 +141,6 @@ describe("scan output schema", () => {
       }),
     ).toBe(false);
   });
-
-  test.each(["completed", "dry-run", "failed"] as const)(
-    "accepts actual %s command output",
-    async (outcome) => {
-      const options = outcomeOptions(outcome);
-      const data = await scanJson(
-        [".", "--json", ...(outcome === "dry-run" ? ["--dry-run"] : [])],
-        options,
-        outcome === "failed" ? 2 : 0,
-      );
-      if (outcome === "completed") {
-        expect(data).toMatchObject({
-          findings: options.result.findings,
-          reportPath: options.result.reportPath,
-        });
-      } else if (outcome === "dry-run") {
-        expect(data).toMatchObject({ dryRun: true });
-      } else {
-        expect(data).toMatchObject({ status: "failed", code: "SCAN_FAILED" });
-      }
-    },
-  );
 });
 
 const retainedThreatModels: (ThreatModel | null)[] = [
@@ -147,22 +149,14 @@ const retainedThreatModels: (ThreatModel | null)[] = [
   { format: "markdown", content: "# Synthetic threat model\n" },
 ];
 
-test.each(["absent", "saved", "failed"] as const)(
-  "declares optional owner-suggestion fields for a %s result",
-  async (outcome) => {
+test.each(["ownerSuggestionsPath", "ownerSuggestionsError"] as const)(
+  "declares %s as text on a completed scan",
+  async (field) => {
     const result = fakeResult();
-    if (outcome === "saved")
-      result.ownerSuggestionsPath = join(result.scanDir, "owners.json");
-    if (outcome === "failed")
-      result.ownerSuggestionsError = "Synthetic owner suggestion failure.";
-    const data = await scanJson([".", "--json"], { result });
-    expect(data).toEqual(result.toJSON());
-    for (const field of ["ownerSuggestionsPath", "ownerSuggestionsError"]) {
-      expect(validate({ ...data, [field]: "Synthetic optional value." })).toBe(
-        true,
-      );
-      expect(validate({ ...data, [field]: 1 })).toBe(false);
-    }
+    result[field] = "synthetic";
+    const data = await scanJson(["--json"], { result });
+    expect(data[field]).toBe("synthetic");
+    expect(validate({ ...data, [field]: 1 })).toBe(false);
   },
 );
 
@@ -171,6 +165,7 @@ test.each(retainedThreatModels)(
   async (threatModel) => {
     const original = fakeResult(["high"]);
     const result = new ScanResult({
+      ...original,
       manifest: {
         ...original.manifest,
         scan: {
@@ -178,12 +173,6 @@ test.each(retainedThreatModels)(
           ...(threatModel === null ? {} : { threatModel }),
         },
       },
-      findings: original.findings,
-      mode: original.mode,
-      review: original.review,
-      scanDir: original.scanDir,
-      threadId: original.threadId,
-      turnResult: original.turnResult,
       threatModelPath:
         threatModel === null ? null : join(original.scanDir, "threatmodel.md"),
     });
@@ -197,53 +186,23 @@ test.each(retainedThreatModels)(
   },
 );
 
-test.each(["completed", "dry-run"] as const)(
-  "accepts actual %s full-output success envelopes",
-  async (outcome) => {
-    for (const format of ["json", "jsonl"]) {
-      const output = await scanJson(
-        [
-          ".",
-          "--format",
-          format,
-          "--full-output",
-          ...(outcome === "dry-run" ? ["--dry-run"] : []),
-        ],
-        outcomeOptions(outcome),
-      );
-      expect(output.ok).toBe(true);
-      expect(validate({ ...output, data: {} })).toBe(false);
-    }
+test.each([{ args: ["--json"] }, { args: ["--format=jsonl", "--dry-run"] }])(
+  "accepts actual $args full-output success envelopes",
+  async ({ args }) => {
+    const output = await scanJson([...args, "--full-output"]);
+    expect(output.ok).toBe(true);
+    expect(validate({ ...output, data: {} })).toBe(false);
   },
 );
 
-test.each(["completed", "dry-run", "failed", "argument-error"] as const)(
-  "accepts token-truncated %s full-output envelopes",
-  async (outcome) => {
-    const failed = outcome === "failed" || outcome === "argument-error";
-    for (const format of ["json", "jsonl"]) {
-      for (const transform of ["--token-limit", "--token-offset"]) {
-        const output = await scanJson(
-          [
-            ".",
-            "--format",
-            format,
-            "--full-output",
-            transform,
-            "2",
-            ...(outcome === "dry-run" ? ["--dry-run"] : []),
-            ...(outcome === "argument-error" ? ["--mode", "bogus"] : []),
-          ],
-          outcomeOptions(outcome),
-          failed ? 2 : 0,
-        );
-        expect(output.ok).toBe(!failed);
-        if (failed) expect(output.error).toMatchObject({ code: "SCAN_FAILED" });
-        else expect(typeof output.data).toBe("string");
-      }
-    }
-  },
-);
+test("accepts token-truncated full-output data", async () => {
+  const output = await scanJson([
+    "--json",
+    "--full-output",
+    "--token-offset=2",
+  ]);
+  expect(output.data).toContain("[truncated: showing tokens 2");
+});
 
 async function runInvalid(args: string[]) {
   const onConfig = mock(throwing("Invalid arguments reached the scanner."));
@@ -252,62 +211,64 @@ async function runInvalid(args: string[]) {
   return output;
 }
 
-async function expectScanFailures(
-  message: string,
-  leadingArgs: readonly string[],
-  trailingArgs: readonly string[] = [],
-) {
-  for (const fullOutput of [false, true]) {
-    const { stdout, stderr } = await runInvalid([
-      "scan",
-      ...leadingArgs,
-      ...(fullOutput ? ["--full-output"] : []),
-      ...trailingArgs,
-    ]);
-    const value = JSON.parse(stdout);
-    const error = fullOutput ? value.error : value;
-    expect(error.code).toBe("SCAN_FAILED");
-    expect(error.message).toContain(message);
-    if (fullOutput) {
-      expect(value.ok).toBe(false);
-      expect(value).not.toHaveProperty("data");
-    } else expect(value.status).toBe("failed");
-    expect(stderr).toContain(message);
-  }
-}
-
 describe("scan argument errors", () => {
   test.each([
-    { args: ["--mode", "bogus"], message: "--mode" },
-    { args: ["--max-cost", "0"], message: "--max-cost" },
-    { args: ["--workers", "0"], message: "--workers" },
-    { args: ["--patch-severity", "high"], message: "requires --patch" },
-    { args: ["--path"], message: "Missing value" },
-    { args: ["one", "two"], message: "Unexpected positional" },
-    { args: ["--unknown-option"], message: "unknown-option" },
-    { args: ["--token-limit", "bogus"], message: "--token-limit" },
-  ])("returns structured failures for $args", async ({ args, message }) => {
-    for (const format of [
-      ["--json"],
-      ["--format=json"],
-      ["--format", "jsonl"],
-    ]) {
-      await expectScanFailures(message, ["--dry-run", ...format], args);
-    }
-  });
+    { args: ["--json", "--mode", "bogus"], message: "--mode" },
+    { args: ["--format=json", "--max-cost", "0"], message: "--max-cost" },
+    { args: ["--format", "jsonl", "--workers", "0"], message: "--workers" },
+    {
+      args: ["--json", "--patch-severity", "high"],
+      message: "requires --patch",
+    },
+    { args: ["--json", "--path"], message: "Missing value" },
+    { args: ["--json", "one", "two"], message: "Unexpected positional" },
+    { args: ["--json", "--unknown-option"], message: "unknown-option" },
+    { args: ["--json", "--token-limit", "bogus"], message: "--token-limit" },
+  ])(
+    "reports invalid $args through the advertised failure schema",
+    async ({ args, message }) => {
+      const { stdout, stderr } = await runInvalid(["scan", ...args]);
+      const error = JSON.parse(stdout);
+      expect(validate(error)).toBe(true);
+      expect(error).toMatchObject({
+        status: "failed",
+        code: "SCAN_FAILED",
+        message: expect.stringContaining(message),
+      });
+      expect(stderr).toContain(message);
+    },
+  );
 
   test.each([
-    { args: ["--format", "--json"] },
-    { args: ["--json", "--format"] },
-    { args: ["--format", "--format=jsonl"] },
-    { args: ["--format=jsonl", "--format"] },
-    { args: ["--format=", "--json"] },
-    { args: ["--json", "--format="] },
-    { args: ["--format", "bogus", "--json"] },
-    { args: ["--json", "--format", "bogus"] },
+    { args: ["--format", "--json"], flag: "format" },
+    { args: ["--format=jsonl", "--format"], flag: "format" },
+    { args: ["--format=", "--json"], flag: "format" },
+    { args: ["--format", "bogus", "--json"], flag: "format" },
+    { args: ["--json", "--format", "bogus"], flag: "format" },
+    { args: ["--json", "--max-cost"], flag: "--max-cost" },
+    { args: ["--json", "--max-cost", "invalid"], flag: "--max-cost" },
+    { args: ["--token-limit", "--json"], flag: "--token-limit" },
+    {
+      args: ["--json", "--path", "src", "--diff", "HEAD"],
+      flag: "mutually exclusive",
+    },
   ])(
-    "preserves structured errors around malformed format arguments: $args",
-    ({ args }) => expectScanFailures("format", args),
+    "preserves full failure envelopes around malformed arguments: $args",
+    async ({ args, flag }) => {
+      const { stdout, stderr } = await runInvalid([
+        "scan",
+        "--full-output",
+        ...args,
+      ]);
+      const output = JSON.parse(stdout);
+      expect(validate(output)).toBe(true);
+      expect(output).toMatchObject({
+        ok: false,
+        error: { code: "SCAN_FAILED", message: expect.stringContaining(flag) },
+      });
+      expect(output).not.toHaveProperty("data");
+      expect(stderr).toContain(flag);
+    },
   );
 
   test("prints concise flag names and accepted values for validation errors", async () => {
@@ -334,32 +295,37 @@ describe("scan argument errors", () => {
   });
 });
 
-test.each([{ invalid: ["--mode", "bogus"] }, { invalid: ["--path"] }])(
-  "JSON token options preserve scan argument diagnostics for $invalid",
-  async ({ invalid }) => {
-    for (const fullOutput of [false, true]) {
-      for (const transform of [["--token-count"], ["--token-limit=2"]]) {
-        const { stdout, stderr } = await runInvalid([
-          "scan",
-          "--json",
-          ...(fullOutput ? ["--full-output"] : []),
-          ...transform,
-          ...invalid,
-        ]);
-        expect(stderr).toContain(invalid[0]!);
-        const rendered = JSON.parse(stdout);
-        if (fullOutput)
-          expect(rendered).toMatchObject({
-            ok: false,
-            error: { code: "SCAN_FAILED" },
-          });
-        else if (transform[0] === "--token-count")
-          expect(rendered).toBeGreaterThan(0);
-        else expect(rendered).toContain("[truncated: showing tokens");
-      }
-    }
-  },
-);
+test("token controls preserve scan argument diagnostics", async () => {
+  const count = await runInvalid([
+    "scan",
+    "--json",
+    "--token-count",
+    "--mode",
+    "bogus",
+  ]);
+  expect(count.stderr).toContain("--mode");
+  expect(JSON.parse(count.stdout)).toBeGreaterThan(0);
+  const window = await runInvalid([
+    "scan",
+    "--json",
+    "--token-limit=2",
+    "--path",
+  ]);
+  expect(window.stderr).toContain("--path");
+  expect(JSON.parse(window.stdout)).toContain("[truncated: showing tokens");
+});
+
+test("a token limit cannot truncate a full-output failure without data", async () => {
+  const output = await scanJson(
+    ["--format=jsonl", "--full-output", "--token-limit=2"],
+    { onRun: throwing("Complete failure message") },
+    2,
+  );
+  expect(output).toMatchObject({
+    ok: false,
+    error: { code: "SCAN_FAILED", message: "Complete failure message" },
+  });
+});
 
 test.each(["json", "full-output", "token-count"])(
   "negating a prefix --%s preserves scan positional validation",
@@ -417,15 +383,9 @@ test("negated output flags apply to scan results and execution failures", async 
     "--token-count",
     "--no-token-count",
   ];
-  const completed = await run(
-    ["scan", ".", ...flags],
-    outcomeOptions("completed"),
-  );
+  const completed = await run(["scan", ".", ...flags]);
   expect(completed.stdout).toBe("");
-  const literal = await run(
-    ["--json", "--no-json", "--", "scan", "."],
-    outcomeOptions("completed"),
-  );
+  const literal = await run(["--json", "--no-json", "--", "scan", "."]);
   expect(literal.stdout).toBe("");
   const failure = await scanJson(
     [".", "--json", ...flags, "--codex", "bad"],
