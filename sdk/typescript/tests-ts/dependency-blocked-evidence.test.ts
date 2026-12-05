@@ -10,9 +10,7 @@ import {
 import { createDependencyCoordinatorSession } from "../src/exploitability/analyzers/repository/coordinator.js";
 import { runReviewedDependencyCheck } from "../src/exploitability/analyzers/repository/check.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { execFileSync } from "node:child_process";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { initGitFixture } from "./git-fixture.js";
 
 const target = { server: "builds", name: "lookup" };
 const details = {
@@ -115,17 +113,20 @@ test("observed coverage must enumerate distinct selected requests and the curren
       "root",
       [],
     );
-  expect(verify({ checks: [first, first] })).toThrow();
+  expect(verify({ checks: [first, first] })).toThrow(
+    /distinct required checks/,
+  );
+  expect(verify({ checked: 3 })).toThrow(/matching checked/);
   expect(
     verify({ checks: [{ ...first, requiredRecord: "forged" }, second] }),
-  ).toThrow();
+  ).toThrow(/record identity/);
   expect(() =>
     block.verify(
       { ...proposal, evidenceReferences: ["unobserved"] },
       "root",
       [],
     ),
-  ).toThrow();
+  ).toThrow(/Unknown saved evidence/);
   expect(() =>
     block.verify(
       { ...proposal, tool: { ...target, name: "unrelated" } },
@@ -328,24 +329,11 @@ test("only the active root turn can block on a current required startup failure"
 
 test("a validated block stops the advisory even when the investigator returns a final answer", async () => {
   await using dir = await scopedTemporaryDirectory("dependency-blocked-");
-  const git = (...args: string[]) =>
-    execFileSync("git", args, { cwd: dir.path });
-  git("init", "-q");
-  await writeFile(
-    join(dir.path, "package.json"),
-    '{"name":"app","dependencies":{"codec":"1.0.0"}}',
-  );
-  git("add", ".");
-  git(
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=t@example.invalid",
-    "commit",
-    "-qm",
-    "fixture",
-  );
+  initGitFixture(dir.path, {
+    "package.json": '{"name":"app","dependencies":{"codec":"1.0.0"}}',
+  });
   let calls = 0;
+  let receiptId: string | undefined;
   const execution = runReviewedDependencyCheck(
     {
       directory: dir.path,
@@ -365,6 +353,7 @@ test("a validated block stops the advisory even when the investigator returns a 
           server: "builds",
         })) as { receipts: { id: string }[] };
         const id = page.receipts[0]!.id;
+        receiptId = id;
         const archive = (await tools.call("read-evidence", {
           id,
         })) as { text: string };
@@ -380,6 +369,7 @@ test("a validated block stops the advisory even when the investigator returns a 
     },
   );
   const result = await execution;
+  expect(receiptId).toBeDefined();
   expect(result.vulnerabilities[0]).toMatchObject({
     id: "CVE-2099-1000",
     status: "blocked",
@@ -389,7 +379,7 @@ test("a validated block stops the advisory even when the investigator returns a 
         audit: {
           block: {
             nativeThreadId: "root",
-            retainedEvidence: { inventoryReceiptIds: [expect.any(String)] },
+            retainedEvidence: { inventoryReceiptIds: [receiptId] },
           },
         },
       },
