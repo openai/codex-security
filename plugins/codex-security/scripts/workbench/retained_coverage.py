@@ -2649,7 +2649,7 @@ def merge_saved_results(
             all_sources,
             prospective_tasks,
             surface_is_retained=surface_is_retained,
-            ambiguous_surface_ids=ambiguous_surface_ids,
+            ambiguous_pending_surface=ambiguous_pending_surface,
         )
 
         replaced_surfaces, surface_updates = _generic_surface_updates(
