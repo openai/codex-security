@@ -1,25 +1,19 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isMain } from "./is-main.mjs";
+import {
+  installedMcpServer,
+  runSmokeCommand as run,
+  verifyInstalledCli,
+  verifyInstalledServer,
+} from "./package-smoke-install.mjs";
 import { resolveNpm } from "./package-smoke-npm.mjs";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 
 const packageName = "@openai/codex-security";
-const { commandTimeoutMs, installTimeoutMs } = packageSmokeTimeouts();
-
-function run(command, args, options) {
-  return execFileSync(command, args, {
-    encoding: "utf8",
-    stdio: "pipe",
-    timeout: commandTimeoutMs,
-    killSignal: "SIGKILL",
-    windowsHide: true,
-    ...options,
-  });
-}
+const { installTimeoutMs } = packageSmokeTimeouts();
 
 /**
  * @param {string} consumer
@@ -46,24 +40,8 @@ export async function verifyInstalledPackage(
   console.log(
     `Checking ${packageName}@${manifest.version} on ${process.platform}/${process.arch}, Node ${process.version}.`,
   );
-  const options = { cwd: consumer, env: environment };
-  const shim = join(
-    consumer,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
-  );
-  function cli(argument) {
-    return process.platform === "win32"
-      ? run(
-          environment.ComSpec ?? "cmd.exe",
-          ["/d", "/s", "/c", `""${shim}" ${argument}"`],
-          { ...options, windowsVerbatimArguments: true },
-        )
-      : run(shim, [argument], options);
-  }
-  assert.equal(cli("--version").trim(), manifest.version);
-  assert.match(cli("--help"), /Usage: codex-security\b/u);
+  const options = { cwd: consumer, env: environment, capture: true };
+  await verifyInstalledCli("codex-security", manifest.version, options);
 
   // Resolve the public entrypoint from the consumer, without importing checkout code.
   const codex = JSON.parse(
@@ -98,39 +76,8 @@ export async function verifyInstalledPackage(
  * @param {NodeJS.ProcessEnv} environment
  */
 export async function verifyInstalledPlugin(pluginRoot, environment) {
-  const configuration = JSON.parse(
-    await readFile(join(pluginRoot, ".mcp.json"), "utf8"),
-  );
-  const server = configuration.mcpServers["codex-security"];
-  const launcher =
-    server.command === "node"
-      ? process.execPath
-      : join(pluginRoot, server.command);
-  const windowsLauncher =
-    process.platform === "win32" && server.command !== "node";
-  const initialized = run(
-    windowsLauncher ? (environment.ComSpec ?? "cmd.exe") : launcher,
-    windowsLauncher
-      ? ["/d", "/s", "/c", "call", `${launcher}.cmd`, ...server.args]
-      : server.args,
-    {
-      env: environment,
-      cwd: pluginRoot,
-      input: `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-11-25",
-          capabilities: {},
-          clientInfo: { name: "published-install-smoke", version: "1.0.0" },
-        },
-      })}\n`,
-    },
-  );
-  const response = JSON.parse(initialized.trim());
-  assert.equal(response.id, 1);
-  assert.equal(response.result.serverInfo.name, "codex-security");
+  const server = await installedMcpServer(pluginRoot);
+  verifyInstalledServer(pluginRoot, server, { env: environment });
 }
 
 async function smokePublishedPackage(version = "latest") {
@@ -160,7 +107,6 @@ async function smokePublishedPackage(version = "latest") {
       {
         cwd: consumer,
         timeout: installTimeoutMs,
-        stdio: "inherit",
       },
     );
 
