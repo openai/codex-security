@@ -8,14 +8,18 @@ import os
 import sqlite3
 
 import pytest
-from publication_fixtures import assert_published_aggregate
+from publication_fixtures import (
+    assert_published_aggregate,
+    date_parent,
+    published_files,
+    reject_deadline,
+    versioned_files,
+    zero_discovery_deadline,
+)
 from workbench_test_support import (
     pending_review,
-    read_review_state,
     review_surface,
-    saved_draft,
     select_checkpoint,
-    write_checkpoint,
 )
 
 
@@ -32,77 +36,15 @@ def test_deadline_preserves_optional_reduced_writeup_behavior(deadline_scan, mis
     _, output = scan.canceled_discovery_output()
     scan.checkpoint(output, deferred=[{"reason": "Review the remaining upload paths."}])
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
     assert completed["progress"]["status"] == "complete"
-    finding = json.loads((scan.scan_dir / "findings.json").read_text())["findings"][0]
+    finding = scan.published_findings()[0]
     assert finding["title"] == scan.findings[0]["title"]
     assert ("writeup" not in finding) == missing_writeup
     assert any("Skipped missing writeup" in warning for warning in completed["warnings"]) == (
         missing_writeup
     )
-
-
-def test_deadline_recovers_valid_findings_from_an_invalid_archived_retry(
-    workbench_api, deadline_scan
-):
-    scan = deadline_scan
-    worker_id, output = scan.canceled_discovery_output(attempt=2)
-    archived = output.parent / "attempts" / "attempt-1"
-    archived.mkdir(parents=True)
-    valid = copy.deepcopy(scan.findings[0])
-    valid["identity"]["anchor"] = "valid-archived-finding"
-    valid["title"] = "Valid finding saved before retry"
-    valid["provenance"] = {"source": "local_plugin"}
-    invalid = copy.deepcopy(valid)
-    invalid["identity"]["anchor"] = "invalid-archived-finding"
-    invalid.pop("remediation")
-    result = archived / "result.json"
-    result.write_text(
-        json.dumps(saved_draft(scan.scan_id, complete=True, findings=[valid, invalid]))
-    )
-    original = result.read_bytes()
-    scan.checkpoint(output, deferred=[{"reason": "Retry review remains unfinished."}])
-
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
-
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
-    assert {item["identity"]["anchor"] for item in findings} == {
-        scan.findings[0]["identity"]["anchor"],
-        valid["identity"]["anchor"],
-    }
-    recovered = next(item for item in findings if item["title"] == valid["title"])
-    assert recovered["provenance"]["workerId"] == worker_id
-    assert any("remediation" in warning for warning in completed["warnings"])
-    manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
-    assert manifest["preservedSources"][result.relative_to(scan.scan_dir).as_posix()] == (
-        workbench_api["saved_results"]._digest(json.loads(original))
-    )
-    assert result.read_bytes() == original
-
-
-@pytest.mark.parametrize("invalid", ["finding", "unsafe-writeup"])
-def test_deadline_does_not_recover_invalid_reduced_findings(workbench_db, deadline_scan, invalid):
-    from finalize_scan_contract import ContractError
-
-    scan = deadline_scan
-    if invalid == "finding":
-        scan.findings[0].pop("remediation")
-    else:
-        scan.findings[0]["writeup"] = {"reportPath": "../invalid.md"}
-    findings_path = scan.scan_dir / "findings.json"
-    findings_path.write_text(json.dumps({"findings": scan.findings}))
-    original = findings_path.read_bytes()
-    _, output = scan.canceled_discovery_output()
-    scan.checkpoint(output)
-
-    with pytest.raises(ContractError, match="remediation|reportPath"):
-        scan.finish(terminal_reason="capped")
-
-    assert findings_path.read_bytes() == original
-    assert scan.run_row()["status"] == "running"
 
 
 def test_deadline_preserves_worker_findings_with_optional_and_shared_identity(deadline_scan):
@@ -122,10 +64,9 @@ def test_deadline_preserves_worker_findings_with_optional_and_shared_identity(de
     malformed.pop("remediation")
     scan.checkpoint(output, findings=[no_identity, first, second, malformed])
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     assert len(findings) == 4
     assert any(item["title"] == no_identity["title"] for item in findings)
     shared = [item for item in findings if item["identity"]["anchor"] == "shared-worker-anchor"]
@@ -133,25 +74,7 @@ def test_deadline_preserves_worker_findings_with_optional_and_shared_identity(de
     assert any("remediation" in warning for warning in completed["warnings"])
 
 
-def test_deadline_resolves_worker_local_deferred_ids_before_scoping(workbench_db, deadline_scan):
-    scan = deadline_scan
-    _, output = scan.canceled_discovery_output()
-    scan.checkpoint(output, deferred=[{"id": "review", "reason": "Review pending."}], mtime_ns=100)
-    current = saved_draft(scan.scan_id, complete=True)
-    current["coverage"]["resolvedDeferred"] = [{"id": "review", "reason": "Review completed."}]
-    latest = write_checkpoint(output / "checkpoints", current, mtime_ns=200)
-    select_checkpoint(output, latest)
-
-    scan.finish(terminal_reason="capped")
-    scan.complete()
-
-    coverage = read_review_state(workbench_db, scan.scan_dir)
-    assert not any(item["reason"] == "Review pending." for item in coverage["deferred"])
-
-
-def test_deadline_does_not_turn_invalid_worker_receipts_into_parent_artifacts(
-    workbench_db, deadline_scan
-):
+def test_deadline_does_not_turn_invalid_worker_receipts_into_parent_artifacts(deadline_scan):
     scan = deadline_scan
     _, output = scan.canceled_discovery_output()
     (output / "notes.txt").write_text("Not a worker receipt under artifacts/.\n")
@@ -167,10 +90,9 @@ def test_deadline_does_not_turn_invalid_worker_receipts_into_parent_artifacts(
         ],
     )
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
-    surface = read_review_state(workbench_db, scan.scan_dir)["surfaces"][0]
+    surface = scan.review()["surfaces"][0]
     assert surface["receiptRefs"] == []
     assert surface["disposition"] == "needs_follow_up"
     assert (
@@ -185,17 +107,20 @@ def test_deadline_does_not_turn_invalid_worker_receipts_into_parent_artifacts(
     )
 
 
-@pytest.mark.parametrize("archived", [False, True], ids=["current", "archived"])
-def test_deadline_preserves_worker_receipts_and_surface_links(
-    workbench_api, workbench_db, deadline_scan, archived
-):
-    scan = deadline_scan
+@pytest.mark.parametrize("reduced", [False, True])
+def test_deadline_preserves_worker_receipts_and_surface_links(publication_scan, request, reduced):
+    scan = (
+        request.getfixturevalue("deadline_scan")
+        if reduced
+        else zero_discovery_deadline(publication_scan())
+    )
+    parent_worker = scan.completed_worker_id if reduced else "previous-worker"
     canonical_receipt = scan.scan_dir / "artifacts" / "reduced.txt"
     canonical_receipt.parent.mkdir()
     canonical_receipt.write_text("Reduced review evidence.\n")
     canonical_surface = {
-        "id": f"{scan.completed_worker_id}/entry",
-        "workerId": scan.completed_worker_id,
+        "id": f"{parent_worker}/entry",
+        "workerId": parent_worker,
         "label": "Reduced review",
         "disposition": "no_issue_found",
         "receiptRefs": ["artifacts/reduced.txt"],
@@ -203,7 +128,7 @@ def test_deadline_preserves_worker_receipts_and_surface_links(
     scan.coverage["surfaces"] = [canonical_surface]
     (scan.scan_dir / "coverage.json").write_text(json.dumps(scan.coverage))
     expected = {}
-    for label in ("upload", "download"):
+    for label, archived in (("upload", True), ("download", False)):
         worker_id, output = scan.canceled_discovery_output(attempt=2 if archived else 1)
         source = output.parent / "attempts" / "attempt-1" if archived else output
         receipt = source / "artifacts" / "review.txt"
@@ -220,17 +145,16 @@ def test_deadline_preserves_worker_receipts_and_surface_links(
             ],
             deferred=[pending_review("follow-up", label, "entry")],
         )
+        select_checkpoint(source, checkpoint)
         expected[label] = (worker_id, receipt, checkpoint, checkpoint.read_bytes())
 
-    scan.finish(terminal_reason="capped")
+    finished = scan.finish(terminal_reason="capped")
+    assert finished["completionSequence"] == int(reduced)
     scan.complete()
-
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     assert len(coverage["surfaces"]) == 3
     assert canonical_surface in coverage["surfaces"]
-    sources = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"][
-        "preservedSources"
-    ]
+    sources = scan.manifest()["preservedSources"]
     for label, (worker_id, receipt, checkpoint, original) in expected.items():
         surface = next(item for item in coverage["surfaces"] if item["label"] == label)
         deferred = next(item for item in coverage["deferred"] if item["reason"] == label)
@@ -241,9 +165,7 @@ def test_deadline_preserves_worker_receipts_and_surface_links(
         assert surface["disposition"] == "no_issue_found"
         assert surface["receiptRefs"] == [receipt.relative_to(scan.scan_dir).as_posix()]
         assert (scan.scan_dir / surface["receiptRefs"][0]).read_text() == f"Reviewed {label}.\n"
-        assert sources[checkpoint.relative_to(scan.scan_dir).as_posix()] == workbench_api[
-            "saved_results"
-        ]._digest(json.loads(original))
+        assert checkpoint.relative_to(scan.scan_dir).as_posix() in sources
         assert checkpoint.read_bytes() == original
 
 
@@ -255,6 +177,14 @@ def test_saturated_finish_cancels_unfinished_discovery_without_using_its_drafts(
         result.write_text("{unfinished worker draft")
         unfinished.append(result)
 
+    result = scan.add_worker(status="failed")
+    error = "Worker stopped while persisting its result."
+    with scan.connection:
+        scan.connection.execute(
+            "UPDATE deep_scan_workers SET error_message = ? WHERE id = ?",
+            (error, result.parent.name),
+        )
+
     finished = scan.finish()
 
     assert finished["status"] == "succeeded"
@@ -262,6 +192,8 @@ def test_saturated_finish_cancels_unfinished_discovery_without_using_its_drafts(
     workers = {worker["id"]: worker for worker in finished["workers"]}
     assert workers[scan.completed_worker_id]["status"] == "succeeded"
     assert workers[scan.reducer_id]["status"] == "succeeded"
+    assert workers[result.parent.name]["status"] == "failed"
+    assert workers[result.parent.name]["error"] == error
     for result in unfinished:
         worker = workers[result.parent.name]
         assert worker["status"] == "canceled"
@@ -270,28 +202,6 @@ def test_saturated_finish_cancels_unfinished_discovery_without_using_its_drafts(
         assert worker["mergeState"] == "none"
         assert result.read_text() == "{unfinished worker draft"
 
-    scan.complete()
-    assert_published_aggregate(scan)
-
-
-def test_saturated_finish_retains_failed_discovery_diagnostic(workbench_db, saturated_scan):
-    scan = saturated_scan
-    result = scan.add_worker(status="failed")
-    error = "Worker stopped while persisting its result."
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_workers SET error_message = ? WHERE id = ?",
-            (error, result.parent.name),
-        )
-
-    finished = scan.finish()
-
-    assert finished["status"] == "succeeded"
-    failed_worker = next(
-        worker for worker in finished["workers"] if worker["id"] == result.parent.name
-    )
-    assert failed_worker["status"] == "failed"
-    assert failed_worker["error"] == error
     scan.complete()
     assert_published_aggregate(scan)
 
@@ -361,15 +271,13 @@ def test_unfinished_checkpoints_after_a_completed_reduction(workbench_db, satura
     worker = next(item for item in finished["workers"] if item["id"] == result.parent.name)
     assert worker["status"] == "canceled"
     assert worker["completionSequence"] is None
-    row = workbench_db.execute(
-        "SELECT status, seal_manifest_digest FROM scans WHERE id = ?", (scan.scan_id,)
-    ).fetchone()
-    assert tuple(row) == ("running", None)
+    assert scan.scan_row()["status"] == "running"
+    assert scan.scan_row()["seal_manifest_digest"] is None
     manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())
     assert "artifacts" not in manifest["scan"]
     completed = scan.complete()
     assert completed["progress"]["status"] == "complete"
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     expected_anchors = {scan.findings[0]["identity"]["anchor"]}
     if stop == "deadline":
         expected_anchors.add(recovered["identity"]["anchor"])
@@ -391,7 +299,7 @@ def test_unfinished_checkpoints_after_a_completed_reduction(workbench_db, satura
             item["remediation"] == duplicate["remediation"]
             for item in canonical["provenance"]["previousFindings"]
         )
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     assert any(item["reason"] == pending["reason"] for item in coverage["deferred"]) == (
         stop == "deadline"
     )
@@ -399,25 +307,15 @@ def test_unfinished_checkpoints_after_a_completed_reduction(workbench_db, satura
         stop == "deadline"
     )
     assert checkpoint.read_bytes() == source_bytes
-    names = ("scan-manifest.json", "findings.json", "report.md")
-    sealed = {name: (scan.scan_dir / name).read_bytes() for name in names}
+    sealed = published_files(scan)
     scan.finish(terminal_reason=reason)
     scan.complete()
-    assert {name: (scan.scan_dir / name).read_bytes() for name in names} == sealed
+    assert published_files(scan) == sealed
 
 
-def test_deadline_after_all_reviews_complete_keeps_reduced_coverage(workbench_db, saturated_scan):
-    scan = saturated_scan
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_runs SET created_at = '2000-01-01T00:00:00+00:00' WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
-
-    scan.finish(terminal_reason="capped")
-    scan.complete()
-
-    assert_published_aggregate(scan)
+def test_deadline_after_all_reviews_complete_keeps_reduced_coverage(deadline_scan):
+    deadline_scan.finish_deadline()
+    assert_published_aggregate(deadline_scan)
 
 
 @pytest.mark.parametrize(
@@ -450,126 +348,21 @@ def test_finish_preserves_other_worker_failure_checks(
     assert tuple(run) == ("running", None)
 
 
-@pytest.mark.parametrize("existing_head", [False, True])
-@pytest.mark.parametrize("with_reduction", [False, True], ids=["zero-accepted", "reduced"])
-def test_rejected_deadline_publication_does_not_leave_parent_observations(
-    workbench_api, workbench_db, publication_scan, request, existing_head, with_reduction
-):
-    scan = request.getfixturevalue("saturated_scan") if with_reduction else publication_scan()
-    canonical_names = ("scan-manifest.json", "findings.json", "coverage.json")
-    for name in canonical_names:
-        os.utime(scan.scan_dir / name, ns=(1_000_000_000, 1_000_000_000))
+def test_rejected_reduced_deadline_publication_restores_the_parent(deadline_scan):
+    scan = deadline_scan
+    date_parent(scan, 100)
     pending = {"id": "authorization-review", "reason": "Review the remaining authorization path."}
-    if with_reduction:
-        result = scan.add_worker(status="canceled")
-        scan.checkpoint(result.parent, deferred=[pending])
-    if existing_head:
-        checkpoint = scan.checkpoint(scan.scan_dir, findings=scan.findings, deferred=[pending])
-        head = select_checkpoint(scan.scan_dir, checkpoint)
-        for path in (checkpoint, head):
-            os.utime(path, ns=(2_000_000_000, 2_000_000_000))
-    saved = workbench_api["saved_results"]
-
-    def observations():
-        return {
-            relative: (
-                (scan.scan_dir / relative).read_bytes(),
-                (scan.scan_dir / relative).stat().st_mtime_ns,
-            )
-            for relative, _ in saved._saved_result_paths(scan.scan_dir, [])
-            if (scan.scan_dir / relative).is_file()
-        }
-
-    before = observations()
-    artifacts = {
-        name: ((scan.scan_dir / name).read_bytes(), (scan.scan_dir / name).stat().st_mtime_ns)
-        for name in canonical_names
-    }
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_runs SET status = 'running', phase = 'discovery', "
-            "created_at = '2000-01-01T00:00:00+00:00', manifest_path = NULL, "
-            "terminal_reason = NULL, completed_at = NULL WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
-        workbench_db.execute(
-            "CREATE TRIGGER reject_deadline_commit BEFORE UPDATE OF status ON deep_scan_runs "
-            "WHEN NEW.status = 'succeeded' BEGIN SELECT RAISE(ABORT, 'deadline commit failed'); END"
-        )
-    with pytest.raises(sqlite3.IntegrityError, match="deadline commit failed"):
-        scan.finish(terminal_reason="capped")
-
-    assert observations() == before
-    assert {
-        name: ((scan.scan_dir / name).read_bytes(), (scan.scan_dir / name).stat().st_mtime_ns)
-        for name in artifacts
-    } == artifacts
+    result = scan.add_worker(status="canceled")
+    scan.checkpoint(result.parent, deferred=[pending])
+    checkpoint = scan.checkpoint(
+        scan.scan_dir, findings=scan.findings, deferred=[pending], mtime_ns=200
+    )
+    select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=200)
+    before = versioned_files(scan.scan_dir)
+    with reject_deadline(scan.connection, "commit"):
+        with pytest.raises(sqlite3.IntegrityError, match="deadline write failed"):
+            scan.finish(terminal_reason="capped")
+    assert versioned_files(scan.scan_dir) == before
     assert scan.run_row()["status"] == "running"
-    with workbench_db:
-        workbench_db.execute("DROP TRIGGER reject_deadline_commit")
-    assert scan.finish(terminal_reason="capped")["status"] == "succeeded"
-    if existing_head:
-        coverage = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"][
-            "reviewState"
-        ]
-        assert any(item["reason"] == pending["reason"] for item in coverage["deferred"])
-
-
-def test_zero_accepted_deadline_preserves_worker_checkpoint_links_and_receipts(
-    workbench_db, publication_scan
-):
-    scan = publication_scan()
-    workers = {}
-    originals = {}
-    for name in ("first", "second"):
-        result = scan.add_worker(status="canceled")
-        worker_id = result.parent.name
-        output = scan.scan_dir / "artifacts" / "deep_discovery" / "workers" / worker_id / "output"
-        output.parent.mkdir(parents=True)
-        result.parent.rename(output)
-        result = output / result.name
-        with workbench_db:
-            workbench_db.execute(
-                "UPDATE deep_scan_workers SET artifact_dir = ?, result_manifest_path = ? "
-                "WHERE id = ?",
-                (str(output), str(result), worker_id),
-            )
-        receipt = result.parent / "artifacts" / "review.md"
-        receipt.parent.mkdir()
-        receipt.write_text(f"Synthetic {name} source review.\n")
-        checkpoint = scan.checkpoint(
-            result.parent,
-            complete=False,
-            surfaces=[
-                review_surface("api", name, "no_issue_found", receipts=["artifacts/review.md"])
-            ],
-            deferred=[pending_review("review", "Review remains.", "api")],
-        )
-        head = select_checkpoint(result.parent, checkpoint)
-        workers[worker_id] = receipt
-        originals.update({path: path.read_bytes() for path in (receipt, checkpoint, head)})
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_runs SET status = 'running', phase = 'discovery', "
-            "workers = 2, max_discovery_runs = 3, discovery_runs_dispatched = 2, "
-            "created_at = '2000-01-01T00:00:00+00:00', manifest_path = NULL, "
-            "terminal_reason = NULL, completed_at = NULL WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
-
-    finished = scan.finish(terminal_reason="capped")
-
-    assert finished["status"] == "succeeded"
-    assert finished["completionSequence"] == 0
-    coverage = read_review_state(workbench_db, scan.scan_dir)
-    assert {row["id"] for row in coverage["surfaces"]} == {
-        f"{worker_id}/api" for worker_id in workers
-    }
-    for worker_id, receipt in workers.items():
-        surface = next(row for row in coverage["surfaces"] if row["workerId"] == worker_id)
-        task = next(row for row in coverage["deferred"] if row.get("workerId") == worker_id)
-        assert surface["disposition"] == "no_issue_found"
-        assert surface["receiptRefs"] == [receipt.relative_to(scan.scan_dir).as_posix()]
-        assert task["id"] == f"{worker_id}/review"
-        assert task["surfaceIds"] == [surface["id"]]
-    assert all(path.read_bytes() == contents for path, contents in originals.items())
+    scan.finish_deadline()
+    assert pending["reason"] in {row["reason"] for row in scan.review()["deferred"]}

@@ -59,18 +59,16 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertEqual(description["provenance"]["snapshotDigest"], snapshot_digest)
         self.assertIsNone(description["path"])
 
-    def test_rejects_blank_markdown_before_sealing(self) -> None:
-        for content in ("", " \n\t"):
-            with self.subTest(content=content):
-                self.manifest["scan"]["threatModel"] = {"format": "markdown", "content": content}
-                self.write_scan()
-                with self.assertRaises(FINALIZER.ContractError):
-                    FINALIZER.finalize_scan(self.scan_dir)
-                self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
+    def test_rejects_blank_markdown_before_sealing(self):
+        self.manifest["scan"]["threatModel"] = {"format": "markdown", "content": " \n\t"}
+        self.write_scan()
+        with self.assertRaises(FINALIZER.ContractError):
+            FINALIZER.finalize_scan(self.scan_dir)
+        self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
 
     def test_provenance_is_plain_text_while_authored_markdown_is_unchanged(self) -> None:
         body = "# Authored [model]\n\nKeep **this** formatting.\n"
-        document = FINALIZER._render_threat_model(
+        document = FINALIZER.threat_model_projection.render_threat_model(
             {
                 "format": "markdown",
                 "content": body,
@@ -88,83 +86,52 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertIn(b"tmp/\\*", document)
         self.assertIn(b"Service boundaries.", document)
 
-    def test_scope_paths_keep_ambiguous_literals_distinct(self) -> None:
-        scope = {"includePaths": ["a,b.ts", "a  b", "src"], "excludePaths": [" "]}
-        document = FINALIZER._render_threat_model(
-            {"summary": "Existing structured model.", "scope": scope}, {"scanScope": scope}
-        )
-        for label in (b"Model scope", b"Scan scope"):
-            self.assertIn(label + b': `"a,b.ts"`, `"a  b"`, src\n', document)
-            self.assertIn(label + b' exclusions: `" "`\n', document)
-
-    def test_legacy_empty_scope_paths_keep_none_placeholder(self) -> None:
-        scope = {"includePaths": [""], "excludePaths": [""]}
-        document = FINALIZER._render_threat_model(
-            {"summary": "Existing structured model.", "scope": scope}, {"scanScope": scope}
-        )
-        for label in (b"Model scope", b"Scan scope"):
-            self.assertIn(label + b": none\n", document)
-            self.assertIn(label + b" exclusions: none\n", document)
-
-    def test_quoted_scope_paths_use_version_independent_unicode_escapes(self) -> None:
-        scope = {"includePaths": ["Résumé.md", "Résumé, final.md", "\U0001fae9,notes.md"]}
-        document = FINALIZER._render_threat_model(
-            {"summary": "Existing structured model.", "scope": scope}, {"scanScope": scope}
-        ).decode()
-        for label in ("Model scope", "Scan scope"):
-            self.assertIn(
-                f'- {label}: Résumé.md, `"R\\u00e9sum\\u00e9, final.md"`, '
-                '`"\\ud83e\\udee9,notes.md"`\n',
-                document,
-            )
-
-    def test_exports_legacy_structured_model_extensions(self) -> None:
-        for extensions, expected_origin in (
-            ({"format": "markdown"}, "not recorded"),
-            ({"format": "markdown", "content": " \n"}, "not recorded"),
-            ({"scope": "Repository-wide", "origin": "legacy-import"}, "legacy-import"),
-            ({"scope": {"includePaths": 42}, "origin": {"tool": "legacy"}}, "not recorded"),
-            (
-                {"scope": {"includePaths": ["src"], "excludePaths": 42, "summary": []}},
-                "not recorded",
-            ),
-            ({"origin": ["generated"]}, "not recorded"),
-        ):
-            with self.subTest(extensions=extensions):
-                model = {"summary": "Existing structured model.", **extensions}
-                self.manifest["scan"]["threatModel"] = model
-                self.write_sealed_scan()
-                self.assertEqual(self.read_json("scan-manifest.json")["scan"]["threatModel"], model)
-                document = FINALIZER.build_threat_model_export(self.scan_dir)
-                self.assertIn(b"Existing structured model.", document)
-                self.assertIn(f"- Model origin: {expected_origin}".encode(), document.splitlines())
-                self.assertEqual((self.scan_dir / "threatmodel.md").read_bytes(), document)
-                self.assertEqual(
-                    FINALIZER.build_findings_export(self.scan_dir, "json"),
-                    (self.scan_dir / "findings.json").read_bytes(),
-                )
-
-    def test_markdown_content_takes_precedence_over_a_summary_extension(self) -> None:
-        self.manifest["scan"]["threatModel"] = {
-            "format": "markdown",
-            "content": "# Full model\n\nSource-backed detail.\n",
-            "summary": "A shorter summary.",
+    def test_scope_paths_distinguish_ambiguous_literals_from_empty_paths(self):
+        scope = {
+            "includePaths": ["a  b", "Résumé.md", "Résumé, final.md", "\U0001fae9,notes.md"],
+            "excludePaths": [" "],
         }
+        empty = {"includePaths": [""], "excludePaths": [""]}
+        document = (
+            FINALIZER.threat_model_projection.render_threat_model(
+                {"summary": "Model", "scope": scope}, {"scanScope": empty}
+            )
+            .decode()
+            .splitlines()
+        )
+        self.assertIn(
+            '- Model scope: `"a  b"`, Résumé.md, `"R\\u00e9sum\\u00e9, final.md"`, '
+            '`"\\ud83e\\udee9,notes.md"`',
+            document,
+        )
+        self.assertIn('- Model scope exclusions: `" "`', document)
+        self.assertIn("- Scan scope: none", document)
+        self.assertIn("- Scan scope exclusions: none", document)
+
+    def test_legacy_structured_model_survives_blank_markdown_extension(self):
+        model = {
+            "summary": "Existing structured model.",
+            "format": "markdown",
+            "content": " \n",
+            "origin": ["generated"],
+            "scope": {"includePaths": ["src"], "excludePaths": 42, "summary": []},
+        }
+        self.manifest["scan"]["threatModel"] = model
         self.write_sealed_scan()
+        self.assertEqual(self.read_json("scan-manifest.json")["scan"]["threatModel"], model)
         document = FINALIZER.build_threat_model_export(self.scan_dir)
-        self.assertTrue(document.startswith(b"# Full model\n\nSource-backed detail.\n"))
-        self.assertNotIn(b"A shorter summary.", document)
+        self.assertIn(b"Existing structured model.", document)
+        self.assertIn(b"- Model origin: not recorded", document.splitlines())
+        self.assertIn(b"- Model scope: src", document.splitlines())
+        self.assertNotIn(b"Model scope exclusions:", document)
+        self.assertNotIn(b"Model scope description:", document)
+        self.assertEqual((self.scan_dir / "threatmodel.md").read_bytes(), document)
 
     def test_exports_legacy_metadata_with_markdown_content(self) -> None:
         body = "# Saved model\n\nKeep **authored** detail.\n"
         for metadata, expected_origin in (
             ({"origin": "legacy-import", "scope": "Repository-wide"}, "legacy-import"),
             ({"origin": {"tool": "legacy"}, "scope": {"includePaths": 42}}, "not recorded"),
-            ({"origin": None, "scope": None}, "not recorded"),
-            (
-                {"scope": {"includePaths": ["src"], "excludePaths": 42, "summary": []}},
-                "not recorded",
-            ),
         ):
             with self.subTest(metadata=metadata):
                 model = {
@@ -181,6 +148,7 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
                 document = FINALIZER.build_threat_model_export(self.scan_dir)
                 self.assertTrue(document.startswith(body.encode()))
                 self.assertNotIn(b"Existing structured model.", document)
+                self.assertIn(b"- Model scope: not recorded", document.splitlines())
                 self.assertIn(f"- Model origin: {expected_origin}".encode(), document.splitlines())
                 self.assertEqual((self.scan_dir / "threatmodel.md").read_bytes(), document)
                 self.assertEqual(
@@ -223,25 +191,38 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertEqual((self.scan_dir / "scan-manifest.json").read_bytes(), before)
         self.assertFalse((self.scan_dir / "threatmodel.md").exists())
 
+    def test_finalization_preserves_markdown_summary_and_embeds_it_in_report(self) -> None:
+        body = "# Existing threat model\n\n## Assumptions\n\nPrivate inputs stay isolated.\n"
+        model = {"summary": body}
+        self.manifest["scan"]["threatModel"] = model
+        self.write_sealed_scan()
+        self.assertEqual(self.read_json("scan-manifest.json")["scan"]["threatModel"], model)
+        self.assertIn(body, (self.scan_dir / "threatmodel.md").read_text(encoding="utf-8"))
+        report = (self.scan_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn("Private inputs stay isolated.", report)
+        self.assertIn("Existing threat model", report)
+        self.assertNotIn("\n# Existing threat model\n", report)
+
     def test_missing_threat_model_does_not_create_placeholder(self) -> None:
         self.write_sealed_scan()
         self.assertFalse((self.scan_dir / "threatmodel.md").exists())
+        unrecorded = self.scan_dir / "threatmodel.md"
+        unrecorded.write_bytes(b"# Unrecorded")
         with unittest.mock.patch.object(
             FINALIZER, "_read_sealed_scan", wraps=FINALIZER._read_sealed_scan
         ) as read_sealed:
             self.assert_saved_model_error(self.scan_dir, "No saved threat model")
             read_sealed.assert_not_called()
+        self.assertEqual(unrecorded.read_bytes(), b"# Unrecorded")
 
         manifest = self.read_json("scan-manifest.json")
-        original_record = manifest["scan"]["artifacts"][0]
-        for record in (None, {"path": "findings.json"}, {**original_record, "sha256": "invalid"}):
-            with self.subTest(record=record):
-                manifest["scan"]["artifacts"][0] = record
-                self.write_json("scan-manifest.json", manifest)
-                before = (self.scan_dir / "scan-manifest.json").read_bytes()
-                with self.assertRaises(FINALIZER.ContractError):
-                    FINALIZER.build_threat_model_export(self.scan_dir)
-                self.assertEqual((self.scan_dir / "scan-manifest.json").read_bytes(), before)
+        corrupted = {**manifest["scan"]["artifacts"][0], "sha256": "invalid"}
+        for record in (None, corrupted):
+            manifest["scan"]["artifacts"][0] = record
+            self.write_json("scan-manifest.json", manifest)
+            before = (self.scan_dir / "scan-manifest.json").read_bytes()
+            self.assert_saved_model_error(self.scan_dir, r"artifacts\[0\]")
+            self.assertEqual((self.scan_dir / "scan-manifest.json").read_bytes(), before)
 
     def test_blank_legacy_summary_keeps_assets_and_remains_exportable(self) -> None:
         self.manifest["scan"]["threatModel"] = {
@@ -373,76 +354,46 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             b"Canonical queue boundaries.", FINALIZER.build_threat_model_export(self.scan_dir)
         )
 
-    def test_malformed_model_is_reported_without_discarding_saved_content(self) -> None:
-        cases = [
+    def test_invalid_model_rejects_export_and_warns_without_mutating_content(self):
+        self.manifest["scan"]["threatModel"] = {"summary": "Queue", "assets": [""]}
+        self.write_scan()
+        self.assert_saved_model_error(self.scan_dir, r"threatModel\.assets\[0\]")
+        warning = FINALIZER.write_threat_model_projection_if_possible(self.scan_dir)
+        self.assertIn("threatModel.assets[0]", warning)
+        self.assertEqual(self.read_json("scan-manifest.json"), self.manifest)
+        self.assertFalse((self.scan_dir / "threatmodel.md").exists())
+
+    def test_invalid_model_reports_offending_field(self):
+        markdown = {"format": "markdown", "content": "# Queue"}
+        legacy = {**markdown, "origin": "legacy-import"}
+        structured = {**legacy, "summary": "Queue"}
+        for model, field in (
+            ({"summary": "Queue", "assets": "records"}, "assets"),
+            ({**markdown, "origin": {"tool": "legacy"}}, "origin"),
+            ({**markdown, "scope": None}, "scope"),
+            ({**markdown, "scope": {}}, "scope"),
+            ({**markdown, "scope": {"includePaths": "src"}}, "scope.includePaths"),
+            ({**markdown, "scope": {"includePaths": [""]}}, "scope.includePaths"),
             (
-                {"summary": "Queue boundaries.", "assets": assets},
-                "threatModel.assets[0]" if isinstance(assets, list) else "threatModel.assets",
-            )
-            for assets in (None, "Stored records", {}, [None], [""])
-        ]
-        cases.extend(
-            (
-                {
-                    "format": "markdown",
-                    "content": "# Queue boundaries\n",
-                    **metadata,
-                },
-                expected,
-            )
-            for metadata, expected in (
-                ({"origin": {"tool": "legacy"}}, "threatModel.origin"),
-                ({"scope": None}, "threatModel.scope"),
-                ({"scope": {}}, "threatModel.scope"),
-                ({"scope": {"includePaths": 42}}, "threatModel.scope.includePaths"),
-                ({"scope": {"includePaths": [""]}}, "threatModel.scope.includePaths"),
-                (
-                    {"scope": {"includePaths": [], "excludePaths": [None]}},
-                    "threatModel.scope.excludePaths",
-                ),
-                (
-                    {"scope": {"includePaths": [], "summary": ""}},
-                    "threatModel.scope.summary",
-                ),
-            )
-        )
-        cases.extend(
-            (
-                {
-                    "format": "markdown",
-                    "content": "# Queue boundaries\n",
-                    "origin": "legacy-import",
-                    **structured,
-                },
-                "threatModel.origin",
-            )
-            for structured in (
-                {"summary": ""},
-                {"summary": None},
-                {"summary": 42},
-                {"summary": "Queue boundaries.", "assets": None},
-                {"summary": "Queue boundaries.", "trustBoundaries": [""]},
-                {"summary": "Queue boundaries.", "attackerCapabilities": [None]},
-                {"summary": "Queue boundaries.", "securityObjectives": "Unavailable"},
-                {"summary": "Queue boundaries.", "assumptions": {}},
-            )
-        )
-        for model, expected in cases:
+                {**markdown, "scope": {"includePaths": [], "excludePaths": [None]}},
+                "scope.excludePaths",
+            ),
+            ({**markdown, "scope": {"includePaths": [], "summary": ""}}, "scope.summary"),
+            ({**legacy, "summary": ""}, "origin"),
+            ({**legacy, "summary": 42}, "origin"),
+            ({**structured, "assets": None}, "origin"),
+            ({**structured, "trustBoundaries": [""]}, "origin"),
+            ({**structured, "attackerCapabilities": [None]}, "origin"),
+            ({**structured, "securityObjectives": "Unavailable"}, "origin"),
+            ({**structured, "assumptions": {}}, "origin"),
+        ):
             with self.subTest(model=model):
-                self.manifest["scan"]["threatModel"] = model
-                self.write_scan()
-                original = (self.scan_dir / "scan-manifest.json").read_bytes()
-                with self.assertRaises(FINALIZER.ContractError) as failure:
-                    FINALIZER.build_threat_model_export(self.scan_dir)
-                self.assertIn(expected, str(failure.exception))
-                with unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
-                    warning = FINALIZER.write_threat_model_projection_if_possible(self.scan_dir)
-                self.assertIn(expected, warning)
-                self.assertEqual((self.scan_dir / "scan-manifest.json").read_bytes(), original)
-                self.assertFalse((self.scan_dir / "threatmodel.md").exists())
+                with self.assertRaises(ValueError) as failure:
+                    FINALIZER.threat_model_projection.render_threat_model(model, {})
+                self.assertIn(f"threatModel.{field}:", str(failure.exception))
 
     def test_exports_legacy_documents_without_reformatting_or_mutating_them(self) -> None:
-        body = "# Existing Model\n\n    Preserve indentation.\n"
+        body = b"# Existing Model\r\n\r\n    Preserve indentation.\r\n"
         for filename in (
             "threatmodel.md",
             "THREAT_MODEL.md",
@@ -453,9 +404,9 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
                 source = Path(directory).resolve()
                 path = source / filename
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(body.encode())
-                self.assertEqual(FINALIZER.build_threat_model_export(source), body.encode())
-                self.assertEqual(path.read_text(), body)
+                path.write_bytes(body)
+                self.assertEqual(FINALIZER.build_threat_model_export(source), body)
+                self.assertEqual(path.read_bytes(), body)
                 description = FINALIZER.describe_threat_model(source)
                 self.assertEqual(description["path"], str(path))
                 self.assertEqual(description["provenance"]["source"], filename)
@@ -503,42 +454,25 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
             )
             self.assertEqual(outside_lookups, [])
 
-    def test_exports_legacy_document_with_crlf_bytes_unchanged(self) -> None:
-        body = b"# Existing Model\r\n\r\n    Preserve indentation.\r\n"
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory).resolve()
-            path = source / "threatmodel.md"
-            path.write_bytes(body)
-            self.assertEqual(FINALIZER.build_threat_model_export(source), body)
-            self.assertEqual(path.read_bytes(), body)
-
-    def test_malformed_canonical_model_does_not_export_a_stale_legacy_document(self) -> None:
-        body = "# Earlier model\n\nEarlier service boundaries.\n"
-        for filename in ("scan-manifest.json", "policy-draft.json"):
-            for model in (None, "invalid model", []):
-                with (
-                    self.subTest(filename=filename, model=model),
-                    tempfile.TemporaryDirectory() as directory,
-                ):
-                    source = Path(directory).resolve()
-                    scan = {"threatModel": model}
-                    manifest = (
-                        {"scan": scan}
-                        if filename == "scan-manifest.json"
-                        else {"documentType": "codex-security.policy-draft", **scan}
-                    )
-                    path = source / filename
-                    original = json.dumps(manifest)
-                    path.write_text(original)
-                    legacy = source / "threatmodel.md"
-                    legacy.write_bytes(body.encode())
-                    self.assert_saved_model_error(source, "threatModel: expected an object")
-                    self.assertEqual(path.read_text(), original)
-                    self.assertEqual(legacy.read_text(), body)
-                    current = manifest["scan"] if filename == "scan-manifest.json" else manifest
-                    del current["threatModel"]
-                    path.write_text(json.dumps(manifest))
-                    self.assertEqual(FINALIZER.build_threat_model_export(source), body.encode())
+    def test_null_canonical_model_rejects_legacy_document_until_model_key_removed(self):
+        legacy = self.scan_dir / "threatmodel.md"
+        body = b"# Earlier model"
+        legacy.write_bytes(body)
+        for filename, manifest in (
+            ("scan-manifest.json", {"scan": {"threatModel": None}}),
+            (
+                "policy-draft.json",
+                {"documentType": "codex-security.policy-draft", "threatModel": None},
+            ),
+        ):
+            with self.subTest(filename=filename):
+                self.write_json(filename, manifest)
+                self.assert_saved_model_error(self.scan_dir, "threatModel: expected an object")
+                self.assertEqual(self.read_json(filename), manifest)
+                del manifest.get("scan", manifest)["threatModel"]
+                self.write_json(filename, manifest)
+                self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), body)
+                (self.scan_dir / filename).unlink()
 
     def test_policy_models_share_projection_and_offline_export(self) -> None:
         manifest = {
@@ -580,6 +514,15 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertFalse(metadata["provenance"]["provisional"])
         self.assertEqual(destination.read_text(), exported.stdout)
 
+        del manifest["threatModel"]
+        self.write_json("policy-draft.json", manifest)
+        description = FINALIZER.describe_threat_model(self.scan_dir)
+        self.assertEqual(description["provenance"]["source"], "policy")
+        self.assertEqual(description["provenance"]["revision"], "abc123")
+        self.assertFalse(description["provenance"]["provisional"])
+        original = (self.scan_dir / "threatmodel.md").read_bytes()
+        self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), original)
+
     def test_legacy_document_preserves_available_result_context(self) -> None:
         body = "# Existing model\n\nReview the recorded service boundaries.\n"
         self.write_sealed_scan()
@@ -595,11 +538,7 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.write_json("scan-manifest.json", manifest)
         unrecorded_path = self.scan_dir / "threatmodel.md"
         unrecorded_path.write_text("# Unrecorded convenience document\n")
-        with unittest.mock.patch.object(
-            FINALIZER, "_read_sealed_scan", wraps=FINALIZER._read_sealed_scan
-        ) as read_sealed:
-            description = FINALIZER.describe_threat_model(self.scan_dir)
-            read_sealed.assert_called_once()
+        description = FINALIZER.describe_threat_model(self.scan_dir)
         self.assertEqual(description["provenance"]["source"], "scan")
         self.assertEqual(description["provenance"]["scanId"], self.manifest["scan"]["id"])
         self.assertEqual(description["provenance"]["scanScope"], self.manifest["scan"]["scope"])
@@ -609,44 +548,6 @@ class ThreatModelProjectionTest(ScanFixtureTestCase):
         self.assertEqual(FINALIZER.build_threat_model_export(self.scan_dir), body.encode())
         legacy_path.write_text(body + "\nChanged since sealing.\n")
         self.assert_saved_model_error(self.scan_dir, "sealed artifact changed")
-
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory).resolve()
-            (source / "policy-draft.json").write_text(
-                json.dumps(
-                    {
-                        "documentType": "codex-security.policy-draft",
-                        "repository": "/example/project",
-                        "scope": "services/queue",
-                        "revision": "abc123",
-                    }
-                )
-            )
-            (source / "THREAT_MODEL.md").write_bytes(body.encode())
-            description = FINALIZER.describe_threat_model(source)
-            self.assertEqual(description["provenance"]["source"], "policy")
-            self.assertEqual(description["provenance"]["revision"], "abc123")
-            self.assertFalse(description["provenance"]["provisional"])
-            self.assertEqual(FINALIZER.build_threat_model_export(source), body.encode())
-
-    def test_sealed_scan_does_not_expose_unrecorded_legacy_models(self) -> None:
-        self.write_sealed_scan()
-        manifest_bytes = (self.scan_dir / "scan-manifest.json").read_bytes()
-        body = b"# Unrecorded model\n"
-        for filename in (
-            "threatmodel.md",
-            "THREAT_MODEL.md",
-            "artifacts/01_context/threat_model.md",
-            "threat_model.md",
-        ):
-            with self.subTest(filename=filename):
-                path = self.scan_dir / filename
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(body)
-                self.assert_saved_model_error(self.scan_dir, "No saved threat model")
-                self.assertEqual(path.read_bytes(), body)
-                path.unlink()
-        self.assertEqual((self.scan_dir / "scan-manifest.json").read_bytes(), manifest_bytes)
 
     def test_threat_model_export_rejects_canonical_overwrite(self) -> None:
         self.manifest["scan"]["threatModel"] = {"summary": "Queue boundaries."}

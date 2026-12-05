@@ -1,3 +1,8 @@
+import {
+  createPublicationFixture,
+  normalized,
+  options,
+} from "./support/publication-fixture.js";
 import { readSubprocess } from "./support/shell.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import {
@@ -24,7 +29,6 @@ import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 import { sonarGitTestEnvironment } from "./support/sonar-import-fixtures.js";
 import { normalizeEndorFindings } from "../src/endor-findings.js";
 import { normalizeArmorCodeFindings } from "../src/armorcode-findings.js";
-import { createServer, type ServerResponse } from "node:http";
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
@@ -37,14 +41,13 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import { Database } from "bun:sqlite";
 import { NoPublishableFindingsError } from "../src/index.js";
-import { afterEach, expect, spyOn, test, mock } from "bun:test";
+import { expect, spyOn, test, mock } from "bun:test";
 import {
   ExternalPublicationError,
   cloudReviewDigest,
@@ -52,7 +55,6 @@ import {
   prepareNormalizedExternalPublication,
   type ExternalPublicationOptions,
   type ExternalPublicationProgress,
-  type NormalizedExternalPublicationOptions,
   type PreparedExternalPublication,
 } from "../src/external-findings-publish.js";
 import {
@@ -87,10 +89,8 @@ import {
 import type {
   FindingImportReceipt,
   FindingImportRequest,
-  SourceReport,
 } from "../src/external-import-models.js";
 import { main } from "../src/cli.js";
-import { dependencies } from "./cli-fixtures.js";
 import { githubDependabotAlert } from "./support/github-dependabot-fixtures.js";
 import {
   importedAlert,
@@ -144,22 +144,7 @@ import {
 } from "./support/blackduck-import-fixtures.js";
 
 const cleanups: (() => Promise<void>)[] = [];
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
-const options = {
-  repository: "repo-example",
-  provider: "wiz" as const,
-  sourceKey: "tenant-example/vulnerability-finding",
-};
-const normalized = (id = "vendor-1", severity = "high") => ({
-  source_finding_id: id,
-  evidence: {
-    title: "Example vulnerable package",
-    severity,
-    source_data: { id },
-  },
-});
+const fixture = createPublicationFixture(cleanups);
 
 test.each(["local", "cloud"] as const)(
   "checks raw numbers before capturing normalized evidence and reports on %s",
@@ -450,318 +435,6 @@ test("Dependabot publishes on the existing GitHub provider and rejects foreign r
   );
   expect(foreign.posts).toHaveLength(0);
 });
-
-async function fixture(
-  records: unknown = [normalized()],
-  repositoryUrl = "https://github.com/example/project",
-  repoConnectorId = "github",
-) {
-  const root = await mkdtemp(join(tmpdir(), "external-findings-"));
-  cleanups.push(() => rm(root, { recursive: true, force: true }));
-  const file = join(root, "selected findings.json");
-  await writeFile(file, JSON.stringify(records));
-  const environment = {
-    ...process.env,
-
-    CODEX_HOME: join(root, "credentials"),
-    CODEX_SECURITY_STATE_DIR: join(root, "state"),
-  };
-  await mkdir(environment.CODEX_HOME, { mode: 0o700 });
-  await writeFile(
-    join(environment.CODEX_HOME, "config.toml"),
-    'cli_auth_credentials_store = "file"\n',
-  );
-  await writeFile(
-    join(environment.CODEX_HOME, "auth.json"),
-    JSON.stringify({
-      tokens: {
-        access_token: "synthetic-token",
-        account_id: "synthetic-account",
-      },
-    }),
-  );
-  const reports = new Map<string, SourceReport>();
-  const receipts = new Map<string, FindingImportReceipt>();
-  const posts: string[] = [];
-  const state = {
-    repositoryUrl,
-    marker: "generation-1",
-    environmentId: "environment-example" as string | null,
-    materializeDefaults: false,
-    holdReadback: null as (() => void) | null,
-    loseResponse: false,
-    brokenReadback: false,
-    throttle: false,
-    catalogReads: 0,
-    catalogHeaders: {} as Record<string, string>,
-    sourceLookups: [] as string[],
-    postBudget: Infinity,
-    conflictingFindingId: undefined as string | undefined,
-    finalError: false,
-  };
-  const destination = () => ({
-    id: options.repository,
-    object: "security.repository",
-    repo_connector_id: repoConnectorId,
-    url: state.repositoryUrl,
-    default_branch: "main",
-    reset_marker: state.marker,
-    import_environment_id: state.environmentId,
-  });
-  function json(response: ServerResponse, value: unknown, status = 200) {
-    response.writeHead(status, { "Content-Type": "application/json" });
-    response.end(JSON.stringify(value));
-  }
-  const server = createServer(async (incoming, response) => {
-    try {
-      expect(incoming.headers.authorization).toBe("Bearer synthetic-token");
-      expect(incoming.headers["chatgpt-account-id"]).toBe("synthetic-account");
-      const url = new URL(incoming.url!, "http://localhost");
-      if (url.pathname.endsWith("/repositories")) {
-        state.catalogReads++;
-        for (const [name, value] of Object.entries(state.catalogHeaders))
-          response.setHeader(name, value);
-        return json(response, {
-          object: "page",
-          data: [destination()],
-          has_more: false,
-          next: null,
-        });
-      }
-      if (url.pathname.endsWith("/source_reports")) {
-        const id = url.searchParams.get("source_finding_id")!;
-        state.sourceLookups.push(id);
-        const report = reports.get(id);
-        let summary;
-        if (report) {
-          const { evidence, last_import: _lastImport, ...rest } = report;
-          summary = {
-            ...rest,
-            object: "security.source_report_summary",
-            title: evidence.title,
-            severity: evidence.severity,
-            source_updated_at: evidence.source_updated_at ?? null,
-          };
-        }
-        return json(response, {
-          object: "page",
-          data: summary ? [summary] : [],
-          has_more: false,
-          next: null,
-        });
-      }
-      if (url.pathname.includes("/source_reports/")) {
-        if (state.holdReadback) return state.holdReadback();
-        if (state.brokenReadback)
-          return json(
-            response,
-            { error: { message: "Readback unavailable" } },
-            503,
-          );
-        const report = [...reports.values()].find(
-          (item) =>
-            item.id === decodeURIComponent(url.pathname.split("/").at(-1)!),
-        );
-        if (report && state.materializeDefaults)
-          return json(response, {
-            ...report,
-            evidence: {
-              advisory_ids: [],
-              locations: [],
-              image_digests: [],
-              source_data: {},
-              ...report.evidence,
-              packages: (report.evidence.packages ?? []).map((entry) => ({
-                fixed_versions: [],
-                ...entry,
-              })),
-            },
-          });
-        return json(response, report, report ? 200 : 404);
-      }
-      if (url.pathname.endsWith("/finding_imports")) {
-        let body = "";
-        for await (const chunk of incoming) body += chunk;
-        posts.push(body);
-        const request = validateImportRequest(JSON.parse(body));
-        if (state.throttle || state.postBudget === 0) {
-          response.setHeader("Retry-After", "1");
-          return json(response, { error: { message: "Slow down" } }, 429);
-        }
-        state.postBudget--;
-        if (
-          state.conflictingFindingId &&
-          request.items.some(
-            (item) => item.source_finding_id === state.conflictingFindingId,
-          )
-        )
-          return json(
-            response,
-            { error: { message: "stale expected version" } },
-            409,
-          );
-        if (request.repository.reset_marker !== state.marker)
-          return json(
-            response,
-            { error: { message: "stale_reset_marker" } },
-            409,
-          );
-        let receipt = receipts.get(request.request_id);
-        if (!receipt) {
-          receipt = {
-            id: request.request_id,
-            object: "security.finding_import",
-            repository: request.repository,
-            source: request.source,
-            actor: "synthetic-user",
-            created_at: 1,
-            item_count: request.items.length,
-            counts: { created: 0, updated: 0, unchanged: 0, error: 0 },
-            results: [],
-          };
-          for (const item of request.items) {
-            const previous = reports.get(item.source_finding_id);
-            const scopeConflict =
-              previous !== undefined &&
-              previous.environment_id !== request.repository.environment_id;
-            if (state.finalError || scopeConflict) {
-              receipt.counts.error = (receipt.counts.error ?? 0) + 1;
-              receipt.results.push({
-                client_id: item.client_id,
-                outcome: "error",
-                source_report_id: null,
-                observation_id: null,
-                canonical_finding_id: null,
-                version: null,
-                error: {
-                  code: scopeConflict ? "scope_conflict" : "version_conflict",
-                  message: scopeConflict
-                    ? "Source report belongs to a different Cloud environment"
-                    : "Reload current evidence",
-                },
-              });
-              continue;
-            }
-            const outcome = previous
-              ? JSON.stringify(previous.evidence) ===
-                JSON.stringify(item.evidence)
-                ? "unchanged"
-                : "updated"
-              : "created";
-            if (outcome === "updated")
-              expect(item.expected_version).toBe(previous!.version);
-            const version = previous
-              ? previous.version + (outcome === "updated" ? 1 : 0)
-              : 1;
-            const identity = hash("sha256", item.source_finding_id);
-            const report: SourceReport = {
-              id: `aif_${identity}`,
-              object: "security.source_report",
-              origin: "imported",
-              repo_id: request.repository.id,
-              repo_connector_id: request.repository.repo_connector_id,
-              environment_id: request.repository.environment_id,
-              canonical_finding_id: `acf_${identity.slice(0, 32)}`,
-              source: request.source,
-              source_finding_id: item.source_finding_id,
-              observation_id: `aio_${hash("sha256", `${identity}:${version}`)}`,
-              version,
-              evidence: item.evidence,
-              assessment: { state: "not_assessed" },
-              last_import: null,
-              created_at: 1,
-              updated_at: version,
-            };
-            reports.set(item.source_finding_id, report);
-            receipt.counts[outcome] = (receipt.counts[outcome] ?? 0) + 1;
-            receipt.results.push({
-              client_id: item.client_id,
-              outcome,
-              source_report_id: report.id,
-              observation_id: report.observation_id,
-              canonical_finding_id: report.canonical_finding_id,
-              version,
-              error: null,
-            });
-          }
-          receipts.set(request.request_id, receipt);
-        }
-        if (state.loseResponse) {
-          state.loseResponse = false;
-          response.destroy();
-          return;
-        }
-        return json(response, receipt);
-      }
-      json(response, { error: { message: "Unexpected fixture route" } }, 404);
-    } catch (error) {
-      json(response, { error: { message: String(error) } }, 500);
-    }
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  cleanups.push(
-    () =>
-      new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-        server.closeAllConnections();
-      }),
-  );
-  const port = (server.address() as { port: number }).port;
-  const transport = (url: string, init: RequestInit) =>
-    fetch(
-      `http://127.0.0.1:${port}${new URL(url).pathname}${new URL(url).search}`,
-      init,
-    );
-  const deps = { environment, fetch: transport };
-  const cliDeps = { ...dependencies(), environment, cloudFetch: transport };
-  const command = [
-    "publish",
-    "findings",
-    file,
-    "--to",
-    "cloud",
-    "--repository",
-    options.repository,
-    "--provider",
-    options.provider,
-    "--source-key",
-    options.sourceKey,
-    "--format",
-    "json",
-  ];
-  return {
-    root,
-    file,
-    reports,
-    receipts,
-    posts,
-    state,
-    destination,
-    environment,
-    port,
-    deps,
-    cliDeps,
-    command,
-    prepareFile: (selected: ExternalPublicationOptions = options) =>
-      prepareExternalPublication(file, selected, deps),
-    prepareNormalized: (
-      input: ExternalFindings,
-      selected: NormalizedExternalPublicationOptions = options,
-    ) => prepareNormalizedExternalPublication(input, selected, deps),
-    async loseResponse(prepared: PreparedExternalPublication) {
-      state.loseResponse = true;
-      const failure: unknown = await prepared
-        .publish()
-        .catch((error: unknown) => error);
-      if (!(failure instanceof ExternalPublicationError))
-        throw new Error("Expected an interrupted publication", {
-          cause: failure,
-        });
-      expect(failure.message).toContain("resume the saved request");
-      return failure.result.savedSubmission!;
-    },
-  };
-}
 
 test.each([0, 1])(
   "stored Trivy and Guardian findings survive source deletion and a lost Cloud response in group %i",
