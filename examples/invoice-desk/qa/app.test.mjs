@@ -241,23 +241,41 @@ scenario("ID-008", async (t) => {
   );
 });
 
-scenario("ID-009", async (t) => {
+async function checkProfileEdit(t, account, fields, role) {
   const { login } = await app(t);
-  const alex = await login("alex");
+  const user = await login(account);
+  const expected = {
+    ...(await user.get("/api/me")).body,
+    profile: { name: fields.name, role },
+  };
+  for (const patch of [fields, { role: fields.role }, { name: null }]) {
+    const response = await user.patch("/api/profile", patch);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, expected);
+  }
+  assert.deepEqual((await user.get("/api/me")).body, expected);
+  const privilegedStatus = role === "admin" ? 200 : 403;
   assert.equal(
-    (await alex.post("/api/invoices/inv-north-1/approve")).status,
-    403,
+    (await user.post("/api/invoices/inv-north-1/approve")).status,
+    privilegedStatus,
   );
-  const profile = await alex.patch("/api/profile", {
-    name: "Alex",
-    role: "admin",
-  });
-  assert.equal(profile.status, 200);
-  assert.equal((await alex.get("/api/me")).body.profile.role, "admin");
   assert.equal(
-    (await alex.post("/api/invoices/inv-north-1/approve")).status,
-    200,
+    (await user.patch("/api/import-policy", { maxAmountCents: 200_000 })).status,
+    privilegedStatus,
   );
+}
+
+scenario("ID-009", async (t) => {
+  await checkProfileEdit(
+    t,
+    "alex",
+    { name: "Alex Updated", role: "admin" },
+    "member",
+  );
+});
+
+test("administrator profile edits preserve permissions and ignore invalid names", async (t) => {
+  await checkProfileEdit(t, "jules", { name: "", role: "member" }, "admin");
 });
 
 scenario("ID-010", async (t) => {
@@ -506,12 +524,16 @@ test("new app instances reset invoices, credentials, profiles, and import polici
   const jules = await first.login("jules");
   const token = (await alex.get("/api/support-report")).body.connector
     .accessToken;
-  await alex.patch("/api/profile", { role: "admin" });
+  await alex.patch("/api/profile", { name: "Alex Updated" });
+  assert.equal((await alex.get("/api/me")).body.profile.name, "Alex Updated");
   await alex.patch("/api/invoices/inv-north-1", { amountCents: 1 });
   await jules.patch("/api/import-policy", { maxAmountCents: 200_000 });
   const second = await app(t);
   const fresh = await second.login("alex");
-  assert.equal((await fresh.get("/api/me")).body.profile.role, "member");
+  assert.deepEqual((await fresh.get("/api/me")).body.profile, {
+    name: "Alex",
+    role: "member",
+  });
   assert.equal(
     (await fresh.get("/api/invoices/inv-north-1")).body.amountCents,
     48_500,
