@@ -3,6 +3,7 @@ import { main } from "../src/cli.js";
 import { canonicalJson } from "../src/record.js";
 import { normalizeSnykIssues } from "../src/snyk-rest-findings.js";
 import { dependencies } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 
 import {
@@ -71,62 +72,59 @@ test("import snyk checks the token before fetching and keeps failed collections 
     );
     return new Response(detail, { status: 403 });
   });
-  const missingToken = createCliTest(main);
-  expect(
-    await missingToken.runCli(command, {
-      ...dependencies({ environment: {} }),
-      hostedScannerFetch: fetch,
-    }),
-  ).toBe(2);
+  const missingToken = await expectCliExit(2, command, {
+    ...dependencies({ environment: {} }),
+    hostedScannerFetch: fetch,
+  });
   expect(fetch).not.toHaveBeenCalled();
-  expect(missingToken.stdout.text()).toBe("");
-  expect(missingToken.stderr.text()).toContain("SNYK_TOKEN");
+  expect(missingToken.stdout).toBe("");
+  expect(missingToken.stderr).toContain("SNYK_TOKEN");
 
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(command, {
+  const cli = await expectCliExit(2, command, {
+    ...dependencies({ environment }),
+    hostedScannerFetch: fetch,
+  });
+  expect(cli.stdout).toBe("");
+  expect(cli.stderr).toContain("projet refusé \\u202edenied permissions: read");
+
+  const full = await expectCliExit(
+    2,
+    [...command, "--full-output"],
+    {
       ...dependencies({ environment }),
       hostedScannerFetch: fetch,
-    }),
-  ).toBe(2);
-  expect(cli.stdout.text()).toBe("");
-  expect(cli.stderr.text()).toContain(
-    "projet refusé \\u202edenied permissions: read",
+    },
+    { stdout: true, stderr: true },
   );
-
-  const full = createCliTest(main, { stdout: true, stderr: true });
-  expect(
-    await full.runCli([...command, "--full-output"], {
-      ...dependencies({ environment }),
-      hostedScannerFetch: fetch,
-    }),
-  ).toBe(2);
-  expect(JSON.parse(full.stdout.text()).error.message).toContain(detail);
-  expect(full.stderr.text()).toBe(cli.stderr.text());
+  expect(JSON.parse(full.stdout).error.message).toContain(detail);
+  expect(full.stderr).toBe(cli.stderr);
 });
 
 test("Snyk CLI escapes cursors in human output and retains the native JSON value", async () => {
   const cursor = "pré\u001b[2Jcursor";
   const report = snykRestFixture("open-source");
   for (const format of ["md", "default", "toon", "json"] as const) {
-    const cli = createCliTest(main, { stdout: true });
     const args =
       format === "default" ? command.slice(0, -2) : command.with(-1, format);
-    const status = await cli.runCli(args, {
-      ...dependencies({ environment }),
-      hostedScannerFetch: async (url) => {
-        if (url.pathname.endsWith("/projects/" + projectId))
-          return Response.json({ data: JSON.parse(report.projectJson) });
-        if (url.searchParams.has("starting_after"))
-          return Response.json({ data: [] });
-        return Response.json({
-          data: [],
-          links: { next: "?starting_after=" + encodeURIComponent(cursor) },
-        });
+    const cli = await expectCliExit(
+      0,
+      args,
+      {
+        ...dependencies({ environment }),
+        hostedScannerFetch: async (url) => {
+          if (url.pathname.endsWith("/projects/" + projectId))
+            return Response.json({ data: JSON.parse(report.projectJson) });
+          if (url.searchParams.has("starting_after"))
+            return Response.json({ data: [] });
+          return Response.json({
+            data: [],
+            links: { next: "?starting_after=" + encodeURIComponent(cursor) },
+          });
+        },
       },
-    });
-    expect(status).toBe(0);
-    const output = cli.stdout.text();
+      { stdout: true },
+    );
+    const output = cli.stdout;
     if (format !== "json") {
       expect(output).not.toContain("\u001b");
       expect(output).toContain("pré\\u001b[2Jcursor");
@@ -137,11 +135,12 @@ test("Snyk CLI escapes cursors in human output and retains the native JSON value
 });
 
 test("Snyk --schema describes the complete saved report", async () => {
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(["import", "snyk", "--schema", "--json"], dependencies()),
-  ).toBe(0);
-  const { output } = JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(
+    0,
+    ["import", "snyk", "--schema", "--json"],
+    dependencies(),
+  );
+  const { output } = JSON.parse(cli.stdout);
   expect(output.properties).toMatchObject({
     format: { const: "snyk-rest-issues/v2" },
     apiVersion: { const: "2026-03-25" },

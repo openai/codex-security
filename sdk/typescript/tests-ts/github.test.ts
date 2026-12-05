@@ -1,8 +1,5 @@
-import {
-  createCliTest,
-  runCapturedCli,
-  captureCli,
-} from "./support/cli-run.js";
+import { createCliTest, captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { resolving } from "./support/promises.js";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -413,16 +410,14 @@ describe("GitHub import CLI", () => {
       const file = join(root, "github-alerts.json");
       await writeFile(file, stdout.text());
       const onCodex = mock<OnCodex>().mockReturnValue(0);
-      expect(
-        await runCapturedCli(
-          main,
-          ["validate", file],
-          dependencies({
-            currentDirectory: root,
-            onCodex,
-          }),
-        ),
-      ).toBe(0);
+      await expectCliExit(
+        0,
+        ["validate", file],
+        dependencies({
+          currentDirectory: root,
+          onCodex,
+        }),
+      );
       const input = onCodex.mock.lastCall ? onCodex.mock.lastCall[3]! : "";
       expect(JSON.parse(input.split("\n").at(-1)!)).toEqual([stdout.text()]);
     } finally {
@@ -492,15 +487,13 @@ describe("GitHub import CLI", () => {
     ].map((argv) => [argv] as const),
   )("rejects invalid arguments %j", async (argv) => {
     const importGitHubAlerts = mock(resolving([]));
-    expect(
-      await runCapturedCli(
-        main,
-        argv,
-        dependencies({
-          importGitHubAlerts,
-        }),
-      ),
-    ).toBe(2);
+    await expectCliExit(
+      2,
+      argv,
+      dependencies({
+        importGitHubAlerts,
+      }),
+    );
     expect(importGitHubAlerts).not.toHaveBeenCalled();
   });
 

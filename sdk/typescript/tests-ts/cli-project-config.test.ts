@@ -22,6 +22,7 @@ import {
 import type { ProjectConfigInput } from "../src/project-config-schema.js";
 import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { copyCompletedScanFixture } from "./plugin-root.js";
@@ -113,18 +114,17 @@ test.each([
   async (file) => {
     const input = await fixture({});
     const args = ["init", ...(file === undefined ? [] : [file]), "--json"];
-    const output = captureCli(main, "stdout");
     const deps = dependencies({
       currentDirectory: input.root,
       onConfig: throwing("No runtime for init"),
     });
-    expect(await output.run(args, deps)).toBe(0);
+    const { stdout: output } = await expectCliExit(0, args, deps);
     const path = join(input.root, file ?? "codex-security.yaml");
-    expect(JSON.parse(output.text())).toEqual({ path });
+    expect(JSON.parse(output)).toEqual({ path });
     const selected = await readProjectConfig(path);
     expect(selected.input).toEqual({});
     const contents = await readFile(path, "utf8");
-    expect(await runCapturedCli(main, args, deps)).toBe(2);
+    await expectCliExit(2, args, deps);
     expect(await readFile(path, "utf8")).toBe(contents);
   },
 );
@@ -133,15 +133,17 @@ test("init shows how to select a custom config and info reports the same preview
   const input = await fixture({});
   const file = "config for review.yaml";
   const deps = dependencies({ currentDirectory: input.root });
-  const init = captureCli(main, "stdout", true);
-  expect(await init.run(["init", file], deps)).toBe(0);
+  const { stdout: init } = await expectCliExit(0, ["init", file], deps, {
+    stdout: true,
+  });
   const preview = "codex-security scan . -c 'config for review.yaml' --dry-run";
-  expect(init.text()).toContain(preview);
-  const info = captureCli(main, "stdout", true);
-  expect(await info.run(["info", "-c", file], deps)).toBe(0);
-  expect(info.text()).toContain(preview);
-  expect(info.text()).toContain("Scope: repository");
-  expect(info.text()).not.toContain("codex.reasoning");
+  expect(init).toContain(preview);
+  const { stdout: info } = await expectCliExit(0, ["info", "-c", file], deps, {
+    stdout: true,
+  });
+  expect(info).toContain(preview);
+  expect(info).toContain("Scope: repository");
+  expect(info).not.toContain("codex.reasoning");
 });
 
 test.each(["yaml", "json"])(
@@ -202,19 +204,17 @@ test("info resolves a config and its sources without a target, prompt reads, or 
     join(home, "codex-security", "config.toml"),
     "[deep_scan]\nsubagents = 1\n",
   );
-  const stdout = captureCli(main, "stdout");
-  expect(
-    await stdout.run(
-      ["info", "-c", input.config, "--json"],
-      dependencies({
-        currentDirectory: input.configDirectory,
-        environment: { CODEX_HOME: home },
-        onConfig: throwing("No runtime for info"),
-      }),
-    ),
-  ).toBe(0);
-  expect(stdout.text()).not.toContain("synthetic-private-value");
-  expect(JSON.parse(stdout.text())).toMatchObject({
+  const { stdout } = await expectCliExit(
+    0,
+    ["info", "-c", input.config, "--json"],
+    dependencies({
+      currentDirectory: input.configDirectory,
+      environment: { CODEX_HOME: home },
+      onConfig: throwing("No runtime for info"),
+    }),
+  );
+  expect(stdout).not.toContain("synthetic-private-value");
+  expect(JSON.parse(stdout)).toMatchObject({
     model: "gpt-5.6-terra",
     nextStep: "codex-security scan . -c scan.json --dry-run",
     configuration: {
@@ -253,21 +253,23 @@ test.each(
       environment: { CODEX_HOME: join(input.root, "unused-home") },
       onConfig: throwing("No runtime for info"),
     });
-    const rejected = createCliTest(main);
-    expect(
-      await rejected.runCli(["info", "-c", input.config, "--json"], deps),
-    ).toBe(2);
-    expect(rejected.stderr.text()).toContain(
+    const rejected = await expectCliExit(
+      2,
+      ["info", "-c", input.config, "--json"],
+      deps,
+    );
+    expect(rejected.stderr).toContain(
       `Set codex.model or the model in the selected profile to a nonempty string for provider ${provider}.`,
     );
 
     providerConfig["model"] = "synthetic-provider-model";
     await writeFile(input.config, JSON.stringify({ codex }));
-    const accepted = createCliTest(main);
-    expect(
-      await accepted.runCli(["info", "-c", input.config, "--json"], deps),
-    ).toBe(0);
-    expect(JSON.parse(accepted.stdout.text())).toMatchObject({
+    const accepted = await expectCliExit(
+      0,
+      ["info", "-c", input.config, "--json"],
+      deps,
+    );
+    expect(JSON.parse(accepted.stdout)).toMatchObject({
       model: "synthetic-provider-model",
     });
   },
@@ -310,31 +312,27 @@ test("info ignores an external provider in an unselected profile", async () => {
   const input = await fixture({
     codex: { profiles: { unused: { model_provider: "openrouter" } } },
   });
-  const stdout = captureCli(main, "stdout");
-  expect(
-    await stdout.run(
-      ["info", "-c", input.config, "--json"],
-      dependencies({
-        currentDirectory: input.configDirectory,
-        onConfig: throwing("No runtime for info"),
-      }),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text())).toMatchObject({
+  const { stdout } = await expectCliExit(
+    0,
+    ["info", "-c", input.config, "--json"],
+    dependencies({
+      currentDirectory: input.configDirectory,
+      onConfig: throwing("No runtime for info"),
+    }),
+  );
+  expect(JSON.parse(stdout)).toMatchObject({
     model: scanModel(DEFAULT_CODEX_CONFIG),
   });
 });
 
 test("info without a file reports default sources, including unset settings", async () => {
   const input = await fixture({});
-  const stdout = captureCli(main, "stdout");
-  expect(
-    await stdout.run(
-      ["info", "--json", "--filter-output", "configuration"],
-      dependencies({ currentDirectory: input.root }),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text())).toMatchObject({
+  const { stdout } = await expectCliExit(
+    0,
+    ["info", "--json", "--filter-output", "configuration"],
+    dependencies({ currentDirectory: input.root }),
+  );
+  expect(JSON.parse(stdout)).toMatchObject({
     configuration: {
       sources: {
         auth: "default",
@@ -445,14 +443,12 @@ test("validation rejects knowledge selected through a checkout link", async () =
     ["scan", "--validate"],
     ["validate", "candidate"],
   ]) {
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        [...command, "--knowledge-base", join(link, "scan.json")],
-        input.dependencies(),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("repository directory links");
+    const { stderr } = await expectCliExit(
+      2,
+      [...command, "--knowledge-base", join(link, "scan.json")],
+      input.dependencies(),
+    );
+    expect(stderr).toContain("repository directory links");
   }
 });
 
@@ -477,14 +473,12 @@ test.each([123, "", "   "])(
       codex: { profile: "selected", profiles: { selected: { model } } },
     });
     const onConfig = mock();
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scan", "-c", input.config, "--provider", "amazon-bedrock", "--json"],
-        input.dependencies({ onConfig }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await expectCliExit(
+      2,
+      ["scan", "-c", input.config, "--provider", "amazon-bedrock", "--json"],
+      input.dependencies({ onConfig }),
+    );
+    expect(stderr).toContain(
       "--model must be a nonempty string when using --provider amazon-bedrock",
     );
     expect(onConfig).not.toHaveBeenCalled();
@@ -495,27 +489,25 @@ test("rerun rejects a blank replacement when scan instructions are required", as
   const input = await fixture({});
   const prompt = join(input.root, "empty.md");
   await writeFile(prompt, " \n");
-  const stderr = captureCli(main, "stderr");
   const onConfig = mock();
-  expect(
-    await stderr.run(
-      ["scans", "rerun", "saved", "--scan-prompt-file", prompt, "--json"],
-      dependencies({
-        currentDirectory: input.root,
-        onWorkbench: async () => ({
-          recipe: {
-            repository: input.repository,
-            target: { kind: "repository", paths: [] },
-            mode: "standard",
-            config: {},
-            requiresScanPrompt: true,
-          },
-        }),
-        onConfig,
+  const { stderr } = await expectCliExit(
+    2,
+    ["scans", "rerun", "saved", "--scan-prompt-file", prompt, "--json"],
+    dependencies({
+      currentDirectory: input.root,
+      onWorkbench: async () => ({
+        recipe: {
+          repository: input.repository,
+          target: { kind: "repository", paths: [] },
+          mode: "standard",
+          config: {},
+          requiresScanPrompt: true,
+        },
       }),
-    ),
-  ).toBe(2);
-  expect(stderr.text()).toContain("--scan-prompt-file must not be empty");
+      onConfig,
+    }),
+  );
+  expect(stderr).toContain("--scan-prompt-file must not be empty");
   expect(onConfig).not.toHaveBeenCalled();
 });
 
@@ -525,16 +517,14 @@ test.each(["project", "flag"])(
     const input = await fixture({ limits: { max_cost_usd_per_scan: 1 } });
     const onRun = mock(throwing("unexpected scan"));
     const onCodex = mock(throwing("unexpected patch"));
-    const stderr = captureCli(main, "stderr");
     const budget =
       source === "project" ? ["-c", input.config] : ["--max-cost", "1"];
-    expect(
-      await stderr.run(
-        ["scan", input.repository, "--patch", ...budget, "--json"],
-        dependencies({ onRun, onCodex }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await expectCliExit(
+      2,
+      ["scan", input.repository, "--patch", ...budget, "--json"],
+      dependencies({ onRun, onCodex }),
+    );
+    expect(stderr).toContain(
       "--patch cannot be combined with a scan cost limit",
     );
     expect(onRun).not.toHaveBeenCalled();
@@ -560,13 +550,12 @@ test.each(["instructions_file", "validation_file"] as const)(
       `id,repository,revision\nsource,${input.repository},${"a".repeat(40)}\n`,
     );
     const onConfig = mock(throwing("Runtime must not start"));
-    const stderr = captureCli(main, "stderr");
-    const exit = await stderr.run(
+    const { stderr } = await expectCliExit(
+      2,
       ["bulk-scan", csv, "-c", input.config, "--json"],
       input.dependencies({ onConfig }),
     );
-    expect(exit).toBe(2);
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "Input files must not follow repository directory links",
     );
     expect(onConfig).not.toHaveBeenCalled();
@@ -831,19 +820,17 @@ test("actual CLI parsing preserves file values when flags are absent", async () 
   });
   const onTurn = mock<(_target: string, options: ScanOptions) => void>();
   const onConfig = mock<(config: CodexSecurityConfig) => void>();
-  const { stdout, stderr, runCli } = createCliTest(main);
 
-  expect(
-    await runCli(
-      ["scan", "-c", input.config, "--json"],
-      input.dependencies({
-        environment: { OPENAI_API_KEY: "synthetic-test-key" },
-        onConfig,
-        onTurn,
-        result: fakeResult(["high"]),
-      }),
-    ),
-  ).toBe(1);
+  const { stdout, stderr } = await expectCliExit(
+    1,
+    ["scan", "-c", input.config, "--json"],
+    input.dependencies({
+      environment: { OPENAI_API_KEY: "synthetic-test-key" },
+      onConfig,
+      onTurn,
+      result: fakeResult(["high"]),
+    }),
+  );
   const repository = onTurn.mock.lastCall?.[0];
   const selected = onTurn.mock.lastCall?.[1];
   const native = onConfig.mock.lastCall?.[0];
@@ -862,10 +849,10 @@ test("actual CLI parsing preserves file values when flags are absent", async () 
     model: "gpt-5.6-terra",
     model_reasoning_effort: "high",
   });
-  expect(JSON.parse(stdout.text())).toMatchObject({
+  expect(JSON.parse(stdout)).toMatchObject({
     manifest: { scan: { status: "completed" } },
   });
-  expect(stderr.text()).toContain("COST");
+  expect(stderr).toContain("COST");
 });
 
 test("CLI values override matching file values, including native objects and lists", async () => {
@@ -955,26 +942,24 @@ test("rerun accepts replacement scan and validation files relative to the invoca
     cyberAccessProgram: "daybreak_blue",
   };
   const onTurn = mock<(_target: string, options: ScanOptions) => void>();
-  const stderr = captureCli(main, "stderr");
-  expect(
-    await stderr.run(
-      [
-        "scans",
-        "rerun",
-        "saved",
-        "--scan-prompt-file",
-        "instructions.md",
-        "--validation-prompt-file",
-        "validation.md",
-        "--json",
-      ],
-      dependencies({
-        currentDirectory: input.configDirectory,
-        onWorkbench: async () => ({ scanId: "saved", recipe }),
-        onTurn,
-      }),
-    ),
-  ).toBe(0);
+  await expectCliExit(
+    0,
+    [
+      "scans",
+      "rerun",
+      "saved",
+      "--scan-prompt-file",
+      "instructions.md",
+      "--validation-prompt-file",
+      "validation.md",
+      "--json",
+    ],
+    dependencies({
+      currentDirectory: input.configDirectory,
+      onWorkbench: async () => ({ scanId: "saved", recipe }),
+      onTurn,
+    }),
+  );
   const selected = onTurn.mock.lastCall?.[1];
   expect(selected).toMatchObject({
     scanPrompt: "Review the synthetic boundary.",
@@ -1009,13 +994,11 @@ test.each([
       scan: { scope: structuredClone(scope) },
     } as ProjectConfigInput);
     const onTurn = mock<(_target: string, options: ScanOptions) => void>();
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scan", "-c", input.config, ...flags, "--json"],
-        input.dependencies({ onTurn }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      ["scan", "-c", input.config, ...flags, "--json"],
+      input.dependencies({ onTurn }),
+    );
     const selected = onTurn.mock.lastCall?.[1];
     if (typeof target === "string" || Array.isArray(target))
       expect(selected?.target).toEqual(target);
@@ -1037,14 +1020,12 @@ test.each([
   async (flags, message) => {
     const input = await fixture({});
     const onConfig = mock();
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scan", "-c", input.config, ...flags, "--json"],
-        input.dependencies({ onConfig }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(message);
+    const { stderr } = await expectCliExit(
+      2,
+      ["scan", "-c", input.config, ...flags, "--json"],
+      input.dependencies({ onConfig }),
+    );
+    expect(stderr).toContain(message);
     expect(onConfig).not.toHaveBeenCalled();
   },
 );
@@ -1128,27 +1109,25 @@ test.each(["root", "file profile", "CLI profile"])(
     const input = await fixture({ codex: configured });
     for (const provider of [undefined, "openai"] as const) {
       let native: CodexSecurityConfig | undefined;
-      expect(
-        await runCapturedCli(
-          main,
-          [
-            "scan",
-            "-c",
-            input.config,
-            ...(provider === undefined ? [] : ["--provider", provider]),
-            ...(selection === "CLI profile"
-              ? ["--codex", 'profile="review"']
-              : []),
-            "--json",
-          ],
-          dependencies({
-            currentDirectory: input.repository,
-            onConfig: (value) => {
-              native = value;
-            },
-          }),
-        ),
-      ).toBe(0);
+      await expectCliExit(
+        0,
+        [
+          "scan",
+          "-c",
+          input.config,
+          ...(provider === undefined ? [] : ["--provider", provider]),
+          ...(selection === "CLI profile"
+            ? ["--codex", 'profile="review"']
+            : []),
+          "--json",
+        ],
+        dependencies({
+          currentDirectory: input.repository,
+          onConfig: (value) => {
+            native = value;
+          },
+        }),
+      );
       expect(scanModelProvider(native!.codexOverrides!)).toBe(
         provider ?? "amazon-bedrock",
       );
@@ -1237,13 +1216,11 @@ test.each(["openrouter", "fireworks", "amazon-bedrock"] as const)(
             `--model is required when using --provider ${provider}`,
           );
           if (selection !== "native override") {
-            expect(
-              await runCapturedCli(
-                main,
-                [...args, "--provider", "openai"],
-                dependencies({ currentDirectory: input.repository, onConfig }),
-              ),
-            ).toBe(0);
+            await expectCliExit(
+              0,
+              [...args, "--provider", "openai"],
+              dependencies({ currentDirectory: input.repository, onConfig }),
+            );
             expect(
               scanModelProvider(onConfig.mock.lastCall![0].codexOverrides!),
             ).toBe("openai");
@@ -1343,16 +1320,14 @@ test("an unselected file profile does not satisfy the provider model requirement
       profiles: { review: { model: "synthetic-profile-model" } },
     },
   });
-  const stderr = captureCli(main, "stderr");
   const onConfig = mock();
-  expect(
-    await stderr.run(
-      ["scan", "-c", input.config, "--provider", "amazon-bedrock", "--json"],
-      input.dependencies({ onConfig }),
-    ),
-  ).toBe(2);
+  const { stderr } = await expectCliExit(
+    2,
+    ["scan", "-c", input.config, "--provider", "amazon-bedrock", "--json"],
+    input.dependencies({ onConfig }),
+  );
   expect(onConfig).not.toHaveBeenCalled();
-  expect(stderr.text()).toContain(
+  expect(stderr).toContain(
     "--model is required when using --provider amazon-bedrock",
   );
 });
@@ -1373,15 +1348,13 @@ test.each(["--help", "--schema"])(
   "%s does not load even an explicitly selected invalid file",
   async (flag) => {
     const input = await fixture("scan: [");
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        ["scan", "-c", input.config, flag, "--json"],
-        input.dependencies(),
-      ),
-    ).toBe(0);
+    const { stdout } = await expectCliExit(
+      0,
+      ["scan", "-c", input.config, flag, "--json"],
+      input.dependencies(),
+    );
     if (flag === "--schema")
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(JSON.parse(stdout)).toMatchObject({
         options: { properties: { config: { type: "string" } } },
       });
   },
@@ -1390,20 +1363,18 @@ test.each(["--help", "--schema"])(
 test("a malformed selected file fails before constructing a client", async () => {
   const input = await fixture("scan: [");
   const onConfig = mock();
-  const { stdout, stderr, runCli } = createCliTest(main);
 
-  expect(
-    await runCli(
-      ["scan", "-c", input.config, "--dry-run", "--json"],
-      input.dependencies({ onConfig }),
-    ),
-  ).toBe(2);
+  const { stdout, stderr } = await expectCliExit(
+    2,
+    ["scan", "-c", input.config, "--dry-run", "--json"],
+    input.dependencies({ onConfig }),
+  );
   expect(onConfig).not.toHaveBeenCalled();
-  expect(stderr.text()).toContain(
+  expect(stderr).toContain(
     `Cannot parse project configuration at ${input.config}: `,
   );
-  expect(stderr.text()).toContain("end with a ]");
-  expect(JSON.parse(stdout.text())).toEqual({
+  expect(stderr).toContain("end with a ]");
+  expect(JSON.parse(stdout)).toEqual({
     status: "failed",
     code: "SCAN_FAILED",
     message: expect.stringContaining("end with a ]"),
@@ -1415,26 +1386,24 @@ test("dry-run reports native defaults restored by a CLI table", async () => {
     codex: { features: { multi_agent_v2: null } },
   });
   const onConfig = mock<(config: CodexSecurityConfig) => void>();
-  const { stdout, runCli } = createCliTest(main);
-  expect(
-    await runCli(
-      [
-        "scan",
-        input.repository,
-        "-c",
-        input.config,
-        "--codex",
-        "features.multi_agent_v2.max_concurrent_threads_per_session=2",
-        "--dry-run",
-        "--json",
-      ],
-      input.dependencies({
-        onConfig,
-        onRun: throwing("Dry-run must not start a scan"),
-      }),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text())).toMatchObject({
+  const { stdout } = await expectCliExit(
+    0,
+    [
+      "scan",
+      input.repository,
+      "-c",
+      input.config,
+      "--codex",
+      "features.multi_agent_v2.max_concurrent_threads_per_session=2",
+      "--dry-run",
+      "--json",
+    ],
+    input.dependencies({
+      onConfig,
+      onRun: throwing("Dry-run must not start a scan"),
+    }),
+  );
+  expect(JSON.parse(stdout)).toMatchObject({
     dryRun: true,
     projectConfig: {
       sources: {
@@ -1581,19 +1550,17 @@ test.each([undefined, "2.5"])(
       createCodex,
       prepareRuntime,
     });
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        [
-          "scan",
-          "--dry-run",
-          "--json",
-          ...(minutes === undefined ? [] : ["--max-time", minutes]),
-        ],
-        deps,
-      ),
-    ).toBe(0);
-    const output = JSON.parse(stdout.text());
+    const { stdout } = await expectCliExit(
+      0,
+      [
+        "scan",
+        "--dry-run",
+        "--json",
+        ...(minutes === undefined ? [] : ["--max-time", minutes]),
+      ],
+      deps,
+    );
+    const output = JSON.parse(stdout);
     expect(output.mode).toBe("standard");
     expect(output.maxTimeMinutes).toBe(
       minutes === undefined ? undefined : Number(minutes),
@@ -1619,7 +1586,6 @@ test.each([
       CODEX_HOME: join(input.root, "ambient"),
       CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
     };
-    const stderr = captureCli(main, "stderr");
     const createCodex = mock(throwing("No inference"));
     const prepareRuntime = mock(rejecting("No runtime"));
     const deps = input.dependencies({ environment });
@@ -1628,13 +1594,12 @@ test.each([
       createCodex,
       prepareRuntime,
     });
-    expect(
-      await stderr.run(
-        ["scan", "-c", input.config, "--dry-run", "--json"],
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text().toLowerCase()).toContain(message.toLowerCase());
+    const { stderr } = await expectCliExit(
+      2,
+      ["scan", "-c", input.config, "--dry-run", "--json"],
+      deps,
+    );
+    expect(stderr.toLowerCase()).toContain(message.toLowerCase());
     expect(createCodex).not.toHaveBeenCalled();
     expect(prepareRuntime).not.toHaveBeenCalled();
   },
@@ -1698,19 +1663,17 @@ test.each([
       config: {},
       ...extra,
     };
-    const { stdout, stderr, runCli } = createCliTest(main);
     const onRun = mock();
-    expect(
-      await runCli(
-        ["scans", "rerun", "saved", "--json", "--full-output"],
-        input.dependencies({
-          onWorkbench: async () => ({ recipe, scanId: "saved" }),
-          onRun,
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(message);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["scans", "rerun", "saved", "--json", "--full-output"],
+      input.dependencies({
+        onWorkbench: async () => ({ recipe, scanId: "saved" }),
+        onRun,
+      }),
+    );
+    expect(stderr).toContain(message);
+    expect(JSON.parse(stdout)).toMatchObject({
       ok: false,
       error: { message: expect.stringContaining(message) },
     });
@@ -1804,7 +1767,6 @@ test.each([
       reasoning_output_tokens: 0,
       total_tokens: 1280,
     };
-    const { stderr, runCli } = createCliTest(main);
     const deps = dependencies({ currentDirectory: input.root });
     deps.createSecurity = () =>
       fakeSecurity(async (_repository, options) => {
@@ -1820,28 +1782,25 @@ test.each([
         await tracker.stop(usage);
         return fakeResult([], "complete", null);
       });
-    expect(
-      await runCli(
-        [
-          "scan-components",
-          input.repository,
-          "-c",
-          input.config,
-          "--component",
-          "lib",
-          "--headless",
-          "--json",
-          ...(showCost ? ["--show-cost"] : []),
-        ],
-        deps,
-      ),
-    ).toBe(0);
-    expect(stderr.text().match(/Tokens:/g)).toHaveLength(1);
-    expect(stderr.text()).toContain("Tokens: 1,050 uncached input");
-    expect(stderr.text()).toContain("30 output");
-    expect(stderr.text().includes("Cost:")).toBe(
-      showCost && model === "gpt-5.6-sol",
+    const { stderr } = await expectCliExit(
+      0,
+      [
+        "scan-components",
+        input.repository,
+        "-c",
+        input.config,
+        "--component",
+        "lib",
+        "--headless",
+        "--json",
+        ...(showCost ? ["--show-cost"] : []),
+      ],
+      deps,
     );
+    expect(stderr.match(/Tokens:/g)).toHaveLength(1);
+    expect(stderr).toContain("Tokens: 1,050 uncached input");
+    expect(stderr).toContain("30 output");
+    expect(stderr.includes("Cost:")).toBe(showCost && model === "gpt-5.6-sol");
   },
 );
 

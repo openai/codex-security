@@ -15,6 +15,7 @@ import { afterEach, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { readLocalExternalFindings } from "../src/external-findings-local.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { opengrepJson } from "./support/opengrep-import-fixtures.js";
 import {
@@ -118,21 +119,19 @@ test.each(["local", "cloud"])(
       command[command.indexOf("--repository") + 1] = "example/project";
     const input = { ...opengrepJson(), results: [] };
     await writeFile(f.file, JSON.stringify(input));
-    const failed = createCliTest(main);
-    expect(await failed.runCli([...command, "--dry-run"], f.deps)).toBe(2);
-    expect(JSON.parse(failed.stdout.text())).toMatchObject({
+    const failed = await expectCliExit(2, [...command, "--dry-run"], f.deps);
+    expect(JSON.parse(failed.stdout)).toMatchObject({
       error: expect.stringContaining(input.errors[0]!.message),
       report: { errors: input.errors, paths: input.paths },
     });
 
     const paths = { scanned: ["src/example\u001b[2J\u009b.ts"] };
     await writeFile(f.file, JSON.stringify({ ...input, errors: [], paths }));
-    const clean = createCliTest(main);
-    expect(await clean.runCli(command, f.deps)).toBe(0);
-    expect(clean.stderr.text()).toBe(
+    const clean = await expectCliExit(0, command, f.deps);
+    expect(clean.stderr).toBe(
       "codex-security: warning: Use --source-repository-url only after verifying that every finding belongs to the repository you specify.\n",
     );
-    expect(JSON.parse(clean.stdout.text())).toMatchObject({
+    expect(JSON.parse(clean.stdout)).toMatchObject({
       read: 0,
       ready: 0,
       findings: [],
@@ -142,25 +141,22 @@ test.each(["local", "cloud"])(
         counts: { created: 0, updated: 0, unchanged: 0 },
       }),
     });
-    const terminal = createCliTest(main);
-    expect(
-      await terminal.runCli(
-        command.map((arg) => (arg === "json" ? "md" : arg)),
-        f.deps,
-      ),
-    ).toBe(0);
-    expect(terminal.stdout.text()).toContain("src/example");
-    expect(terminal.stdout.text()).not.toMatch(/[\u001b\u009b]/u);
+    const terminal = await expectCliExit(
+      0,
+      command.map((arg) => (arg === "json" ? "md" : arg)),
+      f.deps,
+    );
+    expect(terminal.stdout).toContain("src/example");
+    expect(terminal.stdout).not.toMatch(/[\u001b\u009b]/u);
     await expect(readdir(f.state)).rejects.toThrow("ENOENT");
   },
 );
 
 test("local preview and declined confirmation do not create database state or use Cloud", async () => {
   const f = await fixture();
-  const preview = createCliTest(main);
-  expect(await preview.runCli([...f.command, "--dry-run"], f.deps)).toBe(0);
-  expect(preview.stderr.text()).toBe("");
-  expect(JSON.parse(preview.stdout.text())).toMatchObject({
+  const preview = await expectCliExit(0, [...f.command, "--dry-run"], f.deps);
+  expect(preview.stderr).toBe("");
+  expect(JSON.parse(preview.stdout)).toMatchObject({
     dryRun: true,
     repository: f.repository,
     source: {
@@ -190,17 +186,15 @@ test("local preview and declined confirmation do not create database state or us
     }),
   ).toBe(0);
   expect(JSON.parse(declined.stdout.text()).imported).toBe(false);
-  const headless = createCliTest(main);
-  expect(await headless.runCli(f.command, f.deps)).toBe(2);
-  expect(headless.stderr.text()).toContain("needs confirmation");
+  const headless = await expectCliExit(2, f.command, f.deps);
+  expect(headless.stderr).toContain("needs confirmation");
   expect(await readdir(f.state).catch(() => [])).toEqual([]);
 });
 
 test("CLI imports a vendor report, reads local evidence, and updates the same source record", async () => {
   const f = await fixture();
-  const first = createCliTest(main);
-  expect(await first.runCli([...f.command, "--yes"], f.deps)).toBe(0);
-  const imported = JSON.parse(first.stdout.text());
+  const first = await expectCliExit(0, [...f.command, "--yes"], f.deps);
+  const imported = JSON.parse(first.stdout);
   expect(imported.counts).toEqual({ created: 1, updated: 0, unchanged: 0 });
   expect(imported.findings[0]).toMatchObject({
     repository: f.repository,
@@ -210,17 +204,18 @@ test("CLI imports a vendor report, reads local evidence, and updates the same so
     assessment: { state: "not_assessed" },
     evidence: { severity: "high", source_data: f.record },
   });
-  const terminal = createCliTest(main, { stdout: true });
-  expect(
-    await terminal.runCli([...f.command.slice(0, -2), "--yes"], f.deps),
-  ).toBe(0);
-  expect(terminal.stdout.text()).toContain(
+  const terminal = await expectCliExit(
+    0,
+    [...f.command.slice(0, -2), "--yes"],
+    f.deps,
+    { stdout: true },
+  );
+  expect(terminal.stdout).toContain(
     `Stored evidence${process.platform === "win32" ? " (PowerShell)" : ""}: codex-security findings imported '${f.repository}'`,
   );
 
-  const repeated = createCliTest(main);
-  expect(await repeated.runCli([...f.command, "--yes"], f.deps)).toBe(0);
-  expect(JSON.parse(repeated.stdout.text()).counts).toEqual({
+  const repeated = await expectCliExit(0, [...f.command, "--yes"], f.deps);
+  expect(JSON.parse(repeated.stdout).counts).toEqual({
     created: 0,
     updated: 0,
     unchanged: 1,
@@ -229,21 +224,21 @@ test("CLI imports a vendor report, reads local evidence, and updates the same so
     f.file,
     JSON.stringify([{ ...f.record, vendorSeverity: "CRITICAL" }]),
   );
-  const updated = createCliTest(main);
-  expect(await updated.runCli([...f.command, "--yes"], f.deps)).toBe(0);
-  expect(JSON.parse(updated.stdout.text()).counts).toEqual({
+  const updated = await expectCliExit(0, [...f.command, "--yes"], f.deps);
+  expect(JSON.parse(updated.stdout).counts).toEqual({
     created: 0,
     updated: 1,
     unchanged: 0,
   });
-  const readback = createCliTest(main);
-  expect(
-    await readback.runCli(["findings", "imported", "--format", "json"], {
+  const readback = await expectCliExit(
+    0,
+    ["findings", "imported", "--format", "json"],
+    {
       ...f.deps,
       currentDirectory: () => f.repository,
-    }),
-  ).toBe(0);
-  const result = JSON.parse(readback.stdout.text());
+    },
+  );
+  const result = JSON.parse(readback.stdout);
   expect(result.repository).toBe(f.repository);
   expect(result.findings).toHaveLength(1);
   expect(result.findings[0]).toMatchObject({
@@ -321,45 +316,41 @@ test("CLI imports OpenGrep evidence locally without assessing it", async () => {
   const report = opengrepJson();
   await writeFile(f.file, JSON.stringify(report));
   const sourceRepositoryUrl = "https://github.com/example/project";
-  const imported = createCliTest(main);
-  expect(
-    await imported.runCli(
-      [
-        "publish",
-        "findings",
-        "selected.json",
-        "--to",
-        "local",
-        "--repository",
-        "example project",
-        "--provider",
-        "opengrep",
-        "--source-repository-url",
-        sourceRepositoryUrl,
-        "--source-key",
-        "example/opengrep",
-        "--yes",
-        "--format",
-        "json",
-      ],
-      f.deps,
-    ),
-  ).toBe(0);
-  const result = JSON.parse(imported.stdout.text());
+  const imported = await expectCliExit(
+    0,
+    [
+      "publish",
+      "findings",
+      "selected.json",
+      "--to",
+      "local",
+      "--repository",
+      "example project",
+      "--provider",
+      "opengrep",
+      "--source-repository-url",
+      sourceRepositoryUrl,
+      "--source-key",
+      "example/opengrep",
+      "--yes",
+      "--format",
+      "json",
+    ],
+    f.deps,
+  );
+  const result = JSON.parse(imported.stdout);
   expect(result.report.errors).toEqual(report.errors);
   expect(result.counts).toEqual({
     created: 1,
     updated: 0,
     unchanged: 0,
   });
-  const readback = createCliTest(main);
-  expect(
-    await readback.runCli(
-      ["findings", "imported", "example project", "--format", "json"],
-      f.deps,
-    ),
-  ).toBe(0);
-  const findings = JSON.parse(readback.stdout.text()).findings;
+  const readback = await expectCliExit(
+    0,
+    ["findings", "imported", "example project", "--format", "json"],
+    f.deps,
+  );
+  const findings = JSON.parse(readback.stdout).findings;
   expect(findings).toHaveLength(1);
   expect(findings[0]).toMatchObject({
     provider: "semgrep",
@@ -379,11 +370,13 @@ test("CLI imports OpenGrep evidence locally without assessing it", async () => {
       },
     },
   });
-  const terminal = createCliTest(main, { stdout: true });
-  expect(
-    await terminal.runCli(["findings", "imported", "example project"], f.deps),
-  ).toBe(0);
-  const display = terminal.stdout.text();
+  const terminal = await expectCliExit(
+    0,
+    ["findings", "imported", "example project"],
+    f.deps,
+    { stdout: true },
+  );
+  const display = terminal.stdout;
   expect(display).toContain(`[unknown] ${findings[0].evidence.title}`);
   expect(display).toContain("Message: Synthetic finding");
   expect(display).toContain("Scanner: OpenGrep");
@@ -399,9 +392,8 @@ test("local dry runs and imports reject an entirely excluded report before openi
     JSON.stringify([{ ...f.record, vendorSeverity: "unsupported" }]),
   );
   for (const flags of [["--dry-run"], ["--yes"]]) {
-    const cli = createCliTest(main);
-    expect(await cli.runCli([...f.command, ...flags], f.deps)).toBe(2);
-    expect(JSON.parse(cli.stdout.text())).toMatchObject({
+    const cli = await expectCliExit(2, [...f.command, ...flags], f.deps);
+    expect(JSON.parse(cli.stdout)).toMatchObject({
       read: 1,
       ready: 0,
       excluded: [{ position: 1, reason: expect.any(String) }],
@@ -574,14 +566,12 @@ test("imported readback resolves its repository argument and supports structured
     expect(settings?.signal?.aborted).toBe(false);
     return { repository: resolve("selected project"), findings: [] };
   };
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(
-      ["findings", "imported", "project", "--format", "json"],
-      deps,
-    ),
-  ).toBe(0);
-  expect(JSON.parse(cli.stdout.text())).toEqual({
+  const cli = await expectCliExit(
+    0,
+    ["findings", "imported", "project", "--format", "json"],
+    deps,
+  );
+  expect(JSON.parse(cli.stdout)).toEqual({
     repository: resolve("selected project"),
     findings: [],
   });
@@ -600,17 +590,18 @@ test.skipIf(process.platform === "win32")(
     const replacement = join(entry, "replacement");
     await symlink(join(f.repository, "child"), link);
     await symlink(join(other, "child"), replacement);
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(["findings", "imported", `${link}${sep}..`, "--json"], {
+    const cli = await expectCliExit(
+      0,
+      ["findings", "imported", `${link}${sep}..`, "--json"],
+      {
         ...f.deps,
         readLocalExternalFindings: async (selection, settings) => {
           await rename(replacement, link);
           return readLocalExternalFindings(selection, settings);
         },
-      }),
-    ).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual({
+      },
+    );
+    expect(JSON.parse(cli.stdout)).toEqual({
       repository: other,
       findings: [],
     });
@@ -663,32 +654,31 @@ test("imported readback honors an interruption before resolving the repository",
   deps.readLocalExternalFindings = async () => {
     throw new Error("Interrupted readback reached the workbench");
   };
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(
-      [
-        "findings",
-        "imported",
-        "missing/../repo",
-        "--format",
-        "json",
-        "--full-output",
-      ],
-      deps,
-    ),
-  ).toBe(130);
-  expect(JSON.parse(cli.stdout.text()).error.message).toBe("SIGINT");
+  const cli = await expectCliExit(
+    130,
+    [
+      "findings",
+      "imported",
+      "missing/../repo",
+      "--format",
+      "json",
+      "--full-output",
+    ],
+    deps,
+  );
+  expect(JSON.parse(cli.stdout).error.message).toBe("SIGINT");
   expect(signals.listeners.get("SIGINT")?.size).toBe(0);
   expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
 });
 
 test("finding import requires an explicit destination and advertises local repository paths", async () => {
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(["publish", "findings", "--help"], dependencies()),
-  ).toBe(0);
-  expect(cli.stdout.text()).toContain("local");
-  expect(cli.stdout.text()).toContain("Local repository path");
+  const cli = await expectCliExit(
+    0,
+    ["publish", "findings", "--help"],
+    dependencies(),
+  );
+  expect(cli.stdout).toContain("local");
+  expect(cli.stdout).toContain("Local repository path");
   const missing = createCliTest(main);
   expect(
     await missing.runCli(

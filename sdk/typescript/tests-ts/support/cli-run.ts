@@ -26,13 +26,8 @@ export function captureCli(
   channel: "stdout" | "stderr",
   isTTY: boolean | null = false,
 ) {
-  const output = capture(isTTY);
-  return Object.assign(output, {
-    run: (args: Parameters<Main>[0], dependencies: Parameters<Main>[3]) =>
-      channel === "stdout"
-        ? main(args, output.stream, capture().stream, dependencies)
-        : main(args, capture().stream, output.stream, dependencies),
-  });
+  const fixture = createCliTest(main, { [channel]: isTTY });
+  return Object.assign(fixture[channel], { run: fixture.runCli });
 }
 
 export function runCapturedCli(
@@ -40,7 +35,7 @@ export function runCapturedCli(
   args: Parameters<Main>[0],
   dependencies: Parameters<Main>[3],
 ) {
-  return main(args, capture().stream, capture().stream, dependencies);
+  return createCliTest(main).runCli(args, dependencies);
 }
 
 export function selectionPrompt(

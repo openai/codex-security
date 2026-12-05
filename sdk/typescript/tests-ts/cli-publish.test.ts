@@ -23,10 +23,10 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   selectionPrompt,
   createCliTest,
-  captureCli,
   runCapturedCli,
 } from "./support/cli-run.js";
 
@@ -115,9 +115,8 @@ test("prints completed publication when an interrupt arrives with its result", a
     signals.emit("SIGINT");
     return publicationResult();
   };
-  const { runCli, stdout } = createCliTest(main);
-  expect(await runCli(linearPublishArgs("--json"), deps)).toBe(0);
-  expect(JSON.parse(stdout.text())).toEqual(publicationResult());
+  const { stdout } = await expectCliExit(0, linearPublishArgs("--json"), deps);
+  expect(JSON.parse(stdout)).toEqual(publicationResult());
 });
 
 async function publicationScanDirectories(count: number): Promise<string[]> {
@@ -467,30 +466,27 @@ describe("publish scan to custom", () => {
       expect(options.expectedScanId).toBe("exact-scan");
       return receipt;
     };
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        [
-          "publish",
-          "scan",
-          "--workflow-id",
-          "publication-workflow",
-          "--to",
-          "custom",
-          "--findings-url",
-          "http://localhost:3000",
-          "--json",
-        ],
-        deps,
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(receipt);
+    const { stdout } = await expectCliExit(
+      0,
+      [
+        "publish",
+        "scan",
+        "--workflow-id",
+        "publication-workflow",
+        "--to",
+        "custom",
+        "--findings-url",
+        "http://localhost:3000",
+        "--json",
+      ],
+      deps,
+    );
+    expect(JSON.parse(stdout)).toEqual(receipt);
   });
   test.each([false, true])(
     "publishes a selected saved scan with dry-run=%j",
     async (dryRun) => {
       const [scanDir] = await publicationScanDirectories(1);
-      const { stdout, stderr, runCli } = createCliTest(main);
 
       const deps = dependencies({
         onWorkbench: () => ({
@@ -519,50 +515,47 @@ describe("publish scan to custom", () => {
         });
         return receipt;
       };
-      expect(
-        await runCli(
-          [
-            "publish",
-            "scan",
-            "--scan",
-            "scan-example",
-            "--to",
-            "custom",
-            "--findings-url",
-            "http://localhost:3000",
-            "--json",
-            ...(dryRun ? ["--dry-run"] : []),
-          ],
-          deps,
-        ),
-      ).toBe(0);
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        [
+          "publish",
+          "scan",
+          "--scan",
+          "scan-example",
+          "--to",
+          "custom",
+          "--findings-url",
+          "http://localhost:3000",
+          "--json",
+          ...(dryRun ? ["--dry-run"] : []),
+        ],
+        deps,
+      );
       expect(calls).toBe(1);
-      expect(JSON.parse(stdout.text())).toEqual(receipt);
-      expect(stderr.text()).toBe("");
+      expect(JSON.parse(stdout)).toEqual(receipt);
+      expect(stderr).toBe("");
     },
   );
 
   test("identifies an invalid custom destination URL in JSON", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const deps = dependencies();
     deps.publishScanToCustom = async () => fail("must not publish");
-    expect(
-      await runCli(
-        [
-          "publish",
-          "scan",
-          "completed-scan",
-          "--to",
-          "custom",
-          "--findings-url",
-          "not-a-url",
-          "--json",
-        ],
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("--findings-url");
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      [
+        "publish",
+        "scan",
+        "completed-scan",
+        "--to",
+        "custom",
+        "--findings-url",
+        "not-a-url",
+        "--json",
+      ],
+      deps,
+    );
+    expect(stderr).toContain("--findings-url");
+    expect(JSON.parse(stdout)).toMatchObject({
       code: "VALIDATION_ERROR",
       message: "Invalid value for --findings-url: Invalid URL",
       fieldErrors: [{ path: "findingsUrl" }],
@@ -589,24 +582,19 @@ describe("publish scan to custom", () => {
   ])(
     "rejects incompatible custom publication inputs %j",
     async (flags, message) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
       const deps = dependencies();
       deps.publishScanToCustom = async () => fail("must not publish");
-      expect(
-        await runCli(
-          ["publish", "scan", "completed-scan", ...flags, "--json"],
-          deps,
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain(message);
-      expect(stdout.text().trim()).toBe("");
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        ["publish", "scan", "completed-scan", ...flags, "--json"],
+        deps,
+      );
+      expect(stderr).toContain(message);
+      expect(stdout.trim()).toBe("");
     },
   );
 
   test("forwards cancellation for an external scan and does not report success", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const signals = new FakeSignals();
     const deps = dependencies({ signals });
     deps.publishScanToCustom = async (directory, options) => {
@@ -616,24 +604,23 @@ describe("publish scan to custom", () => {
       options.signal!.throwIfAborted();
       throw new Error("unreachable");
     };
-    expect(
-      await runCli(
-        [
-          "publish",
-          "scan",
-          "--scan-dir",
-          "external-scan",
-          "--to",
-          "custom",
-          "--findings-url",
-          "http://localhost:3000",
-          "--json",
-        ],
-        deps,
-      ),
-    ).toBe(130);
-    expect(stderr.text()).toContain("Publication canceled");
-    expect(stdout.text().trim()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      130,
+      [
+        "publish",
+        "scan",
+        "--scan-dir",
+        "external-scan",
+        "--to",
+        "custom",
+        "--findings-url",
+        "http://localhost:3000",
+        "--json",
+      ],
+      deps,
+    );
+    expect(stderr).toContain("Publication canceled");
+    expect(stdout.trim()).toBe("");
     expect(signals.listeners.get("SIGINT")?.size).toBe(0);
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });
@@ -652,7 +639,6 @@ describe("publish check", () => {
       "source\u009b2J\u009dtitle\u009c\u0085\u2028\u2029 café token=SYNTHETIC_VALUE";
     finding.extensions = { [key]: Number.MAX_SAFE_INTEGER + 1 };
     await writeFile(file, JSON.stringify(finding));
-    const { stdout, stderr, runCli } = createCliTest(main);
     const deps = dependencies();
     let sdkError: unknown;
     deps.checkScanPublication = async (directory, options) => {
@@ -669,24 +655,23 @@ describe("publish check", () => {
       }
     };
     deps.publishScan = async () => fail("Check must not publish.");
-    expect(
-      await runCli(
-        ["publish", "check", scanDir, ...DESTINATION_OPTIONS, "--json"],
-        deps,
-      ),
-    ).toBe(2);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["publish", "check", scanDir, ...DESTINATION_OPTIONS, "--json"],
+      deps,
+    );
     expect(sdkError).toBeInstanceOf(ContractValidationError);
     expect((sdkError as Error).message).toContain(key);
     expect((sdkError as Error).message).toContain(
       "unsafe integer-valued JSON numbers",
     );
-    expect(stderr.text()).not.toMatch(
+    expect(stderr).not.toMatch(
       /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/u,
     );
-    expect(stderr.text()).toContain("source 2J title");
-    expect(stderr.text()).toContain("café token=SYNTHETIC_VALUE");
-    expect(stderr.text()).toContain("unsafe integer-valued JSON numbers");
-    expect(stdout.text().trim()).toBe("");
+    expect(stderr).toContain("source 2J title");
+    expect(stderr).toContain("café token=SYNTHETIC_VALUE");
+    expect(stderr).toContain("unsafe integer-valued JSON numbers");
+    expect(stdout.trim()).toBe("");
   });
 
   test("preserves multiline publication-check diagnostics and their original cause", async () => {
@@ -698,26 +683,18 @@ describe("publish check", () => {
     deps.checkScanPublication = async () => {
       throw failure;
     };
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        [
-          "publish",
-          "check",
-          "completed-scan",
-          ...DESTINATION_OPTIONS,
-          "--json",
-        ],
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["publish", "check", "completed-scan", ...DESTINATION_OPTIONS, "--json"],
+      deps,
+    );
+    expect(stderr).toContain(
       "First café token=SYNTHETIC_VALUE [2J \nSecond 日本語 2J end\n",
     );
-    expect(stderr.text()).not.toMatch(/[\u001b\u009b\r\t]/u);
+    expect(stderr).not.toMatch(/[\u001b\u009b\r\t]/u);
     expect(failure.message).toBe(message);
     expect(failure.cause).toBe(cause);
-    expect(stdout.text().trim()).toBe("");
+    expect(stdout.trim()).toBe("");
   });
 
   test.each([
@@ -726,8 +703,6 @@ describe("publish check", () => {
   ] as const)(
     "resolves %s and shared options without invoking publication",
     async (scanDir, options) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
       const currentDirectory = join(tmpdir(), "codex-security-check-current");
       const result: CheckScanPublicationResult = {
         scanId: "scan-example",
@@ -772,69 +747,57 @@ describe("publish check", () => {
         });
         return result;
       };
-      expect(
-        await runCli(
-          [
-            "publish",
-            "check",
-            scanDir,
-            ...options,
-            "--linear-api-key",
-            "explicit-key",
-            "--linear-assignee",
-            "teammate@example.com",
-            "--json",
-          ],
-          deps,
-        ),
-      ).toBe(0);
-      expect(JSON.parse(stdout.text())).toEqual(result);
-      expect(stderr.text()).toBe("");
-      expect(stdout.text()).not.toContain("explicit-key");
-      expect(stdout.text()).not.toContain("teammate@example.com");
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        [
+          "publish",
+          "check",
+          scanDir,
+          ...options,
+          "--linear-api-key",
+          "explicit-key",
+          "--linear-assignee",
+          "teammate@example.com",
+          "--json",
+        ],
+        deps,
+      );
+      expect(JSON.parse(stdout)).toEqual(result);
+      expect(stderr).toBe("");
+      expect(stdout).not.toContain("explicit-key");
+      expect(stdout).not.toContain("teammate@example.com");
     },
   );
 
   test("reports a failed check without publishing or returning a successful result", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const deps = dependencies();
     deps.checkScanPublication = async () =>
       fail("The selected project is unavailable.");
     deps.publishScan = async () => fail("Check must not publish.");
-    expect(
-      await runCli(
-        [
-          "publish",
-          "check",
-          "completed-scan",
-          ...DESTINATION_OPTIONS,
-          "--json",
-        ],
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("The selected project is unavailable.");
-    expect(stdout.text().trim()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["publish", "check", "completed-scan", ...DESTINATION_OPTIONS, "--json"],
+      deps,
+    );
+    expect(stderr).toContain("The selected project is unavailable.");
+    expect(stdout.trim()).toBe("");
   });
 
   test("escapes terminal controls in check failures while preserving diagnostic text", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const deps = dependencies();
     deps.checkScanPublication = async () =>
       fail(
         "Linear check failed: \u001B[2Jrequest\rdenied\nkey=sk-synthetic-example",
       );
-    expect(
-      await runCli(
-        ["publish", "check", "completed-scan", ...DESTINATION_OPTIONS],
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toBe(
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["publish", "check", "completed-scan", ...DESTINATION_OPTIONS],
+      deps,
+    );
+    expect(stderr).toBe(
       "codex-security: Linear check failed:  [2Jrequest denied\nkey=sk-synthetic-example\n",
     );
-    expect(stdout.text().trim()).toBe("");
+    expect(stdout.trim()).toBe("");
   });
 
   test("waits for read-only publication cleanup on terminal signals", async () => {
@@ -908,8 +871,6 @@ describe("publish check", () => {
 describe("publish scan", () => {
   test("forwards opt-in retry and reports skipped issues separately", async () => {
     for (const dryRun of [false, true]) {
-      const { stdout, runCli } = createCliTest(main);
-
       const deps = dependencies();
       deps.publishScan = async (_directory, options) => {
         expect(options.skipExisting).toBe(true);
@@ -923,25 +884,24 @@ describe("publish scan", () => {
           ...(dryRun ? { dryRun: true, issues: [] } : {}),
         };
       };
-      expect(
-        await runCli(
-          linearPublishArgs(
-            "--skip-existing",
-            ...(dryRun ? ["--dry-run", "--json"] : []),
-          ),
-          deps,
+      const { stdout } = await expectCliExit(
+        0,
+        linearPublishArgs(
+          "--skip-existing",
+          ...(dryRun ? ["--dry-run", "--json"] : []),
         ),
-      ).toBe(0);
+        deps,
+      );
       if (dryRun) {
-        expect(JSON.parse(stdout.text()).counts).toEqual({
+        expect(JSON.parse(stdout).counts).toEqual({
           findings: 1,
           created: 0,
           failed: 0,
           skipped: 1,
         });
       } else {
-        expect(stdout.text()).toContain("0 total issues created");
-        expect(stdout.text()).toContain("1 previously recorded issue skipped");
+        expect(stdout).toContain("0 total issues created");
+        expect(stdout).toContain("1 previously recorded issue skipped");
       }
     }
   });
@@ -997,35 +957,31 @@ describe("publish scan", () => {
         projectId = options.projectId;
         return publicationResult();
       };
-      expect(
-        await runCapturedCli(
-          main,
-          [
-            "publish",
-            "scan",
-            "completed-scan",
-            "--to",
-            "linear",
-            "--linear-team",
-            "team-id",
-            flag,
-            "selected-project",
-            "--json",
-          ],
-          deps,
-        ),
-      ).toBe(0);
+      await expectCliExit(
+        0,
+        [
+          "publish",
+          "scan",
+          "completed-scan",
+          "--to",
+          "linear",
+          "--linear-team",
+          "team-id",
+          flag,
+          "selected-project",
+          "--json",
+        ],
+        deps,
+      );
       expect(projectId).toBe("selected-project");
     }
 
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        linearPublishArgs("--project", "different-project"),
-        dependencies(),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await expectCliExit(
+      2,
+      linearPublishArgs("--project", "different-project"),
+      dependencies(),
+    );
+    expect(stderr).toContain(
       "--linear-project and --project must select the same project.",
     );
   });
@@ -1034,7 +990,6 @@ describe("publish scan", () => {
     "publishes an explicit %s scan directory without inspecting scan history",
     async (syntax) => {
       const currentDirectory = join(tmpdir(), "codex-security-publish-current");
-      const { stdout, stderr, runCli } = createCliTest(main);
 
       let invocation:
         { scanDirectory: string; options: Record<string, unknown> } | undefined;
@@ -1049,20 +1004,19 @@ describe("publish scan", () => {
         return publicationResult();
       };
 
-      expect(
-        await runCli(
-          [
-            "publish",
-            "scan",
-            ...(syntax === "flag"
-              ? ["--scan-dir", "completed-scan"]
-              : ["completed-scan"]),
-            ...DESTINATION_OPTIONS,
-            "--json",
-          ],
-          deps,
-        ),
-      ).toBe(0);
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        [
+          "publish",
+          "scan",
+          ...(syntax === "flag"
+            ? ["--scan-dir", "completed-scan"]
+            : ["completed-scan"]),
+          ...DESTINATION_OPTIONS,
+          "--json",
+        ],
+        deps,
+      );
       expect(invocation).toEqual({
         scanDirectory: resolve(currentDirectory, "completed-scan"),
         options: {
@@ -1074,8 +1028,8 @@ describe("publish scan", () => {
           onProgress: expect.any(Function),
         },
       });
-      expect(JSON.parse(stdout.text())).toEqual(publicationResult());
-      expect(stderr.text()).toBe("");
+      expect(JSON.parse(stdout)).toEqual(publicationResult());
+      expect(stderr).toBe("");
     },
   );
 
@@ -1098,8 +1052,6 @@ describe("publish scan", () => {
         assignee: "user-123",
       },
     ]) {
-      const { stdout, runCli } = createCliTest(main);
-
       const deps = dependencies({
         environment: { CODEX_SECURITY_LINEAR_API_KEY: "environment-key" },
       });
@@ -1109,9 +1061,11 @@ describe("publish scan", () => {
         return publicationResult();
       };
 
-      expect(
-        await runCli(linearPublishArgs(...scenario.flags, "--json"), deps),
-      ).toBe(0);
+      const { stdout } = await expectCliExit(
+        0,
+        linearPublishArgs(...scenario.flags, "--json"),
+        deps,
+      );
       expect(options).toMatchObject({
         linearApiKey: scenario.key,
         ...(scenario.assignee === undefined
@@ -1121,40 +1075,34 @@ describe("publish scan", () => {
       if (scenario.assignee === undefined) {
         expect(options).not.toHaveProperty("assigneeId");
       }
-      expect(stdout.text()).not.toContain(scenario.key);
+      expect(stdout).not.toContain(scenario.key);
     }
   });
 
   test("rejects a Linear assignee without direct API authentication", async () => {
-    const { stderr, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(
-        linearPublishArgs("--linear-assignee", "teammate@example.test"),
-        dependencies(),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await expectCliExit(
+      2,
+      linearPublishArgs("--linear-assignee", "teammate@example.test"),
+      dependencies(),
+    );
+    expect(stderr).toContain(
       "--linear-assignee requires --linear-api-key or CODEX_SECURITY_LINEAR_API_KEY.",
     );
   });
 
   test("preserves Linear API error details", async () => {
     const key = "lin_api_SYNTHETIC_ERROR_DETAILS";
-    const { stderr, runCli } = createCliTest(main);
 
     const deps = dependencies({
       environment: { CODEX_SECURITY_LINEAR_API_KEY: key },
     });
     deps.publishScan = async () => fail(`Linear rejected ${key}.`);
 
-    expect(await runCli(linearPublishArgs(), deps)).toBe(2);
-    expect(stderr.text()).toContain(key);
+    const { stderr } = await expectCliExit(2, linearPublishArgs(), deps);
+    expect(stderr).toContain(key);
   });
 
   test("publishes directly to a Linear team when no project is selected", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const result = {
       ...publicationResult(),
       destination: { type: "linear" as const, teamId: "team-from-flags" },
@@ -1166,21 +1114,20 @@ describe("publish scan", () => {
       return result;
     };
 
-    expect(
-      await runCli(
-        [
-          "publish",
-          "scan",
-          "completed-scan",
-          "--to",
-          "linear",
-          "--linear-team",
-          "team-from-flags",
-          "--json",
-        ],
-        deps,
-      ),
-    ).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      [
+        "publish",
+        "scan",
+        "completed-scan",
+        "--to",
+        "linear",
+        "--linear-team",
+        "team-from-flags",
+        "--json",
+      ],
+      deps,
+    );
     expect(options).toMatchObject({
       destination: "linear",
       teamId: "team-from-flags",
@@ -1188,11 +1135,9 @@ describe("publish scan", () => {
       signal: expect.any(AbortSignal),
     });
     expect(options).not.toHaveProperty("projectId");
-    expect(JSON.parse(stdout.text())).toEqual(result);
-    expect(JSON.parse(stdout.text()).destination).not.toHaveProperty(
-      "projectId",
-    );
-    expect(stderr.text()).toBe("");
+    expect(JSON.parse(stdout)).toEqual(result);
+    expect(JSON.parse(stdout).destination).not.toHaveProperty("projectId");
+    expect(stderr).toBe("");
   });
 
   test("waits for direct publication recovery until a later terminal signal", async () => {
@@ -1252,8 +1197,6 @@ describe("publish scan", () => {
   });
 
   test("prints the first five persisted Linear issues and database-backed totals", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const result = publicationResult();
     result.created = Array.from({ length: 7 }, (_, index) => ({
       findingId: `private-finding-${index + 1}`,
@@ -1267,9 +1210,13 @@ describe("publish scan", () => {
     const deps = dependencies();
     deps.publishScan = async () => result;
 
-    expect(await runCli(linearPublishArgs(), deps)).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      linearPublishArgs(),
+      deps,
+    );
 
-    expect(stdout.text()).toBe(
+    expect(stdout).toBe(
       [
         "✓ Linear publication complete",
         "",
@@ -1296,9 +1243,9 @@ describe("publish scan", () => {
       "SEC-206",
       "999",
     ]) {
-      expect(stdout.text()).not.toContain(privateValue);
+      expect(stdout).not.toContain(privateValue);
     }
-    expect(stderr.text()).toBe("");
+    expect(stderr).toBe("");
   });
 
   test("reports sanitized receipt warnings after terminal restoration without contaminating publication output", async () => {
@@ -1350,8 +1297,6 @@ describe("publish scan", () => {
 
   test("omits the issue-list ellipsis when zero to five issues were created", async () => {
     for (const total of [0, 1, 5]) {
-      const { stdout, runCli } = createCliTest(main);
-
       const result = publicationResult();
       result.created = Array.from({ length: total }, (_, index) => ({
         findingId: `finding-${index + 1}`,
@@ -1364,17 +1309,17 @@ describe("publish scan", () => {
       const deps = dependencies();
       deps.publishScan = async () => result;
 
-      expect(await runCli(linearPublishArgs(), deps)).toBe(0);
-      expect(stdout.text()).not.toContain("\n  ...\n");
-      expect(stdout.text()).toContain(
+      const { stdout } = await expectCliExit(0, linearPublishArgs(), deps);
+      expect(stdout).not.toContain("\n  ...\n");
+      expect(stdout).toContain(
         `${total} total issue${total === 1 ? "" : "s"} created\n`,
       );
-      expect(stdout.text()).toContain("0 total issues failed\n");
-      expect(
-        stdout.text().match(/https:\/\/linear\.app\//gu) ?? [],
-      ).toHaveLength(total);
+      expect(stdout).toContain("0 total issues failed\n");
+      expect(stdout.match(/https:\/\/linear\.app\//gu) ?? []).toHaveLength(
+        total,
+      );
       if (total === 0) {
-        expect(stdout.text()).toBe(
+        expect(stdout).toBe(
           "✓ Linear publication complete\n\n0 total issues created\n0 total issues failed\n",
         );
       }
@@ -1382,8 +1327,6 @@ describe("publish scan", () => {
   });
 
   test("renders partial failures without exposing finding errors or changing exit codes", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const failures = [
       {
         findingId: "private-finding-2",
@@ -1396,8 +1339,12 @@ describe("publish scan", () => {
     const deps = dependencies();
     deps.publishScan = async () => result;
 
-    expect(await runCli(linearPublishArgs(), deps)).toBe(2);
-    expect(stdout.text()).toBe(
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      linearPublishArgs(),
+      deps,
+    );
+    expect(stdout).toBe(
       [
         "! Linear publication completed with failures",
         "",
@@ -1408,16 +1355,14 @@ describe("publish scan", () => {
         "",
       ].join("\n"),
     );
-    expect(stdout.text()).not.toContain("private-finding-2");
-    expect(stdout.text()).not.toContain("PRIVATE_CONNECTOR_FAILURE_DETAILS");
-    expect(stdout.text()).not.toContain("100");
-    expect(stdout.text()).not.toContain("200");
-    expect(stderr.text()).toBe("");
+    expect(stdout).not.toContain("private-finding-2");
+    expect(stdout).not.toContain("PRIVATE_CONNECTOR_FAILURE_DETAILS");
+    expect(stdout).not.toContain("100");
+    expect(stdout).not.toContain("200");
+    expect(stderr).toBe("");
   });
 
   test("omits missing or unsafe issue links and sanitizes issue identifiers", async () => {
-    const { stdout, runCli } = createCliTest(main);
-
     const initial = publicationResult();
     const base = initial.created[0]!;
     const { url: _unusedUrl, ...withoutUrl } = base;
@@ -1452,19 +1397,19 @@ describe("publish scan", () => {
     const deps = dependencies();
     deps.publishScan = async () => result;
 
-    expect(await runCli(linearPublishArgs(), deps)).toBe(0);
-    expect(stdout.text()).toContain("  SEC-400 safe\n");
+    const { stdout } = await expectCliExit(0, linearPublishArgs(), deps);
+    expect(stdout).toContain("  SEC-400 safe\n");
     for (const identifier of ["SEC-401", "SEC-402", "SEC-403", "SEC-404"]) {
-      expect(stdout.text()).toContain(`  ${identifier}\n`);
+      expect(stdout).toContain(`  ${identifier}\n`);
     }
-    expect(stdout.text()).not.toContain("javascript:");
-    expect(stdout.text()).not.toContain("PRIVATE_PASSWORD");
-    expect(stdout.text()).not.toContain("PRIVATE_TOKEN");
-    expect(stdout.text()).not.toContain("unsafe.example");
-    expect(stdout.text()).not.toContain("\u001B");
-    expect(stdout.text()).not.toContain("\u009F");
-    expect(stdout.text()).toContain("5 total issues created\n");
-    expect(stdout.text()).not.toContain("\n  ...\n");
+    expect(stdout).not.toContain("javascript:");
+    expect(stdout).not.toContain("PRIVATE_PASSWORD");
+    expect(stdout).not.toContain("PRIVATE_TOKEN");
+    expect(stdout).not.toContain("unsafe.example");
+    expect(stdout).not.toContain("\u001B");
+    expect(stdout).not.toContain("\u009F");
+    expect(stdout).toContain("5 total issues created\n");
+    expect(stdout).not.toContain("\n  ...\n");
   });
 
   test("colors publication headings only for color-enabled stdout terminals", async () => {
@@ -1504,23 +1449,23 @@ describe("publish scan", () => {
       { flags: ["--format", "toon"], json: false },
       { flags: ["--full-output"], json: false },
     ] as const) {
-      const { stdout, runCli } = createCliTest(main);
-
       const result = publicationResult();
       const deps = dependencies();
       deps.publishScan = async () => result;
 
-      expect(await runCli(linearPublishArgs(...format.flags), deps)).toBe(0);
+      const { stdout } = await expectCliExit(
+        0,
+        linearPublishArgs(...format.flags),
+        deps,
+      );
       if (format.json) {
-        expect(JSON.parse(stdout.text())).toEqual(result);
+        expect(JSON.parse(stdout)).toEqual(result);
       } else {
-        expect(stdout.text()).toContain("scanId: scan-123");
-        expect(stdout.text()).toContain("uploadId: scan-123");
+        expect(stdout).toContain("scanId: scan-123");
+        expect(stdout).toContain("uploadId: scan-123");
       }
-      expect(stdout.text()).not.toContain("Linear publication complete");
+      expect(stdout).not.toContain("Linear publication complete");
     }
-
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
 
     const signals = new FakeSignals();
     const deps = dependencies({ signals });
@@ -1530,10 +1475,15 @@ describe("publish scan", () => {
       return { ...publicationResult(), dryRun: true, issues: [] };
     };
 
-    expect(await runCli(linearPublishArgs("--dry-run"), deps)).toBe(0);
-    expect(stdout.text()).toContain("dryRun: true");
-    expect(stdout.text()).not.toContain("Linear publication complete");
-    expect(stderr.text()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      linearPublishArgs("--dry-run"),
+      deps,
+      { stderr: true },
+    );
+    expect(stdout).toContain("dryRun: true");
+    expect(stdout).not.toContain("Linear publication complete");
+    expect(stderr).toBe("");
     expect(signals.listeners.get("SIGINT")?.size).toBe(0);
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });
@@ -1606,7 +1556,6 @@ describe("publish scan", () => {
       linkedDirectory,
       process.platform === "win32" ? "junction" : "dir",
     );
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
 
     let question = "";
     let choices: readonly { label: string; short?: string; value: string }[] =
@@ -1674,9 +1623,12 @@ describe("publish scan", () => {
     );
     deps.publishScan = publishScan;
 
-    expect(
-      await runCli(["publish", "scan", ...DESTINATION_OPTIONS, "--json"], deps),
-    ).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["publish", "scan", ...DESTINATION_OPTIONS, "--json"],
+      deps,
+      { stderr: true },
+    );
     expect(workbenchArguments).toEqual(["list-scans", "--status", "complete"]);
     expect(question).toBe("Which completed scan would you like to publish?");
     expect(choices).toHaveLength(2);
@@ -1702,13 +1654,13 @@ describe("publish scan", () => {
       choices.every((choice) => !choice.label.includes("unavailable")),
     ).toBe(true);
     expect(publishScan.mock.lastCall?.[0]).toBe(selectedDirectory);
-    expect(JSON.parse(stdout.text())).toEqual(publicationResult());
-    expect(stderr.text()).toContain("\u001B[?1049h\u001B[?25l");
-    expect(stripVTControlCharacters(stderr.text())).toContain(
+    expect(JSON.parse(stdout)).toEqual(publicationResult());
+    expect(stderr).toContain("\u001B[?1049h\u001B[?25l");
+    expect(stripVTControlCharacters(stderr)).toContain(
       "CODEX SECURITY  ·  PUBLISH  ·  second-repository",
     );
-    expect(stderr.text()).toContain("\u001B[?25h\u001B[?1049l");
-    expect(stderr.text()).not.toContain("66666666-7777-8888-9999");
+    expect(stderr).toContain("\u001B[?25h\u001B[?1049l");
+    expect(stderr).not.toContain("66666666-7777-8888-9999");
   });
 
   test("aligns repository, findings, age, and scan ID columns by visible terminal width", async () => {
@@ -1887,8 +1839,6 @@ describe("publish scan", () => {
   });
 
   test("shows actual Codex reasoning and Linear activity in a full-screen publication dashboard", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
-
     const deps = dependencies();
 
     deps.publishScan = publishWithCodexEvents(2, [
@@ -1912,10 +1862,15 @@ describe("publish scan", () => {
       },
     ]);
 
-    expect(await runCli(linearPublishArgs("--json"), deps)).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      linearPublishArgs("--json"),
+      deps,
+      { stderr: true },
+    );
 
-    const text = stripVTControlCharacters(stderr.text());
-    expect(stderr.text()).toContain("\u001B[?1049h\u001B[?25l");
+    const text = stripVTControlCharacters(stderr);
+    expect(stderr).toContain("\u001B[?1049h\u001B[?25l");
     expect(text).toContain("CODEX SECURITY  ·  PUBLISH  ·  completed-scan");
     expect(text).toContain("Checking the connected Linear project.");
     expect(text).toContain("linear_get_team");
@@ -1925,9 +1880,9 @@ describe("publish scan", () => {
     expect(text).not.toContain("FILES");
     expect(text).not.toContain("TOKENS");
     expect(text).not.toContain("COST");
-    expect(stderr.text()).toContain("\u001B[?25h\u001B[?1049l");
-    expect(JSON.parse(stdout.text())).toEqual(publicationResult());
-    expect(stdout.text()).not.toContain("\u001B");
+    expect(stderr).toContain("\u001B[?25h\u001B[?1049l");
+    expect(JSON.parse(stdout)).toEqual(publicationResult());
+    expect(stdout).not.toContain("\u001B");
   });
 
   test("removes repository-controlled terminal escapes while retaining intentional choice emphasis", async () => {
@@ -1981,8 +1936,6 @@ describe("publish scan", () => {
   });
 
   test("streams sanitized Codex progress to noninteractive stderr without terminal controls", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const deps = dependencies();
     const reasoning = {
       type: "item.completed",
@@ -2009,19 +1962,21 @@ describe("publish scan", () => {
       },
     ]);
 
-    expect(await runCli(linearPublishArgs("--json"), deps)).toBe(0);
-
-    expect(stderr.text()).toContain("Publishing 1 finding to Linear.\n");
-    expect(stderr.text()).toContain("Codex: Preparing the Linear issue.");
-    expect(stderr.text()).toContain("Tool: linear_save_issue\n");
-    expect(stderr.text()).toContain("[1/1] Created SEC-123\n");
-    expect(stderr.text()).toContain("Published 1/1 finding.\n");
-    expect(stderr.text().match(/Preparing the Linear issue/gu)).toHaveLength(1);
-    expect(stderr.text()).not.toContain(
-      "PRIVATE_SOURCE_SNIPPET_MUST_NOT_BE_LOGGED",
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      linearPublishArgs("--json"),
+      deps,
     );
-    expect(stderr.text()).not.toContain("\u001B");
-    expect(JSON.parse(stdout.text())).toEqual(publicationResult());
+
+    expect(stderr).toContain("Publishing 1 finding to Linear.\n");
+    expect(stderr).toContain("Codex: Preparing the Linear issue.");
+    expect(stderr).toContain("Tool: linear_save_issue\n");
+    expect(stderr).toContain("[1/1] Created SEC-123\n");
+    expect(stderr).toContain("Published 1/1 finding.\n");
+    expect(stderr.match(/Preparing the Linear issue/gu)).toHaveLength(1);
+    expect(stderr).not.toContain("PRIVATE_SOURCE_SNIPPET_MUST_NOT_BE_LOGGED");
+    expect(stderr).not.toContain("\u001B");
+    expect(JSON.parse(stdout)).toEqual(publicationResult());
   });
 
   test.each([
@@ -2041,8 +1996,6 @@ describe("publish scan", () => {
   ])(
     "fits noninteractive progress without splitting graphemes: %s",
     async (_name, text, expected) => {
-      const { stderr, runCli } = createCliTest(main);
-
       const deps = dependencies();
       deps.publishScan = async (_scanDirectory, options) => {
         options.onProgress?.({
@@ -2059,9 +2012,13 @@ describe("publish scan", () => {
         return publicationResult();
       };
 
-      expect(await runCli(linearPublishArgs("--json"), deps)).toBe(0);
+      const { stderr } = await expectCliExit(
+        0,
+        linearPublishArgs("--json"),
+        deps,
+      );
 
-      expect(stderr.text()).toBe(`Codex: ${expected}\n`);
+      expect(stderr).toBe(`Codex: ${expected}\n`);
     },
   );
 
@@ -2133,38 +2090,44 @@ describe("publish scan", () => {
   });
 
   test("restores the publication screen before reporting publisher failures", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
-
     const deps = dependencies();
     deps.publishScan = async (_scanDirectory, options) => {
       options.onProgress?.({ type: "started", scanId: "scan-123", total: 1 });
       throw new Error("Linear publication stopped unexpectedly.");
     };
 
-    expect(await runCli(linearPublishArgs(), deps)).toBe(2);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      linearPublishArgs(),
+      deps,
+      { stderr: true },
+    );
 
-    const restored = stderr.text().lastIndexOf("\u001B[?25h\u001B[?1049l");
-    const error = stderr
-      .text()
-      .lastIndexOf("Linear publication stopped unexpectedly.");
+    const restored = stderr.lastIndexOf("\u001B[?25h\u001B[?1049l");
+    const error = stderr.lastIndexOf(
+      "Linear publication stopped unexpectedly.",
+    );
     expect(restored).toBeGreaterThan(-1);
     expect(error).toBeGreaterThan(restored);
-    expect(stdout.text()).toBe("");
+    expect(stdout).toBe("");
   });
 
   test("uses plain progress in CI and dumb terminals even when stderr is a TTY", async () => {
     for (const environment of [{ CI: "1" }, { TERM: "dumb" }]) {
-      const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
-
       const deps = dependencies({ environment });
       deps.publishScan = publishWithProgress;
 
-      expect(await runCli(linearPublishArgs("--json"), deps)).toBe(0);
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        linearPublishArgs("--json"),
+        deps,
+        { stderr: true },
+      );
 
-      expect(stderr.text()).toContain("Publishing 1 finding to Linear.");
-      expect(stderr.text()).toContain("Published 1/1 finding.");
-      expect(stderr.text()).not.toContain("\u001B");
-      expect(JSON.parse(stdout.text())).toEqual(publicationResult());
+      expect(stderr).toContain("Publishing 1 finding to Linear.");
+      expect(stderr).toContain("Published 1/1 finding.");
+      expect(stderr).not.toContain("\u001B");
+      expect(JSON.parse(stdout)).toEqual(publicationResult());
     }
   });
 
@@ -2321,7 +2284,6 @@ describe("publish scan", () => {
       { id: "linked-scan", directory: linkedDirectory },
       { id: "selected-scan", directory: "selected-legacy-completed-scan" },
     ];
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
 
     let offered: readonly { label: string; value: string }[] = [];
     const publishScan = mock(successfulPublication<[string]>);
@@ -2344,9 +2306,12 @@ describe("publish scan", () => {
     });
     deps.publishScan = publishScan;
 
-    expect(
-      await runCli(["publish", "scan", ...DESTINATION_OPTIONS, "--json"], deps),
-    ).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["publish", "scan", ...DESTINATION_OPTIONS, "--json"],
+      deps,
+      { stderr: true },
+    );
     expect(offered.map(({ value }) => value)).toEqual([
       "first-scan",
       "selected-scan",
@@ -2356,16 +2321,14 @@ describe("publish scan", () => {
       expect.stringContaining("selected-scan"),
     ]);
     expect(publishScan.mock.lastCall?.[0]).toBe(selectedDirectory);
-    expect(JSON.parse(stdout.text())).toEqual(publicationResult());
-    expect(stripVTControlCharacters(stderr.text())).toContain(
+    expect(JSON.parse(stdout)).toEqual(publicationResult());
+    expect(stripVTControlCharacters(stderr)).toContain(
       "CODEX SECURITY  ·  PUBLISH  ·  selected-scan",
     );
-    expect(stderr.text()).toContain("\u001B[?25h\u001B[?1049l");
+    expect(stderr).toContain("\u001B[?25h\u001B[?1049l");
   });
 
   test("requires an interactive terminal when no scan directory is supplied", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const onWorkbench = mock(() => {
       return { scans: [] };
     });
@@ -2379,21 +2342,19 @@ describe("publish scan", () => {
     );
     deps.publishScan = publishScan;
 
-    expect(
-      await runCli(["publish", "scan", ...DESTINATION_OPTIONS], deps),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
-      "Interactive scan selection requires a terminal.",
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["publish", "scan", ...DESTINATION_OPTIONS],
+      deps,
     );
-    expect(stderr.text()).toContain("codex-security publish scan");
-    expect(stdout.text()).toBe("");
+    expect(stderr).toContain("Interactive scan selection requires a terminal.");
+    expect(stderr).toContain("codex-security publish scan");
+    expect(stdout).toBe("");
     expect(onWorkbench).not.toHaveBeenCalled();
     expect(publishScan).not.toHaveBeenCalled();
   });
 
   test("fails clearly when no completed scans are available", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
-
     let prompted = false;
     const publishScan = mock(successfulPublication<[]>);
     const deps = dependencies({ onWorkbench: () => ({ scans: [] }) });
@@ -2403,13 +2364,16 @@ describe("publish scan", () => {
     });
     deps.publishScan = publishScan;
 
-    expect(
-      await runCli(["publish", "scan", ...DESTINATION_OPTIONS], deps),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["publish", "scan", ...DESTINATION_OPTIONS],
+      deps,
+      { stderr: true },
+    );
+    expect(stderr).toContain(
       "No completed Codex Security scans are available to publish.",
     );
-    expect(stdout.text()).toBe("");
+    expect(stdout).toBe("");
     expect(prompted).toBe(false);
     expect(publishScan).not.toHaveBeenCalled();
   });
@@ -2424,8 +2388,6 @@ describe("publish scan", () => {
       writeFile(replacedDirectory, "This completed scan was replaced."),
     ]);
     await symlink(validDirectory, linkedDirectory, "junction");
-
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
 
     let prompted = false;
     const publishScan = mock(successfulPublication<[]>);
@@ -2448,13 +2410,16 @@ describe("publish scan", () => {
     });
     deps.publishScan = publishScan;
 
-    expect(
-      await runCli(["publish", "scan", ...DESTINATION_OPTIONS, "--json"], deps),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["publish", "scan", ...DESTINATION_OPTIONS, "--json"],
+      deps,
+      { stderr: true },
+    );
+    expect(stderr).toContain(
       "No completed Codex Security scans are available to publish.",
     );
-    expect(stdout.text()).toBe("");
+    expect(stdout).toBe("");
     expect(prompted).toBe(false);
     expect(publishScan).not.toHaveBeenCalled();
   });
@@ -2512,15 +2477,13 @@ describe("publish scan", () => {
     ];
 
     for (const [argv, expected] of cases) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
       const publishScan = mock(successfulPublication<[]>);
       const deps = dependencies();
       deps.publishScan = publishScan;
 
-      expect(await runCli(argv, deps)).toBe(2);
-      expect(stderr.text()).toContain(expected);
-      expect(stdout.text()).toBe("");
+      const { stdout, stderr } = await expectCliExit(2, argv, deps);
+      expect(stderr).toContain(expected);
+      expect(stdout).toBe("");
       expect(publishScan).not.toHaveBeenCalled();
     }
   });
@@ -2554,7 +2517,7 @@ describe("publish scan", () => {
         return publicationResult();
       };
 
-      expect(await runCapturedCli(main, scenario.argv, deps)).toBe(0);
+      await expectCliExit(0, scenario.argv, deps);
       expect(destination).toEqual({
         teamId: scenario.expectedTeam,
         projectId: scenario.expectedProject,
@@ -2563,8 +2526,6 @@ describe("publish scan", () => {
   });
 
   test("passes dry-run mode through and preserves machine-readable output", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     let dryRun: boolean | undefined;
     const deps = dependencies();
     deps.publishScan = async (_scanDirectory, options) => {
@@ -2572,37 +2533,41 @@ describe("publish scan", () => {
       return { ...publicationResult(), dryRun: true, issues: [] };
     };
 
-    expect(await runCli(linearPublishArgs("--dry-run", "--json"), deps)).toBe(
+    const { stdout, stderr } = await expectCliExit(
       0,
+      linearPublishArgs("--dry-run", "--json"),
+      deps,
     );
     expect(dryRun).toBe(true);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    expect(JSON.parse(stdout)).toMatchObject({
       scanId: "scan-123",
       uploadId: "scan-123",
       dryRun: true,
       issues: [],
     });
-    expect(stderr.text()).toBe("");
+    expect(stderr).toBe("");
   });
 
   test("surfaces receipt warnings without changing published issues or JSON output", async () => {
     const warning =
       "Could not save the publication receipt: token=SYNTHETIC_RECEIPT_VALUE. Linear issues were already created; do not retry publication.";
     const result = { ...publicationResult(), warnings: [warning] };
-    const { stdout, stderr, runCli } = createCliTest(main);
 
     const deps = dependencies();
     deps.publishScan = async () => result;
 
-    expect(await runCli(linearPublishArgs("--json"), deps)).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(result);
-    expect(stderr.text()).toBe(`codex-security: ${warning}\n`);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      linearPublishArgs("--json"),
+      deps,
+    );
+    expect(JSON.parse(stdout)).toEqual(result);
+    expect(stderr).toBe(`codex-security: ${warning}\n`);
   });
 
   test("surfaces receipt warnings for default human-readable publication output", async () => {
     const warning =
       "Could not save the publication receipt: Disk is unavailable. Linear issues were already created; do not retry publication.";
-    const { stdout, stderr, runCli } = createCliTest(main);
 
     const deps = dependencies();
     deps.publishScan = async () => ({
@@ -2610,9 +2575,13 @@ describe("publish scan", () => {
       warnings: [warning],
     });
 
-    expect(await runCli(linearPublishArgs(), deps)).toBe(0);
-    expect(stdout.text()).toContain("SEC-123");
-    expect(stderr.text()).toBe(`codex-security: ${warning}\n`);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      linearPublishArgs(),
+      deps,
+    );
+    expect(stdout).toContain("SEC-123");
+    expect(stderr).toBe(`codex-security: ${warning}\n`);
   });
 
   test("normalizes receipt warning controls while preserving diagnostic text and partial results", async () => {
@@ -2626,46 +2595,51 @@ describe("publish scan", () => {
       ]),
       warnings,
     };
-    const { stdout, stderr, runCli } = createCliTest(main);
 
     const deps = dependencies();
     deps.publishScan = async () => result;
 
-    expect(await runCli(linearPublishArgs("--json"), deps)).toBe(2);
-    expect(JSON.parse(stdout.text())).toEqual(result);
-    expect(stderr.text()).toBe(
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      linearPublishArgs("--json"),
+      deps,
+    );
+    expect(JSON.parse(stdout)).toEqual(result);
+    expect(stderr).toBe(
       "codex-security: Receipt storage failed.  [31mDo not retry publication.\n" +
         "codex-security: Receipt storage failed: sk-proj-SYNTHETIC_RECEIPT_SECRET\n",
     );
-    expect(stderr.text()).not.toContain("\u001B");
+    expect(stderr).not.toContain("\u001B");
   });
 
   test("returns a nonzero exit code while preserving partial publication results", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const failed = [
       { findingId: "finding-2", error: "Linear issue creation failed." },
     ];
     const deps = dependencies();
     deps.publishScan = async () => publicationResult(failed);
 
-    expect(await runCli(linearPublishArgs("--json"), deps)).toBe(2);
-    expect(JSON.parse(stdout.text())).toEqual(publicationResult(failed));
-    expect(stderr.text()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      linearPublishArgs("--json"),
+      deps,
+    );
+    expect(JSON.parse(stdout)).toEqual(publicationResult(failed));
+    expect(stderr).toBe("");
   });
 
   test("reports publisher failures without claiming a successful upload", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const deps = dependencies();
     deps.publishScan = async () =>
       fail("Linear is not connected to your Codex account.");
 
-    expect(await runCli(linearPublishArgs(), deps)).toBe(2);
-    expect(stderr.text()).toContain(
-      "Linear is not connected to your Codex account.",
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      linearPublishArgs(),
+      deps,
     );
-    expect(stdout.text()).toBe("");
+    expect(stderr).toContain("Linear is not connected to your Codex account.");
+    expect(stdout).toBe("");
   });
 });
 

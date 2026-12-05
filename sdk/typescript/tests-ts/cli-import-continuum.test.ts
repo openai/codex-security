@@ -9,6 +9,7 @@ import {
 } from "../src/continuum-collector.js";
 import { normalizeContinuumFindings } from "../src/continuum-findings.js";
 import { dependencies } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
@@ -289,18 +290,15 @@ test.each([false, true])(
   async (overrides) => {
     const { run, report } = awsFixture();
     const aws = mock(run);
-    const cli = createCliTest(main);
     const options = overrides
       ? ["--aws-profile", "example role", "--aws-region", "us-east-1"]
       : [];
-    expect(
-      await cli.runCli([...command, ...options], {
-        ...dependencies(),
-        collectContinuumIssues: (selection) =>
-          collectContinuumIssues(selection, aws),
-      }),
-    ).toBe(0);
-    expect(cli.stderr.text()).toBe("");
+    const cli = await expectCliExit(0, [...command, ...options], {
+      ...dependencies(),
+      collectContinuumIssues: (selection) =>
+        collectContinuumIssues(selection, aws),
+    });
+    expect(cli.stderr).toBe("");
     const awsArgs = [
       "--output",
       "json",
@@ -350,7 +348,7 @@ test.each([false, true])(
       ],
       [["continuum", "get-code-issue", ...args, "--issue-id", "issue2"]],
     ]);
-    const captured = JSON.parse(cli.stdout.text());
+    const captured = JSON.parse(cli.stdout);
     expect(captured).toEqual(report);
     const normalized = normalizeContinuumFindings(captured);
     expect(normalized).toMatchObject({ read: 2, excluded: [] });
@@ -424,19 +422,15 @@ test.each([
         },
       },
     }));
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(command, {
-        ...dependencies(),
-        collectContinuumIssues: (options) =>
-          collectContinuumIssues(options, aws),
-      }),
-    ).toBe(2);
+    const cli = await expectCliExit(2, command, {
+      ...dependencies(),
+      collectContinuumIssues: (options) => collectContinuumIssues(options, aws),
+    });
     expect(aws.mock.calls.map(([args]) => args[1])).toEqual([
       "get-environment",
     ]);
-    expect(cli.stdout.text()).toBe("");
-    expect(cli.stderr.text()).toContain(
+    expect(cli.stdout).toBe("");
+    expect(cli.stderr).toContain(
       `requires exactly one configured Git repository. This environment has ${repositorySources?.length ?? 0}.`,
     );
   },
@@ -451,24 +445,21 @@ test.each([
   "import continuum leaves JSON output empty on a %s failure",
   async (operation, error) => {
     const { run } = awsFixture();
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(command, {
-        ...dependencies(),
-        collectContinuumIssues: (options) =>
-          collectContinuumIssues(options, async (args) => {
-            if (args[1] !== operation) return run(args);
-            if (
-              operation === "list-code-issues" ||
-              operation === "list-code-issue-artifacts"
-            )
-              return { ...(await run(args)), NextToken: "next" };
-            throw new Error(error);
-          }),
-      }),
-    ).toBe(2);
-    expect(cli.stdout.text()).toBe("");
-    expect(cli.stderr.text()).toContain(error);
+    const cli = await expectCliExit(2, command, {
+      ...dependencies(),
+      collectContinuumIssues: (options) =>
+        collectContinuumIssues(options, async (args) => {
+          if (args[1] !== operation) return run(args);
+          if (
+            operation === "list-code-issues" ||
+            operation === "list-code-issue-artifacts"
+          )
+            return { ...(await run(args)), NextToken: "next" };
+          throw new Error(error);
+        }),
+    });
+    expect(cli.stdout).toBe("");
+    expect(cli.stderr).toContain(error);
   },
 );
 
@@ -519,31 +510,29 @@ test("import continuum includes only the named AWS source's patches for one find
         throw new Error("Unexpected AWS request");
     }
   });
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(
-      [
-        ...command,
-        "--finding-id",
-        "one",
-        "--source-root",
-        fixture.path,
-        "--repository-name",
-        "project",
-        "--aws-profile",
-        "example role",
-        "--aws-region",
-        "us-east-1",
-      ],
-      {
-        ...dependencies(),
-        collectContinuumFinding: (options) => {
-          expect(options.sourceRoot).toBe(fixture.path);
-          return collectContinuumFinding(options, aws);
-        },
+  const cli = await expectCliExit(
+    0,
+    [
+      ...command,
+      "--finding-id",
+      "one",
+      "--source-root",
+      fixture.path,
+      "--repository-name",
+      "project",
+      "--aws-profile",
+      "example role",
+      "--aws-region",
+      "us-east-1",
+    ],
+    {
+      ...dependencies(),
+      collectContinuumFinding: (options) => {
+        expect(options.sourceRoot).toBe(fixture.path);
+        return collectContinuumFinding(options, aws);
       },
-    ),
-  ).toBe(0);
+    },
+  );
 
   const scope = [
     "--environment-id",
@@ -575,10 +564,10 @@ test("import continuum includes only the named AWS source's patches for one find
       id,
     ]),
   ]);
-  expect(cli.stderr.text()).toContain(
+  expect(cli.stderr).toContain(
     "Skipped Continuum patch unnamed: AWS did not identify its repository.",
   );
-  const capture = JSON.parse(cli.stdout.text());
+  const capture = JSON.parse(cli.stdout);
   expect(capture).toEqual({ finding, patches: [matching] });
   expect(
     normalizeContinuumFindings(capture, continuumRepository),
@@ -899,25 +888,23 @@ test("import continuum includes an unnamed patch after verifying a Git-only envi
         throw new Error("Unexpected AWS request");
     }
   });
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(
-      [...command, "--finding-id", "one", "--source-root", fixture.path],
-      {
-        ...dependencies(),
-        collectContinuumFinding: (options) =>
-          collectContinuumFinding(options, aws),
-      },
-    ),
-  ).toBe(0);
+  const cli = await expectCliExit(
+    0,
+    [...command, "--finding-id", "one", "--source-root", fixture.path],
+    {
+      ...dependencies(),
+      collectContinuumFinding: (options) =>
+        collectContinuumFinding(options, aws),
+    },
+  );
   expect(aws.mock.calls.map(([args]) => args[1])).toEqual([
     "get-environment",
     "get-code-finding",
     "list-code-issue-artifacts",
     "get-code-issue-artifact",
   ]);
-  expect(cli.stderr.text()).toBe("");
-  expect(JSON.parse(cli.stdout.text())).toEqual({ finding, patches: [patch] });
+  expect(cli.stderr).toBe("");
+  expect(JSON.parse(cli.stdout)).toEqual({ finding, patches: [patch] });
 });
 
 test.each([
@@ -944,22 +931,20 @@ test.each([
         },
       },
     }));
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        [...command, "--finding-id", "one", "--source-root", fixture.path],
-        {
-          ...dependencies(),
-          collectContinuumFinding: (options) =>
-            collectContinuumFinding(options, aws),
-        },
-      ),
-    ).toBe(2);
+    const cli = await expectCliExit(
+      2,
+      [...command, "--finding-id", "one", "--source-root", fixture.path],
+      {
+        ...dependencies(),
+        collectContinuumFinding: (options) =>
+          collectContinuumFinding(options, aws),
+      },
+    );
     expect(aws.mock.calls.map(([args]) => args[1])).toEqual([
       "get-environment",
     ]);
-    expect(cli.stdout.text()).toBe("");
-    expect(cli.stderr.text()).toContain("Pass --repository-name");
+    expect(cli.stdout).toBe("");
+    expect(cli.stderr).toContain("Pass --repository-name");
   },
 );
 
@@ -971,29 +956,27 @@ test.each([false, true])(
       ...continuumDetail(),
       ...(linked ? { createdIssueId: "issue1" } : {}),
     };
-    const cli = createCliTest(main);
     const aws = mock(async (args: string[]) =>
       args[1] === "get-code-finding" ? finding : { items: [] },
     );
-    expect(
-      await cli.runCli(
-        [
-          ...command,
-          "--finding-id",
-          "one",
-          "--source-root",
-          fixture.path,
-          "--repository-name",
-          "project",
-        ],
-        {
-          ...dependencies(),
-          collectContinuumFinding: (options) =>
-            collectContinuumFinding(options, aws),
-        },
-      ),
-    ).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual(finding);
+    const cli = await expectCliExit(
+      0,
+      [
+        ...command,
+        "--finding-id",
+        "one",
+        "--source-root",
+        fixture.path,
+        "--repository-name",
+        "project",
+      ],
+      {
+        ...dependencies(),
+        collectContinuumFinding: (options) =>
+          collectContinuumFinding(options, aws),
+      },
+    );
+    expect(JSON.parse(cli.stdout)).toEqual(finding);
     expect(aws.mock.calls.map(([args]) => args[1])).toEqual(
       linked
         ? ["get-code-finding", "list-code-issue-artifacts"]
@@ -1037,54 +1020,50 @@ test.each(["incomplete list", "artifact read failure", "issue detail failure"])(
   "import continuum emits no partial finding capture on %s",
   async (failure) => {
     await using fixture = await scopedTemporaryDirectory("continuum-finding-");
-    const cli = createCliTest(main);
     const patch = patchArtifact("one", "+// example\n");
-    expect(
-      await cli.runCli(
-        [
-          ...command,
-          "--finding-id",
-          "one",
-          "--source-root",
-          fixture.path,
-          "--repository-name",
-          "project",
-        ],
-        {
-          ...dependencies(),
-          collectContinuumFinding: (options) =>
-            collectContinuumFinding(options, async (args) => {
-              if (args[1] === "get-code-finding")
-                return { ...continuumDetail(), createdIssueId: "issue1" };
-              if (args[1] === "list-code-issue-artifacts")
-                return {
-                  items: [
-                    { artifactId: "one", artifactType: "PATCH" },
-                    { artifactId: "two", artifactType: "VALIDATION_EVIDENCE" },
-                  ],
-                  ...(failure === "incomplete list"
-                    ? { nextToken: "next" }
-                    : {}),
-                };
-              if (args.at(-1) === "one")
-                return {
-                  artifactId: "one",
-                  artifactType: "PATCH",
-                  body: { patch },
-                };
-              if (args.at(-1) === "two" && failure === "issue detail failure")
-                return {
-                  artifactId: "two",
-                  artifactType: "VALIDATION_EVIDENCE",
-                  body: { validationEvidence: { exploitable: "UNCERTAIN" } },
-                };
-              throw new Error("AWS AccessDenied");
-            }),
-        },
-      ),
-    ).toBe(2);
-    expect(cli.stdout.text()).toBe("");
-    expect(cli.stderr.text()).toContain(
+    const cli = await expectCliExit(
+      2,
+      [
+        ...command,
+        "--finding-id",
+        "one",
+        "--source-root",
+        fixture.path,
+        "--repository-name",
+        "project",
+      ],
+      {
+        ...dependencies(),
+        collectContinuumFinding: (options) =>
+          collectContinuumFinding(options, async (args) => {
+            if (args[1] === "get-code-finding")
+              return { ...continuumDetail(), createdIssueId: "issue1" };
+            if (args[1] === "list-code-issue-artifacts")
+              return {
+                items: [
+                  { artifactId: "one", artifactType: "PATCH" },
+                  { artifactId: "two", artifactType: "VALIDATION_EVIDENCE" },
+                ],
+                ...(failure === "incomplete list" ? { nextToken: "next" } : {}),
+              };
+            if (args.at(-1) === "one")
+              return {
+                artifactId: "one",
+                artifactType: "PATCH",
+                body: { patch },
+              };
+            if (args.at(-1) === "two" && failure === "issue detail failure")
+              return {
+                artifactId: "two",
+                artifactType: "VALIDATION_EVIDENCE",
+                body: { validationEvidence: { exploitable: "UNCERTAIN" } },
+              };
+            throw new Error("AWS AccessDenied");
+          }),
+      },
+    );
+    expect(cli.stdout).toBe("");
+    expect(cli.stderr).toContain(
       failure === "incomplete list"
         ? "Expected a complete Continuum issue artifact list"
         : "AWS AccessDenied",

@@ -5,6 +5,7 @@ import { main } from "../src/cli.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
 import { throwing, rejecting } from "./support/errors.js";
 
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   createCliTest,
   captureCli,
@@ -94,14 +95,13 @@ test.each([false, true])(
       });
       return result;
     };
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(args, deps)).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(result);
-    expect(stderr.text()).toContain("review.started");
-    expect(stderr.text()).toContain("synthetic-model");
-    expect(stderr.text()).toContain("Provider warning: Bearer synthetic-key");
-    expect(stderr.text().includes("thread-example")).toBe(debug);
-    expect(stderr.text().includes("Command failed")).toBe(debug);
+    const { stdout, stderr } = await expectCliExit(0, args, deps);
+    expect(JSON.parse(stdout)).toEqual(result);
+    expect(stderr).toContain("review.started");
+    expect(stderr).toContain("synthetic-model");
+    expect(stderr).toContain("Provider warning: Bearer synthetic-key");
+    expect(stderr.includes("thread-example")).toBe(debug);
+    expect(stderr.includes("Command failed")).toBe(debug);
   },
 );
 
@@ -164,28 +164,24 @@ test.each([
     expect(options.workflowId).toBe("workflow-example");
     return emptyDedupeResult(scanId);
   };
-  const stdout = captureCli(main, "stdout");
-  expect(
-    await stdout.run(
-      [
-        "dedupe",
-        workflowFlag,
-        "workflow-example",
-        findingsFlag,
-        "http://localhost:3000",
-        "--json",
-      ],
-      deps,
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text())).toEqual(emptyDedupeResult("exact-scan"));
+  const { stdout } = await expectCliExit(
+    0,
+    [
+      "dedupe",
+      workflowFlag,
+      "workflow-example",
+      findingsFlag,
+      "http://localhost:3000",
+      "--json",
+    ],
+    deps,
+  );
+  expect(JSON.parse(stdout)).toEqual(emptyDedupeResult("exact-scan"));
 });
 
 test.each([false, true])(
   "dedupe passes the scan selector, URL, and all-repository scope %j to the SDK",
   async (allRepositories) => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const deps = dependencies();
     const result = {
       scanId: "scan-example",
@@ -207,14 +203,13 @@ test.each([false, true])(
       expect(dependencies?.surface).toBe("cli");
       return result;
     };
-    expect(
-      await runCli(
-        [...args, ...(allRepositories ? ["--all-repositories"] : [])],
-        deps,
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(result);
-    expect(stderr.text()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      [...args, ...(allRepositories ? ["--all-repositories"] : [])],
+      deps,
+    );
+    expect(JSON.parse(stdout)).toEqual(result);
+    expect(stderr).toBe("");
   },
 );
 
@@ -230,7 +225,7 @@ test.each([
     expect(options.concurrency).toBe(expected);
     return emptyDedupeResult(scanId);
   };
-  expect(await runCapturedCli(main, [...args, ...flags], deps)).toBe(0);
+  await expectCliExit(0, [...args, ...flags], deps);
   expect(called).toBe(true);
 });
 
@@ -242,17 +237,23 @@ test.each(["0", "-1", "1.5", "NaN", "Infinity", "9007199254740992"])(
       rejecting("Invalid concurrency must not reach the SDK"),
     );
     deps.deduplicateScan = deduplicateScan;
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run([...args, "--concurrency", value], deps)).toBe(2);
-    expect(stderr.text()).toContain("concurrency");
+    const { stderr } = await expectCliExit(
+      2,
+      [...args, "--concurrency", value],
+      deps,
+    );
+    expect(stderr).toContain("concurrency");
     expect(deduplicateScan).not.toHaveBeenCalled();
   },
 );
 
 test("dedupe requires a value for concurrency", async () => {
-  const stderr = captureCli(main, "stderr");
-  expect(await stderr.run([...args, "--concurrency"], dependencies())).toBe(2);
-  expect(stderr.text()).toContain("Missing value for flag: --concurrency");
+  const { stderr } = await expectCliExit(
+    2,
+    [...args, "--concurrency"],
+    dependencies(),
+  );
+  expect(stderr).toContain("Missing value for flag: --concurrency");
 });
 
 test("dedupe help and schema expose concurrency and its default", async () => {
@@ -284,11 +285,10 @@ test("dedupe requires a scan selector and reports SDK failures", async () => {
     expect(await runCapturedCli(main, ["dedupe", ...flags], deps)).not.toBe(0);
   }
   expect(deduplicateScan).not.toHaveBeenCalled();
-  const { stdout, stderr, runCli } = createCliTest(main);
 
-  expect(await runCli(args, deps)).toBe(2);
-  expect(stdout.text()).toBe("");
-  expect(stderr.text()).toBe("codex-security: Finding has not been indexed\n");
+  const { stdout, stderr } = await expectCliExit(2, args, deps);
+  expect(stdout).toBe("");
+  expect(stderr).toBe("codex-security: Finding has not been indexed\n");
 });
 
 test("dedupe defaults to local storage without a findings URL", async () => {
@@ -299,9 +299,7 @@ test("dedupe defaults to local storage without a findings URL", async () => {
     expect(dependencies?.surface).toBe("cli");
     return emptyDedupeResult(scanId);
   };
-  expect(
-    await runCapturedCli(main, ["dedupe", "--scan", "latest", "--json"], deps),
-  ).toBe(0);
+  await expectCliExit(0, ["dedupe", "--scan", "latest", "--json"], deps);
 });
 
 test.each([

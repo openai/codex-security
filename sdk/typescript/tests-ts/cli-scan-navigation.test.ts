@@ -5,6 +5,7 @@ import { main } from "../src/cli.js";
 import { ScanResult } from "../src/result.js";
 import type { JsonObject } from "../src/config.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { writeJsonLines } from "./support/json.js";
 import { temporaryDirectory } from "./support/temporary-directories.js";
@@ -130,41 +131,38 @@ describe("scan navigation", () => {
   );
 
   test("points to saved history when there are no completed scans", async () => {
-    const cli = createCliTest(main);
-    expect(await cli.runCli(["scans", "show"], dependencies())).toBe(2);
-    expect(cli.stderr.text()).toContain("No completed scans");
-    expect(cli.stderr.text()).toContain("codex-security scans list");
-    expect(cli.stderr.text()).toContain("failed or active scans");
+    const cli = await expectCliExit(2, ["scans", "show"], dependencies());
+    expect(cli.stderr).toContain("No completed scans");
+    expect(cli.stderr).toContain("codex-security scans list");
+    expect(cli.stderr).toContain("failed or active scans");
   });
 
   test("completion navigation uses the complete scan ID without changing JSON", async () => {
     const result = new ScanResult({ ...fakeResult(["high"]), threadId: "" });
     result.manifest.scan.id = completedId;
-    const cli = createCliTest(main);
-    expect(await cli.runCli(["scan", "--json"], dependencies({ result }))).toBe(
+    const cli = await expectCliExit(
       0,
+      ["scan", "--json"],
+      dependencies({ result }),
     );
-    expect(JSON.parse(cli.stdout.text())).toEqual(result.toJSON());
-    expect(cli.stderr.text()).toContain(`Scan ${completedId} · complete`);
-    expect(cli.stderr.text()).toContain(
-      `started ${result.manifest.scan.startedAt}`,
-    );
-    expect(cli.stderr.text()).toContain(`scans show ${completedId}`);
-    expect(cli.stderr.text()).toContain(`scans logs ${completedId}`);
-    expect(cli.stderr.text()).toContain(result.scanDir);
+    expect(JSON.parse(cli.stdout)).toEqual(result.toJSON());
+    expect(cli.stderr).toContain(`Scan ${completedId} · complete`);
+    expect(cli.stderr).toContain(`started ${result.manifest.scan.startedAt}`);
+    expect(cli.stderr).toContain(`scans show ${completedId}`);
+    expect(cli.stderr).toContain(`scans logs ${completedId}`);
+    expect(cli.stderr).toContain(result.scanDir);
   });
 
   test("mock scan completion points to its saved result without offering session logs", async () => {
     const result = new ScanResult({ ...fakeResult(), threadId: "" });
     result.manifest.scan.scope.runtimeStatus = "mock";
-    const cli = createCliTest(main);
-    expect(await cli.runCli(["scan", "--mock"], dependencies({ result }))).toBe(
+    const cli = await expectCliExit(
       0,
+      ["scan", "--mock"],
+      dependencies({ result }),
     );
-    expect(cli.stderr.text()).toContain(
-      `scans show ${result.manifest.scan.id}`,
-    );
-    expect(cli.stderr.text()).not.toContain("scans logs");
+    expect(cli.stderr).toContain(`scans show ${result.manifest.scan.id}`);
+    expect(cli.stderr).not.toContain("scans logs");
   });
 
   test.each([false, true])(
@@ -179,7 +177,6 @@ describe("scan navigation", () => {
         const promptFile = join(root, "instructions.md");
         await writeFile(promptFile, "Review the authorized source.");
         const failure = "Reducer could not record its result";
-        const cli = createCliTest(main);
         let lookups = 0;
         const deps = dependencies({
           currentDirectory: repository,
@@ -202,42 +199,39 @@ describe("scan navigation", () => {
             throw new Error("History unavailable");
           },
         });
-        expect(
-          await cli.runCli(
-            [
-              "scan",
-              "--json",
-              "--verbose",
-              ...(customPrompts
-                ? [
-                    "--scan-prompt-file",
-                    promptFile,
-                    "--validation-prompt-file",
-                    promptFile,
-                  ]
-                : []),
-            ],
-            deps,
-          ),
-        ).toBe(2);
-        expect(lookups).toBe(0);
-        expect(cli.stderr.text()).toContain(failure);
-        expect(cli.stderr.text()).toContain(`Scan ${latestId}`);
-        expect(cli.stderr.text()).toContain(startedAt);
-        expect(cli.stderr.text()).toContain(
-          "Last observed phase: reviewing files",
+        const cli = await expectCliExit(
+          2,
+          [
+            "scan",
+            "--json",
+            "--verbose",
+            ...(customPrompts
+              ? [
+                  "--scan-prompt-file",
+                  promptFile,
+                  "--validation-prompt-file",
+                  promptFile,
+                ]
+              : []),
+          ],
+          deps,
         );
-        expect(cli.stderr.text()).toContain(`Output directory: ${scanDir}`);
-        expect(cli.stderr.text()).not.toContain("partial_output=");
-        expect(cli.stderr.text()).not.toContain("Partial output was kept");
-        expect(cli.stderr.text()).not.toContain("Retained results:");
-        expect(cli.stderr.text()).toContain(`scans show ${latestId}`);
-        expect(cli.stderr.text()).toContain(`scans logs ${latestId}`);
-        expect(cli.stderr.text()).toContain("Inspect the saved scan status");
-        expect(cli.stderr.text()).not.toContain("scans rerun");
-        expect(cli.stderr.text()).not.toContain("scans resume");
+        expect(lookups).toBe(0);
+        expect(cli.stderr).toContain(failure);
+        expect(cli.stderr).toContain(`Scan ${latestId}`);
+        expect(cli.stderr).toContain(startedAt);
+        expect(cli.stderr).toContain("Last observed phase: reviewing files");
+        expect(cli.stderr).toContain(`Output directory: ${scanDir}`);
+        expect(cli.stderr).not.toContain("partial_output=");
+        expect(cli.stderr).not.toContain("Partial output was kept");
+        expect(cli.stderr).not.toContain("Retained results:");
+        expect(cli.stderr).toContain(`scans show ${latestId}`);
+        expect(cli.stderr).toContain(`scans logs ${latestId}`);
+        expect(cli.stderr).toContain("Inspect the saved scan status");
+        expect(cli.stderr).not.toContain("scans rerun");
+        expect(cli.stderr).not.toContain("scans resume");
         if (customPrompts) {
-          expect(cli.stderr.text()).toContain(
+          expect(cli.stderr).toContain(
             "original instructions via --scan-prompt-file and --validation-prompt-file",
           );
         }
@@ -251,7 +245,6 @@ describe("scan navigation", () => {
     "does not adopt another scan before registration (output ready: %p)",
     async (outputReady) => {
       const scanDir = join("/tmp", "shared-output-directory");
-      const cli = createCliTest(main);
       let lookups = 0;
       const deps = dependencies({
         onTurn: (_repository, options) => {
@@ -263,10 +256,10 @@ describe("scan navigation", () => {
           return { scans: [{ scanId: completedId, scanDir, startedAt }] };
         },
       });
-      expect(await cli.runCli(["scan", "--json"], deps)).toBe(2);
-      expect(cli.stderr.text()).toContain("Original scan registration failed");
-      expect(cli.stderr.text()).not.toContain("scans show");
-      expect(cli.stderr.text()).not.toContain(completedId);
+      const cli = await expectCliExit(2, ["scan", "--json"], deps);
+      expect(cli.stderr).toContain("Original scan registration failed");
+      expect(cli.stderr).not.toContain("scans show");
+      expect(cli.stderr).not.toContain(completedId);
       expect(lookups).toBe(0);
     },
   );

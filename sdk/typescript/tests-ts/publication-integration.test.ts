@@ -4,6 +4,7 @@ import {
   captureCli,
   runCapturedCli,
 } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { sha256 } from "./support/finding-identity.js";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import { parseJsonLines, jsonLines } from "./support/json.js";
@@ -1144,13 +1145,11 @@ describe("database-backed Linear publication integration", () => {
         throw new Error("Synthetic interrupted connected publication.");
       };
 
-      expect(
-        await runCapturedCli(
-          main,
-          ["publish", "scan", "completed-scan", "--to", "linear"],
-          cli,
-        ),
-      ).toBe(130);
+      await expectCliExit(
+        130,
+        ["publish", "scan", "completed-scan", "--to", "linear"],
+        cli,
+      );
       expect(forced).toEqual([...expectedForced]);
     }
   });

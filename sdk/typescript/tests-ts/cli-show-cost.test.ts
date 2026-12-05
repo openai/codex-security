@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { ScanResult, type ScanTokenUsage } from "../src/index.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest } from "./support/cli-run.js";
 
 const result = fakeResult([], "complete", {
   input_tokens: 1250,
@@ -45,28 +46,26 @@ test.each(["resume", "rerun"])(
       [["--show-cost"], undefined, true],
       [[], 20, true],
     ] as const) {
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          ["scans", command, "scan-original", ...flags],
-          dependencies({
-            result,
-            costUpdates: [result.cost!],
-            onWorkbench: () => ({
-              scanId: "scan-original",
-              scanDir: "/tmp/scan",
-              recipe: {
-                repository: "/synthetic/repository",
-                target: { kind: "repository", paths: [] },
-                mode: "deep",
-                config: {},
-                ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
-              },
-            }),
+      const { stderr } = await expectCliExit(
+        0,
+        ["scans", command, "scan-original", ...flags],
+        dependencies({
+          result,
+          costUpdates: [result.cost!],
+          onWorkbench: () => ({
+            scanId: "scan-original",
+            scanDir: "/tmp/scan",
+            recipe: {
+              repository: "/synthetic/repository",
+              target: { kind: "repository", paths: [] },
+              mode: "deep",
+              config: {},
+              ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
+            },
           }),
-        ),
-      ).toBe(0);
-      expect(stderr.text().includes("$0.00625")).toBe(showCost);
+        }),
+      );
+      expect(stderr.includes("$0.00625")).toBe(showCost);
     }
   },
 );
@@ -74,15 +73,13 @@ test.each(["resume", "rerun"])(
 test.each([false, true])(
   "missing pricing follows cost visibility: %j",
   async (showCost) => {
-    const stderr = captureCli(main, "stderr");
+    const { stderr } = await expectCliExit(
+      0,
+      ["scan", ...(showCost ? ["--show-cost"] : [])],
+      dependencies(),
+    );
     expect(
-      await stderr.run(
-        ["scan", ...(showCost ? ["--show-cost"] : [])],
-        dependencies(),
-      ),
-    ).toBe(0);
-    expect(
-      stderr.text().includes("unavailable (model pricing or usage missing)"),
+      stderr.includes("unavailable (model pricing or usage missing)"),
     ).toBe(showCost);
   },
 );

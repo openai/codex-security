@@ -30,6 +30,7 @@ import {
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { TestClient } from "./support/api-client.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { temporaryDirectory } from "./support/temporary-directories.js";
@@ -62,29 +63,27 @@ describe("CLI scan validation preflight", () => {
         const prepareRuntime = mock(throwing("Unexpected runtime setup"));
         const createCodex = mock(throwing("Unexpected model invocation"));
         for (const workflow of [false, true]) {
-          const { stdout, stderr, runCli } = createCliTest(main);
-          expect(
-            await runCli(
-              [
-                "scan",
-                repository,
-                "--diff",
-                base,
-                "--head",
-                head,
-                "--validate",
-                ...(workflow ? ["--workflow-id", "diff-validation"] : []),
-                "--json",
-              ],
-              {
-                ...dependencies({ currentDirectory: root }),
-                createSecurity: (config) =>
-                  new TestClient(config, { prepareRuntime, createCodex }),
-              },
-            ),
-          ).toBe(2);
-          expect(JSON.parse(stdout.text())).toMatchObject({ status: "failed" });
-          expect(stderr.text()).toContain(
+          const { stdout, stderr } = await expectCliExit(
+            2,
+            [
+              "scan",
+              repository,
+              "--diff",
+              base,
+              "--head",
+              head,
+              "--validate",
+              ...(workflow ? ["--workflow-id", "diff-validation"] : []),
+              "--json",
+            ],
+            {
+              ...dependencies({ currentDirectory: root }),
+              createSecurity: (config) =>
+                new TestClient(config, { prepareRuntime, createCodex }),
+            },
+          );
+          expect(JSON.parse(stdout)).toMatchObject({ status: "failed" });
+          expect(stderr).toContain(
             checkout === "other head"
               ? "checkout to match the requested head revision"
               : "clean repository checkout",

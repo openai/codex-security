@@ -40,6 +40,7 @@ import {
   temporaryDirectory,
 } from "./support/temporary-directories.js";
 import { runCommand } from "./support/shell.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   createCliTest,
   runCapturedCli,
@@ -182,14 +183,15 @@ describe("CLI", () => {
   )(
     "refuses $flags on raw artifact stdout before exporting",
     async ({ flags }) => {
-      const cli = createCliTest(main);
       const deps = dependencies();
       deps.exportFindings = mock(async () => Buffer.from("unexpected"));
-      expect(
-        await cli.runCli(["export", "scan", "--output", "-", ...flags], deps),
-      ).toBe(2);
-      expect(cli.stdout.text()).toBe("");
-      expect(cli.stderr.text()).toContain(flags[0]!);
+      const cli = await expectCliExit(
+        2,
+        ["export", "scan", "--output", "-", ...flags],
+        deps,
+      );
+      expect(cli.stdout).toBe("");
+      expect(cli.stderr).toContain(flags[0]!);
       expect(deps.exportFindings).not.toHaveBeenCalled();
     },
   );
@@ -210,11 +212,8 @@ describe("CLI", () => {
     const path = join(directory, "findings.json");
     const artifact = await readFile(path, "utf8");
     await writeFile(path, "my report");
-    const refused = createCliTest(main);
-    expect(await refused.runCli(args, deps)).toBe(2);
-    expect(refused.stderr.text()).toContain(
-      "already exists. Use --output FILE",
-    );
+    const refused = await expectCliExit(2, args, deps);
+    expect(refused.stderr).toContain("already exists. Use --output FILE");
     expect(await readFile(path, "utf8")).toBe("my report");
     expect(await runCapturedCli(main, [...args, "--output", path], deps)).toBe(
       0,
@@ -236,9 +235,7 @@ describe("CLI", () => {
       return new Uint8Array();
     };
 
-    expect(await runCapturedCli(main, ["export", "--output", "-"], deps)).toBe(
-      0,
-    );
+    await expectCliExit(0, ["export", "--output", "-"], deps);
     expect(exportedScanDir).toBe(scanDir);
   });
 
@@ -255,24 +252,22 @@ describe("CLI", () => {
     );
     const template = join(directory, "app template.csv");
     await writeFile(template, sample);
-    const { runCli, stdout, stderr } = createCliTest(main);
-    expect(
-      await runCli(
-        [
-          "export",
-          scan,
-          "--export-format",
-          "servicenow-avit",
-          "--avit-template",
-          template,
-          "--output",
-          "-",
-        ],
-        undefined,
-      ),
-    ).toBe(0);
-    expect(stdout.text()).toContain("src/extract.py:41");
-    expect(stderr.text()).toContain("Rows with no recorded steps: 1");
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      [
+        "export",
+        scan,
+        "--export-format",
+        "servicenow-avit",
+        "--avit-template",
+        template,
+        "--output",
+        "-",
+      ],
+      undefined,
+    );
+    expect(stdout).toContain("src/extract.py:41");
+    expect(stderr).toContain("Rows with no recorded steps: 1");
 
     const options = {
       source: { directory: scan },
@@ -281,7 +276,7 @@ describe("CLI", () => {
     } as const;
     const output = join(directory, "avit.csv");
     await exportArtifact({ ...options, output });
-    expect(await readFile(output, "utf8")).toBe(stdout.text());
+    expect(await readFile(output, "utf8")).toBe(stdout);
     await expect(
       exportArtifact({ ...options, output: template }),
     ).rejects.toThrow("cannot overwrite the reusable template");
@@ -301,15 +296,14 @@ describe("CLI", () => {
         exports += 1;
         return undefined;
       };
-      const { stdout, stderr, runCli } = createCliTest(main);
 
-      expect(await runCli(["export"], deps)).toBe(2);
-      expect(stderr.text()).toBe(
+      const { stdout, stderr } = await expectCliExit(2, ["export"], deps);
+      expect(stderr).toBe(
         lookupFails
           ? "codex-security: Synthetic history failure.\n"
           : "codex-security: No completed scans found for the current repository.\n",
       );
-      expect(stdout.text()).toBe("");
+      expect(stdout).toBe("");
       expect(exports).toBe(0);
     }
   });
@@ -515,14 +509,12 @@ describe("CLI", () => {
       return undefined;
     };
     try {
-      expect(
-        await runCapturedCli(
-          main,
-          ["export", "saved", "--artifact", "threat-model"],
-          deps,
-        ),
-      ).toBe(0);
-      expect(await runCapturedCli(main, ["export", "saved"], deps)).toBe(0);
+      await expectCliExit(
+        0,
+        ["export", "saved", "--artifact", "threat-model"],
+        deps,
+      );
+      await expectCliExit(0, ["export", "saved"], deps);
       expect(selected).toMatchObject([
         {
           artifact: "threat-model",
@@ -951,22 +943,20 @@ describe("CLI", () => {
       const deps = dependencies({ currentDirectory });
       const exports = mock<typeof deps.exportFindings>(resolving(undefined));
       deps.exportFindings = exports;
-      expect(
-        await runCapturedCli(
-          main,
-          [
-            "export",
-            "~/scan",
-            "--export-format",
-            "sarif",
-            "--output",
-            "~/findings.sarif",
-            "--source-root",
-            "~/source",
-          ],
-          deps,
-        ),
-      ).toBe(0);
+      await expectCliExit(
+        0,
+        [
+          "export",
+          "~/scan",
+          "--export-format",
+          "sarif",
+          "--output",
+          "~/findings.sarif",
+          "--source-root",
+          "~/source",
+        ],
+        deps,
+      );
       expect(exports.mock.calls.map(([value]) => value)).toEqual([
         expect.objectContaining({
           scanDir: await realpath(scan),
@@ -989,15 +979,16 @@ describe("CLI", () => {
     );
     const root = temp.path;
     const output = join(root, "reports", "results.sarif");
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(["export", "scan", "--output", output], dependencies()),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await expectCliExit(
+      2,
+      ["export", "scan", "--output", output],
+      dependencies(),
+    );
+    expect(stderr).toContain(
       `Export output directory does not exist: ${join(root, "reports")}`,
     );
-    expect(stderr.text()).toContain("Create the directory and retry");
-    expect(stderr.text()).not.toContain("ENOENT");
+    expect(stderr).toContain("Create the directory and retry");
+    expect(stderr).not.toContain("ENOENT");
   });
 
   (process.platform === "win32" ? test.skip : test).each(["\u001b", "\u009b"])(
@@ -1087,9 +1078,7 @@ describe("CLI", () => {
         received = arguments_.scanDir;
         return new TextEncoder().encode('{"version":"2.1.0"}\n');
       };
-      expect(
-        await runCapturedCli(main, ["export", input, "--output", output], deps),
-      ).toBe(0);
+      await expectCliExit(0, ["export", input, "--output", output], deps);
       expect(received).toBe(await realpath(scan));
     }
   });
@@ -1156,25 +1145,23 @@ describe("CLI", () => {
       linked,
       process.platform === "win32" ? "junction" : "dir",
     );
-    const stderr = captureCli(main, "stderr");
 
-    expect(
-      await stderr.run(
-        [
-          "export",
-          scan,
-          "--export-format",
-          "json",
-          "--output",
-          join(linked, "results.json"),
-        ],
-        dependencies(),
-      ),
-    ).toBe(2);
+    const { stderr } = await expectCliExit(
+      2,
+      [
+        "export",
+        scan,
+        "--export-format",
+        "json",
+        "--output",
+        join(linked, "results.json"),
+      ],
+      dependencies(),
+    );
     expect(await readFile(join(outside, "results.json"), "utf8")).toBe(
       "unchanged\n",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "The export output path cannot overwrite a scan artifact",
     );
   });
@@ -1193,38 +1180,39 @@ describe("CLI", () => {
       join(repository, "reports"),
       process.platform === "win32" ? "junction" : "dir",
     );
-    const stderr = captureCli(main, "stderr");
     const deps = dependencies();
     deps.currentDirectory = () => repository;
     deps.exportFindings = async () => {
       throw new Error("must not export before rejecting the output path");
     };
 
-    expect(
-      await stderr.run(
-        [
-          "export",
-          scan,
-          "--output",
-          join(repository, "reports", "results.sarif"),
-        ],
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toBe(
+    const { stderr } = await expectCliExit(
+      2,
+      [
+        "export",
+        scan,
+        "--output",
+        join(repository, "reports", "results.sarif"),
+      ],
+      deps,
+    );
+    expect(stderr).toBe(
       "codex-security: The export output path cannot traverse a repository symlink.\n",
     );
   });
 
   test("preserves strict export diagnostics without a stack trace", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const diagnostic = `manifest.scan: SARIF projection requires a sealed scan ${SYNTHETIC_CREDENTIALS}`;
     const deps = dependencies();
     deps.exportFindings = async () => {
       throw new CodexSecurityError(diagnostic);
     };
-    expect(await runCli(["export", "scan", "--output", "-"], deps)).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toBe(`codex-security: ${diagnostic}\n`);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["export", "scan", "--output", "-"],
+      deps,
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toBe(`codex-security: ${diagnostic}\n`);
   });
 });
