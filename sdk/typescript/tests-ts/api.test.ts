@@ -17410,34 +17410,40 @@ if ([basename(process.argv[1]), ...process.argv.slice(2)].join(" ") !== "login s
     expect(createCodex).not.toHaveBeenCalled();
   });
 
-  test("does not abort a settled scan signal during idle client cleanup", async () => {
-    const { repository, codexHome, scanDir } = await scanDirectories();
-    let scanSignal: AbortSignal | undefined;
+  test.each(["idle", "active"])(
+    "does not abort a settled scan signal during %s client cleanup",
+    async (state) => {
+      const { repository, codexHome, scanDir } = await scanDirectories();
+      let scanSignal: AbortSignal | undefined;
 
-    const client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      createCodex: codexFactory(
-        async (_input: string, options: { signal: AbortSignal }) => {
-          scanSignal = options.signal;
-          async function* failedEvents(): AsyncGenerator<ThreadEvent> {
-            yield { type: "thread.started", thread_id: "thread-1" };
-            yield {
-              type: "turn.failed",
-              error: { message: "upstream authentication failed" },
-            };
-          }
-          return { events: failedEvents() };
-        },
-      ),
-    });
+      const client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        createCodex: codexFactory(
+          async (_input: string, options: { signal: AbortSignal }) => {
+            scanSignal = options.signal;
+            async function* failedEvents(): AsyncGenerator<ThreadEvent> {
+              yield { type: "thread.started", thread_id: "thread-1" };
+              yield {
+                type: "turn.failed",
+                error: { message: "upstream authentication failed" },
+              };
+            }
+            return { events: failedEvents() };
+          },
+        ),
+      });
 
-    await expect(client.run(repository)).rejects.toThrow(
-      "upstream authentication failed",
-    );
-    expect(scanSignal?.aborted).toBe(false);
-    await client.close();
-    expect(scanSignal?.aborted).toBe(false);
-  });
+      await expect(client.run(repository)).rejects.toThrow(
+        "upstream authentication failed",
+      );
+      expect(scanSignal?.aborted).toBe(false);
+      const next = state === "active" ? client.run(repository) : undefined;
+      const closing = client.close();
+      if (next) await expect(next).rejects.toThrow("CodexSecurity is closed.");
+      await closing;
+      expect(scanSignal?.aborted).toBe(false);
+    },
+  );
 
   test.each(["standard", "deep"] as const)(
     "isolates concurrent managed %s sessions at the Codex child boundary",
