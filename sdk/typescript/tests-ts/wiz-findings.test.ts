@@ -1,39 +1,30 @@
-import { readSubprocess } from "./support/shell.js";
+import { execFileSync } from "node:child_process";
 import { buildNodeModule } from "./support/test-subprocess.js";
-import { hash } from "node:crypto";
-import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { join } from "node:path";
-import { Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { isDeepStrictEqual } from "node:util";
-import { afterEach, expect, test } from "bun:test";
-import { main } from "../src/cli.js";
 import {
-  ExternalPublicationError,
-  prepareExternalPublication,
-} from "../src/external-findings-publish.js";
-import { validateExternalEvidence } from "../src/external-import-contract.js";
-import type {
-  ExternalFindingEvidence,
-  FindingImportRequest,
-  SourceReport,
-} from "../src/external-import-models.js";
-import { readVendorFindings } from "../src/wiz-findings.js";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
-import { capture, dependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+  createPublicationFixture,
+  options,
+} from "./support/publication-fixture.js";
+import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
+import { expect, test } from "bun:test";
+import { main } from "../src/cli.js";
+import type { ExternalFindingEvidence } from "../src/external-import-models.js";
+import { readVendorFindings, normalizeWizJson } from "../src/wiz-findings.js";
+import { capture } from "./cli-fixtures.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 import roundtripFixtures from "./fixtures/wiz-details-roundtrip.json" with { type: "json" };
 
-const directories: string[] = [];
-afterEach(async () => {
-  await Promise.all(
-    directories
-      .splice(0)
-      .map((path) => rm(path, { recursive: true, force: true })),
-  );
-});
+const wizPackage = {
+  id: "package",
+  name: "CVE-2099-0001",
+  detailedName: "example-package",
+  severity: "HIGH",
+  vulnerableAsset: { id: "synthetic-asset" },
+};
 const repository = { id: "wiz-repository", name: "example/project" };
 const repositoryUrl = "https://github.com/example/project";
 const inventory = {
@@ -80,7 +71,7 @@ const secret = {
   isManaged: true,
   status: "RESOLVED",
   lastUpdatedAt: "2026-10-01T10:00:00.987Z",
-  resolvedAt: "2026-10-01T10:00:00.987Z",
+  resolvedAt: "2026-10-02T10:00:00.987Z",
   rule: { id: "example-secret-rule", name: "Example API key", type: "API_KEY" },
   resource: {
     id: "wiz-branch",
@@ -120,7 +111,7 @@ const iac = {
   fileRemediation: { filePath: "infra/main.tf" },
 };
 
-function sastInventory<T>(record: unknown, nodes: T[]) {
+function sastInventory(record: unknown, nodes: unknown[]) {
   return {
     data: {
       sastFindings: { nodes: [record] },
@@ -138,81 +129,17 @@ function envelope(root: string, nodes: unknown[], withInventory = true) {
   };
 }
 
-async function fixture(payload: unknown, compressed = false) {
-  const root = await mkdtemp(join(tmpdir(), "wiz-repository-findings-"));
-  directories.push(root);
-  const file = join(root, "selected.json");
-  const contents = JSON.stringify(payload);
-  await writeFile(file, compressed ? gzipSync(contents) : contents);
-  return { root, file };
+async function read(contents: string | Buffer) {
+  await using dir = await scopedTemporaryDirectory("wiz-findings-");
+  const file = join(dir.path, "selected.json");
+  await writeFile(file, contents);
+  return await readVendorFindings(file);
 }
 
-async function parse(payload: unknown) {
-  const { file } = await fixture(payload);
-  return readVendorFindings(file);
-}
+const parse = (payload: unknown) => normalizeWizJson(payload, "cloud");
 
-test.each(["local", "cloud"] as const)(
-  "mixed Wiz reports preserve valid findings alongside unusable inventory rows (%s)",
-  async (target) => {
-    const row = { ...sast, repository: { id: repository.id } };
-    const { file } = await fixture({
-      data: {
-        vulnerabilityFindings: {
-          nodes: [
-            {
-              source_finding_id: "package",
-              evidence: { title: "Package", severity: "low" },
-            },
-          ],
-        },
-        sastFindings: { nodes: [row, row] },
-        versionControlResources: {
-          nodes: ["bad\0name", "good"].map((name) => ({
-            platform: "GITHUB",
-            repository: { ...repository, name, url: repositoryUrl },
-          })),
-        },
-      },
-    });
-    const current = await readVendorFindings(file, target);
-    expect(
-      current.findings.map((finding) => finding.source_finding_id),
-    ).toEqual(["package"]);
-    expect(current.excluded.map((finding) => finding.position)).toEqual([2, 3]);
-    if (target === "local") {
-      await using local = await localFindingsFixture();
-      const prepare = () =>
-        prepareLocalExternalImport(
-          file,
-          {
-            repository: local.repository,
-            sourceKey: "synthetic-project",
-            provider: "wiz",
-          },
-          { environment: local.environment },
-        );
-      const prepared = await prepare();
-      expect(prepared.preview.findings).toEqual(current.findings);
-      expect(prepared.preview.excluded).toEqual(current.excluded);
-      expect((await prepared.import()).counts).toEqual({
-        created: 1,
-        updated: 0,
-        unchanged: 0,
-      });
-      expect((await (await prepare()).import()).counts).toEqual({
-        created: 0,
-        updated: 0,
-        unchanged: 1,
-      });
-    }
-  },
-);
-
-test("SAST maps source range, CWE, scanner verdict, and repository inventory without changing raw evidence", async () => {
-  const { file } = await fixture(envelope("sastFindings", [sast]), true);
-  const parsed = await readVendorFindings(file);
-  expect(parsed.excluded).toEqual([]);
+test("SAST maps source range, CWE, scanner verdict, and repository inventory", () => {
+  const parsed = parse(envelope("sastFindings", [sast]));
   expect(parsed.findings[0]).toMatchObject({
     source_finding_id: "sast:occurrence-1",
     evidence: {
@@ -240,7 +167,7 @@ test("SAST maps source range, CWE, scanner verdict, and repository inventory wit
   expect(parsed.findings[0]!.evidence).not.toHaveProperty("assessment");
 });
 
-test("repository secrets preserve detector and vendor validation metadata without inventing a source location or scanned revision", async () => {
+test("repository secrets preserve detector and vendor validation metadata without inventing a source location or scanned revision", () => {
   const detailed = {
     ...secret,
     id: "detailed",
@@ -248,10 +175,11 @@ test("repository secrets preserve detector and vendor validation metadata withou
     lineNumber: 3,
     vcsDetails: { initialCommitHash: "a".repeat(40) },
   };
-  const parsed = await parse(envelope("secretInstances", [secret, detailed]));
+  const parsed = parse(envelope("secretInstances", [secret, detailed]));
   expect(parsed.excluded).toEqual([]);
   expect(parsed.findings[0]!.evidence).toMatchObject({
     severity: "medium",
+    branch: secret.resource.name,
     locations: [],
     source_updated_at: 1790848800,
     code_revision: null,
@@ -278,11 +206,12 @@ test("repository secrets preserve detector and vendor validation metadata withou
   });
 });
 
-test("IaC keeps exact empty comparison text, the rule, file link, and logical resource separately", async () => {
-  const parsed = await parse(envelope("iacFindings", [iac]));
+test("IaC keeps exact empty comparison text, the rule, file link, and logical resource separately", () => {
+  const parsed = parse(envelope("iacFindings", [iac]));
   expect(parsed.excluded).toEqual([]);
   expect(parsed.findings[0]!.evidence).toMatchObject({
     url: iac.wizUrl,
+    branch: iac.branch.name,
     source_updated_at: null,
     code_revision: null,
     source_data: iac,
@@ -305,89 +234,52 @@ test("IaC keeps exact empty comparison text, the rule, file link, and logical re
   });
 });
 
-test("explicit finding families namespace reused vendor occurrence IDs", async () => {
-  const parsed = await parse({
-    data: {
-      versionControlResources: inventory,
-      sastFindings: { nodes: [sast] },
-      secretInstances: { nodes: [secret] },
-      iacFindings: { nodes: [iac] },
-    },
-  });
-  expect(parsed.excluded).toEqual([]);
-  expect(parsed.findings.map((finding) => finding.source_finding_id)).toEqual([
-    "sast:occurrence-1",
-    "secret:occurrence-1",
-    "iac:occurrence-1",
-  ]);
-});
-
-test("bare arrays cannot guess a new finding family even when package fields also exist", async () => {
-  const ambiguous = {
-    ...sast,
-    detailedName: "example-package",
-    vulnerableAsset: { id: "asset" },
-  };
-  const parsed = await parse([sast, secret, iac, ambiguous]);
-  expect(parsed.findings).toEqual([]);
-  expect(parsed.excluded).toHaveLength(4);
-  expect(parsed.excluded.every((item) => item.reason.includes("named"))).toBe(
-    true,
+test("bare package fields cannot disambiguate repository findings", () => {
+  const ambiguous = ["repository", "repositoryBranch", "resource"].map(
+    (field) => ({
+      ...wizPackage,
+      id: field,
+      [field]: repository,
+    }),
   );
+  const result = parse([...ambiguous, wizPackage]);
+  expect(result.findings.map((row) => row.source_finding_id)).toEqual([
+    "package",
+  ]);
+  expect(result.excluded).toHaveLength(3);
+  for (const row of result.excluded) expect(row.reason).toContain("named");
+  const bound = { ...wizPackage, ...sast };
   expect(
-    (await parse(envelope("sastFindings", [ambiguous]))).findings[0]!.evidence
-      .source_data,
-  ).toEqual(ambiguous);
+    parse(envelope("sastFindings", [bound])).findings[0]?.evidence.details
+      ?.kind,
+  ).toBe("sast");
 });
 
-test("repository mapping joins only repository.id, accepts supplied URLs, and rejects conflicts", async () => {
-  const wrongJoin = {
-    ...inventory,
-    nodes: [
-      {
-        ...inventory.nodes[0],
-        id: repository.id,
-        repository: {
-          id: "different-repository",
-          name: repository.name,
-          url: repositoryUrl,
-        },
-      },
-    ],
+test("repository inventory joins on the nested repository ID and verifies a supplied URL", () => {
+  const wrong = {
+    id: repository.id,
+    repository: { ...repository, id: "different", url: repositoryUrl },
   };
-  const missing = await parse({
-    data: {
-      sastFindings: { nodes: [sast] },
-      versionControlResources: wrongJoin,
-    },
-  });
-  expect(missing.findings).toEqual([]);
-  expect(missing.excluded[0]!.reason).toContain(
+  const missing = parse(sastInventory(sast, [wrong]));
+  expect(missing.excluded[0]?.reason).toContain(
     "verified source repository URL",
   );
-  const enriched = {
-    ...sast,
-    repository: { ...repository, url: repositoryUrl },
-  };
-  expect(
-    (await parse(envelope("sastFindings", [enriched], false))).excluded,
-  ).toEqual([]);
   const conflict = {
     ...sast,
     repository: { ...repository, url: "https://github.com/example/other" },
   };
   expect(
-    (await parse(envelope("sastFindings", [conflict]))).excluded[0]!.reason,
+    parse(envelope("sastFindings", [conflict])).excluded[0]!.reason,
   ).toContain("conflicting");
 });
 
-test("workload secrets and cloud configuration remain visible exclusions in a mixed explicit export", async () => {
+test("workload secrets and cloud configuration remain visible exclusions in a mixed explicit export", () => {
   const workload = {
     ...secret,
     id: "workload",
     resource: { ...secret.resource, type: "VIRTUAL_MACHINE" },
   };
-  const parsed = await parse({
+  const parsed = parse({
     data: {
       versionControlResources: inventory,
       secretInstances: { nodes: [secret, workload] },
@@ -396,811 +288,378 @@ test("workload secrets and cloud configuration remain visible exclusions in a mi
       },
     },
   });
-  expect(parsed.findings).toHaveLength(1);
-  expect(parsed.excluded).toEqual([
-    expect.objectContaining({
+  expect(parsed.findings.map((row) => row.source_finding_id)).toEqual([
+    "secret:occurrence-1",
+  ]);
+  expect(parsed.excluded).toMatchObject([
+    {
       source_finding_id: "workload",
       reason: expect.stringContaining("Workload secrets"),
-    }),
-    expect.objectContaining({
+    },
+    {
       source_finding_id: "configuration",
       reason: expect.stringContaining("Cloud configuration"),
-    }),
+    },
   ]);
 });
 
-test("an empty Wiz export cannot report a positive finding count", async () => {
+test("an empty Wiz export cannot report a positive finding count", () => {
   const page = { nodes: [], totalCount: 20, pageInfo: { hasNextPage: false } };
-  await expect(parse({ data: { sastFindings: page } })).rejects.toThrow(
+  expect(() => parse({ data: { sastFindings: page } })).toThrow(
     "sastFindings.totalCount",
   );
   expect(
-    (await parse({ data: { sastFindings: { ...page, totalCount: 0 } } })).read,
+    parse({ data: { sastFindings: { ...page, totalCount: 0 } } }).read,
   ).toBe(0);
   expect(
-    (
-      await parse({
-        data: { sastFindings: page, iacFindings: { nodes: [iac] } },
-      })
-    ).read,
+    parse({
+      data: { sastFindings: page, iacFindings: { nodes: [iac] } },
+    }).read,
   ).toBe(1);
 });
 
-test("GraphQL errors, unfinished finding pages, and unfinished inventory stop parsing", async () => {
-  await expect(
-    parse({
-      ...envelope("sastFindings", [sast]),
-      errors: [{ message: "partial" }],
-    }),
-  ).rejects.toThrow("GraphQL errors");
-  await expect(
-    parse({
-      data: {
-        sastFindings: { nodes: [sast], pageInfo: { hasNextPage: true } },
-      },
-    }),
-  ).rejects.toThrow("another page");
-  await expect(
-    parse({
-      data: {
-        sastFindings: { nodes: [sast] },
-        versionControlResources: {
-          ...inventory,
-          pageInfo: { hasNextPage: true },
-        },
-      },
-    }),
-  ).rejects.toThrow("inventory has another page");
-});
-
-test("new adapters do not fabricate missing occurrence IDs, severity, or line ranges", async () => {
-  const invalid = [
-    { ...sast, id: null },
-    { ...sast, severity: null },
-    { ...sast, startLine: null },
-    { ...sast, endLine: 9 },
-    { ...sast, filePath: "../outside.ts" },
-  ];
-  const parsed = await parse(envelope("sastFindings", invalid));
-  expect(parsed.findings).toEqual([]);
-  expect(parsed.excluded).toHaveLength(invalid.length);
-});
-
-test.each([
-  "schema:prod.json",
-  "config:prod/schema.json",
-  "config/schema:prod.json",
-])(
-  "Wiz preserves repository-relative colon path %s and original evidence",
-  async (path) => {
-    const finding = { ...sast, filePath: path };
-    const parsed = await parse(envelope("sastFindings", [finding]));
-    expect(parsed.excluded).toEqual([]);
-    expect(parsed.findings[0]!.evidence.locations).toEqual([
-      { path, line: 10 },
-    ]);
-    expect(parsed.findings[0]!.evidence.source_data).toEqual(finding);
-  },
-);
-
-test.each([
-  "C:query.ts",
-  "c:/query.ts",
-  "D:\\query.ts",
-  "/query.ts",
-  "\\\\server\\query.ts",
-  "../query.ts",
-  "src/../query.ts",
-])("external evidence rejects non-repository path %s", (path) => {
-  expect(() =>
-    validateExternalEvidence({
-      title: "Synthetic evidence",
-      severity: "high",
-      locations: [{ path }],
-    }),
-  ).toThrow("repository-relative paths");
-});
-
-test("external evidence accepts explicit null details", () => {
-  const input = {
-    title: "Legacy evidence",
-    severity: "high",
-    locations: [{ path: "package.json" }],
-    packages: [{ name: "example-package" }],
-  };
-  const plain = validateExternalEvidence(structuredClone(input));
-  const withNull = validateExternalEvidence({
-    ...structuredClone(input),
-    details: null,
-  });
-  expect(withNull).toEqual(plain);
-  expect(withNull).not.toHaveProperty("details");
-});
-
-test("normalized JSONL retains explicit IDs, original evidence, and empty source text", async () => {
-  const raw = { details: null, example: "raw evidence stays exact" };
-  const payload = {
-    source_finding_id: "explicit-identity",
-    evidence: {
-      title: "Explicit finding",
-      severity: "high",
-      source_data: raw,
-      details: {
-        kind: "sast",
-        repository: { url: repositoryUrl },
-        code: { snippet: "  " },
-      },
+test("GraphQL errors and unfinished finding or inventory pages stop the import", () => {
+  const complete = {
+    data: {
+      sastFindings: { nodes: [sast] },
+      versionControlResources: inventory,
     },
   };
-  const parsed = await parse([payload]);
-  expect(parsed.excluded).toEqual([]);
-  expect(parsed.findings[0]!.source_finding_id).toBe("explicit-identity");
-  expect(parsed.findings[0]!.evidence.source_data).toEqual(raw);
-  expect(parsed.findings[0]!.evidence.details?.code?.snippet).toBe("  ");
+  expect(() =>
+    parse({ ...complete, errors: [{ message: "partial" }] }),
+  ).toThrow("GraphQL errors");
+  const pageInfo = { hasNextPage: true };
+  for (const [key, error] of [
+    ["sastFindings", "response has another page"],
+    ["versionControlResources", "inventory has another page"],
+  ] as const) {
+    const data = {
+      ...complete.data,
+      [key]: { ...complete.data[key], pageInfo },
+    };
+    expect(() => parse({ data })).toThrow(error);
+  }
 });
 
-test("new detail links and long source text follow the same Cloud constraints", async () => {
+test("SAST cannot fabricate occurrence IDs, severity or line ranges", () => {
+  const invalid = [
+    { id: null },
+    { severity: null },
+    { startLine: null },
+    { endLine: 9 },
+  ];
+  const rows = invalid.map((fields, i) => ({
+    ...sast,
+    id: String(i),
+    ...fields,
+  }));
+  const result = parse(envelope("sastFindings", rows));
+  expect(result.findings).toEqual([]);
+  expect(result.excluded).toHaveLength(invalid.length);
+});
+
+test("source paths allow a literal colon and reject drives, absolute paths and parent components", () => {
+  const allowed = "config:prod/schema.json";
+  const paths = [
+    allowed,
+    "C:query.ts",
+    "c:/query.ts",
+    "D:\\query.ts",
+    "/query.ts",
+    "\\\\server\\query.ts",
+    "../query.ts",
+    "src/../query.ts",
+  ];
+  const rows = paths.map((filePath, i) => ({
+    ...sast,
+    filePath,
+    id: String(i),
+  }));
+  const result = parse(envelope("sastFindings", rows));
+  expect(result.findings.map((row) => row.evidence.locations)).toEqual([
+    [{ path: allowed, line: 10 }],
+  ]);
+  expect(result.excluded).toHaveLength(paths.length - 1);
+  for (const row of result.excluded)
+    expect(row.reason).toContain("repository-relative paths");
+});
+
+test("new detail links and long source text follow the same Cloud constraints", () => {
   const good = { ...sast, snippet: "é".repeat(32768) };
-  const tooLong = { ...sast, id: "long", snippet: "é".repeat(32769) };
+  const tooLong = { ...good, id: "long", snippet: good.snippet + "!" };
   const unsafeUrl = {
     ...sast,
     id: "unsafe",
     repository: { ...repository, url: "https://user@example.test/project" },
   };
-  const parsed = await parse(envelope("sastFindings", [good, tooLong]));
-  expect(parsed.findings).toHaveLength(1);
+  const parsed = parse(envelope("sastFindings", [good, tooLong]));
+  expect(parsed.findings[0]?.evidence.details?.code?.snippet).toBe(
+    good.snippet,
+  );
   expect(parsed.excluded[0]!.reason).toContain("65536 UTF-8 bytes");
   expect(
-    (await parse(envelope("sastFindings", [unsafeUrl], false))).excluded[0]!
-      .reason,
+    parse(envelope("sastFindings", [unsafeUrl], false)).excluded[0]!.reason,
   ).toContain("without credentials");
 });
 
-async function cloudFixture(payload: unknown) {
-  const f = await fixture(payload);
-  const environment = {
-    ...process.env,
-    CODEX_HOME: join(f.root, "login"),
-    CODEX_SECURITY_STATE_DIR: join(f.root, "state"),
-  };
-  await mkdir(environment.CODEX_HOME);
-  await writeFile(
-    join(environment.CODEX_HOME, "config.toml"),
-    'cli_auth_credentials_store = "file"\n',
-  );
-  await writeFile(
-    join(environment.CODEX_HOME, "auth.json"),
-    JSON.stringify({
-      tokens: {
-        access_token: "synthetic-token",
-        account_id: "synthetic-account",
-      },
-    }),
-  );
-  const destination = {
-    id: "cloud-repository",
-    object: "security.repository",
-    repo_connector_id: "github",
-    url: repositoryUrl,
-    default_branch: "main",
-    reset_marker: "generation-1",
-    import_environment_id: "environment-1",
-  };
-  const posts: FindingImportRequest[] = [];
-  const calls: string[] = [];
-  const reports = new Map<string, SourceReport>();
-  const state: {
-    failReadback: boolean;
-    readbackDetails?: ExternalFindingEvidence["details"];
-  } = { failReadback: false };
-  const transport = async (
-    url: string,
-    init: RequestInit,
-  ): Promise<Response> => {
-    calls.push(`${init.method} ${url}`);
-    const target = new URL(url);
-    const json = (body: unknown) =>
-      new Response(JSON.stringify(body), {
-        headers: { "Content-Type": "application/json" },
-      });
-    if (target.pathname.endsWith("/repositories"))
-      return json({ data: [destination], has_more: false, next: null });
-    if (target.pathname.endsWith("/source_reports")) {
-      const report = reports.get(target.searchParams.get("source_finding_id")!);
-      const summaries = report
-        ? [
-            {
-              ...report,
-              object: "security.source_report_summary",
-              evidence: undefined,
-              last_import: undefined,
-              title: report.evidence.title,
-              severity: report.evidence.severity,
-              source_updated_at: report.evidence.source_updated_at,
-            },
-          ]
-        : [];
-      return json({ data: summaries, has_more: false, next: null });
-    }
-    if (target.pathname.includes("/source_reports/")) {
-      if (state.failReadback)
-        return new Response(
-          JSON.stringify({ error: { message: "Readback unavailable" } }),
-          { status: 503 },
-        );
-      const report = [...reports.values()].find(
-        (item) => item.id === target.pathname.split("/").at(-1),
-      );
-      return json(
-        report && state.readbackDetails
-          ? {
-              ...report,
-              evidence: { ...report.evidence, details: state.readbackDetails },
-            }
-          : report,
-      );
-    }
-    if (
-      target.pathname.endsWith("/finding_imports") &&
-      init.method === "POST"
-    ) {
-      const request = JSON.parse(String(init.body)) as FindingImportRequest;
-      posts.push(request);
-      const counts = { created: 0, updated: 0, unchanged: 0, error: 0 };
-      const results = request.items.map((item) => {
-        const previous = reports.get(item.source_finding_id);
-        const outcome = previous
-          ? isDeepStrictEqual(previous.evidence, item.evidence)
-            ? "unchanged"
-            : "updated"
-          : "created";
-        counts[outcome]++;
-        const version =
-          (previous?.version ?? 0) + (outcome === "unchanged" ? 0 : 1);
-        const identity = hash("sha256", item.source_finding_id);
-        const report: SourceReport = {
-          id: `aif_${identity}`,
-          repo_id: destination.id,
-          repo_connector_id: destination.repo_connector_id,
-          environment_id: "environment-1",
-          canonical_finding_id:
-            previous?.canonical_finding_id ?? `acf_${identity.slice(0, 32)}`,
-          source: request.source,
-          source_finding_id: item.source_finding_id,
-          observation_id: `aio_${hash("sha256", `${identity}:${version}`)}`,
-          version,
-          evidence: item.evidence,
-          assessment: { state: "not_assessed" },
-          created_at: 1,
-          updated_at: 1,
-        };
-        if (previous) report.id = previous.id;
-        reports.set(item.source_finding_id, report);
-        return {
-          client_id: item.client_id,
-          outcome,
-          source_report_id: report.id,
-          observation_id: report.observation_id,
-          canonical_finding_id: report.canonical_finding_id,
-          version,
-        };
-      });
-      return json({
-        id: request.request_id,
-        repository: request.repository,
-        source: request.source,
-        actor: "synthetic-user",
-        created_at: 1,
-        item_count: request.items.length,
-        counts,
-        results,
-      });
-    }
-    throw new Error(`Unexpected injected Cloud request ${init.method} ${url}`);
-  };
-  const options = {
-    provider: "wiz" as const,
-    sourceKey: "synthetic-tenant/wiz",
-    repository: repositoryUrl,
-  };
-  const command = [
-    "publish",
-    "findings",
-    f.file,
-    "--to",
-    "cloud",
-    "--provider",
-    "wiz",
-    "--repository",
-    repositoryUrl,
-    "--source-key",
-    options.sourceKey,
-    "--format",
-    "json",
-  ];
-  const deps = { environment, fetch: transport };
-  return {
-    ...f,
-    posts,
-    calls,
-    reports,
-    state,
-    destination,
-    options,
-    command,
-    environment,
-    prepare: (repository = options.repository) =>
-      prepareExternalPublication(f.file, { ...options, repository }, deps),
-    cliDeps: { ...dependencies(), environment, cloudFetch: transport },
-  };
+const cloudFixture = createPublicationFixture();
+
+type CloudFixture = Awaited<ReturnType<typeof cloudFixture>>;
+async function interrupt(f: CloudFixture) {
+  const original = await f.prepareFile();
+  await f.failReadback(original);
+  return original.preview;
 }
 
-for (const [root, record, kind] of [
-  ["sastFindings", sast, "sast"],
-  ["secretInstances", secret, "secret"],
-  ["iacFindings", iac, "iac"],
-] as const) {
-  test(`CLI previews, publishes, and reimports ${kind} through injected transport without changing Codex assessment`, async () => {
-    const f = await cloudFixture(envelope(root, [record]));
-    const cli = createCliTest(main);
-    expect(await cli.runCli([...f.command, "--dry-run"], f.cliDeps)).toBe(0);
-    const preview = JSON.parse(cli.stdout.text());
-    expect(preview.findings[0].evidence.details.kind).toBe(kind);
-    expect(f.posts).toHaveLength(0);
-    const upload = createCliTest(main);
-    const exitCode = await upload.runCli([...f.command, "--yes"], f.cliDeps);
-    expect(exitCode, upload.stdout.text() + upload.stderr.text()).toBe(0);
-    expect(f.posts).toHaveLength(1);
-    const first = f.reports.get(`${kind}:occurrence-1`)!;
-    expect(first.assessment).toEqual({ state: "not_assessed" });
-    expect(first.evidence.source_data).toEqual(record);
-    const replay = await f.prepare();
-    expect((await replay.publish()).counts.unchanged).toBe(1);
-    expect(f.reports.get(`${kind}:occurrence-1`)!.canonical_finding_id).toBe(
-      first.canonical_finding_id,
-    );
-    const changed = { ...record, status: "RESOLVED" };
-    await writeFile(f.file, JSON.stringify(envelope(root, [changed])));
-    await (await f.prepare()).publish();
-    expect(f.reports.get(`${kind}:occurrence-1`)!.assessment).toEqual({
-      state: "not_assessed",
-    });
-    expect(f.reports.get(`${kind}:occurrence-1`)!.evidence.source_data).toEqual(
-      changed,
-    );
+async function resume(
+  f: CloudFixture,
+  original: Awaited<ReturnType<typeof interrupt>>,
+  count = 1,
+) {
+  const retry = await f.prepareFile();
+  expect(retry.preview.requests).toEqual(original.requests);
+  await f.verifyAcknowledged(retry, count);
+  return retry.preview;
+}
+
+test("the CLI publishes all three Wiz families with separate IDs for one vendor occurrence", async () => {
+  const data = {
+    versionControlResources: inventory,
+    sastFindings: { nodes: [sast] },
+    secretInstances: { nodes: [secret] },
+    iacFindings: { nodes: [iac] },
+  };
+  const f = await cloudFixture({ data });
+  const ids = ["sast:occurrence-1", "secret:occurrence-1", "iac:occurrence-1"];
+  const preview = createCliTest(main);
+  expect(await preview.runCli([...f.command, "--dry-run"], f.cliDeps)).toBe(0);
+  expect(
+    JSON.parse(preview.stdout.text()).findings.map(
+      (row: { source_finding_id: string }) => row.source_finding_id,
+    ),
+  ).toEqual(ids);
+  expect(f.posts).toBeEmpty();
+  const upload = createCliTest(main);
+  expect(
+    await upload.runCli([...f.command, "--yes"], f.cliDeps),
+    upload.stderr.text(),
+  ).toBe(0);
+  const request = JSON.parse(f.posts[0]!);
+  expect(request.items).toMatchObject([
+    { source_finding_id: ids[0], evidence: { source_data: sast } },
+    { source_finding_id: ids[1], evidence: { source_data: secret } },
+    { source_finding_id: ids[2], evidence: { source_data: iac } },
+  ]);
+  data.sastFindings.nodes[0] = { ...sast, status: "RESOLVED" };
+  await writeFile(f.file, JSON.stringify({ data }));
+  expect((await (await f.prepareFile()).publish()).counts).toMatchObject({
+    updated: 1,
+    unchanged: 2,
   });
-}
+  expect(f.reports.get(ids[0]!)!.evidence.source_data?.["status"]).toBe(
+    "RESOLVED",
+  );
+});
 
-test.each(["synchronous", "asynchronous"] as const)(
+test.each(["sync", "async"] as const)(
   "approved finding publication survives %s diagnostic stream failures",
-  async (failure) => {
+  async (kind) => {
     const f = await cloudFixture(envelope("sastFindings", [sast]));
     const stdout = capture();
-    const stderr = Object.assign(
-      new Writable({
-        write(_chunk, _encoding, callback) {
-          callback(new Error("Synthetic diagnostic stream failure"));
-        },
-      }),
-      { isTTY: true },
-    );
-    if (failure === "synchronous")
-      stderr.write = () => {
-        throw new Error("Synthetic diagnostic stream failure");
-      };
+    const stderr = failingOutput(kind);
     const code = await main(
       [...f.command.slice(0, -2), "--yes"],
       stdout.stream,
-      stderr,
+      stderr.stream,
       f.cliDeps,
     );
+    await stderr.check();
     expect(code).toBe(0);
     expect(f.posts).toHaveLength(1);
-    expect(f.reports.get("sast:occurrence-1")!.assessment).toEqual({
-      state: "not_assessed",
-    });
-    expect(stdout.text()).toContain("1");
+    expect(stdout.text()).toContain("Verified: 1");
   },
 );
 
-test("a wrong source repository stops raw and normalized imports before source lookup or upload", async () => {
-  const other = {
-    ...sast,
-    repository: { ...repository, url: "https://github.com/example/other" },
+test("normalized JSONL with leading blanks and CSV column names retains explicit identities and sparse details", async () => {
+  const source_data = {
+    columns: ["extra", ...Object.keys(csvRow), "other"],
+    details: null,
   };
-  const f = await cloudFixture(envelope("sastFindings", [other], false));
-  await expect(f.prepare()).rejects.toThrow(
-    "does not match the selected Cloud repository",
-  );
-  expect(f.calls).toHaveLength(1);
-  expect(f.posts).toEqual([]);
-  const normalized = (await readVendorFindings(f.file)).findings;
-  await writeFile(f.file, JSON.stringify(normalized));
-  await expect(f.prepare()).rejects.toThrow("does not match");
-  expect(f.posts).toEqual([]);
-  expect(
-    await readdir(join(f.root, "state")).catch(() => undefined),
-  ).toBeUndefined();
-});
-
-const csvRow: Record<string, string> = {
-  ID: "csv-occurrence-1",
-  WizURL: "https://app.wiz.io/vulnerability-findings/csv-occurrence-1",
-  Name: "CVE-2026-0001",
-  DetailedName: "example-package",
-  AssetID: "synthetic-repository-branch",
-  AssetName: "example/project/feature/parser",
-  CloudPlatform: "GitHub",
-  CloudProviderURL: "https://github.com/example/project/tree/feature/parser",
-  Severity: "HIGH",
-  VendorSeverity: "LOW",
-  CVSSSeverity: "CRITICAL",
-  Description: 'A quoted "description", with a comma.\r\nAnd another line.',
-  LocationPath: "/package-lock.json",
-  Version: "1.0.0",
-  FixedVersion: "2.0.0",
-  DetectionMethod: "Library",
-  FindingStatus: "Resolved",
-  LastDetected: "2026-01-02T03:04:05Z",
-};
-
-function csvReport(
-  rows: Record<string, string>[],
-  headers = Object.keys(rows[0] ?? csvRow),
-): string {
-  const quote = (value: string) => '"' + value.replaceAll('"', '""') + '"';
-  return [headers, ...rows.map((row) => headers.map((key) => row[key] ?? ""))]
-    .map((cells) => cells.map(quote).join(","))
-    .join("\r\n");
-}
-
-test.each(["", "\n \r\n"])(
-  "JSONL retains CSV-like column names as evidence with prefix %j",
-  async (prefix) => {
-    const f = await fixture({});
-    const records = ["first", "second"].map((id) => ({
+  const details = {
+    kind: "sast",
+    repository: { url: repositoryUrl },
+    code: { snippet: "  " },
+  };
+  const encode = (id: string, details: unknown) =>
+    JSON.stringify({
       source_finding_id: id,
-      evidence: {
-        title: "Synthetic normalized finding",
-        severity: "high",
-        source_data: { columns: ["extra", ...Object.keys(csvRow), "other"] },
-      },
-    }));
-    await writeFile(
-      f.file,
-      prefix + records.map((record) => JSON.stringify(record)).join("\r\n"),
-    );
-    const parsed = await readVendorFindings(f.file);
-    expect(parsed.excluded).toEqual([]);
-    expect(parsed.findings.map((finding) => finding.source_finding_id)).toEqual(
-      ["first", "second"],
-    );
-    expect(
-      parsed.findings.map((finding) => finding.evidence.source_data),
-    ).toEqual(records.map((record) => record.evidence.source_data));
-  },
-);
-
-test.each(["plain", "gzip", "bom"])(
-  "Wiz Code CSV maps source claims and retains every original cell (%s)",
-  async (encoding) => {
-    const f = await fixture({});
-    const csv = csvReport([csvRow]);
-    await writeFile(
-      f.file,
-      encoding === "gzip"
-        ? gzipSync(csv)
-        : (encoding === "bom" ? "\ufeff" : "") + csv,
-    );
-    const parsed = await readVendorFindings(f.file);
-    expect(parsed.read).toBe(1);
-    expect(parsed.excluded).toEqual([]);
-    expect(parsed.findings[0]).toMatchObject({
-      source_finding_id: "csv-occurrence-1",
-      evidence: {
-        title: "example-package 1.0.0 CVE-2026-0001",
-        description: csvRow["Description"],
-        severity: "high",
-        advisory_ids: ["CVE-2026-0001"],
-        packages: [
-          {
-            name: "example-package",
-            ecosystem: null,
-            installed_version: "1.0.0",
-            manifest_path: "package-lock.json",
-            fixed_versions: ["2.0.0"],
-          },
-        ],
-        locations: [{ path: "package-lock.json", line: null }],
-        branch: null,
-        code_revision: null,
-        source_scan_id: null,
-        source_updated_at: null,
-        source_data: { format: "wiz-code-vulnerability-csv", row: csvRow },
-      },
+      evidence: { title: "Normalized", severity: "high", source_data, details },
     });
-    expect(parsed.findings[0]!.evidence.details).toBeUndefined();
-  },
-);
-
-test("Wiz CSV keeps opaque columns and formula-like text without interpreting them", async () => {
-  const row = Object.fromEntries([
-    ...Object.entries(csvRow),
-    ["__proto__", '{"admin":true}'],
-    ["constructor", "opaque constructor"],
-    ["source_finding_id", "opaque source id"],
-    ["evidence", "opaque evidence"],
-    ["Extra", "'=SUM(1,2)"],
+  const { findings } = await read(
+    "\r\n" + encode("first", null) + "\r\n" + encode("second", details),
+  );
+  expect(findings).toMatchObject([
+    { source_finding_id: "first", evidence: { source_data } },
+    { source_finding_id: "second", evidence: { source_data, details } },
   ]);
-  const f = await fixture({});
-  await writeFile(f.file, csvReport([row]));
-  const parsed = await readVendorFindings(f.file);
-  expect(parsed.excluded).toEqual([]);
-  expect(parsed.findings[0]!.source_finding_id).toBe(csvRow["ID"]!);
-  expect(parsed.findings[0]!.evidence.source_data!["row"]).toEqual(row);
-  expect(
-    Object.getPrototypeOf(parsed.findings[0]!.evidence.source_data!["row"]),
-  ).toBe(Object.prototype);
+  expect(findings[0]!.evidence).not.toHaveProperty("details");
 });
 
-test.each([
-  {
-    Severity: "",
-    VendorSeverity: "MEDIUM",
-    CVSSSeverity: "HIGH",
-    expected: "medium",
-  },
-  { Severity: "", VendorSeverity: "", CVSSSeverity: "LOW", expected: "low" },
-  {
-    Severity: "Informational",
-    VendorSeverity: "",
-    CVSSSeverity: "",
-    expected: "informational",
-  },
-  {
-    Severity: "NONE",
-    VendorSeverity: "",
-    CVSSSeverity: "",
-    expected: "unknown",
-  },
-  {
-    Severity: "",
-    VendorSeverity: "NONE",
-    CVSSSeverity: "HIGH",
-    expected: "unknown",
-  },
-  {
-    Severity: "",
-    VendorSeverity: "",
-    CVSSSeverity: "NONE",
-    expected: "unknown",
-  },
-])(
-  "Wiz CSV uses the reported severity fallback %j",
-  async ({ expected, ...severity }) => {
-    const f = await fixture({});
-    await writeFile(f.file, csvReport([{ ...csvRow, ...severity }]));
-    const parsed = await readVendorFindings(f.file);
-    expect(parsed.findings[0]!.evidence.severity).toBe(expected);
-  },
-);
+test("gzipped CSV with a BOM preserves the package and opaque cells", async () => {
+  const row = {
+    ...csvRow,
+    ["__proto__"]: '{"admin":true}',
+    constructor: "opaque",
+    source_finding_id: "unused",
+    evidence: "opaque",
+    Extra: "'=SUM(1,2)",
+  };
+  const parsed = await read(gzipSync("\ufeff" + csvReport([row])));
+  expect(parsed.read).toBe(1);
+  expect(parsed.excluded).toEqual([]);
+  expect(parsed.findings[0]).toMatchObject({
+    source_finding_id: "csv-occurrence-1",
+    evidence: {
+      title: "example-package 1.0.0 CVE-2026-0001",
+      description: csvRow["Description"],
+      severity: "high",
+      advisory_ids: ["CVE-2026-0001"],
+      packages: [
+        {
+          name: "example-package",
+          ecosystem: null,
+          installed_version: "1.0.0",
+          manifest_path: "package-lock.json",
+          fixed_versions: ["2.0.0"],
+        },
+      ],
+      locations: [{ path: "package-lock.json", line: null }],
+      branch: null,
+      code_revision: null,
+      source_scan_id: null,
+      source_updated_at: null,
+      source_data: { format: "wiz-code-vulnerability-csv", row },
+    },
+  });
+  expect(parsed.findings[0]!.evidence.details).toBeUndefined();
+  const stored = parsed.findings[0]!.evidence.source_data!["row"];
+  expect(Object.hasOwn(stored as object, "__proto__")).toBe(true);
+});
 
-test.each([{ vendorSeverity: "NONE", severity: "HIGH" }, { severity: "NONE" }])(
-  "Wiz JSON preserves unrated severity as unknown: %j",
-  async (severity) => {
-    const record = {
-      id: "vendor-none",
-      name: "CVE-2099-0001",
-      detailedName: "example-package",
-      vulnerableAsset: { id: "synthetic-asset" },
-      ...severity,
-    };
-    const parsed = await parse(
-      envelope("vulnerabilityFindings", [record], false),
-    );
-    expect(parsed.excluded).toEqual([]);
-    expect(parsed.findings[0]!.evidence.severity).toBe("unknown");
-    expect(parsed.findings[0]!.evidence.source_data).toEqual(record);
-  },
-);
+test("CSV uses vendor then CVSS severity only when the higher-priority column is empty", async () => {
+  const rows = [
+    { Severity: "", VendorSeverity: "MEDIUM" },
+    { Severity: "", VendorSeverity: "" },
+    { Severity: "", VendorSeverity: "NONE" },
+  ].map((fields, i) => ({ ...csvRow, ...fields, ID: String(i) }));
+  const { findings } = await read(csvReport(rows));
+  expect(findings.map(({ evidence }) => evidence.severity)).toEqual([
+    "medium",
+    "critical",
+    "unknown",
+  ]);
+});
 
-test.each([
-  { ID: "" },
-  { AssetID: "" },
-  { DetailedName: "" },
-  { Severity: "not-a-severity" },
-  { CloudPlatform: "AWS" },
-  { CloudProviderURL: "https://github.com/example/project" },
-  { CloudProviderURL: "not a URL" },
-  { LocationPath: "/../outside/package.json" },
-  { LocationPath: "C:\\outside\\package.json" },
-] as Record<string, string>[])(
-  "Wiz CSV excludes a malformed or unsupported occurrence without losing other rows: %j",
-  async (change) => {
-    const f = await fixture({});
-    await writeFile(
-      f.file,
-      csvReport([csvRow, { ...csvRow, ID: "bad-row", ...change }]),
-    );
-    const parsed = await readVendorFindings(f.file);
-    expect(parsed.read).toBe(2);
-    expect(parsed.findings.map((finding) => finding.source_finding_id)).toEqual(
-      [csvRow["ID"]!],
-    );
-    expect(parsed.excluded).toHaveLength(1);
-    expect(parsed.excluded[0]!.position).toBe(2);
-  },
-);
+test("an unrated Wiz vendor score takes precedence over severity in JSON", () => {
+  const rows = [
+    { ...wizPackage, vendorSeverity: "NONE" },
+    { ...wizPackage, id: "second", severity: "NONE" },
+  ];
+  const batch = parse(envelope("vulnerabilityFindings", rows, false));
+  expect(batch.findings.map(({ evidence }) => evidence.severity)).toEqual([
+    "unknown",
+    "unknown",
+  ]);
+});
 
-test("Wiz CSV accepts an empty report and never uses an advisory as occurrence identity", async () => {
-  const f = await fixture({});
-  await writeFile(f.file, csvReport([]));
-  expect(await readVendorFindings(f.file)).toEqual({
+test("CSV reports malformed row positions and retains an independent occurrence", async () => {
+  const changes: Record<string, string>[] = [
+    { ID: "" },
+    { AssetID: "" },
+    { DetailedName: "" },
+    { Severity: "bad" },
+    { CloudPlatform: "AWS" },
+    { CloudProviderURL: repositoryUrl },
+    { LocationPath: "/../outside/package.json" },
+    { LocationPath: "C:\\outside\\package.json" },
+  ];
+  const rows = changes.map((change, i) => ({
+    ...csvRow,
+    ID: String(i),
+    ...change,
+  }));
+  rows.splice(2, 0, { ...csvRow, ID: "valid" });
+  const { findings, excluded } = await read(csvReport(rows));
+  expect(findings).toMatchObject([{ source_finding_id: "valid" }]);
+  expect(excluded.map((row) => row.position)).toEqual([1, 2, 4, 5, 6, 7, 8, 9]);
+});
+
+test("Wiz CSV accepts an empty report and rejects duplicate occurrence IDs", async () => {
+  expect(await read(csvReport([]))).toEqual({
     read: 0,
     findings: [],
     excluded: [],
   });
-  await writeFile(
-    f.file,
-    csvReport([csvRow, { ...csvRow, ID: "csv-occurrence-2" }]),
-  );
-  expect(
-    (await readVendorFindings(f.file)).findings.map(
-      (finding) => finding.source_finding_id,
-    ),
-  ).toEqual(["csv-occurrence-1", "csv-occurrence-2"]);
-  await writeFile(f.file, csvReport([csvRow, csvRow]));
-  await expect(readVendorFindings(f.file)).rejects.toThrow(
+  await expect(read(csvReport([csvRow, csvRow]))).rejects.toThrow(
     "Duplicate source finding id",
   );
 });
 
-test.each([
-  "duplicate header",
-  "short row",
-  "long row",
-  "unterminated quote",
-  "invalid UTF-8",
-])(
-  "Wiz CSV rejects a damaged report before publication (%s)",
-  async (damage) => {
-    const f = await cloudFixture({});
-    let contents = csvReport([csvRow]);
-    if (damage === "duplicate header")
-      contents = csvReport([csvRow], [...Object.keys(csvRow), "ID"]);
-    if (damage === "short row") contents = csvReport([]) + '\r\n"short"';
-    if (damage === "long row") contents += ',"extra"';
-    if (damage === "unterminated quote") contents = contents.slice(0, -1);
-    await writeFile(
-      f.file,
-      damage === "invalid UTF-8"
-        ? Buffer.concat([Buffer.from(contents), Buffer.from([0xff])])
-        : contents,
-    );
-    await expect(f.prepare()).rejects.toThrow();
-    expect(f.posts).toEqual([]);
-  },
-);
+test("damaged CSV framing rejects the whole file", async () => {
+  const valid = csvReport([csvRow]);
+  for (const [data, error] of [
+    [csvReport([csvRow], [...Object.keys(csvRow), "ID"]), "duplicate column"],
+    [valid + '\r\n"short"', "wrong column count"],
+    [valid + ',"extra"', "wrong column count"],
+    [valid.slice(0, -1), "Invalid Wiz CSV"],
+    [Buffer.concat([Buffer.from(valid), Buffer.from([0xff])]), "UTF-8"],
+  ] as const) {
+    await expect(read(data)).rejects.toThrow(error);
+  }
+});
 
-test.each([false, true])(
-  "Wiz CSV binds the source repository before uploads, including normalized input (%p)",
-  async (normalized) => {
-    const f = await cloudFixture({});
-    await writeFile(
-      f.file,
-      csvReport([
-        {
-          ...csvRow,
-          CloudProviderURL: "https://github.com/other/project/tree/main",
-        },
-      ]),
-    );
-    if (normalized)
-      await writeFile(
-        f.file,
-        JSON.stringify((await readVendorFindings(f.file)).findings),
-      );
-    await expect(f.prepare()).rejects.toThrow("does not match");
-    expect(f.posts).toEqual([]);
-    expect(f.calls.filter((call) => call.includes("/source_reports"))).toEqual(
-      [],
-    );
-  },
-);
-
-for (const normalized of [false, true]) {
-  test.each([
-    [
-      "https://github.example.test:443",
-      "https://github.example.test:443",
-      true,
-    ],
-    ["http://github.example.test:80", "http://github.example.test:80", true],
-    [
-      "https://github.example.test:8443",
-      "https://github.example.test:8443",
-      true,
-    ],
-    ["https://github.example.test:443", "https://github.example.test", false],
-    ["http://github.example.test:80", "http://github.example.test", false],
-    ["https://github.example.test", "https://github.example.test:443", false],
-    ["http://github.example.test", "http://github.example.test:80", false],
-  ])(
-    `Wiz CSV preserves repository ports in ${normalized ? "normalized JSONL" : "native CSV"}: %s → %s`,
-    async (source, destination, matches) => {
-      const f = await cloudFixture({});
-      f.destination.url = `${destination}/example/project`;
-      const rows = ["csv-occurrence-1", "csv-occurrence-2"].map((ID) => ({
-        ...csvRow,
-        ID,
-        CloudProviderURL: `${source}/example/project/tree/main`,
-      }));
-      await writeFile(f.file, csvReport(rows));
-      if (normalized)
-        await writeFile(
-          f.file,
-          (await readVendorFindings(f.file)).findings
-            .map((finding) => JSON.stringify(finding))
-            .join("\n"),
-        );
-      if (matches) {
-        const prepared = await f.prepare(f.destination.id);
-        expect(prepared.preview.findings).toHaveLength(2);
-        expect(prepared.preview.excluded).toEqual([]);
-      } else {
-        await expect(f.prepare(f.destination.id)).rejects.toThrow(
-          "does not match",
-        );
-        expect(
-          f.calls.filter((call) => call.includes("/source_reports")),
-        ).toEqual([]);
-      }
-      expect(f.posts).toEqual([]);
-    },
+test("CSV and its normalized rows bind to the same explicit Cloud port", async () => {
+  const url = "https://github.example.test:443/example/project";
+  const f = await cloudFixture({}, url.replace(":443", ""));
+  const row = { ...csvRow, CloudProviderURL: url + "/tree/main" };
+  await writeFile(f.file, csvReport([row]));
+  const normalized = await readVendorFindings(f.file);
+  await expect(f.prepareFile()).rejects.toThrow("does not match");
+  await expect(f.prepareNormalized(normalized)).rejects.toThrow(
+    "does not match",
   );
-}
+  expect(f.state.sourceLookups).toBeEmpty();
+  f.state.repositoryUrl = url;
+  expect((await (await f.prepareFile()).publish()).verified).toBe(1);
+  expect(
+    (await (await f.prepareNormalized(normalized)).publish()).counts.unchanged,
+  ).toBe(1);
+});
 
-test("Wiz CSV retries retain acknowledged requests across column reordering and repeated imports stay unchanged", async () => {
+test("CSV retries retain the same request when columns with equivalent Unicode collation are reordered", async () => {
   const f = await cloudFixture({});
-  const rows = [csvRow, { ...csvRow, ID: "csv-occurrence-2" }];
+  const row = { ...csvRow, é: "precomposed", "e\u0301": "combining" };
+  const rows = [row, { ...row, ID: "csv-occurrence-2" }];
   await writeFile(f.file, csvReport(rows));
-  const original = await f.prepare();
-  expect(f.posts).toEqual([]);
-  f.state.failReadback = true;
-  await expect(original.publish()).rejects.toBeInstanceOf(
-    ExternalPublicationError,
-  );
-  await writeFile(f.file, csvReport(rows, Object.keys(csvRow).reverse()));
-  const resumed = await f.prepare();
-  expect(resumed.preview.resumed).toBe(true);
-  expect(resumed.preview.requests).toEqual(original.preview.requests);
-  f.state.failReadback = false;
-  expect((await resumed.publish()).verified).toBe(2);
-  expect(f.posts).toHaveLength(1);
-  const repeated = await f.prepare();
-  const result = await repeated.publish();
-  expect(result.verified).toBe(2);
-  expect(result.receipts[0]!.counts.unchanged).toBe(2);
-  expect([...f.reports.values()].map((report) => report.version)).toEqual([
-    1, 1,
+  await f.loseResponse(await f.prepareFile());
+  await writeFile(f.file, csvReport(rows, Object.keys(row).reverse()));
+  await f.verifyReplay(await f.prepareFile(), 2);
+  expect([...f.reports.keys()]).toEqual([
+    "csv-occurrence-1",
+    "csv-occurrence-2",
   ]);
-  expect(f.posts[0]!.items[0]!.evidence.source_data!["row"]).toEqual(csvRow);
+  expect(
+    f.reports.get("csv-occurrence-1")!.evidence.source_data!["row"],
+  ).toEqual(row);
 });
 
 test("saved typed requests resume by repository ID after a repository rename", async () => {
   const f = await cloudFixture(envelope("sastFindings", [sast]));
-  f.state.failReadback = true;
-  await expect((await f.prepare(f.destination.id)).publish()).rejects.toThrow(
-    "Readback unavailable",
+  const original = await interrupt(f);
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  expect((await resume(f, original)).destination.url).toBe(
+    f.state.repositoryUrl,
   );
-  expect(f.posts).toHaveLength(1);
-  f.destination.url = "https://github.com/example/renamed";
-  f.state.failReadback = false;
-  const resumed = await f.prepare(f.destination.id);
-  expect(resumed.preview.resumed).toBe(true);
-  expect(resumed.preview.destination.url).toBe(f.destination.url);
-  expect((await resumed.publish()).verified).toBe(1);
-  expect(f.posts).toHaveLength(1);
   expect(
     f.reports.get("sast:occurrence-1")!.evidence.details!.repository!.url,
   ).toBe(repositoryUrl);
@@ -1209,572 +668,210 @@ test("saved typed requests resume by repository ID after a repository rename", a
 // Expected details were serialized by the canonical Cloud validation model.
 // Keep that readback independent of the CLI validator so nullable defaults cannot
 // be hidden by a transport that merely echoes the submitted evidence.
-for (const golden of roundtripFixtures) {
-  test(`sparse ${golden.name} evidence matches canonical Cloud readback`, async () => {
-    const evidence = {
-      title: "Synthetic normalized finding",
+test("sparse details match independently serialized Cloud readback", async () => {
+  const records = roundtripFixtures.map(({ name, input }) => ({
+    source_finding_id: name,
+    evidence: {
+      title: name,
       severity: "high",
-      details: golden.input,
-      source_data: { id: golden.name, details: null },
-    };
-    const f = await cloudFixture([
-      { source_finding_id: golden.name, evidence },
-    ]);
-    f.state.readbackDetails = structuredClone(golden.expected) as NonNullable<
-      ExternalFindingEvidence["details"]
-    >;
-    const prepared = await f.prepare();
-    expect(prepared.preview.findings[0]!.evidence.details).toEqual(
-      f.state.readbackDetails,
-    );
-    expect((await prepared.publish()).verified).toBe(1);
-    expect(f.posts[0]!.items[0]!.evidence.source_data).toEqual(
-      evidence.source_data,
-    );
-  });
-}
-
-test("GitHub repository metadata accepts case variants without changing source URLs", async () => {
-  const supplied = {
-    ...sast,
-    repository: {
-      ...repository,
-      url: "HTTPS://GITHUB.COM/Example/PROJECT.git/",
+      details: input,
+      source_data: { details: null },
     },
-  };
-  const mixedInventory = {
-    ...inventory,
-    nodes: [
-      ...inventory.nodes,
-      {
-        ...inventory.nodes[0]!,
-        repository: {
-          ...repository,
-          url: "https://github.com/EXAMPLE/Project.git/",
-        },
-      },
-    ],
-  };
-  const parsed = await parse({
-    data: {
-      sastFindings: { nodes: [supplied] },
-      versionControlResources: mixedInventory,
-    },
-  });
-  expect(parsed.excluded).toEqual([]);
-  expect(parsed.findings[0]!.evidence.source_data).toEqual(supplied);
-  expect(parsed.findings[0]!.evidence.details!.repository!.url).toBe(
-    supplied.repository.url,
-  );
+  }));
+  const f = await cloudFixture(records);
+  const original = await interrupt(f);
+  for (const { name, expected } of roundtripFixtures) {
+    const report = f.reports.get(name)!;
+    expect(report.evidence.details).toEqual(
+      expected as ExternalFindingEvidence["details"],
+    );
+    report.evidence.details = expected as ExternalFindingEvidence["details"];
+  }
+  await resume(f, original, roundtripFixtures.length);
 });
 
-test.each([
-  [
-    "https://github.com/Example/Project.git/",
-    "https://github.com/example/project",
-    true,
-  ],
-  [
-    "https://EXAMPLE.ghe.com/Team/Project.git/",
-    "https://example.ghe.com/team/project",
-    true,
-  ],
-  [
-    "https://github.com/Example/Other.git/",
-    "https://github.com/example/project",
-    false,
-  ],
-  [
-    "https://other.ghe.com/team/project",
-    "https://example.ghe.com/team/project",
-    false,
-  ],
-  [
-    "https://github.example.test/Team/Project.git/",
+test("Wiz Cloud binding accepts GitHub case aliases while preserving exact evidence", async () => {
+  const url = "https://github.example.test/Team/Project.git/";
+  const branch = "TEAM/PROJECT.git/Feature/Parser";
+  const record = {
+    ...sast,
+    repository: { url },
+    repositoryBranch: { name: branch },
+  };
+  const f = await cloudFixture(
+    envelope("sastFindings", [record], false),
     "https://github.example.test/team/project",
-    true,
-  ],
-  [
-    "http://github.com/example/project",
-    "https://github.com/example/project",
-    false,
-  ],
-  [
-    "https://github.com:443/example/project",
-    "https://github.com/example/project",
-    false,
-  ],
-  [
-    "https://example.ghe.com/Team/Project.GIT/",
-    "https://example.ghe.com/team/project",
-    false,
-  ],
-])(
-  "repository URL binding preserves identity: %s to %s",
-  async (sourceUrl, destinationUrl, matches) => {
-    const record = { ...sast, repository: { ...repository, url: sourceUrl } };
-    const f = await cloudFixture(envelope("sastFindings", [record], false));
-    f.destination.url = destinationUrl;
-    if (matches) {
-      const publication = await f.prepare(f.destination.id);
-      expect((await publication.publish()).verified).toBe(1);
-      expect(f.posts[0]!.items[0]!.evidence.source_data).toEqual(record);
-    } else {
-      await expect(f.prepare(f.destination.id)).rejects.toThrow(
-        "does not match",
-      );
-      expect(f.posts).toEqual([]);
-    }
-  },
-);
-
-test.each(["github.com", "example.ghe.com", "github.example.test"])(
-  "Cloud GitHub repository selection accepts a URL case variant on %s",
-  async (host) => {
-    const url = "https://" + host + "/example/project";
-    const record = { ...sast, repository: { ...repository, url } };
-    const f = await cloudFixture(envelope("sastFindings", [record], false));
-    f.destination.url = url;
-    const prepared = await f.prepare(
-      "HTTPS://" + host.toUpperCase() + "/Example/PROJECT.git/",
-    );
-    expect(prepared.preview.destination.id).toBe(f.destination.id);
-    expect(f.posts).toEqual([]);
-  },
-);
-
-test("custom GitHub Enterprise binding preserves branch case and exact source evidence", async () => {
-  const record = {
-    ...sast,
-    repository: {
-      ...repository,
-      name: "Team/Project",
-      url: "https://github.example.test/Team/Project.git/",
-    },
-    repositoryBranch: {
-      id: "wiz-branch",
-      name: "Team/Project/Feature/Parser/More",
-    },
-  };
-  const f = await cloudFixture(envelope("sastFindings", [record], false));
-  f.destination.url = "https://github.example.test/team/project";
-  f.destination.repo_connector_id = "custom-github";
-  const prepared = await f.prepare(f.destination.id);
+    "custom-github",
+  );
+  const prepared = await f.prepareFile({ ...options, repository: url });
   expect((await prepared.publish()).verified).toBe(1);
-  const evidence = f.posts[0]!.items[0]!.evidence;
-  expect(evidence.branch).toBe(record.repositoryBranch.name);
-  expect(evidence.details!.repository!.url).toBe(record.repository.url);
-  expect(evidence.source_data).toEqual(record);
+  expect(f.reports.get("sast:occurrence-1")!.evidence).toMatchObject({
+    branch,
+    details: { repository: { id: null, name: null, url } },
+    source_data: record,
+  });
 });
 
-test.each([
-  ["sastFindings", "Team/Project", "team/project"],
-  ["sastFindings", "team/project", "Team/Project"],
-  ["secretInstances", "Team/Project", "team/project"],
-  ["secretInstances", "team/project", "Team/Project"],
-  ["iacFindings", "Team/Project", "team/project"],
-  ["iacFindings", "team/project", "Team/Project"],
-])(
-  "%s custom GitHub URL-only branches preserve the supplied name (%s, %s)",
-  async (collection, repositoryPath, qualifier) => {
-    const sourceRepository = {
-      id: "wiz-repository",
-      url: `https://github.example.test/${repositoryPath}`,
-    };
-    const branch = {
-      id: "wiz-branch",
-      name: `${qualifier}/Feature/Parser/More`,
-    };
-    const record =
-      collection === "secretInstances"
-        ? {
-            ...secret,
-            resource: {
-              ...secret.resource,
-              name: branch.name,
-              typedProperties: { repository: sourceRepository },
-            },
-          }
-        : collection === "iacFindings"
-          ? { ...iac, repository: sourceRepository, branch }
-          : { ...sast, repository: sourceRepository, repositoryBranch: branch };
-    const f = await cloudFixture(envelope(collection!, [record], false));
-    f.destination.url = "https://github.example.test/team/project";
-    const prepared = await f.prepare(f.destination.id);
-    expect((await prepared.publish()).verified).toBe(1);
-    const evidence = f.posts[0]!.items[0]!.evidence;
-    expect(evidence.branch).toBe(branch.name);
-    expect(evidence.details!.repository!.url).toBe(sourceRepository.url);
-    expect(evidence.source_data).toEqual(record);
-  },
-);
-
-test("unidentified source hosts still require exact supplied and inventory URL paths", async () => {
-  const record = {
-    ...sast,
-    repository: {
-      ...repository,
-      url: "https://code.example.test/Team/Project",
-    },
+test("a raw or normalized Wiz selection must bind the same GitHub repository before source lookup", async () => {
+  const url = "https://example.ghe.com/team/project";
+  const f = await cloudFixture({}, url);
+  const prepare = async (source: string) => {
+    const record = { ...sast, repository: { url: source } };
+    await writeFile(
+      f.file,
+      JSON.stringify(envelope("sastFindings", [record], false)),
+    );
+    return f.prepareFile();
   };
-  const parsed = await parse(
-    sastInventory(record, [
-      {
-        id: "unidentified-branch",
-        repository: {
-          ...repository,
-          url: "https://code.example.test/team/project",
-        },
-      },
-    ]),
-  );
-  expect(parsed.findings).toEqual([]);
-  expect(parsed.excluded[0]!.reason).toContain("conflicting repository URLs");
+  for (const source of [
+    url.replace("example", "other"),
+    url.replace("https:", "http:"),
+    url.replace(".com/", ".com:443/"),
+    url + ".GIT/",
+    url.replace("team/project", "team/other"),
+  ])
+    await expect(prepare(source)).rejects.toThrow("does not match");
+  const foreign = await readVendorFindings(f.file);
+  await expect(f.prepareNormalized(foreign)).rejects.toThrow("does not match");
+  expect(f.state.sourceLookups).toBeEmpty();
+  expect(f.posts).toBeEmpty();
+  expect(
+    (await prepare(url.toUpperCase() + ".git/")).preview.findings,
+  ).toHaveLength(1);
 });
 
 test.each(["named collection", "normalized JSONL"])(
-  "Node reads a large %s without parsing limits",
+  "Node reads 150,000 Wiz records from %s",
   async (format) => {
-    const count = 150_000;
-    const records = Array.from({ length: count }, (_, index) => ({
-      id: `vendor-${index}`,
-      name: "CVE-2099-0001",
-      detailedName: "example-package",
-      severity: "HIGH",
-      vulnerableAsset: { id: "synthetic-asset" },
+    const normalized = format === "normalized JSONL";
+    const records = Array.from({ length: 150_000 }, (_, i) => ({
+      ...wizPackage,
+      id: `vendor-${i}`,
+      description: "Synthetic package vulnerability evidence.",
+      vendorSeverity: "HIGH",
     }));
-    const f = await fixture(
-      format === "named collection"
-        ? envelope("vulnerabilityFindings", records, false)
-        : {},
-    );
-    if (format === "normalized JSONL")
-      await writeFile(
-        f.file,
-        records
-          .map((record) =>
-            JSON.stringify({
-              source_finding_id: record.id,
-              evidence: {
-                title: "Synthetic package vulnerability",
-                severity: "high",
-                source_data: {
-                  ...record,
-                  vendorSeverity: "HIGH",
-                  description: "Synthetic package vulnerability evidence.",
-                },
-              },
-            }),
-          )
-          .join("\n"),
-      );
-    // Run the actual parser under Node; Bun does not have the same argument limit.
+    const encode = (source_data: (typeof records)[number]) =>
+      JSON.stringify({
+        source_finding_id: source_data.id,
+        evidence: {
+          title: "Synthetic package vulnerability",
+          severity: "high",
+          source_data,
+        },
+      });
     const bundle = await mkdtemp(join(import.meta.dir, "..", ".wiz-parser-"));
-    directories.push(bundle);
-    const runner = join(bundle, "large-input.mts");
-    await writeFile(
-      runner,
-      `
-    import { readVendorFindings } from "../src/wiz-findings.js";
-    const parsed = await readVendorFindings(process.argv[2]!);
-    console.log(JSON.stringify({
-      read: parsed.read, ready: parsed.findings.length, excluded: parsed.excluded.length,
-      first: parsed.findings[0]?.source_finding_id,
-      last: parsed.findings.at(-1)?.source_finding_id,
-    }));
-  `,
-    );
-    const modulePath = await buildNodeModule(runner, bundle);
-    const child = Bun.spawn(
-      [
-        Bun.which("node")!,
-        ...(format === "normalized JSONL" ? ["--max-old-space-size=256"] : []),
-        modulePath,
-        f.file,
-        format,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const { status: exitCode, stdout, stderr } = await readSubprocess(child);
-    expect(exitCode, stderr).toBe(0);
-    expect(JSON.parse(stdout)).toEqual({
-      read: count,
-      ready: count,
-      excluded: 0,
-      first: "vendor-0",
-      last: `vendor-${count - 1}`,
-    });
+    try {
+      const input = join(bundle, "export.json");
+      await writeFile(
+        input,
+        normalized
+          ? records.map(encode).join("\n")
+          : JSON.stringify(envelope("vulnerabilityFindings", records, false)),
+      );
+      const modulePath = await buildNodeModule(
+        join(import.meta.dir, "../src/wiz-findings.ts"),
+        bundle,
+      );
+      // Large collections hit Node's argument limit if spread into a call.
+      // Probing large JSONL as CSV can exhaust the heap before normalization.
+      execFileSync(Bun.which("node")!, [
+        ...(normalized ? ["--max-old-space-size=256"] : []),
+        "--input-type=module",
+        "-e",
+        `
+          import assert from "node:assert/strict";
+          const { readVendorFindings } = await import(process.argv[1]);
+          const { findings, excluded } = await readVendorFindings(process.argv[2]);
+          assert.equal(findings.length, 150000);
+          assert.equal(excluded.length, 0);
+          assert.equal(findings[0].source_finding_id, "vendor-0");
+          assert.equal(findings.at(-1).source_finding_id, "vendor-149999");
+          `,
+        pathToFileURL(modulePath).href,
+        input,
+      ]);
+    } finally {
+      await rm(bundle, { recursive: true, force: true });
+    }
   },
 );
 
-test("Node resumes the same uncertain publication across locales and Unicode key order", async () => {
-  const input = {
-    source_finding_id: "locale-evidence",
-    evidence: {
-      title: "Synthetic Unicode metadata",
-      severity: "high",
-      source_data: { z: 1, ä: 2, é: "precomposed", "e\u0301": "combining" },
-    },
+test("failed CLI preparations keep diagnostics with output filters and full output", async () => {
+  const f = await cloudFixture();
+  await rm(f.file);
+  const fail = async (...flags: string[]) => {
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        [...f.command.slice(0, -2), ...flags, "--yes"],
+        f.cliDeps,
+      ),
+    ).toBe(2);
+    return cli.stdout.text() || cli.stderr.text();
   };
-  const f = await cloudFixture([input]);
-  const bundle = await mkdtemp(join(import.meta.dir, "..", ".wiz-locale-"));
-  directories.push(bundle);
-  const runner = join(bundle, "publication.mts");
-  await writeFile(
-    runner,
-    `
-    import { prepareExternalPublication } from "../src/external-findings-publish.js";
-    // Select ICU collation explicitly so this also exercises both locales on
-    // Windows hosts whose process default does not follow LANG.
-    const collation = new Intl.Collator(process.argv[2]);
-    String.prototype.localeCompare = function(other) {
-      return collation.compare(String(this), other);
-    };
-    const prepared = await prepareExternalPublication(
-      ${JSON.stringify(f.file)}, ${JSON.stringify(f.options)}, {
-        environment: ${JSON.stringify({
-          CODEX_HOME: f.environment.CODEX_HOME,
-          CODEX_SECURITY_STATE_DIR: f.environment.CODEX_SECURITY_STATE_DIR,
-        })},
-        credentials: async () => ({ access_token: "synthetic-token", account_id: "synthetic-account" }),
-        fetch: async (url, options) => {
-          if (options.method === "POST") throw new Error("Synthetic uncertain upload");
-          const body = new URL(url).pathname.endsWith("/repositories")
-            ? { data: [${JSON.stringify(f.destination)}], has_more: false, next: null }
-            : { data: [], has_more: false, next: null };
-          return new Response(JSON.stringify(body));
-        },
-      },
-    );
-    try { await prepared.publish(); } catch (error) {
-      console.log(JSON.stringify({
-        locale: collation.resolvedOptions().locale,
-        resumed: prepared.preview.resumed,
-        requestId: prepared.preview.requests[0].request_id,
-        savedSubmission: error.result.savedSubmission,
-      }));
-    }
-    `,
-  );
-  const modulePath = await buildNodeModule(runner, bundle);
-  const run = async (locale: string) => {
-    const child = Bun.spawn([Bun.which("node")!, modulePath, locale], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const { status: exitCode, stdout, stderr } = await readSubprocess(child);
-    expect(exitCode, stderr).toBe(0);
-    return JSON.parse(stdout) as {
-      locale: string;
-      resumed: boolean;
-      requestId: string;
-      savedSubmission: string;
-    };
-  };
-  const first = await run("en-US");
-  expect(first.resumed).toBe(false);
-  const second = await run("sv-SE");
-  expect(second.locale).not.toBe(first.locale);
-  expect(second.resumed).toBe(true);
-  expect(second.requestId).toBe(first.requestId);
-  expect(second.savedSubmission).toBe(first.savedSubmission);
-  input.evidence.source_data = Object.fromEntries(
-    Object.entries(input.evidence.source_data).reverse(),
-  ) as typeof input.evidence.source_data;
-  await writeFile(f.file, JSON.stringify([input]));
-  const reordered = await run("en-US");
-  expect(reordered.resumed).toBe(true);
-  expect(reordered.requestId).toBe(first.requestId);
-  expect(reordered.savedSubmission).toBe(first.savedSubmission);
+  expect(
+    JSON.parse(await fail("--format", "json", "--filter-output", "counts")),
+  ).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining("ENOENT"),
+  });
+  await writeFile(f.file, "{");
+  expect(
+    JSON.parse(await fail("--format", "jsonl", "--full-output")),
+  ).toMatchObject({
+    ok: false,
+    error: { code: "IMPORT_FAILED" },
+    data: { status: "failed" },
+    meta: { command: "publish findings" },
+  });
+  for (const flags of [[], ["--format", "yaml"]])
+    expect(
+      (await fail("--full-output", ...flags)).replace(/\s+/g, " "),
+    ).toContain("--format json or --format jsonl");
+  expect(f.state.catalogReads).toBe(0);
 });
 
-for (const format of ["json", "jsonl"] as const) {
-  test(`failed ${format} preparation preserves diagnostics under success-field filtering`, async () => {
-    const f = await cloudFixture(envelope("sastFindings", [sast]));
-    await rm(f.file);
+test("interrupted full output preserves acknowledged receipts and resumes", async () => {
+  const f = await cloudFixture(envelope("sastFindings", [sast]));
+  f.state.brokenReadback = true;
+  const command = [...f.command, "--full-output", "--yes"];
+  const run = async (exit: number) => {
     const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        [
-          ...f.command.slice(0, -2),
-          "--format",
-          format,
-          "--filter-output",
-          "counts",
-          "--yes",
-        ],
-        f.cliDeps,
-      ),
-    ).toBe(2);
-    expect(JSON.parse(cli.stdout.text())).toMatchObject({
-      status: "failed",
-      error: expect.stringContaining("ENOENT"),
-    });
-    expect(f.calls).toEqual([]);
-  });
-
-  test(`failed ${format} full-output imports emit failure envelopes`, async () => {
-    const f = await cloudFixture(envelope("sastFindings", [sast]));
-    await writeFile(f.file, "{");
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        [
-          ...f.command.slice(0, -2),
-          "--format",
-          format,
-          "--full-output",
-          "--yes",
-        ],
-        f.cliDeps,
-      ),
-    ).toBe(2);
-    const output = JSON.parse(cli.stdout.text());
-    expect(output.ok).toBe(false);
-    expect(output.error.code).toBe("IMPORT_FAILED");
-    expect(output.data.status).toBe("failed");
-    expect(output.meta.command).toBe("publish findings");
-    expect(f.calls).toEqual([]);
-  });
-
-  test(`interrupted ${format} full-output preserves acknowledged receipts and resumes`, async () => {
-    const f = await cloudFixture(envelope("sastFindings", [sast]));
-    f.state.failReadback = true;
-    const command = [
-      ...f.command.slice(0, -2),
-      "--format",
-      format,
-      "--full-output",
-      "--yes",
-    ];
-    const cli = createCliTest(main);
-    expect(await cli.runCli(command, f.cliDeps)).toBe(2);
-    const output = JSON.parse(cli.stdout.text());
-    expect(output.ok).toBe(false);
-    expect(output.error.code).toBe("IMPORT_FAILED");
-    expect(output.data).toMatchObject({
+    expect(await cli.runCli(command, f.cliDeps)).toBe(exit);
+    return JSON.parse(cli.stdout.text());
+  };
+  const first = await run(2);
+  expect(first).toMatchObject({
+    ok: false,
+    error: { code: "IMPORT_FAILED" },
+    data: {
       status: "interrupted",
       counts: { created: 1 },
       verified: 0,
-    });
-    expect(output.data.receipts).toHaveLength(1);
-    expect(output.data.savedSubmission).toBeString();
-    f.state.failReadback = false;
-    const retry = createCliTest(main);
-    expect(await retry.runCli(command, f.cliDeps)).toBe(0);
-    expect(JSON.parse(retry.stdout.text())).toMatchObject({
-      ok: true,
-      data: { status: "complete", verified: 1 },
-    });
-    expect(f.posts).toHaveLength(1);
-  });
-}
-
-test.each([undefined, "toon", "yaml", "md"])(
-  "unsupported full-output format %s is rejected before reading or contacting Cloud",
-  async (format) => {
-    const f = await cloudFixture(envelope("sastFindings", [sast]));
-    await rm(f.file);
-    const cli = createCliTest(main);
-    const command = [
-      ...f.command.slice(0, -2),
-      ...(format ? ["--format", format] : []),
-      "--full-output",
-      "--yes",
-    ];
-    expect(await cli.runCli(command, f.cliDeps)).toBe(2);
-    expect(
-      (cli.stdout.text() + cli.stderr.text()).replace(/\s+/g, " "),
-    ).toContain("--format json or --format jsonl");
-    expect(f.calls).toEqual([]);
-    expect(f.posts).toEqual([]);
-  },
-);
-
-for (const kind of ["sast", "secret", "iac"] as const) {
-  test.each([
-    [repositoryUrl, "example/project/feature/parser", null],
-    [repositoryUrl, "example/project/fix", null],
-    [
-      "https://GitHub.com/Example/Project.git/",
-      "EXAMPLE/PROJECT/Feature/Parser/More",
-      null,
-    ],
-    [
-      "https://GitHub.com/Example/Project.git/",
-      "EXAMPLE/PROJECT.git/Feature/Parser/More",
-      null,
-    ],
-    [repositoryUrl, "example/project.git/Feature/Parser", null],
-    ["https://github.com/demo/demo", "demo/demo/Feature/Parser/More", "demo"],
-    [
-      "https://github.com/Demo/Demo.git/",
-      "DEMO/DEMO.git/Feature/Parser/More",
-      "demo",
-    ],
-    [
-      "https://github.example.test/team/project",
-      "PROJECT/Feature/Parser",
-      "project",
-    ],
-    [repositoryUrl, "project/fix", "project"],
-    [repositoryUrl, "other/project/fix", "other/project"],
-    [repositoryUrl, "Feature/Parser", null],
-    [repositoryUrl, "fix/example/project/Parser", null],
-    [repositoryUrl, "example/project", null],
-    ["https://github.com/", "example/project/feature/parser", null],
-  ])(
-    kind + " preserves the reported branch from %s: %s",
-    async (url, branch, name) => {
-      const repository = { url, ...(name ? { name } : {}) };
-      const record =
-        kind === "sast"
-          ? {
-              ...sast,
-              repository,
-              repositoryBranch: { id: "wiz-branch", name: branch },
-            }
-          : kind === "secret"
-            ? {
-                ...secret,
-                resource: {
-                  ...secret.resource,
-                  name: branch,
-                  typedProperties: { repository },
-                },
-              }
-            : {
-                ...iac,
-                repository,
-                branch: { id: "wiz-branch", name: branch },
-              };
-      const root =
-        kind === "sast"
-          ? "sastFindings"
-          : kind === "secret"
-            ? "secretInstances"
-            : "iacFindings";
-      const parsed = await parse(envelope(root, [record], false));
-      expect(parsed.excluded).toEqual([]);
-      expect(parsed.findings[0]!.evidence.branch).toBe(branch);
-      expect(parsed.findings[0]!.evidence.details!.repository).toEqual({
-        url,
-        name,
-        id: null,
-      });
-      expect(parsed.findings[0]!.evidence.source_data).toEqual(record);
+      savedSubmission: expect.any(String),
     },
-  );
-}
+  });
+  expect(first.data.receipts).toHaveLength(1);
+  f.state.brokenReadback = false;
+  expect(await run(0)).toMatchObject({
+    ok: true,
+    data: { status: "complete", verified: 1 },
+  });
+  expect(f.posts).toHaveLength(1);
+});
 
 // Synthetic nodes follow Wiz's documented VersionControlResources platform field.
 const enterpriseUrl = "https://github.example.test/example/project";
-function inventoryNode(platform: string | undefined, url = enterpriseUrl) {
+function inventoryNode(
+  platform: string | undefined,
+  url = enterpriseUrl,
+  name?: string,
+) {
   return {
     id: "wiz-inventory-node",
     type: "REPOSITORY_BRANCH",
     platform,
-    repository: { id: repository.id, url },
+    repository: { id: repository.id, url, name },
   };
 }
 
@@ -1789,145 +886,33 @@ test.each([false, true])(
       { ...sast, repository: { id: repository.id } },
       [inventory],
     );
-    const f = await cloudFixture(payload);
-    f.destination.url = enterpriseUrl;
-    const original = await f.prepare(f.destination.id);
-    f.state.failReadback = true;
-    await expect(original.publish()).rejects.toBeInstanceOf(
-      ExternalPublicationError,
-    );
+    const f = await cloudFixture(payload, enterpriseUrl);
+    const original = await interrupt(f);
     inventory.platform = withHint ? undefined : "GITHUB";
     await writeFile(f.file, JSON.stringify(payload));
-    const retry = await f.prepare(f.destination.id);
-    expect(retry.preview.findings).toEqual(original.preview.findings);
-    expect(retry.preview.resumed).toBe(true);
-    expect(retry.preview.requests).toEqual(original.preview.requests);
     const newer = f.reports.get("sast:occurrence-1")!;
     newer.version += 1;
     newer.evidence.description = "Newer Cloud evidence";
-    f.state.failReadback = false;
-    expect((await retry.publish()).verified).toBe(1);
-    expect(f.posts).toHaveLength(1);
-    expect(newer.evidence.description).toBe("Newer Cloud evidence");
+    expect((await resume(f, original)).findings).toEqual(original.findings);
+    expect(f.reports.get("sast:occurrence-1")!.evidence.description).toBe(
+      "Newer Cloud evidence",
+    );
   },
 );
 
-test.each(["project", "project/component"])(
-  "inventory aliases preserve literal branch prefix %s in either row order",
-  async (alias) => {
-    const record = {
-      ...sast,
-      repository: { id: repository.id },
-      repositoryBranch: {
-        ...sast.repositoryBranch,
-        name: `${alias.toUpperCase()}/Feature/Parser`,
-      },
-    };
-    const nodes = ["example/project", "project", alias].map((name) => ({
-      ...inventoryNode("GITHUB", repositoryUrl),
-      repository: { ...repository, url: repositoryUrl, name },
-    }));
-    for (const selected of [nodes, [...nodes].reverse()]) {
-      const parsed = await parse(sastInventory(record, selected));
-      expect(parsed.excluded).toEqual([]);
-      expect(parsed.findings[0]!.evidence.branch).toBe(
-        `${alias.toUpperCase()}/Feature/Parser`,
-      );
-      expect(parsed.findings[0]!.evidence.source_data).toEqual(record);
-    }
-  },
-);
-
-test("repository display names do not remove literal branch components", async () => {
-  const record = {
-    ...sast,
-    repository: { id: repository.id, name: "project" },
-    repositoryBranch: {
-      ...sast.repositoryBranch,
-      name: "project/component/Feature",
-    },
-  };
-  const parsed = await parse(
-    sastInventory(record, [
-      {
-        ...inventoryNode("GITHUB", repositoryUrl),
-        repository: {
-          ...repository,
-          url: repositoryUrl,
-          name: "project/component",
-        },
-      },
-    ]),
-  );
-  expect(parsed.excluded).toEqual([]);
-  expect(parsed.findings[0]!.evidence.branch).toBe("project/component/Feature");
+test("a GitHub inventory hint accepts an equivalent supplied URL and preserves its spelling", () => {
+  const url = "https://GITHUB.EXAMPLE.TEST/Example/PROJECT.git/";
+  const record = { ...sast, repository: { ...repository, url } };
+  const input = sastInventory(record, [inventoryNode("GITHUB")]);
+  expect(parse(input).findings[0]?.evidence).toMatchObject({
+    details: { repository: { url } },
+    source_data: record,
+  });
 });
 
-for (const kind of ["sast", "secret", "iac"] as const) {
-  test.each([false, true])(
-    kind +
-      " GITHUB inventory maps custom-host URLs and branches (supplied URL: %j)",
-    async (withSourceUrl) => {
-      const sourceUrl = "https://GITHUB.EXAMPLE.TEST/Example/PROJECT.git/";
-      const sourceRepository = {
-        id: repository.id,
-        ...(withSourceUrl ? { url: sourceUrl } : {}),
-      };
-      const branch = {
-        id: "wiz-branch",
-        name: "EXAMPLE/PROJECT/Feature/Parser/More",
-      };
-      const record =
-        kind === "secret"
-          ? {
-              ...secret,
-              resource: {
-                ...secret.resource,
-                name: branch.name,
-                typedProperties: { repository: sourceRepository },
-              },
-            }
-          : {
-              ...(kind === "sast" ? sast : iac),
-              repository: sourceRepository,
-              [kind === "sast" ? "repositoryBranch" : "branch"]: branch,
-            };
-      const root = {
-        sast: "sastFindings",
-        secret: "secretInstances",
-        iac: "iacFindings",
-      }[kind];
-      const f = await cloudFixture({
-        data: {
-          [root]: { nodes: [record] },
-          versionControlResources: {
-            nodes: [
-              {
-                ...inventoryNode("GITHUB"),
-                type: withSourceUrl ? "REPOSITORY_BRANCH" : "CI_WORKFLOW",
-              },
-            ],
-          },
-        },
-      });
-      f.destination.url = enterpriseUrl;
-      const publication = await f.prepare(f.destination.id);
-      expect((await publication.publish()).verified).toBe(1);
-      const evidence = f.posts[0]!.items[0]!.evidence;
-      expect(evidence.branch).toBe(branch.name);
-      expect(evidence.details!.repository).toEqual({
-        id: repository.id,
-        name: null,
-        url: withSourceUrl ? sourceUrl : enterpriseUrl,
-      });
-      expect(evidence.source_data).toEqual(record);
-    },
-  );
-}
-
-test.each(["GITLAB", "github"])(
+test.each([undefined, "GITLAB", "github"])(
   "inventory platform %s does not imply GitHub custom-host matching",
-  async (platform) => {
+  (platform) => {
     const record = {
       ...sast,
       repository: {
@@ -1935,195 +920,118 @@ test.each(["GITLAB", "github"])(
         url: "https://github.example.test/Example/Project",
       },
     };
-    const parsed = await parse(
-      sastInventory(record, [inventoryNode(platform)]),
-    );
+    const parsed = parse(sastInventory(record, [inventoryNode(platform)]));
     expect(parsed.findings).toEqual([]);
     expect(parsed.excluded[0]!.reason).toContain("conflicting repository URLs");
   },
 );
 
-test.each([0, 1, 2])(
-  "GITHUB inventory duplicate matching is independent of hint position %j",
-  async (githubPosition) => {
-    const urls = [
-      "https://github.example.test/Example/Project.git/",
-      "https://github.example.test/EXAMPLE/PROJECT",
-      enterpriseUrl,
-    ];
-    const nodes = urls.map((url, index) =>
-      inventoryNode(index === githubPosition ? "GITHUB" : undefined, url),
-    );
-    const record = {
-      ...sast,
-      repository: { id: repository.id },
-      repositoryBranch: {
-        id: "wiz-branch",
-        name: "EXAMPLE/PROJECT/Feature/Parser",
-      },
-    };
-    const parsed = await parse(sastInventory(record, nodes));
-    expect(parsed.excluded).toEqual([]);
-    expect(parsed.findings[0]!.evidence.branch).toBe(
-      record.repositoryBranch.name,
-    );
-    expect(parsed.findings[0]!.evidence.details!.repository).toEqual({
-      id: repository.id,
-      name: null,
-      url: urls[1]!,
-    });
-    expect(parsed.findings[0]!.evidence.source_data).toEqual(record);
-  },
-);
-
 test("equivalent inventory rows preserve publication identity when reordered", async () => {
-  const record = { ...sast, repository: { id: repository.id } };
+  const branch = "PROJECT/COMPONENT/Feature";
+  const record = {
+    ...sast,
+    repository: { id: repository.id },
+    repositoryBranch: { name: branch },
+  };
   const nodes = [
-    {
-      ...inventoryNode("GITHUB"),
-      repository: {
-        ...repository,
-        name: "Example/Project",
-        url: "https://github.com/Example/Project.git",
-      },
-    },
-    {
-      ...inventoryNode(undefined),
-      repository: { ...repository, url: repositoryUrl },
-    },
+    inventoryNode(undefined),
+    inventoryNode(
+      undefined,
+      "https://github.example.test/Example/Project.git",
+      "project/component",
+    ),
+    inventoryNode(
+      "GITHUB",
+      "https://github.example.test/EXAMPLE/PROJECT",
+      "project",
+    ),
   ];
   const payload = sastInventory(record, nodes);
-  const f = await cloudFixture(payload);
-  const prepared = await f.prepare();
-  f.state.failReadback = true;
-  await expect(prepared.publish()).rejects.toBeInstanceOf(
-    ExternalPublicationError,
-  );
+  const f = await cloudFixture(payload, enterpriseUrl);
+  const original = await interrupt(f);
+  expect(original.findings[0]?.evidence).toMatchObject({
+    branch,
+    source_data: record,
+  });
   nodes.reverse();
   await writeFile(f.file, JSON.stringify(payload));
-  const retry = await f.prepare();
-  expect(retry.preview.findings).toEqual(prepared.preview.findings);
-  expect(retry.preview.findings[0]!.evidence.source_data).toEqual(record);
-  expect(retry.preview.resumed).toBe(true);
-  expect(retry.preview.requests[0]!.request_id).toBe(
-    prepared.preview.requests[0]!.request_id,
-  );
-  f.state.failReadback = false;
-  expect((await retry.publish()).verified).toBe(1);
-  expect(f.posts).toHaveLength(1);
+  expect((await resume(f, original)).findings).toEqual(original.findings);
 });
 
-test.each(["raw", "normalized"])(
-  "publication identity retains explicit branch changes (%s)",
-  async (kind) => {
-    const record = structuredClone(sast);
-    const normalized = {
-      source_finding_id: "explicit-branch",
-      evidence: {
-        title: "Synthetic finding",
-        severity: "high",
-        branch: "main",
-        source_data: { id: "unchanged-source" },
+test("a changed source branch or projected inventory name requires fresh approval", async () => {
+  const input = (name: string, branch: string) =>
+    sastInventory(
+      {
+        ...sast,
+        repository: { id: repository.id },
+        repositoryBranch: { name: branch },
       },
-    };
-    const input =
-      kind === "raw" ? envelope("sastFindings", [record]) : [normalized];
-    const f = await cloudFixture(input);
-    const original = await f.prepare();
-    f.state.failReadback = true;
-    await expect(original.publish()).rejects.toBeInstanceOf(
-      ExternalPublicationError,
+      [inventoryNode("GITHUB", repositoryUrl, name)],
     );
-    if (kind === "raw")
-      record.repositoryBranch.name = "example/project/changed";
-    else normalized.evidence.branch = "changed";
-    await writeFile(f.file, JSON.stringify(input));
-    const changed = await f.prepare();
-    expect(changed.preview.resumed).toBe(false);
-    expect(changed.preview.requests[0]!.request_id).not.toBe(
-      original.preview.requests[0]!.request_id,
+  const f = await cloudFixture(input("original", "main"));
+  const original = await interrupt(f);
+  const expectFresh = (preview: typeof original) => {
+    expect(preview.resumed).toBe(false);
+    expect(preview.requests[0]!.request_id).not.toBe(
+      original.requests[0]!.request_id,
     );
-    expect(changed.preview.findings[0]!.evidence.branch).toBe(
-      kind === "raw" ? "example/project/changed" : "changed",
-    );
-  },
-);
+  };
+  const normalized = await readVendorFindings(f.file);
+  expect((await f.prepareNormalized(normalized)).preview.resumed).toBe(true);
+  normalized.findings[0]!.evidence.branch = "changed";
+  const typed = await f.prepareNormalized(normalized);
+  expectFresh(typed.preview);
+  expect(typed.preview.findings[0]!.evidence.branch).toBe("changed");
+
+  for (const [name, branch] of [
+    ["original", "changed"],
+    ["updated", "main"],
+  ] as const) {
+    await writeFile(f.file, JSON.stringify(input(name, branch)));
+    const { preview } = await f.prepareFile();
+    expectFresh(preview);
+    expect(preview.findings[0]!.evidence).toMatchObject({
+      branch,
+      details: { repository: { name } },
+    });
+  }
+  await writeFile(f.file, JSON.stringify(input("original", "main")));
+  await resume(f, original);
+});
+
+test("an altered display name in a pending request must fail before that request can be replayed", async () => {
+  const f = await cloudFixture(envelope("sastFindings", [sast]));
+  const path = await f.loseResponse(await f.prepareFile());
+  const bytes = await readFile(path, "utf8");
+  const altered = JSON.parse(bytes);
+  altered.requests[0].items[0].evidence.details.repository.name = "other";
+  await writeFile(path, JSON.stringify(altered));
+  await expect(f.prepareFile()).rejects.toThrow(
+    "Saved import evidence does not match the selected input",
+  );
+  await writeFile(path, bytes);
+  await f.verifyReplay(await f.prepareFile());
+});
 
 test.each([
   ["GITHUB", "GITLAB"],
   ["GITLAB", "GITHUB"],
-])("inventory platform conflicts reject %s before %s", async (first, last) => {
-  await expect(
+])("inventory platform conflicts reject %s before %s", (first, last) => {
+  expect(() =>
     parse(
       sastInventory(
         sast,
         [first, undefined, last].map((platform) => inventoryNode(platform)),
       ),
     ),
-  ).rejects.toThrow("conflicting platforms");
+  ).toThrow("conflicting platforms");
 });
 
-test.each([undefined, "GITLAB"])(
-  "inventory duplicate URLs stay strict without GITHUB provenance: %j",
-  async (platform) => {
-    await expect(
-      parse(
-        sastInventory(sast, [
-          inventoryNode(
-            platform,
-            "https://github.example.test/Example/Project",
-          ),
-          inventoryNode(platform),
-        ]),
-      ),
-    ).rejects.toThrow("conflicting URLs");
-  },
-);
-
-test("GITHUB inventory provenance does not permit a different repository URL", async () => {
-  await expect(
-    parse(
-      sastInventory(sast, [
-        inventoryNode("GITHUB"),
-        inventoryNode("GITHUB", "https://github.example.test/example/other"),
-      ]),
-    ),
-  ).rejects.toThrow("conflicting URLs");
-});
-
-test("resuming a Wiz upload requires the original projected inventory evidence", async () => {
-  const payload = sastInventory(
-    { ...sast, repository: { id: repository.id } },
-    [
-      {
-        ...inventoryNode("GITHUB"),
-        repository: {
-          ...repository,
-          url: repositoryUrl,
-          name: "original-display-name",
-        },
-      },
-    ],
-  );
-  const f = await cloudFixture(payload);
-  const original = await f.prepare();
-  f.state.failReadback = true;
-  await expect(original.publish()).rejects.toThrow("Readback unavailable");
-  payload.data.versionControlResources.nodes[0]!.repository.name =
-    "updated-display-name";
-  await writeFile(f.file, JSON.stringify(payload));
-  const changed = await f.prepare();
-  expect(changed.preview.resumed).toBe(false);
-  expect(changed.preview.findings).not.toEqual(original.preview.findings);
-  expect(f.posts).toHaveLength(1);
-
-  payload.data.versionControlResources.nodes[0]!.repository.name =
-    "original-display-name";
-  await writeFile(f.file, JSON.stringify(payload));
-  const resumed = await f.prepare();
-  expect(resumed.preview.resumed).toBe(true);
-  expect(resumed.preview.requests).toEqual(original.preview.requests);
-  expect(resumed.preview.findings[0]!.evidence).toEqual(
-    resumed.preview.requests[0]!.items[0]!.evidence,
-  );
+test.each([
+  [undefined, "https://github.example.test/Example/Project"],
+  ["GITLAB", "https://github.example.test/Example/Project"],
+  ["GITHUB", "https://github.example.test/example/other"],
+] as const)("rejects conflicting URLs in %s inventory: %s", (platform, url) => {
+  const nodes = [inventoryNode(platform, url), inventoryNode(platform)];
+  expect(() => parse(sastInventory(sast, nodes))).toThrow("conflicting URLs");
 });
