@@ -1,484 +1,319 @@
 import { createCliTest } from "./support/cli-run.js";
 import { hash } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
-import type {
-  FindingsDocument,
-  JsonObject,
-  ScanManifest,
-} from "../src/index.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import type { FindingsDocument, JsonObject } from "../src/index.js";
+import { resolvePluginPython } from "../src/runtime.js";
 import {
   matchScanFindings,
   type ScanComparisonInput,
   type ScanComparisonOptions,
   type ScanComparisonResult,
-  type ScanMatchingBatch,
 } from "../src/scan-comparison.js";
 import { dependencies } from "./cli-fixtures.js";
-import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
-import { readJson } from "./support/json.js";
-import { fail } from "./support/errors.js";
-import { scanRegistrationArguments } from "./support/workbench-command.js";
+import {
+  copyRegisteredDraft,
+  registerFixtureScans,
+  completeFixtureScans,
+} from "./support/workbench-fixtures.js";
+import { confirmedGroup, findingPair } from "./support/finding-matches.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { readJson, writeJson } from "./support/json.js";
+import { workbenchCommand } from "./support/workbench-command.js";
 
-const empty = { matches: [], uncertain: [] } satisfies ScanComparisonResult;
+type Occurrence = { occurrenceId: string };
 
 function confirmed(
-  before: { occurrenceId: string },
-  after: { occurrenceId: string },
+  before: Occurrence[],
+  after: Occurrence,
+  reason = "Same control",
 ): ScanComparisonResult {
   return {
     matches: [
-      {
-        beforeOccurrenceIds: [before.occurrenceId],
-        afterOccurrenceIds: [after.occurrenceId],
-        confidence: "high",
-        reason: "The same synthetic root control.",
-      },
+      confirmedGroup(
+        before.map((item) => item.occurrenceId),
+        [after.occurrenceId],
+        reason,
+      ),
     ],
     uncertain: [],
   };
 }
 
+function related(before: Occurrence, after: Occurrence) {
+  return [
+    findingPair(before.occurrenceId, after.occurrenceId, "Separate controls"),
+  ];
+}
+
 test("matches sealed scan history end to end without merging related findings", async () => {
-  const root = await temporaryDirectory("codex-security-matching-", true);
-  try {
-    const python = await resolvePluginPython();
-    const repository = join(root, "repository");
-    const state = join(root, "state");
-    await mkdir(join(repository, "src"), { recursive: true });
-    await writeFile(
-      join(repository, "src", "extract.py"),
-      "# Synthetic fixture\n",
+  await using directory = await scopedTemporaryDirectory(
+    "codex-security-matching-",
+  );
+  const root = directory.path;
+  const python = await resolvePluginPython();
+  const repository = join(root, "repository");
+  const state = join(root, "state");
+  await mkdir(join(repository, "src"), { recursive: true });
+  await writeFile(
+    join(repository, "src", "extract.py"),
+    "# Synthetic fixture\n",
+  );
+  const environment = {
+    PATH: process.env["PATH"],
+    CODEX_SECURITY_STATE_DIR: state,
+  };
+  const workbench = workbenchCommand(python, () => environment);
+  const artifacts: string[] = [];
+
+  const controls = [["a"], ["b"], ["c", "d"], ["e"]];
+  const scans = await registerFixtureScans(
+    python,
+    environment,
+    controls.map(([name]) => ({
+      target: repository,
+      scanDir: join(root, `scan-${name}`),
+    })),
+  );
+  for (const [index, { scanDir, scanId }] of scans.entries()) {
+    await copyRegisteredDraft(scanDir, scanId);
+    const findingsPath = join(scanDir, "findings.json");
+    const document = await readJson<FindingsDocument>(findingsPath);
+    const example = document.findings[0]!;
+    document.findings = controls[index]!.map((name) => ({
+      ...example,
+      identity: { anchor: `synthetic-${name}` },
+      title: `Synthetic control ${name}`,
+      codeEvidence: [
+        {
+          id: `evidence-${name}`,
+          label: "Synthetic evidence",
+          path: "src/extract.py",
+          startLine: 1,
+          code: `SYNTHETIC_DETAIL_${name}`,
+          explanation: "Fixture evidence only.",
+        },
+      ],
+    }));
+    await writeJson(findingsPath, document);
+    await writeFile(join(scanDir, "report.md"), "# Synthetic scan\n");
+    artifacts.push(
+      ...["scan-manifest.json", "findings.json", "report.md"].map((name) =>
+        join(scanDir, name),
+      ),
     );
-    const environment = {
-      PATH: process.env["PATH"],
-      CODEX_SECURITY_STATE_DIR: state,
-    };
-    const workbench = (
-      args: readonly string[],
-      input?: string,
-      signal?: AbortSignal,
-    ) =>
-      runWorkbench(
-        { python, pluginRoot: PLUGIN_ROOT, environment, signal },
-        args,
-        input,
-      );
-    const writeJson = async (path: string, value: unknown) =>
-      writeFile(path, JSON.stringify(value));
-    const artifacts: string[] = [];
+  }
+  await completeFixtureScans(python, environment, scans);
+  const scan = (index: number) =>
+    readJson<FindingsDocument>(join(scans[index]!.scanDir, "findings.json"));
+  const [first, second, third, fourth] = await Promise.all([
+    scan(0),
+    scan(1),
+    scan(2),
+    scan(3),
+  ]);
+  const a = first.findings[0]!;
+  const b = second.findings[0]!;
+  const c = third.findings[0]!;
+  const d = third.findings[1]!;
+  const e = fourth.findings[0]!;
+  const digest = async () =>
+    Promise.all(
+      artifacts.map(async (path) => hash("sha256", await readFile(path))),
+    );
+  const originalArtifacts = await digest();
+  const inline = [
+    "save-scan-comparison",
+    "--before-scan-id",
+    first.scanId,
+    "--after-scan-id",
+    second.scanId,
+    "--matches-json",
+    JSON.stringify(confirmed([a], b, "Same control 🙂")),
+  ];
+  await expect(workbench([...inline, "--matches-json-stdin"])).rejects.toThrow(
+    "not allowed with argument",
+  );
+  await workbench(inline);
 
-    async function scan(names: string[]) {
-      const scanDir = join(root, `scan-${names[0]}`);
-      await mkdir(scanDir, { mode: 0o700 });
-      const registered = await workbench(
-        scanRegistrationArguments(repository, scanDir),
-      );
-      const scanId = String(registered["scanId"]);
-      await copyCompletedScanFixture(scanDir);
-      const manifest = await readJson<ScanManifest>(
-        join(scanDir, "scan-manifest.json"),
-      );
-      manifest.scan.id = scanId;
-      manifest.scan.target.kind = "directory_snapshot";
-      const draftScan: Partial<ScanManifest["scan"]> = manifest.scan;
-      delete draftScan.artifacts;
-      await writeJson(join(scanDir, "scan-manifest.json"), manifest);
-      const document = await readJson<FindingsDocument>(
-        join(scanDir, "findings.json"),
-      );
-      const example = document.findings[0]!;
-      document.scanId = scanId;
-      document.findings = names.map((name) => ({
-        ...example,
-        identity: { anchor: `synthetic-${name}` },
-        title: `Synthetic control ${name}`,
-        summary:
-          name === "d"
-            ? "A distinct archive-reader control."
-            : "The shared archive-writer control.",
-        rootCause:
-          name === "d"
-            ? "The reader checks a different boundary."
-            : "The writer omits containment.",
-        remediation:
-          name === "d"
-            ? "Validate the reader boundary."
-            : "Validate the shared writer boundary.",
-        locations: [
-          {
-            path: "src/extract.py",
-            startLine: 1,
-            endLine: 1,
-            role: "root_control",
-          },
-        ],
-        codeEvidence: [
-          {
-            id: `evidence-${name}`,
-            label: "Synthetic evidence",
-            path: "src/extract.py",
-            startLine: 1,
-            code: `SYNTHETIC_DETAIL_${name}`,
-            explanation: "Fixture evidence only.",
-          },
-        ],
-      }));
-      await writeJson(join(scanDir, "findings.json"), document);
-      const coverage = await readJson<JsonObject>(
-        join(scanDir, "coverage.json"),
-      );
-      coverage["scanId"] = scanId;
-      await writeJson(join(scanDir, "coverage.json"), coverage);
-      await writeFile(join(scanDir, "report.md"), "# Synthetic scan\n");
-      const completed = await workbench(["complete-scan", "--scan-id", scanId]);
-      expect(completed["scan"]).toMatchObject({
-        progress: { status: "complete" },
-        findingCount: names.length,
-      });
-      artifacts.push(
-        ...["scan-manifest.json", "findings.json", "report.md"].map((name) =>
-          join(scanDir, name),
-        ),
-      );
-      const sealed = await readJson<FindingsDocument>(
-        join(scanDir, "findings.json"),
-      );
-      return { scanId, findings: sealed.findings };
-    }
-
-    const first = await scan(["a"]);
-    const second = await scan(["b"]);
-    const third = await scan(["c", "d"]);
-    const fourth = await scan(["e"]);
-    const [a, b, c, d, e] = [
-      first.findings[0]!,
-      second.findings[0]!,
-      third.findings[0]!,
-      third.findings[1]!,
-      fourth.findings[0]!,
-    ];
-    const digest = async () =>
-      Promise.all(
-        artifacts.map(async (path) => hash("sha256", await readFile(path))),
-      );
-    const originalArtifacts = await digest();
-    const save = (
-      before: string,
-      after: string,
-      result: ScanComparisonResult,
-    ) =>
-      workbench(
-        [
-          "save-scan-comparison",
-          "--before-scan-id",
-          before,
-          "--after-scan-id",
-          after,
-          "--matches-json-stdin",
-        ],
-        JSON.stringify(result),
-      );
-    await save(first.scanId, second.scanId, confirmed(a, b));
-    await save(second.scanId, fourth.scanId, confirmed(b, e));
-
-    const historical = await workbench([
-      "compare-scans",
-      "--before-scan-id",
-      first.scanId,
-      "--after-scan-id",
-      third.scanId,
-      "--include-matching-inputs",
-    ]);
-    expect(
-      (historical["matchingInputs"] as unknown as ScanComparisonInput)
-        .knownFindingGroups,
-    ).toEqual([[a.findingId, b.findingId].sort()]);
-    const plan = await workbench([
-      "list-unmatched-scan-pairs",
-      "--repository",
-      repository,
-    ]);
-    const batches = plan["batches"] as unknown as ScanMatchingBatch[];
-    expect(
-      batches.find(({ afterScanId }) => afterScanId === third.scanId)
-        ?.knownFindingGroups,
-    ).toEqual([[a.findingId, b.findingId].sort()]);
-    expect(
-      batches.find(({ afterScanId }) => afterScanId === fourth.scanId)
-        ?.knownFindingGroups,
-    ).toEqual([[a.findingId, b.findingId, e.findingId].sort()]);
-    const resumedPair = await workbench([
-      "compare-scans",
-      "--before-scan-id",
-      first.scanId,
-      "--after-scan-id",
-      fourth.scanId,
-      "--include-matching-inputs",
-    ]);
-    const reused = await matchScanFindings(
-      resumedPair["matchingInputs"] as unknown as ScanComparisonInput,
+  const oversized = "x".repeat(128 * 1024) + "🙂";
+  const replies = [
+    [confirmed([b], e)],
+    [confirmed([a], b)],
+    [
       {
-        codex: {
-          startThread: () =>
-            fail("An already-confirmed alias must not need Codex."),
+        matches: [],
+        uncertain: [],
+        request: {
+          kind: "evidence",
+          beforeOccurrenceIds: [b.occurrenceId],
+          afterOccurrenceIds: [c.occurrenceId],
+          offset: 0,
         },
       },
-    );
-    expect(reused.matches).toEqual([
-      expect.objectContaining({
-        beforeOccurrenceIds: [a.occurrenceId],
-        afterOccurrenceIds: [e.occurrenceId],
-      }),
-    ]);
-    const recomputedPair = await workbench([
-      "compare-scans",
-      "--before-scan-id",
-      first.scanId,
-      "--after-scan-id",
-      second.scanId,
-      "--include-matching-inputs",
-    ]);
-    expect(
-      (recomputedPair["matchingInputs"] as unknown as ScanComparisonInput)
-        .knownFindingGroups,
-    ).toBeUndefined();
-    const forced = await workbench([
-      "list-unmatched-scan-pairs",
-      "--repository",
-      repository,
-      "--force",
-    ]);
-    expect(
-      (forced["batches"] as unknown as ScanMatchingBatch[]).every(
-        (batch) => batch.knownFindingGroups === undefined,
-      ),
-    ).toBe(true);
-
-    let modelCalls = 0;
-    const issueCounts: number[] = [];
-    const onMatch = async (
-      input: ScanComparisonInput,
-      options?: ScanComparisonOptions,
-    ) => {
-      const current = input.after.find(
-        ({ occurrenceId }) => occurrenceId !== d.occurrenceId,
-      )!;
-      const representative =
-        current.occurrenceId === b.occurrenceId
-          ? a
-          : current.occurrenceId === c.occurrenceId
-            ? b
-            : c;
-      const result = confirmed(representative, current);
-      if (current.occurrenceId === c.occurrenceId) {
-        result.related = [
-          {
-            beforeOccurrenceId: b.occurrenceId,
-            afterOccurrenceId: d.occurrenceId,
-            reason: "Separate reader and writer controls.",
-          },
-        ];
-      } else if (current.occurrenceId === e.occurrenceId) {
-        result.related = [
-          {
-            beforeOccurrenceId: d.occurrenceId,
-            afterOccurrenceId: e.occurrenceId,
-            reason: "Separate reader and writer controls.",
-          },
-        ];
-      }
-      let turns = 0;
-      return await matchScanFindings(input, {
-        ...options,
-        codex: {
-          startThread() {
-            modelCalls += 1;
-            return {
-              async run(prompt) {
-                const payload = JSON.parse(
-                  prompt.slice(prompt.lastIndexOf("\n") + 1),
-                ) as { findings?: ScanComparisonInput; content?: string };
-                if (turns++ === 0) {
-                  issueCounts.push(payload.findings!.before.length);
-                  expect(prompt).not.toContain("SYNTHETIC_DETAIL_");
-                  if (current.occurrenceId === c.occurrenceId)
-                    return {
-                      finalResponse: JSON.stringify({
-                        ...empty,
-                        request: {
-                          kind: "evidence",
-                          beforeOccurrenceIds: [b.occurrenceId],
-                          afterOccurrenceIds: [c.occurrenceId],
-                          offset: 0,
-                        },
-                      }),
-                    };
-                } else {
-                  const evidence = JSON.parse(
-                    payload.content!,
-                  ) as ScanComparisonInput;
-                  expect(
-                    evidence.before.map(({ occurrenceId }) => occurrenceId),
-                  ).toEqual([a.occurrenceId, b.occurrenceId]);
-                  expect(
-                    evidence.after.map(({ occurrenceId }) => occurrenceId),
-                  ).toEqual([c.occurrenceId]);
-                }
-                return { finalResponse: JSON.stringify(result) };
-              },
-            };
-          },
-        },
+      { ...confirmed([b], c), related: related(b, d) },
+    ],
+    [{ ...confirmed([c], e, oversized), related: related(d, e) }],
+    [confirmed([c, d], e, "Combined controls")],
+  ];
+  const threads: string[][] = [];
+  const codex: ScanComparisonOptions["codex"] = {
+    startThread(options) {
+      expect(options).toMatchObject({
+        model: "chosen",
+        modelReasoningEffort: "high",
+        workingDirectory: repository,
       });
-    };
-    const cli = async (args: string[], matcher = onMatch) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
+      const responses = replies[threads.length];
+      const prompts: string[] = [];
+      threads.push(prompts);
+      return {
+        async run(prompt) {
+          const response = responses?.[prompts.length];
+          if (!response) throw new Error("Unexpected matching turn");
+          prompts.push(prompt);
+          return { finalResponse: JSON.stringify(response) };
+        },
+      };
+    },
+  };
+  const cli = async (...args: string[]) => {
+    const { stdout, stderr, runCli } = createCliTest(main);
 
-      expect(
-        await runCli(
-          [...args, "--json"],
-          dependencies({
-            currentDirectory: repository,
-            environment,
-            onWorkbench: workbench,
-            onMatch: matcher,
-          }),
-        ),
-        stderr.text(),
-      ).toBe(0);
-      return JSON.parse(stdout.text()) as JsonObject;
-    };
-
-    for (const [before, after] of [
-      [first.scanId, third.scanId],
-      [second.scanId, third.scanId],
-      [third.scanId, fourth.scanId],
-    ] as const) {
-      await save(before, after, empty);
-    }
     expect(
-      await cli(["scans", "match", "--all"], async (input, options) =>
-        matchScanFindings(input, {
-          ...options,
-          codex: {
-            startThread: () =>
-              fail("Cached transitive links must not need Codex."),
-          },
+      await runCli(
+        [...args, "--json"],
+        dependencies({
+          currentDirectory: repository,
+          environment,
+          onWorkbench: workbench,
+          onMatch: (input, options) =>
+            matchScanFindings(input, { ...options, codex }),
         }),
       ),
-    ).toMatchObject({ matchedPairs: 1, skippedPairs: 5, findingMatches: 1 });
-    expect(modelCalls).toBe(0);
+      stderr.text(),
+    ).toBe(0);
+    return JSON.parse(stdout.text()) as JsonObject;
+  };
 
-    expect(await cli(["scans", "match", "--all", "--force"])).toMatchObject({
-      scanCount: 4,
-      matchedPairs: 6,
-      findingMatches: 6,
-      relatedPairs: 3,
-      uncertainPairs: 0,
-    });
-    expect(modelCalls).toBe(3);
-    expect(issueCounts).toEqual([1, 1, 2]);
-    const compared = await cli([
-      "scans",
-      "compare",
-      first.scanId,
-      third.scanId,
-    ]);
-    expect(compared).toMatchObject({
-      summary: { new: 1, persisting: 1, resolved: 0 },
-      related: [
-        {
-          beforeOccurrenceId: a.occurrenceId,
-          afterOccurrenceId: d.occurrenceId,
-          beforeTitle: a.title,
-          afterTitle: d.title,
-        },
-      ],
-    });
-    const findings = await cli(["findings", "list"]);
-    expect(findings["findings"]).toHaveLength(2);
-    expect(findings["findings"]).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ findingId: e.findingId, occurrenceCount: 4 }),
-        expect.objectContaining({ findingId: d.findingId, occurrenceCount: 1 }),
-      ]),
-    );
-    const detail = await workbench([
+  const compare = () => cli("scans", "compare", first.scanId, third.scanId);
+  const detail = async () => {
+    const result = await workbench([
       "get-scan",
       "--scan-id",
       third.scanId,
       "--occurrence-id",
       d.occurrenceId,
     ]);
-    expect(detail["scan"]).toMatchObject({
-      findings: expect.arrayContaining([
-        expect.objectContaining({
-          occurrenceId: d.occurrenceId,
-          related: expect.arrayContaining([
-            expect.objectContaining({ occurrenceId: e.occurrenceId }),
-          ]),
-        }),
-      ]),
-    });
-    expect(await cli(["scans", "match", "--all"])).toMatchObject({
-      matchedPairs: 0,
-      skippedPairs: 6,
-    });
-    expect(modelCalls).toBe(3);
-
-    const combinedReason =
-      "Later synthetic evidence confirms a combined control.";
-    const combined = await save(third.scanId, fourth.scanId, {
-      matches: [
-        {
-          beforeOccurrenceIds: [c.occurrenceId, d.occurrenceId],
-          afterOccurrenceIds: [e.occurrenceId],
-          confidence: "high",
-          reason: combinedReason,
-        },
-      ],
-      uncertain: [],
-    });
-    expect((combined["findings"] as JsonObject[])[0]?.["matchReason"]).toBe(
-      combinedReason,
+    const scan = result["scan"] as { findings: JsonObject[] };
+    const finding = scan.findings.find(
+      (row) => row["occurrenceId"] === d.occurrenceId,
     );
-    const linkedComparison = await cli([
-      "scans",
-      "compare",
-      first.scanId,
-      third.scanId,
-    ]);
-    expect(linkedComparison).toMatchObject({
-      summary: { new: 0, persisting: 1, resolved: 0, unknown: 0 },
-      findings: [
-        {
-          beforeOccurrenceId: a.occurrenceId,
-          afterOccurrenceIds: [c.occurrenceId, d.occurrenceId],
-          matchReason: "The same synthetic root control.",
-          status: "persisting",
-        },
-      ],
-    });
-    expect(linkedComparison["related"]).toBeUndefined();
-    const linkedDetail = await workbench([
-      "get-scan",
-      "--scan-id",
-      third.scanId,
-      "--occurrence-id",
-      d.occurrenceId,
-    ]);
-    const linkedFinding = (
-      (linkedDetail["scan"] as JsonObject)["findings"] as JsonObject[]
-    ).find((finding) => finding["occurrenceId"] === d.occurrenceId);
-    expect(linkedFinding).toBeDefined();
-    expect(linkedFinding?.["related"]).toBeUndefined();
-    expect(await digest()).toEqual(originalArtifacts);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+    expect(finding).toBeDefined();
+    return finding!;
+  };
+
+  const model = ["--model", "chosen", "--effort", "high"];
+  expect(await cli("scans", "compare", second.scanId, ...model)).toMatchObject({
+    beforeScanId: second.scanId,
+    afterScanId: fourth.scanId,
+    summary: { persisting: 1 },
+  });
+  // The links a→b and b→e answer an unsaved a→e comparison without a model turn.
+  expect(
+    await cli("scans", "match", first.scanId, fourth.scanId, "--all=false"),
+  ).toMatchObject({
+    summary: { persisting: 1 },
+  });
+  expect(threads).toHaveLength(1);
+
+  expect(
+    await cli("scans", "match", "--all=true", "--force", ...model),
+  ).toMatchObject({
+    scanCount: 4,
+    matchedPairs: 6,
+    findingMatches: 6,
+    relatedPairs: 3,
+    uncertainPairs: 0,
+  });
+  const catalogueSizes = threads.slice(1).map(([prompt]) => {
+    expect(prompt).not.toContain("SYNTHETIC_DETAIL_");
+    const catalogue = JSON.parse(prompt!.split("\n").at(-1)!) as {
+      findings: ScanComparisonInput;
+    };
+    return catalogue.findings.before.length;
+  });
+  expect(catalogueSizes).toEqual([1, 1, 2]);
+  // Asking for b's evidence retrieves both occurrences of its root cause.
+  expect(threads[2]![1]!.match(/SYNTHETIC_DETAIL_\w+/gu)).toEqual([
+    "SYNTHETIC_DETAIL_a",
+    "SYNTHETIC_DETAIL_b",
+    "SYNTHETIC_DETAIL_c",
+  ]);
+  expect(await compare()).toMatchObject({
+    summary: { new: 1, persisting: 1, resolved: 0 },
+    related: [
+      {
+        beforeOccurrenceId: a.occurrenceId,
+        afterOccurrenceId: d.occurrenceId,
+        beforeTitle: a.title,
+        afterTitle: d.title,
+      },
+    ],
+  });
+  const findings = await cli("findings", "list");
+  expect(findings["findings"]).toHaveLength(2);
+  expect(findings["findings"]).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ findingId: e.findingId, occurrenceCount: 4 }),
+      expect.objectContaining({ findingId: d.findingId, occurrenceCount: 1 }),
+    ]),
+  );
+  expect((await detail())["related"]).toContainEqual(
+    expect.objectContaining({ occurrenceId: e.occurrenceId }),
+  );
+  expect(await cli("scans", "match", "--all")).toMatchObject({
+    matchedPairs: 0,
+    skippedPairs: 6,
+  });
+  expect(threads).toHaveLength(4);
+
+  const saved = await cli("scans", "compare");
+  expect(saved).toMatchObject({
+    beforeScanId: third.scanId,
+    afterScanId: fourth.scanId,
+  });
+  expect(saved).not.toHaveProperty("matchingInputs");
+  expect(saved).not.toHaveProperty("matchingCached");
+  expect(saved["findings"]).toContainEqual(
+    expect.objectContaining({ matchReason: oversized }),
+  );
+  const combined = await cli(
+    "scans",
+    "compare",
+    third.scanId,
+    fourth.scanId,
+    "--force",
+    ...model,
+  );
+  expect((combined["findings"] as JsonObject[])[0]?.["matchReason"]).toBe(
+    "Combined controls",
+  );
+  const linkedComparison = await compare();
+  expect(linkedComparison).toMatchObject({
+    summary: { new: 0, persisting: 1, resolved: 0, unknown: 0 },
+    findings: [
+      {
+        beforeOccurrenceId: a.occurrenceId,
+        afterOccurrenceIds: [c.occurrenceId, d.occurrenceId],
+        matchReason: "Same control",
+        status: "persisting",
+      },
+    ],
+  });
+  expect(linkedComparison["related"]).toBeUndefined();
+  expect((await detail())["related"]).toBeUndefined();
+  expect(await digest()).toEqual(originalArtifacts);
 });
