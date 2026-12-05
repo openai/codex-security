@@ -120,8 +120,9 @@ const nativeResource =
 test(nativeResource, checkNativeResource, 30_000);
 
 async function checkNativeResource() {
-  // PDF.js in other suites replaces the navigator Bun uses for availableParallelism().
   if (runTestInSubprocess(import.meta.path, nativeResource)) return;
+  // PDF.js can replace the navigator that Bun uses for availableParallelism().
+  await import("pdfjs-dist/legacy/build/pdf.mjs");
   await using home = await scopedTemporaryDirectory("native-evidence-");
   await using repo = await scopedTemporaryDirectory("native-subject-");
   preparePackage(repo.path);
