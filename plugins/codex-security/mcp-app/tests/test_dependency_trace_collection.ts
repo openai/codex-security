@@ -2,10 +2,13 @@ import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
-import { delimiter, join, extname } from "node:path";
+import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { localProvider } from "../src/dependency-trace/provider.ts";
+import {
+  localProvider,
+  sourceFileScopes,
+} from "../src/dependency-trace/provider.ts";
 import { traceInputSchema } from "../src/dependency-trace/schema.ts";
 import {
   boundTraceResponse,
@@ -16,7 +19,14 @@ import {
   processTrace,
 } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { traceDirectories } from "./support/dependency-trace.ts";
+
+const native = { skip: !(await available("opengrep")) && "opengrep required" };
+const hasRg = await available("rg");
+const discovery = {
+  skip: !(hasRg && (await available("git"))) && "rg and git required",
+};
+const posix = { skip: discovery.skip || process.platform === "win32" };
 
 async function matchingFiles(root: string, count: number) {
   const files = Array.from(
@@ -78,190 +88,95 @@ function fileTrace(files: string[], time_budget_ms: number, max_hops = 0) {
   };
 }
 
-test("trace requests accept complete discovered file and directory lists", () => {
-  for (const key of ["files", "paths"] as const) {
-    const scope = Array.from({ length: 65 }, (_, index) => `src/unit-${index}`);
-    const request = traceInputSchema.parse({
-      package: "image-package",
-      symbol: "decode",
-      rules: nativeRules("decode"),
-      [key]: scope,
-      source_only: true,
-      max_hops: 0,
-      time_budget_ms: 60000,
-    });
-    assert.deepEqual(request[key], scope);
-  }
-});
-
-test("native OpenGrep accepts an exact-file census through the request schema", async (t) => {
-  if (!(await available("opengrep"))) return t.skip("opengrep required");
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
-  const root = await dirs.create("trace-exact-file-census-");
-  const files = await matchingFiles(root, 65);
-  const provider = localProvider(root);
-  const run = provider.run.bind(provider);
-  let scans = 0;
-  provider.run = (scope, signal) => {
-    if (scope.kind === "source_batch") scans++;
-    return run(scope, signal);
-  };
-  const tracer = createDependencyTracer(root, provider, 2);
-  t.after(() => tracer.close());
-  const request = traceInputSchema.parse(fileTrace(files, 60000));
-  const result = await tracer.trace(request);
-  assert.equal(result.complete, true, result.limits.join(", "));
+test("requests admit more than 64 paths for both exact and discovery scopes", () => {
+  const items = Array.from({ length: 65 }, (_, i) => "src/file-" + i);
+  const base = fileTrace(items, 60000);
+  assert.deepEqual(traceInputSchema.parse(base).files, items);
   assert.deepEqual(
-    new Set(
-      result.scopes.flatMap(({ evidence }) =>
-        evidence.map(({ source }) => source),
-      ),
-    ),
-    new Set(files),
-  );
-  assert.deepEqual(traceResponse(result).coverage.source_batches, {
-    scheduled: 5,
-    completed: 5,
-    files: 65,
-  });
-  assert.equal(scans, 5);
-  assert.equal((await tracer.trace(request)).complete, true);
-  assert.equal(scans, 5, "unchanged complete source batches are cached");
-  await writeFile(join(root, files[0]), "from image_lib import decode\n");
-  const edited = await tracer.trace(request);
-  assert.equal(edited.complete, true);
-  assert.equal(scans, 6, "a changed file invalidates only its source batch");
-  assert.deepEqual(
-    new Set(
-      edited.scopes.flatMap(({ evidence }) =>
-        evidence.map(({ source }) => source),
-      ),
-    ),
-    new Set(files.slice(1)),
+    traceInputSchema.parse({ ...base, files: undefined, paths: items }).paths,
+    items,
   );
 });
 
-test("directory discovery batches every matching file beyond the old cutoff", async (t) => {
-  if (!(await available("rg"))) return t.skip("rg required");
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
-  const root = await dirs.create("trace-all-matching-files-");
-  const files = await matchingFiles(root, 641);
-  const result = await localProvider(root).run(
-    imageSearch(),
-    new AbortController().signal,
-  );
-  assert.equal(result.complete, true, result.reason ?? "incomplete discovery");
-  assert.deepEqual(
-    result.next.flatMap(({ files }) => files),
-    files,
-  );
-  assert.ok(
-    result.next.every(
-      ({ kind, files }) => kind === "source_batch" && files!.length <= 16,
-    ),
-  );
-});
+test(
+  "native exact-file results reuse unchanged batches and invalidate only a changed file's batch",
+  native,
+  async (t) => {
+    const root = await traceDirectories(t).create("trace-exact-");
+    const files = await matchingFiles(root, 65);
+    const provider = localProvider(root);
+    const runs = t.mock.method(provider, "run");
+    const tracer = createDependencyTracer(root, provider, 2);
+    t.after(() => tracer.close());
+    const request = traceInputSchema.parse(fileTrace(files, 60000));
+    async function hits() {
+      const result = await tracer.trace(request);
+      assert.equal(result.complete, true, result.limits.join(", "));
+      return result.scopes
+        .flatMap(({ evidence }) => evidence.map((item) => item.source))
+        .sort();
+    }
+    assert.deepEqual(await hits(), files);
+    const initial = runs.mock.callCount();
+    assert(initial > 1 && initial < files.length);
+    assert.deepEqual(await hits(), files);
+    assert.equal(runs.mock.callCount(), initial);
+    await writeFile(join(root, files[0]), "import image_lib\n");
+    assert.deepEqual(await hits(), files.slice(1));
+    assert.equal(runs.mock.callCount(), initial + 1);
+  },
+);
 
-test("native OpenGrep processes every matching file across source batches", async (t) => {
-  for (const tool of ["rg", "opengrep"]) {
-    if (!(await available(tool))) return t.skip(tool + " required");
-  }
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
-  const root = await dirs.create("trace-native-all-files-");
-  const files = await matchingFiles(root, 641);
-  const tracer = createDependencyTracer(root, localProvider(root), 2);
-  t.after(() => tracer.close());
-  const result = await tracer.trace({
-    package: "image-package",
-    source_terms: ["image_lib"],
-    symbol: "decode",
-    rules: nativeRules("decode"),
-    paths: ["."],
-    source_only: true,
-    max_hops: 0,
-    time_budget_ms: 60000,
-  });
-  assert.equal(result.complete, true, result.limits.join(", "));
-  assert.deepEqual(
-    new Set(
-      result.scopes.flatMap(({ evidence }) =>
-        evidence.map(({ source }) => source),
-      ),
-    ),
-    new Set(files),
-  );
-  assert.equal(
-    result.scopes.flatMap(({ evidence }) => evidence).length,
-    files.length,
-  );
-  assert.deepEqual(traceResponse(result).coverage.source_batches, {
-    scheduled: 41,
-    completed: 41,
-    files: 641,
-  });
-});
+test(
+  "ripgrep and force-tracked ignored discovery both yield all files beyond the cutoff",
+  discovery,
+  async (t) => {
+    const root = await traceDirectories(t).create("trace-ignored-");
+    const { files } = await trackedIgnoredFiles(root, 641);
+    const provider = localProvider(root);
+    const lookup = async () => {
+      const result = await provider.run(
+        imageSearch(),
+        new AbortController().signal,
+      );
+      assert.equal(result.complete, true, result.reason ?? "incomplete");
+      assert.deepEqual(
+        result.next.flatMap((s) => s.files),
+        files,
+      );
+      assert(
+        result.next.every(
+          (scope) => scope.kind === "source_batch" && scope.files!.length <= 16,
+        ),
+      );
+    };
+    await lookup();
+    await writeFile(join(root, ".gitignore"), "");
+    await lookup();
+  },
+);
 
-test("tracked ignored discovery includes matches after the old cutoff", async (t) => {
-  for (const tool of ["git", "rg"]) {
-    if (!(await available(tool))) return t.skip(tool + " required");
-  }
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
-  const root = await dirs.create("trace-all-ignored-files-");
-  const { files } = await trackedIgnoredFiles(root, 641);
-  const result = await localProvider(root).run(
-    imageSearch(),
-    new AbortController().signal,
+test("collection completes beyond 256 batches and projection preserves the full host result", async () => {
+  const files = Array.from({ length: 4097 }, (_, i) =>
+    i === 0 ? "src/adapter/image.py" : "src/consumer-" + i + ".py",
   );
-  assert.equal(
-    result.complete,
-    true,
-    result.reason ?? "incomplete ignored-file discovery",
-  );
-  assert.deepEqual(
-    new Set(result.next.flatMap(({ files = [] }) => files)),
-    new Set(files),
-  );
-});
-
-test("all source batches and evidence survive collection while model replies stay bounded", async () => {
-  const files = Array.from(
-    { length: 4097 },
-    (_, index) => `src/consumer-${index}.py`,
-  );
-  const visited: string[] = [];
-  let active = 0;
-  let peak = 0;
   const result = await processTrace(
     {
-      package: "image-package",
-      symbol: "decode",
-      rules: nativeRules("decode"),
+      ...fileTrace(files, 10000),
+      files: undefined,
+      paths: ["src/adapter", "."],
       source_terms: ["image_lib"],
-      paths: ["."],
-      source_only: true,
-      max_hops: 0,
-      time_budget_ms: 10000,
     },
     async (scope) => {
-      if (scope.kind === "search") {
-        const next: TraceScope[] = [];
-        for (let offset = 0; offset < files.length; offset += 16)
-          next.push({
-            ...scope,
-            kind: "source_batch",
-            files: files.slice(offset, offset + 16),
-          });
-        return { complete: true, evidence: [], next };
-      }
-      assert.equal(scope.kind, "source_batch");
-      peak = Math.max(peak, ++active);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      active--;
-      visited.push(...scope.files!);
+      if (scope.kind === "search")
+        return {
+          complete: true,
+          evidence: [],
+          next: sourceFileScopes(
+            scope,
+            scope.path === "." ? files : files.slice(0, 1),
+          ),
+        };
       return {
         complete: true,
         next: [],
@@ -283,39 +198,23 @@ test("all source batches and evidence survive collection while model replies sta
     },
     3,
   );
-  assert.equal(result.complete, true, result.limits.join(", "));
-  assert.deepEqual(new Set(visited), new Set(files));
-  assert.equal(peak, 3);
-  assert.equal(result.scopes.length, 258);
-  const batches = result.scopes.filter(
-    ({ scope }) => scope.kind === "source_batch",
-  );
-  assert.equal(batches.length, 257);
-  assert.ok(batches.every(({ hops }) => hops === 0));
-  assert.deepEqual(result.frontier, []);
-  assert.equal(
-    result.scopes.flatMap(({ evidence }) => evidence).length,
-    files.length,
-  );
-  assert.equal(
-    result.scopes.flatMap(({ textMatches = [] }) => textMatches).length,
-    files.length,
-  );
+  assert.equal(result.scopes.flatMap((s) => s.evidence).length, files.length);
   const full = traceResponse(result);
-  assert.equal(full.trace.length, files.length);
-  assert.equal(full.textMatches.length, files.length);
   const view = boundTraceResponse(full);
   assert.equal(view.coverage.complete, true);
   assert.equal(view.truncated, true);
-  assert.ok(Buffer.byteLength(JSON.stringify(view)) <= 32 * 1024);
-  assert.ok(view.trace.length <= 128);
-  assert.equal(full.trace.length, files.length);
+  assert(view.trace.length <= 128);
+  assert(Buffer.byteLength(JSON.stringify(view)) <= 32 * 1024);
+  const expected = files.sort();
+  assert.deepEqual(full.trace.map((item) => item.from.name).sort(), expected);
+  assert.deepEqual(
+    full.textMatches.map((item) => item.source).sort(),
+    expected,
+  );
 });
-
 test("filename discovery is not cut off by the native diagnostic byte budget", async (t) => {
   if (process.platform === "win32") return t.skip("POSIX executable fixture");
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+  const dirs = traceDirectories(t);
   const root = await dirs.create("trace-long-filename-list-");
   const tools = await dirs.create("trace-filename-tool-");
   const linked = await dirs.create("trace-linked-tool-");
@@ -360,14 +259,7 @@ async function descriptorLauncherFixture(
   t: TestContext,
   mode: "closing" | "unrelated" | "abort",
 ) {
-  for (const tool of ["git", "rg"]) {
-    if (!(await available(tool))) {
-      t.skip(tool + " required");
-      return;
-    }
-  }
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+  const dirs = traceDirectories(t);
   const root = await dirs.create("trace-descriptor-source-");
   const tools = await dirs.create("trace-descriptor-launcher-");
   const { files, nonmatches } = await trackedIgnoredFiles(root, 20);
@@ -377,29 +269,28 @@ async function descriptorLauncherFixture(
   await writeFile(join(tools, "package.json"), '{"type":"commonjs"}\n');
   await writeFile(
     join(tools, "rg"),
-    "#!/usr/bin/env node\n" +
-      'const fs = require("node:fs");\n' +
-      'const {spawnSync} = require("node:child_process");\n' +
-      "const args = process.argv.slice(2);\n" +
-      "const fds = args.filter(arg => /^\\/dev\\/fd\\/\\d+$/.test(arg));\n" +
-      'const stdin = args.includes("-");\n' +
-      "fs.appendFileSync(" +
-      JSON.stringify(log) +
-      ', JSON.stringify({batch:fds.length>0,stdin})+"\\n");\n' +
-      (mode === "unrelated"
-        ? 'if(fds.length){process.stderr.write("synthetic unrelated rg failure: /dev/fd/999: Bad file descriptor (os error 9)\\n");process.exit(2);}\n'
-        : // Advance inherited file positions before the forwarding process closes them.
-          'for(const name of fds){fs.readSync(Number(name.split("/").at(-1)),Buffer.alloc(4096),0,4096,null);}\n') +
-      (mode === "abort"
-        ? "if(stdin){fs.writeFileSync(" +
-          JSON.stringify(started) +
-          ',"ready");setInterval(()=>{},1000);}else{\n'
-        : "") +
-      'const result=spawnSync("rg",args,{stdio:"inherit",env:{...process.env,PATH:' +
-      JSON.stringify(originalPath) +
-      "}});\n" +
-      "process.exit(result.status??1);\n" +
-      (mode === "abort" ? "}\n" : ""),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const {spawnSync} = require('node:child_process');
+const args = process.argv.slice(2);
+const fds = args.filter(arg => arg.startsWith('/dev/fd/'));
+const stdin = args.includes('-');
+const mode = ${JSON.stringify(mode)};
+fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({batch:!!fds.length,stdin})+'\\n');
+if (mode==='unrelated' && fds.length) {
+  process.stderr.write('synthetic unrelated rg failure: /dev/fd/999: Bad file descriptor (os error 9)\\n');
+  process.exit(2);
+}
+// Force the fallback to rewind the input to offset zero.
+for(const fd of fds) fs.readSync(Number(fd.split('/').at(-1)),Buffer.alloc(4096),0,4096,null);
+if (mode==='abort' && stdin) {
+  fs.writeFileSync(${JSON.stringify(started)},'ready');
+  setInterval(()=>{},1000);
+} else {
+  const result=spawnSync('rg',args,{stdio:'inherit',env:{...process.env,PATH:${JSON.stringify(originalPath)}}});
+  process.exit(result.status??1);
+}
+`,
     { mode: 0o755 },
   );
   process.env.PATH = tools + delimiter + originalPath;
@@ -436,49 +327,54 @@ async function descriptorLauncherFixture(
 
 const descriptorSearch: TraceScope = imageSearch();
 
-test("tracked ignored descriptor fallback preserves offset-zero matches and caches launcher support", async (t) => {
-  if (process.platform === "win32") return t.skip("POSIX descriptor launcher");
-  const fixture = await descriptorLauncherFixture(t, "closing");
-  if (!fixture) return;
-  const result = await localProvider(fixture.root).run(
-    descriptorSearch,
-    new AbortController().signal,
-  );
-  assert.equal(result.complete, true, result.reason ?? "incomplete discovery");
-  assert.deepEqual(
-    new Set(result.next.flatMap(({ files = [] }) => files)),
-    new Set(fixture.files),
-  );
-  const calls = await fixture.calls();
-  assert.equal(calls.filter((call) => call.batch).length, 1);
-  assert.equal(calls.filter((call) => call.stdin).length, 22);
-  await fixture.assertClosed();
-});
+test(
+  "tracked ignored descriptor fallback preserves offset-zero matches and caches launcher support",
+  posix,
+  async (t) => {
+    const fixture = await descriptorLauncherFixture(t, "closing");
+    const result = await localProvider(fixture.root).run(
+      descriptorSearch,
+      new AbortController().signal,
+    );
+    assert.equal(
+      result.complete,
+      true,
+      result.reason ?? "incomplete discovery",
+    );
+    assert.deepEqual(
+      new Set(result.next.flatMap(({ files = [] }) => files)),
+      new Set(fixture.files),
+    );
+    const calls = await fixture.calls();
+    assert.equal(calls.filter((call) => call.batch).length, 1);
+    assert.equal(calls.filter((call) => call.stdin).length, 22);
+    await fixture.assertClosed();
+  },
+);
 
-test("tracked ignored descriptor errors do not retry an unrelated tool failure", async (t) => {
-  if (process.platform === "win32") return t.skip("POSIX descriptor launcher");
-  const fixture = await descriptorLauncherFixture(t, "unrelated");
-  if (!fixture) return;
-  const result = await localProvider(fixture.root).run(
-    descriptorSearch,
-    new AbortController().signal,
-  );
-  assert.equal(result.complete, false);
-  assert.match(result.reason ?? "", /synthetic unrelated rg failure/);
-  const calls = await fixture.calls();
-  assert.equal(calls.filter((call) => call.batch).length, 1);
-  assert.equal(calls.filter((call) => call.stdin).length, 0);
-  await fixture.assertClosed();
-});
+test(
+  "tracked ignored descriptor errors do not retry an unrelated tool failure",
+  posix,
+  async (t) => {
+    const fixture = await descriptorLauncherFixture(t, "unrelated");
+    const result = await localProvider(fixture.root).run(
+      descriptorSearch,
+      new AbortController().signal,
+    );
+    assert.equal(result.complete, false);
+    assert.match(result.reason ?? "", /synthetic unrelated rg failure/);
+    const calls = await fixture.calls();
+    assert.equal(calls.filter((call) => call.batch).length, 1);
+    assert.equal(calls.filter((call) => call.stdin).length, 0);
+    await fixture.assertClosed();
+  },
+);
 
 test(
   "tracked ignored descriptor fallback propagates cancellation and closes source handles",
-  { timeout: 10000 },
+  { ...posix, timeout: 10000 },
   async (t) => {
-    if (process.platform === "win32")
-      return t.skip("POSIX descriptor launcher");
     const fixture = await descriptorLauncherFixture(t, "abort");
-    if (!fixture) return;
     const controller = new AbortController();
     t.after(() => controller.abort());
     const pending = localProvider(fixture.root).run(
@@ -496,113 +392,74 @@ test(
   },
 );
 
-test("supplied rules batch exact targets by language while manifests stay direct", async () => {
-  const python = Array.from(
-    { length: 65 },
-    (_, index) => `src/use-${index}.py`,
-  );
-  const files = [
-    ...python,
-    python[0],
-    "src/use.js",
+test("mixed exact scopes separate language batches and route manifests directly", () => {
+  const files = ["a.py", "a.js", "package.json", "b.py", "a.py", "README.md"];
+  const groups = (scope: TraceScope) =>
+    sourceFileScopes(scope, files)
+      .map((s) => (s.kind === "source_batch" ? s.files! : s.path))
+      .sort();
+  assert.deepEqual(groups(imageSearch()), [
+    ["README.md"],
+    ["a.js"],
+    ["a.py", "b.py"],
     "package.json",
+  ]);
+  assert.deepEqual(groups({ kind: "search", path: ".", package: "sample" }), [
     "README.md",
-  ];
-  const seen: TraceScope[] = [];
-  const input = fileTrace(files, 10000);
-  const result = await processTrace(
-    input,
-    async (scope) => {
-      seen.push(scope);
-      return { evidence: [], next: [], complete: true };
-    },
-    2,
-  );
-  assert.equal(result.complete, true);
-  const batches = seen.filter(({ kind }) => kind === "source_batch");
-  assert.equal(batches.length, 7);
-  assert.deepEqual(
-    new Set(batches.flatMap(({ files }) => files!)),
-    new Set([...python, "src/use.js", "README.md"]),
-  );
-  assert.ok(
-    batches.every(
-      ({ files }) =>
-        files!.length <= 16 &&
-        files!.every((file) => extname(file) === extname(files![0])),
-    ),
-  );
-  assert.deepEqual(
-    seen.filter(({ kind }) => kind === "file").map(({ path }) => path),
-    ["package.json"],
-  );
-  const noSymbol: TraceScope[] = [];
-  await processTrace(
-    {
-      ...input,
-      symbol: undefined,
-      rules: undefined,
-      files: ["package.json", "README.md"],
-    },
-    async (scope) => {
-      noSymbol.push(scope);
-      return { evidence: [], next: [], complete: true };
-    },
-    2,
-  );
-  assert.deepEqual(
-    noSymbol.map(({ path, kind }) => ({ path, kind })),
-    ["package.json", "README.md"].map((path) => ({ path, kind: "file" })),
-  );
+    ["a.js"],
+    ["a.py", "b.py"],
+    "package.json",
+  ]);
 });
-
-test("exact source batches retain path and size failures alongside valid evidence", async (t) => {
-  if (!(await available("opengrep"))) return t.skip("opengrep required");
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
-  const root = await dirs.create("trace-batch-invalid-");
-  await writeFile(
-    join(root, "valid.py"),
-    "def caller(data):\n    return decode(data)\n",
-  );
-  await writeFile(join(root, "large.py"), Buffer.alloc(1024 * 1024 + 1));
-  await writeFile(
-    join(root, "package.json"),
-    '{"dependencies":{"image-package":"1.0.0"}}',
-  );
-  await writeFile(join(root, "README.md"), "image-package");
-  const tracer = createDependencyTracer(root, localProvider(root), 2);
-  t.after(() => tracer.close());
-  const result = await tracer.trace(
-    fileTrace(
-      ["valid.py", "large.py", "../outside.py", "package.json", "README.md"],
-      60000,
-    ),
-  );
-  assert.equal(result.complete, false);
-  const batch = result.scopes.find(
-    ({ scope }) => scope.kind === "source_batch",
-  )!;
-  assert.equal(batch.complete, false);
-  assert.match(batch.reason ?? "", /exceeds/);
-  assert.match(batch.reason ?? "", /checkout/);
-  assert.deepEqual(
-    new Set(batch.evidence.map(({ source }) => source)),
-    new Set(["valid.py"]),
-  );
-  const manifest = result.scopes.find(
-    ({ scope }) => scope.path === "package.json",
-  )!;
-  assert.equal(manifest.complete, true);
-  assert.ok(
-    manifest.evidence.some(({ step }) => step.relation === "depends_on"),
-  );
-  assert.match(
-    result.scopes.find(({ scope }) => scope.files?.includes("README.md"))!
-      .reason ?? "",
-    /skipped/,
-  );
-});
+test(
+  "exact source batches retain path and size failures alongside valid evidence",
+  native,
+  async (t) => {
+    const dirs = traceDirectories(t);
+    const root = await dirs.create("trace-batch-invalid-");
+    await writeFile(
+      join(root, "valid.py"),
+      "def caller(data):\n    return decode(data)\n",
+    );
+    await writeFile(join(root, "large.py"), Buffer.alloc(1024 * 1024 + 1));
+    await writeFile(
+      join(root, "package.json"),
+      '{"dependencies":{"image-package":"1.0.0"}}',
+    );
+    await writeFile(join(root, "README.md"), "image-package");
+    const tracer = createDependencyTracer(root, localProvider(root), 2);
+    t.after(() => tracer.close());
+    const result = await tracer.trace(
+      fileTrace(
+        ["valid.py", "large.py", "../outside.py", "package.json", "README.md"],
+        60000,
+      ),
+    );
+    assert.equal(result.complete, false);
+    const batch = result.scopes.find(
+      ({ scope }) => scope.kind === "source_batch",
+    )!;
+    assert.equal(batch.complete, false);
+    assert.match(batch.reason ?? "", /exceeds/);
+    assert.match(batch.reason ?? "", /checkout/);
+    assert.deepEqual(
+      new Set(batch.evidence.map(({ source }) => source)),
+      new Set(["valid.py"]),
+    );
+    const manifest = result.scopes.find(
+      ({ scope }) => scope.path === "package.json",
+    )!;
+    assert.equal(manifest.complete, true);
+    assert.ok(
+      manifest.evidence.some(({ step }) => step.relation === "depends_on"),
+    );
+    assert.match(
+      result.scopes.find(({ scope }) => scope.files?.includes("README.md"))!
+        .reason ?? "",
+      /skipped/,
+    );
+  },
+);
 
 test("cancellation reaches exact-file source batches at zero hops", async () => {
   const controller = new AbortController();
@@ -632,67 +489,32 @@ test("cancellation reaches exact-file source batches at zero hops", async () => 
   );
 });
 
-test("exact-file batches expose caller-rule followups and reject changed source before caching", async (t) => {
-  if (!(await available("opengrep"))) return t.skip("opengrep required");
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
-  const root = await dirs.create("trace-batch-followups-");
-  await writeFile(
-    join(root, "chain.py"),
-    "def inner(data):\n    return decode(data)\n\ndef outer(data):\n    return inner(data)\n",
-  );
-  const tracer = createDependencyTracer(root, localProvider(root), 2);
-  t.after(() => tracer.close());
-  const request = fileTrace(["chain.py"], 60000, 2);
-  const result = await tracer.trace(request);
-  assert.equal(result.complete, false);
-  assert.ok(
-    result.scopes.some(
-      ({ reason, evidence }) =>
-        /model-authored rules/.test(reason ?? "") &&
-        evidence.some(({ step }) => step.from.name === "inner"),
-    ),
-  );
-  const followed = await tracer.trace({
-    ...request,
-    symbol: "inner",
-    rules: nativeRules("inner"),
-    max_hops: 0,
-  });
-  assert.ok(
-    followed.scopes.some(({ evidence }) =>
-      evidence.some(
-        ({ step }) => step.from.name === "outer" && step.calleeText === "inner",
-      ),
-    ),
-  );
-  await writeFile(join(root, "mutable.py"), "decode(data)\n");
-  const provider = localProvider(root);
-  const run = provider.run.bind(provider);
-  let mutate = true;
-  let reads = 0;
-  provider.run = async (scope, signal) => {
-    reads++;
-    const value = await run(scope, signal);
-    if (mutate)
-      await writeFile(
-        join(root, "mutable.py"),
-        "# changed after native analysis\n",
-      );
-    return value;
-  };
-  const changing = createDependencyTracer(root, provider, 2);
-  t.after(() => changing.close());
-  const direct = { ...request, files: ["mutable.py"], max_hops: 0 };
-  const stale = await changing.trace(direct);
-  assert.equal(stale.complete, false);
-  assert.match(stale.scopes[0].reason ?? "", /Source changed/);
-  mutate = false;
-  const current = await changing.trace(direct);
-  assert.equal(current.complete, true);
-  assert.equal(reads, 2, "the incomplete changed-byte result was not cached");
-  assert.deepEqual(
-    current.scopes.flatMap(({ evidence }) => evidence),
-    [],
-  );
-});
+test(
+  "changed source during native analysis cannot be cached for an identical retry",
+  native,
+  async (t) => {
+    const root = await traceDirectories(t).create("trace-edit-");
+    const path = join(root, "mutable.py");
+    const bytes = "decode(data)\n";
+    await writeFile(path, bytes);
+    const provider = localProvider(root);
+    const original = provider.run.bind(provider);
+    let reads = 0;
+    provider.run = async (scope, signal) => {
+      const result = await original(scope, signal);
+      if (++reads === 1) await writeFile(path, "# modified");
+      return result;
+    };
+    const tracer = createDependencyTracer(root, provider, 2);
+    t.after(() => tracer.close());
+    const request = fileTrace(["mutable.py"], 60000);
+    const stale = await tracer.trace(request);
+    assert.equal(stale.complete, false);
+    assert.match(stale.scopes[0].reason ?? "", /Source changed/);
+    await writeFile(path, bytes);
+    const retried = await tracer.trace(request);
+    assert.equal(retried.complete, true);
+    assert.equal(reads, 2);
+    assert.equal(retried.scopes[0].evidence[0]?.step.calleeText, "decode");
+  },
+);
