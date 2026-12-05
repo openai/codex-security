@@ -17,7 +17,12 @@ import {
   PLUGIN_PYTHON_READY,
 } from "./plugin-python-probe.js";
 import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
-import { abortable, gitProtectionRoots, resolveTargetPath } from "./targets.js";
+import {
+  abortable,
+  gitProtectionRoots,
+  pathAncestors,
+  resolveTargetPath,
+} from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
 import { isNonEmptyString, notify } from "./value.js";
 import {
@@ -1342,8 +1347,7 @@ export async function validateOutputDir(
       return canonical;
     }
 
-    let parent = dirname(path);
-    while (true) {
+    for (const parent of pathAncestors(dirname(path))) {
       try {
         if ((await stat(parent)).isDirectory()) {
           const canonical = resolve(
@@ -1357,9 +1361,6 @@ export async function validateOutputDir(
         break;
       } catch (error) {
         if (nodeErrorCode(error) !== "ENOENT") throw error;
-        const next = dirname(parent);
-        if (next === parent) break;
-        parent = next;
       }
     }
     throw new OutputDirectoryError(
@@ -1565,29 +1566,27 @@ export async function canonicalizeModelSafePath(
   return canonical;
 }
 
-export async function canonicalConfigPath(
+async function nearestRealpath(
   path: string,
-  { verifyIdentity = false }: { verifyIdentity?: boolean } = {},
-): Promise<string> {
-  let existing = resolve(path);
+  failure?: (path: string, cause: unknown) => Error,
+) {
   const missing: string[] = [];
-  while (true) {
+  for (;;) {
     try {
-      const canonical = await realpath(existing);
-      if (verifyIdentity && !(await sameFile(existing, canonical)))
-        throw new InvalidTargetError(`Repository path changed: ${existing}`);
-      return join(canonical, ...missing);
+      return { canonical: await realpath(path), missing };
     } catch (error) {
-      const parent = dirname(existing);
-      if (
-        (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-        parent === existing
-      )
-        throw error;
-      missing.unshift(basename(existing));
-      existing = parent;
+      const parent = dirname(path);
+      if (nodeErrorCode(error) !== "ENOENT" || parent === path)
+        throw failure?.(path, error) ?? error;
+      missing.push(basename(path));
+      path = parent;
     }
   }
+}
+
+export async function canonicalConfigPath(path: string): Promise<string> {
+  const { canonical, missing } = await nearestRealpath(resolve(path));
+  return join(canonical, ...missing.reverse());
 }
 
 export async function prepareOutputDir(
@@ -1768,37 +1767,18 @@ export async function requireSecureOutputAncestry(
   effectiveUid = process.geteuid?.(),
 ): Promise<void> {
   if (process.platform === "win32") return;
-  let current = dirname(resolve(path));
-  while (true) {
-    try {
-      current = await realpath(current);
-      break;
-    } catch (error) {
-      if (nodeErrorCode(error) !== "ENOENT") {
-        throw new OutputDirectoryError(
-          `Unable to inspect scan output parent directory: ${current}`,
-          { cause: error },
-        );
-      }
-      const parent = dirname(current);
-      if (parent === current) {
-        throw new OutputDirectoryError(
-          `Unable to inspect scan output parent directory: ${current}`,
-          { cause: error },
-        );
-      }
-      current = parent;
-    }
-  }
-  while (true) {
+  const failure = (directory: string, cause: unknown) =>
+    new OutputDirectoryError(
+      `Unable to inspect scan output parent directory: ${directory}`,
+      { cause },
+    );
+  const { canonical } = await nearestRealpath(dirname(resolve(path)), failure);
+  for (const current of pathAncestors(canonical)) {
     let metadata: Stats;
     try {
       metadata = await lstat(current);
     } catch (error) {
-      throw new OutputDirectoryError(
-        `Unable to inspect scan output parent directory: ${current}`,
-        { cause: error },
-      );
+      throw failure(current, error);
     }
     if (!metadata.isDirectory()) {
       throw new OutputDirectoryError(
@@ -1806,9 +1786,6 @@ export async function requireSecureOutputAncestry(
       );
     }
     requireTrustedOutputAncestor(metadata, current, effectiveUid);
-    const parent = dirname(current);
-    if (parent === current) return;
-    current = parent;
   }
 }
 
@@ -1838,15 +1815,13 @@ async function removeEmptyDirectories(
   path: string,
   root: string,
 ): Promise<void> {
-  let current = path;
-  while (true) {
+  for (const current of pathAncestors(path)) {
     try {
       await rmdir(current);
     } catch {
       return;
     }
     if (current === root) return;
-    current = dirname(current);
   }
 }
 

@@ -330,6 +330,16 @@ export async function enclosingGitWorktreeRoots(
   }
 }
 
+/** @internal Yield the path and each parent through the root. */
+export function* pathAncestors(path: string) {
+  for (;;) {
+    yield path;
+    const parent = dirname(path);
+    if (parent === path) return;
+    path = parent;
+  }
+}
+
 export async function isGitMetadataDirectory(
   repository: string,
   signal?: AbortSignal,
