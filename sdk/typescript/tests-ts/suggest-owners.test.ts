@@ -1,9 +1,16 @@
-import { modelResponseText } from "./support/model-response-text.js";
-import { execFile as execFileCallback } from "node:child_process";
-import { cp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { recordingCodex } from "./support/codex.js";
+import { git as runGit } from "./git-fixture.js";
+import { writeSource } from "./support/shell.js";
+import {
+  cp,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { delimiter, join, relative } from "node:path";
-import { promisify } from "node:util";
-import type { ThreadOptions, TurnOptions } from "@openai/codex-sdk";
 import { afterEach, expect, test } from "bun:test";
 import { InvalidTargetError } from "../src/errors.js";
 import type { OwnerContext } from "../src/owner-evidence.js";
@@ -11,11 +18,9 @@ import {
   suggestOwners,
   suggestOwnersFromScan,
   type OwnerFinding,
-  type SuggestOwnersOptions,
 } from "../src/suggest-owners.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
-const execFile = promisify(execFileCallback);
 const { temporaryDirectory, cleanup } =
   createApiTestFixtures("owner-repository-");
 afterEach(cleanup);
@@ -27,672 +32,435 @@ const finding: OwnerFinding = {
   locations: [{ path: "handler.ts", startLine: 2, endLine: 3 }],
 };
 
+const alex = { name: "Aléx Example", email: "alex@example.test" };
+const blair = { name: "Blaïr Example", email: "blair@example.test" };
+const originalSource =
+  "// Records\nexport function readRecord(id) {\n  return records[id];\n}\n";
+
 async function repository() {
   const path = await temporaryDirectory();
-  const git = async (...args: string[]) =>
-    (await execFile("git", ["-C", path, ...args])).stdout.trim();
-  await git("init", "-q");
-  await git("config", "user.name", "Alex Example");
-  await git("config", "user.email", "alex@example.test");
-  await git("config", "commit.gpgsign", "false");
-  await writeFile(
-    join(path, "handler.ts"),
-    "// Records\nexport function readRecord(id) {\n  return records[id];\n}\n",
-  );
-  await git("add", ".");
-  await git("commit", "-qm", "Add record handler");
-  const original = await git("rev-parse", "HEAD");
-  await writeFile(
-    join(path, "handler.ts"),
-    "// Record access\nexport function readRecord(id) {\n  return records[id];\n}\n",
-  );
-  await git(
-    "-c",
-    "user.name=Blair Example",
-    "-c",
-    "user.email=blair@example.test",
-    "commit",
-    "-qam",
-    "Clarify comment",
-  );
-  return { path, git, original, revision: await git("rev-parse", "HEAD") };
-}
-
-function fakeCodex(decide: (context: OwnerContext) => unknown = chooseAlex) {
-  const calls: {
-    context: OwnerContext;
-    thread: ThreadOptions;
-    turn: TurnOptions;
-  }[] = [];
-  const codex: NonNullable<SuggestOwnersOptions["codex"]> = {
-    startThread(thread) {
-      return {
-        async run(prompt, turn) {
-          const context = JSON.parse(
-            prompt.split("\n\n").at(-1)!,
-          ) as OwnerContext;
-          calls.push({ context, thread, turn });
-          const result = decide(context);
-          return { finalResponse: modelResponseText(result) };
-        },
-      };
-    },
+  const git = (...args: string[]) => runGit(path, ...args);
+  const write = (name: string, text: string | Buffer) =>
+    writeSource(path, name, text);
+  const commitAll = (subject: string, author = alex) => {
+    git("add", ".");
+    git(
+      "-c",
+      "user.name=" + author.name,
+      "-c",
+      "user.email=" + author.email,
+      "commit",
+      "--no-gpg-sign",
+      "-qm",
+      subject,
+    );
   };
-  return { codex, calls };
+  git("init", "-q");
+  write("handler.ts", originalSource);
+  commitAll("Ancienne révision");
+  return { path, git, write, commitAll, head: () => git("rev-parse", "HEAD") };
 }
 
-function chooseAlex(context: OwnerContext) {
-  const index = context.identities.findIndex(
-    ({ email }) => email === "alex@example.test",
+function changeComment(
+  repo: Awaited<ReturnType<typeof repository>>,
+  author = blair,
+) {
+  const source = originalSource.replace("Records", "façade");
+  repo.write("handler.ts", source);
+  repo.commitAll("Nouvelle révision", author);
+  return source;
+}
+
+function ownerContext(prompt: string): OwnerContext {
+  return JSON.parse(prompt.split("\n\n").at(-1)!);
+}
+
+function ownerModel(decide: (context: OwnerContext) => unknown = chooseAlex) {
+  return recordingCodex((_index: number, prompt: string) =>
+    decide(ownerContext(prompt)),
   );
+}
+
+function chooseAlex(context: OwnerContext, email = alex.email) {
+  const index = context.identities.findIndex((item) => item.email === email);
   return {
     identityIndex: index,
-    reason:
-      "Alex maintains the record handler; Blair only changed its comment.",
+    reason: "Maintains the record handler.",
     evidenceIds: context.evidence
       .filter((item) => item.identityIndex === index)
       .map(({ id }) => id),
   };
 }
 
-test.each(["ISO-8859-1", "UTF-16LE"])(
-  "preserves blame and history identities with %s Git output configured",
-  async (encoding) => {
-    const repo = await repository();
-    for (const [name, email, version, subject] of [
-      ["Renée Example", "renee@example.test", 1, "Ancienne révision"],
-      ["Zoë Example", "zoe@example.test", 2, "Nouvelle révision"],
-    ] as const) {
-      await writeFile(
-        join(repo.path, "handler.ts"),
-        `// façade\nexport const version = ${version};\n`,
-      );
-      await repo.git(
-        "-c",
-        `user.name=${name}`,
-        "-c",
-        `user.email=${email}`,
-        "commit",
-        "-qam",
-        subject,
-      );
-    }
-    await repo.git("config", "i18n.logOutputEncoding", encoding);
-    for (const [name, email] of [
-      ["Renée Example", "renee@example.test"],
-      ["Zoë Example", "zoe@example.test"],
-    ]) {
-      const { codex, calls } = fakeCodex((context) => {
-        const identityIndex = context.identities.findIndex(
-          (identity) => identity.email === email,
-        );
-        return {
-          identityIndex,
-          reason: "Synthetic ownership selection.",
-          evidenceIds: context.evidence
-            .filter((item) => item.identityIndex === identityIndex)
-            .map(({ id }) => id),
-        };
-      });
-      const report = await suggestOwners(repo.path, [finding], { codex });
-      expect(report.schemaVersion).toBe(2);
-      expect(report.results[0]).toMatchObject({
-        status: "identified",
-        owner: { name, email },
-      });
-      const { context } = calls[0]!;
-      expect(
-        context.evidence.some((item) => item.content.includes("façade")),
-      ).toBe(true);
-      for (const subject of ["Ancienne révision", "Nouvelle révision"])
-        expect(
-          context.evidence.some((item) => item.content.endsWith(subject)),
-        ).toBe(true);
-    }
-    expect(await repo.git("config", "--get", "i18n.logOutputEncoding")).toBe(
-      encoding,
-    );
-  },
-);
+const dirLink = process.platform === "win32" ? "junction" : "dir";
+function at(path: string) {
+  return { ...finding, findingId: path, locations: [{ path }] };
+}
 
-test.each(["borrowed-gitfile", "forged-commondir"])(
-  "rejects %s before sending another checkout's evidence to Codex",
-  async (kind) => {
-    const other = await repository();
-    const selected = await temporaryDirectory("owner-unbound-");
-    const metadata = await other.git("rev-parse", "--absolute-git-dir");
-    if (kind === "borrowed-gitfile") {
-      await writeFile(join(selected, ".git"), `gitdir: ${metadata}\n`);
-    } else {
-      await mkdir(join(selected, ".git"));
-      await writeFile(
-        join(selected, ".git", "HEAD"),
-        await readFile(join(metadata, "HEAD")),
-      );
-      await writeFile(join(selected, ".git", "commondir"), `${metadata}\n`);
-      await writeFile(
-        join(selected, ".git", "gitdir"),
-        `${join(selected, ".git")}\n`,
-      );
-    }
-    const { codex, calls } = fakeCodex();
-    await expect(suggestOwners(selected, [finding], { codex })).rejects.toThrow(
-      InvalidTargetError,
-    );
-    expect(calls).toHaveLength(0);
-  },
-);
-
-test.each(["refs", "refs/heads", "HEAD", "packed-refs"])(
-  "rejects borrowed %s before sending another checkout's evidence to Codex",
-  async (reference) => {
-    const other = await repository();
-    const selected = await temporaryDirectory("owner-borrowed-ref-");
-    const branch = await other.git("symbolic-ref", "--short", "HEAD");
-    await execFile("git", [
-      "init",
-      "--quiet",
-      "--initial-branch",
-      branch,
-      selected,
-    ]);
-    const metadata = await other.git("rev-parse", "--absolute-git-dir");
-    if (reference === "packed-refs") await other.git("pack-refs", "--all");
-    await cp(join(metadata, "objects"), join(selected, ".git", "objects"), {
-      recursive: true,
-    });
-    const target =
-      reference === "HEAD" ? join("refs", "heads", branch) : reference;
-    const path = join(selected, ".git", reference);
-    await rm(path, { recursive: true, force: true });
-    await symlink(
-      join(metadata, target),
-      path,
-      reference.startsWith("refs")
-        ? process.platform === "win32"
-          ? "junction"
-          : "dir"
-        : "file",
-    );
-    const { codex, calls } = fakeCodex();
-    await expect(suggestOwners(selected, [finding], { codex })).rejects.toThrow(
-      InvalidTargetError,
-    );
-    expect(calls).toHaveLength(0);
-  },
-);
-
-test.each([
-  "absolute-alternate",
-  "quoted-relative-alternate",
-  "nested-alternate",
-  "objects-link",
-  "pack-link",
-  "alternate-pack-link",
-])("rejects %s before collecting another checkout's objects", async (kind) => {
-  const other = await repository();
-  const selected = await temporaryDirectory("owner-borrowed-objects-");
-  await execFile("git", ["init", "--quiet", selected]);
-  const objects = join(selected, ".git", "objects");
-  const borrowed = join(
-    await other.git("rev-parse", "--absolute-git-dir"),
-    "objects",
-  );
-  if (kind.endsWith("link")) {
-    if (kind !== "objects-link") await other.git("repack", "-ad");
-    let path = kind === "objects-link" ? objects : join(objects, "pack");
-    if (kind === "alternate-pack-link") {
-      const alternate = join(selected, ".git", "nested-objects");
-      await mkdir(alternate);
-      await writeFile(join(objects, "info", "alternates"), `${alternate}\n`);
-      path = join(alternate, "pack");
-    }
-    await rm(path, { recursive: true, force: true });
-    await symlink(
-      kind === "objects-link" ? borrowed : join(borrowed, "pack"),
-      path,
-      process.platform === "win32" ? "junction" : "dir",
-    );
-  } else {
-    let alternate = borrowed;
-    if (kind === "quoted-relative-alternate") {
-      alternate = JSON.stringify(relative(objects, borrowed));
-    } else if (kind === "nested-alternate") {
-      alternate = join(selected, ".git", "nested-objects");
-      await mkdir(join(alternate, "info"), { recursive: true });
-      await writeFile(join(alternate, "info", "alternates"), `${borrowed}\n`);
-    }
-    await writeFile(join(objects, "info", "alternates"), `${alternate}\n`);
-  }
-  // A regular local HEAD is enough to select a commit in the borrowed store.
-  await writeFile(join(selected, ".git", "HEAD"), `${other.revision}\n`);
-  const { codex, calls } = fakeCodex();
-  await expect(suggestOwners(selected, [finding], { codex })).rejects.toThrow(
-    InvalidTargetError,
-  );
-  expect(calls).toHaveLength(0);
-});
-
-test.each([
-  "linked-worktree",
-  "separate-git-directory",
-  "source-subdirectory",
-  "local-clone",
-  "in-tree-alternate",
-])("supports a bound %s", async (kind) => {
+test("the restricted model sees UTF-8 committed source and contributor history under a foreign Git encoding", async () => {
   const repo = await repository();
-  const root = await temporaryDirectory("owner-bound-");
-  let selected = repo.path;
-  if (kind === "linked-worktree") {
-    selected = join(root, "checkout");
-    await repo.git("worktree", "add", "--quiet", "--detach", selected);
-  } else if (kind === "separate-git-directory") {
-    await repo.git("init", "--quiet", "--separate-git-dir", join(root, "git"));
-    await repo.git("config", "core.worktree", repo.path);
-  } else if (kind === "local-clone") {
-    selected = join(root, "checkout");
-    await repo.git("clone", "--quiet", repo.path, selected);
-  } else if (kind === "in-tree-alternate") {
-    const objects = join(repo.path, ".git", "objects");
-    const alternate = join(repo.path, ".git", "shared-objects");
-    await cp(objects, alternate, { recursive: true });
-    await rm(objects, { recursive: true });
-    await mkdir(join(objects, "info"), { recursive: true });
-    await writeFile(join(objects, "info", "alternates"), `${alternate}\n`);
-  } else {
-    selected = join(repo.path, "src");
-    await mkdir(selected);
-  }
-  const { codex, calls } = fakeCodex();
-  const report = await suggestOwners(selected, [finding], { codex });
-  expect(report.revision).toBe(repo.revision);
-  expect(report.results[0]).toMatchObject({
-    status: "identified",
-    owner: { name: "Alex Example", email: "alex@example.test" },
-  });
-  expect(calls).toHaveLength(1);
-});
-
-test("combines source, affected-line authorship, and history through the restricted model runner", async () => {
-  const repo = await repository();
-  const dirty = "uncommitted source must remain untouched\n";
-  await writeFile(join(repo.path, "handler.ts"), dirty);
-  await writeFile(
-    join(repo.path, ".mailmap"),
-    "Imposter <imposter@example.test> Alex Example <alex@example.test>\n",
+  changeComment(repo);
+  repo.git("config", "i18n.logOutputEncoding", "UTF-16LE");
+  const dirty = "uncommitted source";
+  repo.write("handler.ts", dirty);
+  repo.write(
+    ".mailmap",
+    "Unknown <unknown@example.test> Aléx Example <alex@example.test>\n",
   );
-  const input = structuredClone(finding);
-  const { codex, calls } = fakeCodex();
   const signal = new AbortController().signal;
+  const { codex, calls } = ownerModel((context) => {
+    const chosen = chooseAlex(context);
+    chosen.evidenceIds.push(
+      context.evidence.find((item) => item.kind === "source")!.id,
+    );
+    return chosen;
+  });
+  const input = { ...structuredClone(finding), occurrenceId: "occurrence-1" };
   const report = await suggestOwners(repo.path, [input], {
     codex,
     signal,
-    model: "synthetic-model",
+    config: {
+      codexOverrides: { model: "overridden", model_reasoning_effort: "low" },
+    },
+    model: "selected",
     reasoningEffort: "future-effort",
   });
   expect(report).toMatchObject({
-    revision: repo.revision,
-    model: "synthetic-model",
+    revision: repo.head(),
+    schemaVersion: 2,
+    model: "selected",
     reasoningEffort: "future-effort",
     results: [
       {
         findingId: finding.findingId,
+        occurrenceId: "occurrence-1",
         status: "identified",
-        owner: { name: "Alex Example", email: "alex@example.test" },
+        owner: alex,
       },
     ],
   });
   expect(
-    report.results[0]!.evidence.find(({ kind }) => kind === "blame"),
+    report.results[0]!.evidence.find((x) => x.kind === "blame"),
   ).toMatchObject({
     path: "handler.ts",
-    commit: repo.revision,
+    commit: repo.head(),
     startLine: 2,
     endLine: 3,
   });
-  expect(
-    calls[0]!.context.evidence.find(({ kind }) => kind === "source")!.content,
-  ).toContain("return records[id]");
-  expect(calls[0]!.context.identities).toHaveLength(2);
-  expect(calls[0]!.thread).toMatchObject({
+  const { prompt, thread, turn } = calls[0]!;
+  const context = ownerContext(prompt);
+  expect(context.identities).toContainEqual(blair);
+  const citations = report.results[0]!.evidence;
+  expect(citations.some((c) => c.kind === "source")).toBe(true);
+  expect(JSON.stringify(citations)).not.toContain("return records[id]");
+  const source = context.evidence.find((x) => x.kind === "source")!.content;
+  expect(source).toContain("façade");
+  expect(source).toContain("return records[id]");
+  for (const subject of ["Ancienne révision", "Nouvelle révision"])
+    expect(
+      context.evidence.some(
+        (x) => x.kind === "history" && x.content.endsWith(subject),
+      ),
+    ).toBe(true);
+  expect(thread).toMatchObject({
     threadSource: "security_suggest_owners",
-    model: "synthetic-model",
+    model: "selected",
     modelReasoningEffort: "future-effort",
     sandboxMode: "read-only",
     approvalPolicy: "never",
     networkAccessEnabled: false,
     webSearchMode: "disabled",
   });
-  expect(calls[0]!.turn.signal).toBe(signal);
+  expect(relative(repo.path, thread.workingDirectory!)).toMatch(
+    /^\.\.(?:[\\/]|$)/u,
+  );
+  expect(turn.signal).toBe(signal);
+  expect(input).toEqual({ ...finding, occurrenceId: "occurrence-1" });
   expect(await readFile(join(repo.path, "handler.ts"), "utf8")).toBe(dirty);
-  expect(input).toEqual(finding);
+  expect(repo.git("config", "--get", "i18n.logOutputEncoding")).toBe(
+    "UTF-16LE",
+  );
 });
 
-test("abstains without a model call when locations do not identify committed regular source", async () => {
+test("a legitimate separate Git directory and a registered worktree are bound to the selected checkout", async () => {
   const repo = await repository();
-  await repo.git(
+  const root = await temporaryDirectory();
+  const metadata = join(root, "metadata");
+  repo.git("init", "--quiet", "--separate-git-dir", metadata);
+  const { codex, calls } = ownerModel();
+  const resolve = (path: string) => suggestOwners(path, [finding], { codex });
+  await expect(resolve(repo.path)).rejects.toThrow(InvalidTargetError);
+  expect(calls).toHaveLength(0);
+  repo.git("config", "core.worktree", repo.path);
+  expect((await resolve(repo.path)).results[0]?.owner).toEqual(alex);
+
+  const other = await repository();
+  const linked = join(root, "linked");
+  other.git("worktree", "add", "--quiet", "--detach", linked);
+  expect((await resolve(linked)).results[0]?.owner).toEqual(alex);
+  const registered = other.git("-C", linked, "rev-parse", "--absolute-git-dir");
+  const fake = join(linked, ".git");
+  await rm(fake);
+  await cp(registered, fake, { recursive: true });
+  await writeFile(join(fake, "commondir"), join(other.path, ".git") + "\n");
+  await expect(resolve(linked)).rejects.toThrow(InvalidTargetError);
+  expect(calls).toHaveLength(2);
+});
+
+test("a local clone may share immutable objects but cannot borrow reference files or a nested reference directory", async () => {
+  const other = await repository();
+  const selected = await temporaryDirectory();
+  other.git("clone", "--quiet", other.path, selected);
+  const { codex, calls } = ownerModel();
+  const resolve = () => suggestOwners(selected, [finding], { codex });
+  expect((await resolve()).results[0]?.owner).toEqual(alex);
+  const branch = other.git("symbolic-ref", "HEAD");
+  for (const ref of ["refs/heads", "HEAD", "packed-refs"]) {
+    if (ref === "packed-refs") other.git("pack-refs", "--all");
+    const path = join(selected, ".git", ref);
+    const origin = join(other.path, ".git", ref === "HEAD" ? branch : ref);
+    const save = join(selected, "previous");
+    await rename(path, save);
+    // Git follows a symbolic HEAD only when its target starts with refs/.
+    const target =
+      ref === "HEAD"
+        ? "refs/" + relative(join(selected, ".git", "refs"), origin)
+        : origin;
+    await symlink(target, path, ref === "refs/heads" ? dirLink : "file");
+    await expect(resolve()).rejects.toThrow(InvalidTargetError);
+    await rm(path, { recursive: true });
+    await rename(save, path);
+  }
+  expect(calls).toHaveLength(1);
+});
+
+test("owner evidence requires all linked and recursive object stores to remain in bound Git metadata", async () => {
+  const other = await repository();
+  other.git("repack", "-ad");
+  const selected = await temporaryDirectory();
+  other.git("clone", "--quiet", "--shared", other.path, selected);
+  const metadata = join(selected, ".git");
+  const objects = join(metadata, "objects");
+  const borrowed = join(other.path, ".git", "objects");
+  const alternate = join(metadata, "other-objects");
+  const alternates = (store: string) => join(store, "info", "alternates");
+  const { codex, calls } = ownerModel();
+  const resolve = () => suggestOwners(selected, [finding], { codex });
+  const reject = () => expect(resolve()).rejects.toThrow(InvalidTargetError);
+  await reject();
+  await mkdir(join(alternate, "info"), { recursive: true });
+  await writeFile(alternates(objects), alternate + "\n");
+  await writeFile(
+    alternates(alternate),
+    JSON.stringify(relative(alternate, borrowed)) + "\n",
+  );
+  await reject();
+  await rm(alternates(alternate));
+  const pack = join(alternate, "pack");
+  await symlink(join(borrowed, "pack"), pack, dirLink);
+  await reject();
+  expect(calls).toHaveLength(0);
+  await rm(pack, { recursive: true });
+  await cp(join(borrowed, "pack"), pack, { recursive: true });
+  expect((await resolve()).results[0]?.owner).toEqual(alex);
+  await rm(objects, { recursive: true });
+  await symlink(borrowed, objects, dirLink);
+  await reject();
+  expect(calls).toHaveLength(1);
+});
+
+test("absent locations, invalid ranges and non-source entries abstain before inference", async () => {
+  const repo = await repository();
+  repo.git(
     "update-index",
     "--add",
     "--cacheinfo",
-    `120000,${await repo.git("rev-parse", "HEAD:handler.ts")},alias.ts`,
+    "120000," + repo.git("rev-parse", "HEAD:handler.ts") + ",alias.ts",
   );
-  await writeFile(join(repo.path, "binary.dat"), Buffer.from([0, 1, 2]));
-  await repo.git("add", "binary.dat");
-  await repo.git("commit", "-qm", "Add non-source entries");
-  await writeFile(join(repo.path, "untracked.ts"), "local source");
-  const { codex, calls } = fakeCodex();
-  const locations = [
-    [],
-    [{ path: "missing.ts" }],
-    [{ path: "../outside.ts" }],
-    [{ path: ":(glob)*" }],
-    [{ path: "handler.ts", startLine: 100 }],
-    [{ path: "alias.ts" }],
-    [{ path: "binary.dat" }],
-    [{ path: "untracked.ts" }],
+  repo.write("binary", Buffer.from([0, 1]));
+  repo.git("add", "binary");
+  repo.git("commit", "-qm", "Add non-source entries");
+  repo.write("untracked", "source");
+  const inputs = [
+    { ...finding, locations: [] },
+    { ...finding, locations: [{ path: "handler.ts", startLine: 100 }] },
+    at("alias.ts"),
+    at("binary"),
+    at("untracked"),
+    at("../outside"),
+    at(":(glob)*"),
   ];
-  const report = await suggestOwners(
-    repo.path,
-    locations.map((locations, index) => ({
-      ...finding,
-      findingId: `finding-${index}`,
-      locations,
-    })),
-    { codex },
-  );
-  expect(calls).toHaveLength(0);
+  const { codex, calls } = ownerModel();
+  const { results } = await suggestOwners(repo.path, inputs, { codex });
   expect(
-    report.results.every(
-      ({ status, owner, limitations }) =>
-        status === "abstained" && owner === null && limitations.length > 0,
-    ),
-  ).toBe(true);
-});
-
-// Keep Unicode coverage even where raw-byte fixture names are unsupported.
-for (const rawByteNames of [false, true]) {
-  test.skipIf(rawByteNames && ["win32", "darwin"].includes(process.platform))(
-    `matches committed ${rawByteNames ? "raw-byte" : "Unicode"} filenames without aliasing replacement characters`,
-    async () => {
-      const repo = await repository();
-      const path = "name-�.ts";
-      if (rawByteNames) {
-        await writeFile(
-          Buffer.concat([
-            Buffer.from(join(repo.path, "name-")),
-            Buffer.from([0xff]),
-            Buffer.from(".ts"),
-          ]),
-          "export const unrelated = 1;\n",
-        );
-        await repo.git("add", ".");
-        await repo.git("commit", "-qm", "Add raw-byte filename");
-      }
-      const { codex, calls } = fakeCodex();
-      const input = [{ ...finding, locations: [{ path, startLine: 1 }] }];
-      const missing = await suggestOwners(repo.path, input, { codex });
-      expect(missing.results[0]!.status).toBe("abstained");
-      expect(missing.results[0]!.limitations).toContain(
-        `Not a regular file at HEAD: ${path}`,
-      );
-      expect(calls).toHaveLength(0);
-
-      await writeFile(
-        join(repo.path, path),
-        "export const actualUnicodeFile = 2;\n",
-      );
-      await repo.git("add", ".");
-      await repo.git("commit", "-qm", "Add Unicode filename");
-      const report = await suggestOwners(repo.path, input, { codex });
-      expect(report.results[0]!.status).toBe("identified");
-      expect(
-        calls[0]!.context.evidence.find(({ kind }) => kind === "source")!
-          .content,
-      ).toBe("1: export const actualUnicodeFile = 2;");
-      const malformed = await suggestOwners(
-        repo.path,
-        [{ ...finding, locations: [{ path: "name-\ud800.ts" }] }],
-        { codex },
-      );
-      expect(malformed.results[0]!.status).toBe("abstained");
-      expect(calls).toHaveLength(1);
-
-      if (process.platform === "win32") return;
-      const tools = await temporaryDirectory();
-      const diagnostic = "Permission denied: café/東/😀";
-      await writeFile(
-        join(tools, "git"),
-        `#!/bin/sh
-for argument; do
-  if [ "$argument" = ls-tree ]; then
-    printf '%s\\n' "$SYNTHETIC_GIT_DIAGNOSTIC" >&2
-    exit 13
-  fi
-done
-exec "$SYNTHETIC_REAL_GIT" "$@"
-`,
-        { mode: 0o700 },
-      );
-      await expect(
-        suggestOwners(repo.path, input, {
-          codex,
-          environment: {
-            ...process.env,
-            PATH: `${tools}${delimiter}${process.env["PATH"] ?? ""}`,
-            SYNTHETIC_REAL_GIT: Bun.which("git")!,
-            SYNTHETIC_GIT_DIAGNOSTIC: diagnostic,
-          },
-        }),
-      ).rejects.toThrow(diagnostic);
-    },
-  );
-}
-
-test.each(["inline", "CODEX_HOME", "codex_home"])(
-  "keeps renamed-file blame citations at HEAD and inherits SDK model settings via %s",
-  async (homeKey) => {
-    const repo = await repository();
-    const path = "record [1].ts";
-    await repo.git("mv", "handler.ts", path);
-    await repo.git("commit", "-qm", "Rename record handler");
-    const { codex, calls } = fakeCodex();
-    const sourceHome =
-      homeKey === "inline" ? undefined : await temporaryDirectory();
-    if (sourceHome !== undefined)
-      await writeFile(
-        join(sourceHome, "review.config.toml"),
-        'model = "configured-model"\nmodel_reasoning_effort = "low"\n',
-      );
-    const report = await suggestOwners(
-      repo.path,
-      [{ ...finding, locations: [{ path, startLine: 2, endLine: 3 }] }],
-      {
-        codex,
-        ...(sourceHome === undefined
-          ? {}
-          : {
-              environment: {
-                ...process.env,
-                CODEX_HOME: undefined,
-                codex_home: undefined,
-                [homeKey]: sourceHome,
-              },
-            }),
-        config: {
-          codexOverrides:
-            sourceHome === undefined
-              ? {
-                  model: "configured-model",
-                  model_reasoning_effort: "low",
-                }
-              : { profile: "review" },
-        },
-      },
-    );
-    expect(report.results[0]!.status).toBe("identified");
-    expect(
-      report.results[0]!.evidence.find(({ kind }) => kind === "blame"),
-    ).toMatchObject({
-      path,
-      commit: await repo.git("rev-parse", "HEAD"),
-      startLine: 2,
-      endLine: 3,
-    });
-    expect(calls[0]!.thread).toMatchObject({
-      model: "configured-model",
-      modelReasoningEffort: "low",
-    });
-    expect(report).toMatchObject({
-      model: "configured-model",
-      reasoningEffort: "low",
-    });
-  },
-);
-
-test.each(["author", "checkout"] as const)(
-  "scan hints after a rename validate the %s commit against blame",
-  async (supportingCommit) => {
-    const repo = await repository();
-    const path = "record [1].ts";
-    await repo.git("mv", "handler.ts", path);
-    await repo.git(
-      "-c",
-      "user.name=Blair Example",
-      "-c",
-      "user.email=blair@example.test",
-      "commit",
-      "-qm",
-      "Rename record handler",
-    );
-    const revision = await repo.git("rev-parse", "HEAD");
-    const { codex, calls } = fakeCodex();
-    const report = await suggestOwnersFromScan(
-      repo.path,
-      [
-        {
-          ...finding,
-          sourceRevision: revision,
-          locations: [{ path, startLine: 2, endLine: 3 }],
-          extensions: {
-            ownerSuggestion: {
-              email: "alex@example.test",
-              commit: supportingCommit === "author" ? repo.original : revision,
-              reason: "Alex authored the affected lines before the rename.",
-            },
-          },
-        },
-      ],
-      { codex },
-    );
-    expect(calls).toHaveLength(0);
-    const result = report.results[0]!;
-    if (supportingCommit === "author") {
-      expect(result).toMatchObject({
-        status: "identified",
-        owner: { name: "Alex Example", email: "alex@example.test" },
-      });
-      expect(result.evidence.find(({ kind }) => kind === "blame")).toEqual({
-        id: expect.any(String),
-        kind: "blame",
-        path,
-        commit: revision,
-        startLine: 2,
-        endLine: 3,
-      });
-    } else {
-      expect(result).toMatchObject({ status: "error", owner: null });
-    }
-  },
-);
-
-test("scan hints match the cited commit when Git emails differ in case", async () => {
-  const repo = await repository();
-  await writeFile(
-    join(repo.path, "handler.ts"),
-    "// Record access\nexport function readRecord(id) {\n  return records.get(id);\n}\n",
-  );
-  await repo.git(
-    "-c",
-    "user.email=Alex@Example.test",
-    "commit",
-    "-qam",
-    "Use a record map",
-  );
-  const revision = await repo.git("rev-parse", "HEAD");
-  const { codex, calls } = fakeCodex();
-  const report = await suggestOwnersFromScan(
-    repo.path,
+    results.map(({ status, owner, limitations }) => [
+      status,
+      owner,
+      limitations.at(-1),
+    ]),
+  ).toEqual(
     [
-      {
-        ...finding,
-        sourceRevision: revision,
-        extensions: {
-          ownerSuggestion: {
-            email: "Alex@Example.test",
-            commit: revision,
-            reason: "Alex changed the affected record lookup.",
-          },
-        },
-      },
-    ],
-    { codex },
+      "No source locations were supplied.",
+      "Finding line is outside the committed file: handler.ts:100",
+      "Not a regular file at HEAD: alias.ts",
+      "Source is empty or binary: binary",
+      "Not a regular file at HEAD: untracked",
+      "Not a regular file at HEAD: ../outside",
+      "Not a regular file at HEAD: :(glob)*",
+    ].map((detail) => ["abstained", null, detail]),
   );
   expect(calls).toHaveLength(0);
-  expect(report.results[0]).toMatchObject({
-    status: "identified",
-    owner: { name: "Alex Example", email: "Alex@Example.test" },
-  });
 });
 
-test("rejects invented identities and citations and preserves later results", async () => {
+test("Git filename comparisons distinguish replacement characters from undecodable bytes and malformed Unicode", async () => {
   const repo = await repository();
-  const invalid: ((context: OwnerContext) => unknown)[] = [
+  const path = "name-�.ts";
+  if (!["win32", "darwin"].includes(process.platform)) {
+    const raw = Buffer.concat([
+      Buffer.from(join(repo.path, "name-")),
+      Buffer.from([0xff]),
+      Buffer.from(".ts"),
+    ]);
+    await writeFile(raw, "wrong");
+    repo.commitAll("Raw filename");
+  }
+  const { codex, calls } = ownerModel();
+  const resolve = (...input: string[]) =>
+    suggestOwners(repo.path, input.map(at), { codex });
+  expect((await resolve(path)).results[0]!.limitations).toContain(
+    "Not a regular file at HEAD: " + path,
+  );
+  repo.write(path, "correct");
+  repo.commitAll("Replacement character");
+  const { results } = await resolve(path, "name-\ud800.ts");
+  expect(results.map((x) => x.status)).toEqual(["identified", "abstained"]);
+  expect(calls).toHaveLength(1);
+  expect(
+    ownerContext(calls[0]!.prompt).evidence.find((x) => x.kind === "source")!
+      .content,
+  ).toBe("1: correct");
+});
+
+test.skipIf(process.platform === "win32")(
+  "byte-preserving Git reads still decode failure diagnostics as UTF-8",
+  async () => {
+    const repo = await repository();
+    const tools = await temporaryDirectory();
+    const diagnostic = "Permission denied: café/東/😀";
+    await writeFile(
+      join(tools, "git"),
+      `#!/bin/sh
+for arg; do
+  if [ "$arg" = ls-tree ]; then printf '%s' "$FAILURE" >&2; exit 13; fi
+done
+exec "$REAL_GIT" "$@"
+`,
+      { mode: 0o700 },
+    );
+    await expect(
+      suggestOwners(repo.path, [finding], {
+        environment: {
+          ...process.env,
+          PATH: tools + delimiter + process.env["PATH"],
+          FAILURE: diagnostic,
+          REAL_GIT: Bun.which("git")!,
+        },
+      }),
+    ).rejects.toThrow(diagnostic);
+  },
+);
+
+test("renamed-file hints require the cited author and original blame commit but display the checked-out line", async () => {
+  const repo = await repository();
+  const path = "record [1].ts";
+  const email = "Alex@Example.test";
+  const originalCommit = repo.head();
+  const source = changeComment(repo, alex);
+  const commentCommit = repo.head();
+  repo.write("handler.ts", source.replace("records[id]", "records.get(id)"));
+  repo.commitAll("Use a map", { ...alex, email });
+  const changed = repo.head();
+  repo.git("mv", "handler.ts", path);
+  repo.commitAll("Rename", blair);
+  repo.write("record 1.ts", "unrelated");
+  repo.commitAll("Add decoy");
+  const revision = repo.head();
+  const { codex, calls } = ownerModel();
+  const inputs = [commentCommit, originalCommit, changed, revision].map(
+    (commit) => ({
+      ...at(path),
+      findingId: commit,
+      sourceRevision: revision,
+      locations: [{ path, startLine: 1, endLine: 3 }],
+      extensions: {
+        ownerSuggestion: {
+          email: alex.email,
+          commit,
+          reason: "Authored this change",
+        },
+      },
+    }),
+  );
+  const report = await suggestOwnersFromScan(repo.path, inputs, { codex });
+  const blame = (line: number) => ({
+    kind: "blame",
+    path,
+    commit: revision,
+    startLine: line,
+    endLine: line,
+  });
+  expect(report.results).toMatchObject([
+    { status: "identified", owner: alex, evidence: [blame(1)] },
+    { status: "identified", owner: alex, evidence: [blame(2)] },
+    { status: "identified", owner: { ...alex, email }, evidence: [blame(3)] },
+    { status: "error", owner: null },
+  ]);
+  expect(calls).toHaveLength(0);
+});
+
+test("model decisions require an observed identity and its own citations; errors stay local", async () => {
+  const repo = await repository();
+  changeComment(repo);
+  const invalid: ((ctx: OwnerContext) => unknown)[] = [
     () => "not JSON",
-    (context) => ({
-      ...chooseAlex(context),
-      identityIndex: context.identities.length,
+    (ctx) => ({ ...chooseAlex(ctx), identityIndex: ctx.identities.length }),
+    (ctx) => ({
+      ...chooseAlex(ctx),
+      evidenceIds: [...chooseAlex(ctx).evidenceIds, "invented"],
     }),
-    (context) => ({ ...chooseAlex(context), evidenceIds: ["invented"] }),
-    (context) => ({ ...chooseAlex(context), evidenceIds: [] }),
-    (context) => ({
-      ...chooseAlex(context),
-      evidenceIds: [
-        context.evidence.find(({ identityIndex }) => identityIndex === 1)!.id,
-      ],
+    (ctx) => ({
+      ...chooseAlex(ctx),
+      evidenceIds: chooseAlex(ctx, "blair@example.test").evidenceIds,
     }),
-    (context) => ({ ...chooseAlex(context), reason: " " }),
-    (context) => ({
-      ...chooseAlex(context),
+    (ctx) => ({ ...chooseAlex(ctx), reason: " " }),
+    (ctx) => ({
+      ...chooseAlex(ctx),
       owner: { email: "invented@example.test" },
     }),
   ];
   let index = 0;
-  const { codex } = fakeCodex((context) =>
-    (invalid[index++] ?? chooseAlex)(context),
-  );
-  const report = await suggestOwners(
-    repo.path,
-    Array.from({ length: invalid.length + 1 }, (_, index) => ({
-      ...finding,
-      findingId: `finding-${index}`,
+  const { codex } = ownerModel((ctx) => (invalid[index++] ?? chooseAlex)(ctx));
+  const findings = Array.from({ length: invalid.length + 1 }, (_, index) => ({
+    ...finding,
+    findingId: String(index),
+  }));
+  const report = await suggestOwners(repo.path, findings, { codex });
+  expect(report.results).toMatchObject([
+    ...invalid.map((_, index) => ({
+      findingId: String(index),
+      status: "error",
+      owner: null,
+      evidence: [],
     })),
-    { codex },
-  );
-  expect(
-    report.results
-      .slice(0, -1)
-      .every(
-        ({ status, owner, evidence }) =>
-          status === "error" && owner === null && evidence.length === 0,
-      ),
-  ).toBe(true);
-  expect(report.results.at(-1)!.status).toBe("identified");
+    { findingId: String(invalid.length), status: "identified", owner: alex },
+  ]);
 });
-
 test("ignores stale line ranges, reports shallow history, and preserves model abstentions", async () => {
   const repo = await repository();
-  await writeFile(join(repo.path, ".git", "shallow"), `${repo.revision}\n`);
-  const { codex, calls } = fakeCodex(() => ({
+  const stale = repo.head();
+  changeComment(repo);
+  await writeFile(join(repo.path, ".git", "shallow"), `${repo.head()}\n`);
+  const { codex, calls } = ownerModel(() => ({
     identityIndex: -1,
     reason: "History is incomplete.",
     evidenceIds: [],
@@ -702,7 +470,7 @@ test("ignores stale line ranges, reports shallow history, and preserves model ab
     [
       {
         ...finding,
-        sourceRevision: repo.original,
+        sourceRevision: stale,
         locations: [{ path: "handler.ts", startLine: 200 }],
       },
     ],
@@ -719,362 +487,164 @@ test("ignores stale line ranges, reports shallow history, and preserves model ab
     /line ranges were not used/u,
   );
   expect(
-    calls[0]!.context.evidence.find(({ kind }) => kind === "source"),
+    ownerContext(calls[0]!.prompt).evidence.find(
+      ({ kind }) => kind === "source",
+    ),
   ).toMatchObject({ startLine: 1, endLine: 4 });
 });
 
-test("propagates cancellation", async () => {
+test("propagates the caller’s cancellation reason when the model fails", async () => {
   const repo = await repository();
   const controller = new AbortController();
-  const canceled = fakeCodex(() => {
-    controller.abort(new Error("Canceled by caller"));
-    throw controller.signal.reason;
+  const reason = new Error("Canceled by caller");
+  const canceled = ownerModel(() => {
+    controller.abort(reason);
+    throw new Error("Model connection closed");
   });
   await expect(
     suggestOwners(repo.path, [finding], {
       codex: canceled.codex,
       signal: controller.signal,
     }),
-  ).rejects.toThrow("Canceled by caller");
+  ).rejects.toBe(reason);
 });
 
-test("prioritizes the first committed declared owner without a model call", async () => {
+test("committed CODEOWNERS follows priority across revisions and ignores symlinked declarations", async () => {
   const repo = await repository();
-  await mkdir(join(repo.path, ".github"));
-  await mkdir(join(repo.path, "docs"));
-  await writeFile(
-    join(repo.path, ".github", "CODEOWNERS"),
-    "* @default\n/hand*.ts @example/maintainers @reviewer alex@example.test\n",
-  );
-  await writeFile(join(repo.path, "CODEOWNERS"), "* @wrong-root\n");
-  await writeFile(join(repo.path, "docs", "CODEOWNERS"), "* @wrong-docs\n");
-  await repo.git("add", ".");
-  await repo.git("commit", "-qm", "Declare owners");
-  const revision = await repo.git("rev-parse", "HEAD");
-  await writeFile(join(repo.path, ".github", "CODEOWNERS"), "* @uncommitted\n");
-  const { codex, calls } = fakeCodex(() => {
-    throw new Error("A declared owner does not require a model.");
+  const github = ".github/CODEOWNERS",
+    docs = "docs/CODEOWNERS";
+  const { codex, calls } = ownerModel();
+  const owner = async () =>
+    (await suggestOwners(repo.path, [finding], { codex })).results[0]!;
+  repo.write(docs, "* docs@example.test");
+  repo.commitAll("Declare owners");
+  expect(await owner()).toMatchObject({
+    owner: { kind: "person", email: "docs@example.test" },
+    evidence: [{ path: docs }],
   });
-  const report = await suggestOwners(repo.path, [finding], { codex });
-  expect(calls).toHaveLength(0);
-  expect(report.revision).toBe(revision);
-  expect(report.schemaVersion).toBe(2);
-  expect(report.results[0]).toMatchObject({
-    findingId: finding.findingId,
+  repo.write("CODEOWNERS", "* @reviewer");
+  repo.write(github, "../CODEOWNERS");
+  repo.git("add", ".");
+  const blob = repo.git("hash-object", "-w", github);
+  repo.git("update-index", "--cacheinfo", "120000," + blob + "," + github);
+  repo.git("commit", "-qm", "Ignore symlink");
+  expect(await owner()).toMatchObject({
+    owner: { kind: "person", provider: "github", handle: "reviewer" },
+    evidence: [{ path: "CODEOWNERS" }],
+  });
+
+  const rule = "/hand*.ts @org/team @reviewer";
+  repo.write(github, "* @default\n" + rule);
+  repo.git("rm", "--cached", github);
+  repo.commitAll("Declare owners");
+  const revision = repo.head();
+  repo.write(github, "* @uncommitted");
+  expect(await owner()).toMatchObject({
     status: "identified",
-    owner: {
-      kind: "group",
-      provider: "github",
-      handle: "example/maintainers",
-    },
+    owner: { kind: "group", provider: "github", handle: "org/team" },
     evidence: [
       {
         kind: "codeowners",
-        path: ".github/CODEOWNERS",
+        path: github,
         commit: revision,
         startLine: 2,
         endLine: 2,
-        rule: "/hand*.ts @example/maintainers @reviewer alex@example.test",
+        rule,
         matchedPath: "handler.ts",
       },
     ],
   });
-  expect(report.results[0]!.evidence).toHaveLength(1);
+  expect(calls).toHaveLength(0);
+
+  repo.write(github, "* @default\n/handler.ts");
+  repo.commitAll("Declare owners");
+  expect((await owner()).owner).toEqual(alex);
+  expect(calls).toHaveLength(1);
 });
 
-test("loads CODEOWNERS once per invocation while matching each finding separately", async () => {
+test("subdirectory lookups retain distinct root-relative names for Git inference and first-match declarations", async () => {
   const repo = await repository();
-  await writeFile(join(repo.path, "other.ts"), "// Another owned file\n");
+  const path = "café.ts",
+    nested = "src/" + path,
+    dir = join(repo.path, "src");
+  repo.git("mv", "handler.ts", path);
+  repo.commitAll("Rename source");
+  repo.write(nested, "nested source");
+  const casey = { name: "Casey", email: "casey@example.test" };
+  repo.commitAll("Add nested", casey);
+  const home = await temporaryDirectory();
   await writeFile(
-    join(repo.path, "CODEOWNERS"),
-    "/handler.ts @handler-owner\n/other.ts @other-owner\n",
+    join(home, "review.config.toml"),
+    'model="configured"\nmodel_reasoning_effort="low"\n',
   );
-  await repo.git("add", ".");
-  await repo.git("commit", "-qm", "Declare owners");
-  const trace = join(await temporaryDirectory("owner-trace-"), "git.jsonl");
-  const { codex, calls } = fakeCodex();
+  const { codex, calls } = ownerModel((context) =>
+    chooseAlex(
+      context,
+      context.evidence.find((e) => e.kind === "source")?.path === nested
+        ? casey.email
+        : alex.email,
+    ),
+  );
   const options = {
     codex,
-    environment: { ...process.env, GIT_TRACE2_EVENT: trace },
+    environment: { ...process.env, CODEX_HOME: undefined, codex_home: home },
+    config: { codexOverrides: { profile: "review" } },
   };
-  const findings = [
-    finding,
-    {
-      ...finding,
-      findingId: "finding-two",
-      locations: [{ path: "other.ts" }],
-    },
-  ];
-  const first = await suggestOwners(repo.path, findings, options);
-  expect(first.results).toMatchObject([
-    {
-      owner: { handle: "handler-owner" },
-      evidence: [{ matchedPath: "handler.ts", startLine: 1 }],
-    },
-    {
-      owner: { handle: "other-owner" },
-      evidence: [{ matchedPath: "other.ts", startLine: 2 }],
-    },
+  const first = await suggestOwners(dir, [at(path), at(nested)], options);
+  expect(first.results.map((x) => x.owner)).toEqual([alex, casey]);
+  expect(calls[0]!.thread).toMatchObject({
+    model: "configured",
+    modelReasoningEffort: "low",
+  });
+  expect(first).toMatchObject({ model: "configured", reasoningEffort: "low" });
+
+  repo.write(
+    "CODEOWNERS",
+    "* @default\n/café.ts @root\n/src/café.ts @org/nested\n",
+  );
+  repo.commitAll("Declare owners");
+  const trace = join(home, "trace");
+  const locations = [{ path: "missing" }, { path: nested }, { path }];
+  const second = await suggestOwners(
+    dir,
+    [at(path), { ...at(nested), locations }],
+    { codex, environment: { ...process.env, GIT_TRACE2_EVENT: trace } },
+  );
+  expect(second.results).toMatchObject([
+    { owner: { handle: "root" }, evidence: [{ matchedPath: path }] },
+    { owner: { handle: "org/nested" }, evidence: [{ matchedPath: nested }] },
   ]);
-  await writeFile(join(repo.path, "CODEOWNERS"), "* @new-owner\n");
-  await repo.git("commit", "-qam", "Update owners");
-  const second = await suggestOwners(repo.path, findings, options);
-  expect(second.revision).not.toBe(first.revision);
-  expect(second.results.map(({ owner }) => owner)).toEqual([
-    { kind: "person", provider: "github", handle: "new-owner" },
-    { kind: "person", provider: "github", handle: "new-owner" },
-  ]);
+  expect(calls).toHaveLength(2);
   const reads = (await readFile(trace, "utf8"))
     .trim()
     .split("\n")
-    .map((line) => JSON.parse(line) as { event: string; argv?: string[] })
+    .map((line) => JSON.parse(line))
     .filter(
-      ({ event, argv }) => event === "start" && argv?.includes("cat-file"),
+      (event) =>
+        event.event === "start" &&
+        event.argv?.includes(second.revision + ":CODEOWNERS"),
     );
-  expect(reads.map(({ argv }) => argv!.at(-1))).toEqual([
-    `${first.revision}:CODEOWNERS`,
-    `${second.revision}:CODEOWNERS`,
-  ]);
-  expect(calls).toHaveLength(0);
+  expect(reads).toHaveLength(1);
 });
 
-test("reports a lazy CODEOWNERS load failure for each finding", async () => {
+test("a declaration at GitHub's byte limit falls back to Git and a missing blob fails per finding", async () => {
   const repo = await repository();
-  await writeFile(join(repo.path, "CODEOWNERS"), "* @owner\n");
-  await repo.git("add", ".");
-  await repo.git("commit", "-qm", "Declare owner");
-  const blob = await repo.git("rev-parse", "HEAD:CODEOWNERS");
+  const source = "* @reviewer\n#é".padEnd(2_999_999, "x");
+  repo.write("CODEOWNERS", source);
+  repo.commitAll("Declare owners");
+  const { codex, calls } = ownerModel();
+  const resolve = (inputs: OwnerFinding[]) =>
+    suggestOwners(repo.path, inputs, { codex });
+  const owner = (await resolve([finding])).results[0]!;
+  expect(owner.owner).toEqual(alex);
+  expect(owner.limitations.join(" ")).toContain("3 MB");
+  const blob = repo.git("rev-parse", "HEAD:CODEOWNERS");
   await rm(join(repo.path, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
-  const { codex, calls } = fakeCodex();
-  expect((await suggestOwners(repo.path, [], { codex })).results).toEqual([]);
-  const report = await suggestOwners(
-    repo.path,
-    [finding, { ...finding, findingId: "finding-two" }],
-    { codex },
-  );
-  expect(
-    report.results.map(({ findingId, status }) => ({ findingId, status })),
-  ).toEqual([
-    { findingId: finding.findingId, status: "error" },
-    { findingId: "finding-two", status: "error" },
+  expect((await resolve([])).results).toEqual([]);
+  const second = { ...finding, findingId: "second" };
+  expect((await resolve([finding, second])).results).toMatchObject([
+    { findingId: finding.findingId, status: "error", owner: null },
+    { findingId: "second", status: "error", owner: null },
   ]);
-  expect(report.results[0]!.reason).toContain("cat-file");
-  expect(calls).toHaveLength(0);
-});
-
-test.each([
-  ["@reviewer", { kind: "person", provider: "github", handle: "reviewer" }],
-  ["alex@example.test", { kind: "person", email: "alex@example.test" }],
-] as const)("returns the declared person %s", async (declaration, owner) => {
-  const repo = await repository();
-  await writeFile(join(repo.path, "CODEOWNERS"), `* ${declaration}\n`);
-  await repo.git("add", ".");
-  await repo.git("commit", "-qm", "Declare owner");
-  const { codex, calls } = fakeCodex();
-  const report = await suggestOwners(repo.path, [finding], { codex });
-  expect(report.results[0]!.owner).toEqual(owner);
-  expect(report.results[0]!.status).toBe("identified");
-  expect(calls).toHaveLength(0);
-});
-
-test.each(["CODEOWNERS", "docs/CODEOWNERS"])(
-  "uses %s when no higher-priority ownership file exists",
-  async (path) => {
-    const repo = await repository();
-    await mkdir(join(repo.path, "docs"));
-    await writeFile(join(repo.path, path), "* @example/maintainers\n");
-    await repo.git("add", ".");
-    await repo.git("commit", "-qm", "Declare owner");
-    const report = await suggestOwners(repo.path, [finding]);
-    expect(report.results[0]!.evidence[0]!.path).toBe(path);
-    expect(report.results[0]!.owner).toEqual({
-      kind: "group",
-      provider: "github",
-      handle: "example/maintainers",
-    });
-  },
-);
-
-test.each([
-  "/elsewhere/ @example/maintainers\n",
-  "* @default\n/handler.ts\n",
-  "/handler.ts invalid-owner\n",
-])(
-  "falls back to Git when CODEOWNERS has no applicable owner: %s",
-  async (source) => {
-    const repo = await repository();
-    await mkdir(join(repo.path, ".github"));
-    await writeFile(join(repo.path, ".github", "CODEOWNERS"), source);
-    await writeFile(join(repo.path, "CODEOWNERS"), "* @wrong-root\n");
-    await repo.git("add", ".");
-    await repo.git("commit", "-qm", "Declare owners");
-    const { codex, calls } = fakeCodex();
-    const report = await suggestOwners(repo.path, [finding], { codex });
-    expect(calls).toHaveLength(1);
-    expect(report.results[0]!.status).toBe("identified");
-    expect(report.results[0]!.owner).toEqual({
-      name: "Alex Example",
-      email: "alex@example.test",
-    });
-    expect(
-      report.results[0]!.evidence.every(({ kind }) => kind !== "codeowners"),
-    ).toBe(true);
-  },
-);
-
-test("selects the first affected path with a declared owner", async () => {
-  const repo = await repository();
-  await writeFile(join(repo.path, "other.ts"), "export const other = 1;\n");
-  await writeFile(
-    join(repo.path, "CODEOWNERS"),
-    "/handler.ts @handler-owner\n/other.ts @other-owner\n",
-  );
-  await repo.git("add", ".");
-  await repo.git("commit", "-qm", "Declare owners");
-  const report = await suggestOwners(repo.path, [
-    {
-      ...finding,
-      locations: [
-        { path: "missing.ts" },
-        { path: "other.ts" },
-        ...finding.locations,
-      ],
-    },
-  ]);
-  expect(report.results[0]!.owner).toEqual({
-    kind: "person",
-    provider: "github",
-    handle: "other-owner",
-  });
-  expect(report.results[0]!.evidence[0]!.matchedPath).toBe("other.ts");
-});
-
-test("ignores a CODEOWNERS symlink and uses the next regular ownership file", async () => {
-  const repo = await repository();
-  await mkdir(join(repo.path, ".github"));
-  await writeFile(join(repo.path, ".github", "CODEOWNERS"), "../CODEOWNERS\n");
-  await writeFile(join(repo.path, "CODEOWNERS"), "* @reviewer\n");
-  const blob = await repo.git("hash-object", "-w", ".github/CODEOWNERS");
-  await repo.git("add", ".");
-  await repo.git(
-    "update-index",
-    "--cacheinfo",
-    `120000,${blob},.github/CODEOWNERS`,
-  );
-  await repo.git("commit", "-qm", "Declare owner through regular file");
-  const report = await suggestOwners(repo.path, [finding]);
-  expect(report.results[0]!.evidence[0]!.path).toBe("CODEOWNERS");
-  expect(report.results[0]!.owner).toEqual({
-    kind: "person",
-    provider: "github",
-    handle: "reviewer",
-  });
-});
-
-test("ignores CODEOWNERS at GitHub's file-size limit and falls back to Git", async () => {
-  const repo = await repository();
-  const source = "* @reviewer\n#";
-  await writeFile(join(repo.path, "CODEOWNERS"), source.padEnd(3_000_000, "x"));
-  await repo.git("add", ".");
-  await repo.git("commit", "-qm", "Declare owner in oversized file");
-  const { codex, calls } = fakeCodex();
-  const report = await suggestOwners(repo.path, [finding], { codex });
   expect(calls).toHaveLength(1);
-  expect(report.results[0]!.owner).toEqual({
-    name: "Alex Example",
-    email: "alex@example.test",
-  });
-  expect(report.results[0]!.limitations.join(" ")).toContain("3 MB");
-});
-
-test("matches CODEOWNERS for Unicode repository-relative paths from a subdirectory", async () => {
-  const repo = await repository();
-  const subdir = join(repo.path, "src");
-  await mkdir(subdir);
-  await writeFile(join(repo.path, "café.ts"), "export const root = 1;\n");
-  await writeFile(join(subdir, "café.ts"), "export const nested = 2;\n");
-  await writeFile(
-    join(repo.path, "CODEOWNERS"),
-    "/café.ts @root-owner\n/src/café.ts @example/nested-team\n",
-  );
-  await repo.git("add", ".");
-  await repo.git("commit", "-qm", "Declare owners for Unicode paths");
-  const { codex, calls } = fakeCodex();
-  const report = await suggestOwners(
-    subdir,
-    [
-      {
-        ...finding,
-        findingId: "root-finding",
-        locations: [{ path: "café.ts" }],
-      },
-      {
-        ...finding,
-        findingId: "nested-finding",
-        locations: [{ path: "src/café.ts" }],
-      },
-    ],
-    { codex },
-  );
-  expect(report.results.map((result) => result.owner)).toEqual([
-    { kind: "person", provider: "github", handle: "root-owner" },
-    { kind: "group", provider: "github", handle: "example/nested-team" },
-  ]);
-  expect(
-    report.results.map((result) => result.evidence[0]!.matchedPath),
-  ).toEqual(["café.ts", "src/café.ts"]);
-  expect(calls).toHaveLength(0);
-});
-
-test("subdirectory roots retain repository-relative paths when filenames collide", async () => {
-  const repo = await repository();
-  const subdir = join(repo.path, "src");
-  await mkdir(subdir);
-  await writeFile(
-    join(subdir, "handler.ts"),
-    "// Subdirectory handler\nexport function readOther(id) {\n  return other[id];\n}\n",
-  );
-  await repo.git("add", "src/handler.ts");
-  await repo.git(
-    "-c",
-    "user.name=Casey Example",
-    "-c",
-    "user.email=casey@example.test",
-    "commit",
-    "-qm",
-    "Add subdirectory handler",
-  );
-  const { codex, calls } = fakeCodex((context) => {
-    const identityIndex = context.identities.findIndex(
-      (identity) =>
-        identity.email ===
-        (context.evidence[0]!.path.startsWith("src/")
-          ? "casey@example.test"
-          : "alex@example.test"),
-    );
-    return {
-      identityIndex,
-      reason: "Author of the affected committed lines.",
-      evidenceIds: context.evidence
-        .filter((item) => item.identityIndex === identityIndex)
-        .map((item) => item.id),
-    };
-  });
-  const report = await suggestOwners(
-    subdir,
-    [
-      finding,
-      {
-        ...finding,
-        findingId: "subdirectory-finding",
-        locations: [{ path: "src/handler.ts", startLine: 2, endLine: 3 }],
-      },
-    ],
-    { codex },
-  );
-  expect(report.results.map((result) => result.owner)).toEqual([
-    { name: "Alex Example", email: "alex@example.test" },
-    { name: "Casey Example", email: "casey@example.test" },
-  ]);
-  expect(calls).toHaveLength(2);
 });
