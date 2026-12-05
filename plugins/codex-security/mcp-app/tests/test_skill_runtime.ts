@@ -53,7 +53,12 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
         "complete_codex_security_scan",
       ])
         assert.equal(text.includes(tool), topic !== "deep-scan", tool);
-      if (topic === "standard-scan") {
+      if (topic === "deep-scan") {
+        assert.match(text, /\brequest_user_input_async\b/);
+        assert.match(text, /“Start another Deep Scan\?”/);
+        assert.match(text, /\bconfirmedConcurrentScanIds\b/);
+      }
+      if (topic === "standard-scan" || topic === "deep-scan") {
         const args = surface ? [reader, topic, surface] : [reader, topic];
         assert.equal(
           execFileSync(process.execPath, args, { encoding: "utf8" }),
