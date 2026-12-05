@@ -89,7 +89,12 @@ class CaptureTests(unittest.TestCase):
                         "code_file_path": "lib/example.py",
                         "code_line_number": 9007199254740991,
                     },
-                    {**FINDING, **evidence, "finding_id": "demo:0001", "code_file_path": "other.py"},
+                    {
+                        **FINDING,
+                        **evidence,
+                        "finding_id": "demo:0001",
+                        "code_file_path": "other.py",
+                    },
                     {**FINDING, **evidence, "finding_id": "another"},
                     {**FINDING, **evidence, "finding_id": "blank"},
                 ],

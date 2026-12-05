@@ -27,7 +27,7 @@ def export(job, *chunks, state="FINISHED"):
     return [
         json.dumps({"export_id": job}),
         json.dumps({"export_id": job, "status": "PROCESSING"}),
-        json.dumps({"export_id": job, "status": state, "chunks_available": [3, 8][:len(chunks)]}),
+        json.dumps({"export_id": job, "status": state, "chunks_available": [3, 8][: len(chunks)]}),
         *chunks,
     ]
 
