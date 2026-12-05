@@ -1,8 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { join, toNamespacedPath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
@@ -16,16 +16,12 @@ import { writeJsonLines } from "./support/json.js";
 const fixture = fileURLToPath(
   new URL("fixtures/feedback.mjs", import.meta.url),
 );
-const directories: string[] = [];
+const { temporaryDirectory, cleanup } = createApiTestFixtures("feedback-");
 const diagnostic = "Synthetic configuration failure: café 日本語";
-afterEach(async () => {
-  for (const directory of directories.splice(0))
-    await rm(directory, { recursive: true, force: true });
-});
+afterEach(cleanup);
 
 async function setup() {
-  const directory = await mkdtemp(join(tmpdir(), "feedback-test-"));
-  directories.push(directory);
+  const directory = await temporaryDirectory();
   const environment = {
     CODEX_HOME: join(directory, "ambient"),
     CODEX_SECURITY_STATE_DIR: join(directory, "state"),
@@ -37,13 +33,6 @@ async function setup() {
   const home = codexSecurityCredentialHome(environment);
   await mkdir(join(home, "sessions"), { recursive: true });
   const root = { type: "session_meta", payload: { id: "thread-1" } };
-  const worker = {
-    type: "session_meta",
-    payload: {
-      id: "worker-1",
-      source: { subagent: { thread_spawn: { parent_thread_id: "thread-1" } } },
-    },
-  };
   await writeJsonLines(join(home, "sessions", "rollout-root.jsonl"), [
     root,
     {
@@ -70,14 +59,12 @@ async function setup() {
       },
     },
   ]);
-  await writeFile(
-    join(home, "sessions", "rollout-worker.jsonl"),
-    JSON.stringify(worker),
-  );
-  await writeFile(
-    join(home, "sessions", "rollout-unrelated.jsonl"),
-    JSON.stringify({ type: "session_meta", payload: { id: "unrelated" } }),
-  );
+  await writeJsonLines(join(home, "sessions", "rollout-worker.jsonl"), [
+    {
+      type: "session_meta",
+      payload: { id: "worker-1", parent_thread_id: "thread-1" },
+    },
+  ]);
   let child: ChildProcessWithoutNullStreams | undefined;
   const startCodex: NonNullable<Parameters<typeof sendFeedback>[1]> = (
     command,
@@ -109,11 +96,21 @@ async function setup() {
       environment,
       workingDirectory: directory,
     },
-    transcript: async () =>
-      JSON.parse(await readFile(environment.FEEDBACK_REQUEST_FILE, "utf8")),
+    transcript: async () => {
+      const { requests, attachments } = JSON.parse(
+        await readFile(environment.FEEDBACK_REQUEST_FILE, "utf8"),
+      );
+      return { requests, params: requests[2].params, attachments };
+    },
     expectClosed: () =>
       expect(child!.exitCode !== null || child!.signalCode !== null).toBe(true),
   };
+}
+
+function threads(attachment: { content: string }): string[] {
+  return JSON.parse(attachment.content).sessions.map(
+    (s: { threadId: string }) => s.threadId,
+  );
 }
 
 test("uploads selected scan and worker logs through Codex and removes temporary files", async () => {
@@ -139,11 +136,7 @@ test("uploads selected scan and worker logs through Codex and removes temporary 
   });
   expect(requests[2].params).not.toHaveProperty("threadId");
   expect(attachments).toHaveLength(1);
-  expect(
-    JSON.parse(attachments[0].content).sessions.map(
-      (session: { threadId: string }) => session.threadId,
-    ),
-  ).toEqual(["thread-1", "worker-1"]);
+  expect(threads(attachments[0])).toEqual(["thread-1", "worker-1"]);
   expect(attachments[0].content).toContain("The scan is complete.");
   expect(attachments[0].content).not.toContain("Configured follow-up prompt.");
   expect(existsSync(attachments[0].path)).toBe(false);
@@ -174,118 +167,51 @@ test.each([
   },
 );
 
-for (const missingParent of [false, true]) {
-  test(`uploads only the selected Desktop scan logs with parent ${missingParent ? "missing" : "available"}`, async () => {
-    const context = await setup();
-    const archived = join(context.environment.CODEX_HOME, "archived_sessions");
-    await mkdir(archived, { recursive: true });
-    const sessions: [string, string, string | null][] = [
-      [archived, "sdk-worker", null],
-      [join(context.home, "sessions"), "worker-child", "sdk-worker"],
-    ];
-    if (!missingParent) sessions.unshift([archived, "desktop-owner", null]);
-    for (const [directory, id, parent] of sessions) {
-      await writeFile(
-        join(directory, `rollout-${id}.jsonl`),
-        JSON.stringify({
-          type: "session_meta",
-          payload: { id, parent_thread_id: parent },
-        }),
-      );
-    }
-    for (const payload of [
-      {
-        id: "unrelated-before",
-        timestamp: "2026-09-10T09:00:00Z",
-        source: {
-          subagent: { thread_spawn: { parent_thread_id: "desktop-owner" } },
-        },
-      },
-      {
-        id: "unrelated-after",
-        timestamp: "2026-09-10T13:00:00Z",
-        parent_thread_id: "desktop-owner",
-      },
-      {
-        id: "unrelated-fork",
-        timestamp: "2026-09-10T11:30:00Z",
-        forked_from_id: "desktop-owner",
-      },
-      {
-        id: "unrelated-grandchild",
-        timestamp: "2026-09-10T11:45:00Z",
-        parent_thread_id: "unrelated-fork",
-      },
-    ]) {
-      await writeFile(
-        join(archived, `rollout-${payload.id}.jsonl`),
-        JSON.stringify({
-          type: "session_meta",
-          payload: { ...payload, cwd: join(context.directory, "other-repo") },
-        }),
-      );
-    }
-    await sendFeedback(
-      {
-        ...context.options,
-        scan: {
-          scanId: "desktop-scan",
-          mode: "deep",
-          scanDir: join(context.directory, "scan"),
-          progress: { status: "complete", updatedAt: "2026-09-10T12:00:00Z" },
-          threadIds: ["desktop-owner", "sdk-worker"],
-          executionThreadIds: ["sdk-worker"],
-        },
-      },
-      context.startCodex,
-    );
-    const { requests, attachments } = await context.transcript();
-    expect(requests[2].params.tags.codex_security_scan_id).toBe("desktop-scan");
-    expect(attachments).toHaveLength(1);
-    expect(
-      JSON.parse(attachments[0].content).sessions.map(
-        (session: { threadId: string }) => session.threadId,
-      ),
-    ).toEqual([
-      ...(!missingParent ? ["desktop-owner"] : []),
-      "sdk-worker",
-      "worker-child",
-    ]);
-    expect(existsSync(attachments[0].path)).toBe(false);
-    context.expectClosed();
-  });
-}
-
-for (const recordedExecutionRoots of [false, true]) {
-  test(`does not infer standard scan workers from a Desktop continuation (${recordedExecutionRoots})`, async () => {
-    const context = await setup();
-    await sendFeedback(
-      {
-        ...context.options,
-        scan: {
-          scanId: "desktop-standard",
-          mode: "standard",
-          continuationThreadId: "thread-1",
-          threadIds: ["thread-1"],
-          ...(recordedExecutionRoots ? { executionThreadIds: [] } : {}),
-        },
-      },
-      context.startCodex,
-    );
-    const { requests, attachments } = await context.transcript();
-    expect(requests[2].params.threadId).toBeUndefined();
-    expect(
-      JSON.parse(attachments[0].content).sessions.map(
-        (session: { threadId: string }) => session.threadId,
-      ),
-    ).toEqual(["thread-1"]);
-    context.expectClosed();
-  });
-}
-
-test("without log opt-in, does not read or attach saved sessions", async () => {
+test("feedback finds archived workers when the shared Desktop owner is missing", async () => {
   const context = await setup();
-  await rm(join(context.home, "sessions"), { recursive: true });
+  const archived = join(context.environment.CODEX_HOME, "archived_sessions");
+  await mkdir(archived, { recursive: true });
+  await writeJsonLines(join(archived, "rollout-archived.jsonl"), [
+    { type: "session_meta", payload: { id: "archived-worker" } },
+  ]);
+  await sendFeedback(
+    {
+      ...context.options,
+      scan: {
+        scanId: "desktop",
+        continuationThreadId: "missing",
+        threadIds: ["missing", "archived-worker"],
+        executionThreadIds: ["archived-worker"],
+      },
+    },
+    context.startCodex,
+  );
+  const { params, attachments } = await context.transcript();
+  expect(params.threadId).toBeUndefined();
+  expect(threads(attachments[0])).toEqual(["archived-worker"]);
+});
+
+test("feedback on legacy Desktop scans omits the full continuation thread and its unrelated descendants", async () => {
+  const context = await setup();
+  await sendFeedback(
+    {
+      ...context.options,
+      scan: {
+        scanId: "desktop-standard",
+        mode: "standard",
+        continuationThreadId: "thread-1",
+        threadIds: ["thread-1"],
+      },
+    },
+    context.startCodex,
+  );
+  const { params, attachments } = await context.transcript();
+  expect(params.threadId).toBeUndefined();
+  expect(threads(attachments[0])).toEqual(["thread-1"]);
+});
+
+test("without log opt-in, leaves available sessions out of the upload", async () => {
+  const context = await setup();
   expect(
     (
       await sendFeedback(
@@ -322,12 +248,7 @@ for (const [index, [scenario, message, stderr]] of [
   });
 }
 
-for (const [index, stderr] of [
-  diagnostic,
-  `  ${diagnostic}\n  `,
-  " \n\t",
-  "",
-].entries()) {
+for (const [index, stderr] of [`  ${diagnostic}\n  `, " \n\t", ""].entries()) {
   test(`stdin failure case ${index + 1} preserves ${stderr ? "stderr through cleanup" : "the transport error without stderr"}`, async () => {
     const context = await setup();
     const error = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });

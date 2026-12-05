@@ -1,6 +1,9 @@
+import { mkdir } from "node:fs/promises";
+import { scanRegistrationArguments } from "./workbench-command.js";
 import { join } from "node:path";
 import type { JsonObject } from "../../src/config.js";
-import { PLUGIN_ROOT } from "../plugin-root.js";
+import { readJson, writeJson } from "./json.js";
+import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
 import { runCommand } from "./shell.js";
 
 const setupProgram = String.raw`
@@ -43,4 +46,68 @@ export async function runWorkbenchFixtureCommands(
       cause: result.error,
     });
   return JSON.parse(result.stdout) as JsonObject[];
+}
+
+/** Give the example draft the identity of a real workbench registration. */
+export async function copyRegisteredDraft(
+  scanDir: string,
+  scanId: string,
+  target: JsonObject = { kind: "directory_snapshot" },
+  completedAt?: string,
+) {
+  await copyCompletedScanFixture(scanDir);
+  const manifestPath = join(scanDir, "scan-manifest.json");
+  const manifest = await readJson<{ scan: JsonObject }>(manifestPath);
+  manifest.scan["id"] = scanId;
+  manifest.scan["target"] = target;
+  delete manifest.scan["artifacts"];
+  if (completedAt !== undefined) manifest.scan["completedAt"] = completedAt;
+  await writeJson(manifestPath, manifest);
+  const findingsPath = join(scanDir, "findings.json");
+  const findings = await readJson<{ scanId: string; findings: JsonObject[] }>(
+    findingsPath,
+  );
+  findings.scanId = scanId;
+  findings.findings[0]!["identity"] = { anchor: scanId };
+  findings.findings[0]!["locations"] = [
+    { path: "src/extract.py", startLine: 1, endLine: 1, role: "root_control" },
+  ];
+  await writeJson(findingsPath, findings);
+  const coveragePath = join(scanDir, "coverage.json");
+  await writeJson(coveragePath, {
+    ...(await readJson<JsonObject>(coveragePath)),
+    scanId,
+  });
+}
+
+export async function registerFixtureScans(
+  python: string,
+  environment: NodeJS.ProcessEnv,
+  scans: { target: string; scanDir: string }[],
+) {
+  for (const { scanDir } of scans) await mkdir(scanDir, { mode: 0o700 });
+  const registrations = await runWorkbenchFixtureCommands(
+    python,
+    environment,
+    scans.map(({ target, scanDir }) =>
+      scanRegistrationArguments(target, scanDir),
+    ),
+  );
+  return scans.map((scan, index) => ({
+    ...scan,
+    registered: registrations[index]!,
+    scanId: registrations[index]!["scanId"] as string,
+  }));
+}
+
+export function completeFixtureScans(
+  python: string,
+  environment: NodeJS.ProcessEnv,
+  scans: { scanId: string }[],
+) {
+  return runWorkbenchFixtureCommands(
+    python,
+    environment,
+    scans.map(({ scanId }) => ["complete-scan", "--scan-id", scanId]),
+  );
 }

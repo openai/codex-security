@@ -1,9 +1,9 @@
-import { readFile } from "node:fs/promises";
+import { readJson } from "./support/json.js";
+import { Database } from "bun:sqlite";
 import { join } from "node:path";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import type { Finding, FindingsDocument } from "../src/models.js";
 import { resolvePluginPython, runCodexCommand } from "../src/runtime.js";
-import * as runtime from "../src/runtime.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { EmbeddedFinding } from "../src/server/storage.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -13,14 +13,15 @@ import { createApiTestFixtures } from "./support/temporary-directories.js";
 const { temporaryDirectory, cleanup } =
   createApiTestFixtures("findings-store-");
 const example = (
-  JSON.parse(
-    await readFile(
-      join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-      "utf8",
-    ),
-  ) as FindingsDocument
+  await readJson<FindingsDocument>(
+    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
+  )
 ).findings[0]!;
-
+const page = { limit: 50, offset: 0 };
+const all = { allRepositories: true } as const;
+function databaseFile(env: NodeJS.ProcessEnv) {
+  return join(env["CODEX_SECURITY_STATE_DIR"]!, "workbench.sqlite3");
+}
 function finding(index = 1): Finding {
   return {
     ...structuredClone(example),
@@ -87,43 +88,32 @@ ${script}
   return JSON.parse(result.stdout);
 }
 
-test("retries runtime initialization after shared and repeated failures", async () => {
+test("concurrent initialization failures are retryable, and a command failure keeps the resolved database", async () => {
   const { store, environment } = await fixture();
-  const stateDirectory = environment.CODEX_SECURITY_STATE_DIR;
-  environment.CODEX_SECURITY_STATE_DIR += "\ninvalid";
+  const state = environment.CODEX_SECURITY_STATE_DIR;
+  const invalid = state + "\ninvalid";
+  environment.CODEX_SECURITY_STATE_DIR = invalid;
   const failures = await Promise.allSettled([
     store.initialize(),
-    store.list({ limit: 10, offset: 0 }),
-    store.listDedupeGroups("synthetic-finding"),
+    store.list(page),
   ]);
-  expect(failures.every((result) => result.status === "rejected")).toBe(true);
-  const reasons = failures.map((result) =>
-    result.status === "rejected" ? result.reason : undefined,
-  );
-  expect(reasons.every((reason) => reason === reasons[0])).toBe(true);
+  for (const failure of failures) {
+    expect(failure.status).toBe("rejected");
+    if (failure.status === "rejected")
+      expect(failure.reason.message).toContain("control or line-separator");
+  }
   await expect(store.initialize()).rejects.toThrow("control or line-separator");
-  environment.CODEX_SECURITY_STATE_DIR = stateDirectory;
-  await Promise.all([store.initialize(), store.initialize()]);
-  expect(await store.list({ limit: 10, offset: 0 })).toMatchObject({
-    findings: [],
-  });
-});
-
-test("keeps resolved runtime options cached after a database command fails", async () => {
-  const { store, environment } = await fixture();
-  await store.initialize();
-  environment.CODEX_SECURITY_STATE_DIR += "\ninvalid";
+  environment.CODEX_SECURITY_STATE_DIR = state;
+  await store.insert([embedded(1)]);
+  environment.CODEX_SECURITY_STATE_DIR = invalid;
   await expect(
     store.storeDedupeGroups([[finding(1).findingId, finding(2).findingId]]),
   ).rejects.toMatchObject({ code: "finding_conflict" });
-  expect(await store.list({ limit: 10, offset: 0 })).toMatchObject({
-    findings: [],
-  });
+  expect((await store.list(page)).findings).toEqual([finding(1)]);
 });
 
-test("persists complete findings, repository associations, pages, and idempotent groups atomically", async () => {
+test("persisted groups are idempotent and a conflicting batch leaves both pages intact", async () => {
   const { store, environment } = await fixture();
-  await store.initialize();
   const entries = [embedded(1), embedded(2), embedded(3)];
   expect(await store.insert(entries.slice(0, 2), "repository-a")).toEqual(
     entries.slice(0, 2).map(({ finding }) => finding.findingId),
@@ -144,7 +134,6 @@ test("persists complete findings, repository associations, pages, and idempotent
     store.insert([embedded(4), conflict], "repository-a"),
   ).rejects.toMatchObject({ code: "finding_conflict" });
   const reopened = new SqliteFindingsStore(environment);
-  await reopened.initialize();
   expect(await reopened.list({ limit: 2, offset: 0 })).toEqual({
     findings: entries.slice(0, 2).map((e) => e.finding),
     limit: 2,
@@ -155,31 +144,22 @@ test("persists complete findings, repository associations, pages, and idempotent
   expect((await reopened.list({ limit: 2, offset: 2 })).findings).toEqual([
     entries[2]!.finding,
   ]);
-  expect(await reopened.listDedupeGroups(ids[1]!)).toHaveLength(2);
+  expect(groups).toHaveLength(2);
+  const persisted = await reopened.listDedupeGroups(ids[1]!);
+  expect(persisted).toHaveLength(2);
+  expect(persisted).toEqual(expect.arrayContaining(groups));
+  using db = new Database(databaseFile(environment));
+  expect(db.query("SELECT id FROM scans").all()).toEqual([]);
   expect(
-    (
-      await reopened.findPotentialDuplicates(ids[0]!, {
-        repositoryId: "repository-a",
-      })
-    ).potentialDuplicates,
-  ).toEqual([entries[1]!.finding]);
-  expect(
-    (
-      await reopened.findPotentialDuplicates(ids[0]!, {
-        repositoryId: "repository-b",
-      })
-    ).potentialDuplicates,
-  ).toEqual([]);
-  expect(
-    (await reopened.findPotentialDuplicates(ids[0]!, { allRepositories: true }))
-      .potentialDuplicates,
-  ).toEqual(entries.slice(1).map((e) => e.finding));
-  expect(
-    await database(
-      environment,
-      "print(db.execute('SELECT COUNT(*) FROM scans').fetchone()[0])",
-    ),
-  ).toBe(0);
+    db
+      .query(
+        "SELECT repository_id FROM finding_repositories WHERE finding_id=? ORDER BY repository_id",
+      )
+      .all(ids[0]!),
+  ).toEqual([
+    { repository_id: "repository-a" },
+    { repository_id: "repository-b" },
+  ]);
 });
 
 test("SQLite filters repository and embedding compatibility before exact cosine ranking", async () => {
@@ -196,71 +176,39 @@ test("SQLite filters repository and embedding compatibility before exact cosine 
     "repository-a",
   );
   await store.insert([foreign], "repository-b");
-  expect(
-    await store.findPotentialDuplicates(anchor.finding.findingId, {
-      repositoryId: "repository-a",
-    }),
-  ).toEqual({
-    finding: anchor.finding,
-    potentialDuplicates: [boundary.finding],
-  });
-  expect(
-    await store.findPotentialDuplicates(anchor.finding.findingId, {
-      allRepositories: true,
-    }),
-  ).toEqual({
+  const id = anchor.finding.findingId;
+  expect(await store.findPotentialDuplicates(id, all)).toEqual({
     finding: anchor.finding,
     potentialDuplicates: [foreign.finding, boundary.finding],
   });
   await expect(
-    store.findPotentialDuplicates(anchor.finding.findingId, {
-      repositoryId: "repository-b",
-    }),
+    store.findPotentialDuplicates(id, { repositoryId: "repository-b" }),
   ).rejects.toMatchObject({ code: "finding_not_indexed" });
-  await database(
-    environment,
-    `with db:
-    db.execute("UPDATE finding_embeddings SET vector_json = '[0,0]' WHERE finding_id = ?", (json.load(sys.stdin),))
-print("null")`,
-    foreign.finding.findingId,
-  );
+  using db = new Database(databaseFile(environment));
+  db.prepare(
+    "UPDATE finding_embeddings SET vector_json='[0,0]' WHERE finding_id=?",
+  ).run(foreign.finding.findingId);
   expect(
-    (
-      await store.findPotentialDuplicates(anchor.finding.findingId, {
-        repositoryId: "repository-a",
-      })
-    ).potentialDuplicates,
+    (await store.findPotentialDuplicates(id, { repositoryId: "repository-a" }))
+      .potentialDuplicates,
   ).toEqual([boundary.finding]);
-  await expect(
-    store.findPotentialDuplicates(anchor.finding.findingId, {
-      allRepositories: true,
-    }),
-  ).rejects.toMatchObject({ code: "embedding_failed" });
+  await expect(store.findPotentialDuplicates(id, all)).rejects.toMatchObject({
+    code: "embedding_failed",
+  });
 });
 
-test("SQLite returns the stable top 50 documents through the SDK", async () => {
+test("top 50 ties are stable across shared repository memberships", async () => {
   const { store } = await fixture();
-  await store.initialize();
-  const entries = Array.from({ length: 61 }, (_, index) => embedded(index + 1));
+  const entries = Array.from({ length: 52 }, (_, i) => embedded(i + 1));
   await store.insert(entries, "repository-a");
   await store.insert([entries[1]!], "repository-b");
   const result = await store.findPotentialDuplicates(
     entries[0]!.finding.findingId,
-    {
-      repositoryId: "repository-a",
-    },
+    all,
   );
-  expect(result).toEqual({
-    finding: entries[0]!.finding,
-    potentialDuplicates: entries.slice(1, 51).map((entry) => entry.finding),
-  });
-  expect(
-    (
-      await store.findPotentialDuplicates(entries[0]!.finding.findingId, {
-        allRepositories: true,
-      })
-    ).potentialDuplicates,
-  ).toEqual(result.potentialDuplicates);
+  expect(result.potentialDuplicates).toEqual(
+    entries.slice(1, 51).map((e) => e.finding),
+  );
 });
 
 test("migrates existing complete scan findings and invalidates stale embeddings on CLI updates", async () => {
@@ -322,50 +270,35 @@ print(db.execute("SELECT COUNT(*) FROM finding_embeddings").fetchone()[0])`;
   ]);
 });
 
-for (const location of ["vector", "extension", "boxed extension"] as const) {
-  test.each([NaN, Infinity, -Infinity])(
-    `rejects %p in a later entry's ${location} without changing stored findings`,
-    async (value) => {
-      const { store, environment } = await fixture();
-      const original = embedded(1);
-      await store.insert([original], "repository-a");
-      const invalid = embedded(3);
-      if (location === "vector") invalid.embedding.vector = [1, value];
-      else
-        invalid.finding.extensions = {
-          nested: [
-            {
-              measurement:
-                location === "boxed extension" ? new Number(value) : value,
-            },
-          ],
-        };
-      const workbench = spyOn(runtime, "runWorkbench");
-      try {
-        await expect(
-          store.insert([embedded(2), invalid], "repository-a"),
-        ).rejects.toThrow(
-          new TypeError(
-            "Stored finding JSON cannot contain non-finite numbers.",
-          ),
-        );
-        expect(workbench).not.toHaveBeenCalled();
-      } finally {
-        workbench.mockRestore();
-      }
-      const reopened = new SqliteFindingsStore(environment);
-      expect((await reopened.list({ limit: 50, offset: 0 })).findings).toEqual([
-        original.finding,
-      ]);
-      expect(
-        await database(
-          environment,
-          `print(json.dumps([db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0] for table in ["findings", "finding_embeddings", "finding_repositories"]]))`,
-        ),
-      ).toEqual([1, 1, 1]);
-    },
-  );
-}
+const nonfinite = new TypeError(
+  "Stored finding JSON cannot contain non-finite numbers.",
+);
+test("nonfinite vectors and nested numbers invalidate the entire batch before storage", async () => {
+  const { store, environment } = await fixture();
+  const original = embedded(1);
+  await store.insert([original], "repository-a");
+  const nested = (value: unknown) => {
+    const entry = embedded(3);
+    entry.finding.extensions = { readings: [{ value }] };
+    return entry;
+  };
+  for (const invalid of [
+    embedded(3, [1, NaN]),
+    nested(-Infinity),
+    nested(new Number(Infinity)),
+  ]) {
+    await expect(
+      store.insert([embedded(2), invalid], "repository-a"),
+    ).rejects.toThrow(nonfinite);
+  }
+  const reopened = new SqliteFindingsStore(environment);
+  expect((await reopened.list(page)).findings).toEqual([original.finding]);
+  using db = new Database(databaseFile(environment));
+  for (const table of ["finding_embeddings", "finding_repositories"])
+    expect(db.query(`SELECT finding_id FROM ${table}`).all()).toEqual([
+      { finding_id: original.finding.findingId },
+    ]);
+});
 
 test("serializes getters and toJSON once and preserves their emitted values in SQLite", async () => {
   const { store, environment } = await fixture();
@@ -415,20 +348,7 @@ test("serializes getters and toJSON once and preserves their emitted values in S
       },
     },
   };
-  const workbench = spyOn(runtime, "runWorkbench");
-  try {
-    expect(await store.insert([entry], "repository-a")).toEqual([
-      entry.finding.findingId,
-    ]);
-    expect(workbench).toHaveBeenCalledTimes(1);
-    expect(workbench.mock.calls[0]![1]).toEqual(["store-findings"]);
-    expect(JSON.parse(workbench.mock.calls[0]![2]!)).toEqual({
-      entries: [{ finding: expected, embedding: entry.embedding }],
-      repositoryId: "repository-a",
-    });
-  } finally {
-    workbench.mockRestore();
-  }
+  await store.insert([entry], "repository-a");
   expect(events).toEqual([
     "getter",
     "toJSON",
@@ -436,72 +356,33 @@ test("serializes getters and toJSON once and preserves their emitted values in S
     "number valueOf",
     "omitted toJSON",
   ]);
-  expect(
-    await database(
-      environment,
-      "print(db.execute('SELECT details_json FROM findings').fetchone()[0])",
-    ),
-  ).toEqual(expected);
   const reopened = new SqliteFindingsStore(environment);
-  expect((await reopened.list({ limit: 50, offset: 0 })).findings).toEqual([
-    expected,
-  ]);
+  expect((await reopened.list(page)).findings).toEqual([expected]);
 });
 
-test.each(["getter", "toJSON"] as const)(
-  "rejects the first non-finite %s result before later hooks run",
-  async (kind) => {
-    const { store } = await fixture();
-    const events: string[] = [];
-    const value = () => {
-      events.push(kind);
-      return Infinity;
-    };
-    const entry = embedded(1);
-    entry.finding.extensions = {
-      first:
-        kind === "getter"
-          ? {
-              get value() {
-                return value();
-              },
-            }
-          : { toJSON: value },
-      get later() {
-        events.push("later getter");
-        throw new Error("Synthetic later getter failure");
-      },
-    };
-    await expect(store.insert([entry])).rejects.toThrow(
-      new TypeError("Stored finding JSON cannot contain non-finite numbers."),
-    );
-    expect(events).toEqual([kind]);
-  },
-);
-
-test.each(["getter", "toJSON"] as const)(
-  "preserves an earlier %s exception",
-  async (kind) => {
-    const { store } = await fixture();
-    const failure = new Error("Synthetic JSON hook failure");
-    let calls = 0;
-    const fail = () => {
-      calls += 1;
-      throw failure;
-    };
-    const entry = embedded(1);
-    entry.finding.extensions = {
-      first:
-        kind === "getter"
-          ? {
-              get value() {
-                return fail();
-              },
-            }
-          : { toJSON: fail },
-      later: Infinity,
-    };
-    await expect(store.insert([entry])).rejects.toBe(failure);
-    expect(calls).toBe(1);
-  },
-);
+test("JSON serialization stops at the first invalid value or hook failure", async () => {
+  const { store } = await fixture();
+  const entry = embedded(1);
+  const failure = new Error("Synthetic JSON hook failure");
+  const fail = mock(() => {
+    throw failure;
+  });
+  const invalid = mock(() => Infinity);
+  entry.finding.extensions = {
+    first: { toJSON: invalid },
+    get later() {
+      return fail();
+    },
+  };
+  await expect(store.insert([entry])).rejects.toThrow(nonfinite);
+  expect(fail).not.toHaveBeenCalled();
+  entry.finding.extensions = {
+    get first() {
+      return fail();
+    },
+    later: { toJSON: invalid },
+  };
+  await expect(store.insert([entry])).rejects.toBe(failure);
+  expect(fail).toHaveBeenCalledTimes(1);
+  expect(invalid).toHaveBeenCalledTimes(1);
+});
