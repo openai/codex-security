@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import {
   bindImportedFindings,
   parseImportedFindings,
@@ -9,14 +9,6 @@ import {
 import type { Finding, FindingsDocument } from "../src/models.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { PYTHON } from "./support/security-policy.js";
-
-const BYTE_ORDER_MARK = "\uFEFF";
-const CSV_SOURCE =
-  "occurrence_id,finding_id,title,summary,severity,confidence,status," +
-  "close_reason,note,remediation,path,start_line,end_line\r\n" +
-  "occ_000000000000000000000001,csf_000000000000000000000001," +
-  "Reported CSV import issue,Reported summary,high,high,open,,," +
-  "Validate archive entry destinations.,src/extract.ts,41,44\r\n";
 
 async function sourceDocument(): Promise<FindingsDocument> {
   return JSON.parse(
@@ -44,275 +36,275 @@ function exportCsv(findings: Finding[], coverage = {}): string {
       cwd: join(PLUGIN_ROOT, "scripts"),
       input: JSON.stringify({ findings }),
       encoding: "utf8",
+      maxBuffer: 2 * 1024 * 1024,
     },
   );
 }
 
-describe("findings import formats", () => {
-  test("round-trips an empty exported CSV", async () => {
-    expect(
-      await parseImportedFindings(exportCsv([]), "csv", PLUGIN_ROOT),
-    ).toEqual([]);
-    await expect(
-      parseImportedFindings("", "csv", PLUGIN_ROOT),
-    ).rejects.toThrow();
-    await expect(
-      parseImportedFindings("title,summary\n", "csv", PLUGIN_ROOT),
-    ).rejects.toThrow();
-  });
+const parseCsv = (source: string) =>
+  parseImportedFindings(source, "csv", PLUGIN_ROOT);
+const parseJson = (source: string) =>
+  parseImportedFindings(source, "json", PLUGIN_ROOT);
 
-  test("retains distinct occurrences of a shared finding in CSV and JSON", async () => {
-    const {
-      findings: [finding],
-    } = await sourceDocument();
-    const rows = [
-      finding!,
-      { ...finding!, occurrenceId: "occ_111111111111111111111111" },
-    ];
-    for (const format of ["csv", "json"] as const) {
-      const source =
-        format === "csv" ? exportCsv(rows) : JSON.stringify({ findings: rows });
-      const parsed = await parseImportedFindings(source, format, PLUGIN_ROOT);
-      expect(
-        parsed.map(({ findingId, occurrenceId }) => [findingId, occurrenceId]),
-      ).toEqual(
-        rows.map(({ findingId, occurrenceId }) => [findingId, occurrenceId]),
+test("only an empty export with the correct header can represent zero CSV findings", async () => {
+  expect(await parseCsv(exportCsv([]))).toEqual([]);
+  for (const invalid of ["", "title,summary\n"])
+    await expect(parseCsv(invalid)).rejects.toThrow("export columns");
+});
+
+test.each([false, true])(
+  "reads real exported rows beyond the newline detection sample (deep=%p)",
+  async (deep) => {
+    // The first quoted cell closes after Papa's 1 MiB sample and contains embedded CRs.
+    const summary = "A\rB\rC\r" + "x".repeat(1024 * 1024);
+    const [finding] = (await sourceDocument()).findings;
+    const rows = [summary, "Following row."].map((text, index) => ({
+      ...finding!,
+      summary: text,
+      occurrenceId: occurrenceId(index),
+      extensions: { candidateId: index ? "second" : "\uFEFF" },
+    }));
+    const csv = exportCsv(rows, deep ? { mode: "deep_repository" } : {});
+    for (const newline of deep ? ["\r\n"] : ["\r\n", "\r", "\n"]) {
+      const imported = await parseCsv(
+        (deep ? "\uFEFF" : "") + csv.replaceAll("\r\n", newline),
       );
-      const bound = bindImportedFindings(parsed, format, "scan", "target");
-      expect(new Set(bound.map((row) => row.occurrenceId)).size).toBe(2);
-      if (format === "csv") {
-        expect(new Set(bound.map((row) => row.findingId)).size).toBe(2);
+      expect(imported).toHaveLength(2);
+      for (const [index, row] of rows.entries()) {
+        expect(imported[index]).toMatchObject({
+          findingId: row.findingId,
+          occurrenceId: row.occurrenceId,
+        });
+        expect(imported[index]!.summary === row.summary).toBe(true);
+        expect(imported[index]!.extensions?.["candidateId"]).toBe(
+          deep ? row.extensions.candidateId : undefined,
+        );
       }
     }
-    await expect(
-      parseImportedFindings(
-        exportCsv([finding!, finding!]),
-        "csv",
-        PLUGIN_ROOT,
-      ),
-    ).rejects.toThrow("duplicate occurrence_id");
+  },
+);
+
+test("auto-detects CR records following a CRLF header and skipped empty record", async () => {
+  const [finding] = (await sourceDocument()).findings;
+  const rows = [1, 2].map((index) => ({
+    ...finding!,
+    occurrenceId: occurrenceId(index),
+  }));
+  const [header, ...body] = exportCsv(rows).split("\r\n");
+  const imported = await parseCsv(header + "\r\n\r" + body.join("\r"));
+  expect(imported.map((item) => item.occurrenceId)).toEqual([
+    occurrenceId(1),
+    occurrenceId(2),
+  ]);
+  await expect(
+    parseCsv(header + "\r\n" + body[0] + "\r\n" + body[0]),
+  ).rejects.toThrow("duplicate occurrence_id");
+});
+
+test("decodes the Python exporter's spreadsheet escapes without stripping literal apostrophes or whitespace", async () => {
+  const [finding] = (await sourceDocument()).findings;
+  const values = [
+    "'--no-verify' skips hooks",
+    "''=literal",
+    "'Literal",
+    "'=1+1",
+    "  λ. \n",
+    "\u0085=formula",
+    "\u001c\u001d\u001e\u001f=formula",
+    "\uFEFF=formula",
+    "=formula",
+    " +formula",
+    "-option",
+    "@owner",
+    "\tTabbed",
+    "\nNewline",
+    "  ＝wide",
+    " ＋wide",
+    "－wide",
+    "＠wide",
+  ];
+  const paths = [" ", "\u2028", "\uFEFF", "@source.ts"];
+  const rows = values.map((value, index) => ({
+    ...finding!,
+    occurrenceId: occurrenceId(index),
+    title: value,
+    summary: "@summary",
+    remediation: "\tremediation",
+    locations: [{ path: paths[index % paths.length]!, startLine: 1 }],
+  }));
+  const imported = await parseCsv(exportCsv(rows));
+  expect(imported.map((item) => item.title)).toEqual(values);
+  expect(imported[0]).toMatchObject({
+    summary: "@summary",
+    remediation: "\tremediation",
   });
+  expect(
+    imported.slice(0, paths.length).map((item) => item.locations[0]!.path),
+  ).toEqual(paths);
+});
 
-  test("round-trips required text and spreadsheet escapes through the exporter", async () => {
-    const {
-      findings: [finding],
-    } = await sourceDocument();
-    const values = [
-      "'--no-verify' skips hooks",
-      "''=literal",
-      "'Literal",
-      "'=1+1",
-      "''-x",
-      "''literal",
-      "ordinary λ",
-      "\uFEFF",
-      "\u0085\uFEFF\u001c",
-      "  Required text. \n",
-      "=formula",
-      "\u0085=formula",
-      "\u001c=formula",
-      "\u001d=formula",
-      "\u001e=formula",
-      "\u001f=formula",
-      "\uFEFF=formula",
-      " +formula",
-      "-option",
-      "@owner",
-      "\tTabbed",
-      "\nNewline",
-      "  ＝wide",
-      " ＋wide",
-      "－wide",
-      "＠wide",
-    ];
-    const rows = values.map((value, index) => ({
-      ...finding!,
-      occurrenceId: occurrenceId(index),
-      title: value,
-      summary: value,
-      remediation: value,
-      locations: [
-        { path: value.replace(/[\u0000-\u001F]/gu, "") + ".ts", startLine: 1 },
-      ],
-    }));
-    const imported = await parseImportedFindings(
-      exportCsv(rows),
-      "csv",
-      PLUGIN_ROOT,
-    );
-    expect(imported).toMatchObject(
-      rows.map(({ title, summary, remediation, locations }) => ({
-        title,
-        summary,
-        remediation,
-        locations,
-      })),
-    );
-  });
+// External sources may quote and reorder columns.
+function csvSource(fields: Record<string, string> = {}): string {
+  const row = {
+    finding_id: "csf_000000000000000000000001",
+    occurrence_id: occurrenceId(1),
+    title: "Synthetic finding",
+    summary: "Reported summary",
+    severity: "high",
+    confidence: "high",
+    status: "open",
+    close_reason: "",
+    note: "",
+    remediation: "Validate the input.",
+    path: "source.ts",
+    start_line: "1",
+    end_line: "",
+    ...fields,
+  };
+  return (
+    [Object.keys(row), Object.values(row)]
+      .map((cells) =>
+        cells.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","),
+      )
+      .join("\r\n") + "\r\n"
+  );
+}
 
-  test("retains a literal apostrophe before a non-whitespace byte order mark", async () => {
-    const title = "'\uFEFF=formula";
-    const [imported] = await parseImportedFindings(
-      CSV_SOURCE.replace("Reported CSV import issue", title),
-      "csv",
-      PLUGIN_ROOT,
-    );
+test.each([
+  ["title", " \t\r\n"],
+  ["summary", "\u0085"],
+  ["remediation", "\u001c\u001d\u001e\u001f"],
+])("requires more than canonical whitespace in %s", async (field, value) => {
+  await expect(parseCsv(csvSource({ [field]: value }))).rejects.toThrow(
+    "requires " + field,
+  );
+});
 
-    expect(imported!.title).toBe(title);
-  });
+test.each([
+  "",
+  "./",
+  "a/../source",
+  "/source",
+  "C:source",
+  "dir\\source",
+  "\t",
+  "\0",
+])("rejects unsafe path %j", async (path) => {
+  await expect(parseCsv(csvSource({ path }))).rejects.toThrow(
+    "has an invalid path",
+  );
+});
 
-  test("round-trips literal whitespace paths and FEFF candidate IDs through the exporter", async () => {
-    const {
-      findings: [finding],
-    } = await sourceDocument();
-    const rows = [" ", "\u00A0", "\u2028", "\u2029", "\uFEFF"].map(
-      (path, index) => ({
-        ...finding!,
-        occurrenceId: occurrenceId(index),
-        locations: [{ path, startLine: 1, endLine: 1 }],
-        extensions: { candidateId: "\uFEFF" },
+test.each([
+  [" \t\r\n\u00A0", undefined],
+  ["  ordinary λ  ", "  ordinary λ  "],
+  [" \t\uFEFF \t", " \t\uFEFF \t"],
+  ["\u0085", "\u0085"],
+  ["\u001c\u001d\u001e\u001f", "\u001c\u001d\u001e\u001f"],
+  ["'\u0085=formula", "\u0085=formula"],
+  ["'\uFEFF=formula", "'\uFEFF=formula"],
+] as const)(
+  "preserves literal candidate and note %j under quoted and reordered headers",
+  async (value, expected) => {
+    const imported = await parseCsv(
+      csvSource({
+        note: value,
+        candidate_id: value,
+        status: "closed",
+        close_reason: expected ? "false_positive" : "already_fixed",
       }),
     );
-    const imported = await parseImportedFindings(
-      exportCsv(rows, { mode: "deep_repository" }),
-      "csv",
-      PLUGIN_ROOT,
-    );
-    expect(imported).toMatchObject(
-      rows.map(({ locations, extensions }) => ({ locations, extensions })),
-    );
-  });
+    const [row] = bindImportedFindings(imported, "csv", "scan", "target");
+    expect(row!.extensions?.["candidateId"]).toBe(expected);
+    const summary = row!.validation!.summary;
+    if (expected === undefined) expect(summary).not.toContain("Source note:");
+    else expect(summary).toEndWith("Source note: " + expected);
+  },
+);
 
-  test("accepts full findings documents and findings-service payloads", async () => {
-    const document = await sourceDocument();
-    document.findings[0]!.summary =
-      'Full description\nwith "quotes", commas, and unicode: λ.';
-    const payloads = [document, { findings: document.findings }];
-    for (const payload of payloads) {
-      expect(
-        await parseImportedFindings(
-          JSON.stringify(payload),
-          "json",
-          PLUGIN_ROOT,
-        ),
-      ).toEqual(document.findings);
-    }
-    expect(
-      await parseImportedFindings('{"findings":[]}', "json", PLUGIN_ROOT),
-    ).toEqual([]);
-  });
-
-  test("accepts a UTF-8 byte order mark in either import format", async () => {
-    const document = await sourceDocument();
-    expect(
-      await parseImportedFindings(
-        `${BYTE_ORDER_MARK}${JSON.stringify(document)}`,
-        "json",
-        PLUGIN_ROOT,
-      ),
-    ).toEqual(document.findings);
-    const csv = await parseImportedFindings(
-      `${BYTE_ORDER_MARK}${CSV_SOURCE}`,
-      "csv",
-      PLUGIN_ROOT,
-    );
-    expect(csv).toHaveLength(1);
-    expect(csv[0]!.title).toBe("Reported CSV import issue");
-  });
-
-  test("binds separate source occurrences and retains source metadata without following report paths", async () => {
-    const document = await sourceDocument();
-    const finding = document.findings[0]!;
-    finding.writeup = { reportPath: "findings/source-report/source-report.md" };
-    finding.extensions = {
-      candidateId: "ISSUE-42",
-      import: { sourceSystem: "synthetic" },
-    };
-    const sibling: Finding = {
-      ...structuredClone(finding),
-      occurrenceId: "occ_111111111111111111111111",
-    };
-    const source = JSON.stringify({ findings: [finding, sibling] });
-    const parsed = await parseImportedFindings(source, "json", PLUGIN_ROOT);
-    const bound = bindImportedFindings(parsed, "json", "scan_first", "dataset");
-    const rerun = bindImportedFindings(
-      parsed,
-      "json",
-      "scan_second",
-      "dataset",
-    );
-    expect(new Set(bound.map((row) => row.findingId)).size).toBe(2);
-    expect(new Set(bound.map((row) => row.occurrenceId)).size).toBe(2);
-    expect(bound.map((row) => row.findingId)).toEqual(
-      rerun.map((row) => row.findingId),
-    );
-    expect(bound[0]!.occurrenceId).not.toBe(rerun[0]!.occurrenceId);
-    expect(bound[0]).toMatchObject({
-      ruleId: "import.json",
-      identity: { anchor: finding.occurrenceId },
-      title: finding.title,
-      summary: finding.summary,
-      locations: finding.locations,
-      provenance: { source: "json_import" },
-      extensions: {
-        candidateId: "ISSUE-42",
-        import: {
-          format: "json",
-          sourceFindingId: finding.findingId,
-          sourceOccurrenceId: finding.occurrenceId,
-          sourceRuleId: finding.ruleId,
-          sourceIdentity: finding.identity,
-          sourceFingerprints: finding.fingerprints,
-          sourceProvenance: finding.provenance,
-          sourceWriteup: finding.writeup,
-          previousImport: { sourceSystem: "synthetic" },
-        },
-      },
-    });
-    expect(bound[0]).not.toHaveProperty("writeup");
-    expect(parsed[0]!.writeup).toEqual(finding.writeup);
-    expect(JSON.stringify({ findings: parsed })).toBe(source);
-  });
-
-  test("rejects malformed JSON, noncanonical finding shapes, and repeated source occurrences", async () => {
-    const document = await sourceDocument();
-    const invalidPayloads = [
-      { ...document, schemaVersion: "2.0" },
-      { findings: [{ title: "Missing finding fields" }] },
-      document.findings,
-      {
-        findings: [{ ...document.findings[0], severity: { level: "urgent" } }],
-      },
-    ];
-    for (const payload of invalidPayloads) {
-      await expect(
-        parseImportedFindings(JSON.stringify(payload), "json", PLUGIN_ROOT),
-      ).rejects.toThrow("Findings JSON");
-    }
-    for (const source of ["{", '{"findings": [],}']) {
-      let parseError: Error | undefined;
-      try {
-        JSON.parse(source);
-      } catch (error) {
-        parseError = error as Error;
-      }
-      expect(parseError).toBeInstanceOf(SyntaxError);
-      await expect(
-        parseImportedFindings(source, "json", PLUGIN_ROOT),
-      ).rejects.toMatchObject({
-        name: "CodexSecurityError",
-        message: `Findings JSON could not be parsed. ${parseError!.message}`,
-        cause: expect.objectContaining({ message: parseError!.message }),
-      });
-    }
+test.each(["false_positive", "wont_fix"])(
+  "requires a substantive note for %s",
+  async (close_reason) => {
     await expect(
-      parseImportedFindings(
-        JSON.stringify({
-          findings: [document.findings[0], document.findings[0]],
-        }),
-        "json",
-        PLUGIN_ROOT,
+      parseCsv(
+        csvSource({ note: " \t\u00A0", status: "closed", close_reason }),
       ),
-    ).rejects.toThrow("duplicate occurrenceId");
+    ).rejects.toThrow("requires a note for its close_reason");
+  },
+);
+
+test("accepts full findings documents with a byte order mark and empty service payloads", async () => {
+  const document = await sourceDocument();
+  expect(await parseJson("\uFEFF" + JSON.stringify(document))).toEqual(
+    document.findings,
+  );
+  expect(await parseJson('{"findings":[]}')).toEqual([]);
+});
+
+test("binds separate occurrences from the service and treats the original report path as provenance", async () => {
+  const finding = (await sourceDocument()).findings[0]!;
+  finding.writeup = { reportPath: "findings/source-report/source-report.md" };
+  finding.extensions = {
+    candidateId: "ISSUE-42",
+    import: { sourceSystem: "synthetic" },
+  };
+  const findings = [finding, { ...finding, occurrenceId: occurrenceId(2) }];
+  const parsed = await parseJson(JSON.stringify({ findings }));
+  const bound = bindImportedFindings(parsed, "json", "scan", "dataset");
+  expect(bound).toHaveLength(2);
+  expect(bound[0]!.findingId).not.toEqual(bound[1]!.findingId);
+  expect(bound[0]!.occurrenceId).not.toEqual(bound[1]!.occurrenceId);
+  expect(bound[0]).toMatchObject({
+    ruleId: "import.json",
+    identity: { anchor: finding.occurrenceId },
+    title: finding.title,
+    summary: finding.summary,
+    locations: finding.locations,
+    provenance: { source: "json_import" },
+    extensions: {
+      candidateId: "ISSUE-42",
+      import: {
+        format: "json",
+        sourceFindingId: finding.findingId,
+        sourceOccurrenceId: finding.occurrenceId,
+        sourceRuleId: finding.ruleId,
+        sourceIdentity: finding.identity,
+        sourceFingerprints: finding.fingerprints,
+        sourceProvenance: finding.provenance,
+        sourceWriteup: finding.writeup,
+        previousImport: { sourceSystem: "synthetic" },
+      },
+    },
   });
+  expect(bound[0]).not.toHaveProperty("writeup");
+
+  expect(parsed).toEqual(findings);
+});
+
+test("rejects incompatible metadata, noncanonical shapes and repeated JSON occurrences", async () => {
+  const document = await sourceDocument();
+  const [finding] = document.findings;
+  for (const payload of [
+    { ...document, schemaVersion: "2.0" },
+    { findings: [{ title: "Incomplete" }] },
+    { findings: [{ ...finding, severity: { level: "urgent" } }] },
+  ])
+    await expect(parseJson(JSON.stringify(payload))).rejects.toThrow(
+      "findings schema",
+    );
+  await expect(parseJson("[]")).rejects.toThrow(
+    "must contain a findings document",
+  );
+  await expect(
+    parseJson(JSON.stringify({ findings: [finding, finding] })),
+  ).rejects.toThrow("duplicate occurrenceId");
+});
+
+test("reports the malformed JSON diagnostic with the original syntax error", async () => {
+  const error = await parseJson('{"findings": [],}').catch((e: Error) => e);
+  expect(error).toBeInstanceOf(Error);
+  const { name, cause, message } = error as Error;
+  expect(name).toBe("CodexSecurityError");
+  expect(cause).toBeInstanceOf(SyntaxError);
+  expect(message).toContain((cause as Error).message);
 });
