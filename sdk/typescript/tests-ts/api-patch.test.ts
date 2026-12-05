@@ -186,7 +186,7 @@ describe("CodexSecurity headless patching", () => {
       { input_tokens: 10, cached_input_tokens: 2, output_tokens: 3 },
       { cwd: options.repositoryPath },
     );
-    appendRecord(
+    await appendRecord(
       rollout,
       responseMessage("Applying the patch.", "session-message"),
     );
