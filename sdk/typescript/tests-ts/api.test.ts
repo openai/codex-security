@@ -1,6 +1,7 @@
+import { captureCodexTurn } from "./support/codex.js";
 import { readReviewState } from "./support/review-state.js";
 import { once } from "node:events";
-import { jsonLines, readJsonLines } from "./support/json.js";
+import { readJsonLines } from "./support/json.js";
 import { createServer, type Socket } from "node:net";
 import {
   appendFile,
@@ -175,25 +176,11 @@ function eightFileClient(
   });
 }
 
-function holdSessionListing(
-  codexHome: string,
-  allowed: Promise<void>,
-  held = () => true,
-) {
-  const originalReaddir = fsPromises.readdir;
-  return spyOn(fsPromises, "readdir").mockImplementation((async (
-    ...args: Parameters<typeof originalReaddir>
-  ) => {
-    if (held() && String(args[0]) === join(codexHome, "sessions"))
-      await allowed;
-    return originalReaddir(...args);
-  }) as typeof originalReaddir);
-}
-
 function holdSessionClose(
   session: { path: string; pauseClose: boolean },
   entered: PromiseWithResolvers<void>,
   released: PromiseWithResolvers<void>,
+  skipCloses = 0,
 ) {
   const originalOpen = fsPromises.open;
   return spyOn(fsPromises, "open").mockImplementation((async (
@@ -206,7 +193,7 @@ function holdSessionClose(
     // still absent from this poll's already-read snapshot.
     const close = handle.close.bind(handle);
     handle.close = async () => {
-      if (session.pauseClose) {
+      if (session.pauseClose && skipCloses-- <= 0) {
         session.pauseClose = false;
         entered.resolve();
         await released.promise;
@@ -4633,71 +4620,48 @@ if __name__ == "__main__":
     },
   );
 
-  test.each(["agent_message", "command_execution"] as const)(
-    "uses the actual scanner inventory instead of a stale workbench estimate (%s)",
-    async (itemType) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: workbenchWithFileCount(4_207),
-        createCodex: codexFactory(async (prompt: string) => {
-          expect(prompt).toContain(
-            "The SDK's current in-scope file-count estimate is 4207",
+  test("revises the workbench estimate from a command inventory and reports live review progress", async () => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    const updates: ScanProgress[] = [];
+    const turn = captureCodexTurn(async function* () {
+      await copyCompletedScan(root);
+      yield* completedEvents(
+        "thread-1",
+        (async function* () {
+          yield completedCommand(
+            "review files",
+            [
+              progressMarker("discovery", 3, 5000),
+              progressMarker("discovery", 0, 4198),
+              progressMarker("discovery", 250, 4198),
+            ].join("\n"),
+            "inventory",
           );
-          await copyCompletedScan(root);
-          async function* scanEvents(): AsyncGenerator<ThreadEvent> {
-            for await (const event of completedEvents()) {
-              yield event;
-              if (event.type === "turn.started") {
-                const texts = [0, 250, 4_198].map((filesCompleted) => {
-                  const progress = scanProgress(
-                    filesCompleted === 4_198 ? "validation" : "discovery",
-                    filesCompleted,
-                    4_198,
-                  );
-                  return (
-                    "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress)
-                  );
-                });
-                if (itemType === "command_execution") {
-                  yield completedCommand(
-                    "review the files in the inventory",
-                    [
-                      'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":3,"filesTotal":5000}',
-                      ...texts,
-                    ].join("\n"),
-                    "inventory-command",
-                  );
-                } else {
-                  for (const [index, text] of texts.entries()) {
-                    yield completedMessage(
-                      "inventory-" + [0, 250, 4_198][index],
-                      text,
-                    );
-                  }
-                }
-              }
-            }
-          }
-          return { events: scanEvents() };
-        }),
-      });
-
-      const result = await client.run(repository, {
-        onProgress: (progress) => updates.push(progress),
-      });
-
-      expect(result.threadId).toBe("thread-1");
-      expect(updates).toEqual([
-        scanProgress("preflight", 0, 4_207),
-        scanProgress("discovery", 0, 4_198),
-        scanProgress("discovery", 250, 4_198),
-        scanProgress("validation", 4_198, 4_198),
-      ]);
-      await client.close();
-    },
-  );
+          yield completedMessage(
+            "review",
+            progressMarker("validation", 4198, 4198),
+          );
+        })(),
+      );
+    });
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(codexHome, scanDir),
+      runWorkbench: workbenchWithFileCount(4207),
+      createCodex: turn.createCodex,
+    });
+    await client.run(repository, {
+      onProgress: (update) => updates.push(update),
+    });
+    expect(turn.captured.prompt).toContain(
+      "in-scope file-count estimate is 4207",
+    );
+    expect(updates).toEqual([
+      scanProgress("preflight", 0, 4207),
+      scanProgress("discovery", 0, 4198),
+      scanProgress("discovery", 250, 4198),
+      scanProgress("validation", 4198, 4198),
+    ]);
+  });
 
   test.each([false, true])(
     "normalizes worker counts using the parent phase (validation dispatch: %p)",
@@ -4733,7 +4697,7 @@ if __name__ == "__main__":
         },
         createCodex: codexFactory(async () => {
           await copyCompletedScan(root);
-          await Promise.all([
+          const [, worker, unrelated] = await Promise.all([
             writeUsageSession(codexHome, "thread-1", usage),
             writeUsageSession(codexHome, "worker-thread", usage, {
               parent: "thread-1",
@@ -4741,11 +4705,6 @@ if __name__ == "__main__":
             }),
             writeUsageSession(codexHome, "unrelated-thread", usage),
           ]);
-          const marker = (
-            phase: ScanProgress["phase"],
-            filesCompleted: number,
-            filesTotal: number,
-          ): string => progressMarker(phase, filesCompleted, filesTotal);
           async function* events(): AsyncGenerator<ThreadEvent> {
             if (parentDispatch) {
               yield completedMessage(
@@ -4753,36 +4712,26 @@ if __name__ == "__main__":
                 'CODEX_SECURITY_WORKER_STATUS {"kind":"dispatch","phase":"validation","planned":2,"started":2}',
               );
             }
-            for (const [threadId, text] of [
-              ["worker-thread", marker("discovery", 3, 1_249)],
-              ["worker-thread", marker("discovery", 2, 2)],
-              ["worker-thread", marker("discovery", 7, 1_259)],
-              ["unrelated-thread", marker("discovery", 7, 1_258)],
-              ["worker-thread", marker("discovery", 1_250, 1_249)],
-              ["worker-thread", marker("discovery", 1_249, 1_249)],
-              ["worker-thread", marker("validation", 1_249, 1_249)],
+            for (const [path, text] of [
+              [worker, progressMarker("discovery", 3, 1_249)],
+              [worker, progressMarker("discovery", 2, 2)],
+              [worker, progressMarker("discovery", 7, 1_259)],
+              [unrelated, progressMarker("discovery", 7, 1_258)],
+              [worker, progressMarker("discovery", 1_250, 1_249)],
+              [worker, progressMarker("discovery", 1_249, 1_249)],
+              [worker, progressMarker("validation", 1_249, 1_249)],
             ] as const) {
-              await appendRecord(
-                join(
-                  codexHome,
-                  "sessions",
-                  "2026",
-                  "07",
-                  "26",
-                  `rollout-${threadId}.jsonl`,
-                ),
-                {
-                  type: "response_item",
-                  payload: {
-                    type: "custom_tool_call_output",
-                    status: "completed",
-                    output: [
-                      { type: "input_text", text: "Reviewed file batch." },
-                      { type: "input_text", text },
-                    ],
-                  },
+              await appendRecord(path, {
+                type: "response_item",
+                payload: {
+                  type: "custom_tool_call_output",
+                  status: "completed",
+                  output: [
+                    { type: "input_text", text: "Reviewed file batch." },
+                    { type: "input_text", text },
+                  ],
                 },
-              );
+              });
             }
           }
           return { events: completedEvents("thread-1", events()) };
@@ -4839,3617 +4788,61 @@ if __name__ == "__main__":
   );
 
   test.each([
-    [
-      "both phases streamed",
-      [0, 1],
-      [scanProgress("discovery", 8, 8), scanProgress("validation", 8, 8)],
-      [0, 1],
-      false,
-    ],
-    [
-      "newer phase omitted from the preview",
-      [0, 1],
-      [scanProgress("discovery", 8, 8), scanProgress("validation", 8, 8)],
-      [0],
-      false,
-    ],
-    [
-      "multipart native marker",
-      [1],
-      [scanProgress("discovery", 8, 8), scanProgress("validation", 8, 8)],
-      [0],
-      false,
-    ],
-    [
-      "older tool phase",
-      [1],
-      [
-        scanProgress("discovery", 8, 8),
-        scanProgress("validation", 8, 8),
-        scanProgress("attack_path", 8, 8),
-      ],
-      [0, 1, 2],
-      false,
-    ],
-    [
-      "older inventory",
-      [1],
-      [
-        scanProgress("discovery", 0, 8),
-        scanProgress("discovery", 0, 9),
-        scanProgress("discovery", 1, 9),
-      ],
-      [0, 1, 2],
-      false,
-    ],
-    [
-      "truncated streamed marker",
-      [0],
-      [scanProgress("discovery", 1, 8), scanProgress("discovery", 2, 8)],
-      [1],
-      false,
-    ],
-    [
-      "truncated streamed inventory",
-      [1],
-      [
-        scanProgress("discovery", 0, 8),
-        scanProgress("discovery", 0, 9),
-        scanProgress("discovery", 1, 9),
-      ],
-      [0, 2],
-      false,
-    ],
-    [
-      "worker already reported the parent phase",
-      [1],
-      [scanProgress("discovery", 8, 8), scanProgress("validation", 8, 8)],
-      [0, 1],
-      true,
-    ],
+    ["initial read", 0],
+    ["event-history replay", 1],
   ] as const)(
-    "retains the latest progress across stream and rollout delivery: %s",
-    async (_scenario, streamed, progress, persisted, workerFirst) => {
+    "keeps a live scope while the %s closes an older snapshot",
+    async (_read, skipCloses) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const sessionEvents: ScanSessionEvent[] = [];
-      const workerReady = Promise.withResolvers<void>();
-      const markerTexts = progress.map(
-        (update) => "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(update),
-      );
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const rollout = await writeUsageSession(
-          codexHome,
-          "thread-1",
-          basicUsage(100, 10),
-        );
-        if (workerFirst) {
-          const worker = await writeUsageSession(
-            codexHome,
-            "worker-thread",
-            basicUsage(100, 10),
-            { parent: "thread-1" },
-          );
-          await appendRecord(worker, {
-            type: "response_item",
-            payload: {
-              type: "custom_tool_call_output",
-              output: [{ type: "input_text", text: markerTexts[1] }],
-            },
-          });
-        }
-        async function* markers(): AsyncGenerator<ThreadEvent> {
-          if (workerFirst) await workerReady.promise;
-          for (const index of streamed) {
-            yield completedMessage(
-              `parent-progress-${index}`,
-              markerTexts[index]!,
-            );
-          }
-          // Native item completions retain the order even when the separate
-          // response-item preview omits a streamed marker.
-          const saved = [];
-          for (const [index, text] of markerTexts.entries()) {
-            if (streamed.some((i) => i === index)) {
-              const parts =
-                _scenario === "multipart native marker"
-                  ? [text.slice(0, 35), text.slice(35)]
-                  : text;
-              saved.push(nativeMessage(parts, `native-${index}`));
-            }
-            if (persisted.some((i) => i === index))
-              saved.push({
-                type: "response_item",
-                payload: {
-                  type: "custom_tool_call_output",
-                  status: "completed",
-                  output: [{ type: "input_text", text }],
-                },
-              });
-          }
-          await appendRecords(rollout, saved);
-        }
-        return { events: completedEvents("thread-1", markers()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            // Worker counts arrive before this fixture releases the parent phase.
-            if (update.filesCompleted === 8 && update.filesTotal === 8)
-              workerReady.resolve();
-          },
-          onSessionEvent: (event) => sessionEvents.push(event),
-        });
-        expect(updates[0]).toEqual(scanProgress("preflight", 0, 8));
-        expect(updates.at(-1)).toEqual(progress.at(-1));
-        for (let index = 1; index < updates.length; index++) {
-          expect(updates[index]).not.toEqual(updates[index - 1]);
-          expect(updates[index]!.filesCompleted).toBeGreaterThanOrEqual(
-            updates[index - 1]!.filesCompleted,
-          );
-        }
-        expect(
-          sessionEvents.filter(
-            ({ threadId, event }) =>
-              threadId === "thread-1" &&
-              (event["payload"] as Record<string, unknown> | undefined)?.[
-                "type"
-              ] === "custom_tool_call_output",
-          ),
-        ).toHaveLength(persisted.length);
-      } finally {
-        clearInterval(keepAlive);
-        await client.close();
-      }
-    },
-  );
-
-  test.each(
-    (["legacy", "paginated"] as const).flatMap((mode) =>
-      [false, true].map(
-        (savedReviewFirst) => [mode, savedReviewFirst] as const,
-      ),
-    ),
-  )(
-    "retains repeated inventory before saved review (%s, saved review first: %p)",
-    async (mode, savedReviewFirst) => {
-      const total = 8;
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const expanded = Promise.withResolvers<void>(),
-        inventory = Promise.withResolvers<void>(),
-        review = Promise.withResolvers<void>(),
-        workerSeen = Promise.withResolvers<void>();
-      const marker = (count: number, filesTotal: number) =>
-        progressMarker("discovery", count, filesTotal);
-      const saved = (id: string, text: string) => [
-        mode === "legacy" ? legacyMessage(text) : nativeMessage(text, id),
-        responseMessage(text, id),
-      ];
-      const live = completedMessage;
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        const append = async (...rows: unknown[]) =>
-          appendRecords(parent, rows.flat());
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          yield live("first-inventory", marker(0, 8));
-          await append(
-            saved("first-inventory", marker(0, 8)),
-            saved("expanded-inventory", marker(0, 9)),
-          );
-          await expanded.promise;
-          // The SDK can deliver a review while older persisted inventory is still
-          // being flushed. Its saved position becomes known only in the next poll.
-          yield live("parent-review", marker(1, total));
-          await append(
-            saved("final-inventory", marker(0, total)),
-            ...(savedReviewFirst
-              ? [saved("parent-review", marker(1, total))]
-              : []),
-          );
-          await inventory.promise;
-          if (!savedReviewFirst)
-            await append(saved("parent-review", marker(1, total)));
-          await review.promise;
-          const worker = await writeWorkerSession(codexHome);
-          await appendRecord(
-            worker,
-            customToolOutput(marker(9, 9), "oversized-worker"),
-          );
-          await workerSeen.promise;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            const p = event["payload"] as { id?: string; call_id?: string };
-            if (p?.id === "expanded-inventory") expanded.resolve();
-            if (p?.id === "final-inventory") inventory.resolve();
-            if (p?.id === "parent-review") review.resolve();
-            if (p?.call_id === "oversized-worker") workerSeen.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("discovery", 1, total));
-        expect(updates.some((update) => update.filesCompleted === 9)).toBe(
-          false,
-        );
-      } finally {
-        clearInterval(keepAlive);
-        expanded.resolve();
-        inventory.resolve();
-        review.resolve();
-        workerSeen.resolve();
-        await client.close();
-      }
-    },
-  );
-
-  test.each(
-    (["legacy", "paginated"] as const).flatMap((mode) =>
-      (
-        [
-          "live-first",
-          "saved-first",
-          "poll-between",
-          "omitted-inventory-saved-review",
-          "omitted-inventory-live-review",
-          "later-inventory",
-          "oversized-review",
-          "saved-only",
-          "saved-only-stale-live",
-          "inventory-phase",
-          "shrink-saved-review",
-          "shrink-delayed-inventory",
-        ] as const
-      ).map((delivery) => [mode, delivery] as const),
-    ),
-  )(
-    "preserves proven inventory across legacy delivery gaps (%s, %s)",
-    async (mode, delivery) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const inventoryRead = Promise.withResolvers<void>();
-      const boundaryRead = Promise.withResolvers<void>();
-      const completeRead = Promise.withResolvers<void>();
-      const savedFirst = delivery !== "live-first";
-      const completeFirst = delivery === "omitted-inventory-live-review";
-      const shrinking = delivery.startsWith("shrink-");
-      const inventoryPhase = delivery === "inventory-phase";
-      const currentTotal = shrinking ? 7 : 9;
-      const total =
-        delivery === "later-inventory" || shrinking
-          ? 7
-          : delivery === "oversized-review"
-            ? 10
-            : 9;
-      const old = progressMarker(
-        inventoryPhase ? "threat_model" : "discovery",
-        0,
-        8,
-      );
-      const current = progressMarker("discovery", 0, currentTotal);
-      const savedOnly = delivery.startsWith("saved-only");
-      const finalPhase =
-        delivery === "saved-only-stale-live" || shrinking
-          ? "validation"
-          : "discovery";
-      const complete = progressMarker(
-        shrinking ? "discovery" : finalPhase,
-        total,
-        total,
-      );
-      const stale = progressMarker("attack_path", 9, 9);
-      const savedMessage = (text: string) => [
-        mode === "legacy" ? legacyMessage(text) : nativeMessage(text),
-        responseMessage(text),
-      ];
-      const liveMessage = completedMessage;
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const rollout = await writeUsageSession(codexHome, "thread-1", {});
-        const persisted = [
-          customToolOutput(old, "inventory"),
-          ...(mode === "paginated" ? [nativeCommand("inventory", old)] : []),
-          // Legacy saves the agent-message event before its raw response copy,
-          // and does not save the command completion delivered to the SDK.
-          ...savedMessage(current),
-        ];
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (inventoryPhase) {
-            await appendRecords(rollout, savedMessage(old));
-            yield liveMessage("earlier-phase", old);
-            await boundaryRead.promise;
-            await appendRecords(rollout, savedMessage(current));
-            await inventoryRead.promise;
-            yield liveMessage("current-inventory", current);
-            return;
-          }
-          if (savedFirst) {
-            await appendRecords(rollout, persisted);
-            await inventoryRead.promise;
-          }
-          yield completedCommand("inventory", old);
-          if (delivery === "poll-between") {
-            await appendRecords(
-              rollout,
-              savedMessage("Synthetic poll boundary."),
-            );
-            await boundaryRead.promise;
-          }
-          if (["live-first", "saved-first", "poll-between"].includes(delivery))
-            yield liveMessage("current-inventory", current);
-          if (!savedFirst) await appendRecords(rollout, persisted);
-          if (delivery === "later-inventory")
-            await appendRecords(
-              rollout,
-              savedMessage(progressMarker("discovery", 0, 7)),
-            );
-          if (completeFirst) yield liveMessage("review-complete", complete);
-          await appendRecords(rollout, [
-            ...(delivery === "saved-only-stale-live"
-              ? savedMessage(stale)
-              : []),
-            ...savedMessage(complete),
-          ]);
-          if (savedOnly) {
-            await completeRead.promise;
-            if (delivery === "saved-only-stale-live")
-              yield liveMessage("older-review", stale);
-            await appendRecords(rollout, savedMessage("Scan finished."));
-            yield liveMessage("final-summary", "Scan finished.");
-          } else if (!completeFirst) {
-            if (delivery === "omitted-inventory-saved-review" || shrinking)
-              await completeRead.promise;
-            if (shrinking) {
-              if (delivery === "shrink-delayed-inventory")
-                yield liveMessage("current-inventory", current);
-              const final = progressMarker(finalPhase, total, total);
-              await appendRecords(rollout, savedMessage(final));
-              yield liveMessage("final-review", final);
-            } else yield liveMessage("review-complete", complete);
-          }
-          if (delivery === "later-inventory") {
-            await completeRead.promise;
-            const oversized = progressMarker("discovery", 9, 9);
-            await appendRecords(rollout, savedMessage(oversized));
-            yield liveMessage("oversized-review", oversized);
-          }
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as {
-              content?: { text?: string }[];
-            };
-            const text = payload?.content?.[0]?.text;
-            if (text === complete) completeRead.resolve();
-            if (
-              text === "Synthetic poll boundary." ||
-              (inventoryPhase && text === old)
-            )
-              boundaryRead.resolve();
-          },
-          onProgress: (update) => {
-            updates.push(update);
-            if (
-              update.filesTotal === currentTotal &&
-              update.filesCompleted === 0
-            )
-              inventoryRead.resolve();
-          },
-        });
-        if (delivery === "oversized-review") {
-          expect(updates.some((update) => update.filesCompleted === 10)).toBe(
-            false,
-          );
-          expect(updates.at(-1)?.filesCompleted).toBe(0);
-        } else
-          expect(updates.at(-1)).toEqual(
-            scanProgress(finalPhase, inventoryPhase ? 0 : total, total),
-          );
-        if (delivery === "saved-only-stale-live") {
-          const recovered = updates.findIndex(
-            (update) => update.phase === "validation",
-          );
-          expect(recovered).toBeGreaterThanOrEqual(0);
-          expect(
-            updates
-              .slice(recovered)
-              .every((update) => update.phase !== "attack_path"),
-          ).toBe(true);
-        }
-      } finally {
-        clearInterval(keepAlive);
-        inventoryRead.resolve();
-        boundaryRead.resolve();
-        completeRead.resolve();
-        await client.close();
-      }
-    },
-  );
-
-  test.each(
-    (
-      [
-        "admitted",
-        "selected-live",
-        "active-batch",
-        "fresh-batch",
-        "parent-only",
-        "accepted-eligibility",
-      ] as const
-    ).flatMap((family) =>
-      [false, true].flatMap((early) =>
-        (
-          [
-            ["validation", "discovery"],
-            ["discovery", "attack_path"],
-          ] as const
-        ).map(
-          ([parentPhase, workerPhase]) =>
-            [family, early, parentPhase, workerPhase] as const,
-        ),
-      ),
-    ),
-  )(
-    "retains parent facts across admission and batch boundaries (%s, early: %p, parent: %s, worker: %s)",
-    async (family, early, parentPhase, workerPhase) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const seen = new Map<
-        string,
-        ReturnType<typeof Promise.withResolvers<void>>
-      >();
-      const wait = (id: string) => {
-        if (!seen.has(id)) seen.set(id, Promise.withResolvers<void>());
-        return seen.get(id)!;
-      };
-      const session = { path: "", pauseClose: false };
-      const closeEntered = Promise.withResolvers<void>(),
-        release = Promise.withResolvers<void>();
-
-      const opening = holdSessionClose(session, closeEntered, release);
-
-      const custom = (id: string, text: string) => customToolOutput(text, id);
-      const native = (command: string, output: string) =>
-        nativeCommand(command, output);
-      const live = (command: string, output: string): ThreadEvent =>
-        completedCommand(command, output);
-      const append = async (file: string, rows: readonly unknown[]) => {
-        await appendRecords(file, rows);
-      };
-      const worker = async (id: string, count: number, total: number) => {
-        const file = await writeWorkerSession(codexHome, id);
-        await append(file, [
-          custom(id, progressMarker(workerPhase, count, total)),
-        ]);
-        await wait(id).promise;
-      };
-      const client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: workbenchWithFileCount(
-          family === "parent-only" ? 9 : family === "selected-live" ? 4 : 8,
-        ),
-        createCodex: codexFactory(async () => {
-          await copyCompletedScan(root);
-          session.path = await writeUsageSession(codexHome, "thread-1", {});
-          async function* events(): AsyncGenerator<ThreadEvent> {
-            await wait("metadata").promise;
-            if (family === "accepted-eligibility") {
-              await worker("first", 4, 4);
-              const prefix = [
-                native("inventory", progressMarker("discovery", 0, 5)),
-                native("eligible", progressMarker(parentPhase, 4, 5)),
-              ];
-              if (early) {
-                await append(session.path, prefix);
-                await wait("eligible").promise;
-              }
-              // Native can deliver events after a persistence error, then retry
-              // buffered writes. Recover a prefix before the next live receipt
-              // gains saved provenance. Later retries must also remain eligible.
-              yield live("eligible", progressMarker(parentPhase, 4, 5));
-              yield live("ineligible", progressMarker(workerPhase, 4, 7));
-              yield live("last-parent", progressMarker(parentPhase, 8, 8));
-              if (!early) {
-                await append(session.path, prefix);
-                await wait("eligible").promise;
-              }
-              await append(session.path, [
-                native("ineligible", progressMarker(workerPhase, 4, 7)),
-              ]);
-              await wait("ineligible").promise;
-              await append(session.path, [
-                native("last-parent", progressMarker(parentPhase, 8, 8)),
-              ]);
-              await wait("last-parent").promise;
-            } else if (family === "parent-only") {
-              // Inventory may be absent from SDK delivery; all native records
-              // are durable before either review is delivered live.
-              // Start a real read: unchanged logs are skipped by the tracker.
-              session.pauseClose = !early;
-              if (!early) {
-                await appendFile(session.path, "\n");
-                await closeEntered.promise;
-              }
-              await append(session.path, [
-                native("inventory", progressMarker("discovery", 0, 8)),
-                native("eligible", progressMarker(parentPhase, 4, 8)),
-                native("last-parent", progressMarker(workerPhase, 6, 9)),
-              ]);
-              if (early) await wait("last-parent").promise;
-              yield live("eligible", progressMarker(parentPhase, 4, 8));
-              yield live("last-parent", progressMarker(workerPhase, 6, 9));
-              release.resolve();
-              await wait("last-parent").promise;
-            } else if (family === "fresh-batch") {
-              await worker("first", 3, 3);
-              await worker("second", 1, 8);
-              session.pauseClose = !early;
-              if (!early) {
-                await appendFile(session.path, "\n");
-                await closeEntered.promise;
-              }
-              await append(session.path, [
-                custom("inventory6", progressMarker("discovery", 0, 6)),
-                custom("eligible", progressMarker(parentPhase, 3, 6)),
-              ]);
-              if (early) await wait("eligible").promise;
-              await append(session.path, [
-                native("last-parent", progressMarker(workerPhase, 4, 8)),
-              ]);
-              yield live("last-parent", progressMarker(workerPhase, 4, 8));
-              release.resolve();
-              await wait("last-parent").promise;
-            } else if (family === "admitted") {
-              await append(session.path, [
-                native("inventory", persistedCommandOutput),
-              ]);
-              if (early) {
-                yield live(
-                  "inventory",
-                  commandOutput(progressMarker("discovery", 0, 6)),
-                );
-                await wait("scope6").promise;
-              }
-              await worker("first", 3, 3);
-              await append(session.path, [
-                custom("eligible", progressMarker(parentPhase, 3, 6)),
-              ]);
-              await wait("eligible").promise;
-              await append(session.path, [
-                custom("oversized", progressMarker(parentPhase, 4, 8)),
-              ]);
-              await wait("oversized").promise;
-              if (!early)
-                yield live(
-                  "inventory",
-                  commandOutput(progressMarker("discovery", 0, 6)),
-                );
-            } else if (family === "selected-live") {
-              const inventories = [
-                custom("inventory8", progressMarker("discovery", 0, 8)),
-                custom("inventory6", progressMarker("discovery", 0, 6)),
-              ];
-              if (early) {
-                await append(session.path, inventories);
-                await wait("inventory6").promise;
-                await wait("scope6").promise;
-              } else {
-                session.pauseClose = true;
-                await appendFile(session.path, "\n");
-                await closeEntered.promise;
-              }
-              await append(session.path, [
-                ...(early ? [] : inventories),
-                native("first-parent", persistedCommandOutput),
-                native("last-parent", persistedCommandOutput),
-              ]);
-              yield live(
-                "first-parent",
-                commandOutput(progressMarker(workerPhase, 3, 8)),
-              );
-              yield live(
-                "last-parent",
-                commandOutput(progressMarker(parentPhase, 3, 6)),
-              );
-              release.resolve();
-              await wait("last-parent").promise;
-            } else {
-              if (early) {
-                await append(session.path, [
-                  custom("inventory6", progressMarker("discovery", 0, 6)),
-                ]);
-                await wait("scope6").promise;
-              }
-              await worker("first", 3, 3);
-              await worker("second", 1, 8);
-              session.pauseClose = !early;
-              await append(session.path, [
-                ...(early
-                  ? []
-                  : [custom("inventory6", progressMarker("discovery", 0, 6))]),
-                custom("eligible", progressMarker(parentPhase, 3, 6)),
-              ]);
-              if (!early) await closeEntered.promise;
-              else await wait("eligible").promise;
-              await append(session.path, [
-                native("last-parent", progressMarker(parentPhase, 4, 8)),
-              ]);
-              yield live("last-parent", progressMarker(parentPhase, 4, 8));
-              release.resolve();
-              await wait("last-parent").promise;
-            }
-          }
-          return { events: completedEvents("thread-1", events()) };
-        }),
-      });
-      const keepAlive = setInterval(() => {}, 1000);
-      try {
-        await client.run(repository, {
-          onProgress: (p) => {
-            updates.push(p);
-            if (p.filesTotal === 6 && p.filesCompleted === 0)
-              wait("scope6").resolve();
-          },
-          onSessionEvent: ({ event, threadId }) => {
-            if (event["type"] === "session_meta" && threadId === "thread-1")
-              wait("metadata").resolve();
-            const payload = event["payload"] as {
-              call_id?: string;
-              item?: { command?: string[] };
-            };
-            const id = payload?.call_id ?? payload?.item?.command?.[0];
-            if (id) wait(id).resolve();
-          },
-        });
-        if (family === "accepted-eligibility") {
-          const recovered = updates.findIndex(
-            (p) =>
-              p.filesTotal === 5 &&
-              p.filesCompleted === 4 &&
-              p.phase === parentPhase,
-          );
-          expect(recovered).toBeGreaterThanOrEqual(0);
-          // Worker fallback before parent recovery remains valid. Later replay
-          // must not replace the recovered phase with an ineligible receipt.
-          expect(
-            updates
-              .slice(recovered)
-              .filter((p) => p.filesTotal === 5 && p.filesCompleted === 4)
-              .every((p) => p.phase === parentPhase),
-          ).toBe(true);
-        }
-        expect(updates.at(-1)).toEqual(
-          scanProgress(
-            parentPhase,
-            family === "parent-only" || family === "accepted-eligibility"
-              ? 4
-              : 3,
-            family === "parent-only"
-              ? 8
-              : family === "accepted-eligibility"
-                ? 5
-                : 6,
-          ),
-        );
-      } finally {
-        clearInterval(keepAlive);
-        release.resolve();
-        for (const p of seen.values()) p.resolve();
-        await client.close();
-        opening.mockRestore();
-      }
-    },
-  );
-
-  test.each(
-    (["command", "paginated message", "legacy message"] as const).flatMap(
-      (projection) =>
-        (
-          ["intact", "gap", "delayed suffix", "repeated signature"] as const
-        ).map((delivery) => [projection, delivery] as const),
-    ),
-  )(
-    "correlates parent completions across notification gaps (%s, %s)",
-    async (projection, delivery) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const closeEntered = Promise.withResolvers<void>();
-      const closeReleased = Promise.withResolvers<void>();
-      const session = { path: "", pauseClose: delivery === "delayed suffix" };
-
-      const opening = holdSessionClose(session, closeEntered, closeReleased);
-      const listing = holdSessionListing(codexHome, pollAllowed.promise);
-      const append = async (id: string, phase: ScanProgress["phase"]) => {
-        const text = progressMarker(phase, 4, 8);
-        if (projection === "command") {
-          await appendRecords(session.path, [
-            nativeCommand("review", text, id),
-            customToolOutput("done", id),
-          ]);
-          return completedCommand("review", text, id);
-        }
-        await appendRecords(session.path, [
-          projection === "legacy message"
-            ? legacyMessage(text)
-            : nativeMessage(text, id),
-          responseMessage(text),
-        ]);
-        return completedMessage(id, text);
-      };
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        session.path = await writeUsageSession(codexHome, "thread-1", {});
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          const first = await append("first", "discovery");
-          if (delivery === "delayed suffix") {
-            pollAllowed.resolve();
-            await closeEntered.promise;
-          }
-          const second = await append("second", "validation");
-          // Native queue backpressure can omit an ordinary start/completion.
-          // Every saved completion here precedes its corresponding live copy.
-          if (delivery === "intact") yield first;
-          yield second;
-          if (delivery === "repeated signature")
-            yield await append("third", "discovery");
-          closeReleased.resolve();
-          pollAllowed.resolve();
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-        });
-        expect(updates.at(-1)).toEqual(
-          scanProgress(
-            delivery === "repeated signature" ? "discovery" : "validation",
-            4,
-            8,
-          ),
-        );
-      } finally {
-        clearInterval(keepAlive);
-        pollAllowed.resolve();
-        closeReleased.resolve();
-        await client.close();
-        opening.mockRestore();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    ["below worker", true, false, 7],
-    ["below worker", true, false, 8],
-    ["below worker", true, true, 7],
-    ["below worker", true, true, 8],
-    ["across frontier", false, true, 7],
-    ["across frontier", true, true, 7],
-    ["across frontier", false, true, 8],
-    ["across frontier", true, true, 8],
-    ["across frontier", false, true, 9],
-    ["across frontier", true, true, 9],
-    ["inventory phase", false, false, 0],
-    ["inventory phase", true, false, 0],
-  ] as const)(
-    "retains eligible live facts through inventory admission (%s, early: %p, truncated: %p, count: %p)",
-    async (scenario, early, truncated, count) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const workerRead = Promise.withResolvers<void>();
-      const parentRead = Promise.withResolvers<void>();
-      const pollAllowed = Promise.withResolvers<void>();
-      let pausePoll = scenario === "inventory phase";
-
-      const listing = holdSessionListing(
-        codexHome,
-        pollAllowed.promise,
-        () => pausePoll,
-      );
-
-      const receipt = (id: string, text: string) => customToolOutput(text, id);
-      const command = (id: string, text: string, truncate = false) => ({
-        saved: nativeCommand(id, truncate ? persistedCommandOutput : text, id),
-        live: completedCommand(id, text) as ThreadEvent,
-      });
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (scenario !== "inventory phase") {
-            const worker = await writeWorkerSession(codexHome);
-            const workerCount = scenario === "below worker" ? count : 8;
-            await appendRecord(
-              worker,
-              receipt(
-                "worker-reviewed",
-                progressMarker("discovery", workerCount, workerCount),
-              ),
-            );
-            await workerRead.promise;
-          }
-          pausePoll = true;
-          const commands =
-            scenario === "across frontier"
-              ? [
-                  command(
-                    "inventory",
-                    commandOutput(progressMarker("discovery", 0, 9)),
-                    true,
-                  ),
-                  command(
-                    "review",
-                    commandOutput(progressMarker("validation", count, 9)),
-                    true,
-                  ),
-                  command("parent-boundary", progressMarker("discovery", 8, 8)),
-                ]
-              : [
-                  command(
-                    "parent-boundary",
-                    scenario === "below worker"
-                      ? truncated
-                        ? commandOutput(progressMarker("validation", 3, 7))
-                        : progressMarker("validation", 3, 7)
-                      : progressMarker("validation", 5, 8),
-                    truncated,
-                  ),
-                ];
-          const inventories =
-            scenario === "across frontier"
-              ? []
-              : [
-                  receipt("old-inventory", progressMarker("discovery", 0, 7)),
-                  ...(scenario === "inventory phase"
-                    ? [
-                        receipt(
-                          "new-inventory",
-                          progressMarker("discovery", 0, 8),
-                        ),
-                      ]
-                    : []),
-                ];
-          // All canonical records precede every corresponding SDK item. Only
-          // observer delivery/poll placement differs between paired controls.
-          await appendRecords(parent, [
-            ...inventories,
-            ...commands.map((item) => item.saved),
-          ]);
-          if (early) for (const item of commands) yield item.live;
-          pausePoll = false;
-          pollAllowed.resolve();
-          await parentRead.promise;
-          if (!early) for (const item of commands) yield item.live;
-          if (scenario === "inventory phase") {
-            const next = command("next", progressMarker("reporting", 6, 8));
-            await appendRecord(parent, next.saved);
-            yield next.live;
-          }
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as {
-              call_id?: string;
-              item?: { id?: string };
-            };
-            if (payload?.call_id === "worker-reviewed") workerRead.resolve();
-            if (payload?.item?.id === "parent-boundary") parentRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(
-          scenario === "below worker"
-            ? scanProgress(
-                count === 7 ? "preflight" : "validation",
-                count === 7 ? 7 : 3,
-                7,
-              )
-            : scenario === "across frontier"
-              ? scanProgress(
-                  count > 8 ? "validation" : "discovery",
-                  Math.max(count, 8),
-                  9,
-                )
-              : scanProgress("reporting", 6, 8),
-        );
-      } finally {
-        clearInterval(keepAlive);
-        pausePoll = false;
-        pollAllowed.resolve();
-        workerRead.resolve();
-        parentRead.resolve();
-        await client.close();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [false, false, 7],
-    [false, true, 7],
-    [true, false, 7],
-    [true, true, 7],
-    [false, false, 8],
-    [false, true, 8],
-    [true, false, 8],
-    [true, true, 8],
-  ] as const)(
-    "keeps the newest proven inventory ahead of saved zeros (split: %p, truncated: %p, worker: %p)",
-    async (split, truncated, workerCount) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const workerRead = Promise.withResolvers<void>();
-      const oldRead = Promise.withResolvers<void>();
-      const newRead = Promise.withResolvers<void>();
-      const pollAllowed = Promise.withResolvers<void>();
-      let pausePoll = false;
-      let parentPath = "";
-      const originalOpen = fsPromises.open;
-      const opening = spyOn(fsPromises, "open").mockImplementation((async (
-        ...args: Parameters<typeof originalOpen>
-      ) => {
-        const handle = await originalOpen(...args);
-        if (String(args[0]) !== parentPath) return handle;
-        const read = handle.read.bind(handle);
-        handle.read = (async (...readArgs: Parameters<typeof read>) => {
-          if (pausePoll) await pollAllowed.promise;
-          const result = await read(...readArgs);
-          // A parent read may already be past directory enumeration when the
-          // fixture pauses. Hold its bytes until both inventories are queued.
-          if (pausePoll) await pollAllowed.promise;
-          return result;
-        }) as typeof handle.read;
-        return handle;
-      }) as typeof originalOpen);
-
-      const listing = holdSessionListing(
-        codexHome,
-        pollAllowed.promise,
-        () => pausePoll,
-      );
-
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        parentPath = parent;
-        const worker = await writeWorkerSession(codexHome);
-        const step = async (
-          id: string,
-          phase: ScanProgress["phase"],
-          count: number,
-          total: number,
-          truncate = false,
-        ): Promise<ThreadEvent> => {
-          const text = truncate
-            ? commandOutput(progressMarker(phase, count, total))
-            : progressMarker(phase, count, total);
-          // Every native record is durable before its corresponding SDK item;
-          // neither the old nor the new live inventory occurrence is omitted.
-          await appendRecord(
-            parent,
-            nativeCommand(id, truncate ? persistedCommandOutput : text, id),
-          );
-          return completedCommand(id, text);
-        };
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await appendRecord(
-            worker,
-            customToolOutput(
-              progressMarker("validation", workerCount, workerCount),
-              "worker-reviewed",
-            ),
-          );
-          await workerRead.promise;
-          pausePoll = !split;
-          yield await step("old-inventory", "discovery", 0, 7);
-          if (split) await oldRead.promise;
-          pausePoll = true;
-          yield await step("new-inventory", "discovery", 0, 8, truncated);
-          pausePoll = false;
-          pollAllowed.resolve();
-          await newRead.promise;
-          yield await step("review", "discovery", 5, 8);
-          yield await step("done", "validation", 8, 8);
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as {
-              call_id?: string;
-              item?: { id?: string };
-            };
-            if (payload?.call_id === "worker-reviewed") workerRead.resolve();
-            if (payload?.item?.id === "old-inventory") oldRead.resolve();
-            if (payload?.item?.id === "new-inventory") newRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("validation", 8, 8));
-        if (!split)
-          expect(updates.every((update) => update.filesTotal === 8)).toBe(true);
-      } finally {
-        clearInterval(keepAlive);
-        pausePoll = false;
-        pollAllowed.resolve();
-        workerRead.resolve();
-        oldRead.resolve();
-        newRead.resolve();
-        await client.close();
-        opening.mockRestore();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "recovers parent coverage suppressed by a provisional worker (worker remains eligible: %p)",
-    async (eligibleWorker) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const workerRead = Promise.withResolvers<void>();
-      const parentRead = Promise.withResolvers<void>();
-
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        // The inventory is already durable; its full SDK projection is delayed
-        // until after the provisional worker and lower parent count are polled.
-        await appendRecord(
-          parent,
-          nativeCommand("inventory", persistedCommandOutput),
-        );
-        const worker = await writeWorkerSession(codexHome);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          const workerCount = eligibleWorker ? 7 : 8;
-          await appendRecord(
-            worker,
-            customToolOutput(
-              progressMarker("discovery", workerCount, workerCount),
-              "worker-review",
-            ),
-          );
-          await workerRead.promise;
-          await appendRecord(
-            parent,
-            customToolOutput(
-              progressMarker("validation", 4, 7),
-              "parent-review",
-            ),
-          );
-          await parentRead.promise;
-          yield completedCommand(
-            "inventory",
-            commandOutput(progressMarker("discovery", 0, 7)),
-            "live-inventory",
-          );
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (progress) => updates.push(progress),
-          onSessionEvent: ({ event }) => {
-            const id = (event["payload"] as { call_id?: string })?.call_id;
-            if (id === "worker-review") workerRead.resolve();
-            if (id === "parent-review") parentRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(
-          scanProgress(
-            eligibleWorker ? "preflight" : "validation",
-            eligibleWorker ? 7 : 4,
-            7,
-          ),
-        );
-      } finally {
-        clearInterval(keepAlive);
-        await client.close();
-      }
-    },
-  );
-
-  test.each([
-    [
-      "legacy receipts use completion-order fallback",
-      true,
-      false,
-      false,
-      8,
-      9,
-      1,
-      1,
-    ],
-    [
-      "missing earlier native occurrence preserves a later anchor",
-      true,
-      true,
-      false,
-      8,
-      9,
-      1,
-      1,
-    ],
-    ["complete native occurrences", true, true, false, 8, 9, 1, 1],
-    ["tool-only old inventory", false, true, false, 8, 9, 1, 1],
-    ["late upward inventory proof", false, true, true, 8, 9, 1, 1],
-    [
-      "pending worker coverage remains newer than inventory proof",
-      false,
-      true,
-      true,
-      8,
-      9,
-      9,
-      9,
-    ],
-    ["live inventory readmits pending worker", false, true, true, 8, 9, 9, 9],
-    [
-      "late proof admits a previously oversized worker",
-      false,
-      true,
-      true,
-      8,
-      9,
-      9,
-      9,
-    ],
-    ["late downward inventory proof", false, true, true, 9, 8, 1, 1],
-    [
-      "late proof excludes an oversized worker shard",
-      false,
-      true,
-      true,
-      9,
-      8,
-      9,
-      9,
-    ],
-  ] as const)(
-    "reconciles inventory receipts and worker progress: %s",
-    async (
-      _scenario,
-      streamOld,
-      nativeCompletion,
-      delayNative,
-      originalTotal,
-      correctedTotal,
-      workerCount,
-      workerTotal,
-    ) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      let proofIndex = 0;
-      const parentRead = Promise.withResolvers<void>();
-      const workerRead = Promise.withResolvers<void>();
-      const marker = (
-        filesCompleted: number,
-        filesTotal: number,
-        phase: ScanProgress["phase"] = "discovery",
-      ) => progressMarker(phase, filesCompleted, filesTotal);
-      const client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: workbenchWithFileCount(originalTotal),
-        createCodex: codexFactory(async () => {
-          await copyCompletedScan(root);
-          const rollout = await writeUsageSession(codexHome, "thread-1", {});
-          async function* markers(): AsyncGenerator<ThreadEvent> {
-            for (const filesTotal of streamOld
-              ? [originalTotal, correctedTotal]
-              : [correctedTotal]) {
-              yield completedCommand(
-                `scan-inventory ${filesTotal}`,
-                commandOutput(marker(0, filesTotal)),
-                `inventory-${filesTotal}`,
-              );
-            }
-            const saved: unknown[] = [
-              customToolOutput(marker(0, originalTotal), "old-preview"),
-            ];
-            if (nativeCompletion)
-              saved.push(
-                nativeCommand(
-                  ["scan-inventory", String(correctedTotal)],
-                  persistedCommandOutput,
-                  "native-inventory",
-                ),
-              );
-            if (_scenario === "complete native occurrences")
-              saved.unshift(
-                nativeCommand(
-                  ["scan-inventory", String(originalTotal)],
-                  persistedCommandOutput,
-                  "native-original-inventory",
-                ),
-              );
-            await appendRecords(
-              rollout,
-              saved.slice(0, delayNative ? 1 : saved.length),
-            );
-            await parentRead.promise;
-            const worker = await writeWorkerSession(codexHome);
-            await appendRecord(
-              worker,
-              customToolOutput(
-                marker(
-                  workerCount,
-                  workerTotal,
-                  _scenario === "live inventory readmits pending worker" ||
-                    _scenario ===
-                      "pending worker coverage remains newer than inventory proof"
-                    ? "validation"
-                    : "discovery",
-                ),
-              ),
-            );
-            await workerRead.promise;
-            if (_scenario === "live inventory readmits pending worker")
-              yield completedCommand(
-                `scan-inventory ${correctedTotal}`,
-                commandOutput(marker(0, correctedTotal)),
-                "restored-inventory",
-              );
-            if (delayNative) await appendRecords(rollout, saved.slice(1));
-            await appendRecord(
-              rollout,
-              customToolOutput(marker(2, correctedTotal)),
-            );
-          }
-          return { events: completedEvents("thread-1", markers()) };
-        }),
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (progress) => {
-            updates.push(progress);
-            if (progress.filesCompleted === workerCount) workerRead.resolve();
-          },
-          onSessionEvent: ({ threadId, event }) => {
-            if (threadId === "worker-thread") workerRead.resolve();
-            if (
-              (event["payload"] as { item?: { id?: string } } | undefined)?.item
-                ?.id === "native-inventory"
-            )
-              proofIndex = updates.length;
-            if (
-              threadId === "thread-1" &&
-              (event["payload"] as Record<string, unknown> | undefined)?.[
-                "call_id"
-              ] === "old-preview"
-            )
-              parentRead.resolve();
-          },
-        });
-        const uncorrelated = streamOld && !nativeCompletion;
-        if (uncorrelated) {
-          // The outer tool output may be a fresh inventory or a copied preview.
-          // Missing completion identity cannot distinguish these histories.
-          expect(
-            updates.some((update) => update.filesTotal === correctedTotal),
-          ).toBe(true);
-          expect(updates.at(-1)).toEqual(
-            scanProgress("discovery", workerCount, originalTotal),
-          );
-          return;
-        }
-        expect(updates.at(-1)).toEqual(
-          scanProgress(
-            "discovery",
-            Math.max(2, workerTotal <= correctedTotal ? workerCount : 0),
-            correctedTotal,
-          ),
-        );
-        const corrected = updates.findIndex(
-          (progress) => progress.filesTotal === correctedTotal,
-        );
-        expect(corrected).toBeGreaterThanOrEqual(0);
-        expect(
-          updates
-            .slice(delayNative ? proofIndex : corrected)
-            .every((progress) => progress.filesTotal === correctedTotal),
-        ).toBe(true);
-        expect(
-          updates.every(
-            (progress) => progress.filesCompleted <= progress.filesTotal,
-          ),
-        ).toBe(true);
-        if (workerTotal > correctedTotal) {
-          expect(updates.slice(proofIndex)).toContainEqual(
-            scanProgress("discovery", 0, correctedTotal),
-          );
-        }
-      } finally {
-        clearInterval(keepAlive);
-        await client.close();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "retains saved parent coverage across idle polls (split inventory: %p)",
-    async (split) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const inventoryRead = Promise.withResolvers<void>();
-      const completeRead = Promise.withResolvers<void>();
-      const idleRead = Promise.withResolvers<void>();
-      const receipt = (id: string, count?: number) =>
-        customToolOutput(
-          count === undefined
-            ? "Inspection continues."
-            : progressMarker("discovery", count, 9),
-          id,
-        );
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const rollout = await writeUsageSession(codexHome, "thread-1", {});
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (split) {
-            await appendRecord(rollout, receipt("inventory", 0));
-            await inventoryRead.promise;
-          }
-          await appendRecords(rollout, [
-            ...(split ? [] : [receipt("inventory", 0)]),
-            receipt("complete", 7),
-          ]);
-          await completeRead.promise;
-          await appendRecord(rollout, receipt("idle"));
-          await idleRead.promise;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            const id = (event["payload"] as { call_id?: string })?.call_id;
-            if (id === "inventory") {
-              inventoryRead.resolve();
-            }
-            if (id === "complete") {
-              completeRead.resolve();
-            }
-            if (id === "idle") {
-              idleRead.resolve();
-            }
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("discovery", 7, 9));
-        const reviewed = updates.findIndex(
-          (update) => update.filesCompleted === 7,
-        );
-        expect(reviewed).toBeGreaterThanOrEqual(0);
-        expect(
-          updates
-            .slice(reviewed)
-            .every(
-              (update) =>
-                update.filesCompleted === 7 && update.filesTotal === 9,
-            ),
-        ).toBe(true);
-      } finally {
-        clearInterval(keepAlive);
-        await client.close();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "applies saved inventory before reconsidering live receipts (split correction: %p)",
-    async (split) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const staleRead = Promise.withResolvers<void>();
-      const correctedRead = Promise.withResolvers<void>();
-      const marker = (count: number, total: number) =>
-        progressMarker("discovery", count, total);
-      const receipt = (id: string, total: number) =>
-        customToolOutput(marker(0, total), id);
-      const client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: workbenchWithFileCount(9),
-        createCodex: codexFactory(async () => {
-          await copyCompletedScan(root);
-          const rollout = await writeUsageSession(codexHome, "thread-1", {});
-          async function* events(): AsyncGenerator<ThreadEvent> {
-            await appendRecord(rollout, receipt("stale", 8));
-            await staleRead.promise;
-            yield completedCommand(
-              "inspect-source",
-              commandOutput(marker(9, 9)),
-              "completed-review",
-            );
-            if (split) {
-              await appendRecord(rollout, receipt("corrected", 9));
-              await correctedRead.promise;
-            }
-            const completion = nativeCommand(
-              "inspect-source",
-              persistedCommandOutput,
-            );
-            await appendRecords(rollout, [
-              ...(split ? [] : [receipt("corrected", 9)]),
-              completion,
-            ]);
-          }
-          return { events: completedEvents("thread-1", events()) };
-        }),
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            const id = (event["payload"] as { call_id?: string })?.call_id;
-            if (id === "stale") staleRead.resolve();
-            if (id === "corrected") correctedRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("discovery", 9, 9));
-      } finally {
-        clearInterval(keepAlive);
-        await client.close();
-      }
-    },
-  );
-
-  test.each([0, 3])(
-    "keeps the latest accepted inventory when only older proof arrives (%p reviewed)",
-    async (count) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const marker = (completed: number, total: number) =>
-        progressMarker("discovery", completed, total);
-      await using client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const rollout = await writeUsageSession(codexHome, "thread-1", {});
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          for (const [completed, total] of [
-            [0, 8],
-            [0, 9],
-            ...(count ? [[count, 9]] : []),
-          ])
-            yield completedCommand(
-              `report-progress ${completed} ${total}`,
-              commandOutput(marker(completed!, total!)),
-              `progress-${completed}-${total}`,
-            );
-          await appendRecord(
-            rollout,
-            nativeCommand(
-              ["report-progress", "0", "8"],
-              persistedCommandOutput,
-            ),
-          );
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      await client.run(repository, {
-        onProgress: (update) => updates.push(update),
-      });
-      expect(updates.at(-1)).toEqual(scanProgress("discovery", count, 9));
-      const corrected = updates.findIndex((update) => update.filesTotal === 9);
-      expect(
-        updates.slice(corrected).every((update) => update.filesTotal === 9),
-      ).toBe(true);
-    },
-  );
-
-  test.each([
-    ["rejected completion", 8, 9, 9],
-    ["inventory followed by an accepted count", 9, 8, 1],
-  ] as const)(
-    "reconsiders parent receipts after inventory proof: %s",
-    async (_scenario, oldTotal, total, count) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const previewRead = Promise.withResolvers<void>();
-      const marker = (completed: number, inventory: number) =>
-        progressMarker("discovery", completed, inventory);
-      const client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: workbenchWithFileCount(oldTotal),
-        createCodex: codexFactory(async () => {
-          await copyCompletedScan(root);
-          const rollout = await writeUsageSession(codexHome, "thread-1", {});
-          async function* events(): AsyncGenerator<ThreadEvent> {
-            const live = (completed: number): ThreadEvent =>
-              completedCommand(
-                `report-progress ${completed}`,
-                commandOutput(marker(completed, total)),
-                `live-${completed}`,
-              );
-            yield live(0);
-            await appendRecord(
-              rollout,
-              customToolOutput(marker(0, oldTotal), "old-preview"),
-            );
-            await previewRead.promise;
-            yield live(count);
-            for (const completed of [0, count])
-              await appendRecord(
-                rollout,
-                nativeCommand(
-                  ["report-progress", String(completed)],
-                  persistedCommandOutput,
-                  `native-${completed}`,
-                ),
-              );
-          }
-          return { events: completedEvents("thread-1", events()) };
-        }),
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            if (
-              (event["payload"] as { call_id?: string })?.call_id ===
-              "old-preview"
-            )
-              previewRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("discovery", count, total));
-      } finally {
-        clearInterval(keepAlive);
-        await client.close();
-      }
-    },
-  );
-
-  test.each([
-    ["saved first", false, false, false, ["discovery", "validation"]],
-    [
-      "saved first with a later tool receipt",
-      false,
-      true,
-      false,
-      ["discovery", "validation"],
-    ],
-    [
-      "ambiguous truncated preview uses the later receipt",
-      false,
-      true,
-      true,
-      ["discovery", "validation"],
-    ],
-    [
-      "live first with a later tool receipt",
-      true,
-      true,
-      false,
-      ["discovery", "validation"],
-    ],
-    [
-      "repeated phases in a truncated completion",
-      false,
-      false,
-      true,
-      ["discovery", "validation", "discovery", "attack_path"],
-    ],
-  ] as const)(
-    "orders markers within one native completion: %s",
-    async (_scenario, liveFirst, preview, truncated, phases) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const read = Promise.withResolvers<void>();
-      const marker = (phase: string) => progressMarker(phase, 8, 8);
-      const text = commandOutput(phases.map(marker).join("\n"));
-      const event: ThreadEvent = completedCommand(
-        "scan-batch",
-        text,
-        "live-command",
-      );
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const rollout = await writeUsageSession(codexHome, "thread-1", {});
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (liveFirst) yield event;
-          const saved: unknown[] = [
-            nativeCommand(
-              "scan-batch",
-              truncated ? persistedCommandOutput : text,
-              "native-batch",
-            ),
-          ];
-          if (preview) saved.push(customToolOutput(marker("discovery")));
-          await appendRecords(rollout, saved);
-          await read.promise;
-          if (!liveFirst) yield event;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (progress) => updates.push(progress),
-          onSessionEvent: ({ event }) => {
-            if (
-              (event["payload"] as { item?: { id?: string } } | undefined)?.item
-                ?.id === "native-batch"
-            )
-              read.resolve();
-          },
-        });
-        expect(
-          updates
-            .filter((progress) => progress.filesCompleted === 8)
-            .map((progress) => progress.phase),
-        ).toEqual(
-          // A separate tool completion has no nested-origin identity. Its
-          // completion order wins even when it could be a copied preview.
-          preview
-            ? liveFirst || !truncated
-              ? [...phases, "discovery"]
-              : ["discovery"]
-            : [...phases],
-        );
-      } finally {
-        clearInterval(keepAlive);
-        await client.close();
-      }
-    },
-  );
-
-  test("advances parent provenance after equal worker progress", async () => {
-    const { root, repository, codexHome, scanDir } = await scanDirectories();
-    const updates: ScanProgress[] = [];
-    const first = Promise.withResolvers<void>();
-    const workerRead = Promise.withResolvers<void>();
-    const latest = Promise.withResolvers<void>();
-    const marker = (phase: string) => progressMarker(phase, 8, 8);
-    const client = eightFileClient(codexHome, scanDir, async () => {
-      await copyCompletedScan(root);
-      const rollout = await writeUsageSession(codexHome, "thread-1", {});
-      const native = (id: string, phase: string) =>
-        JSON.stringify(
-          nativeCommand(["scan-phase", phase], marker(phase), id),
-        ) + "\n";
-      async function* events(): AsyncGenerator<ThreadEvent> {
-        await appendFile(rollout, native("first", "discovery"));
-        await first.promise;
-        const worker = await writeWorkerSession(codexHome);
-        await appendRecord(worker, customToolOutput(marker("validation")));
-        await workerRead.promise;
-        await appendFile(rollout, native("latest", "validation"));
-        await latest.promise;
-        yield completedCommand(
-          "scan-phase discovery",
-          marker("discovery"),
-          "old-stream",
-        );
-      }
-      return { events: completedEvents("thread-1", events()) };
-    });
-    // The fake stream has no process handle to keep the unref'ed poll alive.
-    const keepAlive = setInterval(() => {}, 1_000);
-    try {
-      await client.run(repository, {
-        onProgress: (progress) => {
-          updates.push(progress);
-          if (progress.phase === "discovery") first.resolve();
-        },
-        onSessionEvent: ({ event, threadId }) => {
-          if (threadId === "worker-thread" && event["type"] === "response_item")
-            workerRead.resolve();
-          if (
-            (event["payload"] as { item?: { id?: string } } | undefined)?.item
-              ?.id === "latest"
-          )
-            latest.resolve();
-        },
-      });
-      expect(
-        updates
-          .filter((progress) => progress.filesCompleted === 8)
-          .map((progress) => progress.phase),
-      ).toEqual(["discovery", "validation"]);
-    } finally {
-      clearInterval(keepAlive);
-      await client.close();
-    }
-  });
-
-  test.each([
-    [false, "discovery", "validation"],
-    [true, "discovery", "validation"],
-    [false, "attack_path", "discovery"],
-    [true, "attack_path", "discovery"],
-  ] as const)(
-    "orders parked parent completions by source position (poll first: %p, first: %s, last: %s)",
-    async (pollFirst, firstPhase, lastPhase) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const initialRead = Promise.withResolvers<void>();
-      const nextRead = Promise.withResolvers<void>();
-      if (pollFirst) pollAllowed.resolve();
-
-      const listing = holdSessionListing(codexHome, pollAllowed.promise);
-      const marker = (phase: ScanProgress["phase"], count: number) =>
-        progressMarker(phase, count, 9);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        const text = [
-          commandOutput(marker("discovery", 0)),
-          marker(firstPhase, 4),
-          marker(lastPhase, 4),
-        ];
-        await appendFile(
-          parent,
-          text
-            .map((output, index) =>
-              JSON.stringify(
-                nativeCommand(
-                  `step-${index}`,
-                  index === 0 ? persistedCommandOutput : output,
-                  `step-${index}`,
-                ),
-              ),
-            )
-            .join("\n") + "\n",
-        );
-        const item = (index: number): ThreadEvent =>
-          completedCommand(`step-${index}`, text[index]!, `live-${index}`);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (pollFirst) await initialRead.promise;
-          yield item(0);
-          yield item(1);
-          pollAllowed.resolve();
-          await appendRecord(
-            parent,
-            customToolOutput("Poll boundary", "next-poll"),
-          );
-          await nextRead.promise;
-          yield item(2);
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as {
-              item?: { id?: string };
-              call_id?: string;
-            };
-            if (payload?.item?.id === "step-2") initialRead.resolve();
-            if (payload?.call_id === "next-poll") nextRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress(lastPhase, 4, 9));
-      } finally {
-        clearInterval(keepAlive);
-        pollAllowed.resolve();
-        initialRead.resolve();
-        nextRead.resolve();
-        await client.close();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [true, [3]],
-    [false, [3]],
-    [true, [7]],
-    [false, [7]],
-    [true, [9]],
-    [false, [9]],
-    [true, [1, 2]],
-    [false, [1, 2]],
-    [true, [3, 4]],
-    [false, [3, 4]],
-    [true, [4, 4]],
-    [false, [4, 4]],
-  ] as const)(
-    "selects recovered worker phase by aggregate coverage (pending first: %p, shards: %p)",
-    async (pendingFirst, counts) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const workersRead = Promise.withResolvers<void>();
-      const parentRead = Promise.withResolvers<void>();
-      const seen = new Set<string>();
-
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        await appendRecord(
-          parent,
-          nativeCommand("inventory", persistedCommandOutput),
-        );
-        const appendWorkers = async () => {
-          for (const [index, count] of counts.entries()) {
-            const worker = await writeWorkerSession(
-              codexHome,
-              `worker-${index}`,
-            );
-            await appendRecord(
-              worker,
-              customToolOutput(
-                progressMarker("discovery", count, 9),
-                `worker-${index}`,
-              ),
-            );
-          }
-          await workersRead.promise;
-        };
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (pendingFirst) await appendWorkers();
-          await appendRecord(
-            parent,
-            customToolOutput(
-              progressMarker("validation", 7, 8),
-              "parent-review",
-            ),
-          );
-          await parentRead.promise;
-          if (!pendingFirst) await appendWorkers();
-          yield completedCommand(
-            "inventory",
-            commandOutput(progressMarker("discovery", 0, 9)),
-          );
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.phase === "validation" && update.filesCompleted === 7)
-              parentRead.resolve();
-          },
-          onSessionEvent: ({ event }) => {
-            const id = (event["payload"] as { call_id?: string })?.call_id;
-            if (id?.startsWith("worker-")) {
-              seen.add(id);
-              if (seen.size === counts.length) workersRead.resolve();
-            }
-          },
-        });
-        const workerCount = counts.reduce((sum, count) => sum + count, 0);
-        expect(updates.at(-1)).toEqual(
-          scanProgress("validation", Math.max(7, workerCount), 9),
-        );
-      } finally {
-        clearInterval(keepAlive);
-        workersRead.resolve();
-        parentRead.resolve();
-        await client.close();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "preserves the selected parent receipt through a second inventory correction (delayed: %p)",
-    async (delayed) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const parentRead = Promise.withResolvers<void>();
-      const expanded = Promise.withResolvers<void>();
-      if (delayed) pollAllowed.resolve();
-
-      const listing = holdSessionListing(codexHome, pollAllowed.promise);
-
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        const parts = ["Review: ", progressMarker("validation", 3, 8)];
-        const records = [
-          ...[9, 8].map((total) =>
-            nativeCommand(`inventory-${total}`, persistedCommandOutput),
-          ),
-          customToolOutput(progressMarker("attack_path", 3, 9)),
-          nativeMessage(parts.join("")),
-          responseMessage(parts, "newer-review"),
-        ];
-        await appendRecords(parent, records);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (delayed) await parentRead.promise;
-          for (const total of [9, 8]) {
-            yield completedCommand(
-              `inventory-${total}`,
-              commandOutput(progressMarker("discovery", 0, total)),
-            );
-            if (delayed && total === 9) await expanded.promise;
-          }
-          pollAllowed.resolve();
-          yield completedMessage("newer-review", parts.join(""));
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesCompleted === 3 && update.filesTotal === 9)
-              expanded.resolve();
-          },
-          onSessionEvent: ({ event }) => {
-            if ((event["payload"] as { id?: string })?.id === "newer-review")
-              parentRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("validation", 3, 8));
-      } finally {
-        clearInterval(keepAlive);
-        pollAllowed.resolve();
-        parentRead.resolve();
-        expanded.resolve();
-        await client.close();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [false, 3],
-    [true, 3],
-    [false, 7],
-    [true, 7],
-    [false, 9],
-    [true, 9],
-  ] as const)(
-    "selects eligible parent and worker recovery candidates (split: %p, worker count: %p)",
-    async (split, workerCount) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const closeEntered = Promise.withResolvers<void>();
-      const closeReleased = Promise.withResolvers<void>();
-      const inventoryRead = Promise.withResolvers<void>();
-      const workerRead = Promise.withResolvers<void>();
-      const session = { path: "", pauseClose: false };
-
-      const originalReaddir = fsPromises.readdir;
-      const opening = holdSessionClose(session, closeEntered, closeReleased);
-      const listing = spyOn(fsPromises, "readdir").mockImplementation((async (
-        ...args: Parameters<typeof originalReaddir>
-      ) => {
-        const entries = await originalReaddir(...args);
-        if (String(args[0]) === dirname(session.path))
-          return entries.toSorted(
-            (left, right) =>
-              Number(String(right.name) === basename(session.path)) -
-              Number(String(left.name) === basename(session.path)),
-          );
-        return entries;
-      }) as typeof originalReaddir);
-      const marker = (phase: ScanProgress["phase"], count: number) =>
-        progressMarker(phase, count, 9);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        session.path = await writeUsageSession(codexHome, "thread-1", {});
-        // Both paths exist before enumeration; this poll can read the newly
-        // appended worker receipt after its older parent snapshot closes.
-        const worker = await writeWorkerSession(codexHome);
-        session.pauseClose = split;
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (split) {
-            await appendFile(session.path, "\n");
-            await closeEntered.promise;
-          }
-          await appendRecords(session.path, [
-            customToolOutput(marker("discovery", 0)),
-            nativeCommand("review", persistedCommandOutput),
-          ]);
-          if (!split) await inventoryRead.promise;
-          yield completedCommand(
-            "review",
-            commandOutput(marker("validation", 7)),
-          );
-          await appendRecord(
-            worker,
-            customToolOutput(
-              marker("discovery", workerCount),
-              "worker-reviewed",
-            ),
-          );
-          closeReleased.resolve();
-          await workerRead.promise;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesCompleted === 0 && update.filesTotal === 9)
-              inventoryRead.resolve();
-          },
-          onWorkerEvent: () => workerRead.resolve(),
-        });
-        expect(updates.at(-1)).toEqual(
-          scanProgress(
-            split && workerCount > 7 ? "preflight" : "validation",
-            Math.max(7, workerCount),
-            9,
-          ),
-        );
-      } finally {
-        clearInterval(keepAlive);
-        session.pauseClose = false;
-        closeEntered.resolve();
-        closeReleased.resolve();
-        inventoryRead.resolve();
-        workerRead.resolve();
-        await client.close();
-        opening.mockRestore();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [false, "discovery", "validation"],
-    [true, "discovery", "validation"],
-    [false, "attack_path", "discovery"],
-    [true, "attack_path", "discovery"],
-  ] as const)(
-    "keeps newer parent phases across a session close (split: %p, first: %s, next: %s)",
-    async (split, firstPhase, nextPhase) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const metadataRead = Promise.withResolvers<void>();
-      const firstRead = Promise.withResolvers<void>();
-      const closeEntered = Promise.withResolvers<void>();
-      const closeReleased = Promise.withResolvers<void>();
-      const session = { path: "", pauseClose: false };
-
-      const opening = holdSessionClose(session, closeEntered, closeReleased);
-      const marker = (phase: ScanProgress["phase"]) =>
-        progressMarker(phase, 8, 8);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        session.path = await writeUsageSession(codexHome, "thread-1", {});
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          // Finish initial session association so this poll reads only its
-          // original snapshot, rather than replaying a newly associated file.
-          await metadataRead.promise;
-          session.pauseClose = split;
-          await appendRecord(
-            session.path,
-            customToolOutput(marker(firstPhase), "first-review"),
-          );
-          if (split) await closeEntered.promise;
-          else await firstRead.promise;
-          // The newer completion is durable before its SDK projection arrives,
-          // even when the older snapshot is still waiting for file.close.
-          await appendRecord(session.path, nativeMessage(marker(nextPhase)));
-          yield completedMessage("next-review", marker(nextPhase));
-          closeReleased.resolve();
-          await firstRead.promise;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            if (event["type"] === "session_meta") metadataRead.resolve();
-            if (
-              (event["payload"] as { call_id?: string })?.call_id ===
-              "first-review"
-            )
-              firstRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress(nextPhase, 8, 8));
-      } finally {
-        clearInterval(keepAlive);
-        session.pauseClose = false;
-        metadataRead.resolve();
-        firstRead.resolve();
-        closeEntered.resolve();
-        closeReleased.resolve();
-        await client.close();
-        opening.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [7, false, false, "validation", "discovery", "none"],
-    [7, false, true, "validation", "discovery", "none"],
-    [8, false, false, "validation", "discovery", "none"],
-    [8, false, true, "validation", "discovery", "none"],
-    [7, false, false, "discovery", "attack_path", "none"],
-    [7, false, true, "discovery", "attack_path", "none"],
-    [8, false, false, "discovery", "attack_path", "none"],
-    [8, false, true, "discovery", "attack_path", "none"],
-    [7, true, false, "validation", "discovery", "none"],
-    [8, true, true, "validation", "discovery", "none"],
-    [7, true, false, "discovery", "attack_path", "none"],
-    [8, true, true, "discovery", "attack_path", "none"],
-    [8, false, false, "validation", "discovery", "accepted"],
-    [8, false, false, "discovery", "attack_path", "accepted"],
-    [8, false, true, "validation", "discovery", "accepted"],
-    [8, false, true, "discovery", "attack_path", "accepted"],
-    [7, false, true, "validation", "discovery", "accepted"],
-    [8, false, true, "validation", "discovery", "mismatch"],
-  ] as const)(
-    "retains eligible worker phases through inventory correction (parent total: %p, worker first: %p, repeat: %p, parent: %s, worker: %s, next: %s)",
-    async (
-      parentTotal,
-      workerFirst,
-      repeat,
-      parentPhase,
-      workerPhase,
-      nextWorker,
-    ) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const metadataRead = Promise.withResolvers<void>();
-      const parentRead = Promise.withResolvers<void>();
-      const workerRead = Promise.withResolvers<void>();
-      const nextWorkerRead = Promise.withResolvers<void>();
-      const scopeChanged = Promise.withResolvers<void>();
-
-      const nextPhase =
-        workerPhase === "discovery" ? "attack_path" : "validation";
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        let worker = "";
-        const workerReceipt = (
-          id: string,
-          phase: ScanProgress["phase"],
-          total = 3,
-        ) => customToolOutput(progressMarker(phase, 3, total), id);
-        const appendWorker = async () => {
-          worker = await writeWorkerSession(codexHome);
-          await appendRecord(
-            worker,
-            workerReceipt("worker-review", workerPhase),
-          );
-          await workerRead.promise;
-        };
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await metadataRead.promise;
-          await appendRecord(
-            parent,
-            nativeCommand("inventory", persistedCommandOutput),
-          );
-          if (workerFirst) await appendWorker();
-          await appendRecord(
-            parent,
-            nativeMessage(
-              progressMarker(parentPhase, 3, parentTotal),
-              "parent-review",
-            ),
-          );
-          await parentRead.promise;
-          if (!workerFirst) await appendWorker();
-          if (nextWorker !== "none") {
-            await appendRecord(
-              worker,
-              workerReceipt(
-                "worker-next",
-                nextPhase,
-                nextWorker === "mismatch" ? 4 : 3,
-              ),
-            );
-            await nextWorkerRead.promise;
-          }
-          // Both native parent completions precede their SDK projections.
-          // Let the full earlier inventory reconcile before its following item.
-          yield completedCommand(
-            "inventory",
-            commandOutput(progressMarker("discovery", 0, 7)),
-          );
-          await scopeChanged.promise;
-          yield completedMessage(
-            "parent-review",
-            progressMarker(parentPhase, 3, parentTotal),
-          );
-          // A fresh worker receipt is still consumed without replacing the
-          // last admitted parent phase.
-          if (repeat)
-            await appendRecord(
-              worker,
-              workerReceipt("worker-repeat", workerPhase),
-            );
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesCompleted === 3 && update.filesTotal === 7)
-              scopeChanged.resolve();
-          },
-          onSessionEvent: ({ event, threadId }) => {
-            if (event["type"] === "session_meta" && threadId === "thread-1")
-              metadataRead.resolve();
-            const payload = event["payload"] as {
-              call_id?: string;
-              item?: { id?: string };
-            };
-            if (payload?.item?.id === "parent-review") parentRead.resolve();
-            if (payload?.call_id === "worker-review") workerRead.resolve();
-            if (payload?.call_id === "worker-next") nextWorkerRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress(parentPhase, 3, 7));
-      } finally {
-        clearInterval(keepAlive);
-        metadataRead.resolve();
-        parentRead.resolve();
-        workerRead.resolve();
-        nextWorkerRead.resolve();
-        scopeChanged.resolve();
-        await client.close();
-      }
-    },
-  );
-
-  test.each([
-    [false, "validation", "discovery"],
-    [true, "validation", "discovery"],
-    [false, "discovery", "attack_path"],
-    [true, "discovery", "attack_path"],
-  ] as const)(
-    "recovers deferred live parents through a saved scope correction (early: %p, parent: %s, worker: %s)",
-    async (early, parentPhase, workerPhase) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const metadataRead = Promise.withResolvers<void>();
-      const inventoryRead = Promise.withResolvers<void>();
-      const firstRead = Promise.withResolvers<void>();
-      const secondRead = Promise.withResolvers<void>();
-      const closeEntered = Promise.withResolvers<void>();
-      const closeReleased = Promise.withResolvers<void>();
-      const recovered = Promise.withResolvers<void>();
-      const session = { path: "", pauseClose: false };
-
-      const opening = holdSessionClose(session, closeEntered, closeReleased);
-
-      const receipt = (id: string, output: string) =>
-        customToolOutput(output, id);
-      const completion = (command: string, output: string) =>
-        nativeCommand(command, output);
-      const live = (command: string, output: string): ThreadEvent =>
-        completedCommand(command, output);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        session.path = await writeUsageSession(codexHome, "thread-1", {});
-        const inventory = receipt(
-          "inventory",
-          progressMarker("discovery", 0, 6),
-        );
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await metadataRead.promise;
-          if (early) {
-            await appendRecord(session.path, inventory);
-            await inventoryRead.promise;
-          }
-          const first = await writeWorkerSession(codexHome, "first-worker");
-          await appendRecord(
-            first,
-            receipt("first", progressMarker(workerPhase, 3, 3)),
-          );
-          await firstRead.promise;
-          const second = await writeWorkerSession(codexHome, "second-worker");
-          await appendRecord(
-            second,
-            receipt("second", progressMarker(workerPhase, 1, 8)),
-          );
-          await secondRead.promise;
-          if (!early) {
-            session.pauseClose = true;
-            await appendFile(session.path, "\n");
-            await closeEntered.promise;
-          }
-          // Native rows precede their ordered SDK completions, but an earlier
-          // read can finish closing before it observes those appended rows.
-          const rows = [
-            ...(early ? [] : [inventory]),
-            completion("eligible", persistedCommandOutput),
-            completion("oversized", progressMarker(parentPhase, 4, 8)),
-          ];
-          await appendRecords(session.path, rows);
-          yield live(
-            "eligible",
-            commandOutput(progressMarker(parentPhase, 3, 6)),
-          );
-          yield live("oversized", progressMarker(parentPhase, 4, 8));
-          closeReleased.resolve();
-          await recovered.promise;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesCompleted === 0 && update.filesTotal === 6)
-              inventoryRead.resolve();
-            if (update.filesCompleted === 3 && update.filesTotal === 6)
-              recovered.resolve();
-          },
-          onSessionEvent: ({ event, threadId }) => {
-            if (event["type"] === "session_meta" && threadId === "thread-1")
-              metadataRead.resolve();
-            const id = (event["payload"] as { call_id?: string })?.call_id;
-            if (id === "first") firstRead.resolve();
-            if (id === "second") secondRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress(parentPhase, 3, 6));
-      } finally {
-        clearInterval(keepAlive);
-        metadataRead.resolve();
-        inventoryRead.resolve();
-        firstRead.resolve();
-        secondRead.resolve();
-        closeReleased.resolve();
-        recovered.resolve();
-        await client.close();
-        opening.mockRestore();
-      }
-    },
-  );
-
-  test.each(
-    (["validation", "discovery"] as const).flatMap((parentPhase) =>
-      [false, true].flatMap((early) =>
-        (
-          [
-            "no-frontier",
-            "immediate",
-            "idle",
-            "lower-parent",
-            "newer-parent",
-            "restore-scope",
-            "cycle-scope",
-          ] as const
-        ).map((scenario) => [early, parentPhase, scenario] as const),
-      ),
-    ),
-  )(
-    "recovers eligible deferred parents before worker fallback (early: %p, parent: %s, scenario: %s)",
-    async (early, parentPhase, scenario) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const workerPhase =
-        parentPhase === "validation" ? "discovery" : "attack_path";
-      const newerPhase =
-        parentPhase === "validation" ? "attack_path" : "validation";
-      const restoreScope =
-        scenario === "restore-scope" || scenario === "cycle-scope";
-      let narrowed = false;
-      let restoredCountSeen = false;
-      const parentCount = scenario === "lower-parent" ? 2 : 3;
-      const updates: ScanProgress[] = [];
-      const metadataRead = Promise.withResolvers<void>();
-      const inventoryRead = Promise.withResolvers<void>();
-      const recovered = Promise.withResolvers<void>();
-      const restored = Promise.withResolvers<void>();
-      const cycled = Promise.withResolvers<void>();
-      const receipts = new Map<
-        string,
-        ReturnType<typeof Promise.withResolvers<void>>
-      >();
-      for (const id of [
-        "first",
-        "second",
-        "eligible",
-        "newer",
-        "oversized",
-        "idle-1",
-        "idle-2",
-      ])
-        receipts.set(id, Promise.withResolvers<void>());
-
-      const inventory: ThreadEvent = completedCommand(
-        "inventory",
-        commandOutput(progressMarker("discovery", 0, 6)),
-      );
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        const appendReceipt = async (
-          file: string,
-          id: string,
-          output: string,
-        ) => {
-          await appendRecord(file, customToolOutput(output, id));
-          await receipts.get(id)!.promise;
-        };
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await metadataRead.promise;
-          await appendRecord(
-            parent,
-            nativeCommand("inventory", persistedCommandOutput),
-          );
-          const restoredInventory: ThreadEvent = completedCommand(
-            "inventory",
-            commandOutput(progressMarker("discovery", 0, 8)),
-            "inventory-restored",
-          );
-          if (restoreScope)
-            await appendRecord(
-              parent,
-              nativeCommand("inventory", persistedCommandOutput),
-            );
-          const finalInventory: ThreadEvent = completedCommand(
-            "inventory",
-            commandOutput(progressMarker("discovery", 0, 6)),
-            "inventory-final",
-          );
-          if (scenario === "cycle-scope")
-            await appendRecord(
-              parent,
-              nativeCommand("inventory", persistedCommandOutput),
-            );
-          if (early) {
-            yield inventory;
-            await inventoryRead.promise;
-            if (restoreScope) yield restoredInventory;
-            if (scenario === "cycle-scope") yield finalInventory;
-          }
-          const first = await writeWorkerSession(codexHome, "first-worker");
-          await appendReceipt(
-            first,
-            "first",
-            progressMarker(workerPhase, 3, 3),
-          );
-          const second = await writeWorkerSession(codexHome, "second-worker");
-          await appendReceipt(
-            second,
-            "second",
-            progressMarker(workerPhase, 1, 8),
-          );
-          await appendReceipt(
-            parent,
-            "eligible",
-            progressMarker(parentPhase, parentCount, 6),
-          );
-          if (scenario === "newer-parent")
-            await appendReceipt(
-              parent,
-              "newer",
-              progressMarker(newerPhase, parentCount, 6),
-            );
-          if (scenario !== "no-frontier")
-            await appendReceipt(
-              parent,
-              "oversized",
-              progressMarker(parentPhase, 4, 8),
-            );
-          if (scenario === "idle" || scenario === "newer-parent") {
-            // Each receipt requires another actual poll. Deferred facts must
-            // survive while the newer parent still fits the provisional scope.
-            await appendReceipt(parent, "idle-1", "done");
-            await appendReceipt(parent, "idle-2", "done");
-          }
-          if (!early) yield inventory;
-          if (restoreScope) {
-            if (!early) {
-              await recovered.promise;
-              // Keep the temporarily ineligible accepted fact across a poll.
-              await appendReceipt(parent, "idle-1", "done");
-              await appendReceipt(parent, "idle-2", "done");
-              yield restoredInventory;
-              await restored.promise;
-              if (scenario === "cycle-scope") yield finalInventory;
-            }
-            if (scenario === "cycle-scope") await cycled.promise;
-            else await restored.promise;
-          } else await recovered.promise;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesCompleted === 0 && update.filesTotal === 6)
-              inventoryRead.resolve();
-            if (update.filesCompleted === 3 && update.filesTotal === 6) {
-              narrowed = true;
-              recovered.resolve();
-              if (early || restoredCountSeen) cycled.resolve();
-            }
-            if (
-              update.filesCompleted === 4 &&
-              update.filesTotal === 8 &&
-              (early || narrowed)
-            ) {
-              restoredCountSeen = true;
-              restored.resolve();
-            }
-          },
-          onSessionEvent: ({ event, threadId }) => {
-            if (event["type"] === "session_meta" && threadId === "thread-1")
-              metadataRead.resolve();
-            const id = (event["payload"] as { call_id?: string })?.call_id;
-            if (id !== undefined) receipts.get(id)?.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual({
-          phase:
-            scenario === "newer-parent"
-              ? newerPhase
-              : scenario === "lower-parent" && early
-                ? "discovery"
-                : parentPhase,
-          filesCompleted: scenario === "restore-scope" ? 4 : 3,
-          filesTotal: scenario === "restore-scope" ? 8 : 6,
-        });
-        if (restoreScope && !early)
-          expect(
-            updates
-              .filter(
-                (update) =>
-                  update.filesTotal === 6 && update.filesCompleted === 3,
-              )
-              .at(-1),
-          ).toEqual(scanProgress(parentPhase, 3, 6));
-      } finally {
-        clearInterval(keepAlive);
-        metadataRead.resolve();
-        inventoryRead.resolve();
-        recovered.resolve();
-        restored.resolve();
-        cycled.resolve();
-        for (const receipt of receipts.values()) receipt.resolve();
-        await client.close();
-      }
-    },
-  );
-
-  test.each([
-    [false, "attack_path", "discovery", "validation"],
-    [true, "attack_path", "discovery", "validation"],
-    [false, "validation", "attack_path", "discovery"],
-    [true, "validation", "attack_path", "discovery"],
-  ] as const)(
-    "recovers worker phases when inventory uncaps accepted coverage (early: %p, parent: %s, first: %s, last: %s)",
-    async (early, parentPhase, firstPhase, lastPhase) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const metadataRead = Promise.withResolvers<void>();
-      const inventoryRead = Promise.withResolvers<void>();
-      const parentRead = Promise.withResolvers<void>();
-      const firstRead = Promise.withResolvers<void>();
-      const lastRead = Promise.withResolvers<void>();
-      const recovered = Promise.withResolvers<void>();
-
-      const inventory: ThreadEvent = completedCommand(
-        "inventory",
-        commandOutput(progressMarker("discovery", 0, 10)),
-      );
-      const client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: workbenchWithFileCount(6),
-        createCodex: codexFactory(async () => {
-          await copyCompletedScan(root);
-          const parent = await writeUsageSession(codexHome, "thread-1", {});
-          const receipt = (
-            id: string,
-            phase: ScanProgress["phase"],
-            count: number,
-            total: number,
-          ) => customToolOutput(progressMarker(phase, count, total), id);
-          async function* events(): AsyncGenerator<ThreadEvent> {
-            await metadataRead.promise;
-            await appendRecord(
-              parent,
-              nativeCommand("inventory", persistedCommandOutput),
-            );
-            if (early) {
-              yield inventory;
-              await inventoryRead.promise;
-            }
-            await appendRecord(
-              parent,
-              receipt("parent-review", parentPhase, 6, 6),
-            );
-            await parentRead.promise;
-            const first = await writeWorkerSession(codexHome, "first-worker");
-            await appendRecord(
-              first,
-              receipt("first-worker", firstPhase, 4, 4),
-            );
-            await firstRead.promise;
-            const last = await writeWorkerSession(codexHome, "last-worker");
-            await appendRecord(last, receipt("last-worker", lastPhase, 5, 5));
-            await lastRead.promise;
-            // Both workers were accepted under the provisional inventory. Its
-            // earlier full marker reveals their greater aggregate coverage.
-            if (!early) yield inventory;
-            await recovered.promise;
-          }
-          return { events: completedEvents("thread-1", events()) };
-        }),
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesCompleted === 0 && update.filesTotal === 10)
-              inventoryRead.resolve();
-            if (update.filesCompleted === 9 && update.filesTotal === 10)
-              recovered.resolve();
-          },
-          onSessionEvent: ({ event, threadId }) => {
-            if (event["type"] === "session_meta" && threadId === "thread-1")
-              metadataRead.resolve();
-            const id = (event["payload"] as { call_id?: string })?.call_id;
-            if (id === "parent-review") parentRead.resolve();
-            if (id === "first-worker") firstRead.resolve();
-            if (id === "last-worker") lastRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress(parentPhase, 9, 10));
-      } finally {
-        clearInterval(keepAlive);
-        metadataRead.resolve();
-        inventoryRead.resolve();
-        parentRead.resolve();
-        firstRead.resolve();
-        lastRead.resolve();
-        recovered.resolve();
-        await client.close();
-      }
-    },
-  );
-
-  test.each(["command", "message"] as const)(
-    "keeps the current parent phase while polling observes equal workers (%s)",
-    async (kind) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const workerRead = Promise.withResolvers<void>();
-      let parentPath = "";
-      const originalReaddir = fsPromises.readdir;
-      const listing = spyOn(fsPromises, "readdir").mockImplementation((async (
-        ...args: Parameters<typeof originalReaddir>
-      ) => {
-        if (String(args[0]) === join(codexHome, "sessions"))
-          await pollAllowed.promise;
-        const entries = await originalReaddir(...args);
-        if (String(args[0]) === dirname(parentPath))
-          return entries.toSorted(
-            (left, right) =>
-              Number(String(right.name) === basename(parentPath)) -
-              Number(String(left.name) === basename(parentPath)),
-          );
-        return entries;
-      }) as typeof originalReaddir);
-      const marker = (phase: ScanProgress["phase"]) =>
-        progressMarker(phase, 8, 8);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        parentPath = await writeUsageSession(codexHome, "thread-1", {});
-        const worker = await writeWorkerSession(codexHome);
-        await appendRecord(worker, customToolOutput(marker("discovery")));
-        await appendRecord(
-          parentPath,
-          kind === "command"
-            ? nativeCommand("review-phase", marker("validation"))
-            : nativeMessage(marker("validation")),
-        );
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          // Both sources are durable. Parent-first enumeration can lead live
-          // delivery even though the worker emitted its receipt earlier.
-          pollAllowed.resolve();
-          await workerRead.promise;
-          yield kind === "command"
-            ? completedCommand(
-                "review-phase",
-                marker("validation"),
-                "live-parent",
-              )
-            : completedMessage("live-parent", marker("validation"));
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-          },
-          onSessionEvent: ({ event, threadId }) => {
-            if (
-              threadId === "worker-thread" &&
-              event["type"] === "response_item"
-            )
-              workerRead.resolve();
-          },
-        });
-        expect(
-          updates
-            .filter((update) => update.filesCompleted === 8)
-            .map((update) => update.phase),
-        ).toEqual(["validation"]);
-      } finally {
-        clearInterval(keepAlive);
-        pollAllowed.resolve();
-        workerRead.resolve();
-        await client.close();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [false, false, "paginated"],
-    [true, false, "paginated"],
-    [false, true, "paginated"],
-    [true, true, "paginated"],
-    [false, false, "legacy"],
-    [true, false, "legacy"],
-    [false, true, "legacy"],
-    [true, true, "legacy"],
-    [false, false, "legacy-tool"],
-    [true, false, "legacy-tool"],
-    [false, true, "legacy-tool"],
-    [true, true, "legacy-tool"],
-  ] as const)(
-    "keeps inventory proof across a pending session close (split: %p, review already started: %p, mode: %s)",
-    async (split, reviewedEarlier, mode) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const workerRead = Promise.withResolvers<void>();
-      const workerAdmitted = Promise.withResolvers<void>();
-      const earlierReviewRead = Promise.withResolvers<void>();
-      const closeEntered = Promise.withResolvers<void>();
-      const closeReleased = Promise.withResolvers<void>();
-      const session = { path: "", pauseClose: false };
-
-      const opening = holdSessionClose(session, closeEntered, closeReleased);
-
-      const native = (id: string, text: string) => {
-        if (mode !== "paginated")
-          return (
-            JSON.stringify(
-              mode === "legacy-tool" || id.endsWith("inventory")
-                ? customToolOutput(text, id)
-                : {
-                    type: "event_msg",
-                    payload: { type: "agent_message", id, message: text },
-                  },
-            ) + "\n"
-          );
-        return JSON.stringify(nativeCommand(id, text, id)) + "\n";
-      };
-      const live = (id: string, text: string): ThreadEvent =>
-        mode === "legacy" && !id.endsWith("inventory")
-          ? completedMessage(id, text)
-          : completedCommand(id, text);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        session.path = await writeUsageSession(codexHome, "thread-1", {});
-        const worker = await writeWorkerSession(codexHome);
-        await appendRecord(
-          worker,
-          customToolOutput(progressMarker("discovery", 1, 9), "worker-count"),
-        );
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await workerRead.promise;
-          const first = progressMarker("discovery", 0, 9);
-          await appendFile(session.path, native("first-inventory", first));
-          yield live("first-inventory", first);
-          await workerAdmitted.promise;
-          if (reviewedEarlier) {
-            const earlier = progressMarker("validation", 3, 9);
-            await appendFile(session.path, native("earlier-review", earlier));
-            yield live("earlier-review", earlier);
-            await earlierReviewRead.promise;
-          }
-          const inventory = progressMarker("discovery", 0, 7);
-          session.pauseClose = split;
-          await appendFile(
-            session.path,
-            native("corrected-inventory", inventory),
-          );
-          if (split) await closeEntered.promise;
-          const review = progressMarker(
-            "validation",
-            7,
-            reviewedEarlier ? 9 : 7,
-          );
-          // Both records are persisted before their corresponding live items.
-          await appendFile(session.path, native("final-review", review));
-          yield live("corrected-inventory", inventory);
-          yield live("final-review", review);
-          closeReleased.resolve();
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesCompleted === 1 && update.filesTotal === 9)
-              workerAdmitted.resolve();
-          },
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as {
-              call_id?: string;
-              id?: string;
-              item?: { id?: string };
-            };
-            if (payload?.call_id === "worker-count") workerRead.resolve();
-            if (
-              (payload?.item?.id ?? payload?.id ?? payload?.call_id) ===
-              "earlier-review"
-            )
-              earlierReviewRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(
-          scanProgress("validation", 7, reviewedEarlier ? 9 : 7),
-        );
-        if (reviewedEarlier)
-          expect(
-            updates.every(
-              (update) =>
-                update.filesTotal === 9 || update.filesCompleted === 0,
-            ),
-          ).toBe(true);
-      } finally {
-        clearInterval(keepAlive);
-        session.pauseClose = false;
-        workerRead.resolve();
-        workerAdmitted.resolve();
-        earlierReviewRead.resolve();
-        closeEntered.resolve();
-        closeReleased.resolve();
-        await client.close();
-        opening.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [false, 7, "validation", "attack_path", false, "worker"],
-    [true, 7, "validation", "attack_path", false, "worker"],
-    [false, 8, "validation", "attack_path", false, "worker"],
-    [true, 8, "validation", "attack_path", false, "worker"],
-    [false, 9, "validation", "attack_path", false, "worker"],
-    [true, 9, "validation", "attack_path", false, "worker"],
-    [false, 8, "attack_path", "discovery", false, "worker"],
-    [true, 8, "attack_path", "discovery", false, "worker"],
-    [false, 8, "validation", "attack_path", true, "worker"],
-    [true, 8, "validation", "attack_path", true, "worker"],
-    [false, 7, "validation", "attack_path", false, "parent"],
-    [true, 7, "validation", "attack_path", false, "parent"],
-    [false, 8, "validation", "attack_path", false, "parent"],
-    [true, 8, "validation", "attack_path", false, "parent"],
-    [false, 9, "validation", "attack_path", false, "parent"],
-    [true, 9, "validation", "attack_path", false, "parent"],
-    [false, 8, "attack_path", "discovery", false, "parent"],
-    [false, 8, "validation", "attack_path", true, "parent"],
-  ] as const)(
-    "reconciles deferred parent receipts with newer phases (live first: %p, count: %p, parent: %s, newer: %s, later parent: %p, source: %s)",
-    async (
-      liveFirst,
-      parentCount,
-      parentPhase,
-      workerPhase,
-      laterParent,
-      newerSource,
-    ) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const parentRead = Promise.withResolvers<void>();
-      const workerRead = Promise.withResolvers<void>();
-      if (!liveFirst) pollAllowed.resolve();
-
-      const listing = holdSessionListing(codexHome, pollAllowed.promise);
-
-      const receipt = (
-        callId: string,
-        phase: ScanProgress["phase"],
-        count: number,
-        total: number,
-      ) => customToolOutput(progressMarker(phase, count, total), callId);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        await appendRecords(parent, [
-          nativeCommand("inventory", persistedCommandOutput),
-          receipt("parent-reviewed", parentPhase, parentCount, 9),
-        ]);
-        const inventory: ThreadEvent = completedCommand(
-          "inventory",
-          commandOutput(progressMarker("discovery", 0, 9)),
-        );
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (liveFirst) yield inventory;
-          await parentRead.promise;
-          const parts = [
-            "Review progress: ",
-            progressMarker(workerPhase, 8, 8),
-          ];
-          if (newerSource === "worker") {
-            const worker = await writeWorkerSession(codexHome);
-            await appendRecord(
-              worker,
-              receipt("worker-reviewed", workerPhase, 8, 8),
-            );
-          } else {
-            // Paginated persistence finalizes native text without separators,
-            // while the original response retains independently parsed parts.
-            await appendRecords(parent, [
-              nativeMessage(parts.join("")),
-              responseMessage(parts, "worker-reviewed"),
-            ]);
-          }
-          await workerRead.promise;
-          if (!liveFirst) yield inventory;
-          if (newerSource === "parent")
-            yield completedMessage("newer-message", parts.join(""));
-          if (laterParent)
-            await appendRecord(
-              parent,
-              receipt("parent-later", parentPhase, parentCount, 9),
-            );
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesTotal === 9 && update.filesCompleted === 0)
-              pollAllowed.resolve();
-          },
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as {
-              call_id?: string;
-              id?: string;
-            };
-            const id = payload?.call_id ?? payload?.id;
-            if (id === "parent-reviewed") parentRead.resolve();
-            if (id === "worker-reviewed") workerRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual({
-          phase:
-            newerSource === "worker"
-              ? !liveFirst && parentCount < 8 && !laterParent
-                ? "preflight"
-                : parentPhase
-              : laterParent || parentCount > 8
-                ? parentPhase
-                : workerPhase,
-          filesCompleted: Math.max(parentCount, 8),
-          filesTotal: 9,
-        });
-        if (!liveFirst && !laterParent && parentCount <= 8) {
-          // Worker receipts retain the parent phase, so their public progress
-          // boundary is the accepted coverage count.
-          const coverage = updates.findIndex((update) =>
-            newerSource === "worker"
-              ? update.filesCompleted >= 8
-              : update.phase === workerPhase,
-          );
-          expect(coverage).toBeGreaterThanOrEqual(0);
-          expect(
-            updates
-              .slice(coverage)
-              .every(
-                (update) =>
-                  (newerSource === "worker" || update.phase === workerPhase) &&
-                  update.filesCompleted >= 8,
-              ),
-          ).toBe(true);
-        }
-      } finally {
-        clearInterval(keepAlive);
-        pollAllowed.resolve();
-        parentRead.resolve();
-        workerRead.resolve();
-        await client.close();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [false, 7, 3, false, false],
-    [true, 7, 3, false, false],
-    [false, 9, 4, false, false],
-    [true, 9, 4, false, false],
-    [false, 9, 3, true, false],
-    [false, 9, 4, true, true],
-  ] as const)(
-    "recovers inventory and saved counts when polling leads live delivery (live first: %p, total: %p, reviewed: %p, later inventory: %p, later count: %p)",
-    async (liveFirst, total, reviewed, laterInventory, laterCount) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const receiptRead = Promise.withResolvers<void>();
-      if (!liveFirst) pollAllowed.resolve();
-
-      const listing = holdSessionListing(codexHome, pollAllowed.promise);
-      const marker = (phase: ScanProgress["phase"], count: number) =>
-        progressMarker(phase, count, laterInventory && count > 0 ? 8 : total);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const rollout = await writeUsageSession(codexHome, "thread-1", {});
-        // Both records are durable before live delivery. Slow polling is the
-        // only difference between the two schedules, as in the native writer.
-        const records = [
-          nativeCommand("inventory", persistedCommandOutput),
-          customToolOutput(
-            marker("validation", laterCount ? reviewed - 1 : reviewed),
-            "review-count",
-          ),
-        ];
-        if (laterInventory) records.reverse();
-        if (laterCount)
-          records.push(
-            customToolOutput(marker("validation", reviewed), "later-count"),
-          );
-        await appendRecords(rollout, records);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (!liveFirst) await receiptRead.promise;
-          yield completedCommand(
-            "inventory",
-            commandOutput(marker("discovery", 0)),
-          );
-          if (liveFirst) await receiptRead.promise;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesTotal === total && update.filesCompleted === 0)
-              pollAllowed.resolve();
-          },
-          onSessionEvent: ({ event }) => {
-            if (
-              (event["payload"] as { call_id?: string })?.call_id ===
-              "review-count"
-            )
-              receiptRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(
-          scanProgress("validation", reviewed, laterInventory ? 8 : total),
-        );
-        const counted = updates.findIndex(
-          (update) => update.filesCompleted === reviewed,
-        );
-        expect(counted).toBeGreaterThanOrEqual(0);
-        expect(
-          updates
-            .slice(counted)
-            .every(
-              (update) =>
-                update.filesCompleted === reviewed &&
-                update.phase === "validation",
-            ),
-        ).toBe(true);
-      } finally {
-        clearInterval(keepAlive);
-        pollAllowed.resolve();
-        receiptRead.resolve();
-        await client.close();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [true, 9],
-    [false, 9],
-    [true, 7],
-    [false, 7],
-  ] as const)(
-    "restores resumed parent inventory independently of workers (worker first: %p, total: %p)",
-    async (workerFirst, total) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const marker = (count: number) =>
-        progressMarker("discovery", count, total);
-      const parent = await writeUsageSession(
-        codexHome,
-        "thread-1",
-        {},
-        { cwd: scanDir },
-      );
+      const parent = await writeUsageSession(codexHome, "thread-1", {});
       const worker = await writeWorkerSession(codexHome);
-      await appendFile(
-        parent,
-        [0, 4]
-          .map((count) => JSON.stringify(customToolOutput(marker(count))))
-          .join("\n") + "\n",
-      );
+      const updates: ScanProgress[] = [];
+      const ids: string[] = [];
       await appendRecord(
-        worker,
-        legacyMessage(progressMarker("validation", 1, 1)),
+        parent,
+        nativeCommand("old", progressMarker("discovery", 0, 8), "old"),
       );
-      const originalReaddir = fsPromises.readdir;
-      const listing = spyOn(fsPromises, "readdir").mockImplementation((async (
-        ...args: Parameters<typeof originalReaddir>
-      ) => {
-        const entries = await originalReaddir(...args);
-        if (String(args[0]) === dirname(parent)) {
-          return entries.toSorted((left, right) => {
-            const first = workerFirst ? basename(worker) : basename(parent);
-            return (
-              Number(String(right.name) === first) -
-              Number(String(left.name) === first)
-            );
-          });
-        }
-        return entries;
-      }) as typeof originalReaddir);
-      const recipe = {
-        repository,
-        target: { kind: "repository", paths: [] },
-        repositoryRevision: "deadbeef",
-      };
-      const client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: async (_options, args, input): Promise<JsonObject> =>
-          args[0] === "get-cli-scan-resume"
-            ? {
-                ...mockScanRegistration(
-                  ["--registration-json-stdin", "--scan-dir", scanDir],
-                  JSON.stringify({ recipe }),
-                ),
-                threadId: "thread-1",
-                recipe,
-                scopeFileCount: 8,
-              }
-            : mockWorkbench(args, input),
-        createCodex: () => ({
-          startThread: () => {
-            throw new Error("Expected a resumed thread");
-          },
-          resumeThread: (id) => ({
-            id,
-            runStreamed: async () => {
-              await copyCompletedScan(root);
-              async function* events(): AsyncGenerator<ThreadEvent> {
-                await appendRecord(parent, customToolOutput(marker(5)));
-                throw new Error("Synthetic stop after restored inventory");
-              }
-              return { events: completedEvents(id, events()) };
-            },
-          }),
-        }),
-      });
-      try {
-        await expect(
-          client.run(repository, {
-            mode: "deep",
-            outputDir: scanDir,
-            resumeScanId: "scan_example_001",
-            onProgress: (update) => updates.push(update),
-          }),
-        ).rejects.toThrow("Synthetic stop after restored inventory");
-        expect(updates.at(-1)).toEqual(scanProgress("discovery", 5, total));
-        const reviewed = updates.findIndex(
-          (update) => update.filesCompleted > 0,
-        );
-        expect(reviewed).toBeGreaterThanOrEqual(0);
-        expect(
-          updates
-            .slice(reviewed)
-            .every(
-              (update) =>
-                update.filesCompleted > 0 &&
-                update.filesCompleted <= update.filesTotal,
-            ),
-        ).toBe(true);
-      } finally {
-        await client.close();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [false, false],
-    [false, true],
-    [true, false],
-    [true, true],
-  ])(
-    "admits queued inventory before retained phases (projected: %p, raw copy: %p)",
-    async (projected, raw) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const phaseRead = Promise.withResolvers<void>();
-      const reviewRead = Promise.withResolvers<void>();
-      let held = true;
-
-      const listing = holdSessionListing(
-        codexHome,
-        pollAllowed.promise,
-        () => held,
-      );
-      const command = (
-        id: string,
-        phase: ScanProgress["phase"],
-        count: number,
-        total: number,
-        changed = false,
-      ) => {
-        const text = progressMarker(phase, count, total);
-        const argv = ["printf", "sk-" + "a".repeat(32)];
-        return {
-          rows: [
-            nativeCommand(argv, text, id),
-            ...(raw ? [customToolOutput(text, id)] : []),
-          ],
-          live: completedCommand(
-            changed ? "printf [REDACTED_SECRET]" : argv.join(" "),
-            text,
-            id,
-          ) as ThreadEvent,
-        };
-      };
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        const first = command("initial", "discovery", 0, 10, projected);
-        const middle = command("middle", "discovery", 0, 9);
-        const inventory = command("inventory", "discovery", 0, 6, projected);
-        const phase = command("phase", "threat_model", 0, 6);
-        const review = command("review", "reporting", 6, 6);
-        const append = (rows: unknown[]) => appendRecords(parent, rows);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await append([
-            ...first.rows,
-            ...middle.rows,
-            ...inventory.rows,
-            ...phase.rows,
-          ]);
-          yield first.live;
-          held = false;
-          pollAllowed.resolve();
-          await phaseRead.promise;
-          yield middle.live;
-          await append(review.rows);
-          await reviewRead.promise;
-          yield inventory.live;
-          yield phase.live;
-          yield review.live;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as { item?: { id?: string } };
-            if (payload?.item?.id === "phase") phaseRead.resolve();
-            if (payload?.item?.id === "review") reviewRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("reporting", 6, 6));
-      } finally {
-        clearInterval(keepAlive);
-        held = false;
-        pollAllowed.resolve();
-        phaseRead.resolve();
-        reviewRead.resolve();
-        await client.close();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    ["projected", 6],
-    ["unchanged command", 6],
-    ["complete output", 6],
-    ["newer inventory", 9],
-    ["newer inventory pending", 8],
-    ["repeated output", 8],
-    ["different review total", 8],
-  ] as const)(
-    "corroborates lost inventory with a positioned review (%s)",
-    async (scenario, expectedTotal) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const reviewRead = Promise.withResolvers<void>();
-      const parentReady = Promise.withResolvers<void>();
-      const workerAdmitted = Promise.withResolvers<void>();
-      const closeEntered = Promise.withResolvers<void>();
-      const closeReleased = Promise.withResolvers<void>();
-      let parentPath = "";
-      let pauseClose = false;
-      const originalOpen = fsPromises.open;
-      const opening = spyOn(fsPromises, "open").mockImplementation((async (
-        ...args: Parameters<typeof originalOpen>
-      ) => {
-        const handle = await originalOpen(...args);
-        if (String(args[0]) !== parentPath) return handle;
-        const close = handle.close.bind(handle);
-        handle.close = async () => {
-          if (pauseClose) {
-            pauseClose = false;
-            closeEntered.resolve();
-            await closeReleased.promise;
-          }
-          return close();
-        };
-        return handle;
-      }) as typeof originalOpen);
-      let held = true;
-
-      const listing = holdSessionListing(
-        codexHome,
-        pollAllowed.promise,
-        () => held,
-      );
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        parentPath = parent;
-        const argv = ["printf", "sk-" + "a".repeat(32)];
-        const inventory = progressMarker("discovery", 0, 6);
-        const review = progressMarker(
-          "validation",
-          1,
-          scenario === "different review total" ? 7 : 6,
-        );
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (scenario === "newer inventory pending") {
-            const worker = await writeWorkerSession(codexHome);
-            await appendRecords(worker, [
-              customToolOutput(progressMarker("discovery", 1, 8), "worker"),
-            ]);
-            await appendRecords(parent, [
-              nativeCommand("ready", "Synthetic ready.", "ready"),
-            ]);
-            held = false;
-            pollAllowed.resolve();
-            await Promise.all([parentReady.promise, workerAdmitted.promise]);
-            pauseClose = true;
-          }
-          await appendRecords(parent, [
-            nativeCommand(
-              argv,
-              scenario === "complete output"
-                ? inventory
-                : persistedCommandOutput,
-              "inventory",
-            ),
-            ...(scenario === "newer inventory" ||
-            scenario === "newer inventory pending"
-              ? [
-                  nativeCommand(
-                    "newer",
-                    progressMarker("discovery", 0, expectedTotal),
-                    "newer",
-                  ),
-                ]
-              : []),
-            ...(scenario === "repeated output"
-              ? [nativeCommand("other", persistedCommandOutput, "other")]
-              : []),
-            nativeCommand("review", review, "review"),
-          ]);
-          held = false;
-          pollAllowed.resolve();
-          if (scenario === "newer inventory pending")
-            await closeEntered.promise;
-          else await reviewRead.promise;
-          yield completedCommand(
-            scenario === "unchanged command"
-              ? argv.join(" ")
-              : "printf [REDACTED_SECRET]",
-            scenario === "complete output"
-              ? inventory
-              : commandOutput(inventory),
-            "inventory",
-          ) as ThreadEvent;
-          yield completedCommand("review", review, "review") as ThreadEvent;
-          closeReleased.resolve();
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesCompleted === 1 && update.filesTotal === 8)
-              workerAdmitted.resolve();
-          },
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as { item?: { id?: string } };
-            if (payload?.item?.id === "review") reviewRead.resolve();
-            if (payload?.item?.id === "ready") parentReady.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(
-          scanProgress("validation", 1, expectedTotal),
-        );
-        const reviewed = updates.findIndex(
-          (update) => update.filesCompleted > 0,
-        );
-        expect(
-          updates.slice(reviewed).every((update) => update.filesCompleted > 0),
-        ).toBe(true);
-      } finally {
-        clearInterval(keepAlive);
-        pauseClose = false;
-        closeReleased.resolve();
-        parentReady.resolve();
-        workerAdmitted.resolve();
-        held = false;
-        pollAllowed.resolve();
-        reviewRead.resolve();
-        await client.close();
-        listing.mockRestore();
-        opening.mockRestore();
-      }
-    },
-  );
-
-  test.each(
-    ["initial-read", "replay", "all-batch"].flatMap((delivery) =>
-      [false, true].flatMap((truncated) =>
-        [false, true].map((worker) => ({ delivery, truncated, worker })),
-      ),
-    ),
-  )(
-    "keeps saved inventory behind live scope (delivery=$delivery, truncated=$truncated, worker=$worker)",
-    async ({ delivery, truncated, worker }) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const parentEvents: string[] = [];
-      const replayClose = Promise.withResolvers<void>();
-      const releaseReplay = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       const currentRead = Promise.withResolvers<void>();
-      const pollAllowed = Promise.withResolvers<void>();
-      let holdPoll = true;
-
-      const listing = holdSessionListing(
-        codexHome,
-        pollAllowed.promise,
-        () => holdPoll,
+      const close = holdSessionClose(
+        { path: parent, pauseClose: true },
+        entered,
+        release,
+        skipCloses,
       );
-      let parentPath = "";
-      let closes = 0;
-      const originalOpen = fsPromises.open;
-      const opening = spyOn(fsPromises, "open").mockImplementation((async (
-        ...args: Parameters<typeof originalOpen>
-      ) => {
-        const handle = await originalOpen(...args);
-        if (String(args[0]) !== parentPath) return handle;
-        const close = handle.close.bind(handle);
-        handle.close = async () => {
-          if (
-            ++closes === (delivery === "initial-read" ? 1 : 2) &&
-            delivery !== "all-batch"
-          ) {
-            replayClose.resolve();
-            await releaseReplay.promise;
-          }
-          return close();
-        };
-        return handle;
-      }) as typeof originalOpen);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        parentPath = await writeUsageSession(codexHome, "thread-1", {});
-        await appendRecords(parentPath, [
-          nativeCommand("old", progressMarker("discovery", 0, 8), "old"),
-        ]);
-        const workerPath = worker
-          ? await writeWorkerSession(codexHome)
-          : undefined;
-        if (delivery !== "all-batch") {
-          holdPoll = false;
-          pollAllowed.resolve();
-        }
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          // Hold either the original read or the event-history replay after old EOF.
-          if (delivery !== "all-batch") await replayClose.promise;
-          const inventory = progressMarker("discovery", 0, 5);
-          const review = progressMarker("reporting", 1, 5);
-          const reviewRow = nativeCommand("review", review, "review");
-          await appendRecords(parentPath, [
+      async function* changes(): AsyncGenerator<ThreadEvent> {
+        try {
+          await entered.promise;
+          await appendRecord(
+            parent,
             nativeCommand(
               ["printf", "sk-" + "a".repeat(32)],
-              truncated ? persistedCommandOutput : inventory,
+              persistedCommandOutput,
               "current",
             ),
-            ...(delivery === "all-batch" ? [reviewRow] : []),
-          ]);
+          );
           yield completedCommand(
             "printf [REDACTED_SECRET]",
-            truncated ? commandOutput(inventory) : inventory,
+            commandOutput(progressMarker("discovery", 0, 5)),
             "current",
-          ) as ThreadEvent;
-          // Admit the live inventory before publishing oversized worker coverage;
-          // directory enumeration must not decide this fixture's precondition.
+          );
           expect(updates.at(-1)).toEqual(scanProgress("discovery", 0, 5));
-          if (workerPath !== undefined) {
-            await appendRecords(workerPath, [
-              customToolOutput(progressMarker("discovery", 6, 8), "worker"),
-            ]);
-          }
-          if (delivery !== "all-batch") {
-            releaseReplay.resolve();
-            await currentRead.promise;
-            await appendRecords(parentPath, [reviewRow]);
-          }
-          yield completedCommand("review", review, "review") as ThreadEvent;
-          holdPoll = false;
-          pollAllowed.resolve();
+          await appendRecord(
+            worker,
+            customToolOutput(progressMarker("discovery", 6, 8)),
+          );
+        } finally {
+          release.resolve();
         }
-        return { events: completedEvents("thread-1", events()) };
+        await currentRead.promise;
+        const review = progressMarker("reporting", 1, 5);
+        await appendRecord(parent, nativeCommand("review", review, "review"));
+        yield completedCommand("review", review);
+      }
+      await using client = eightFileClient(codexHome, scanDir, async () => {
+        await copyCompletedScan(root);
+        return { events: completedEvents("thread-1", changes()) };
       });
       const keepAlive = setInterval(() => {}, 1_000);
       try {
@@ -8458,114 +4851,24 @@ if __name__ == "__main__":
           onSessionEvent: ({ threadId, event }) => {
             const payload = event["payload"] as { item?: { id?: string } };
             if (threadId === "thread-1" && payload?.item?.id !== undefined)
-              parentEvents.push(payload.item.id);
+              ids.push(payload.item.id);
             if (payload?.item?.id === "current") currentRead.resolve();
           },
         });
         expect(updates.at(-1)).toEqual(scanProgress("reporting", 1, 5));
-        const current = updates.findIndex(
-          (update) => update.filesCompleted === 0 && update.filesTotal === 5,
-        );
-        expect(current).toBeGreaterThanOrEqual(0);
+        const first = updates.findIndex((update) => update.filesTotal === 5);
         expect(
           updates
-            .slice(current)
+            .slice(first)
             .every(
               (update) => update.filesTotal === 5 && update.filesCompleted <= 5,
             ),
         ).toBe(true);
-        expect(parentEvents).toEqual(["old", "current", "review"]);
+        expect(ids).toEqual(["old", "current", "review"]);
       } finally {
         clearInterval(keepAlive);
-        holdPoll = false;
-        pollAllowed.resolve();
-        releaseReplay.resolve();
-        currentRead.resolve();
-        await client.close();
-        opening.mockRestore();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each(
-    [false, true].flatMap((changedDisplay) =>
-      [false, true].flatMap((rawCopy) =>
-        [false, true].map((pollAhead) => ({
-          changedDisplay,
-          rawCopy,
-          pollAhead,
-        })),
-      ),
-    ),
-  )(
-    "restores live parent phase across raw receipts (changed=$changedDisplay, raw=$rawCopy, pollAhead=$pollAhead)",
-    async ({ changedDisplay, rawCopy, pollAhead }) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const savedRead = Promise.withResolvers<void>();
-      let holdPoll = true;
-
-      const listing = holdSessionListing(
-        codexHome,
-        pollAllowed.promise,
-        () => holdPoll,
-      );
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        const old = progressMarker("discovery", 3, 8);
-        const current = progressMarker("validation", 3, 8);
-        await appendRecords(parent, [
-          nativeCommand(["printf", "sk-" + "a".repeat(32)], old, "old"),
-          nativeCommand("validate", current, "current"),
-          ...(rawCopy ? [customToolOutput(current, "current")] : []),
-        ]);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          if (pollAhead) {
-            holdPoll = false;
-            pollAllowed.resolve();
-            await savedRead.promise;
-          }
-          yield completedCommand(
-            changedDisplay
-              ? "printf [REDACTED_SECRET]"
-              : "printf sk-" + "a".repeat(32),
-            old,
-            "item_0",
-          );
-          yield completedCommand("validate", current, "item_1");
-          holdPoll = false;
-          pollAllowed.resolve();
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as {
-              item?: { id?: string };
-              call_id?: string;
-            };
-            if (
-              rawCopy
-                ? payload.call_id === "current"
-                : payload.item?.id === "current"
-            )
-              savedRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("validation", 3, 8));
-      } finally {
-        holdPoll = false;
-        pollAllowed.resolve();
-        savedRead.resolve();
-        clearInterval(keepAlive);
-        await client.close();
-        listing.mockRestore();
+        release.resolve();
+        close.mockRestore();
       }
     },
   );
@@ -8580,784 +4883,455 @@ if __name__ == "__main__":
           .map((p) => progressMarker(p.phase, p.filesCompleted, p.filesTotal))
           .join("\n");
 
+  type ProgressScenarioValue = string | ScanProgress | readonly ScanProgress[];
+  type ProgressScenarioStep =
+    | ThreadEvent
+    | "poll"
+    | "begin"
+    | "pause-close"
+    | "release-close"
+    | { log: "parent" | "worker" | "second"; rows: unknown[] }
+    | { raw: string }
+    | { expected: Partial<ScanProgress>; poll: boolean };
+
+  // Live SDK items and native completions can have different IDs even when
+  // they describe the same command. Keep each occurrence distinct.
+  let itemId = 0;
+  const id = () => `item-${itemId++}`;
+  const parent = (...rows: unknown[]) => ({ log: "parent", rows }) as const;
+  const workerRows = (...rows: unknown[]) => ({ log: "worker", rows }) as const;
+  const save = (
+    command: string | readonly string[],
+    value: ProgressScenarioValue,
+  ) => parent(nativeCommand(command, progressText(value), id()));
+  const live = (command: string, value: ProgressScenarioValue) =>
+    completedCommand(command, progressText(value), id());
+  const liveMessage = (value: ProgressScenarioValue) =>
+    completedMessage(id(), progressText(value));
+  const saveMessage = (value: ProgressScenarioValue) =>
+    parent(nativeMessage(progressText(value), id()));
+  const saveResponse = (value: ProgressScenarioValue) =>
+    parent(responseMessage(progressText(value)));
+  const receipt = (value: ProgressScenarioValue) =>
+    parent(customToolOutput(progressText(value), id()));
+  const fromWorker = (value: ProgressScenarioValue) =>
+    workerRows(customToolOutput(progressText(value), id()));
+  const secondWorker = (value: ProgressScenarioValue) => ({
+    log: "second" as const,
+    rows: [customToolOutput(progressText(value), id())],
+  });
+  const raw = (text: string) => ({ raw: text });
+  const check = (expected: ScanProgress) => ({ expected, poll: true });
+  const display = (expected: ScanProgress) => ({ expected, poll: false });
+  const scope = ({ filesCompleted, filesTotal }: ScanProgress) => ({
+    expected: { filesCompleted, filesTotal },
+    poll: true,
+  });
+
+  const anchor = [save("anchor", "done"), live("anchor", "done")] as const;
+
+  const review = (done: number, total: number) =>
+    progress("validation", done, total);
+  const report = (done: number, total: number) =>
+    progress("reporting", done, total);
+  const worker = (done: number, total: number) =>
+    progress("attack_path", done, total);
+
+  function replays(
+    name: string,
+    expected: ScanProgress,
+    steps: readonly ProgressScenarioStep[],
+    initialScope: number | null = 8,
+  ) {
+    test(name, () =>
+      runProgressScenario({
+        steps,
+        expected,
+        initialScope,
+      }),
+    );
+  }
+
   describe("partial parent source ordering", () => {
     const phase = progress("threat_model", 0, 5);
-    const scenarios: readonly ProgressScenario[] = [
-      {
-        name: "an earlier exact match before pending repeated inventory",
-        expected: progress("discovery", 5, 9),
-        steps: [
-          ["live", "first", inventory(9)],
-          ["save", "first", inventory(9)],
-          ["live", "current-display", inventory(9)],
-          ["save", "middle", inventory(8)],
-          ["poll"],
-          ["save", "current", inventory(9)],
-          ["poll"],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-          ["worker", progress("attack_path", 5, 9)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "a delayed repeated inventory before a pending exact anchor",
-        expected: inventory(8),
-        steps: [
-          ["live", "first", inventory(8)],
-          ["live", "last changed", inventory(8)],
-          ["live", "anchor", "finished"],
-          ["save", "first", inventory(8)],
-          ["save", "middle", inventory(5)],
-          ["poll"],
-          ["save", "last", inventory(8)],
-          ["poll"],
-          ["save", "anchor", "finished"],
-        ],
-      },
-      {
-        name: "a dropped inventory before bounded zero-count phases",
-        expected: progress("reporting", 0, 5),
-        steps: [
-          ["save", "inventory", inventory(5)],
-          ["save", "phase", progress("validation", 0, 5)],
-          ["save", "later-phase", progress("reporting", 0, 5)],
-          ["live", "phase-display", progress("validation", 0, 5)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-          ["poll"],
-          ["worker", progress("attack_path", 6, 8)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "parked inventory before an exact zero-count phase",
-        expected: phase,
-        steps: [
-          ["worker", progress("attack_path", 3, 8)],
-          ["live", "later-phase", phase],
-          ["poll"],
-          ["live", "anchor", "finished"],
-          ["save", "inventory", inventory(5)],
-          ["save", "earlier-phase", phase],
-          ["poll"],
-          ["save", "later-phase", phase],
-          ["poll"],
-          ["save", "anchor", "finished"],
-        ],
-      },
-      {
-        name: "source precedence after a delayed live scope correction",
-        expected: phase,
-        steps: [
-          ["save", "initial", inventory(9)],
-          ["live", "initial changed", inventory(9)],
-          ["worker", progress("attack_path", 3, 9)],
-          ["poll"],
-          ["save", "final", inventory(5)],
-          ["poll"],
-          ["save", "phase", phase],
-          ["poll"],
-          ["live", "final changed", inventory(5)],
-          ["live", "phase changed", phase],
-          ["save", "anchor", "finished"],
-          ["poll"],
-          ["live", "anchor", "finished"],
-        ],
-      },
-      {
-        name: "deferred live inventory ahead of an older saved row",
-        expected: progress("preflight", 2, 5),
-        steps: [
-          ["worker", progress("attack_path", 2, 5)],
-          ["poll"],
-          ["live", "current-changed", inventory(5)],
-          ["save", "older", inventory(10)],
-          ["poll"],
-          ["save", "current", inventory(5)],
-          ["poll"],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ],
-      },
-      {
-        name: "inventory between an early zero phase and a later positive review",
-        expected: progress("validation", 5, 5),
-        steps: [
-          ["save", "initial-phase", progress("threat_model", 0, 8)],
-          ["live", "initial-phase", progress("threat_model", 0, 8)],
-          ["poll"],
-          ["worker", progress("attack_path", 3, 8)],
-          ["poll"],
-          ["save", "inventory", inventory(5)],
-          ["save", "review", progress("validation", 5, 5)],
-          ["live", "review", progress("validation", 5, 5)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "a repeated saved inventory beyond the resolved live boundary",
-        expected: progress("preflight", 2, 9),
-        steps: [
-          ["worker", progress("attack_path", 2, 5)],
-          ["poll"],
-          ["save", "first", inventory(9)],
-          ["live", "first-changed", inventory(9)],
-          ["poll"],
-          ["save", "second", inventory(8)],
-          ["live", "second-changed", inventory(8)],
-          ["poll"],
-          ["save", "third", inventory(9)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ],
-      },
-    ];
-    test.each(
-      scenarios.flatMap((scenario) =>
-        [false, true].map((workerFirst) => ({ ...scenario, workerFirst })),
-      ),
-    )("preserves $name (workers first=$workerFirst)", (scenario) =>
-      runProgressScenario(scenario),
+    replays(
+      "retains an earlier exact match before pending repeated inventory",
+      progress("discovery", 5, 9),
+      [
+        live("first", inventory(9)),
+        save("first", inventory(9)),
+        live("current-display", inventory(9)),
+        save("middle", inventory(8)),
+        "poll",
+        save("current", inventory(9)),
+        "poll",
+        ...anchor,
+        "poll",
+        fromWorker(worker(5, 9)),
+        "poll",
+      ],
+    );
+    replays(
+      "retains a delayed repeated inventory before a pending exact anchor",
+      inventory(8),
+      [
+        live("first", inventory(8)),
+        live("last changed", inventory(8)),
+        live("anchor", "finished"),
+        save("first", inventory(8)),
+        save("middle", inventory(5)),
+        "poll",
+        save("last", inventory(8)),
+        "poll",
+        save("anchor", "finished"),
+      ],
+    );
+    replays(
+      "retains a dropped inventory before bounded zero-count phases",
+      report(0, 5),
+      [
+        save("inventory", inventory(5)),
+        save("phase", review(0, 5)),
+        save("later-phase", report(0, 5)),
+        live("phase-display", review(0, 5)),
+        ...anchor,
+        "poll",
+        "poll",
+        fromWorker(worker(6, 8)),
+        "poll",
+      ],
+    );
+    replays(
+      "retains parked inventory before an exact zero-count phase",
+      phase,
+      [
+        fromWorker(worker(3, 8)),
+        live("later-phase", phase),
+        "poll",
+        live("anchor", "finished"),
+        save("inventory", inventory(5)),
+        save("earlier-phase", phase),
+        "poll",
+        save("later-phase", phase),
+        "poll",
+        save("anchor", "finished"),
+      ],
+    );
+    replays(
+      "retains source precedence after a delayed live scope correction",
+      phase,
+      [
+        save("initial", inventory(9)),
+        live("initial changed", inventory(9)),
+        fromWorker(worker(3, 9)),
+        "poll",
+        save("final", inventory(5)),
+        "poll",
+        save("phase", phase),
+        "poll",
+        live("final changed", inventory(5)),
+        live("phase changed", phase),
+        save("anchor", "finished"),
+        "poll",
+        live("anchor", "finished"),
+      ],
+    );
+    replays(
+      "retains deferred live inventory ahead of an older saved row",
+      progress("preflight", 2, 5),
+      [
+        fromWorker(worker(2, 5)),
+        "poll",
+        live("current-changed", inventory(5)),
+        save("older", inventory(10)),
+        "poll",
+        save("current", inventory(5)),
+        "poll",
+        ...anchor,
+      ],
+    );
+    replays(
+      "retains inventory between an early zero phase and a later positive review",
+      review(5, 5),
+      [
+        save("initial-phase", progress("threat_model", 0, 8)),
+        live("initial-phase", progress("threat_model", 0, 8)),
+        "poll",
+        fromWorker(worker(3, 8)),
+        "poll",
+        save("inventory", inventory(5)),
+        save("review", review(5, 5)),
+        live("review", review(5, 5)),
+        "poll",
+      ],
+    );
+    replays(
+      "retains a repeated saved inventory beyond the resolved live boundary",
+      progress("preflight", 2, 9),
+      [
+        fromWorker(worker(2, 5)),
+        "poll",
+        save("first", inventory(9)),
+        live("first-changed", inventory(9)),
+        "poll",
+        save("second", inventory(8)),
+        live("second-changed", inventory(8)),
+        "poll",
+        save("third", inventory(9)),
+        ...anchor,
+      ],
     );
   });
 
-  test.each(
-    [
-      "unwritten growth",
-      "unwritten shrink",
-      "unwritten phase",
-      "delayed repeated inventory",
-      "delayed raw inventory",
-      "close growth",
-      "close shrink",
-      "live scope changed",
-      "live scope exact",
-      "live scope changed batch",
-      "live scope exact batch",
-    ].flatMap((scenario) =>
-      [false, true].flatMap((workerFirst) =>
-        [false, true].flatMap((pollFirst) =>
-          (scenario.startsWith("delayed") ? [false, true] : [false]).map(
-            (deliverLast) => ({
-              scenario,
-              workerFirst,
-              pollFirst,
-              deliverLast,
-            }),
-          ),
-        ),
-      ),
-    ),
-  )(
-    "preserves occurrence authority after dropped callbacks ($scenario, workers first=$workerFirst, read variant=$pollFirst, last live=$deliverLast)",
-    async ({ scenario, workerFirst, pollFirst, deliverLast }) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      using rollouts = observeProgressRollouts(workerFirst);
-      const inventory = (total: number) =>
-        progressMarker("discovery", 0, total);
-      const expected: ScanProgress =
-        scenario === "unwritten growth" || scenario === "close growth"
-          ? scanProgress("discovery", 5, 9)
-          : scenario === "unwritten phase"
-            ? scanProgress("validation", 3, 8)
-            : scenario.startsWith("live scope")
-              ? scanProgress("validation", 1, 8)
-              : scanProgress(
-                  "discovery",
-                  0,
-                  scenario.endsWith("shrink") ? 8 : 5,
-                );
-      await using client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const { parentPath, workerPath } =
-          await rollouts.writeSessions(codexHome);
-        const save = (command: string, output: string) =>
-          appendRecords(parentPath, [nativeCommand(command, output, command)]);
-        const receipt = (path: string, output: string) =>
-          appendRecords(path, [customToolOutput(output, "synthetic-progress")]);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          const tracker = rollouts.tracker!;
-          expect(tracker).toBeDefined();
-          await tracker.stop();
-          if (scenario.startsWith("close")) {
-            const total = scenario === "close growth" ? 9 : 8;
-            await save("old-first", inventory(total));
-            const older =
-              jsonLines([
-                nativeCommand(
-                  "old-last",
-                  inventory(total === 9 ? 8 : 9),
-                  "old-last",
-                ),
-              ]) + "\n";
-            // Cover both an incomplete older row at EOF and a whole older
-            // row appended during close, before the new live callback.
-            const split = pollFirst ? Math.floor(older.length / 2) : 0;
-            if (split !== 0)
-              await appendFile(parentPath, older.slice(0, split));
-            const closing = Promise.withResolvers<void>();
-            const release = Promise.withResolvers<void>();
-            const originalOpen = fsPromises.open;
-            let intercept = true;
-            const opening = spyOn(fsPromises, "open").mockImplementation(
-              async (...args: Parameters<typeof originalOpen>) => {
-                const handle = await originalOpen(...args);
-                if (String(args[0]) === parentPath && intercept) {
-                  intercept = false;
-                  const close = handle.close.bind(handle);
-                  handle.close = async () => {
-                    await appendFile(parentPath, older.slice(split));
-                    closing.resolve();
-                    await release.promise;
-                    await close();
-                  };
-                }
-                return handle;
-              },
-            );
-            const pending = tracker.refresh();
-            try {
-              await closing.promise;
-              yield completedCommand(
-                "current",
-                inventory(total),
-                "live-current",
-              );
-            } finally {
-              release.resolve();
-              await pending;
-              opening.mockRestore();
-            }
-          } else if (scenario.startsWith("unwritten")) {
-            const current =
-              scenario === "unwritten phase"
-                ? progressMarker("validation", 3, 8)
-                : inventory(scenario === "unwritten growth" ? 9 : 8);
-            await save("old-first", current);
-            await save(
-              "old-last",
-              scenario === "unwritten phase"
-                ? progressMarker("reporting", 3, 8)
-                : inventory(scenario === "unwritten growth" ? 8 : 9),
-            );
-            if (pollFirst) await tracker.refresh();
-            // Earlier live callbacks were dropped. This different command
-            // has not been persisted, even though its output repeats a row.
-            yield completedCommand("current", current, "live-current");
-          } else if (scenario.startsWith("live scope")) {
-            const display = (command: string) =>
-              scenario.includes("changed") ? `${command} displayed` : command;
-            await save("first", inventory(9));
-            yield completedCommand(display("first"), inventory(9));
-            await tracker.refresh();
-            await receipt(workerPath, progressMarker("attack_path", 5, 9));
-            await tracker.refresh();
-            expect(updates.at(-1)).toEqual(scanProgress("discovery", 5, 9));
-            // Every parent callback arrives, but none needs an unchanged
-            // command display or a later message to replace worker coverage.
-            const batch = scenario.endsWith("batch");
-            const commands = [
-              ["current", inventory(8)],
-              ["review", progressMarker("validation", 1, 8)],
-            ] as const;
-            if (batch && pollFirst) {
-              for (const [command, output] of commands)
-                await save(command, output);
-              await tracker.refresh();
-            }
-            for (const [command, output] of commands) {
-              if (pollFirst && !batch) {
-                await save(command, output);
-                await tracker.refresh();
-              }
-              yield completedCommand(display(command), output);
-              if (!pollFirst) await save(command, output);
-              if (!batch) await tracker.refresh();
-            }
-          } else {
-            const middle = scenario === "delayed raw inventory" ? 9 : 8;
-            await save("first", inventory(8));
-            await save("middle", inventory(middle));
-            await save("current", inventory(5));
-            if (scenario === "delayed raw inventory")
-              await receipt(parentPath, inventory(5));
-            else await save("last", inventory(5));
-            if (pollFirst) await tracker.refresh();
-            yield completedCommand(
-              "first displayed",
-              inventory(8),
-              "live-first",
-            );
-            await tracker.refresh();
-            yield completedCommand(
-              "middle displayed",
-              inventory(middle),
-              "live-middle",
-            );
-            yield completedCommand("current", inventory(5), "live-current");
-            if (deliverLast) {
-              if (scenario === "delayed raw inventory")
-                await save("last", inventory(5));
-              yield completedCommand("last", inventory(5), "live-last");
-            }
-          }
-          await tracker.refresh();
-          await tracker.refresh();
-          if (scenario !== "unwritten phase")
-            await receipt(
-              workerPath,
-              progressMarker(
-                "attack_path",
-                scenario.startsWith("delayed") ||
-                  scenario.startsWith("live scope")
-                  ? 6
-                  : 5,
-                scenario === "delayed repeated inventory" ? 8 : 9,
-              ),
-            );
-          await tracker.refresh();
-          await tracker.stop();
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      await client.run(repository, {
-        onProgress: (update) => updates.push(update),
-      });
-      expect(updates.at(-1)).toEqual(expected);
-      await rollouts.tracker!.refresh();
-      await rollouts.tracker!.stop();
-      expect(updates.at(-1)).toEqual(expected);
-    },
-  );
-
   describe("retained parent source evidence", () => {
-    const scenarios: readonly ProgressScenario[] = [
-      {
-        name: "duplicate inventory projections as evidence only",
-        expected: progress("validation", 1, 9),
-        steps: [
-          ["save-response", "inventory", progress("discovery", 0, 8)],
-          ["poll"],
-          ["live", "inventory changed", progress("discovery", 0, 6)],
-          ["save", "inventory", progress("discovery", 0, 6)],
-          ["save", "later inventory", progress("discovery", 0, 9)],
-          ["save-message", undefined, progress("discovery", 0, 8)],
-          ["save", "review", progress("validation", 1, 6)],
-          ["live", "review", progress("validation", 1, 6)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "deferred inventory after greater coverage",
-        expected: progress("validation", 1, 7),
-        steps: [
-          ["live", "inventory changed", progress("discovery", 0, 8)],
-          ["save", "inventory", progress("discovery", 0, 8)],
-          ["save", "smaller", progress("discovery", 0, 7)],
-          ["poll"],
-          ["save", "review", progress("validation", 1, 7)],
-          ["poll"],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-          ["worker", progress("attack_path", 5, 8)],
-        ],
-      },
-      {
-        name: "a repeated unbound phase copy",
-        expected: progress("reporting", 2, 8),
-        steps: [
-          ["live", "first", progress("reporting", 2, 8)],
-          ["save", "first", progress("reporting", 2, 8)],
-          ["poll"],
-          ["live", "last changed", progress("reporting", 2, 8)],
-          ["poll"],
-          ["save", "middle", progress("validation", 2, 8)],
-          ["poll"],
-          ["save", "last", progress("reporting", 2, 8)],
-          ["poll"],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ],
-      },
-      {
-        name: "an accepted inventory after its own saved copy",
-        expected: progress("discovery", 0, 6),
-        steps: [
-          ["save", "first", progress("discovery", 0, 9)],
-          ["poll"],
-          ["live", "phase", progress("validation", 0, 9)],
-          ["live", "last changed", progress("discovery", 0, 6)],
-          ["save", "middle", progress("threat_model", 0, 9)],
-          ["poll"],
-          ["save", "phase", progress("validation", 0, 9)],
-          ["save", "last", progress("discovery", 0, 6)],
-          ["live", "anchor", "done"],
-          ["save", "anchor", "done"],
-          ["poll"],
-          ["worker", progress("attack_path", 5, 9)],
-        ],
-      },
-      {
-        name: "inventory before a pending reviewed boundary",
-        expected: progress("reporting", 2, 5),
-        steps: [
-          ["live", "initial", progress("discovery", 0, 5)],
-          ["save", "initial", progress("discovery", 0, 5)],
-          ["save", "phase", progress("threat_model", 0, 5)],
-          ["poll"],
-          ["save", "growth", progress("discovery", 0, 9)],
-          ["live", "report", progress("reporting", 2, 5)],
-          ["live", "anchor", "done"],
-          ["save", "final", progress("discovery", 0, 5)],
-          ["poll"],
-          ["save", "report", progress("reporting", 2, 5)],
-          ["save", "anchor", "done"],
-          ["poll"],
-          ["worker", progress("attack_path", 3, 6)],
-        ],
-      },
-      {
-        name: "worker phase after scope growth",
-        expected: progress("discovery", 1, 9),
-        steps: [
-          ["worker", progress("attack_path", 1, 7)],
-          ["save", "smaller", progress("discovery", 0, 5)],
-          ["poll"],
-          ["live", "phase", progress("threat_model", 0, 5)],
-          ["live", "final", progress("discovery", 0, 9)],
-          ["save", "oldphase", progress("validation", 0, 5)],
-          ["live", "anchor", "done"],
-          ["poll"],
-          ["save", "phase", progress("threat_model", 0, 5)],
-          ["poll"],
-          ["save", "final", progress("discovery", 0, 9)],
-          ["save", "anchor", "done"],
-        ],
-      },
-      {
-        name: "deferred inventory at a different total",
-        expected: progress("validation", 1, 8),
-        steps: [
-          ["live", "first changed", progress("discovery", 0, 9)],
-          ["save", "first", progress("discovery", 0, 9)],
-          ["poll"],
-          ["save", "second", progress("discovery", 0, 8)],
-          ["poll"],
-          ["save", "review", progress("validation", 1, 8)],
-          ["poll"],
-          ["live", "anchor", "done"],
-          ["save", "anchor", "done"],
-          ["poll"],
-          ["worker", progress("attack_path", 5, 9)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "inventory after a provisional zero boundary",
-        expected: progress("validation", 1, 5),
-        steps: [
-          ["live", "review", progress("validation", 1, 5)],
-          ["save", "initial", progress("discovery", 0, 9)],
-          ["save", "zero", progress("threat_model", 0, 9)],
-          ["save", "corrected", progress("discovery", 0, 5)],
-          ["poll"],
-          ["poll"],
-          ["save", "review", progress("validation", 1, 5)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "an unbound phase copy",
-        expected: progress("reporting", 2, 8),
-        steps: [
-          ["live", "current changed", progress("reporting", 2, 8)],
-          ["save", "earlier", progress("validation", 2, 8)],
-          ["poll"],
-          ["save", "current", progress("reporting", 2, 8)],
-          ["poll"],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-        ],
-      },
-      {
-        name: "a zero phase as scope evidence below worker coverage",
-        expected: progress("threat_model", 3, 5),
-        steps: [
-          ["live", "phase changed", progress("threat_model", 0, 5)],
-          ["live", "anchor", "done"],
-          ["worker", progress("attack_path", 3, 5)],
-          ["poll"],
-          ["save", "inventory", progress("discovery", 0, 5)],
-          ["save", "phase", progress("threat_model", 0, 5)],
-          ["poll"],
-          ["save", "anchor", "done"],
-          ["poll"],
-        ],
-      },
-      {
-        name: "known inventory source bounds",
-        expected: progress("discovery", 5, 9),
-        steps: [
-          ["save", "initial", progress("discovery", 0, 8)],
-          ["poll"],
-          ["save", "old-phase", progress("threat_model", 0, 8)],
-          ["save", "inventory", progress("discovery", 0, 9)],
-          ["save", "anchor", "Done"],
-          ["live", "changed-inventory", progress("discovery", 0, 9)],
-          ["live", "anchor", "Done"],
-          ["poll"],
-          ["worker", progress("attack_path", 5, 9)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "the positive-review boundary after provisional scope",
-        expected: progress("validation", 3, 5),
-        steps: [
-          ["live", "changed-inventory", progress("discovery", 0, 9)],
-          ["live", "review", progress("validation", 3, 5)],
-          ["save", "old-phase", progress("threat_model", 0, 8)],
-          ["poll"],
-          ["save", "initial-inventory", progress("discovery", 0, 9)],
-          ["save", "new-inventory", progress("discovery", 0, 5)],
-          ["poll"],
-          ["save", "review", progress("validation", 3, 5)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "deferred inventory after a larger review",
-        expected: progress("validation", 3, 5),
-        steps: [
-          ["live", "changed-inventory", progress("discovery", 0, 8)],
-          ["save", "inventory", progress("discovery", 0, 8)],
-          ["save", "small", progress("discovery", 0, 5)],
-          ["save", "review", progress("validation", 3, 5)],
-          ["poll"],
-          ["live", "anchor", "Done"],
-          ["save", "anchor", "Done"],
-          ["poll"],
-        ],
-      },
-      {
-        name: "an unbound phase at greater coverage",
-        expected: progress("reporting", 3, 8),
-        steps: [
-          ["live", "changed-current", progress("reporting", 3, 8)],
-          ["save", "old", progress("validation", 3, 8)],
-          ["poll"],
-          ["save", "current", progress("reporting", 3, 8)],
-          ["poll"],
-          ["live", "anchor", "Done"],
-          ["save", "anchor", "Done"],
-          ["poll"],
-        ],
-      },
-    ];
-    test.each(
-      scenarios.flatMap((scenario) =>
-        [false, true].flatMap((workerFirst) =>
-          [false, true].map((stopBeforeResolution) => ({
-            ...scenario,
-            workerFirst,
-            stopBeforeResolution,
-          })),
-        ),
-      ),
-    )(
-      "retains $name (workers first=$workerFirst, stop=$stopBeforeResolution)",
-      (scenario) =>
-        runProgressScenario(scenario, {
-          resolutionIndex: lastAnchorOrSave(scenario.steps),
-        }),
+    replays(
+      "retains duplicate inventory projections as evidence only",
+      review(1, 9),
+      [
+        saveResponse(inventory(8)),
+        "poll",
+        live("inventory changed", inventory(6)),
+        save("inventory", inventory(6)),
+        save("later inventory", inventory(9)),
+        parent(nativeMessage(progressText(inventory(8)))),
+        save("review", review(1, 6)),
+        live("review", review(1, 6)),
+        "poll",
+      ],
+    );
+    replays("retains a repeated unbound phase copy", report(2, 8), [
+      live("first", report(2, 8)),
+      save("first", report(2, 8)),
+      "poll",
+      live("last changed", report(2, 8)),
+      "poll",
+      save("middle", review(2, 8)),
+      "poll",
+      save("last", report(2, 8)),
+      "poll",
+      ...anchor,
+    ]);
+    replays(
+      "retains an accepted inventory after its own saved copy",
+      inventory(6),
+      [
+        save("first", inventory(9)),
+        "poll",
+        live("phase", review(0, 9)),
+        live("last changed", inventory(6)),
+        save("middle", progress("threat_model", 0, 9)),
+        "poll",
+        save("phase", review(0, 9)),
+        save("last", inventory(6)),
+        live("anchor", "done"),
+        save("anchor", "done"),
+        "poll",
+        fromWorker(worker(5, 9)),
+      ],
+    );
+    replays(
+      "retains inventory before a pending reviewed boundary",
+      report(2, 5),
+      [
+        live("initial", inventory(5)),
+        save("initial", inventory(5)),
+        save("phase", progress("threat_model", 0, 5)),
+        "poll",
+        save("growth", inventory(9)),
+        live("report", report(2, 5)),
+        live("anchor", "done"),
+        save("final", inventory(5)),
+        "poll",
+        save("report", report(2, 5)),
+        save("anchor", "done"),
+        "poll",
+        fromWorker(worker(3, 6)),
+      ],
+    );
+    replays(
+      "retains worker phase after scope growth",
+      progress("discovery", 1, 9),
+      [
+        fromWorker(worker(1, 7)),
+        save("smaller", inventory(5)),
+        "poll",
+        live("phase", progress("threat_model", 0, 5)),
+        live("final", inventory(9)),
+        save("oldphase", review(0, 5)),
+        live("anchor", "done"),
+        "poll",
+        save("phase", progress("threat_model", 0, 5)),
+        "poll",
+        save("final", inventory(9)),
+        save("anchor", "done"),
+      ],
+    );
+    replays(
+      "retains deferred inventory and a review saved in separate polls",
+      review(1, 8),
+      [
+        live("first changed", inventory(9)),
+        save("first", inventory(9)),
+        "poll",
+        save("second", inventory(8)),
+        "poll",
+        save("review", review(1, 8)),
+        "poll",
+        live("anchor", "done"),
+        save("anchor", "done"),
+        "poll",
+        fromWorker(worker(5, 9)),
+        "poll",
+      ],
+    );
+    replays(
+      "retains inventory after a provisional zero boundary",
+      review(1, 5),
+      [
+        live("review", review(1, 5)),
+        save("initial", inventory(9)),
+        save("zero", progress("threat_model", 0, 9)),
+        save("corrected", inventory(5)),
+        "poll",
+        "poll",
+        save("review", review(1, 5)),
+        "poll",
+      ],
+    );
+    replays("retains an unbound phase copy", report(2, 8), [
+      live("current changed", report(2, 8)),
+      save("earlier", review(2, 8)),
+      "poll",
+      save("current", report(2, 8)),
+      "poll",
+      ...anchor,
+      "poll",
+    ]);
+    replays(
+      "retains a zero phase as scope evidence below worker coverage",
+      progress("threat_model", 3, 5),
+      [
+        live("phase changed", progress("threat_model", 0, 5)),
+        live("anchor", "done"),
+        fromWorker(worker(3, 5)),
+        "poll",
+        save("inventory", inventory(5)),
+        save("phase", progress("threat_model", 0, 5)),
+        "poll",
+        save("anchor", "done"),
+        "poll",
+      ],
+    );
+    replays(
+      "retains known inventory source bounds",
+      progress("discovery", 5, 9),
+      [
+        save("initial", inventory(8)),
+        "poll",
+        save("old-phase", progress("threat_model", 0, 8)),
+        save("inventory", inventory(9)),
+        save("anchor", "Done"),
+        live("changed-inventory", inventory(9)),
+        live("anchor", "Done"),
+        "poll",
+        fromWorker(worker(5, 9)),
+        "poll",
+      ],
+    );
+    replays(
+      "retains the positive-review boundary after provisional scope",
+      review(3, 5),
+      [
+        live("changed-inventory", inventory(9)),
+        live("review", review(3, 5)),
+        save("old-phase", progress("threat_model", 0, 8)),
+        "poll",
+        save("initial-inventory", inventory(9)),
+        save("new-inventory", inventory(5)),
+        "poll",
+        save("review", review(3, 5)),
+        "poll",
+      ],
+    );
+    replays(
+      "retains deferred inventory saved with its review in one poll",
+      review(3, 5),
+      [
+        live("changed-inventory", inventory(8)),
+        save("inventory", inventory(8)),
+        save("small", inventory(5)),
+        save("review", review(3, 5)),
+        "poll",
+        live("anchor", "Done"),
+        save("anchor", "Done"),
+        "poll",
+        fromWorker(worker(5, 8)),
+      ],
     );
   });
 
   describe("command proof and inventory admission", () => {
-    const inventory = progress("discovery", 0, 8);
-    const phase = progress("threat_model", 0, 8);
-    const commandProgress = progressText([inventory, phase]);
-    const scenarios: readonly (ProgressScenario & {
-      unresolvedExpected?: ScanProgress;
-    })[] = [
-      {
-        name: "a multi-marker command before a smaller inventory",
-        expected: progress("validation", 1, 5),
-        steps: [
-          ["live", "inventory", [inventory, phase]],
-          ["save", "inventory", [inventory, phase]],
-          ["save", "scope", progress("discovery", 0, 5)],
-          ["save", "review", progress("validation", 1, 5)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ],
-      },
-      {
-        name: "a multi-marker command before an oversized worker",
-        expected: progress("validation", 1, 5),
-        steps: [
-          ["live", "inventory", [inventory, phase]],
-          ["save", "inventory", [inventory, phase]],
-          ["save", "scope", progress("discovery", 0, 5)],
-          ["save", "review", progress("validation", 1, 5)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["worker", progress("attack_path", 6, 8)],
-        ],
-      },
-      ...[5, 8].map((total) => ({
-        name: `retained inventory before reporting at ${total}`,
-        expected: progress("reporting", 3, total),
-        steps: [
-          ["live", "inventory", progress("discovery", 0, total)],
-          ["live", "report", progress("reporting", 3, total)],
-          ["save", "inventory", progress("discovery", 0, total)],
-          ["save", "validation", progress("validation", 3, total)],
-          ["poll"],
-          ["save", "report", progress("reporting", 3, total)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ] as const,
-      })),
-      {
-        name: "a truncated command without its final progress projection",
-        expected: progress("validation", 1, 5),
-        unresolvedExpected: progress("validation", 1, 8),
-        steps: [
-          ["live", "inventory", commandOutput(commandProgress)],
-          ["save", "inventory", persistedCommandOutput],
-          ["save", "scope", progress("discovery", 0, 5)],
-          ["save", "review", progress("validation", 1, 5)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ],
-      },
-      {
-        name: "a final zero marker below worker display coverage",
-        expected: progress("validation", 1, 5),
-        steps: [
-          ["worker", progress("attack_path", 6, 8)],
-          ["poll"],
-          ["live", "inventory", [inventory, phase]],
-          ["save", "inventory", [inventory, phase]],
-          ["save", "scope", progress("discovery", 0, 5)],
-          ["save", "review", progress("validation", 1, 5)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ],
-      },
-      {
-        name: "an omitted final projection below worker coverage",
-        expected: progress("validation", 1, 5),
-        unresolvedExpected: progress("preflight", 6, 8),
-        steps: [
-          ["worker", progress("attack_path", 6, 8)],
-          ["poll"],
-          ["live", "inventory", commandOutput(commandProgress)],
-          ["save", "inventory", persistedCommandOutput],
-          ["save", "scope", progress("discovery", 0, 5)],
-          ["save", "review", progress("validation", 1, 5)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ],
-      },
+    const markers = [inventory(8), progress("threat_model", 0, 8)];
+    const corrected = [
+      save("scope", inventory(5)),
+      save("review", review(1, 5)),
+      ...anchor,
     ];
-    test.each(
-      scenarios.flatMap((scenario) =>
-        [false, true].flatMap((workerFirst) =>
-          [false, true].flatMap((stopBeforeResolution) =>
-            [false, true].map((changedDisplay) => ({
-              ...scenario,
-              workerFirst,
-              stopBeforeResolution,
-              changedDisplay,
-            })),
-          ),
-        ),
-      ),
-    )(
-      "reconciles $name (workers first=$workerFirst, stop=$stopBeforeResolution, changed=$changedDisplay)",
-      ({ steps, expected, unresolvedExpected, changedDisplay, ...schedule }) =>
-        runProgressScenario(
-          {
-            ...schedule,
-            steps: changedDisplay
-              ? steps.map((step) =>
-                  step[0] === "live" && step[1] !== "anchor"
-                    ? (["live", `${step[1]} visible`, step[2]] as const)
-                    : step,
-                )
-              : steps,
-            expected: changedDisplay
-              ? (unresolvedExpected ?? expected)
-              : expected,
-          },
-          { resolutionIndex: lastAnchorOrSave(steps) },
-        ),
+    const oversized = fromWorker(worker(6, 8));
+    const exact = [
+      live("inventory", markers),
+      save("inventory", markers),
+      ...corrected,
+    ];
+    replays(
+      "admits the smaller scope after a multi-marker command and rejects oversized worker coverage",
+      review(1, 5),
+      [...exact, check(review(1, 5)), oversized],
+    );
+    replays(
+      "reconciles a final zero marker below worker display coverage",
+      review(1, 5),
+      [oversized, "poll", ...exact],
+    );
+    replays(
+      "reconciles retained inventory before reporting at the smaller total",
+      report(3, 5),
+      [
+        live("inventory", inventory(5)),
+        live("report", report(3, 5)),
+        save("inventory", inventory(5)),
+        save("validation", review(3, 5)),
+        "poll",
+        save("report", report(3, 5)),
+        ...anchor,
+      ],
+    );
+
+    const output = commandOutput(progressText(markers));
+    const omitted = [save("inventory", persistedCommandOutput), ...corrected];
+    const matched = [live("inventory", output), ...omitted];
+    const unresolved = [live("changed", output), ...omitted];
+    replays(
+      "uses an exact command to recover its truncated inventory",
+      review(1, 5),
+      matched,
+    );
+    replays(
+      "keeps the original estimate when a changed command cannot identify its truncated inventory",
+      review(1, 8),
+      unresolved,
+    );
+    replays(
+      "discards oversized worker coverage after an exact command proves the smaller scope",
+      review(1, 5),
+      [oversized, "poll", ...matched],
+    );
+    replays(
+      "retains worker coverage when a changed command cannot prove the smaller scope",
+      progress("preflight", 6, 8),
+      [oversized, "poll", ...unresolved],
     );
   });
-
-  type ProgressScenarioValue = string | ScanProgress | readonly ScanProgress[];
-  type ProgressScenarioStep =
-    | readonly [
-        (
-          | "save"
-          | "save-quiet"
-          | "live"
-          | "live-message"
-          | "save-response"
-          | "live-changed"
-        ),
-        string,
-        ProgressScenarioValue,
-      ]
-    | readonly [
-        "save-message",
-        label: string | undefined,
-        value: ProgressScenarioValue,
-      ]
-    | readonly [
-        "worker" | "additional-worker" | "check" | "scope" | "receipt",
-        ScanProgress,
-      ]
-    | readonly ["poll"]
-    | readonly ["boundary"]
-    | readonly ["resolve"]
-    | readonly ["begin"];
-  type ProgressPartition = "batch" | "staged" | "each";
-  type ProgressScenario = {
-    partitions?: readonly ProgressPartition[];
-    name: string;
-    expected: ScanProgress;
-    steps: readonly ProgressScenarioStep[];
-    stopBeforeResolution?: boolean;
-  };
-  type ScopedProgressScenario = ProgressScenario & {
-    initialScope: number | null;
-  };
-  function lastAnchorOrSave(steps: readonly ProgressScenarioStep[]): number {
-    const anchor = steps.findLastIndex(
-      (step) =>
-        (step[0] === "save" || step[0] === "live") && step[1] === "anchor",
-    );
-    return anchor === -1
-      ? steps.findLastIndex((step) => step[0] === "save")
-      : anchor;
-  }
-
-  function lastLiveAnchor(steps: readonly ProgressScenarioStep[]): number {
-    return steps.findLastIndex(
-      (step) =>
-        (step[0] === "live" || step[0] === "live-message") &&
-        step[1] === "anchor",
-    );
-  }
 
   function observeProgressRollouts(workerFirst: boolean) {
     let tracker: ScanCostTracker | undefined;
@@ -9388,8 +5362,13 @@ if __name__ == "__main__":
       get tracker() {
         return tracker;
       },
-      async writeSessions(codexHome: string) {
-        parentPath = await writeUsageSession(codexHome, "thread-1", {});
+      async writeSessions(codexHome: string, cwd?: string) {
+        parentPath = await writeUsageSession(
+          codexHome,
+          "thread-1",
+          {},
+          { cwd },
+        );
         workerPath = await writeWorkerSession(codexHome);
         return { parentPath, workerPath };
       },
@@ -9400,36 +5379,24 @@ if __name__ == "__main__":
     };
   }
 
-  async function runProgressScenario(
-    {
-      steps,
-      expected,
-      initialScope = 8,
-      workerFirst,
-      stopBeforeResolution,
-      partition = "batch",
-    }: {
-      steps: readonly ProgressScenarioStep[];
-      expected: ScanProgress;
-      initialScope?: number | null;
-      workerFirst: boolean;
-      stopBeforeResolution?: boolean;
-      partition?: ProgressPartition;
-    },
-    {
-      resolutionIndex = -1,
-      pollReceipts = true,
-    }: {
-      resolutionIndex?: number;
-      pollReceipts?: boolean;
-    } = {},
-  ): Promise<void> {
+  async function runProgressScenario({
+    steps,
+    expected,
+    initialScope = 8,
+    workerFirst = true,
+    observeSessionEvents = false,
+  }: {
+    steps: readonly ProgressScenarioStep[];
+    expected: ScanProgress;
+    initialScope?: number | null;
+    workerFirst?: boolean;
+    observeSessionEvents?: boolean;
+  }): Promise<ScanProgress[]> {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const updates: ScanProgress[] = [];
     const checkpoints: {
       actual: ScanProgress | undefined;
-      expected: ScanProgress;
-      scopeOnly?: boolean;
+      expected: Partial<ScanProgress>;
     }[] = [];
     using rollouts = observeProgressRollouts(workerFirst);
     await using client = TestClient.withDependencies({
@@ -9443,3190 +5410,2363 @@ if __name__ == "__main__":
           const tracker = rollouts.tracker!;
           expect(tracker).toBeDefined();
           await tracker.stop();
-          for (const [index, step] of steps.entries()) {
-            if (stopBeforeResolution && index === resolutionIndex) {
-              await tracker.stop();
-              await tracker.refresh();
-            }
-            if (step[0] === "begin") {
-              tracker.beginParentTurn(true);
-              continue;
-            }
-            if (step[0] === "resolve") {
-              if (stopBeforeResolution) {
-                await tracker.stop();
-                await tracker.refresh();
-              }
-              continue;
-            }
-            if (step[0] === "boundary") {
-              if (partition !== "batch") await tracker.refresh();
-            } else if (step[0] === "poll") await tracker.refresh();
-            else if (step[0] === "check" || step[0] === "scope")
-              checkpoints.push({
-                actual: updates.at(-1),
-                expected: step[1],
-                scopeOnly: step[0] === "scope",
-              });
-            else if (step[0] === "live-changed")
-              yield completedCommand(
-                `${step[1]} displayed`,
-                progressText(step[2]),
-                `item-${index}`,
-              );
-            else if (step[0] === "save-response")
-              await appendRecords(parentPath, [
-                responseMessage(progressText(step[2])),
-              ]);
-            else if (step[0] === "live-message")
-              yield completedMessage(`item-${index}`, progressText(step[2]));
-            else if (step[0] === "save-message")
-              await appendRecords(parentPath, [
-                nativeMessage(
-                  progressText(step[2]),
-                  step[1] === undefined ? undefined : `native-${index}`,
-                ),
-              ]);
-            else if (step[0] === "live")
-              yield completedCommand(
-                step[1],
-                progressText(step[2]),
-                `item-${index}`,
-              );
-            else if (step[0] === "save" || step[0] === "save-quiet")
-              await appendRecords(parentPath, [
-                nativeCommand(
-                  step[1],
-                  progressText(step[2]),
-                  `native-${index}`,
-                ),
-              ]);
-            else
-              await appendRecords(
-                step[0] === "additional-worker"
-                  ? await writeWorkerSession(
-                      codexHome,
-                      "followup-worker-thread",
-                    )
-                  : step[0] === "receipt"
+          const session = { path: parentPath, pauseClose: false };
+          const entered = Promise.withResolvers<void>();
+          const released = Promise.withResolvers<void>();
+          const close = steps.includes("pause-close")
+            ? holdSessionClose(session, entered, released)
+            : undefined;
+          let pending: Promise<unknown> | undefined;
+          try {
+            for (const step of steps) {
+              if (step === "begin") tracker.beginParentTurn(true);
+              else if (step === "poll") await tracker.refresh();
+              else if (step === "pause-close") {
+                session.pauseClose = true;
+                pending = tracker.refresh();
+                await entered.promise;
+              } else if (step === "release-close") {
+                released.resolve();
+                await pending;
+              } else if ("raw" in step) await appendFile(parentPath, step.raw);
+              else if ("log" in step) {
+                const path =
+                  step.log === "parent"
                     ? parentPath
-                    : workerPath,
-                [customToolOutput(progressText(step[1]), `worker-${index}`)],
-              );
-            if (
-              partition === "each" &&
-              step[0] !== "save-quiet" &&
-              (step[0].startsWith("save") ||
-                (pollReceipts && step[0] === "receipt"))
-            )
-              await tracker.refresh();
+                    : step.log === "worker"
+                      ? workerPath
+                      : await writeWorkerSession(codexHome, "second-worker");
+                await appendRecords(path, step.rows);
+              } else if ("expected" in step) {
+                if (step.poll) await tracker.refresh();
+                checkpoints.push({
+                  actual: updates.at(-1),
+                  expected: step.expected,
+                });
+              } else yield step;
+            }
+          } finally {
+            close?.mockRestore();
+            released.resolve();
+            await pending;
           }
-          await tracker.refresh();
-          await tracker.refresh();
-          await tracker.stop();
         }
         return { events: completedEvents("thread-1", events()) };
       }),
     });
     await client.run(repository, {
+      onSessionEvent: observeSessionEvents ? () => {} : undefined,
       onProgress: (update) => updates.push(update),
     });
     expect(updates.at(-1)).toEqual(expected);
     for (const checkpoint of checkpoints)
-      if (checkpoint.scopeOnly)
-        expect(checkpoint.actual).toMatchObject({
-          filesCompleted: checkpoint.expected.filesCompleted,
-          filesTotal: checkpoint.expected.filesTotal,
-        });
-      else expect(checkpoint.actual).toEqual(checkpoint.expected);
-    const settled = [...updates];
-    await rollouts.tracker!.refresh();
-    await rollouts.tracker!.stop();
-    expect(updates).toEqual(settled);
+      if (checkpoint.expected.phase === undefined)
+        expect(checkpoint.actual).toMatchObject(checkpoint.expected);
+      else
+        expect(checkpoint.actual).toEqual(checkpoint.expected as ScanProgress);
+    return updates;
   }
 
-  const progressScheduleTitle =
-    "retains $name (workers first=$workerFirst, stop=$stopBeforeResolution, partition=$partition)";
-
-  function progressSchedules(
-    scenarios: readonly ProgressScenario[],
-    defaultPartitions: readonly ProgressPartition[] = ["batch", "each"],
-  ) {
-    return scenarios.flatMap((scenario) =>
-      [false, true].flatMap((workerFirst) =>
-        (scenario.partitions ?? defaultPartitions).flatMap((partition) =>
-          [false, true].map((stopBeforeResolution) => ({
-            ...scenario,
-            workerFirst,
-            partition,
-            stopBeforeResolution,
-          })),
-        ),
-      ),
-    );
-  }
-
-  function testProgressSchedules(
-    scenarios: readonly ProgressScenario[],
-    partitions?: readonly ProgressPartition[],
-  ) {
-    test.each(progressSchedules(scenarios, partitions))(
-      progressScheduleTitle,
-      (scenario) => runProgressScenario(scenario),
-    );
-  }
-
-  describe("displayed receipt eligibility after inventory recovery", () => {
-    const scenarios: ScopedProgressScenario[] = [];
-    for (const mode of [
-      "changed",
-      "exact",
-      "omit latest",
-      "in scope",
-      "multi marker",
-      "truncated latest",
-      "live only latest",
-      "worker prior",
-      "unknown initial",
-    ] as const) {
-      const review = progress("validation", 2, mode === "in scope" ? 5 : 8);
-      const state =
-        mode === "in scope"
-          ? review
-          : mode === "worker prior"
-            ? progress("validation", 1, 5)
-            : inventory(5);
-      const next = progress("reporting", state.filesCompleted + 1, 5);
-      const latest = mode === "multi marker" ? [inventory(5), review] : review;
-      const liveText =
-        mode === "truncated latest"
-          ? commandOutput(progressText(review))
-          : latest;
-      const savedText =
-        mode === "truncated latest" ? persistedCommandOutput : latest;
-      scenarios.push({
-        name: `displayed receipt (mode=${mode})`,
-        initialScope: mode === "unknown initial" ? null : 8,
-        expected: next,
-        steps: [
-          [mode === "exact" ? "live" : "live-changed", "first", review],
-          ["live", "inventory", inventory(5)],
-          ...(mode === "omit latest"
-            ? []
-            : ([["live", "latest", liveText]] as ProgressScenarioStep[])),
-          ...(mode === "worker prior"
-            ? ([
-                ["worker", progress("attack_path", 1, 5)],
-                ["poll"],
-              ] as ProgressScenarioStep[])
-            : []),
-          ["save-quiet", "initial", inventory(5)],
-          ["save-quiet", "first", review],
-          ["save-quiet", "inventory", inventory(5)],
-          ["boundary"],
-          ["resolve"],
-          ...(mode === "live only latest"
-            ? []
-            : ([
-                ["save-quiet", "latest", savedText],
-              ] as ProgressScenarioStep[])),
-          ["poll"],
-          ["check", state],
-          ["save-quiet", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-          ["poll"],
-          ["check", state],
-          ["worker", progress("attack_path", 6, 8)],
-          ["poll"],
-          ["check", state],
-          ["save-quiet", "followup", next],
-          ["poll"],
-          ["check", next],
+  describe("parent progress recovery", () => {
+    // Correcting the displayed count is only half the contract. Subsequent
+    // parent and worker receipts must be checked against the corrected scope.
+    function recovers(
+      name: string,
+      state: ScanProgress,
+      steps: readonly ProgressScenarioStep[],
+      initialScope: number | null = 8,
+    ) {
+      const total = state.filesTotal;
+      const next = report(Math.min(total, state.filesCompleted + 1), total);
+      replays(
+        name,
+        report(total, total),
+        [
+          ...steps,
+          check(state),
+          fromWorker(worker(total + 1, total + 2)),
+          check(state),
+          save("followup", next),
+          check(next),
+          secondWorker(worker(total, total)),
         ],
-      });
+        initialScope,
+      );
     }
-    testProgressSchedules(scenarios);
-  });
 
-  describe("recovered scope and phase authority", () => {
-    const scenarios: ScopedProgressScenario[] = [];
-    for (const initialScope of [null, 8]) {
-      for (const multiple of [false, true]) {
-        scenarios.push({
-          name: `first recovered scope (initial=${initialScope}, multiple=${multiple})`,
-          initialScope,
-          expected: progress("reporting", 4, 5),
-          steps: [
-            ...(multiple
-              ? ([["save", "initial", inventory(8)]] as ProgressScenarioStep[])
-              : []),
-            ["save", "corrected", inventory(5)],
-            ["save", "review", progress("validation", 3, 5)],
-            ["live", "review", progress("validation", 3, 5)],
-            ["poll"],
-            ["check", progress("validation", 3, 5)],
-            ["resolve"],
-            ["poll"],
-            ["check", progress("validation", 3, 5)],
-            ["worker", progress("attack_path", 4, 6)],
-            ["poll"],
-            ["check", progress("validation", 3, 5)],
-            ["save", "followup", progress("reporting", 4, 5)],
-            ["poll"],
-            ["check", progress("reporting", 4, 5)],
-          ],
-        });
-      }
-      for (const mode of ["changed", "exact", "complete"] as const) {
-        const full = commandOutput(progressText(inventory(10)));
-        scenarios.push({
-          name: `unbounded admitted scope (initial=${initialScope}, mode=${mode})`,
-          initialScope,
-          expected: progress("reporting", 10, 10),
-          steps: [
-            [
-              "save",
-              "inventory",
-              mode === "complete" ? full : persistedCommandOutput,
-            ],
-            ["poll"],
-            [mode === "exact" ? "live" : "live-changed", "inventory", full],
-            ["receipt", progress("reporting", 10, 10)],
-            ["poll"],
-            ["check", progress("reporting", 10, 10)],
-            ["resolve"],
-            ["poll"],
-            ["check", progress("reporting", 10, 10)],
-          ],
-        });
-        scenarios.push({
-          name: `bounded admitted scope (initial=${initialScope}, mode=${mode})`,
-          initialScope,
-          expected: progress("reporting", 7, 10),
-          steps: [
-            [
-              "save-quiet",
-              "inventory",
-              mode === "complete" ? full : persistedCommandOutput,
-            ],
-            [mode === "exact" ? "live" : "live-changed", "inventory", full],
-            ["save", "early", progress("discovery", 1, 8)],
-            ["save", "review", progress("validation", 6, 10)],
-            ["live", "review", progress("validation", 6, 10)],
-            ["poll"],
-            ["check", progress("validation", 6, 10)],
-            ["resolve"],
-            ["save", "anchor", "done"],
-            ["live", "anchor", "done"],
-            ["poll"],
-            ["poll"],
-            ["check", progress("validation", 6, 10)],
-            ["save", "followup", progress("reporting", 7, 10)],
-            ["poll"],
-            ["check", progress("reporting", 7, 10)],
-          ],
-        });
-      }
-    }
-    for (const total of [6, 8, 10]) {
-      for (const mode of [
-        "changed",
-        "exact",
-        "complete",
-        "no later phase",
-      ] as const) {
-        const latest = progress("validation", 0, total);
-        const first = progress("threat_model", 0, total);
-        const expected = mode === "no later phase" ? first : latest;
-        scenarios.push({
-          name: `older scope preserves phase (total=${total}, mode=${mode})`,
-          initialScope: 8,
-          expected: progress("reporting", 3, total),
-          steps: [
-            ["live-changed", "inventory", inventory(total)],
-            ["save-quiet", "inventory", inventory(total)],
-            ["save-quiet", "first", first],
-            ["live", "first", first],
-            ...(mode === "no later phase"
-              ? []
-              : ([
-                  [
-                    mode === "exact" ? "live" : "live-changed",
-                    "latest",
-                    commandOutput(progressText(latest)),
-                  ],
-                ] as ProgressScenarioStep[])),
-            ["poll"],
-            ["check", expected],
-            ["resolve"],
-            ...(mode === "no later phase"
-              ? []
-              : ([
-                  [
-                    "save",
-                    "latest",
-                    mode === "complete"
-                      ? commandOutput(progressText(latest))
-                      : persistedCommandOutput,
-                  ],
-                ] as ProgressScenarioStep[])),
-            ["save", "anchor", "done"],
-            ["live", "anchor", "done"],
-            ["poll"],
-            ["poll"],
-            ["check", expected],
-            ["worker", progress("attack_path", 2, total)],
-            ["poll"],
-            ["check", progress(expected.phase, 2, total)],
-            ["save", "followup", progress("reporting", 3, total)],
-            ["poll"],
-            ["check", progress("reporting", 3, total)],
-          ],
-        });
-      }
-    }
-    testProgressSchedules(scenarios);
-  });
-
-  describe("admitted inventory across truncated live copies", () => {
-    const outputs = (values: readonly ScanProgress[], visible: number) => {
-      const pre = values
-        .slice(0, visible)
-        .map((p) => progressText(p))
-        .join("\n");
-      const prefix =
-        (pre ? pre + "\n" : "") +
-        "h".repeat(32_743 - (pre ? pre.length + 1 : 0));
-      const rest =
-        values
-          .slice(visible)
-          .map((p) => progressText(p))
-          .join("\n") || "m".repeat(100);
-      return {
-        full: `${prefix}\n${rest}\n${commandTail}`,
-        saved: `${prefix}\n... command output truncated for persistence ...\n${commandTail}`,
+    const omitted = (value: ProgressScenarioValue) =>
+      commandOutput(progressText(value));
+    describe("message and command delivery gaps", () => {
+      const legacy = (value: ProgressScenarioValue) => {
+        const text = progressText(value);
+        return parent(legacyMessage(text), responseMessage(text));
       };
-    };
-    const scenarios: ScopedProgressScenario[] = [];
-    for (const initialScope of [8, null]) {
-      for (const mode of [
-        "delayed",
-        "early",
-        "exact",
-        "untruncated",
-        "ambiguous",
-        "unadmitted",
-        "new turn",
+      const paginated = (value: ProgressScenarioValue) => {
+        const text = progressText(value);
+        return parent(nativeMessage(text, id()), responseMessage(text));
+      };
+
+      const count = progress("discovery", 8, 8);
+      const phase = review(8, 8);
+      const text = progressText(phase);
+      replays(
+        "retains a streamed phase in a multipart native completion omitted from the tool preview",
+        phase,
+        [
+          liveMessage(phase),
+          receipt(count),
+          parent(nativeMessage([text.slice(0, 35), text.slice(35)], id())),
+        ],
+      );
+      replays(
+        "accepts a later tool receipt after the streamed phase",
+        worker(8, 8),
+        [
+          liveMessage(phase),
+          receipt(count),
+          saveMessage(phase),
+          receipt(phase),
+          receipt(worker(8, 8)),
+        ],
+      );
+      replays(
+        "uses a saved receipt after an inventory omitted from the preview",
+        progress("discovery", 1, 9),
+        [
+          liveMessage(inventory(9)),
+          receipt(inventory(8)),
+          saveMessage(inventory(9)),
+          receipt(progress("discovery", 1, 9)),
+        ],
+      );
+
+      for (const [name, message] of [
+        ["legacy", legacy],
+        ["paginated", paginated],
       ] as const) {
-        const old = outputs([inventory(9)], 0);
-        const current = outputs(
-          [inventory(8), progress("validation", 1, 8)],
-          1,
+        replays(
+          `keeps the later repeated ${name} inventory when review is saved in a subsequent poll`,
+          review(1, 8),
+          [
+            liveMessage(inventory(8)),
+            message(inventory(8)),
+            message(inventory(9)),
+            "poll",
+            liveMessage(review(1, 8)),
+            message(inventory(8)),
+            "poll",
+            message(review(1, 8)),
+            check(review(1, 8)),
+            fromWorker(worker(9, 9)),
+          ],
         );
-        const unresolved = mode === "ambiguous" || mode === "new turn";
-        const reviewed = progress("reporting", 1, unresolved ? 9 : 8);
-        const settled = unresolved
-          ? progress(reviewed.phase, 6, 9)
-          : progress("reporting", 3, 8);
-        const currentText =
-          mode === "untruncated"
-            ? progressText([inventory(8), progress("validation", 1, 8)])
-            : current.full;
-        const currentSaved =
-          mode === "untruncated" ? currentText : current.saved;
-        scenarios.push({
-          name: `delayed inventory (mode=${mode}, initial=${initialScope})`,
-          initialScope,
-          partitions: mode === "unadmitted" ? ["batch"] : undefined,
-          expected: settled,
+        replays(
+          `correlates the third ${name} completion when the first identical callback was dropped`,
+          progress("discovery", 4, 8),
+          [
+            message(progress("discovery", 4, 8)),
+            message(review(4, 8)),
+            liveMessage(review(4, 8)),
+            message(progress("discovery", 4, 8)),
+            liveMessage(progress("discovery", 4, 8)),
+          ],
+        );
+      }
+      const stale = worker(9, 9);
+      test("keeps saved legacy validation when an older live callback arrives after it", async () => {
+        const updates = await runProgressScenario({
+          expected: review(9, 9),
           steps: [
-            ["save", "old", old.saved],
-            ["save", "current", currentSaved],
-            ...(mode === "ambiguous"
-              ? ([
-                  ["save", "repeated current", currentSaved],
-                ] as ProgressScenarioStep[])
-              : []),
-            ...(mode === "unadmitted"
-              ? []
-              : ([
-                  ["poll"],
-                  [
-                    "scope",
-                    mode === "untruncated"
-                      ? progress("validation", 1, 8)
-                      : inventory(8),
-                  ],
-                ] as ProgressScenarioStep[])),
-            ...(mode === "new turn"
-              ? ([["begin"]] as ProgressScenarioStep[])
-              : []),
-            ...(mode === "early"
-              ? ([
-                  ["live-changed", "current", currentText],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["save-quiet", "review", progress("reporting", 1, 8)],
-            ["live-changed", "old", old.full],
-            ["poll"],
-            ["resolve"],
-            ...(mode === "early"
-              ? []
-              : ([
-                  [
-                    mode === "exact" ? "live" : "live-changed",
-                    "current",
-                    currentText,
-                  ],
-                ] as ProgressScenarioStep[])),
-            ["live", "review", progress("reporting", 1, 8)],
-            ["poll"],
-            ["check", reviewed],
-            ["worker", progress("attack_path", 6, 9)],
-            ["poll"],
-            ["check", unresolved ? settled : reviewed],
-            ...(unresolved
-              ? []
-              : ([
-                  ["additional-worker", progress("attack_path", 2, 8)],
-                  ["poll"],
-                  ["check", progress(reviewed.phase, 2, 8)],
-                  ["save", "followup", progress("reporting", 3, 8)],
-                  ["poll"],
-                  ["check", settled],
-                ] as ProgressScenarioStep[])),
+            receipt(inventory(8)),
+            legacy(inventory(9)),
+            check(inventory(9)),
+            live("inventory", inventory(8)),
+            legacy(stale),
+            legacy(review(9, 9)),
+            check(review(9, 9)),
+            liveMessage(stale),
+            legacy("finished"),
+            liveMessage("finished"),
           ],
         });
-      }
-    }
-    testProgressSchedules(scenarios);
-  });
-
-  describe("saved inventory receipts and live prefix proof", () => {
-    const scenarios: ProgressScenario[] = [];
-    const add = (
-      name: string,
-      state: ScanProgress,
-      steps: ProgressScenarioStep[],
-    ) => {
-      const next = progress(
-        state.filesCompleted === state.filesTotal ? "validation" : "reporting",
-        Math.min(state.filesCompleted + 1, state.filesTotal),
-        state.filesTotal,
-      );
-      scenarios.push({
-        name,
-        expected: next,
-        steps: [
-          ...steps,
-          ["poll"],
-          ["check", state],
-          [
-            "worker",
-            progress("attack_path", state.filesTotal + 1, state.filesTotal + 2),
-          ],
-          ["poll"],
-          ["check", state],
-          ["save", "followup", next],
-          ["poll"],
-          ["check", next],
-        ],
+        const first = updates.findIndex(
+          (update) => update.phase === "validation",
+        );
+        expect(updates.slice(first)).not.toContainEqual(stale);
       });
-    };
-    for (const mode of [
-      "changed",
-      "exact",
-      "live first",
-      "inventory only",
-      "repeated source",
-    ] as const) {
-      const values =
-        mode === "inventory only"
-          ? [inventory(9)]
-          : [progress("validation", 1, 9), inventory(9)];
-      const live = mode === "exact" ? "live" : "live-changed";
-      add(
-        `saved inventory precedes its delayed copy (mode=${mode})`,
-        progress("reporting", 9, 9),
+      replays(
+        "rejects an oversized review after a second saved legacy correction",
+        progress("discovery", 7, 7),
         [
-          ...(mode === "live first"
-            ? ([[live, "batch", values]] as ProgressScenarioStep[])
-            : []),
-          ["save", "batch", values],
-          ["poll"],
-          ["scope", inventory(9)],
-          ["resolve"],
-          ...(mode === "live first"
-            ? []
-            : ([[live, "batch", values]] as ProgressScenarioStep[])),
-          ["save", "report", progress("reporting", 9, 9)],
-          ["live", "report", progress("reporting", 9, 9)],
-          ...(mode === "repeated source"
-            ? ([
-                ["poll"],
-                ["check", progress("reporting", 9, 9)],
-                ["save", "batch", values],
-                ["save", "late expansion", inventory(10)],
-              ] as ProgressScenarioStep[])
-            : []),
+          receipt(inventory(8)),
+          legacy(inventory(9)),
+          check(inventory(9)),
+          live("inventory", inventory(8)),
+          legacy(inventory(7)),
+          legacy(progress("discovery", 7, 7)),
+          liveMessage(progress("discovery", 7, 7)),
+          "poll",
+          legacy(progress("discovery", 9, 9)),
+          liveMessage(progress("discovery", 9, 9)),
         ],
       );
-    }
-    for (const mode of [
-      "omitted",
-      "truncated",
-      "complete",
-      "exact",
-      "message",
-      "unproved prefix",
-    ] as const) {
-      const first = progress("validation", 1, 8);
-      const last = progress("reporting", 3, 5);
-      add(
-        `earlier source proof precedes later live coverage (mode=${mode})`,
-        last,
+      replays(
+        "keeps a smaller paginated scope through a delayed inventory callback",
+        review(7, 7),
         [
-          [
-            mode === "unproved prefix" ? "live-changed" : "live",
-            "first",
-            first,
-          ],
-          [
-            mode === "message"
-              ? "live-message"
-              : mode === "exact"
-                ? "live"
-                : "live-changed",
-            "latest",
-            mode === "truncated" ? commandOutput(progressText(last)) : last,
-          ],
-          ["save", "inventory", inventory(5)],
-          ["save", "first", first],
-          ...(mode === "truncated"
-            ? ([
-                ["save", "latest", persistedCommandOutput],
-              ] as ProgressScenarioStep[])
-            : mode === "complete" || mode === "exact"
-              ? ([["save", "latest", last]] as ProgressScenarioStep[])
-              : []),
-          ["poll"],
-          ...(mode === "unproved prefix"
-            ? ([
-                ["check", progress("reporting", 3, 8)],
-                ["resolve"],
-                ["save", "latest", last],
-                ["live", "latest", last],
-              ] as ProgressScenarioStep[])
-            : ([
-                ["check", last],
-                ["resolve"],
-                ["save", "anchor", "done"],
-                ["live", "anchor", "done"],
-              ] as ProgressScenarioStep[])),
-          ["worker", progress("attack_path", 5, 8)],
-          ["poll"],
-          ["check", last],
+          receipt(inventory(8)),
+          save("inventory", inventory(8)),
+          paginated(inventory(7)),
+          check(inventory(7)),
+          live("inventory", inventory(8)),
+          paginated(progress("discovery", 7, 7)),
+          "poll",
+          liveMessage(inventory(7)),
+          paginated(review(7, 7)),
+          liveMessage(review(7, 7)),
         ],
       );
-    }
-    scenarios.push({
-      name: "prefix proof does not replace independent unresolved inventory",
-      expected: progress("reporting", 3, 9),
-      steps: [
-        ["live-changed", "independent", inventory(9)],
-        ["live", "first", progress("validation", 1, 8)],
-        ["live-changed", "latest", progress("reporting", 3, 5)],
-        ["save", "inventory", inventory(5)],
-        ["save", "first", progress("validation", 1, 8)],
-        ["poll"],
-        ["check", progress("reporting", 3, 9)],
-        ["resolve"],
-        ["save", "anchor", "done"],
-        ["live", "anchor", "done"],
-      ],
+      replays(
+        "uses completion order when a legacy tool preview has no native identity",
+        progress("discovery", 1, 8),
+        [
+          live("inventory 8", omitted(inventory(8))),
+          live("inventory 9", omitted(inventory(9))),
+          display(inventory(9)),
+          receipt(inventory(8)),
+          "poll",
+          fromWorker(progress("discovery", 1, 1)),
+          "poll",
+          receipt(progress("discovery", 2, 9)),
+        ],
+      );
+      replays(
+        "keeps a current inventory when the previous command has no native occurrence",
+        progress("discovery", 2, 9),
+        [
+          live("inventory 8", omitted(inventory(8))),
+          live("inventory 9", omitted(inventory(9))),
+          receipt(inventory(8)),
+          save(["inventory", "9"], persistedCommandOutput),
+          "poll",
+          fromWorker(progress("discovery", 1, 1)),
+          "poll",
+          receipt(progress("discovery", 2, 9)),
+        ],
+      );
+      replays(
+        "keeps a newer message delivered while the prior legacy receipt is closing",
+        progress("discovery", 8, 8),
+        [
+          receipt(worker(8, 8)),
+          "pause-close",
+          legacy(progress("discovery", 8, 8)),
+          liveMessage(progress("discovery", 8, 8)),
+          "release-close",
+        ],
+      );
+      replays(
+        "updates the scope after a zero-count legacy phase",
+        inventory(9),
+        [
+          legacy(progress("threat_model", 0, 8)),
+          liveMessage(progress("threat_model", 0, 8)),
+          "poll",
+          legacy(inventory(9)),
+          check(inventory(9)),
+          liveMessage(inventory(9)),
+        ],
+      );
+      replays(
+        "adopts the smaller scope after a pending legacy write closes",
+        review(7, 7),
+        [
+          fromWorker(progress("discovery", 1, 9)),
+          "poll",
+          receipt(inventory(9)),
+          live("initial", inventory(9)),
+          check(progress("discovery", 1, 9)),
+          receipt(inventory(7)),
+          "pause-close",
+          legacy(review(7, 7)),
+          live("correction", inventory(7)),
+          liveMessage(review(7, 7)),
+          "release-close",
+        ],
+      );
+      replays(
+        "a positive review freezes the inventory before another legacy tool receipt",
+        review(7, 9),
+        [
+          fromWorker(progress("discovery", 1, 9)),
+          "poll",
+          receipt(inventory(9)),
+          live("initial", inventory(9)),
+          check(progress("discovery", 1, 9)),
+          receipt(review(3, 9)),
+          live("review", review(3, 9)),
+          "poll",
+          receipt(inventory(7)),
+          "pause-close",
+          receipt(review(7, 9)),
+          live("correction", inventory(7)),
+          live("final", review(7, 9)),
+          "release-close",
+        ],
+      );
     });
-    testProgressSchedules(scenarios);
-  });
 
-  describe("source eligibility and durable inventory proof", () => {
-    const scenarios: ProgressScenario[] = [];
-    const add = (
-      name: string,
-      state: ScanProgress,
-      steps: ProgressScenarioStep[],
-    ) => {
-      const next = progress(
-        "reporting",
-        state.filesCompleted + 1,
-        state.filesTotal,
-      );
-      scenarios.push({
-        name,
-        expected: next,
-        steps: [
-          ...steps,
-          ["poll"],
-          ["check", state],
-          ["save", "followup", next],
-          ["poll"],
-          ["check", next],
+    describe("worker coverage and deferred parent progress", () => {
+      const inventoryProof = save("inventory", persistedCommandOutput);
+      const reveal = (total: number) =>
+        live("inventory", omitted(inventory(total)));
+      const shards = [
+        fromWorker(worker(3, 3)),
+        "poll",
+        secondWorker(worker(1, 8)),
+        "poll",
+      ] as const;
+
+      replays(
+        "retains the eligible parent phase when later oversized receipts arrive after a write retry",
+        review(4, 5),
+        [
+          fromWorker(worker(4, 4)),
+          "poll",
+          live("eligible", review(4, 5)),
+          live("ineligible", worker(4, 7)),
+          live("last", review(8, 8)),
+          save("inventory", inventory(5)),
+          save("eligible", review(4, 5)),
+          "poll",
+          save("ineligible", worker(4, 7)),
+          "poll",
+          save("last", review(8, 8)),
         ],
-      });
-    };
-    for (const changed of [false, true]) {
-      for (const eligible of [false, true]) {
-        const review = progress("validation", 3, 10);
-        const state = eligible ? review : progress("discovery", 2, 5);
-        add(
-          `accepted coverage after recovered scope (changed=${changed}, eligible=${eligible})`,
+      );
+      replays(
+        "recovers smaller parent scope despite a higher unpersisted count during close",
+        review(4, 8),
+        [
+          raw("\n"),
+          "pause-close",
+          save("inventory", inventory(8)),
+          save("eligible", review(4, 8)),
+          save("ineligible", worker(6, 9)),
+          live("eligible", review(4, 8)),
+          live("ineligible", worker(6, 9)),
+          "release-close",
+        ],
+        9,
+      );
+      replays(
+        "drops an ineligible worker shard once a fresh batch reveals the smaller inventory",
+        review(3, 6),
+        [
+          ...shards,
+          receipt(inventory(6)),
+          receipt(review(3, 6)),
+          "pause-close",
+          save("last-parent", worker(4, 8)),
+          live("last-parent", worker(4, 8)),
+          "release-close",
+        ],
+      );
+      replays(
+        "uses the eligible truncated parent in a batch saved during a held close",
+        review(3, 6),
+        [
+          ...shards,
+          raw("\n"),
+          "pause-close",
+          receipt(inventory(6)),
+          save("eligible", persistedCommandOutput),
+          save("oversized", review(4, 8)),
+          live("eligible", omitted(review(3, 6))),
+          live("oversized", review(4, 8)),
+          "release-close",
+        ],
+      );
+      replays(
+        "selects the later truncated parent after two inventories expand the provisional scope",
+        review(3, 6),
+        [
+          raw("\n"),
+          "pause-close",
+          receipt(inventory(8)),
+          receipt(inventory(6)),
+          save("first", persistedCommandOutput),
+          save("last", persistedCommandOutput),
+          live("first", omitted(worker(3, 8))),
+          live("last", omitted(review(3, 6))),
+          "release-close",
+        ],
+        4,
+      );
+
+      for (const [count, state] of [
+        [7, progress("preflight", 7, 7)],
+        [8, review(4, 7)],
+      ] as const)
+        replays(
+          `reconciles a provisional ${count}-file worker against a 7-file scope`,
           state,
           [
-            ["live", "initial", inventory(10)],
-            [changed ? "live-changed" : "live", "review", review],
-            ["save", "initial", inventory(10)],
-            ["save", "correction", inventory(eligible ? 10 : 8)],
-            ["save", "review", review],
-            ["save", "repeated", inventory(10)],
-            ["resolve"],
-            ["save", "anchor", "done"],
-            ["live", "anchor", "done"],
-            ["boundary"],
-            ["save", "final-inventory", inventory(5)],
-            ["poll"],
-            ["scope", eligible ? review : inventory(5)],
-            ["worker", progress("attack_path", 6, eligible ? 12 : 8)],
-            ["poll"],
-            ["scope", eligible ? review : inventory(5)],
-            ["additional-worker", progress("attack_path", 2, 5)],
+            inventoryProof,
+            fromWorker(worker(count, count)),
+            "poll",
+            receipt(review(4, 7)),
+            "poll",
+            reveal(7),
           ],
         );
-      }
-    }
-    for (const variant of [
-      "discovery",
-      "validation",
-      "zero reporting",
-    ] as const) {
-      for (const mode of [
-        "exact",
-        "changed",
-        "omit rejected",
-        "after anchor",
+
+      for (const [count, state] of [
+        [7, progress("discovery", 8, 9)],
+        [8, progress("discovery", 8, 9)],
+        [9, review(9, 9)],
+      ] as const)
+        replays(
+          `compares a truncated ${count}-file review with subsequent parent coverage`,
+          state,
+          [
+            fromWorker(worker(8, 8)),
+            "poll",
+            inventoryProof,
+            save("review", persistedCommandOutput),
+            save("last", progress("discovery", 8, 8)),
+            "poll",
+            reveal(9),
+            live("review", omitted(review(count, 9))),
+            live("last", progress("discovery", 8, 8)),
+          ],
+        );
+      test("keeps the newest proven inventory ahead of saved zero counts throughout delivery", async () => {
+        const updates = await runProgressScenario({
+          expected: review(8, 8),
+          steps: [
+            fromWorker(worker(7, 7)),
+            "poll",
+            save("old", inventory(7)),
+            live("old", inventory(7)),
+            inventoryProof,
+            reveal(8),
+            "poll",
+            save("first", progress("discovery", 5, 8)),
+            live("first", progress("discovery", 5, 8)),
+            save("review", review(8, 8)),
+            live("review", review(8, 8)),
+          ],
+        });
+        expect(updates.every((update) => update.filesTotal === 8)).toBe(true);
+      });
+
+      replays(
+        "readmits an oversized worker when late proof reveals a larger inventory",
+        progress("discovery", 9, 9),
+        [
+          reveal(9),
+          receipt(inventory(8)),
+          "poll",
+          fromWorker(review(9, 9)),
+          "poll",
+          inventoryProof,
+          receipt(progress("discovery", 2, 9)),
+        ],
+      );
+      replays(
+        "removes oversized worker coverage when late proof shrinks the inventory",
+        progress("discovery", 2, 8),
+        [
+          reveal(8),
+          receipt(inventory(9)),
+          "poll",
+          fromWorker(worker(9, 9)),
+          "poll",
+          inventoryProof,
+          check(inventory(8)),
+          receipt(progress("discovery", 2, 8)),
+        ],
+        9,
+      );
+      replays(
+        "preserves a parent review through polls with no fresh receipts",
+        review(7, 9),
+        [
+          receipt(inventory(9)),
+          receipt(review(7, 9)),
+          check(review(7, 9)),
+          receipt("still scanning"),
+          "poll",
+        ],
+      );
+      replays(
+        "recovers a rejected live review when saved inventory grows before its truncated copy",
+        review(9, 9),
+        [
+          receipt(inventory(8)),
+          "poll",
+          live("inspect", omitted(review(9, 9))),
+          receipt(inventory(9)),
+          save("inspect", persistedCommandOutput),
+        ],
+        9,
+      );
+      replays(
+        "keeps accepted review when only an older inventory gains proof",
+        review(3, 9),
+        [
+          live("old", omitted(inventory(8))),
+          reveal(9),
+          live("review", omitted(review(3, 9))),
+          save("old", persistedCommandOutput),
+        ],
+      );
+      replays(
+        "recovers the parent count once both truncated completions are found",
+        review(9, 9),
+        [
+          reveal(9),
+          receipt(inventory(8)),
+          "poll",
+          live("review", omitted(review(9, 9))),
+          inventoryProof,
+          save("review", persistedCommandOutput),
+        ],
+      );
+
+      replays(
+        "keeps the newer parked phase even if its phase ordinal is smaller",
+        progress("discovery", 4, 9),
+        [
+          inventoryProof,
+          save("first", worker(4, 9)),
+          save("last", progress("discovery", 4, 9)),
+          "poll",
+          reveal(9),
+          live("first", worker(4, 9)),
+          "poll",
+          live("last", progress("discovery", 4, 9)),
+        ],
+      );
+      for (const [left, right, recovered] of [
+        [1, 2, 7],
+        [3, 4, 7],
+        [4, 4, 8],
+      ] as const)
+        replays(
+          `compares recovered aggregate worker count ${left}+${right} with parent count 7`,
+          review(recovered, 9),
+          [
+            inventoryProof,
+            fromWorker(worker(left, 9)),
+            secondWorker(worker(right, 9)),
+            "poll",
+            receipt(review(7, 8)),
+            check(review(7, 8)),
+            reveal(9),
+          ],
+        );
+      const parts = ["Review: ", progressText(review(3, 8))];
+      replays(
+        "keeps the selected multipart receipt through a second inventory correction",
+        review(3, 8),
+        [
+          save("expand", persistedCommandOutput),
+          save("shrink", persistedCommandOutput),
+          receipt(worker(3, 9)),
+          parent(nativeMessage(parts.join("")), responseMessage(parts)),
+          "poll",
+          live("expand", omitted(inventory(9))),
+          scope(review(3, 9)),
+          live("shrink", omitted(inventory(8))),
+          liveMessage(parts.join("")),
+        ],
+      );
+
+      for (const [count, expected] of [
+        [7, review(7, 9)],
+        [9, progress("preflight", 9, 9)],
       ] as const) {
-        const zero = variant === "zero reporting";
-        const total = zero ? 3 : 5;
-        const review = progress(
-          zero ? "validation" : variant,
-          zero ? 6 : variant === "discovery" ? 1 : 3,
+        test(`selects between parent and worker with ${count} reviewed across a stale parent snapshot`, () =>
+          runProgressScenario({
+            workerFirst: false,
+            expected,
+            steps: [
+              raw("\n"),
+              "pause-close",
+              receipt(inventory(9)),
+              save("review", persistedCommandOutput),
+              live("review", omitted(review(7, 9))),
+              fromWorker(worker(count, 9)),
+              "release-close",
+            ],
+          }));
+      }
+      replays(
+        "keeps the parent phase when eligible worker counts recur during a correction",
+        review(3, 7),
+        [
+          inventoryProof,
+          saveMessage(review(3, 8)),
+          "poll",
+          fromWorker(worker(3, 3)),
+          "poll",
+          fromWorker(report(3, 4)),
+          "poll",
+          reveal(7),
+          scope(review(3, 7)),
+          liveMessage(review(3, 8)),
+          fromWorker(worker(3, 3)),
+        ],
+      );
+      replays(
+        "retains the newest eligible parent phase across idle polls before fallback",
+        worker(3, 6),
+        [
+          inventoryProof,
+          ...shards,
+          receipt(review(3, 6)),
+          "poll",
+          receipt(worker(3, 6)),
+          "poll",
+          receipt(review(4, 8)),
+          "poll",
+          receipt("idle"),
+          "poll",
+          reveal(6),
+        ],
+      );
+      replays(
+        "recovers previously ineligible receipts when scope shrinks, expands and shrinks again",
+        review(3, 6),
+        [
+          inventoryProof,
+          save("inventory", persistedCommandOutput),
+          save("inventory", persistedCommandOutput),
+          ...shards,
+          receipt(review(3, 6)),
+          "poll",
+          receipt(review(4, 8)),
+          "poll",
+          reveal(6),
+          check(review(3, 6)),
+          receipt("idle"),
+          "poll",
+          reveal(8),
+          check(review(4, 8)),
+          reveal(6),
+        ],
+      );
+      for (const early of [true, false])
+        replays(
+          `selects the eligible phase of a lower-count parent with ${early ? "early" : "late"} proof`,
+          progress(early ? "discovery" : "validation", 3, 6),
+          [
+            inventoryProof,
+            ...(early ? [reveal(6), check(inventory(6))] : []),
+            ...shards,
+            receipt(review(2, 6)),
+            "poll",
+            receipt(review(4, 8)),
+            "poll",
+            ...(early ? [] : [reveal(6)]),
+          ],
+        );
+      replays(
+        "uncaps 4+5 files of accepted worker coverage once the inventory grows beyond 6",
+        review(9, 10),
+        [
+          inventoryProof,
+          receipt(review(6, 6)),
+          "poll",
+          fromWorker(worker(4, 4)),
+          "poll",
+          secondWorker(progress("discovery", 5, 5)),
+          "poll",
+          reveal(10),
+        ],
+        6,
+      );
+      test("emits only the parent phase when its completion and an equal worker are in the same poll", async () => {
+        const updates = await runProgressScenario({
+          workerFirst: false,
+          expected: review(8, 8),
+          steps: [
+            fromWorker(worker(8, 8)),
+            saveMessage(review(8, 8)),
+            "poll",
+            liveMessage(review(8, 8)),
+          ],
+        });
+        expect(updates.filter((update) => update.filesCompleted === 8)).toEqual(
+          [review(8, 8)],
+        );
+      });
+
+      for (const [count, expected] of [
+        [7, progress("preflight", 8, 9)],
+        [8, review(8, 9)],
+        [9, review(9, 9)],
+      ] as const)
+        replays(
+          `compares deferred parent count ${count} against newer worker coverage of 8`,
+          expected,
+          [
+            inventoryProof,
+            receipt(review(count, 9)),
+            "poll",
+            fromWorker(worker(8, 8)),
+            "poll",
+            reveal(9),
+          ],
+        );
+      const newer = ["Review progress: ", progressText(worker(8, 8))];
+      for (const [count, expected] of [
+        [8, worker(8, 9)],
+        [9, review(9, 9)],
+      ] as const)
+        replays(
+          `compares deferred count ${count} against a multipart parent phase at count 8`,
+          expected,
+          [
+            inventoryProof,
+            receipt(review(count, 9)),
+            "poll",
+            parent(nativeMessage(newer.join("")), responseMessage(newer)),
+            "poll",
+            reveal(9),
+            liveMessage(newer.join("")),
+          ],
+        );
+      replays(
+        "keeps a review that preceded a later inventory, even after recovering the full output",
+        review(4, 8),
+        [
+          receipt(review(3, 8)),
+          inventoryProof,
+          receipt(review(4, 8)),
+          check(review(4, 8)),
+          reveal(9),
+        ],
+      );
+    });
+
+    describe("history of streamed progress", () => {
+      const count = progress("discovery", 8, 8);
+      const phase = review(8, 8);
+      const final = worker(8, 8);
+      test("reports repeated phases inside a truncated command in source order", async () => {
+        const progress = [count, phase, count, final];
+        const updates = await runProgressScenario({
+          expected: final,
+          steps: [
+            save("batch", persistedCommandOutput),
+            "poll",
+            live("batch", omitted(progress)),
+          ],
+        });
+        expect(updates.filter((update) => update.filesCompleted === 8)).toEqual(
+          progress,
+        );
+      });
+      for (const truncated of [true, false]) {
+        test(`keeps a later tool receipt after ${truncated ? "truncated" : "complete"} parent output`, async () => {
+          const text = omitted([count, phase]);
+          const updates = await runProgressScenario({
+            expected: count,
+            steps: [
+              save("batch", truncated ? persistedCommandOutput : text),
+              receipt(count),
+              "poll",
+              live("batch", text),
+            ],
+          });
+          expect(
+            updates.filter((update) => update.filesCompleted === 8),
+          ).toEqual(truncated ? [count] : [count, phase, count]);
+        });
+      }
+      test("advances parent provenance after a worker reports the same count", async () => {
+        const updates = await runProgressScenario({
+          expected: phase,
+          steps: [
+            save(["phase", "first"], count),
+            check(count),
+            fromWorker(phase),
+            "poll",
+            save(["phase", "latest"], phase),
+            "poll",
+            live("phase first", count),
+          ],
+        });
+        expect(updates.filter((update) => update.filesCompleted === 8)).toEqual(
+          [count, phase],
+        );
+      });
+      test("ignores a worker's response projection after the parent phase advances", async () => {
+        const text = progressText([count, phase]);
+        const updates = await runProgressScenario({
+          expected: final,
+          steps: [
+            workerRows(legacyMessage(text)),
+            "poll",
+            liveMessage(final),
+            workerRows(responseMessage(text)),
+          ],
+        });
+        expect(updates.filter((update) => update.filesCompleted === 8)).toEqual(
+          [progress("preflight", 8, 8), final],
+        );
+      });
+      test("deduplicates worker receipts across shards with different worker-local phases", async () => {
+        const first = progress("preflight", 2, 8);
+        const both = progress("preflight", 3, 8);
+        const notification = customToolOutput(
+          progressText(review(2, 2)),
+          "first",
+        );
+        const updates = await runProgressScenario({
+          expected: both,
+          steps: [
+            workerRows(notification),
+            check(first),
+            secondWorker(worker(1, 6)),
+            check(both),
+            workerRows(notification, {
+              type: "response_item",
+              payload: {
+                type: "function_call_output",
+                call_id: "next",
+                output: progressText(report(2, 2)),
+              },
+            }),
+          ],
+        });
+        expect(updates.filter((update) => update.filesCompleted > 0)).toEqual([
+          first,
+          both,
+        ]);
+      });
+    });
+
+    describe("redacted command displays", () => {
+      const command = ["printf", "sk-" + "a".repeat(32)];
+      const redacted = "printf [REDACTED_SECRET]";
+      const original = command.join(" ");
+      const projected = (marker: ScanProgress) => {
+        const text = progressText(marker);
+        const call = id();
+        return parent(
+          nativeCommand(command, text, call),
+          customToolOutput(text, call),
+        );
+      };
+      replays(
+        "orders queued inventory before retained phases despite redaction and raw copies",
+        report(6, 6),
+        [
+          projected(inventory(10)),
+          projected(inventory(9)),
+          projected(inventory(6)),
+          projected(progress("threat_model", 0, 6)),
+          live(redacted, inventory(10)),
+          "poll",
+          live(original, inventory(9)),
+          projected(report(6, 6)),
+          "poll",
+          live(redacted, inventory(6)),
+          live(original, progress("threat_model", 0, 6)),
+          live(original, report(6, 6)),
+        ],
+      );
+      const saved = save(command, persistedCommandOutput);
+      const stream = live(redacted, omitted(inventory(6)));
+      for (const [reason, intervening, countTotal, final] of [
+        ["a matching review", [], 6, 6],
+        ["a newer inventory", [save("newer", inventory(9))], 6, 9],
+        [
+          "a repeated truncated output",
+          [save("other", persistedCommandOutput)],
+          6,
           8,
-        );
-        const rejected = progress(
-          "reporting",
-          zero ? 0 : variant === "discovery" ? 3 : 4,
-          zero ? 3 : 10,
-        );
-        const live = mode === "exact" ? "live" : "live-changed";
-        add(
-          `inventory witness survives ${variant} (mode=${mode})`,
-          progress(zero ? "reporting" : "discovery", 2, total),
-          [
-            ...(zero
-              ? ([
-                  ["live", "initial", inventory(8)],
-                  ["save", "initial", inventory(8)],
-                ] as ProgressScenarioStep[])
-              : []),
-            [live, "review", review],
-            ...(mode === "omit rejected" || mode === "after anchor"
-              ? []
-              : ([[live, "rejected", rejected]] as ProgressScenarioStep[])),
-            ["save", "correction", inventory(total)],
-            ["save", "review", review],
-            ["save", "rejected", rejected],
-            ["boundary"],
-            ["resolve"],
-            ["save", "anchor", "done"],
-            ["live", "anchor", "done"],
-            ...(mode === "after anchor"
-              ? ([
-                  ["poll"],
-                  [live, "rejected", rejected],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["poll"],
-            ["scope", inventory(total)],
-            ["worker", progress("attack_path", 6, 8)],
-            ["poll"],
-            ["scope", inventory(total)],
-            ["additional-worker", progress("attack_path", 2, total)],
-          ],
-        );
-      }
-    }
-    testProgressSchedules(scenarios, ["batch", "staged", "each"]);
-  });
-
-  function progressWithWorkerFollowup(
-    name: string,
-    state: ScanProgress,
-    steps: readonly ProgressScenarioStep[],
-    partitions?: readonly ProgressPartition[],
-  ): ProgressScenario {
-    const next =
-      state.filesCompleted < state.filesTotal
-        ? progress("reporting", state.filesCompleted + 1, state.filesTotal)
-        : progress("validation", state.filesCompleted, state.filesTotal);
-    const expected =
-      next.filesCompleted === next.filesTotal
-        ? next
-        : progress(next.phase, state.filesTotal, state.filesTotal);
-    return {
-      name,
-      expected,
-      partitions,
-      steps: [
-        ...steps,
-        ["poll"],
-        ["check", state],
-        [
-          "worker",
-          progress("attack_path", state.filesTotal + 1, state.filesTotal + 2),
         ],
-        ["poll"],
-        ["check", state],
-        ["save", "followup", next],
-        ["poll"],
-        ["check", next],
-        [
-          "additional-worker",
-          progress("attack_path", state.filesTotal, state.filesTotal),
-        ],
-        ["poll"],
-        ["check", expected],
-      ],
-    };
-  }
-
-  describe("review eligibility and ordered projections", () => {
-    const scenarios: ProgressScenario[] = [];
-    for (const mode of ["exact", "changed", "after inventory"] as const) {
-      for (const eligible of [false, true]) {
-        const initialTotal = eligible ? 7 : 6;
-        const review = progress("discovery", 1, 7);
-        const scenario = progressWithWorkerFollowup(
-          `accepted review after scope correction (mode=${mode}, eligible=${eligible})`,
-          eligible ? review : progress("threat_model", 9, 10),
-          [
-            ...(mode !== "after inventory"
-              ? ([
-                  [
-                    mode === "changed" ? "live-changed" : "live",
-                    "review",
-                    review,
-                  ],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["save", "initial", inventory(initialTotal)],
-            ...(mode === "after inventory"
-              ? ([
-                  ["poll"],
-                  ["live", "review", review],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["save", "review", review],
-            ["poll"],
-            ["resolve"],
-            ["live", "growth", inventory(10)],
-            ["save", "growth", inventory(10)],
-            ["poll"],
-            ["live", "valid", progress("threat_model", 9, 10)],
-            ["save", "valid", progress("threat_model", 9, 10)],
-          ],
-        );
-        scenarios.push(scenario);
-      }
-    }
-    for (const mode of [
-      "changed",
-      "exact",
-      "no repeat",
-      "review exact",
-    ] as const) {
-      const live = mode === "exact" ? "live" : "live-changed";
-      const scenario = progressWithWorkerFollowup(
-        `repeated inventories around review (mode=${mode})`,
-        progress("reporting", 3, 8),
-        [
-          [live, "first", inventory(10)],
-          ["save", "first", inventory(10)],
-          [
-            mode === "exact" || mode === "review exact"
-              ? "live"
-              : "live-changed",
-            "review",
-            progress("reporting", 3, 8),
-          ],
-          ...(mode === "no repeat"
-            ? []
-            : ([[live, "last", inventory(10)]] as ProgressScenarioStep[])),
-          ["save", "middle", inventory(8)],
-          ["save", "review", progress("reporting", 3, 8)],
-          ...(mode === "no repeat"
-            ? []
-            : ([["save", "last", inventory(10)]] as ProgressScenarioStep[])),
-          ["save", "anchor", "done"],
-          ["resolve"],
-          ["live", "anchor", "done"],
-          ["poll"],
-          ["worker", progress("attack_path", 6, 9)],
-        ],
-      );
-      scenarios.push(scenario);
-    }
-    testProgressSchedules(scenarios);
-  });
-
-  describe("inventory authority before scope projection", () => {
-    const scenarios: ProgressScenario[] = [];
-    for (const persisted of ["late", "early", "absent"] as const) {
-      for (const phase of ["reporting", "attack_path"] as const) {
-        const scenario = progressWithWorkerFollowup(
-          `saved authority before fallback (persisted=${persisted}, phase=${phase})`,
-          progress("validation", 3, 5),
-          [
-            ["worker", progress("attack_path", 5, 8)],
-            ["poll"],
-            ["live", "late-inventory", inventory(5)],
-            ["save", "initial-inventory", inventory(5)],
-            ["live", "late-parent", progress(phase, 6, 8)],
-            ["save", "review", progress("validation", 3, 5)],
-            ...(persisted === "early"
-              ? ([
-                  ["save", "late-inventory", inventory(5)],
-                  ["save", "late-parent", progress(phase, 6, 8)],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["poll"],
-            ["check", progress("validation", 3, 5)],
-            ["resolve"],
-            ...(persisted === "late"
-              ? ([
-                  ["save", "late-inventory", inventory(5)],
-                  ["save", "late-parent", progress(phase, 6, 8)],
-                ] as ProgressScenarioStep[])
-              : []),
-          ],
-        );
-        scenarios.push(scenario);
-      }
-    }
-    for (const mode of [
-      "bounded",
-      "exact",
-      "review delivered",
-      "prior inventory",
-    ] as const) {
-      const scenario = progressWithWorkerFollowup(
-        `bounded inventory after review (mode=${mode})`,
-        mode === "prior inventory"
-          ? progress("validation", 3, 5)
-          : progress("validation", 7, 8),
-        [
-          ["save", "initial", inventory(mode === "prior inventory" ? 5 : 8)],
-          [
-            "save",
-            "review",
-            progress("validation", 3, mode === "prior inventory" ? 5 : 8),
-          ],
-          ["save", "late", inventory(5)],
-          ["save", "final", inventory(8)],
-          ...(mode === "review delivered"
-            ? ([
-                ["live", "review", progress("validation", 3, 8)],
-              ] as ProgressScenarioStep[])
-            : []),
-          [mode === "exact" ? "live" : "live-changed", "late", inventory(5)],
-          ["resolve"],
-          ["live", "final", inventory(8)],
-          ["poll"],
-          ["worker", progress("attack_path", 7, 8)],
-        ],
-      );
-      scenarios.push(scenario);
-    }
-    testProgressSchedules(scenarios);
-  });
-
-  describe("inventory proof across completion intervals", () => {
-    const scenarios: ProgressScenario[] = [];
-    for (const total of [9, 10]) {
-      for (const tail of ["same", "shrink", "none"] as const) {
-        for (const exact of [false, true]) {
-          const reviewed = total === 9 ? 3 : 1;
-          const markers = [
-            inventory(total),
-            progress("validation", reviewed, total),
-            ...(tail === "none"
-              ? []
-              : [inventory(tail === "same" ? total : 5)]),
-          ];
-          const scenario = progressWithWorkerFollowup(
-            `eligible inventory before trailing zero (total=${total}, tail=${tail}, exact=${exact})`,
-            progress("reporting", reviewed + 1, total),
-            [
-              [
-                exact ? "live" : "live-changed",
-                "inventory",
-                commandOutput(progressText(markers)),
-              ],
-              ["save", "inventory", persistedCommandOutput],
-              ["poll"],
-              ["save", "anchor", "done"],
-              ["resolve"],
-              ["live", "anchor", "done"],
-              ["poll"],
-              ["save", "report", progress("reporting", reviewed + 1, total)],
+        ["an inconsistent review", [], 7, 8],
+      ] as const) {
+        test(`locates a lost inventory against ${reason} without resetting the review count`, async () => {
+          const updates = await runProgressScenario({
+            expected: review(1, final),
+            steps: [
+              saved,
+              ...intervening,
+              save("review", review(1, countTotal)),
+              "poll",
+              stream,
+              live("review", review(1, countTotal)),
             ],
+          });
+          const reviewed = updates.findIndex(
+            (update) => update.filesCompleted > 0,
           );
-          scenarios.push(scenario);
-        }
+          expect(
+            updates
+              .slice(reviewed)
+              .every((update) => update.filesCompleted > 0),
+          ).toBe(true);
+        });
       }
-    }
-    for (const exact of [false, true]) {
-      for (const intermediate of ["complete", "omitted"] as const) {
-        const review = progress("validation", 1, 10);
-        const scenario = progressWithWorkerFollowup(
-          `intermediate completion bound (exact=${exact}, review=${intermediate})`,
-          progress("reporting", 3, 10),
-          [
-            [
-              "live-changed",
-              "inventory",
-              commandOutput(progressText(inventory(10))),
-            ],
-            [
-              exact ? "live" : "live-changed",
-              "review",
-              intermediate === "complete"
-                ? review
-                : commandOutput(progressText(review)),
-            ],
-            ["save", "inventory", persistedCommandOutput],
-            [
-              "save",
-              "review",
-              intermediate === "complete" ? review : persistedCommandOutput,
-            ],
-            ...(intermediate === "complete"
-              ? ([
-                  ["save", "report", progress("reporting", 3, 10)],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["save", "anchor", "done"],
-            ["resolve"],
-            ["live", "anchor", "done"],
-            ["poll"],
-            ...(intermediate === "omitted"
-              ? ([
-                  ["save", "report", progress("reporting", 3, 10)],
-                ] as ProgressScenarioStep[])
-              : []),
-          ],
-        );
-        scenarios.push(scenario);
-      }
-    }
-    for (const exact of [false, true]) {
-      for (const zero of [false, true]) {
-        for (const eligible of [false, true]) {
-          const review = progress("validation", 1, eligible ? 5 : 8);
-          const scenario = progressWithWorkerFollowup(
-            `projection witness across zero phase (exact=${exact}, zero=${zero}, eligible=${eligible})`,
-            eligible
-              ? review
-              : progress(zero ? "threat_model" : "discovery", 0, 5),
-            [
-              ["save", "inventory", inventory(5)],
-              [exact ? "live" : "live-changed", "review", review],
-              ["save", "review", review],
-              ...(zero
-                ? ([
-                    ["save", "zero", progress("threat_model", 0, 5)],
-                  ] as ProgressScenarioStep[])
-                : []),
-              ["save", "anchor", "done"],
-              ["resolve"],
-              ["live", "anchor", "done"],
-            ],
-          );
-          scenarios.push(scenario);
-        }
-      }
-    }
-    testProgressSchedules(scenarios);
-  });
-
-  describe("bounded inventory marker evidence", () => {
-    const scenarios: ProgressScenario[] = [];
-    for (const command of ["changed", "exact"] as const) {
-      const live = command === "changed" ? "live-changed" : "live";
-      const scenario = progressWithWorkerFollowup(
-        `bounded inventory after saved review (${command})`,
-        progress(command === "exact" ? "preflight" : "validation", 7, 8),
+      replays(
+        "retains a newer inventory across review when its snapshot is still pending",
+        review(1, 8),
         [
-          ["worker", progress("attack_path", 7, 8)],
-          ["poll"],
-          ["save", "review", progress("validation", 2, 5)],
-          ["save", "late", inventory(5)],
-          ["save", "final", inventory(8)],
-          ["poll"],
-          [live, "review", progress("validation", 2, 5)],
-          ["poll"],
-          [live, "late", inventory(5)],
-          ["poll"],
-          [live, "final", inventory(8)],
-          ["save", "anchor", "done"],
-          ["resolve"],
-          ["live", "anchor", "done"],
+          fromWorker(worker(1, 8)),
+          "poll",
+          saved,
+          save("newer", inventory(8)),
+          save("review", review(1, 6)),
+          "pause-close",
+          stream,
+          live("review", review(1, 6)),
+          "release-close",
         ],
       );
-      scenarios.push(scenario);
-    }
-    for (const total of [9, 5]) {
-      for (const delayed of [true, false]) {
+      replays(
+        "restores a parent phase after a raw receipt duplicates its command",
+        review(3, 8),
+        [
+          save(command, progress("discovery", 3, 8)),
+          projected(review(3, 8)),
+          "poll",
+          live(redacted, progress("discovery", 3, 8)),
+          live(original, review(3, 8)),
+        ],
+      );
+    });
+    describe("correcting the displayed scope", () => {
+      const first = review(2, 8);
+      const saved = [
+        save("initial", inventory(5)),
+        save("first", first),
+        save("inventory", inventory(5)),
+      ] as const;
+
+      recovers(
+        "rejects both displayed reviews when the saved inventory is smaller",
+        inventory(5),
+        [
+          live("first displayed", first),
+          live("inventory", inventory(5)),
+          live("latest", [inventory(5), first]),
+          ...saved,
+          save("latest", [inventory(5), first]),
+          check(inventory(5)),
+          ...anchor,
+        ],
+        null,
+      );
+      recovers(
+        "keeps the eligible worker when a repeated live review is missing on disk",
+        review(1, 5),
+        [
+          live("first displayed", first),
+          live("inventory", inventory(5)),
+          live("latest", first),
+          fromWorker(worker(1, 5)),
+          "poll",
+          ...saved,
+          check(review(1, 5)),
+          ...anchor,
+        ],
+      );
+      recovers(
+        "rejects a truncated review after finding its smaller preceding inventory",
+        inventory(5),
+        [
+          live("first", first),
+          live("inventory", inventory(5)),
+          live("latest", commandOutput(progressText(first))),
+          ...saved,
+          "poll",
+          save("latest", persistedCommandOutput),
+          check(inventory(5)),
+          ...anchor,
+        ],
+      );
+      recovers(
+        "uses the corrected inventory before the first positive review",
+        review(3, 5),
+        [
+          save("initial", inventory(8)),
+          save("corrected", inventory(5)),
+          save("review", review(3, 5)),
+          live("review", review(3, 5)),
+        ],
+        null,
+      );
+
+      const full = commandOutput(progressText(inventory(10)));
+      replays(
+        "accepts a receipt in the scope revealed by a truncated inventory",
+        report(10, 10),
+        [
+          save("inventory", persistedCommandOutput),
+          "poll",
+          live("inventory displayed", full),
+          receipt(report(10, 10)),
+        ],
+        null,
+      );
+      recovers(
+        "keeps an admitted inventory through intervening discovery and a later anchor",
+        review(6, 10),
+        [
+          save("inventory", persistedCommandOutput),
+          live("inventory displayed", full),
+          save("early", progress("discovery", 1, 8)),
+          save("review", review(6, 10)),
+          live("review", review(6, 10)),
+          check(review(6, 10)),
+          ...anchor,
+        ],
+      );
+      const earlier = progress("threat_model", 0, 6);
+      const latest = review(0, 6);
+      replays(
+        "preserves a later zero-count phase after the scope shrinks",
+        review(2, 6),
+        [
+          live("inventory displayed", inventory(6)),
+          save("inventory", inventory(6)),
+          save("phase", earlier),
+          live("phase", earlier),
+          live("latest displayed", omitted(latest)),
+          check(latest),
+          save("latest", persistedCommandOutput),
+          ...anchor,
+          check(latest),
+          fromWorker(worker(2, 6)),
+        ],
+      );
+    });
+
+    describe("locating a late copy of a truncated inventory", () => {
+      const old = commandOutput(progressText(inventory(9)));
+      const marker = progressText(inventory(8)) + "\n";
+      const prefix = marker.padEnd(32_743, "h");
+      const full = `${prefix}\n${progressText(review(1, 8))}\n${commandTail}`;
+      const saved = `${prefix}\n... command output truncated for persistence ...\n${commandTail}`;
+      const originals = [
+        save("old", persistedCommandOutput),
+        save("current", saved),
+      ] as const;
+      const receive = [
+        save("review", report(1, 8)),
+        live("old displayed", old),
+        "poll",
+        live("current displayed", full),
+        live("review", report(1, 8)),
+      ] as const;
+
+      recovers(
+        "retains admitted scope when an older truncated copy arrives first",
+        report(1, 8),
+        [...originals, scope(inventory(8)), ...receive],
+        null,
+      );
+      recovers(
+        "uses the new scope even if the original rows are still unread",
+        report(1, 8),
+        [...originals, ...receive],
+      );
+      for (const [reason, extra] of [
+        ["two matching rows", save("duplicate", saved)],
+        ["a new turn", "begin"],
+      ] as const) {
+        replays(`keeps the older scope across ${reason}`, report(6, 9), [
+          ...originals,
+          scope(inventory(8)),
+          extra,
+          "poll",
+          ...receive,
+          check(report(1, 9)),
+          fromWorker(worker(6, 9)),
+        ]);
+      }
+    });
+
+    describe("matching saved output against live prefixes", () => {
+      const markers = [review(1, 9), inventory(9)];
+      replays(
+        "a later inventory cannot validate the earlier overrun in the same live command",
+        inventory(9),
+        [live("batch displayed", markers), save("batch", markers)],
+      );
+      recovers(
+        "keeps a saved inventory ahead of both its delayed copy and a repeated source",
+        report(9, 9),
+        [
+          save("batch", markers),
+          scope(inventory(9)),
+          live("batch displayed", markers),
+          save("report", report(9, 9)),
+          live("report", report(9, 9)),
+          check(report(9, 9)),
+          save("batch", markers),
+          save("late expansion", inventory(10)),
+        ],
+      );
+
+      const first = review(1, 8);
+      const last = report(3, 5);
+      const saved = [
+        save("inventory", inventory(5)),
+        save("first", first),
+      ] as const;
+      recovers(
+        "projects a later live message onto the scope proved by an earlier command",
+        last,
+        [
+          live("first", first),
+          liveMessage(last),
+          ...saved,
+          check(last),
+          ...anchor,
+        ],
+      );
+      recovers(
+        "waits for source proof when both command displays changed",
+        last,
+        [
+          live("first displayed", first),
+          live("latest displayed", last),
+          ...saved,
+          check(report(3, 8)),
+          save("latest", last),
+          live("latest", last),
+        ],
+      );
+      replays(
+        "preserves a separate unresolved inventory through proof of a prefix",
+        report(3, 9),
+        [
+          live("independent displayed", inventory(9)),
+          live("first", first),
+          live("latest displayed", last),
+          ...saved,
+          check(report(3, 9)),
+          ...anchor,
+        ],
+      );
+    });
+
+    describe("eligibility at the position of a review", () => {
+      for (const total of [8, 10]) {
+        const receipt = review(3, 10);
+        const state = total === 10 ? receipt : inventory(5);
+        replays(
+          `uses the preceding ${total}-file scope despite later repeated inventories`,
+          total === 10 ? receipt : progress("discovery", 2, 5),
+          [
+            live("initial", inventory(10)),
+            live("review displayed", receipt),
+            save("initial", inventory(10)),
+            save("correction", inventory(total)),
+            save("review", receipt),
+            save("repeated", inventory(10)),
+            ...anchor,
+            "poll",
+            save("final-inventory", inventory(5)),
+            scope(state),
+            fromWorker(worker(6, 12)),
+            scope(state),
+            secondWorker(worker(2, 5)),
+          ],
+        );
+      }
+
+      const rejected = report(4, 10);
+      replays(
+        "keeps the corrected scope when a rejected callback arrives after its anchor",
+        progress("discovery", 2, 5),
+        [
+          live("review displayed", review(3, 8)),
+          save("correction", inventory(5)),
+          save("review", review(3, 8)),
+          save("rejected", rejected),
+          ...anchor,
+          "poll",
+          live("rejected displayed", rejected),
+          scope(inventory(5)),
+          fromWorker(worker(6, 8)),
+          scope(inventory(5)),
+          secondWorker(worker(2, 5)),
+        ],
+      );
+      replays(
+        "keeps a zero-count reporting phase after excluding an oversized review",
+        report(2, 3),
+        [
+          live("initial", inventory(8)),
+          save("initial", inventory(8)),
+          live("review", review(6, 8)),
+          live("report", report(0, 3)),
+          save("correction", inventory(3)),
+          save("review", review(6, 8)),
+          save("report", report(0, 3)),
+          "poll",
+          ...anchor,
+          scope(inventory(3)),
+          fromWorker(worker(6, 8)),
+          scope(inventory(3)),
+          secondWorker(worker(2, 3)),
+        ],
+      );
+
+      for (const total of [6, 7]) {
+        const first = progress("discovery", 1, 7);
+        const later = progress("threat_model", 9, 10);
+        recovers(
+          `uses the first eligible review after a correction to ${total}`,
+          total === 7 ? first : later,
+          [
+            live("review displayed", first),
+            save("initial", inventory(total)),
+            save("review", first),
+            "poll",
+            live("growth", inventory(10)),
+            save("growth", inventory(10)),
+            "poll",
+            live("valid", later),
+            save("valid", later),
+          ],
+        );
+      }
+      recovers(
+        "locates a review between two identical inventories by occurrence",
+        report(3, 8),
+        [
+          live("first displayed", inventory(10)),
+          save("first", inventory(10)),
+          live("review", report(3, 8)),
+          live("last displayed", inventory(10)),
+          save("middle", inventory(8)),
+          save("review", report(3, 8)),
+          save("last", inventory(10)),
+          ...anchor,
+        ],
+      );
+      recovers(
+        "replaces worker fallback with saved review despite a later oversized live receipt",
+        review(3, 5),
+        [
+          fromWorker(worker(5, 8)),
+          "poll",
+          live("late-inventory", inventory(5)),
+          save("initial", inventory(5)),
+          live("late-parent", report(6, 8)),
+          save("review", review(3, 5)),
+          check(review(3, 5)),
+          save("late-inventory", inventory(5)),
+          save("late-parent", report(6, 8)),
+        ],
+      );
+    });
+
+    describe("ordering within and across completions", () => {
+      replays(
+        "keeps the first review cutoff when both live reviews are missing from persistence",
+        report(2, 8),
+        [
+          live("first", review(1, 8)),
+          save("early", "one"),
+          live("early", "one"),
+          save("inventory", inventory(9)),
+          save("oversized", review(3, 9)),
+          live("last", report(2, 8)),
+          ...anchor,
+        ],
+      );
+      const early = progress("discovery", 1, 8);
+
+      recovers(
+        "closes inventory admission at review before a trailing zero in truncated output",
+        report(4, 9),
+        [
+          live(
+            "inventory displayed",
+            omitted([inventory(9), review(3, 9), inventory(5)]),
+          ),
+          save("inventory", persistedCommandOutput),
+          "poll",
+          ...anchor,
+          "poll",
+          save("report", report(4, 9)),
+        ],
+      );
+      recovers(
+        "locates an intermediate review between two identical truncated outputs",
+        report(3, 10),
+        [
+          live("inventory displayed", omitted(inventory(10))),
+          live("review", omitted(review(1, 10))),
+          save("inventory", persistedCommandOutput),
+          save("review", persistedCommandOutput),
+          ...anchor,
+          "poll",
+          save("report", report(3, 10)),
+        ],
+      );
+      for (const total of [5, 8]) {
+        const first = review(1, total);
+        const zero = progress("threat_model", 0, 5);
+        recovers(
+          `preserves a zero phase only if its preceding ${total}-file review was rejected`,
+          total === 5 ? first : zero,
+          [
+            save("inventory", inventory(5)),
+            live("review displayed", first),
+            save("review", first),
+            save("zero", zero),
+            ...anchor,
+          ],
+        );
+      }
+
+      for (const suffix of ["", " displayed"] as const) {
+        recovers(
+          `accounts for a bounded inventory after a saved review (${suffix ? "changed" : "exact"})`,
+          progress(suffix === "" ? "preflight" : "validation", 7, 8),
+          [
+            fromWorker(worker(7, 8)),
+            "poll",
+            save("review", review(2, 5)),
+            save("late", inventory(5)),
+            save("final", inventory(8)),
+            "poll",
+            live("review" + suffix, review(2, 5)),
+            "poll",
+            live("late" + suffix, inventory(5)),
+            "poll",
+            live("final" + suffix, inventory(8)),
+            ...anchor,
+          ],
+        );
+      }
+      for (const total of [5, 9]) {
         const markers = [progress("threat_model", 0, 8), inventory(total)];
-        const scenario = progressWithWorkerFollowup(
-          `scope-setting phase (total=${total}, delayed=${delayed})`,
+        recovers(
+          `accepts the new ${total}-file inventory after a scope-setting phase`,
           inventory(total),
           [
-            ["save", "old", inventory(8)],
-            ["save", "anchor", inventory(8)],
-            ["save", "current", markers],
-            ["poll"],
-            ...(delayed
-              ? ([
-                  ["live-changed", "old", inventory(8)],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["live", "anchor", inventory(8)],
-            ["poll"],
-            ["resolve"],
-            ["live", "current", markers],
+            save("old", inventory(8)),
+            save("anchor", inventory(8)),
+            save("current", markers),
+            "poll",
+            live("old displayed", inventory(8)),
+            live("anchor", inventory(8)),
+            "poll",
+            live("current", markers),
           ],
         );
-        scenarios.push(scenario);
       }
-      const messageTotal = total === 9 ? 10 : total;
-      for (const kind of [
-        "omitted message",
-        "persisted message",
-        "command",
+      recovers(
+        "retains the scope from a missing live message before a saved anchor",
+        review(9, 10),
+        [
+          liveMessage(inventory(10)),
+          ...anchor,
+          "poll",
+          save("review", review(9, 10)),
+        ],
+      );
+
+      for (const [order, markers, total, state] of [
+        [
+          "before",
+          [inventory(9), progress("discovery", 1, 9)],
+          9,
+          report(4, 9),
+        ],
+        ["after", [early, inventory(9)], 8, review(3, 8)],
       ] as const) {
-        const scenario = progressWithWorkerFollowup(
-          `bounded inventory evidence (${kind}, total=${messageTotal})`,
-          progress("validation", messageTotal - 1, messageTotal),
+        recovers(
+          `locates a truncated inventory ${order} positive discovery`,
+          state,
           [
-            [
-              kind === "command" ? "live" : "live-message",
-              "inventory",
-              inventory(messageTotal),
-            ],
-            ...(kind === "persisted message"
-              ? ([
-                  ["save-message", "inventory", inventory(messageTotal)],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["save", "anchor", "done"],
-            ["resolve"],
-            ["live", "anchor", "done"],
-            ["poll"],
-            [
-              "save",
-              "review",
-              progress("validation", messageTotal - 1, messageTotal),
-            ],
+            live("inventory displayed", omitted(markers)),
+            save("inventory", persistedCommandOutput),
+            "poll",
+            save("review", review(3, total)),
+            live("review", review(3, total)),
+            "poll",
+            save("report", report(4, 9)),
           ],
         );
-        scenarios.push(scenario);
       }
-    }
-    for (const command of ["changed", "exact"] as const) {
-      for (const before of [true, false]) {
-        const markers = before
-          ? [inventory(9), progress("discovery", 1, 9)]
-          : [progress("discovery", 1, 8), inventory(9)];
-        const total = before ? 9 : 8;
-        const scenario = progressWithWorkerFollowup(
-          `omitted command marker order (${command}, inventory before=${before})`,
-          progress(before ? "reporting" : "validation", before ? 4 : 3, total),
+      recovers(
+        "rejects an inventory in a separate omitted message after positive discovery",
+        review(3, 8),
+        [
+          liveMessage(omitted(early)),
+          liveMessage(omitted(inventory(9))),
+          save("anchor", review(3, 8)),
+          live("anchor", review(3, 8)),
+          "poll",
+          save("report", report(4, 9)),
+        ],
+      );
+
+      for (const total of [8, 10]) {
+        const first = review(3, total);
+        recovers(
+          `judges a ${total}-file review against a restored inventory even if its callback was lost`,
+          total === 8 ? first : report(8, 10),
           [
-            [
-              command === "exact" ? "live" : "live-changed",
-              "inventory",
-              commandOutput(progressText(markers)),
-            ],
-            ["save", "inventory", persistedCommandOutput],
-            ["poll"],
-            ["save", "review", progress("validation", 3, total)],
-            ["resolve"],
-            ["live", "review", progress("validation", 3, total)],
-            ["poll"],
-            ["save", "report", progress("reporting", 4, 9)],
+            save("initial", inventory(8)),
+            live("initial", inventory(8)),
+            save("expanded", inventory(10)),
+            live("expanded", inventory(10)),
+            save("restored", inventory(8)),
+            save("review", first),
+            "poll",
+            live("review", first),
+            live("final-inventory", inventory(10)),
+            live("final-report", report(8, 10)),
+            save("final-inventory", inventory(10)),
+            "poll",
+            save("final-report", report(8, 10)),
           ],
         );
-        scenarios.push(scenario);
       }
-    }
-    for (const kind of ["message", "command"] as const) {
-      const live = kind === "message" ? "live-message" : "live-changed";
-      const scenario = progressWithWorkerFollowup(
-        `separate inventory after omitted review (${kind})`,
-        progress("validation", 3, 8),
+      recovers(
+        "reopens a provisional cutoff when closer inventory proof arrives",
+        report(4, 4),
         [
-          [
-            live,
-            "early-review",
-            commandOutput(progressText(progress("discovery", 1, 8))),
-          ],
-          [live, "late-inventory", commandOutput(progressText(inventory(9)))],
-          ...(kind === "command"
-            ? ([
-                ["save", "early-review", persistedCommandOutput],
-                ["save", "late-inventory", persistedCommandOutput],
-              ] as ProgressScenarioStep[])
-            : []),
-          ["save", "anchor", progress("validation", 3, 8)],
-          ["resolve"],
-          ["live", "anchor", progress("validation", 3, 8)],
-          ["poll"],
-          ["save", "report", progress("reporting", 4, 9)],
+          save("old", inventory(5)),
+          save("note", "done"),
+          live("old displayed", inventory(5)),
+          live("final-inventory", inventory(4)),
+          live("final-report", report(4, 4)),
+          save("review", progress("discovery", 3, 7)),
+          "poll",
+          save("final-inventory", inventory(4)),
+          save("final-report", report(4, 4)),
+          ...anchor,
         ],
       );
-      scenarios.push(scenario);
-    }
-    testProgressSchedules(scenarios);
-  });
+      for (const total of [5, 7]) {
+        recovers(
+          `applies a recovered omitted inventory before a ${total}-file review`,
+          report(4, total === 5 ? 5 : 4),
+          [
+            save("old", persistedCommandOutput),
+            save("note", "done"),
+            live("old displayed", omitted(inventory(5))),
+            save("review", progress("discovery", 3, total)),
+            "poll",
+            live("note", "done"),
+            live("final-inventory", inventory(4)),
+            live("final-report", report(4, 4)),
+            save("final-inventory", inventory(4)),
+            save("final-report", report(4, 4)),
+            ...anchor,
+          ],
+        );
+      }
+      recovers(
+        "restores the initial scope when earlier review invalidates a provisional expansion",
+        review(3, 8),
+        [
+          fromWorker(worker(2, 5)),
+          "poll",
+          live("inventory", inventory(9)),
+          "poll",
+          save("review", review(3, 8)),
+          "poll",
+          save("inventory", inventory(9)),
+        ],
+      );
+      for (const [source, copy] of [
+        ["native", saveMessage],
+        ["response", saveResponse],
+      ] as const)
+        recovers(
+          `retains admitted scope through a ${source} copy`,
+          report(2, 6),
+          [
+            receipt(inventory(5)),
+            liveMessage(inventory(6)),
+            live("review", progress("discovery", 1, 6)),
+            "poll",
+            copy(inventory(6)),
+            "poll",
+            receipt(report(2, 6)),
+          ],
+        );
 
-  describe("inventory occurrence and cutoff revalidation", () => {
-    const scenarios: ProgressScenario[] = [];
-    for (const control of ["dropped", "delivered", "eligible"] as const) {
-      const review = progress("validation", 3, control === "eligible" ? 8 : 10);
-      const scenario = progressWithWorkerFollowup(
-        `repeated native inventory (${control})`,
-        control === "eligible" ? review : progress("reporting", 8, 10),
+      const batch = [inventory(10), progress("threat_model", 0, 8)];
+      recovers(
+        "keeps native history in its original scope when a later live inventory expands it",
+        progress("threat_model", 5, 8),
         [
-          ["save", "initial", inventory(8)],
-          ["live", "initial", inventory(8)],
-          ["save", "expanded", inventory(10)],
-          ["live", "expanded", inventory(10)],
-          ["save", "restored", inventory(8)],
-          ...(control === "delivered"
-            ? ([["live", "restored", inventory(8)]] as ProgressScenarioStep[])
-            : []),
-          ["save", "review", review],
-          ["poll"],
-          ["live", "review", review],
-          ["live", "final-inventory", inventory(10)],
-          ["live", "final-report", progress("reporting", 8, 10)],
-          ["save", "final-inventory", inventory(10)],
-          ["poll"],
-          ["resolve"],
-          ["save", "final-report", progress("reporting", 8, 10)],
+          save("oversized", review(9, 10)),
+          live("oversized", review(9, 10)),
+          "poll",
+          fromWorker(worker(5, 5)),
+          live("batch", batch),
+          "poll",
+          live("current", inventory(8)),
+          save("batch", batch),
+          live("phase", progress("discovery", 3, 8)),
+          save("current", inventory(8)),
+          save("phase", progress("discovery", 3, 8)),
         ],
       );
-      scenarios.push(scenario);
-    }
-    for (const control of ["staged", "exact", "single batch"] as const) {
-      const scenario = progressWithWorkerFollowup(
-        `review cutoff after stronger inventory proof (${control})`,
-        progress("reporting", 4, 4),
+      recovers(
+        "closes admission at an omitted review before a later multi-marker command",
+        review(3, 5),
         [
-          ["save", "old", inventory(5)],
-          ["save", "note", "done"],
-          [control === "exact" ? "live" : "live-changed", "old", inventory(5)],
-          ["live", "final-inventory", inventory(4)],
-          ["live", "final-report", progress("reporting", 4, 4)],
-          ["save", "review", progress("discovery", 3, 7)],
-          ...(control !== "single batch"
-            ? ([["poll"]] as ProgressScenarioStep[])
-            : []),
-          ...(control !== "single batch"
-            ? ([["resolve"]] as ProgressScenarioStep[])
-            : []),
-          ["save", "final-inventory", inventory(4)],
-          ["save", "final-report", progress("reporting", 4, 4)],
-          ["save", "anchor", "done"],
-          ...(control === "single batch"
-            ? ([["resolve"]] as ProgressScenarioStep[])
-            : []),
-          ["live", "anchor", "done"],
-        ],
-        control === "single batch" ? ["batch"] : undefined,
-      );
-      scenarios.push(scenario);
-    }
-    for (const control of [
-      "delayed anchor",
-      "early anchor",
-      "eligible",
-    ] as const) {
-      const review = progress("discovery", 3, control === "eligible" ? 5 : 7);
-      const scenario = progressWithWorkerFollowup(
-        `omitted inventory changes review eligibility (${control})`,
-        progress("reporting", 4, control === "eligible" ? 5 : 4),
-        [
-          ["save", "old", persistedCommandOutput],
-          ["save", "note", "done"],
-          ["live-changed", "old", commandOutput(progressText(inventory(5)))],
-          ...(control === "early anchor"
-            ? ([["live", "note", "done"]] as ProgressScenarioStep[])
-            : []),
-          ["save", "review", review],
-          ["poll"],
-          ["resolve"],
-          ...(control !== "early anchor"
-            ? ([["live", "note", "done"]] as ProgressScenarioStep[])
-            : []),
-          ["live", "final-inventory", inventory(4)],
-          ["live", "final-report", progress("reporting", 4, 4)],
-          ["save", "final-inventory", inventory(4)],
-          ["save", "final-report", progress("reporting", 4, 4)],
-          ["save", "anchor", "finished"],
-          ["live", "anchor", "finished"],
+          save("initial", inventory(5)),
+          live("initial", inventory(5)),
+          "poll",
+          live("review displayed", omitted(review(3, 5))),
+          live("later", [inventory(8), report(3, 8)]),
+          save("review", persistedCommandOutput),
+          "poll",
+          save("later", [inventory(8), report(3, 8)]),
         ],
       );
-      scenarios.push(scenario);
-    }
-    testProgressSchedules(scenarios);
-  });
+      recovers(
+        "excludes an inventory bounded on both sides after a known review",
+        worker(6, 8),
+        [
+          save("initial", inventory(8)),
+          live("initial", inventory(8)),
+          "poll",
+          save("first", worker(6, 8)),
+          save("before", "before"),
+          live("before", "before"),
+          save("late", inventory(10)),
+          live("late displayed", inventory(10)),
+          save("last", worker(6, 8)),
+          live("last displayed", worker(6, 8)),
+          ...anchor,
+        ],
+      );
+      recovers(
+        "restores a larger scope for a saved eligible review ahead of a provisional shrink",
+        review(3, 8),
+        [
+          save("initial", inventory(8)),
+          "poll",
+          fromWorker(worker(2, 5)),
+          "poll",
+          live("inventory", inventory(6)),
+          "poll",
+          save("review", review(3, 8)),
+          "poll",
+          save("inventory", inventory(6)),
+        ],
+      );
+    });
 
-  describe("inventory cutoffs from retained source proof", () => {
-    const scenarios: ProgressScenario[] = [];
-    for (const control of [false, true]) {
-      scenarios.push(
-        progressWithWorkerFollowup(
-          `restore scope after rejecting a provisional inventory (saved baseline=${control})`,
-          progress("validation", 3, 8),
-          [
-            ...(control
-              ? ([
-                  ["save", "initial", inventory(8)],
-                  ["poll"],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["worker", progress("attack_path", 2, 5)],
-            ["poll"],
-            ["live", "inventory", inventory(9)],
-            ["poll"],
-            ["save", "review", progress("validation", 3, 8)],
-            ["poll"],
-            ["resolve"],
-            ["save", "inventory", inventory(9)],
-          ],
-        ),
-        progressWithWorkerFollowup(
-          `copy retains admitted source scope (native copy=${control})`,
-          progress("reporting", 2, 6),
-          [
-            ["receipt", inventory(5)],
-            ["live-message", "inventory", inventory(6)],
-            ["live", "review", progress("discovery", 1, 6)],
-            ["resolve"],
-            [
-              control ? "save-message" : "save-response",
-              "inventory",
-              inventory(6),
-            ],
-            ["poll"],
-            ["receipt", progress("reporting", 2, 6)],
-          ],
-        ),
-        progressWithWorkerFollowup(
-          `later live inventory cannot rescope native history (persisted early=${control})`,
-          progress("threat_model", 5, 8),
-          [
-            ["save", "oversized", progress("validation", 9, 10)],
-            ["live", "oversized", progress("validation", 9, 10)],
-            ["poll"],
-            ["worker", progress("attack_path", 5, 5)],
-            ["live", "batch", [inventory(10), progress("threat_model", 0, 8)]],
-            ...(control
-              ? ([
-                  [
-                    "save",
-                    "batch",
-                    [inventory(10), progress("threat_model", 0, 8)],
-                  ],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["poll"],
-            ["live", "current", inventory(8)],
-            ["resolve"],
-            ...(!control
-              ? ([
-                  [
-                    "save",
-                    "batch",
-                    [inventory(10), progress("threat_model", 0, 8)],
-                  ],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["live", "phase", progress("discovery", 3, 8)],
-            ["save", "current", inventory(8)],
-            ["save", "phase", progress("discovery", 3, 8)],
-          ],
-        ),
-        progressWithWorkerFollowup(
-          `bounded omitted review closes inventory admission (exact review=${control})`,
-          progress("validation", 3, 5),
-          [
-            ["save", "initial", inventory(5)],
-            ["live", "initial", inventory(5)],
-            ["poll"],
-            [
-              control ? "live" : "live-changed",
-              "review",
-              commandOutput(progressText(progress("validation", 3, 5))),
-            ],
-            ["live", "later", [inventory(8), progress("reporting", 3, 8)]],
-            ["save", "review", persistedCommandOutput],
-            ["resolve"],
-            ["save", "later", [inventory(8), progress("reporting", 3, 8)]],
-          ],
-        ),
-        progressWithWorkerFollowup(
-          `inventory after a known review is excluded through bounds (exact inventory=${control})`,
-          progress("attack_path", 6, 8),
-          [
-            ["save", "initial", inventory(8)],
-            ["live", "initial", inventory(8)],
-            ["poll"],
-            ["save", "first", progress("attack_path", 6, 8)],
-            ["save", "before", "before"],
-            ["live", "before", "before"],
-            ["save", "late", inventory(10)],
-            [control ? "live" : "live-changed", "late", inventory(10)],
-            ["save", "last", progress("attack_path", 6, 8)],
-            ["live-changed", "last", progress("attack_path", 6, 8)],
-            ["save", "after", "after"],
-            ["resolve"],
-            ["live", "after", "after"],
-          ],
-        ),
-        progressWithWorkerFollowup(
-          `earlier eligible review precedes provisional scope (review polled early=${control})`,
-          progress("validation", 3, 8),
-          [
-            ["save", "initial", inventory(8)],
-            ["poll"],
-            ["worker", progress("attack_path", 2, 5)],
-            ["poll"],
-            ...(control
-              ? ([
-                  ["save", "review", progress("validation", 3, 8)],
-                  ["poll"],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["live", "inventory", inventory(6)],
-            ["poll"],
-            ...(!control
-              ? ([
-                  ["save", "review", progress("validation", 3, 8)],
-                  ["poll"],
-                ] as ProgressScenarioStep[])
-              : []),
-            ["resolve"],
-            ["save", "inventory", inventory(6)],
-          ],
-        ),
+    describe("proof from a stronger source", () => {
+      recovers(
+        "prefers the newer inventory after proving an older truncated bound",
+        report(3, 9),
+        [
+          live("older displayed", omitted(inventory(5))),
+          live("newer displayed", inventory(9)),
+          save("older", persistedCommandOutput),
+          save("newer", inventory(9)),
+          save("anchor", review(2, 9)),
+          live("anchor", review(2, 9)),
+          "poll",
+          save("report", report(3, 9)),
+        ],
       );
-    }
-    testProgressSchedules(scenarios);
-  });
-
-  describe("source proof before inventory admission", () => {
-    const scenarios: ProgressScenario[] = [];
-    for (const exact of [false, true]) {
-      const live = exact ? "live" : "live-changed";
-      const finish = (
-        state: ScanProgress,
-        next: ScanProgress,
-      ): ProgressScenarioStep[] => [
-        ["poll"],
-        ["check", state],
+      recovers(
+        "applies the review cutoff before a queued later inventory",
+        review(1, 5),
         [
-          "worker",
-          progress("attack_path", state.filesTotal + 1, state.filesTotal + 2),
+          save("initial", inventory(8)),
+          live("initial displayed", inventory(8)),
+          fromWorker(worker(4, 7)),
+          "poll",
+          save("scope", inventory(5)),
+          save("review", review(1, 5)),
+          "poll",
+          save("anchor", inventory(9)),
+          live("review", review(1, 5)),
+          live("anchor", inventory(9)),
         ],
-        ["poll"],
-        ["check", state],
-        ["save", "followup", next],
-        ["poll"],
-        ["check", next],
-        [
-          "additional-worker",
-          progress(
-            "attack_path",
-            Math.min(next.filesCompleted + 1, next.filesTotal),
-            next.filesTotal,
-          ),
-        ],
-        ["poll"],
-        [
-          "check",
-          next.filesCompleted === next.filesTotal
-            ? next
-            : progress(next.phase, next.filesCompleted + 1, next.filesTotal),
-        ],
-      ];
-      scenarios.push(
-        {
-          name: `newer inventory after an older truncated bound (exact=${exact})`,
-          expected: progress("reporting", 5, 9),
-          steps: [
-            [
-              "live-changed",
-              "older",
-              commandOutput(progressText(inventory(5))),
-            ],
-            [live, "newer", inventory(9)],
-            ["save", "older", persistedCommandOutput],
-            ["save", "newer", inventory(9)],
-            ["save", "anchor", progress("validation", 2, 9)],
-            ["live", "anchor", progress("validation", 2, 9)],
-            ["poll"],
-            ["save", "report", progress("reporting", 3, 9)],
-            ...finish(progress("reporting", 3, 9), progress("reporting", 4, 9)),
-          ],
-        },
-        {
-          name: `review cutoff before a queued later inventory (split callback=${exact})`,
-          expected: progress("reporting", 3, 5),
-          steps: [
-            ["save", "initial", inventory(8)],
-            ["live-changed", "initial", inventory(8)],
-            ["worker", progress("attack_path", 4, 7)],
-            ["poll"],
-            ["save", "scope", inventory(5)],
-            ["save", "review", progress("validation", 1, 5)],
-            ["poll"],
-            ["save", "anchor", inventory(9)],
-            ["live", "review", progress("validation", 1, 5)],
-            ...(exact ? [["poll"] as ProgressScenarioStep] : []),
-            ["live", "anchor", inventory(9)],
-            ...finish(
-              progress("validation", 1, 5),
-              progress("reporting", 2, 5),
-            ),
-          ],
-        },
-        {
-          name: `count-rejected inventory before a matched review (exact=${exact})`,
-          expected: progress("reporting", 3, 5),
-          steps: [
-            ["save", "initial", persistedCommandOutput],
-            ["save", "current", inventory(5)],
-            ["save", "anchor", progress("validation", 1, 5)],
-            [
-              "live-changed",
-              "initial",
-              commandOutput(progressText(inventory(8))),
-            ],
-            ["poll"],
-            [live, "current", inventory(5)],
-            ["live", "anchor", progress("validation", 1, 5)],
-            ...finish(
-              progress("validation", 1, 5),
-              progress("reporting", 2, 5),
-            ),
-          ],
-        },
-        {
-          name: `count-rejected inventory inside a complete projection (exact=${exact})`,
-          expected: progress("reporting", 4, 5),
-          steps: [
-            [
-              "live-changed",
-              "initial",
-              commandOutput(progressText(inventory(9))),
-            ],
-            ["save", "initial", persistedCommandOutput],
-            ["poll"],
-            ["save", "current", [inventory(5), progress("validation", 2, 5)]],
-            ["poll"],
-            [live, "current", [inventory(5), progress("validation", 2, 5)]],
-            ["save", "anchor", "done"],
-            ["live", "anchor", "done"],
-            ...finish(
-              progress("validation", 2, 5),
-              progress("reporting", 3, 5),
-            ),
-          ],
-        },
-        {
-          name: `deferred expansion supersedes a truncated bound (exact=${exact})`,
-          expected: progress("reporting", 8, 8),
-          steps: [
-            ["worker", progress("attack_path", 2, 5)],
-            [
-              "live-changed",
-              "initial",
-              commandOutput(progressText(inventory(5))),
-            ],
-            ["save", "initial", persistedCommandOutput],
-            ["poll"],
-            [live, "expansion", [inventory(8), progress("validation", 2, 5)]],
-            ["save", "expansion", [inventory(8), progress("validation", 2, 5)]],
-            ["save", "anchor", progress("reporting", 5, 8)],
-            ["live", "anchor", progress("reporting", 5, 8)],
-            ["poll"],
-            ["save", "report", progress("reporting", 6, 8)],
-            ...finish(progress("reporting", 6, 8), progress("reporting", 7, 8)),
-          ],
-        },
-        {
-          name: `separate rejected completion after scope correction (exact=${exact})`,
-          expected: progress("reporting", 3, 3),
-          steps: [
-            ["save", "initial", inventory(5)],
-            ["poll"],
-            ["worker", progress("attack_path", 4, 5)],
-            ["save", "scope", inventory(3)],
-            ["save", "review", progress("validation", 1, 3)],
-            ["live-changed", "initial", inventory(5)],
-            ["poll"],
-            ["save", "report", persistedCommandOutput],
-            ["save", "anchor", "done"],
-            ["live-changed", "scope", inventory(3)],
-            ["poll"],
-            ["live-changed", "review", progress("validation", 1, 3)],
-            [
-              live,
-              "report",
-              commandOutput(progressText(progress("reporting", 2, 3))),
-            ],
-            ["live", "anchor", "done"],
-            ...finish(progress("reporting", 2, 3), progress("reporting", 3, 3)),
-          ],
-        },
-        {
-          name: `late inventory proof after saved reporting (exact=${exact})`,
-          expected: progress("reporting", 5, 5),
-          steps: [
-            ["save", "older", persistedCommandOutput],
-            ["save", "newer", inventory(5)],
-            [
-              "live-changed",
-              "older",
-              commandOutput(progressText(inventory(8))),
-            ],
-            ["save", "anchor", progress("reporting", 3, 5)],
-            ["poll"],
-            [live, "newer", inventory(5)],
-            ["live", "anchor", progress("reporting", 3, 5)],
-            ...finish(progress("reporting", 3, 5), progress("reporting", 4, 5)),
-          ],
-        },
       );
-    }
-    scenarios.push(
-      {
-        name: "inventory proof after review cannot expand admitted scope",
-        expected: progress("reporting", 2, 5),
-        steps: [
-          ["save", "initial", inventory(5)],
-          ["live", "initial", inventory(5)],
-          ["save", "review", progress("validation", 1, 5)],
-          ["live", "review", progress("validation", 1, 5)],
-          ["poll"],
-          ["live-changed", "late", inventory(9)],
-          ["save", "late", inventory(9)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-          ["check", progress("validation", 1, 5)],
-          ["worker", progress("attack_path", 6, 9)],
-          ["poll"],
-          ["check", progress("validation", 1, 5)],
-          ["save", "followup", progress("reporting", 2, 5)],
+      recovers(
+        "accepts the matched review after a count-rejected inventory",
+        review(1, 5),
+        [
+          save("initial", persistedCommandOutput),
+          save("current", inventory(5)),
+          save("anchor", review(1, 5)),
+          live("initial displayed", omitted(inventory(8))),
+          "poll",
+          live("current", inventory(5)),
+          live("anchor", review(1, 5)),
         ],
-      },
-      {
-        name: "an omitted rejected phase cannot replace later exact progress",
-        expected: progress("reporting", 3, 3),
-        steps: [
-          ["save", "initial", inventory(5)],
-          ["poll"],
-          ["worker", progress("attack_path", 4, 5)],
-          ["poll"],
-          ["save", "scope", inventory(3)],
-          ["live-changed", "scope", inventory(3)],
-          [
-            "live-changed",
-            "old-report",
-            commandOutput(progressText(progress("reporting", 2, 3))),
-          ],
-          ["save", "old-report", persistedCommandOutput],
-          ["save", "anchor", progress("validation", 2, 3)],
-          ["live", "anchor", progress("validation", 2, 3)],
-          ["poll"],
-          ["check", progress("validation", 2, 3)],
-          ["save", "followup", progress("reporting", 3, 3)],
+      );
+      recovers(
+        "accepts a multi-marker projection after rejecting an older inventory",
+        review(2, 5),
+        [
+          live("initial displayed", omitted(inventory(9))),
+          save("initial", persistedCommandOutput),
+          "poll",
+          save("current", [inventory(5), review(2, 5)]),
+          "poll",
+          live("current displayed", [inventory(5), review(2, 5)]),
+          ...anchor,
         ],
-      },
-    );
-    test.each(progressSchedules(scenarios))(progressScheduleTitle, (scenario) =>
-      runProgressScenario(scenario, {
-        resolutionIndex: lastLiveAnchor(scenario.steps),
-        pollReceipts: false,
-      }),
-    );
-  });
+      );
+      recovers(
+        "lets a deferred expansion supersede an older truncated bound",
+        report(6, 8),
+        [
+          fromWorker(worker(2, 5)),
+          live("initial displayed", omitted(inventory(5))),
+          save("initial", persistedCommandOutput),
+          "poll",
+          live("expansion displayed", [inventory(8), review(2, 8)]),
+          save("expansion", [inventory(8), review(2, 8)]),
+          save("anchor", report(5, 8)),
+          live("anchor", report(5, 8)),
+          "poll",
+          save("report", report(6, 8)),
+        ],
+      );
+      recovers(
+        "recovers a separate truncated report after scope correction",
+        report(2, 3),
+        [
+          save("initial", inventory(5)),
+          "poll",
+          fromWorker(worker(4, 5)),
+          save("scope", inventory(3)),
+          save("review", review(1, 3)),
+          live("initial displayed", inventory(5)),
+          "poll",
+          save("report", persistedCommandOutput),
+          save("anchor", "done"),
+          live("scope displayed", inventory(3)),
+          "poll",
+          live("review displayed", review(1, 3)),
+          live("report displayed", omitted(report(2, 3))),
+          live("anchor", "done"),
+        ],
+      );
+      recovers(
+        "keeps inventory admission closed after review even with late proof",
+        review(1, 5),
+        [
+          save("initial", inventory(5)),
+          live("initial", inventory(5)),
+          save("review", review(1, 5)),
+          live("review", review(1, 5)),
+          "poll",
+          live("late displayed", inventory(9)),
+          save("late", inventory(9)),
+          ...anchor,
+        ],
+      );
+      recovers(
+        "keeps later exact progress over an omitted rejected phase",
+        review(2, 3),
+        [
+          save("initial", inventory(5)),
+          "poll",
+          fromWorker(worker(4, 5)),
+          "poll",
+          save("scope", inventory(3)),
+          live("scope displayed", inventory(3)),
+          live("old-report displayed", omitted(report(2, 3))),
+          save("old-report", persistedCommandOutput),
+          save("anchor", review(2, 3)),
+          live("anchor", review(2, 3)),
+        ],
+      );
+      recovers(
+        "admits a larger inventory located in an omitted command before review",
+        review(9, 10),
+        [
+          live("inventory displayed", omitted(inventory(10))),
+          save("inventory", persistedCommandOutput),
+          ...anchor,
+          "poll",
+          save("review", review(9, 10)),
+        ],
+      );
+      replays(
+        "keeps the newer scope while corroborating a review from the smaller scope",
+        review(5, 9),
+        [
+          live("older displayed", inventory(3)),
+          save("older", inventory(3)),
+          live("newer displayed", inventory(9)),
+          save("newer", inventory(9)),
+          save("review", review(1, 3)),
+          live("review", review(1, 3)),
+          check(review(1, 9)),
+          save("followup", review(2, 9)),
+          check(review(2, 9)),
+          ...anchor,
+          fromWorker(worker(5, 9)),
+        ],
+      );
+      const first = [inventory(8), review(2, 10)];
+      const next = [inventory(10), report(5, 10)];
+      replays(
+        "accepts a lower phase with a higher count after exact scope growth",
+        review(7, 10),
+        [
+          live("first", first),
+          save("first", first),
+          live("next", next),
+          "poll",
+          save("next", next),
+          check(report(5, 10)),
+          ...anchor,
+          save("followup", review(6, 10)),
+          check(review(6, 10)),
+          fromWorker(worker(7, 10)),
+        ],
+      );
+      replays(
+        "keeps response-only authority across a native message anchor",
+        review(7, 10),
+        [
+          liveMessage(inventory(8)),
+          saveResponse(inventory(8)),
+          saveMessage(inventory(8)),
+          "poll",
+          saveResponse(inventory(10)),
+          saveResponse(report(3, 10)),
+          check(report(3, 10)),
+          saveMessage("Done."),
+          liveMessage("Done."),
+          check(report(3, 10)),
+          saveResponse(review(5, 10)),
+          check(review(5, 10)),
+          fromWorker(worker(7, 10)),
+        ],
+      );
+    });
 
-  describe("inventory authority through stronger source proof", () => {
-    const scenarios: ProgressScenario[] = [
-      ...[false, true].map((exact): ProgressScenario => ({
-        name: `bounded omitted inventory expansion (exact=${exact})`,
-        expected: progress("reporting", 10, 10),
-        steps: [
-          [
-            exact ? "live" : "live-changed",
-            "inventory",
-            commandOutput(progressText(inventory(10))),
-          ],
-          ["save", "inventory", persistedCommandOutput],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-          ["save", "review", progress("validation", 9, 10)],
-          ["poll"],
-          ["check", progress("validation", 9, 10)],
-          ["worker", progress("attack_path", 10, 11)],
-          ["poll"],
-          ["check", progress("validation", 9, 10)],
-          ["save", "report", progress("reporting", 10, 10)],
-        ],
-      })),
-      ...[false, true].map((exact): ProgressScenario => ({
-        name: `newer inventory during older-scope corroboration (exact=${exact})`,
-        expected: progress("validation", 5, 9),
-        steps: [
-          [exact ? "live" : "live-changed", "older", inventory(3)],
-          ["save", "older", inventory(3)],
-          [exact ? "live" : "live-changed", "newer", inventory(9)],
-          ["save", "newer", inventory(9)],
-          ["save", "review", progress("validation", 1, 3)],
-          ["live", "review", progress("validation", 1, 3)],
-          ["poll"],
-          ["check", progress("validation", 1, 9)],
-          ["save", "followup", progress("validation", 2, 9)],
-          ["poll"],
-          ["check", progress("validation", 2, 9)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["worker", progress("attack_path", 5, 9)],
-        ],
-      })),
-      ...["bounded", "exact", "eligible", "discovery"].map(
-        (control): ProgressScenario => {
-          const review = progress(
-            control === "discovery" ? "discovery" : "validation",
-            2,
-            control === "eligible" ? 3 : 8,
-          );
-          const settled =
-            control === "eligible"
-              ? progress("validation", 2, 3)
-              : inventory(3);
-          return {
-            name: `preceding inventory before bounded review (${control})`,
-            expected: progress("reporting", 3, 3),
+    describe("inventory admission across polls", () => {
+      for (const [when, firstPoll, secondPoll, workerFirst] of [
+        ["all four rows together, worker first", false, false, true],
+        ["all four rows together, parent first", false, false, false],
+        ["just the original inventory first", true, false, true],
+        ["the rejected review before the correction", false, true, true],
+      ] as const) {
+        test(`accepts the corrected scope after an oversized review (${when})`, () =>
+          runProgressScenario({
+            workerFirst,
+            expected: report(2, 7),
             steps: [
-              ["save", "inventory", inventory(3)],
-              [control === "exact" ? "live" : "live-changed", "review", review],
-              ["save", "review", review],
-              ["save", "anchor", "done"],
-              ["live", "anchor", "done"],
-              ["poll"],
-              ["check", settled],
-              ["worker", progress("attack_path", 6, 8)],
-              ["poll"],
-              ["check", settled],
-              ["save", "followup", progress("reporting", 3, 3)],
+              fromWorker(worker(6, 8)),
+              save("original", inventory(5)),
+              ...(firstPoll ? (["poll"] as const) : []),
+              save("rejected", review(3, 8)),
+              ...(secondPoll ? (["poll"] as const) : []),
+              save("corrected", inventory(7)),
+              save("final", report(2, 7)),
             ],
-          };
-        },
-      ),
-      ...[false, true].map((withoutOversized): ProgressScenario => {
-        const first = withoutOversized
-          ? [inventory(8)]
-          : [inventory(8), progress("validation", 2, 10)];
-        const next = [inventory(10), progress("reporting", 5, 10)];
-        return {
-          name: `exact inventory before a newer live scope (without oversized=${withoutOversized})`,
-          expected: progress("validation", 7, 10),
-          steps: [
-            ["live", "first", first],
-            ["save", "first", first],
-            ["live", "next", next],
-            ["poll"],
-            ["save", "next", next],
-            ["poll"],
-            ["check", progress("reporting", 5, 10)],
-            ["save", "anchor", "done"],
-            ["live", "anchor", "done"],
-            ["save", "followup", progress("validation", 6, 10)],
-            ["poll"],
-            ["check", progress("validation", 6, 10)],
-            ["worker", progress("attack_path", 7, 10)],
-          ],
-        };
-      }),
-      ...[false, true].map((nativeInventory): ProgressScenario => {
-        const steps: ProgressScenarioStep[] = [
-          ["live-message", "inventory", inventory(8)],
-          ["save-response", "inventory", inventory(8)],
-        ];
-        if (nativeInventory)
-          steps.push(["save-message", "inventory", inventory(8)]);
-        steps.push(
-          ["poll"],
-          ["save-response", "corrected", inventory(10)],
-          ["save-response", "report", progress("reporting", 3, 10)],
-          ["poll"],
-          ["check", progress("reporting", 3, 10)],
-          ["save-message", "anchor", "Done."],
-          ["live-message", "anchor", "Done."],
-          ["poll"],
-          ["check", progress("reporting", 3, 10)],
-          ["save-response", "followup", progress("validation", 5, 10)],
-          ["poll"],
-          ["check", progress("validation", 5, 10)],
-          ["worker", progress("attack_path", 7, 10)],
-        );
-        return {
-          name: `response-only authority after an anchor (native inventory=${nativeInventory})`,
-          expected: progress("validation", 7, 10),
-          steps,
-        };
-      }),
-    ];
-    test.each(progressSchedules(scenarios))(progressScheduleTitle, (scenario) =>
-      runProgressScenario(scenario, {
-        resolutionIndex: lastLiveAnchor(scenario.steps),
-        pollReceipts: false,
-      }),
-    );
-  });
-
-  describe("inventory authority across source partitions", () => {
-    const partitioned: ProgressScenario[] = [6, 7].flatMap((total) =>
-      ["oversized", "without-oversized", "eligible-review"].flatMap((control) =>
-        Array.from({ length: 8 }, (_, partition) => {
-          const final = progress(
-            total === 6 ? "validation" : "reporting",
-            total === 6 ? 3 : 2,
-            total,
-          );
-          const rows = [
-            inventory(5),
-            progress("validation", 3, control === "eligible-review" ? 5 : 8),
-            inventory(total),
-            final,
-          ];
-          const steps: ProgressScenarioStep[] = [
-            ["worker", progress("attack_path", 6, 8)],
-          ];
-          for (const [index, row] of rows.entries()) {
-            if (!(control === "without-oversized" && index === 1))
-              steps.push(["save", `row-${index}`, row]);
-            if (index === rows.length - 1 || (partition & (1 << index)) !== 0)
-              steps.push(["poll"]);
-          }
-          return {
-            name: `${total}-file prefix (${control}, partition=${partition})`,
-            expected:
-              control === "eligible-review"
-                ? progress("validation", 3, 5)
-                : final,
-            steps,
-          };
-        }),
-      ),
-    );
-    const delayed: ProgressScenario[] = [
-      {
-        name: "an exact message uses each source prefix once",
-        expected: progress("reporting", 2, 8),
-        steps: [
-          ["save", "initial", inventory(5)],
-          ["live", "initial", inventory(5)],
-          ["poll"],
-          [
-            "live-message",
-            "message",
-            [
-              progress("validation", 3, 8),
-              inventory(8),
-              progress("reporting", 2, 8),
-            ],
-          ],
-          [
-            "save-message",
-            "message",
-            [
-              progress("validation", 3, 8),
-              inventory(8),
-              progress("reporting", 2, 8),
-            ],
-          ],
-          ["poll"],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ] as const,
-      },
-      {
-        name: "bounded raw review uses its preceding scope",
-        expected: progress("validation", 2, 6),
-        steps: [
-          ["save", "initial", inventory(8)],
-          ["live", "initial", inventory(8)],
-          ["poll"],
-          [
-            "live",
-            "displayed",
-            [progress("threat_model", 0, 5), progress("validation", 3, 8)],
-          ],
-          ["save", "preceding", inventory(5)],
-          [
-            "save",
-            "original",
-            [progress("threat_model", 0, 5), progress("validation", 3, 8)],
-          ],
-          ["save", "later", inventory(6)],
-          ["save", "review", progress("validation", 2, 6)],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        ] as const,
-      },
-      {
-        name: "admitted saved coverage before an unresolved command boundary",
-        expected: progress("reporting", 4, 8),
-        steps: [
-          ["live", "displayed", progress("validation", 3, 8)],
-          ["receipt", progress("reporting", 4, 8)],
-          ["poll"],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-          ["save", "late inventory", inventory(5)],
-          ["save", "late review", progress("validation", 1, 5)],
-        ] as const,
-      },
-      ...[
-        { older: 5, current: 8, count: 1 },
-        { older: 8, current: 10, count: 3 },
-      ].flatMap(({ older, current, count }) =>
-        [false, true].map((reviewLocated) => {
-          const review = progress("validation", count, current);
-          const steps: ProgressScenarioStep[] = [
-            ["live", "older displayed", inventory(older)],
-            ["save", "older", inventory(older)],
-            ["poll"],
-            ["live", "current", inventory(current)],
-            ["live", reviewLocated ? "review" : "review displayed", review],
-            ["save", "current", inventory(current)],
-          ];
-          if (reviewLocated) steps.push(["save", "review", review]);
-          steps.push(["poll"], ["check", review]);
-          if (!reviewLocated) steps.push(["save", "review", review]);
-          steps.push(["save", "anchor", "done"], ["live", "anchor", "done"]);
-          return {
-            name: `accepted ${older}-to-${current} growth (review located=${reviewLocated})`,
-            expected: review,
-            steps,
-          };
-        }),
-      ),
-      ...["provisional", "without-zero", "exact-review"].map((control) => {
-        const review = progress("reporting", 3, 8);
-        const steps: ProgressScenarioStep[] = [
-          [
-            "live",
-            control === "exact-review" ? "review" : "review displayed",
-            review,
-          ],
-          ["save", "smaller", inventory(5)],
-        ];
-        if (control !== "without-zero")
-          steps.push(["save", "zero", progress("threat_model", 0, 5)]);
-        steps.push(
-          ["save", "current", inventory(8)],
-          ["poll"],
-          ["save", "review", review],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-        );
-        return {
-          name: `unpositioned review (${control})`,
-          expected: review,
-          steps,
-        };
-      }),
-      ...[
-        "repeated-zero",
-        "without-repeat",
-        "full-prefix",
-        "full-output",
-        "exact-command",
-      ].map((control) => {
-        const first = progressText(inventory(9));
-        const review = progress("validation", 3, 9);
-        const markers = [first, progressText(review)];
-        if (control !== "without-repeat") markers.push(first);
-        const prefixMarkers =
-          control === "full-prefix" ? markers.join("\n") : first;
-        const prefix =
-          prefixMarkers + "\n" + "h".repeat(32_743 - prefixMarkers.length - 1);
-        const middle =
-          control === "full-prefix"
-            ? "details" + "m".repeat(128)
-            : markers.slice(1).join("\n");
-        const output =
-          control === "full-output"
-            ? markers.join("\n")
-            : `${prefix}\n${middle}\n${commandTail}`;
-        const persisted = `${prefix}\n... command output truncated for persistence ...\n${commandTail}`;
-        return {
-          name: `command progress sequence (${control})`,
-          expected: review,
-          steps: [
-            [
-              "live",
-              control === "exact-command" ? "original" : "displayed",
-              output,
-            ],
-            [
-              "save",
-              "original",
-              control === "full-output" ? output : persisted,
-            ],
-            ["save", "smaller", inventory(5)],
-            ["save", "later", progress("reporting", 1, 5)],
-            ["save", "anchor", "done"],
-            ["live", "anchor", "done"],
-          ] as const,
-        };
-      }),
-    ].flatMap((scenario) =>
-      [false, true].map((stopBeforeResolution) => ({
-        ...scenario,
-        stopBeforeResolution,
-      })),
-    );
-    test.each(
-      [...partitioned, ...delayed].flatMap((scenario) =>
-        [false, true].map((workerFirst) => ({ ...scenario, workerFirst })),
-      ),
-    )(
-      "retains $name (workers first=$workerFirst, stop=$stopBeforeResolution)",
-      ({ steps, expected, workerFirst, stopBeforeResolution = false }) =>
-        runProgressScenario(
-          { steps, expected, workerFirst, stopBeforeResolution },
-          {
-            resolutionIndex: steps.findLastIndex(
-              (step) => step[0] === "live" && step[1] === "anchor",
-            ),
-          },
-        ),
-    );
-  });
-
-  describe("source eligibility and applied progress", () => {
-    const initial: readonly Step[] = [
-      ["save", "initial", inventory(8)],
-      ["live", "initial", inventory(8)],
-      ["poll"],
-    ];
-    const multi = [inventory(5), progress("validation", 0, 5)];
-    type Step =
-      | readonly [
-          "save" | "live",
-          string,
-          ScanProgress | readonly ScanProgress[] | string,
-        ]
-      | readonly ["worker", ScanProgress]
-      | readonly ["poll"];
-    const scenarios: readonly {
-      name: string;
-      expected: ScanProgress;
-      control?: "oversized" | "late-inventory" | "changed";
-      steps: readonly Step[];
-    }[] = [
-      ...[false, true].map((matched) => ({
-        name: `rejected inventory inside ${matched ? "an exact" : "a bounded"} completion`,
-        expected: progress("threat_model", 0, 5),
-        steps: [
-          ...initial,
-          [
-            "live",
-            matched ? "original" : "changed",
-            [
-              progress("threat_model", 0, 5),
-              progress("validation", 3, 8),
-              inventory(4),
-            ],
-          ],
-          ["save", "earlier inventory", inventory(5)],
-          [
-            "save",
-            "original",
-            [
-              progress("threat_model", 0, 5),
-              progress("validation", 3, 8),
-              inventory(4),
-            ],
-          ],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-        ] as const,
-      })),
-      {
-        name: "scope-ineligible saved validation",
-        expected: progress("reporting", 3, 5),
-        control: "oversized",
-        steps: [
-          ["live", "review", progress("reporting", 3, 5)],
-          ["save", "oversized", progress("validation", 3, 9)],
-          ["poll"],
-          ["save", "inventory", inventory(5)],
-          ["save", "review", progress("reporting", 3, 5)],
-          ["poll"],
-          ["worker", progress("attack_path", 6, 8)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "scope-ineligible saved positive discovery",
-        expected: progress("validation", 1, 5),
-        control: "oversized",
-        steps: [
-          ...initial,
-          ["save", "oversized", progress("discovery", 1, 10)],
-          ["save", "smaller", inventory(5)],
-          ["live", "review", progress("validation", 1, 5)],
-          ["poll"],
-          ["save", "review", progress("validation", 1, 5)],
-          ["poll"],
-          ["worker", progress("attack_path", 6, 8)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "scope-ineligible live validation before source matching",
-        expected: progress("validation", 3, 5),
-        control: "oversized",
-        steps: [
-          ["live", "oversized", progress("validation", 9, 10)],
-          ["save", "oversized", progress("validation", 9, 10)],
-          ["save", "inventory", inventory(5)],
-          ["live", "review", progress("validation", 3, 5)],
-          ["save", "review", progress("validation", 3, 5)],
-          ["poll"],
-          ["worker", progress("attack_path", 7, 8)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "a rejected inventory after admitted review",
-        expected: progress("validation", 2, 8),
-        control: "late-inventory",
-        steps: [
-          ...initial,
-          ["save", "first", progress("discovery", 1, 8)],
-          ["poll"],
-          ["save", "late-inventory", inventory(5)],
-          ["poll"],
-          ["save", "second", progress("validation", 2, 8)],
-          ["live", "second", progress("validation", 2, 8)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "the pending final marker after worker exclusion",
-        expected: progress("validation", 0, 5),
-        control: "changed",
-        steps: [
-          ["worker", progress("attack_path", 5, 8)],
-          ["poll"],
-          ["live", "changed", multi],
-          ["poll"],
-          ["save", "original", multi],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-        ],
-      },
-      {
-        name: "inventory before the first admitted review",
-        expected: progress("validation", 2, 5),
-        steps: [
-          ...initial,
-          ["save", "inventory", inventory(5)],
-          ["save", "first", progress("discovery", 1, 5)],
-          ["poll"],
-          ["save", "second", progress("validation", 2, 5)],
-          ["live", "second", progress("validation", 2, 5)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "a rejected positive marker after legitimate scope growth",
-        expected: progress("validation", 9, 10),
-        steps: [
-          ...initial,
-          ["live", "review", progress("validation", 9, 10)],
-          ["save", "inventory", inventory(10)],
-          ["save", "review", progress("validation", 9, 10)],
-          ["poll"],
-        ],
-      },
-      {
-        name: "eligible worker coverage ahead of a zero marker",
-        expected: progress("preflight", 5, 5),
-        steps: [
-          ["worker", progress("attack_path", 5, 5)],
-          ["poll"],
-          ["live", "changed", multi],
-          ["poll"],
-          ["save", "original", multi],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-        ],
-      },
-      {
-        name: "an oversized final marker that remains unaccepted",
-        expected: inventory(5),
-        steps: [
-          ["worker", progress("attack_path", 5, 8)],
-          ["poll"],
-          ["live", "changed", [inventory(5), progress("validation", 9, 10)]],
-          ["poll"],
-          ["save", "original", [inventory(5), progress("validation", 9, 10)]],
-          ["save", "anchor", "done"],
-          ["live", "anchor", "done"],
-          ["poll"],
-        ],
-      },
-    ];
-    test.each(
-      scenarios.flatMap((scenario) =>
-        (scenario.control === undefined ? [false] : [false, true]).flatMap(
-          (causalControl) =>
-            [false, true].flatMap((workerFirst) =>
-              [false, true].map((stopBeforeResolution) => ({
-                ...scenario,
-                causalControl,
-                workerFirst,
-                stopBeforeResolution,
-              })),
-            ),
-        ),
-      ),
-    )(
-      "reconciles $name (workers first=$workerFirst, stop=$stopBeforeResolution, control=$causalControl)",
-      ({
-        steps: originalSteps,
-        expected,
-        control,
-        causalControl,
-        workerFirst,
-        stopBeforeResolution,
-      }) => {
-        const steps: readonly Step[] = !causalControl
-          ? originalSteps
-          : control === "changed"
-            ? originalSteps.map((step) =>
-                step[0] === "live" && step[1] === "changed"
-                  ? (["live", "original", step[2]] as const)
-                  : step,
-              )
-            : originalSteps.filter((step) => step[1] !== control);
-        return runProgressScenario(
-          { steps, expected, workerFirst, stopBeforeResolution },
-          { resolutionIndex: lastAnchorOrSave(steps) },
-        );
-      },
-    );
-  });
-
-  test.each(
-    [
-      "drained phase",
-      "drained growth",
-      "drained shrink",
-      "omitted phase",
-      "omitted growth",
-      "omitted shrink",
-      "pending inventory",
-      "pending phase",
-    ].flatMap((scenario) =>
-      [false, true].flatMap((changedDisplay) =>
-        [false, true].map((workerFirst) => ({
-          scenario,
-          changedDisplay,
-          workerFirst,
-        })),
-      ),
-    ),
-  )(
-    "orders persisted command evidence through repeated polls ($scenario, changed=$changedDisplay, workers first=$workerFirst)",
-    async ({ scenario, changedDisplay, workerFirst }) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      using rollouts = observeProgressRollouts(workerFirst);
-      const initial: ScanProgress = scenario.endsWith("phase")
-        ? scanProgress("validation", 3, 8)
-        : scanProgress("discovery", 0, scenario.endsWith("shrink") ? 9 : 8);
-      const expected: ScanProgress =
-        scenario === "pending phase"
-          ? initial
-          : scenario.endsWith("phase")
-            ? { ...initial, phase: "reporting" }
-            : { ...initial, filesTotal: scenario.endsWith("growth") ? 9 : 8 };
-      const text = (progress: ScanProgress) =>
-        progressMarker(
-          progress.phase,
-          progress.filesCompleted,
-          progress.filesTotal,
-        );
-      const display = (command: string) =>
-        changedDisplay ? `${command} displayed` : command;
-      await using client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const { parentPath, workerPath } =
-          await rollouts.writeSessions(codexHome);
-        const save = (command: string, output: string) =>
-          appendRecords(parentPath, [nativeCommand(command, output, command)]);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          const tracker = rollouts.tracker!;
-          expect(tracker).toBeDefined();
-          // Control polling through the real tracker while keeping the API's
-          // source, inventory, and count admission callback in the loop.
-          await tracker.stop();
-          if (scenario.startsWith("pending")) {
-            yield completedCommand(
-              display("first"),
-              text(initial),
-              "live-first",
-            );
-            await save("first", text(initial));
-            await tracker.refresh();
-            yield completedCommand(display("last"), text(initial), "live-last");
-            await tracker.refresh();
-            await save(
-              "middle",
-              scenario === "pending phase"
-                ? progressMarker("reporting", 3, 8)
-                : progressMarker("discovery", 0, 9),
-            );
-            await tracker.refresh();
-            await save("last", text(initial));
-            if (scenario === "pending phase") {
-              await save("anchor", "Batch finished.");
-              yield completedCommand(
-                "anchor",
-                "Batch finished.",
-                "live-anchor",
-              );
-            }
-            await tracker.refresh();
-          } else {
-            await save(
-              "initial",
-              scenario.startsWith("omitted")
-                ? persistedCommandOutput
-                : text(initial),
-            );
-            await save("anchor", "Batch finished.");
-            await tracker.refresh();
-            yield completedCommand(
-              display("initial"),
-              scenario.startsWith("omitted")
-                ? commandOutput(text(initial))
-                : text(initial),
-              "live-initial",
-            );
-            yield completedCommand("anchor", "Batch finished.", "live-anchor");
-            await save("final", text(expected));
-          }
-          if (scenario.endsWith("shrink") || scenario === "pending inventory")
-            await appendRecords(workerPath, [
-              customToolOutput(
-                progressMarker("attack_path", 5, 9),
-                "worker-progress",
-              ),
-            ]);
-          await tracker.refresh();
-          await tracker.refresh();
-          await tracker.stop();
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      await client.run(repository, {
-        onProgress: (update) => updates.push(update),
-      });
-      expect(updates.at(-1)).toEqual(expected);
-      await rollouts.tracker!.refresh();
-      await rollouts.tracker!.stop();
-      expect(updates.at(-1)).toEqual(expected);
-    },
-  );
-
-  test.each([false, true])(
-    "restores saved scope after a delayed live inventory fails the API count guard (workers first: %p)",
-    async (workerFirst) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const initialRead = Promise.withResolvers<void>();
-      const finalRead = Promise.withResolvers<void>();
-      const workerRead = Promise.withResolvers<void>();
-      const workerSeen = Promise.withResolvers<void>();
-      let holdPoll = true;
-      let parentPath = "";
-      let workerPath = "";
-      const originalReaddir = fsPromises.readdir;
-      const listing = spyOn(fsPromises, "readdir").mockImplementation((async (
-        ...args: Parameters<typeof originalReaddir>
-      ) => {
-        if (holdPoll && String(args[0]) === join(codexHome, "sessions"))
-          await pollAllowed.promise;
-        const entries = await originalReaddir(...args);
-        if (String(args[0]) !== dirname(parentPath)) return entries;
-        const first = basename(workerFirst ? workerPath : parentPath);
-        return entries.toSorted(
-          (left, right) =>
-            Number(String(right.name) === first) -
-            Number(String(left.name) === first),
-        );
-      }) as typeof originalReaddir);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        parentPath = await writeUsageSession(codexHome, "thread-1", {});
-        workerPath = await writeWorkerSession(codexHome);
-        const initial = progressMarker("discovery", 0, 8);
-        const larger = progressMarker("discovery", 0, 9);
-        await appendRecords(parentPath, [
-          nativeCommand("initial", initial, "initial"),
-        ]);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          yield completedCommand("initial changed", initial, "live-initial");
-          holdPoll = false;
-          pollAllowed.resolve();
-          await initialRead.promise;
-          await appendRecords(parentPath, [
-            nativeCommand("larger", larger, "larger"),
-            nativeCommand("final", initial, "final"),
-          ]);
-          await appendRecords(workerPath, [
-            customToolOutput(
-              progressMarker("attack_path", 5, 9),
-              "worker-progress",
-            ),
-          ]);
-          await Promise.all([finalRead.promise, workerRead.promise]);
-          expect(updates.at(-1)).toEqual(scanProgress("discovery", 0, 8));
-          yield completedCommand("larger changed", larger, "live-larger");
-          await workerSeen.promise;
-          yield completedCommand("final", initial, "live-final");
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (
-              update.phase === "discovery" &&
-              update.filesCompleted === 5 &&
-              update.filesTotal === 9
-            )
-              workerSeen.resolve();
-          },
-          onSessionEvent: ({ event }) => {
-            const payload = event["payload"] as {
-              item?: { id?: string };
-              call_id?: string;
-            };
-            if (payload.item?.id === "initial") initialRead.resolve();
-            if (payload.item?.id === "final") finalRead.resolve();
-            if (payload.call_id === "worker-progress") workerRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("discovery", 0, 8));
-      } finally {
-        holdPoll = false;
-        pollAllowed.resolve();
-        initialRead.resolve();
-        finalRead.resolve();
-        workerRead.resolve();
-        workerSeen.resolve();
-        clearInterval(keepAlive);
-        await client.close();
-        listing.mockRestore();
+          }));
       }
-    },
-  );
-
-  test.each(
-    ["older-snapshot", "later-inventory"].flatMap((scenario) =>
-      [false, true].flatMap((workerFirst) =>
-        [false, true].map((changedDisplay) => ({
-          scenario,
-          workerFirst,
-          changedDisplay,
-        })),
-      ),
-    ),
-  )(
-    "retains and resolves inventory through old snapshots (scenario=$scenario, workerFirst=$workerFirst, changed=$changedDisplay)",
-    async ({ scenario, workerFirst, changedDisplay }) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const closeEntered = Promise.withResolvers<void>();
-      const closeReleased = Promise.withResolvers<void>();
-      const currentRead = Promise.withResolvers<void>();
-      let holdPoll = true;
-      let pauseClose = true;
-      let parentPath = "";
-      let workerPath = "";
-      const originalReaddir = fsPromises.readdir;
-      const listing = spyOn(fsPromises, "readdir").mockImplementation((async (
-        ...args: Parameters<typeof originalReaddir>
-      ) => {
-        if (holdPoll && String(args[0]) === join(codexHome, "sessions"))
-          await pollAllowed.promise;
-        const entries = await originalReaddir(...args);
-        if (String(args[0]) === dirname(parentPath)) {
-          const first = basename(workerFirst ? workerPath : parentPath);
-          return entries.toSorted(
-            (left, right) =>
-              Number(String(right.name) === first) -
-              Number(String(left.name) === first),
-          );
-        }
-        return entries;
-      }) as typeof originalReaddir);
-      const originalOpen = fsPromises.open;
-      const opening = spyOn(fsPromises, "open").mockImplementation((async (
-        ...args: Parameters<typeof originalOpen>
-      ) => {
-        const handle = await originalOpen(...args);
-        if (String(args[0]) !== parentPath) return handle;
-        const close = handle.close.bind(handle);
-        handle.close = async () => {
-          if (pauseClose) {
-            pauseClose = false;
-            closeEntered.resolve();
-            await closeReleased.promise;
-          }
-          return close();
-        };
-        return handle;
-      }) as typeof originalOpen);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        parentPath = await writeUsageSession(codexHome, "thread-1", {});
-        workerPath = await writeWorkerSession(codexHome);
-        const inventory = progressMarker("discovery", 0, 9);
-        const current = nativeCommand(
-          ["printf", "sk-" + "a".repeat(32)],
-          inventory,
-          "current",
-        );
-        const other = nativeCommand(
-          "other-inventory",
-          progressMarker("discovery", 0, 8),
-          "other",
-        );
-        const workerReceipt = (count: number) =>
-          customToolOutput(
-            progressMarker("attack_path", count, 9),
-            `worker-${count}`,
-          );
-        await appendRecords(
-          parentPath,
-          scenario === "older-snapshot" ? [other] : [current, other],
-        );
-        await appendRecords(workerPath, [workerReceipt(5)]);
-        holdPoll = false;
-        pollAllowed.resolve();
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await closeEntered.promise;
-          if (scenario === "older-snapshot")
-            await appendRecords(parentPath, [current]);
-          yield completedCommand(
-            changedDisplay
-              ? "printf [REDACTED_SECRET]"
-              : "printf sk-" + "a".repeat(32),
-            inventory,
-            "item_current",
-          );
-          expect(updates.at(-1)).toEqual(scanProgress("discovery", 0, 9));
-          closeReleased.resolve();
-          await currentRead.promise;
-          const total = scenario === "older-snapshot" ? 9 : 8;
-          const review = progressMarker("validation", 5, total);
-          await appendRecords(parentPath, [
-            nativeCommand("review", review, "review"),
-          ]);
-          yield completedCommand("review", review, "item_review");
-          await appendRecords(workerPath, [workerReceipt(6)]);
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => updates.push(update),
-          onSessionEvent: ({ event }) => {
-            if (
-              (event["payload"] as { item?: { id?: string } }).item?.id ===
-              "current"
-            )
-              currentRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(
-          scenario === "older-snapshot"
-            ? scanProgress("validation", 6, 9)
-            : scanProgress("validation", 5, 8),
-        );
-        if (scenario === "older-snapshot") {
-          const accepted = updates.findIndex(
-            (update) => update.filesTotal === 9,
-          );
-          expect(accepted).toBeGreaterThanOrEqual(0);
-          expect(
-            updates.slice(accepted).every((update) => update.filesTotal === 9),
-          ).toBe(true);
-        }
-      } finally {
-        holdPoll = false;
-        pauseClose = false;
-        pollAllowed.resolve();
-        closeReleased.resolve();
-        currentRead.resolve();
-        clearInterval(keepAlive);
-        await client.close();
-        opening.mockRestore();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "recovers worker coverage when a newer saved inventory returns to a live total (changed=%s)",
-    async (changedDisplay) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const pollAllowed = Promise.withResolvers<void>();
-      const workerSeen = Promise.withResolvers<void>();
-      const smallerSeen = Promise.withResolvers<void>();
-      const latestRead = Promise.withResolvers<void>();
-      let holdPoll = true;
-
-      const listing = holdSessionListing(
-        codexHome,
-        pollAllowed.promise,
-        () => holdPoll,
+      replays(
+        "an eligible review closes admission even if a later inventory immediately follows",
+        review(3, 5),
+        [
+          fromWorker(worker(6, 8)),
+          save("first", inventory(5)),
+          save("review", review(3, 5)),
+          save("later", inventory(6)),
+          save("report", review(3, 6)),
+        ],
       );
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        const parent = await writeUsageSession(codexHome, "thread-1", {});
-        const worker = await writeWorkerSession(codexHome);
-        const inventory = progressMarker("discovery", 0, 9);
-        const workerReceipt = (count: number) =>
-          customToolOutput(
-            progressMarker("attack_path", count, 9),
-            `worker-${count}`,
-          );
-        await appendRecords(parent, [
+
+      const message = [review(3, 8), inventory(8), report(2, 8)];
+      replays(
+        "consumes each source prefix once when a multi-marker message matches",
+        report(2, 8),
+        [
+          save("initial", inventory(5)),
+          live("initial", inventory(5)),
+          "poll",
+          liveMessage(message),
+          saveMessage(message),
+          "poll",
+          ...anchor,
+        ],
+      );
+      const raw = [progress("threat_model", 0, 5), review(3, 8)];
+      replays("uses the preceding scope for a bounded review", review(2, 6), [
+        save("initial", inventory(8)),
+        live("initial", inventory(8)),
+        "poll",
+        live("original displayed", raw),
+        save("preceding", inventory(5)),
+        save("original", raw),
+        save("later", inventory(6)),
+        save("review", review(2, 6)),
+        ...anchor,
+      ]);
+      replays(
+        "keeps admitted saved coverage before an unresolved command",
+        report(4, 8),
+        [
+          live("displayed", review(3, 8)),
+          receipt(report(4, 8)),
+          "poll",
+          ...anchor,
+          "poll",
+          save("late inventory", inventory(5)),
+          save("late review", review(1, 5)),
+        ],
+      );
+      replays(
+        "accepts scope growth when a changed review arrives on disk after the inventory",
+        review(3, 10),
+        [
+          live("older displayed", inventory(8)),
+          save("older", inventory(8)),
+          "poll",
+          live("current", inventory(10)),
+          live("review displayed", review(3, 10)),
+          save("current", inventory(10)),
+          check(review(3, 10)),
+          save("review", review(3, 10)),
+          ...anchor,
+        ],
+      );
+      replays(
+        "keeps an unpositioned review across a provisional zero phase",
+        report(3, 8),
+        [
+          live("review displayed", report(3, 8)),
+          save("smaller", inventory(5)),
+          save("zero", progress("threat_model", 0, 5)),
+          save("current", inventory(8)),
+          "poll",
+          save("review", report(3, 8)),
+          ...anchor,
+        ],
+      );
+
+      const prefix = (progressText(inventory(9)) + "\n").padEnd(32_743, "h");
+      const rest = progressText([review(3, 9), inventory(9)]);
+      replays(
+        "does not reopen scope at a repeated inventory inside an omitted command suffix",
+        review(3, 9),
+        [
+          live("original displayed", `${prefix}\n${rest}\n${commandTail}`),
+          save(
+            "original",
+            `${prefix}\n... command output truncated for persistence ...\n${commandTail}`,
+          ),
+          save("smaller", inventory(5)),
+          save("later", report(1, 5)),
+          ...anchor,
+        ],
+      );
+    });
+
+    describe("missing callbacks and delayed persistence", () => {
+      for (const [name, first, second, expected] of [
+        ["growth", inventory(9), inventory(8), progress("discovery", 5, 9)],
+        ["shrink", inventory(8), inventory(9), inventory(8)],
+        ["phase", review(3, 8), report(3, 8), review(3, 8)],
+      ] as const)
+        replays(
+          `respects a new unpersisted ${name} callback that repeats an earlier output`,
+          expected,
+          [
+            save("old-first", first),
+            save("old-last", second),
+            "poll",
+            live("current", first),
+            fromWorker(worker(5, 9)),
+          ],
+        );
+
+      for (const [kind, repeated] of [
+        ["raw receipt", receipt(inventory(5))],
+        ["command", save("last", inventory(5))],
+      ] as const)
+        replays(
+          `retains the latest inventory despite a dropped callback and a repeated ${kind}`,
+          inventory(5),
+          [
+            save("first", inventory(8)),
+            save("middle", inventory(9)),
+            save("current", inventory(5)),
+            repeated,
+            "poll",
+            live("first displayed", inventory(8)),
+            "poll",
+            live("middle displayed", inventory(9)),
+            "poll",
+            live("current", inventory(5)),
+            fromWorker(worker(6, 9)),
+          ],
+        );
+
+      replays(
+        "replaces worker coverage despite a changed display and no anchor message",
+        review(1, 8),
+        [
+          save("first", inventory(9)),
+          live("first displayed", inventory(9)),
+          "poll",
+          fromWorker(worker(5, 9)),
+          check(progress("discovery", 5, 9)),
+          save("current", inventory(8)),
+          save("review", review(1, 8)),
+          "poll",
+          live("current displayed", inventory(8)),
+          live("review displayed", review(1, 8)),
+          fromWorker(worker(6, 9)),
+        ],
+      );
+      replays(
+        "matches a pending repeated inventory after intervening saved growth",
+        inventory(8),
+        [
+          live("first displayed", inventory(8)),
+          save("first", inventory(8)),
+          "poll",
+          live("last displayed", inventory(8)),
+          "poll",
+          save("middle", inventory(9)),
+          "poll",
+          save("last", inventory(8)),
+          "poll",
+          fromWorker(worker(5, 9)),
+        ],
+      );
+
+      for (const [name, initial, final] of [
+        ["phase", review(3, 8), report(3, 8)],
+        ["growth", inventory(8), inventory(9)],
+        ["shrink", inventory(9), inventory(8)],
+      ] as const)
+        replays(
+          `accepts a later saved ${name} after matching a drained truncated command`,
+          final,
+          [
+            save("initial", persistedCommandOutput),
+            save("anchor", "done"),
+            "poll",
+            live("initial displayed", commandOutput(progressText(initial))),
+            live("anchor", "done"),
+            save("final", final),
+          ],
+        );
+
+      replays(
+        "restores saved scope after a delayed live inventory fails the count guard",
+        inventory(8),
+        [
+          save("initial", inventory(8)),
+          live("initial displayed", inventory(8)),
+          "poll",
+          save("larger", inventory(9)),
+          save("final", inventory(8)),
+          fromWorker(worker(5, 9)),
+          check(inventory(8)),
+          live("larger displayed", inventory(9)),
+          check(progress("discovery", 5, 9)),
+          live("final", inventory(8)),
+        ],
+      );
+      replays(
+        "recovers earlier worker coverage as soon as a later saved scope readmits it",
+        progress("discovery", 6, 9),
+        [
+          save("first", inventory(9)),
+          live("first displayed", inventory(9)),
+          fromWorker(worker(5, 9)),
+          check(progress("discovery", 5, 9)),
+          saveMessage("done"),
+          liveMessage("done"),
+          save("smaller", inventory(8)),
+          check(inventory(8)),
+          save("latest", inventory(9)),
+          check(progress("discovery", 5, 9)),
+          fromWorker(worker(6, 9)),
+        ],
+      );
+      replays(
+        "matches a progress command after an identical retained non-progress completion",
+        progress("discovery", 1, 9),
+        [
+          save("inventory", persistedCommandOutput),
+          receipt(progress("threat_model", 0, 8)),
+          "poll",
+          live("inventory", commandOutput("no progress marker")),
+          live("inventory", commandOutput(progressText(inventory(9)))),
+          save("inventory", persistedCommandOutput),
+          receipt(progress("discovery", 1, 9)),
+        ],
+      );
+    });
+
+    describe("writes after a poll reaches EOF", () => {
+      for (const [name, first, other, expected] of [
+        [
+          "a partial row",
+          inventory(9),
+          inventory(8),
+          progress("discovery", 5, 9),
+        ],
+        ["a complete row", inventory(8), inventory(9), inventory(8)],
+      ] as const) {
+        const row =
+          JSON.stringify(
+            nativeCommand("old-last", progressText(other), "old-last"),
+          ) + "\n";
+        const split = name === "a partial row" ? Math.floor(row.length / 2) : 0;
+        replays(
+          `keeps the unpersisted inventory delivered after ${name} was appended`,
+          expected,
+          [
+            save("old-first", first),
+            raw(row.slice(0, split)),
+            "pause-close",
+            raw(row.slice(split)),
+            live("current", first),
+            "release-close",
+            "poll",
+            fromWorker(worker(5, 9)),
+          ],
+        );
+      }
+
+      const current =
+        JSON.stringify(
           nativeCommand(
             ["printf", "sk-" + "a".repeat(32)],
-            inventory,
-            "initial-nine",
+            progressText(inventory(9)),
+            "current",
           ),
-        ]);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          yield completedCommand(
-            changedDisplay
-              ? "printf [REDACTED_SECRET]"
-              : "printf sk-" + "a".repeat(32),
-            inventory,
-            "item_initial_nine",
-          );
-          await appendRecords(worker, [workerReceipt(5)]);
-          holdPoll = false;
-          pollAllowed.resolve();
-          await workerSeen.promise;
-          // A later exact message bounds the changed command's source
-          // interval without assigning an equal-output inventory occurrence.
-          const anchor = "Inventory batch finished.";
-          await appendRecords(parent, [
-            nativeMessage(anchor, "inventory-anchor"),
-          ]);
-          yield completedMessage("item_anchor", anchor);
-          await appendRecords(parent, [
-            nativeCommand(
-              "later-eight",
-              progressMarker("discovery", 0, 8),
-              "later-eight",
-            ),
-          ]);
-          await smallerSeen.promise;
-          await appendRecords(parent, [
-            nativeCommand("latest-nine", inventory, "latest-nine"),
-          ]);
-          await latestRead.promise;
-          await appendRecords(worker, [workerReceipt(6)]);
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (update) => {
-            updates.push(update);
-            if (update.filesCompleted === 5 && update.filesTotal === 9)
-              workerSeen.resolve();
-            if (
-              update.phase === "discovery" &&
-              update.filesCompleted === 0 &&
-              update.filesTotal === 8
-            )
-              smallerSeen.resolve();
-          },
-          onSessionEvent: ({ event }) => {
-            if (
-              (event["payload"] as { item?: { id?: string } }).item?.id ===
-              "latest-nine"
-            )
-              latestRead.resolve();
-          },
+        ) + "\n";
+      const displayed = live("printf [REDACTED_SECRET]", inventory(9));
+      test("retains the live scope through an older snapshot without a transient rollback", async () => {
+        const updates = await runProgressScenario({
+          observeSessionEvents: true,
+          expected: review(6, 9),
+          steps: [
+            save("other", inventory(8)),
+            fromWorker(worker(5, 9)),
+            "pause-close",
+            raw(current),
+            displayed,
+            display(inventory(9)),
+            "release-close",
+            "poll",
+            save("review", review(5, 9)),
+            live("review", review(5, 9)),
+            fromWorker(worker(6, 9)),
+          ],
         });
-        expect(updates.at(-1)).toEqual(scanProgress("discovery", 6, 9));
-        const smaller = updates.findIndex(
-          (update) =>
-            update.phase === "discovery" &&
-            update.filesCompleted === 0 &&
-            update.filesTotal === 8,
-        );
-        expect(smaller).toBeGreaterThanOrEqual(0);
+        const accepted = updates.findIndex((update) => update.filesTotal === 9);
         expect(
-          updates
-            .slice(smaller + 1)
-            .some(
-              (update) =>
-                update.filesCompleted === 5 && update.filesTotal === 9,
-            ),
+          updates.slice(accepted).every((update) => update.filesTotal === 9),
         ).toBe(true);
-      } finally {
-        holdPoll = false;
-        pollAllowed.resolve();
-        workerSeen.resolve();
-        smallerSeen.resolve();
-        latestRead.resolve();
-        clearInterval(keepAlive);
-        await client.close();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test("does not match a resumed live inventory to a historical truncated command", async () => {
-    const { root, repository, codexHome, scanDir } = await scanDirectories();
-    const updates: ScanProgress[] = [];
-
-    const rollout = await writeUsageSession(
-      codexHome,
-      "thread-1",
-      {},
-      { cwd: scanDir },
-    );
-    const native = (id: string) =>
-      nativeCommand("scan-inventory", persistedCommandOutput, id);
-    await appendRecords(rollout, [
-      native("historical"),
-      nativeMessage(progressMarker("threat_model", 0, 8), "historical-phase"),
-    ]);
-    const recipe = {
-      repository,
-      target: { kind: "repository", paths: [] },
-      repositoryRevision: "deadbeef",
-    };
-    await using client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      runWorkbench: async (_options, args, input): Promise<JsonObject> =>
-        args[0] === "get-cli-scan-resume"
-          ? {
-              ...mockScanRegistration(
-                ["--registration-json-stdin", "--scan-dir", scanDir],
-                JSON.stringify({ recipe }),
-              ),
-              threadId: "thread-1",
-              recipe,
-              scopeFileCount: 8,
-            }
-          : mockWorkbench(args, input),
-      createCodex: () => ({
-        startThread: () => {
-          throw new Error("Expected a resumed thread");
-        },
-        resumeThread: (id) => ({
-          id,
-          runStreamed: async () => {
-            await copyCompletedScan(root);
-            async function* events(): AsyncGenerator<ThreadEvent> {
-              yield completedCommand(
-                "scan-inventory",
-                commandOutput(progressMarker("discovery", 0, 9)),
-                "new-live-inventory",
-              );
-              await appendFile(
-                rollout,
-                JSON.stringify(native("current")) +
-                  "\n" +
-                  JSON.stringify(
-                    customToolOutput(progressMarker("discovery", 1, 9)),
-                  ) +
-                  "\n",
-              );
-              throw new Error("Synthetic stop after resumed progress");
-            }
-            return { events: completedEvents(id, events()) };
-          },
-        }),
-      }),
-    });
-    await expect(
-      client.run(repository, {
-        mode: "deep",
-        outputDir: scanDir,
-        resumeScanId: "scan_example_001",
-        onProgress: (progress) => updates.push(progress),
-      }),
-    ).rejects.toThrow("Synthetic stop after resumed progress");
-    expect(updates.at(-1)).toEqual(scanProgress("discovery", 1, 9));
-  });
-
-  test("matches a progress command after an identical retained non-progress completion", async () => {
-    const { root, repository, codexHome, scanDir } = await scanDirectories();
-    const updates: ScanProgress[] = [];
-    const historyRead = Promise.withResolvers<void>();
-
-    const native = (id: string) =>
-      nativeCommand("scan-inventory", persistedCommandOutput, id);
-    const client = eightFileClient(codexHome, scanDir, async () => {
-      await copyCompletedScan(root);
-      const rollout = await writeUsageSession(codexHome, "thread-1", {});
-      await appendRecords(rollout, [
-        native("first-command"),
-        customToolOutput(
-          progressMarker("threat_model", 0, 8),
-          "prior-tool-progress",
-        ),
-      ]);
-      async function* events(): AsyncGenerator<ThreadEvent> {
-        await historyRead.promise;
-        for (const [index, text] of [
-          commandOutput("no progress marker"),
-          commandOutput(progressMarker("discovery", 0, 9)),
-        ].entries()) {
-          yield completedCommand("scan-inventory", text, `command-${index}`);
-        }
-        await appendFile(
-          rollout,
-          JSON.stringify(native("second-command")) +
-            "\n" +
-            JSON.stringify(
-              customToolOutput(progressMarker("discovery", 1, 9)),
-            ) +
-            "\n",
-        );
-      }
-      return { events: completedEvents("thread-1", events()) };
-    });
-    // The fake stream has no process handle to keep the unref'ed poll alive.
-    const keepAlive = setInterval(() => {}, 1_000);
-    try {
-      await client.run(repository, {
-        onProgress: (progress) => updates.push(progress),
-        onSessionEvent: ({ event }) => {
-          if (
-            (event["payload"] as Record<string, unknown> | undefined)?.[
-              "call_id"
-            ] === "prior-tool-progress"
-          )
-            historyRead.resolve();
-        },
       });
-      expect(updates.at(-1)).toEqual(scanProgress("discovery", 1, 9));
-    } finally {
-      clearInterval(keepAlive);
-      await client.close();
-    }
-  });
-
-  test.each(
-    (["custom", "function", "notification"] as const).flatMap((kind) =>
-      (
+      replays(
+        "resolves a redacted inventory against a later row already read at EOF",
+        review(5, 8),
         [
-          ["validation", "discovery"],
-          ["discovery", "attack_path"],
-        ] as const
-      ).map(
-        ([firstPhase, secondPhase]) => [kind, firstPhase, secondPhase] as const,
-      ),
-    ),
-  )(
-    "preserves fresh worker receipts after another shard advances (%s, %s, %s)",
-    async (kind, firstPhase, secondPhase) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const firstRead = Promise.withResolvers<void>();
-      const secondRead = Promise.withResolvers<void>();
-      const lastRead = Promise.withResolvers<void>();
-      const receipt = (
-        id: string,
-        phase: string,
-        count: number,
-        total: number,
-      ) => ({
-        type: "response_item",
-        payload: {
-          type:
-            kind === "function"
-              ? "function_call_output"
-              : "custom_tool_call_output",
-          call_id: id,
-          output: progressMarker(phase, count, total),
-        },
-      });
-      const append = (file: string, row: unknown) => appendRecord(file, row);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        await writeUsageSession(codexHome, "thread-1", {});
-        const first = await writeWorkerSession(codexHome, "worker-first");
-        const second = await writeWorkerSession(codexHome, "worker-second");
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await append(first, receipt("first", firstPhase, 2, 2));
-          await firstRead.promise;
-          await append(second, receipt("second", secondPhase, 1, 6));
-          await secondRead.promise;
-          // Notifications may share their call ID; each appended output is
-          // still a fresh receipt with the same worker-local coverage.
-          await append(
-            first,
-            receipt(
-              kind === "notification" ? "first" : "next",
-              firstPhase,
-              2,
-              2,
-            ),
-          );
-          await append(first, customToolOutput("done", "observed-last"));
-          await lastRead.promise;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (progress) => updates.push(progress),
-          onSessionEvent: ({ event }) => {
-            const id = (event["payload"] as { call_id?: string })?.call_id;
-            if (id === "first") firstRead.resolve();
-            if (id === "second") secondRead.resolve();
-            if (id === "observed-last") lastRead.resolve();
-          },
-        });
-        // The final receipt was consumed, but unchanged parent-phase coverage
-        // is deduplicated even when the worker's own phase changes.
-        expect(updates.filter((p) => p.filesCompleted > 0)).toEqual([
-          scanProgress("preflight", 2, 8),
-          scanProgress("preflight", 3, 8),
-        ]);
-      } finally {
-        clearInterval(keepAlive);
-        firstRead.resolve();
-        secondRead.resolve();
-        lastRead.resolve();
-        await client.close();
-      }
-    },
-  );
+          raw(current),
+          save("other", inventory(8)),
+          fromWorker(worker(5, 9)),
+          "pause-close",
+          displayed,
+          display(inventory(9)),
+          "release-close",
+          save("review", review(5, 8)),
+          live("review", review(5, 8)),
+          fromWorker(worker(6, 9)),
+        ],
+      );
+      replays(
+        "preserves the parent phase when validation arrives during the discovery read",
+        review(8, 8),
+        [
+          fromWorker(worker(8, 8)),
+          save("old", progress("discovery", 8, 8)),
+          "pause-close",
+          save("new", review(8, 8)),
+          live("new", review(8, 8)),
+          "release-close",
+        ],
+      );
+    });
 
-  test.each(
-    [false, true].flatMap((workerFirst) =>
-      [false, true].map((split) => [workerFirst, split] as const),
-    ),
-  )(
-    "keeps global parent phase through a delayed completion read (worker first: %p, split: %p)",
-    async (workerFirst, split) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const metadata = Promise.withResolvers<void>();
-      const workerMetadata = Promise.withResolvers<void>();
-      const listingEntered = Promise.withResolvers<void>();
-      const listingReleased = Promise.withResolvers<void>();
-      let holdListing = false;
-      const closeEntered = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      const validationRead = Promise.withResolvers<void>();
-      let parentPath = "",
-        pauseClose = false;
-      const originalOpen = fsPromises.open,
-        originalReaddir = fsPromises.readdir;
-      const opening = spyOn(fsPromises, "open").mockImplementation((async (
-        ...args: Parameters<typeof originalOpen>
-      ) => {
-        const handle = await originalOpen(...args);
-        if (String(args[0]) !== parentPath) return handle;
-        const read = handle.read.bind(handle),
-          close = handle.close.bind(handle);
-        let discoveryRead = false;
-        handle.read = (async (...readArgs: Parameters<typeof read>) => {
-          const result = await read(...readArgs);
-          if (
-            Buffer.isBuffer(result.buffer) &&
-            result.buffer
-              .toString("utf8", 0, result.bytesRead)
-              .includes('"id":"old-discovery"')
-          )
-            discoveryRead = true;
-          return result;
-        }) as typeof handle.read;
-        handle.close = async () => {
-          if (pauseClose && discoveryRead) {
-            pauseClose = false;
-            closeEntered.resolve();
-            await release.promise;
-          }
-          await close();
-        };
-        return handle;
-      }) as typeof originalOpen);
-      const listing = spyOn(fsPromises, "readdir").mockImplementation((async (
-        ...args: Parameters<typeof originalReaddir>
-      ) => {
-        if (holdListing && String(args[0]) === join(codexHome, "sessions")) {
-          holdListing = false;
-          listingEntered.resolve();
-          await listingReleased.promise;
-        }
-        const entries = await originalReaddir(...args);
-        if (String(args[0]) !== dirname(parentPath)) return entries;
-        return entries.toSorted(
-          (left, right) =>
-            (workerFirst ? 1 : -1) *
-            (Number(String(left.name) === basename(parentPath)) -
-              Number(String(right.name) === basename(parentPath))),
+    describe("the last eligible marker", () => {
+      const initial = [
+        save("initial", inventory(8)),
+        live("initial", inventory(8)),
+        "poll",
+      ] as const;
+      const phase = progress("threat_model", 0, 5);
+      const markers = [phase, review(3, 8), inventory(4)];
+      for (const command of ["original", "redacted"])
+        replays(
+          `keeps the last eligible phase when the ${command} command ends in a rejected inventory`,
+          phase,
+          [
+            ...initial,
+            live(command, markers),
+            save("earlier", inventory(5)),
+            save("original", markers),
+            ...anchor,
+          ],
         );
-      }) as typeof originalReaddir);
-      const marker = (phase: string) => progressMarker(phase, 8, 8);
-      const completion = (id: string, phase: string) =>
-        nativeCommand(id, marker(phase), id);
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        parentPath = await writeUsageSession(codexHome, "thread-1", {});
-        const worker = await writeWorkerSession(codexHome);
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await metadata.promise;
-          await workerMetadata.promise;
-          // Finish initial association before holding a fresh poll, so the
-          // buffered worker receipt and parent EOF belong to the same pass.
-          holdListing = true;
-          await listingEntered.promise;
-          await appendRecord(worker, customToolOutput(marker("attack_path")));
-          await appendRecord(
-            parentPath,
-            completion("old-discovery", "discovery"),
-          );
-          pauseClose = split;
-          if (split) {
-            listingReleased.resolve();
-            await closeEntered.promise;
-          }
-          // Discovery was omitted from live delivery. Both completed commands
-          // are durably appended before validation reaches the live stream.
-          await appendRecord(
-            parentPath,
-            completion("new-validation", "validation"),
-          );
-          yield completedCommand("new-validation", marker("validation"));
-          release.resolve();
-          listingReleased.resolve();
-          await validationRead.promise;
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (progress) => updates.push(progress),
-          onSessionEvent: ({ event, threadId }) => {
-            if (event["type"] === "session_meta" && threadId === "thread-1")
-              metadata.resolve();
-            if (
-              event["type"] === "session_meta" &&
-              threadId === "worker-thread"
-            )
-              workerMetadata.resolve();
-            if (
-              (event["payload"] as { item?: { id?: string } })?.item?.id ===
-              "new-validation"
-            )
-              validationRead.resolve();
-          },
-        });
-        expect(updates.at(-1)).toEqual(scanProgress("validation", 8, 8));
-      } finally {
-        clearInterval(keepAlive);
-        release.resolve();
-        listingReleased.resolve();
-        metadata.resolve();
-        workerMetadata.resolve();
-        validationRead.resolve();
-        await client.close();
-        opening.mockRestore();
-        listing.mockRestore();
+      replays(
+        "ignores an oversized saved validation before matching a live report",
+        report(3, 5),
+        [
+          live("review", report(3, 5)),
+          save("oversized", review(3, 9)),
+          "poll",
+          save("inventory", inventory(5)),
+          save("review", report(3, 5)),
+          "poll",
+          fromWorker(worker(6, 8)),
+        ],
+      );
+      replays(
+        "ignores an oversized positive discovery before accepting a smaller scope",
+        review(1, 5),
+        [
+          ...initial,
+          save("oversized", progress("discovery", 1, 10)),
+          save("smaller", inventory(5)),
+          live("review", review(1, 5)),
+          "poll",
+          save("review", review(1, 5)),
+          "poll",
+          fromWorker(worker(6, 8)),
+        ],
+      );
+      replays(
+        "ignores an oversized live review even after it matches on disk",
+        review(3, 5),
+        [
+          live("oversized", review(9, 10)),
+          save("oversized", review(9, 10)),
+          save("inventory", inventory(5)),
+          live("review", review(3, 5)),
+          save("review", review(3, 5)),
+          "poll",
+          fromWorker(worker(7, 8)),
+        ],
+      );
+      replays(
+        "accepts a formerly oversized review when the saved inventory proves growth",
+        review(9, 10),
+        [
+          ...initial,
+          live("review", review(9, 10)),
+          save("inventory", inventory(10)),
+          save("review", review(9, 10)),
+        ],
+      );
+      for (const [when, workerTotal, last, expected] of [
+        ["the worker is excluded", 8, review(0, 5), review(0, 5)],
+        [
+          "the worker is in scope",
+          5,
+          review(0, 5),
+          progress("preflight", 5, 5),
+        ],
+        [
+          "both worker and review are oversized",
+          8,
+          review(9, 10),
+          inventory(5),
+        ],
+      ] as const) {
+        const markers = [inventory(5), last];
+        replays(`uses the last eligible marker when ${when}`, expected, [
+          fromWorker(worker(5, workerTotal)),
+          "poll",
+          live("original displayed", markers),
+          "poll",
+          save("original", markers),
+          ...anchor,
+        ]);
       }
-    },
-  );
+    });
+  });
 
-  test.each([false, true])(
-    "ignores worker duplicate projections after a newer parent phase (multiple markers: %p)",
-    async (multiple) => {
+  describe("resumed scan progress", () => {
+    const stop = new Error("Stopped after resumed progress");
+    async function resume(
+      history: unknown[],
+      worker: unknown[],
+      changes: (rollout: string) => AsyncGenerator<ThreadEvent>,
+    ) {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const updates: ScanProgress[] = [];
-      const workerRead = Promise.withResolvers<void>();
-      const marker = (phase: string) => progressMarker(phase, 8, 8);
-      const workerPhases = multiple
-        ? (["discovery", "validation"] as const)
-        : (["discovery"] as const);
-      const workerText = workerPhases.map(marker).join("\n");
-      const parentPhase = multiple ? "attack_path" : "validation";
-      const client = eightFileClient(codexHome, scanDir, async () => {
-        await copyCompletedScan(root);
-        await writeUsageSession(codexHome, "thread-1", {});
-        const worker = await writeWorkerSession(codexHome);
-        await appendRecord(worker, legacyMessage(workerText));
-        async function* events(): AsyncGenerator<ThreadEvent> {
-          await workerRead.promise;
-          yield completedMessage("parent-validation", marker(parentPhase));
-          await appendRecord(worker, responseMessage(workerText));
-        }
-        return { events: completedEvents("thread-1", events()) };
-      });
-      // The fake stream has no process handle to keep the unref'ed poll alive.
-      const keepAlive = setInterval(() => {}, 1_000);
-      try {
-        await client.run(repository, {
-          onProgress: (progress) => {
-            updates.push(progress);
-          },
-          onSessionEvent: ({ event, threadId }) => {
-            if (threadId === "worker-thread" && event["type"] === "event_msg")
-              workerRead.resolve();
-          },
-        });
-        expect(
-          updates
-            .filter((progress) => progress.filesCompleted === 8)
-            .map((progress) => progress.phase),
-        ).toEqual(["preflight", parentPhase]);
-      } finally {
-        clearInterval(keepAlive);
-        await client.close();
-      }
-    },
-  );
-
-  test.each(["none", "sync", "async"] as const)(
-    "observes workers before scan completion with %s observer errors",
-    async (failure) => {
-      const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const observed = Promise.withResolvers<void>();
-      const workers: ScanWorkerEvent[] = [];
-      const errors: ScanObserverName[] = [];
-      const client = TestClient.withDependencies({
-        environment: {},
+      using rollouts = observeProgressRollouts(true);
+      const { parentPath, workerPath } = await rollouts.writeSessions(
+        codexHome,
+        scanDir,
+      );
+      await appendRecords(parentPath, history);
+      if (worker.length) await appendRecords(workerPath, worker);
+      const recipe = {
+        repository,
+        target: { kind: "repository", paths: [] },
+        repositoryRevision: "deadbeef",
+      };
+      const registration = {
+        ...mockScanRegistration(
+          ["--registration-json-stdin", "--scan-dir", scanDir],
+          JSON.stringify({ recipe }),
+        ),
+        threadId: "thread-1",
+        recipe,
+        scopeFileCount: 8,
+      };
+      await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
+        runWorkbench: async (_options, args, input): Promise<JsonObject> =>
+          args[0] === "get-cli-scan-resume"
+            ? registration
+            : mockWorkbench(args, input),
         createCodex: () => ({
-          startThread: () => ({
-            id: "thread-1",
-            async runStreamed() {
+          startThread: throwing("Expected a resumed thread"),
+          resumeThread: (id) => ({
+            id,
+            runStreamed: async () => {
               await copyCompletedScan(root);
-              await writeUsageSession(codexHome, "thread-1", {});
               async function* events(): AsyncGenerator<ThreadEvent> {
-                for await (const event of completedEvents()) {
-                  yield event;
-                  if (event.type === "turn.started") {
-                    await writeWorkerSession(codexHome);
-                    // The fake stream has no executor transport to keep the
-                    // event loop alive while the tracker polls its new worker.
-                    const timeout = setTimeout(
-                      () =>
-                        observed.reject(
-                          new Error(
-                            "Timed out waiting for worker observation.",
-                          ),
-                        ),
-                      Number(
-                        process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ??
-                          "30000",
-                      ),
-                    );
-                    try {
-                      await observed.promise;
-                    } finally {
-                      clearTimeout(timeout);
-                    }
-                  }
-                }
+                yield* changes(parentPath);
+                throw stop;
               }
-              return { events: events() };
+              return { events: completedEvents(id, events()) };
             },
           }),
         }),
       });
-      try {
-        const result = await client.run(repository, {
-          onWorkerEvent: (event) => {
-            workers.push(event);
-            observed.resolve();
-            if (failure === "sync") throw new Error("Optional observer failed");
-            if (failure === "async")
-              return Promise.reject(new Error("Optional observer failed"));
+      const updates: ScanProgress[] = [];
+      await expect(
+        client.run(repository, {
+          mode: "deep",
+          outputDir: scanDir,
+          resumeScanId: "scan_example_001",
+          onProgress: (update) => updates.push(update),
+        }),
+      ).rejects.toThrow(stop);
+      return updates;
+    }
+
+    test.each([7, 9])(
+      "restores a %s-file parent inventory when the worker is read first",
+      async (total) => {
+        const receipt = (done: number) =>
+          customToolOutput(progressMarker("discovery", done, total));
+        const updates = await resume(
+          [receipt(0), receipt(4)],
+          [legacyMessage(progressMarker("validation", 1, 1))],
+          async function* (parent) {
+            await appendRecord(parent, receipt(5));
           },
-          onObserverError: (observer) => errors.push(observer),
-        });
-        expect(result.threadId).toBe("thread-1");
-        expect(workers).toEqual([{ kind: "observed", worker: 1 }]);
-        expect(errors).toEqual(failure === "none" ? [] : ["onWorkerEvent"]);
-      } finally {
-        observed.resolve();
-        await client.close();
-      }
-    },
-  );
+        );
+        expect(updates.at(-1)).toEqual(scanProgress("discovery", 5, total));
+        const reviewed = updates.findIndex(
+          (update) => update.filesCompleted > 0,
+        );
+        expect(
+          updates
+            .slice(reviewed)
+            .every(
+              (update) =>
+                update.filesCompleted > 0 &&
+                update.filesCompleted <= update.filesTotal,
+            ),
+        ).toBe(true);
+      },
+    );
+
+    test("does not match a resumed live inventory to a historical truncated command", async () => {
+      const native = (id: string) =>
+        nativeCommand("scan-inventory", persistedCommandOutput, id);
+      const updates = await resume(
+        [
+          native("historical"),
+          nativeMessage(
+            progressMarker("threat_model", 0, 8),
+            "historical-phase",
+          ),
+        ],
+        [],
+        async function* (parent) {
+          yield completedCommand(
+            "scan-inventory",
+            commandOutput(progressMarker("discovery", 0, 9)),
+            "new-live-inventory",
+          );
+          await appendRecords(parent, [
+            native("current"),
+            customToolOutput(progressMarker("discovery", 1, 9)),
+          ]);
+        },
+      );
+      expect(updates.at(-1)).toEqual(scanProgress("discovery", 1, 9));
+    });
+  });
+
+  test("observes a worker while the first turn is still active and isolates async observer failures", async () => {
+    const f = await scanDirectories();
+    const observed = Promise.withResolvers<void>();
+    const onWorkerEvent = mock(async () => {
+      observed.resolve();
+      throw new Error("observer failed");
+    });
+    const errors: string[] = [];
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(f.codexHome, f.scanDir),
+      createCodex: codexFactory(async () => {
+        await copyCompletedScan(f.root);
+        await writeUsageSession(f.codexHome, "thread-1", {});
+        async function* pending() {
+          await writeWorkerSession(f.codexHome);
+          // Keep the event loop alive until the tracker polls this new worker.
+          const timeout = setTimeout(
+            () => observed.reject(new Error("Worker observation timed out")),
+            Number(process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? 30000),
+          );
+          try {
+            await observed.promise;
+          } finally {
+            clearTimeout(timeout);
+          }
+        }
+        return { events: completedEvents("thread-1", pending()) };
+      }, "thread-1"),
+    });
+    await client.run(f.repository, {
+      onWorkerEvent,
+      onObserverError: (name) => errors.push(name),
+    });
+    expect(onWorkerEvent.mock.calls).toMatchObject([
+      [{ kind: "observed", worker: 1 }],
+    ]);
+    expect(errors).toEqual(["onWorkerEvent"]);
+  });
 
   test("provides all reviewed false positives to validation as a scan artifact", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();

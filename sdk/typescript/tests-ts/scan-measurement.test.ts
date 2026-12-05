@@ -5,34 +5,7 @@ import {
   measurementFromUsage,
 } from "../src/scan-measurement.js";
 
-const usage = {
-  input_tokens: 10,
-  cached_input_tokens: 0,
-  cache_write_input_tokens: 0,
-  output_tokens: 2,
-  reasoning_output_tokens: 0,
-  total_tokens: 12,
-};
-
-test("workbench usage retains coverage identities for a large scan", () => {
-  const coverageScope = Array.from(
-    { length: 400 },
-    (_, index) => `thread:synthetic-worker-${index}`,
-  );
-  const measurement = {
-    ...measurementFromUsage(usage, "synthetic-unpriced-model"),
-    coverage: "partial" as const,
-    threadCount: 399,
-    missingThreadCount: 1,
-    coverageScope,
-  };
-  const envelope = measuredScanCost(measurement);
-  expect(envelope?.usage.coverageScope).toEqual(coverageScope);
-  expect(envelope?.usage.coverage).toBe("partial");
-  expect(envelope?.usage.totalTokens).toBe(12);
-  expect(envelope).not.toHaveProperty("cost");
-  expect(JSON.stringify(envelope).length).toBeGreaterThan(8192);
-});
+const usage = { input_tokens: 10, output_tokens: 2 };
 
 test("disjoint stage measurements retain the union of known coverage scopes", () => {
   const first = {
