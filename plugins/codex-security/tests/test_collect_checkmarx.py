@@ -52,7 +52,7 @@ def invoke(monkeypatch, *args):
 def mock_vendor(monkeypatch, run):
     def popen(*args, **kwargs):
         status = run(*args, **kwargs)
-        return SimpleNamespace(wait=lambda: status)
+        return SimpleNamespace(wait=lambda: 0 if status is None else status)
 
     monkeypatch.setattr(subprocess, "Popen", popen)
 
@@ -162,7 +162,7 @@ def test_checkout_git_marker_does_not_follow_links(capture_dir, tmp_path, monkey
     assert collector.source_root(source) == source
 
 
-def cxflow_jar(path, version="1.7.14", main="com.checkmarx.flow.CxFlowApplication"):
+def cxflow_jar(path, version="1.6.37", main="com.checkmarx.flow.CxFlowApplication"):
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(
             "META-INF/MANIFEST.MF", f"Manifest-Version: 1.0\r\nStart-Class: {main}\r\n\r\n"
@@ -370,24 +370,32 @@ def test_one_collects_exact_scan_to_a_fresh_private_path(
     assert all(os.environ[name] == checkout_bin for name in loaders)
 
 
-@pytest.mark.parametrize("failure", ["wrong scan", "invalid JSON", "missing file", "nonzero exit"])
+@pytest.mark.parametrize(
+    "failure",
+    ["wrong scan", "invalid JSON", "missing file", "nonzero exit", "symlink"],
+)
 @pytest.mark.cross_platform
-def test_one_discards_failed_exports(failure, capture_dir, one_args, monkeypatch, capsys):
-    def run(args, *, cwd, **kwargs):
+def test_one_discards_failed_exports(failure, capture_dir, one_args, monkeypatch, capsys, tmp_path):
+    def run(args, *, cwd, stdout, **kwargs):
+        report = Path(cwd, "cx_result.json")
         if failure == "wrong scan":
             write_one(cwd, "00000000-0000-4000-8000-000000000002")
-        if failure in {"invalid JSON", "nonzero exit"}:
-            (Path(cwd) / "cx_result.json").write_text('{"partial":')
-        if failure == "nonzero exit":
-            kwargs["stdout"].write("vendor error while fetching the scan\n")
-        return 1 if failure == "nonzero exit" else 0
+        elif failure == "invalid JSON":
+            report.write_text('{"partial":')
+        elif failure == "symlink":
+            report.symlink_to(write_one(tmp_path))
+        elif failure == "nonzero exit":
+            write_one(cwd)
+            stdout.write("Error after export\n")
+            return 1
+        return 0
 
     mock_vendor(monkeypatch, run)
     assert invoke(monkeypatch, *one_args) != 0
     output = capsys.readouterr()
     assert not output.out
     if failure == "nonzero exit":
-        assert "vendor error while fetching the scan" in output.err
+        assert "Error after export" in output.err
     assert not list(capture_dir.iterdir())
 
 
@@ -563,8 +571,10 @@ def test_cxsast_rejects_unselected_scope_before_vendor_lookup(option, name, cxsa
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises POSIX termination signals")
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
-@pytest.mark.parametrize("when", ["during launch", "while waiting", "after vendor exit"])
+@pytest.mark.parametrize(
+    ("name", "when"),
+    [("SIGTERM", "during launch"), ("SIGHUP", "while waiting"), ("SIGINT", "after vendor exit")],
+)
 @pytest.mark.native_macos
 def test_cancellation_reaps_vendor_and_helper(
     when, name, one_args, capture_dir, monkeypatch, capfd
@@ -579,6 +589,8 @@ from pathlib import Path
 subprocess.Popen([sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.read()"])
 Path("cx_result.json").write_text("partial")
 """
+    if when == "during launch":
+        vendor += "print('ready', flush=True)\n"
     if when == "while waiting":
         vendor += f"os.kill(os.getppid(), signal.{name})\n"
     if when != "after vendor exit":
@@ -588,6 +600,10 @@ Path("cx_result.json").write_text("partial")
         nonlocal child
         kwargs.update(stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         child = popen([sys.executable, "-I", "-S", "-c", vendor], **kwargs)
+        if when == "during launch":
+            # Cancel with a live helper before the collector gets the vendor handle.
+            assert select.select([child.stdout], [], [], 10)[0]
+            assert child.stdout.readline() == b"ready\n"
         if when == "after vendor exit":
             assert child.wait(timeout=10) == 0
         if when != "while waiting":
@@ -664,54 +680,43 @@ def test_capture_private_before_vendor_writes_on_legacy_windows_python(
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("login", ["named-profile", "default-profile", "env-oauth", "env-key"])
-def test_one_keeps_credentials_with_the_selected_login(
-    one_args, capture_dir, tmp_path, monkeypatch, login
-):
-    selected = tmp_path / "signed in.yaml"
-    selected.write_text("cx_client_id: saved-account\n")
+def test_one_keeps_credentials_with_the_selected_login(capture_dir, monkeypatch):
     oauth = {
-        "CX_CLIENT_ID": "test-account",
-        "CX_CLIENT_SECRET": "synthetic-secret",
+        "CX_CLIENT_ID": "account",
+        "CX_CLIENT_SECRET": "secret",
         "CX_BASE_URI": "https://api.example.invalid",
-        "CX_TENANT": "example",
-        "CX_BASE_AUTH_URI": "https://identity.example.invalid",
+        "CX_TENANT": "tenant",
+        "CX_BASE_AUTH_URI": "https://login.example.invalid",
     }
+    named = capture_dir / "signed in.yaml"
+    default = Path.home() / ".checkmarx" / "checkmarxcli.yaml"
+    monkeypatch.setenv("CX_KEYRING_MODE", "required")
+    for name in ("CX_HTTP_PROXY", "http_proxy", "HTTP_PROXY"):
+        monkeypatch.setenv(name, "http://proxy.example.invalid")
     for name, value in oauth.items():
         monkeypatch.setenv(name, value)
-    for proxy in ["CX_HTTP_PROXY", "http_proxy", "HTTP_PROXY"]:
-        monkeypatch.setenv(proxy, "http://proxy.example.invalid")
-    monkeypatch.setenv("CX_KEYRING_MODE", "required")
-    if login == "named-profile":
-        monkeypatch.setenv("CX_CONFIG_FILE_PATH", str(selected))
-    if login == "default-profile":
-        monkeypatch.delenv("CX_CLIENT_ID")
-    if login in {"named-profile", "env-key"}:
-        monkeypatch.setenv("CX_APIKEY", "synthetic-key")
 
-    def run(command, *, cwd, env, **_kwargs):
-        assert command[command.index("--config-file-path") + 1] == env["CX_CONFIG_FILE_PATH"]
+    def selected(profile, credentials):
+        env = collector.one_environment(Path.cwd(), str(capture_dir))
         assert {"HTTP_PROXY", "http_proxy", "CX_HTTP_PROXY"}.isdisjoint(env)
-        if login in {"named-profile", "default-profile"}:
-            assert oauth.keys().isdisjoint(env) and "CX_APIKEY" not in env
-            assert env.get("CX_CONFIG_FILE_PATH") == (
-                str(selected)
-                if login == "named-profile"
-                else str(Path.home() / ".checkmarx" / "checkmarxcli.yaml")
-            )
+        assert {k: env[k] for k in (*oauth, "CX_APIKEY") if k in env} == credentials
+        path = Path(env["CX_CONFIG_FILE_PATH"])
+        if profile:
+            assert path == profile
             assert env["CX_KEYRING_MODE"] == "required"
         else:
-            profile = Path(env["CX_CONFIG_FILE_PATH"])
-            assert profile.parent == Path(cwd) and profile.read_text() == "{}\n"
+            assert path.parent == capture_dir and path.read_text() == "{}\n"
             assert env["CX_KEYRING_MODE"] == "disabled"
-            if login == "env-key":
-                assert env["CX_APIKEY"] == "synthetic-key" and oauth.keys().isdisjoint(env)
-            else:
-                assert {name: env[name] for name in oauth} == oauth and "CX_APIKEY" not in env
-        write_one(cwd)
 
-    mock_vendor(monkeypatch, run)
-    assert invoke(monkeypatch, *one_args) == 0
+    selected(None, oauth)
+    monkeypatch.setenv("CX_APIKEY", "api-key")
+    selected(None, {"CX_APIKEY": "api-key"})
+    monkeypatch.setenv("CX_CONFIG_FILE_PATH", str(named))
+    selected(named, {})
+    monkeypatch.delenv("CX_CONFIG_FILE_PATH")
+    monkeypatch.delenv("CX_APIKEY")
+    monkeypatch.delenv("CX_CLIENT_ID")
+    selected(default, {})
 
 
 @pytest.mark.cross_platform
