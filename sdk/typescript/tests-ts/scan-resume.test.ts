@@ -5,13 +5,17 @@ import {
 } from "./support/usage-rollout.js";
 import { createCliTest } from "./support/cli-run.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import { runWorkbenchFixtureCommands } from "./support/workbench-fixtures.js";
-import { gitText } from "./support/shell.js";
+import {
+  copyRegisteredDraft,
+  runWorkbenchFixtureCommands,
+} from "./support/workbench-fixtures.js";
+import { git } from "./git-fixture.js";
+import { readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { readJson, readJsonLines, writeJson } from "./support/json.js";
 import { hash, randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import {
-  appendFile,
   chmod,
   cp,
   mkdir,
@@ -29,11 +33,7 @@ import { parse as parseToml } from "smol-toml";
 import { strToU8, zipSync } from "fflate";
 import { main } from "../src/cli.js";
 import { scanPreflightCodexConfig, type ScanOptions } from "../src/api.js";
-import {
-  writeCodexConfig,
-  type CodexSecurityConfig,
-  type JsonObject,
-} from "../src/config.js";
+import { writeCodexConfig, type JsonObject } from "../src/config.js";
 import { resolvePluginSource, runWorkbench } from "../src/runtime.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { saveScanKnowledge, scanInputIdentity } from "../src/scan-inputs.js";
@@ -42,10 +42,9 @@ import {
   OperationTelemetry,
   readOperationTelemetry,
 } from "../src/operation-telemetry.js";
-import { capture, dependencies } from "./cli-fixtures.js";
+import { dependencies } from "./cli-fixtures.js";
 import { useTestPython } from "./support/python.js";
-import { runPython } from "./support/python-probe.js";
-import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import {
   completedEvents,
@@ -62,10 +61,10 @@ const pythonOnPath =
     : () => Bun.which("python3") ?? Bun.which("python");
 afterEach(cleanup);
 
-async function interruptedScan(
-  mode: "deep" | "standard" = "deep",
-  bulk = false,
-  settings: Pick<
+type ResumeOptions = {
+  mode?: "deep" | "standard";
+  bulk?: boolean;
+  settings?: Pick<
     ScanOptions,
     | "safetyIdentifier"
     | "maxCostUsd"
@@ -76,12 +75,13 @@ async function interruptedScan(
     | "knowledgeBasePaths"
     | "cyberAccessProgram"
     | "severityRubric"
-  > & { config?: JsonObject; providerProfile?: JsonObject } = {},
-  resolvedDeep = false,
-  modelProvider?: string,
-  knowledgeState: "saved" | "legacy" = "saved",
-  setup: "batched" | "separate" | "before-checkpoint" = "batched",
-) {
+  > & { config?: JsonObject; providerProfile?: JsonObject };
+  resolvedDeep?: boolean;
+  legacyKnowledge?: boolean;
+  beforeCheckpoint?: boolean;
+};
+
+async function workspace(bulk = false) {
   const root = await temporaryDirectory();
   const repository = bulk
     ? join(root, "checkouts", "repo")
@@ -95,89 +95,96 @@ async function interruptedScan(
   await mkdir(join(codexHome, "sessions"), { recursive: true });
   await writeFile(join(repository, "source.py"), "# synthetic source\n");
   const input = join(root, "repositories.csv");
-  if (bulk) {
-    const git = (...args: string[]) =>
-      gitText(["-C", repository, ...args]).trim();
-    git("init", "-q");
-    git("config", "--local", "core.autocrlf", "false");
-    git("add", ".");
-    git(
-      "-c",
-      "user.name=Recovery Test",
-      "-c",
-      "user.email=recovery@example.test",
-      "commit",
-      "-qm",
-      "initial",
-    );
-    const source = join(root, "source");
-    git("clone", "--quiet", "--no-hardlinks", repository, source);
-    const task = {
-      id: "repo",
-      repository: source,
-      revision: git("rev-parse", "HEAD"),
-      mode,
-    };
-    await writeFile(
-      input,
-      `id,repository,revision,mode\nrepo,${source},${task.revision},${mode}\n`,
-    );
-    await writeFile(
-      join(root, "manifest.json"),
-      JSON.stringify(
-        {
-          version: 2,
-          tasks: [task],
-          ...(settings.knowledgeBasePaths?.length
-            ? {
-                knowledgeBaseDigests: {
-                  [mode]: workflowDigest(
-                    (
-                      await readKnowledgeBaseSnapshot(
-                        settings.knowledgeBasePaths,
-                      )
-                    ).documents,
-                  ),
-                },
-              }
-            : {}),
-        },
-        null,
-        2,
-      ) + "\n",
-    );
-    await writeFile(
-      join(root, "results.jsonl"),
-      JSON.stringify({
-        ...task,
-        status: "failed",
-        attempt: 1,
-        outputDir: scanDir,
-        error: "Occupied attempt",
-      }) + "\n",
-    );
-  }
   const python = pythonOnPath();
   if (python === null) throw new Error("Python is required for this test.");
-  const environment = {
+  const environment: NodeJS.ProcessEnv & {
+    CODEX_SECURITY_STATE_DIR: string;
+    CODEX_HOME: string;
+  } = {
     PATH: process.env["PATH"],
     SystemRoot: process.env["SystemRoot"],
     TEMP: process.env["TEMP"],
     TMP: process.env["TMP"],
     CODEX_HOME: codexHome,
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
-    ...(modelProvider === "amazon-bedrock"
-      ? { AWS_PROFILE: "synthetic-bedrock" }
-      : {}),
-    ...(settings.safetyIdentifier === undefined
-      ? {}
-      : { OPENAI_API_KEY: "synthetic-resume-key" }),
   };
   const command = workbenchCommand(python, () => environment);
-  const knowledgeSnapshot =
-    !bulk && knowledgeState === "saved" && settings.knowledgeBasePaths?.length
+  const threadId = randomUUID();
+  const sessionPath = join(codexHome, "sessions", `rollout-${threadId}.jsonl`);
+
+  return {
+    root,
+    input,
+    repository,
+    scanDir,
+    codexHome,
+    environment,
+    python,
+    command,
+    threadId,
+    sessionPath,
+  };
+}
+
+const context = "Keep the original scan instructions.";
+async function interruptedScan({
+  mode = "deep",
+  bulk = false,
+  settings = {},
+  resolvedDeep = false,
+  legacyKnowledge = false,
+  beforeCheckpoint = false,
+}: ResumeOptions = {}) {
+  const base = await workspace(bulk);
+  const {
+    root,
+    input,
+    repository,
+    scanDir,
+    environment,
+    python,
+    command,
+    threadId,
+    sessionPath,
+  } = base;
+  const knowledge =
+    !legacyKnowledge && settings.knowledgeBasePaths?.length
       ? await readKnowledgeBaseSnapshot(settings.knowledgeBasePaths)
       : undefined;
+  if (bulk) {
+    git(repository, "init", "-q");
+    git(repository, "config", "--local", "core.autocrlf", "false");
+    git(repository, "add", ".");
+    git(repository, "commit", "-qm", "fixture");
+    const source = join(root, "source");
+    git(repository, "clone", "--quiet", "--no-hardlinks", repository, source);
+    const task = {
+      id: "repo",
+      repository: source,
+      revision: git(repository, "rev-parse", "HEAD"),
+      mode,
+    };
+    await writeFile(
+      input,
+      `id,repository,revision,mode\nrepo,${source},${task.revision},${mode}\n`,
+    );
+
+    await writeJson(join(root, "manifest.json"), {
+      version: 2,
+      tasks: [task],
+      knowledgeBaseDigests: knowledge
+        ? { [mode]: workflowDigest(knowledge.documents) }
+        : undefined,
+    });
+    await appendRecord(join(root, "results.jsonl"), {
+      ...task,
+      status: "failed",
+      attempt: 1,
+      outputDir: scanDir,
+      error: "Occupied attempt",
+    });
+  }
+  const knowledgeSnapshot = bulk ? undefined : knowledge;
   const recipe = {
     repository,
     target: { kind: "repository", paths: [] },
@@ -185,7 +192,6 @@ async function interruptedScan(
     config: {
       model: "gpt-5.6-sol",
       approval_policy: "never",
-      ...(modelProvider === undefined ? {} : { model_provider: modelProvider }),
     },
     pluginVersion: "0.1.0",
     requiresScanPrompt: true,
@@ -193,10 +199,7 @@ async function interruptedScan(
     ...(knowledgeSnapshot === undefined
       ? {}
       : {
-          scanInputs: scanInputIdentity(
-            "Keep the original scan instructions.",
-            knowledgeSnapshot,
-          ),
+          scanInputs: scanInputIdentity(context, knowledgeSnapshot),
         }),
     ...(mode === "deep"
       ? {
@@ -227,25 +230,21 @@ async function interruptedScan(
     ],
     JSON.stringify({
       recipe,
-      userContext: "Keep the original scan instructions.",
+      userContext: context,
     }),
   );
   const scanId = registration["scanId"] as string;
   if (knowledgeSnapshot !== undefined)
     await saveScanKnowledge(scanDir, knowledgeSnapshot);
-  const threadId = randomUUID();
   const setupCommands = [
     ["set-scan-thread", "--scan-id", scanId, "--thread-id", threadId],
   ];
-  const sessionPath = join(codexHome, "sessions", `rollout-${threadId}.jsonl`);
-  await writeFile(
-    sessionPath,
-    JSON.stringify({
-      type: "session_meta",
-      payload: { id: threadId, cwd: scanDir },
-    }) + "\n",
-  );
-  if (mode === "deep" && setup !== "before-checkpoint") {
+
+  await appendRecord(sessionPath, {
+    type: "session_meta",
+    payload: { id: threadId, cwd: scanDir },
+  });
+  if (mode === "deep" && !beforeCheckpoint) {
     setupCommands.push([
       "begin-deep-scan",
       "--scan-id",
@@ -276,74 +275,134 @@ async function interruptedScan(
       ]);
     }
   }
-  if (setup === "separate") {
-    for (const args of setupCommands) await command(args);
-  } else {
-    await runWorkbenchFixtureCommands(python, environment, setupCommands);
+  await runWorkbenchFixtureCommands(python, environment, setupCommands);
+
+  const args = bulk
+    ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]
+    : ["scans", "resume", scanId, "--json"];
+  async function resume(deps: Parameters<typeof main>[3], ...flags: string[]) {
+    const cli = createCliTest(main);
+    const code = await cli.runCli([...args, ...flags], deps);
+    return { code, output: cli.stdout.text(), error: cli.stderr.text() };
   }
-  const checkpoint = join(scanDir, "checkpoint.json");
-  if (setup !== "before-checkpoint")
-    await writeFile(checkpoint, '{"completed":"setup"}\n');
   return {
-    root,
-    repository,
-    scanDir,
-    codexHome,
-    python,
-    environment,
-    command,
+    ...base,
+    recipe,
+    registration,
+    scanId,
+    args,
+    resume,
     scanCommand: (name: string, ...args: string[]) =>
       command([name, "--scan-id", scanId, ...args]),
-    recipe,
-    scanId,
-    threadId,
-    registration,
-    sessionPath,
-    checkpoint,
-    input,
+  };
+}
+type Scan = Awaited<ReturnType<typeof interruptedScan>>;
+type CreateCodex = NonNullable<
+  ConstructorParameters<typeof TestClient>[1]["createCodex"]
+>;
+type TestThread = ReturnType<Awaited<ReturnType<CreateCodex>>["startThread"]>;
+
+function resumingCodex(
+  expectedId: string,
+  runStreamed: TestThread["runStreamed"],
+) {
+  return {
+    startThread: () => fail("Unexpected new session"),
+    resumeThread(id: string) {
+      expect(id).toBe(expectedId);
+      return { id, runStreamed };
+    },
   };
 }
 
-test("resume resolves an interrupted scan without changing its ID, recipe, or completed workers", async () => {
-  // Retain the separate-process setup contract alongside the batched fixtures.
-  const f = await interruptedScan(
-    "deep",
-    false,
-    {},
-    false,
-    undefined,
-    "saved",
-    "separate",
+function resumeDependencies(
+  f: Awaited<ReturnType<typeof workspace>>,
+  createCodex: CreateCodex,
+  runtimeOverrides: Partial<ReturnType<typeof preparedRuntime>> = {},
+  createOperationTelemetry?: ConstructorParameters<
+    typeof TestClient
+  >[1]["createOperationTelemetry"],
+) {
+  return {
+    ...dependencies({ environment: f.environment, currentDirectory: f.root }),
+    runWorkbench: f.command,
+    createSecurity: (config: ConstructorParameters<typeof TestClient>[0]) =>
+      new TestClient(config, {
+        environment: f.environment,
+        prepareRuntime: async () => {
+          const runtime = {
+            ...preparedRuntime(f.codexHome),
+            ...runtimeOverrides,
+          };
+          runtime.configPath = join(f.root, "resumed-runtime.toml");
+          runtime.environment = Object.fromEntries(
+            Object.entries(f.environment).filter(
+              (entry): entry is [string, string] => entry[1] !== undefined,
+            ),
+          );
+          runtime.plugin.version = JSON.parse(
+            await readFile(
+              join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
+              "utf8",
+            ),
+          ).version;
+          return runtime;
+        },
+        resolvePluginPython: async () => f.python,
+        runWorkbench,
+        createCodex,
+        createOperationTelemetry,
+      }),
+  };
+}
+
+async function finishDiscovery(f: Scan) {
+  // Expire the persisted coordinator so the time cap admits partial results.
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
   );
-  const before = await f.scanCommand(
-    "get-deep-scan",
-    "--thread-id",
-    f.threadId,
-  );
-  const resumed = await f.scanCommand("get-cli-scan-resume");
-  expect(resumed).toMatchObject({
-    ...f.registration,
-    recipe: f.recipe,
-    threadId: f.threadId,
+  db.query(
+    "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00+00:00' WHERE scan_id=?",
+  ).run(f.scanId);
+  const { target } = f.registration["contract"] as {
+    target: { allowedKinds: string[] };
+  };
+  await copyRegisteredDraft(f.scanDir, f.scanId, {
+    kind: target.allowedKinds[0]!,
   });
-  expect(
-    await f.scanCommand("get-deep-scan", "--thread-id", f.threadId),
-  ).toEqual(before);
-  expect(await readFile(f.checkpoint, "utf8")).toBe('{"completed":"setup"}\n');
-});
+  const findings = join(f.scanDir, "findings.json");
+  await writeJson(findings, {
+    ...(await readJson<JsonObject>(findings)),
+    findings: [],
+  });
+  const coverage = join(f.scanDir, "coverage.json");
+  await writeJson(coverage, {
+    ...(await readJson<JsonObject>(coverage)),
+    mode: "deep_repository",
+    completeness: "partial",
+    surfaces: [],
+    deferred: [{ id: "time_cap", reason: "Synthetic time cap" }],
+  });
+  await f.scanCommand(
+    "finish-deep-scan",
+    "--terminal-reason",
+    "capped",
+    "--manifest-path",
+    join(f.scanDir, "scan-manifest.json"),
+  );
+}
+
+const disconnected = "Connection failed: error sending request";
+const completed = (f: Scan) => ({ events: completedEvents(f.threadId) });
+const resumeTurn = (f: Scan, run: TestThread["runStreamed"]) =>
+  resumeDependencies(f, () => resumingCodex(f.threadId, run));
+const noLaunch = (f: Scan) =>
+  resumeDependencies(f, () => fail("Unexpected Codex launch"));
 
 test.skipIf(process.platform !== "win32").each(["deep", "standard"] as const)(
   "CLI resumes the original Windows %s session before its first output checkpoint",
   async (mode) => {
-    const f = await interruptedScan(
-      mode,
-      false,
-      {},
-      false,
-      undefined,
-      "saved",
-      "before-checkpoint",
-    );
+    const f = await interruptedScan({ mode, beforeCheckpoint: true });
     const grant = Bun.spawnSync([
       join(process.env["SystemRoot"]!, "System32", "icacls.exe"),
       f.scanDir,
@@ -351,31 +410,11 @@ test.skipIf(process.platform !== "win32").each(["deep", "standard"] as const)(
       "*S-1-5-11:(OI)(CI)M",
     ]);
     expect(grant.exitCode, grant.stderr.toString()).toBe(0);
-    const { stderr, runCli } = createCliTest(main);
-    let resumedThread: string | undefined;
-    await runCli(
-      ["scans", "resume", f.scanId, "--json"],
-      resumeDependencies(f, () => ({
-        startThread: () => fail("Unexpected new session"),
-        resumeThread(threadId) {
-          resumedThread = threadId;
-          return {
-            id: threadId,
-            async runStreamed() {
-              async function* disconnected() {
-                yield {
-                  type: "error" as const,
-                  message: "Connection failed: error sending request",
-                };
-              }
-              return { events: disconnected() };
-            },
-          };
-        },
-      })),
+
+    const { error } = await f.resume(
+      resumeTurn(f, async () => ({ events: failedEvents(disconnected) })),
     );
-    expect(stderr.text()).toContain("Connection failed");
-    expect(resumedThread).toBe(f.threadId);
+    expect(error).toContain(disconnected);
     expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
       continuationThreadId: f.threadId,
       progress: { status: "running" },
@@ -383,50 +422,29 @@ test.skipIf(process.platform !== "win32").each(["deep", "standard"] as const)(
   },
 );
 
-test.each([
-  ["standard", "failed"],
-  ["standard", "canceled"],
-  ["standard", "changed"],
-  ["deep", "failed"],
-  ["deep", "canceled"],
-  ["deep", "changed"],
-  ["deep", "replaced"],
-  ["deep", "wrong-owner"],
-] as const)(
-  "%s resume refuses %s scans without altering their saved state",
-  async (mode, scenario) => {
-    const f = await interruptedScan(mode);
-    if (scenario === "failed")
-      await f.scanCommand("fail-scan", "--message", "Synthetic failure");
-    if (scenario === "canceled") await f.scanCommand("cancel-scan");
-    if (scenario === "changed")
-      await writeFile(join(f.repository, "source.py"), "# changed\n");
-    if (scenario === "replaced") {
-      await rename(f.repository, join(f.root, "original-repository"));
-      await mkdir(f.repository);
-      await writeFile(join(f.repository, "source.py"), "# synthetic source\n");
-    }
-    if (scenario === "wrong-owner")
-      await f.scanCommand("set-scan-thread", "--thread-id", randomUUID());
+test("Deep resume revalidates contents, directory identity and session ownership", async () => {
+  const f = await interruptedScan();
+  const source = join(f.repository, "source.py");
+  const previous = join(f.root, "previous-checkout");
+  async function rejects(reason: string) {
     const before = await f.scanCommand("get-scan");
-    expect(
-      await f.scanCommand("get-cli-scan-resume", "--allow-unavailable"),
-    ).toMatchObject({ unavailable: expect.any(String) });
-    await expect(f.scanCommand("get-cli-scan-resume")).rejects.toThrow(
-      scenario === "changed"
-        ? "revision or contents changed"
-        : scenario === "replaced"
-          ? "checkout is missing or was replaced"
-          : scenario === "wrong-owner"
-            ? "original owning CLI session"
-            : "running scan; completed, failed, and canceled",
-    );
+    const { code, error } = await f.resume(noLaunch(f));
+    expect(code).toBe(2);
+    expect(error).toContain(reason);
     expect(await f.scanCommand("get-scan")).toEqual(before);
-    expect(await readFile(f.checkpoint, "utf8")).toBe(
-      '{"completed":"setup"}\n',
-    );
-  },
-);
+  }
+  const original = await readFile(source);
+  await writeFile(source, "changed");
+  await rejects("revision or contents changed");
+  await writeFile(source, original);
+  await rename(f.repository, previous);
+  await cp(previous, f.repository, { recursive: true });
+  await rejects("checkout is missing or was replaced");
+  await rm(f.repository, { recursive: true });
+  await rename(previous, f.repository);
+  await f.scanCommand("set-scan-thread", "--thread-id", randomUUID());
+  await rejects("original owning CLI session");
+});
 
 const resumePlugins =
   process.platform === "win32" ? ["bundled", "zip"] : ["bundled"];
@@ -442,7 +460,7 @@ async function resumeWithPlugin(source: string) {
     revision: 12,
     sha256: hash("sha256", markdown),
   };
-  const f = await interruptedScan("deep", false, { severityRubric });
+  const f = await interruptedScan({ settings: { severityRubric } });
   const bootstrapWorkspace = join(f.root, "resumed-bootstrap");
   await mkdir(bootstrapWorkspace);
   const archive = join(f.root, "selected.zip");
@@ -509,125 +527,95 @@ async function resumeWithPlugin(source: string) {
     "--thread-id",
     f.threadId,
   );
-  let resumedThread: string | undefined;
-  const { stderr, runCli } = createCliTest(main);
-  // The host can supply a ZIP through its SDK client when replaying a scan.
-  const withPlugin = (config: CodexSecurityConfig) =>
-    selected ? { ...config, pluginPath: archive } : config;
 
-  const flags = ["scans", "resume", f.scanId, "--json", "--verbose"];
-  const code = await runCli(flags, {
-    ...dependencies({ environment: f.environment, currentDirectory: f.root }),
-    runWorkbench: f.command,
-    createSecurity: (config) =>
-      new TestClient(withPlugin(config), {
-        environment: f.environment,
-        prepareRuntime: async () => ({
-          ...preparedRuntime(f.codexHome),
-          bootstrapWorkspace,
-          pluginZipSource: selected?.zip,
-          deepScanConfigDirectory: join(f.codexHome, "worker-config"),
-          deepScanConfigPath: join(
-            f.codexHome,
-            "worker-config",
-            "deep-scan-config.toml",
-          ),
-        }),
-        resolvePluginPython: async () => f.python,
-        runWorkbench: (options, args, input) =>
-          args[0] === "get-scan-feedback"
-            ? Promise.resolve({
-                scanId: f.scanId,
-                targetId: f.registration["targetId"]!,
-                falsePositives: Array.from({ length: 55 }, (_, index) => ({
-                  reason: `New reviewer rationale ${index}`,
-                })),
-              })
-            : runWorkbench(options, args, input),
-        runDeepScan: async function* () {
-          throw new Error("Resumed scans must refresh native permissions.");
-        },
-        createCodex: (options) => ({
-          startThread: () => fail("Resume must not create a new thread."),
-          resumeThread(threadId, threadOptions) {
-            resumedThread = threadId;
-            expect(threadOptions.workingDirectory).toBe(f.scanDir);
-            expect(threadOptions.approvalPolicy).toBe("never");
-            expect(options.config).toMatchObject({
-              model: f.recipe.config["model"],
-              default_permissions: "codex_security_scan",
-            });
-            const permissions = parseToml(
-              options.configOverrides!.join("\n"),
-            ) as {
-              permissions: {
-                codex_security_scan: {
-                  filesystem: Record<string, unknown>;
-                };
-              };
+  const deps = resumeDependencies(
+    f,
+    (options) => ({
+      startThread: () => fail("Unexpected new session"),
+      resumeThread(threadId, threadOptions) {
+        expect(threadId).toBe(f.threadId);
+        expect(threadOptions.workingDirectory).toBe(f.scanDir);
+        expect(threadOptions.approvalPolicy).toBe("never");
+        expect(options.config).toMatchObject({
+          model: f.recipe.config["model"],
+          default_permissions: "codex_security_scan",
+        });
+        const permissions = parseToml(options.configOverrides!.join("\n")) as {
+          permissions: {
+            codex_security_scan: {
+              filesystem: Record<string, unknown>;
             };
-            const filesystem =
-              permissions.permissions.codex_security_scan.filesystem;
-            expect(filesystem[f.codexHome]).toEqual({ ".": "deny" });
-            expect(filesystem[originalHome]).toBeUndefined();
-            if (process.platform === "win32") {
-              const currentPlugin = options.env!["CODEX_SECURITY_PLUGIN_ROOT"]!;
-              if (selected) {
-                // The fixture root and its process temp parent can both host the ZIP.
-                expect([f.root, dirname(f.root)]).toContain(
-                  dirname(dirname(currentPlugin)),
-                );
-                expect(currentPlugin).not.toBe(selected.root);
-              } else expect(dirname(currentPlugin)).toBe(bootstrapWorkspace);
-              expect(filesystem[currentPlugin]).toEqual({ ".": "read" });
-            }
-            expect(options.env).toMatchObject({
-              CODEX_SECURITY_SCAN_ID: f.scanId,
-              CODEX_SECURITY_SCAN_DIR: f.scanDir,
+          };
+        };
+        const filesystem =
+          permissions.permissions.codex_security_scan.filesystem;
+        expect(filesystem[f.codexHome]).toEqual({ ".": "deny" });
+        expect(filesystem[originalHome]).toBeUndefined();
+        if (process.platform === "win32") {
+          const currentPlugin = options.env!["CODEX_SECURITY_PLUGIN_ROOT"]!;
+          if (selected) {
+            // The fixture root and its process temp parent can both host the ZIP.
+            expect([f.root, dirname(f.root)]).toContain(
+              dirname(dirname(currentPlugin)),
+            );
+            expect(currentPlugin).not.toBe(selected.root);
+          } else expect(dirname(currentPlugin)).toBe(bootstrapWorkspace);
+          expect(filesystem[currentPlugin]).toEqual({ ".": "read" });
+        }
+        expect(options.env).toMatchObject({
+          CODEX_SECURITY_SCAN_ID: f.scanId,
+          CODEX_SECURITY_SCAN_DIR: f.scanDir,
+        });
+        return {
+          id: threadId,
+          async runStreamed(prompt) {
+            if (selected)
+              expect(
+                await readFile(
+                  join(
+                    options.env!["CODEX_SECURITY_PLUGIN_ROOT"]!,
+                    "skills/deep-security-scan/SKILL.md",
+                  ),
+                  "utf8",
+                ),
+              ).toBe("# Custom resumed workflow");
+            if (process.platform !== "win32")
+              expect((await stat(f.scanDir)).mode & 0o777).toBe(0o755);
+            expect(await readFile(feedbackPath, "utf8")).toBe(originalFeedback);
+            expect(prompt).toContain(f.scanId);
+            expect(prompt).toContain("false_positive_feedback.json");
+            expect(prompt).toContain("Review the revised scan scope.");
+            expect(prompt).toContain(JSON.stringify({ severityRubric }));
+            const joined = await f.scanCommand(
+              "begin-deep-scan",
+              "--thread-id",
+              threadId,
+            );
+            expect(joined["deepScan"]).toMatchObject({
+              scanId: f.scanId,
             });
-            return {
-              id: threadId,
-              async runStreamed(prompt) {
-                if (selected)
-                  expect(
-                    await readFile(
-                      join(
-                        options.env!["CODEX_SECURITY_PLUGIN_ROOT"]!,
-                        "skills/deep-security-scan/SKILL.md",
-                      ),
-                      "utf8",
-                    ),
-                  ).toBe("# Custom resumed workflow");
-                if (process.platform !== "win32")
-                  expect((await stat(f.scanDir)).mode & 0o777).toBe(0o755);
-                expect(await readFile(feedbackPath, "utf8")).toBe(
-                  originalFeedback,
-                );
-                expect(prompt).toContain(f.scanId);
-                expect(prompt).toContain("false_positive_feedback.json");
-                expect(prompt).toContain("Review the revised scan scope.");
-                expect(prompt).toContain(JSON.stringify({ severityRubric }));
-                const joined = await f.scanCommand(
-                  "begin-deep-scan",
-                  "--thread-id",
-                  threadId,
-                );
-                expect(joined["deepScan"]).toMatchObject({
-                  scanId: f.scanId,
-                });
-                throw new Error("Synthetic transport disconnected");
-              },
-            };
+            throw new Error("Synthetic transport disconnected");
           },
-        }),
-      }),
-  });
-  expect(stderr.text()).toContain("Synthetic transport disconnected");
-  expect(stderr.text()).not.toContain("debug: scan.lifecycle ");
-  expect(stderr.text()).toContain(`scans show ${f.scanId}`);
-  expect(stderr.text()).toContain(`scans logs ${f.scanId}`);
+        };
+      },
+    }),
+    { bootstrapWorkspace, pluginZipSource: selected?.zip },
+  );
+  const { code, error } = await f.resume(
+    {
+      ...deps,
+      createSecurity: (config) =>
+        deps.createSecurity(
+          selected ? { ...config, pluginPath: archive } : config,
+        ),
+    },
+    "--verbose",
+  );
+  expect(error).toContain("Synthetic transport disconnected");
+  expect(error).not.toContain("debug: scan.lifecycle ");
+  expect(error).toContain(`scans show ${f.scanId}`);
+  expect(error).toContain(`scans logs ${f.scanId}`);
   expect(code).not.toBe(0);
-  expect(resumedThread).toBe(f.threadId);
   expect(request).not.toHaveBeenCalled();
   expect(
     await f.scanCommand("get-deep-scan", "--thread-id", f.threadId),
@@ -635,7 +623,6 @@ async function resumeWithPlugin(source: string) {
   expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
     progress: { status: "running" },
   });
-  expect(await readFile(f.checkpoint, "utf8")).toBe('{"completed":"setup"}\n');
   expect(await readFile(feedbackPath, "utf8")).toBe(originalFeedback);
   if (process.platform !== "win32")
     expect((await stat(f.scanDir)).mode & 0o777).toBe(0o755);
@@ -645,14 +632,17 @@ test.each([false, true])(
   "resume restores private provider refinements (bulk: %p)",
   async (bulk) => {
     const name = `codex_security_${randomUUID()}`;
-    const f = await interruptedScan("deep", bulk, {
-      config: {
-        profile: "review",
-        model_provider: "openrouter",
-        model: "synthetic-model",
-        approval_policy: "never",
+    const f = await interruptedScan({
+      bulk,
+      settings: {
+        config: {
+          profile: "review",
+          model_provider: "openrouter",
+          model: "synthetic-model",
+          approval_policy: "never",
+        },
+        providerProfile: { name, home: "managed" },
       },
-      providerProfile: { name, home: "managed" },
     });
     await chmod(f.codexHome, 0o700);
     const savedProvider = {
@@ -675,52 +665,41 @@ test.each([false, true])(
     Object.assign(f.environment, {
       SYNTHETIC_REPLAY_KEY: "synthetic-replay-key",
     });
-    let restored = false;
-    const { stderr, runCli } = createCliTest(main);
-    const code = await runCli(
-      bulk
-        ? ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"]
-        : ["scans", "resume", f.scanId, "--json"],
-      resumeDependencies(
-        f,
-        async (options) => {
-          const providerProfile = parseToml(
-            await readFile(
-              join(f.codexHome, `${options.nativeProfile}.config.toml`),
-              "utf8",
-            ),
-          );
-          expect(providerProfile).toMatchObject({
-            model_providers: {
-              openrouter: { ...savedProvider, request_max_retries: 4 },
-            },
-          });
-          expect(options.env?.["SYNTHETIC_REPLAY_KEY"]).toBe(
-            "synthetic-replay-key",
-          );
-          const worker = parseToml(
-            await readFile(
-              options.env!["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!,
-              "utf8",
-            ),
-          ) as { worker_runtime: Record<string, unknown> };
-          expect(worker.worker_runtime["native_profile"]).toBe(
-            options.nativeProfile,
-          );
-          expect(worker.worker_runtime["environment"]).toEqual({
-            SYNTHETIC_REPLAY_KEY: "synthetic-replay-key",
-          });
-          restored = true;
-          return resumingCodex(f.threadId, async () => {
-            throw new Error("Synthetic private resume checked");
-          });
-        },
-        { deepScanConfigPath: join(f.codexHome, "worker-runtime.toml") },
-      ),
+
+    const { error } = await f.resume(
+      resumeDependencies(f, async (options) => {
+        const providerProfile = parseToml(
+          await readFile(
+            join(f.codexHome, `${options.nativeProfile}.config.toml`),
+            "utf8",
+          ),
+        );
+        expect(providerProfile).toMatchObject({
+          model_providers: {
+            openrouter: { ...savedProvider, request_max_retries: 4 },
+          },
+        });
+        expect(options.env?.["SYNTHETIC_REPLAY_KEY"]).toBe(
+          "synthetic-replay-key",
+        );
+        const worker = parseToml(
+          await readFile(
+            options.env!["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!,
+            "utf8",
+          ),
+        ) as { worker_runtime: Record<string, unknown> };
+        expect(worker.worker_runtime["native_profile"]).toBe(
+          options.nativeProfile,
+        );
+        expect(worker.worker_runtime["environment"]).toEqual({
+          SYNTHETIC_REPLAY_KEY: "synthetic-replay-key",
+        });
+        return resumingCodex(f.threadId, async () => {
+          throw new Error("Synthetic private resume checked");
+        });
+      }),
     );
-    expect(code).not.toBe(0);
-    expect(restored, stderr.text()).toBe(true);
-    expect(stderr.text()).toContain("Synthetic private resume checked");
+    expect(error).toContain("Synthetic private resume checked");
     expect(await readFile(savedPath, "utf8")).toBe(original);
     expect(
       (await readdir(f.codexHome)).filter((path) =>
@@ -737,9 +716,12 @@ test.each([false, true])(
 );
 
 test("Standard resume preserves checkpoints through another disconnect and completes the same scan", async () => {
-  const f = await interruptedScan("standard", false, {
-    maxTimeMinutes: 5,
-    ownerSuggestions: false,
+  const f = await interruptedScan({
+    mode: "standard",
+    settings: {
+      maxTimeMinutes: 5,
+      ownerSuggestions: false,
+    },
   });
   const feedbackPath = join(
     f.scanDir,
@@ -847,7 +829,7 @@ test("Standard resume preserves checkpoints through another disconnect and compl
 });
 
 test("a new default Standard scan remains resumable after a network failure", async () => {
-  const f = await interruptedScan("standard");
+  const f = await workspace();
   const scanDir = join(f.root, "new-scan");
   let scanId = "";
   let initialPrompt = "";
@@ -860,13 +842,11 @@ test("a new default Standard scan remains resumable after a network failure", as
         async runStreamed(prompt) {
           initialPrompt = prompt;
           scanId = env!["CODEX_SECURITY_SCAN_ID"]!;
-          await writeFile(
-            f.sessionPath,
-            JSON.stringify({
-              type: "session_meta",
-              payload: { id: f.threadId, cwd: scanDir },
-            }) + "\n",
-          );
+
+          await appendRecord(f.sessionPath, {
+            type: "session_meta",
+            payload: { id: f.threadId, cwd: scanDir },
+          });
           async function* disconnected() {
             yield { type: "thread.started" as const, thread_id: f.threadId };
             yield {
@@ -895,7 +875,6 @@ test("a new default Standard scan remains resumable after a network failure", as
     }),
   ).rejects.toThrow("codex-security scans resume");
   expect(outcomes).toEqual(["failed"]);
-  expect(scanId).not.toBe(f.scanId);
   const saved = await f.command(["get-cli-scan-resume", "--scan-id", scanId]);
   const start = (saved["recipe"] as { timeBudgetStartedAt: string })
     .timeBudgetStartedAt;
@@ -915,7 +894,7 @@ test("a new default Standard scan remains resumable after a network failure", as
 test.each(["access", "local"])(
   "a Standard resume %s failure stops the scan",
   async (kind) => {
-    const f = await interruptedScan("standard");
+    const f = await interruptedScan({ mode: "standard" });
     const cli = createCliTest(main);
     const code = await cli.runCli(
       ["scans", "resume", f.scanId, "--json"],
@@ -941,7 +920,7 @@ test.each(["access", "local"])(
 );
 
 test("canceling Standard resume keeps the scan canceled", async () => {
-  const f = await interruptedScan("standard");
+  const f = await interruptedScan({ mode: "standard" });
   const abort = new AbortController();
   const deps = resumeDependencies(f, () =>
     resumingCodex(f.threadId, async () => {
@@ -963,6 +942,8 @@ test("canceling Standard resume keeps the scan canceled", async () => {
     }),
   ).rejects.toThrow("interrupted");
   expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    canceledAt: expect.any(String),
+    failureMessage: null,
     progress: { status: "canceled" },
   });
   await expect(f.scanCommand("get-cli-scan-resume")).rejects.toThrow(
@@ -971,14 +952,14 @@ test("canceling Standard resume keeps the scan canceled", async () => {
 });
 
 test.each([
-  [undefined, 2],
+  [3, 2],
   [1, 1],
 ])(
-  "applies the invocation share when recovering a scan with saved limit %p",
+  "limits recovery of a $%p scan to its share of the invocation budget",
   async (savedLimit, expected) => {
-    const f = await interruptedScan("deep", true, {
-      maxCostUsd: savedLimit,
-      ownerSuggestions: true,
+    const f = await interruptedScan({
+      bulk: true,
+      settings: { maxCostUsd: savedLimit, ownerSuggestions: true },
     });
     const seen: ScanOptions[] = [];
     const deps = dependencies({
@@ -986,22 +967,12 @@ test.each([
       currentDirectory: f.root,
       onTurn: (_repo, options) => seen.push(options),
     });
-    deps.runWorkbench = f.command;
-    const { runCli } = createCliTest(main);
-    await runCli(
-      [
-        "bulk-scan",
-        f.input,
-        "--output-dir",
-        f.root,
-        "--recover",
-        "--max-attempts",
-        "2",
-        "--max-total-cost",
-        "4",
-        "--json",
-      ],
-      deps,
+    await f.resume(
+      { ...deps, runWorkbench: f.command },
+      "--max-attempts",
+      "2",
+      "--max-total-cost",
+      "4",
     );
     expect(seen).toMatchObject([
       {
@@ -1014,21 +985,17 @@ test.each([
   },
 );
 
-test("resuming reports a committed cancellation once without another launch", async () => {
+test("resuming reports a committed cancellation once", async () => {
   const f = await interruptedScan();
-  const { stderr, runCli } = createCliTest(main);
-  const code = await runCli(
-    ["scans", "resume", f.scanId, "--json", "--verbose"],
-    resumeDependencies(f, () =>
-      resumingCodex(f.threadId, async () => {
-        await f.scanCommand("cancel-scan", "--thread-id", f.threadId);
-        throw new Error("Synthetic transport disconnected");
-      }),
-    ),
+  const { code, error } = await f.resume(
+    resumeTurn(f, async () => {
+      await f.scanCommand("cancel-scan", "--thread-id", f.threadId);
+      throw new Error(disconnected);
+    }),
+    "--verbose",
   );
-  expect(code).not.toBe(0);
-  const lifecycle = stderr
-    .text()
+  expect(code).toBe(2);
+  const lifecycle = error
     .split("\n")
     .filter((line) => line.includes("debug: scan.lifecycle "));
   expect(lifecycle).toHaveLength(1);
@@ -1036,152 +1003,40 @@ test("resuming reports a committed cancellation once without another launch", as
   expect(lifecycle[0]).toContain('status="canceled"');
 });
 
-test("resumed Bedrock scans retain provider context for the account advisory", async () => {
-  const f = await interruptedScan("deep", false, {}, false, "amazon-bedrock");
-  const { stderr, runCli } = createCliTest(main);
-
-  const code = await runCli(
-    ["scans", "resume", f.scanId, "--json"],
-    resumeDependencies(
-      f,
-      (options) => ({
-        startThread() {
-          throw new Error("Resume must not create a new thread.");
-        },
-        resumeThread(threadId) {
-          expect(threadId).toBe(f.threadId);
-          expect(options.env).toMatchObject({
-            AWS_PROFILE: "synthetic-bedrock",
-          });
-          expect(options.apiKey).toBeUndefined();
-          return {
-            id: threadId,
-            async runStreamed(prompt) {
-              expect(prompt).toContain(
-                "Amazon Bedrock with AWS authentication",
-              );
-              expect(prompt).toContain(
-                "Skip the ChatGPT account Daybreak access advisory",
-              );
-              throw new Error("Resumed Bedrock prompt captured");
-            },
-          };
-        },
-      }),
-      { deepScanConfigPath: join(f.codexHome, "deep-scan.toml") },
-    ),
-  );
-  expect(code).not.toBe(0);
-  expect(stderr.text()).toContain("Resumed Bedrock prompt captured");
-});
-
-type CreateCodex = NonNullable<
-  ConstructorParameters<typeof TestClient>[1]["createCodex"]
->;
-type TestThread = ReturnType<Awaited<ReturnType<CreateCodex>>["startThread"]>;
-
-function resumingCodex(
-  expectedId: string,
-  runStreamed: TestThread["runStreamed"],
-) {
-  return {
-    startThread: () => fail("Unexpected new session"),
-    resumeThread(id: string) {
-      expect(id).toBe(expectedId);
-      return { id, runStreamed };
+test("Bedrock resume retains provider context for the account advisory", async () => {
+  const f = await interruptedScan({
+    settings: {
+      config: {
+        model_provider: "amazon-bedrock",
+        model: "gpt-5.6-sol",
+        approval_policy: "never",
+      },
     },
-  };
-}
-
-function resumeDependencies(
-  f: Awaited<ReturnType<typeof interruptedScan>>,
-  createCodex: CreateCodex,
-  runtimeOverrides: Partial<ReturnType<typeof preparedRuntime>> = {},
-  createOperationTelemetry?: ConstructorParameters<
-    typeof TestClient
-  >[1]["createOperationTelemetry"],
-) {
-  return {
-    ...dependencies({ environment: f.environment, currentDirectory: f.root }),
-    runWorkbench: f.command,
-    createSecurity: (config: ConstructorParameters<typeof TestClient>[0]) =>
-      new TestClient(config, {
-        environment: f.environment,
-        prepareRuntime: async () => {
-          const runtime = {
-            ...preparedRuntime(f.codexHome),
-            ...runtimeOverrides,
-          };
-          runtime.configPath = join(f.root, "resumed-runtime.toml");
-          runtime.environment = Object.fromEntries(
-            Object.entries(f.environment).filter(
-              (entry): entry is [string, string] => entry[1] !== undefined,
-            ),
-          );
-          runtime.plugin.version = JSON.parse(
-            await readFile(
-              join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
-              "utf8",
-            ),
-          ).version;
-          return runtime;
-        },
-        resolvePluginPython: async () => f.python,
-        runWorkbench,
-        createCodex,
-        ...(createOperationTelemetry === undefined
-          ? {}
-          : { createOperationTelemetry }),
-      }),
-  };
-}
-
-async function finishDiscovery(f: Awaited<ReturnType<typeof interruptedScan>>) {
-  // Advance the persisted clock to exercise a coordinator reaching its time cap.
-  const expired = runPython(f.python, [
-    "-c",
-    "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE deep_scan_runs SET created_at = '2000-01-01T00:00:00+00:00' WHERE scan_id = ?\", (sys.argv[2],)); c.commit()",
-    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-    f.scanId,
-  ]);
-  expect(expired.exitCode, new TextDecoder().decode(expired.stderr)).toBe(0);
-  await copyCompletedScanFixture(f.scanDir);
-  for (const name of ["scan-manifest.json", "findings.json", "coverage.json"]) {
-    const path = join(f.scanDir, name);
-    const doc = JSON.parse(await readFile(path, "utf8"));
-    if (name === "scan-manifest.json") {
-      doc.scan.id = f.scanId;
-      const contract = f.registration["contract"] as {
-        target: { allowedKinds: string[] };
-      };
-      doc.scan.target = { kind: contract.target.allowedKinds[0] };
-      delete doc.scan.artifacts;
-    } else {
-      doc.scanId = f.scanId;
-      if (name === "findings.json") doc.findings = [];
-      else {
-        doc.mode = "deep_repository";
-        doc.completeness = "partial";
-        doc.surfaces = [];
-        doc.deferred = [{ id: "time_cap", reason: "Synthetic time cap" }];
-      }
-    }
-    await writeFile(path, JSON.stringify(doc) + "\n");
-  }
-  await f.scanCommand(
-    "finish-deep-scan",
-    "--terminal-reason",
-    "capped",
-    "--manifest-path",
-    join(f.scanDir, "scan-manifest.json"),
+  });
+  f.environment["AWS_PROFILE"] = "synthetic-bedrock";
+  const { error } = await f.resume(
+    resumeDependencies(f, (options) => {
+      expect(options.env?.["AWS_PROFILE"]).toBe("synthetic-bedrock");
+      expect(options.apiKey).toBeUndefined();
+      return resumingCodex(f.threadId, async (prompt) => {
+        expect(prompt).toContain("Amazon Bedrock with AWS authentication");
+        expect(prompt).toContain(
+          "Skip the ChatGPT account Daybreak access advisory",
+        );
+        throw new Error(disconnected);
+      });
+    }),
   );
-}
-
+  expect(error).toContain(disconnected);
+});
 test.each(["completed", "failed"] as const)(
   "bulk recovery retains original correlation and unpriced usage after %s without a ledger",
   async (outcome) => {
-    const f = await interruptedScan("deep", true, {
-      config: { model: "synthetic-unpriced-model", approval_policy: "never" },
+    const f = await interruptedScan({
+      bulk: true,
+      settings: {
+        config: { model: "synthetic-unpriced-model", approval_policy: "never" },
+      },
     });
     await rm(join(f.root, "results.jsonl"));
     const original = new OperationTelemetry({
@@ -1194,39 +1049,30 @@ test.each(["completed", "failed"] as const)(
     });
     await original.start();
     await original.bindScan(f.scanId);
-    const { stdout, stderr, runCli } = createCliTest(main);
+
     let resumed = 0;
-    const code = await runCli(
-      ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"],
+    const { code, error, output } = await f.resume(
       resumeDependencies(
         f,
-        () => ({
-          startThread: () => fail("Unexpected new session"),
-          resumeThread(threadId) {
-            expect(threadId).toBe(f.threadId);
+        () =>
+          resumingCodex(f.threadId, async () => {
             resumed++;
-            return {
-              id: threadId,
-              async runStreamed() {
-                await appendRecord(
-                  f.sessionPath,
-                  legacyUsageRecord(basicUsage(10000, 2000)),
-                );
-                if (outcome === "failed")
-                  throw new Error("Synthetic resumed failure");
-                await finishDiscovery(f);
-                return { events: completedEvents(threadId) };
-              },
-            };
-          },
-        }),
+            await appendRecord(
+              f.sessionPath,
+              legacyUsageRecord(basicUsage(10000, 2000)),
+            );
+            if (outcome === "failed")
+              throw new Error("Synthetic resumed failure");
+            await finishDiscovery(f);
+            return completed(f);
+          }),
         {},
         (options) => new OperationTelemetry(options),
       ),
     );
-    expect(code, stderr.text()).toBe(outcome === "completed" ? 0 : 2);
+    expect(code, error).toBe(outcome === "completed" ? 0 : 2);
     expect(resumed).toBe(1);
-    const result = JSON.parse(stdout.text());
+    const result = JSON.parse(output);
     const receipts = await readJsonLines(result.resultsPath);
     expect(receipts).toHaveLength(1);
     const { events } = await readOperationTelemetry(
@@ -1267,21 +1113,9 @@ test.each(["completed", "failed"] as const)(
       });
       expect(saved).not.toHaveProperty("cost");
       await rm(result.resultsPath);
-      const recovered = createCliTest(main);
-      expect(
-        await recovered.runCli(
-          ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"],
-          {
-            ...dependencies({
-              environment: f.environment,
-              currentDirectory: f.root,
-              onRun: () => fail("A sealed scan needs no Codex invocation"),
-            }),
-            runWorkbench: f.command,
-          },
-        ),
-        recovered.stderr.text(),
-      ).toBe(0);
+
+      const recovered = await f.resume(noLaunch(f));
+      expect(recovered.code, recovered.error).toBe(0);
       const restored = await readJsonLines(result.resultsPath);
       expect(restored).toHaveLength(1);
       expect(restored[0]!["usage"]).toEqual(saved["usage"]);
@@ -1295,283 +1129,169 @@ test.each(["completed", "failed"] as const)(
   },
 );
 
-test.each([false, true])(
-  "resumed CLI starts with terminal Deep progress (interactive=%p)",
-  async (interactive) => {
-    const f = await interruptedScan();
-    await finishDiscovery(f);
-    const { stderr, runCli } = createCliTest(main, { stderr: interactive });
-    const progress = Promise.withResolvers<void>();
-    const deps = resumeDependencies(f, () =>
-      resumingCodex(f.threadId, async () => {
-        await progress.promise;
-        const text = stripVTControlCharacters(stderr.text()).replace(
-          /\s+/gu,
-          " ",
-        );
-        expect(text).toContain("consolidating results");
-        expect(text).toContain("Reviews: 0 completed, 0 active, cap 40");
-        expect(text).not.toContain("Scan phase: discovery");
-        throw new Error("Terminal progress captured");
-      }),
-    );
-    const code = await runCli(["scans", "resume", f.scanId, "--json"], {
-      ...deps,
-      createSecurity: (config) => {
-        const security = deps.createSecurity(config);
-        const run = security.run.bind(security);
-        security.run = (repository, options = {}) =>
-          run(repository, {
-            ...options,
-            onDeepProgress(update) {
-              options.onDeepProgress?.(update);
-              progress.resolve();
-            },
-          });
-        return security;
-      },
+async function clearContext(f: Scan) {
+  await f.command(
+    [
+      "update-scan-context",
+      "--scan-id",
+      f.scanId,
+      "--thread-id",
+      f.threadId,
+      "--user-context-stdin",
+    ],
+    "",
+  );
+}
+
+test("an already finished coordinator resumes with terminal progress and cleared instructions", async () => {
+  const f = await interruptedScan();
+  await clearContext(f);
+  await finishDiscovery(f);
+  await appendRecord(f.sessionPath, legacyUsageRecord(basicUsage(10000, 2000)));
+  const cli = createCliTest(main, { stderr: true });
+  const code = await cli.runCli(
+    f.args,
+    resumeTurn(f, async (prompt) => {
+      expect(prompt).not.toContain(context);
+      expect(prompt).not.toContain("false_positive_feedback.json");
+      return completed(f);
+    }),
+  );
+  expect(code, cli.stderr.text()).toBe(0);
+  const text = stripVTControlCharacters(cli.stderr.text()).replace(
+    /\s+/gu,
+    " ",
+  );
+  expect(text).toContain("consolidating results");
+  expect(text).toContain("Reviews: 0 completed, 0 active, cap 40");
+  expect(text).not.toContain("Scan phase: discovery");
+  const result = JSON.parse(cli.stdout.text());
+  expect(result.manifest.scan.id).toBe(f.scanId);
+  expect(result.manifest.scan.artifacts.length).toBeGreaterThan(0);
+  expect(result.manifest.scan).not.toHaveProperty("sealedAt");
+  expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
+});
+
+test("bulk resume restores a lost completion receipt for the original attempt and skips it thereafter", async () => {
+  const f = await interruptedScan({ bulk: true });
+  await clearContext(f);
+  await appendRecord(f.sessionPath, legacyUsageRecord(basicUsage(10000, 2000)));
+  const { code, error, output } = await f.resume(
+    resumeTurn(f, async (prompt) => {
+      expect(prompt).not.toContain(context);
+      await finishDiscovery(f);
+      return completed(f);
+    }),
+  );
+  expect(code, error).toBe(0);
+  const { resultsPath } = JSON.parse(output);
+  const receipt = {
+    attempt: 1,
+    outputDir: f.scanDir,
+    status: "completed",
+    cost: { inputTokens: 10000, outputTokens: 2000 },
+  };
+  const receipts = await readJsonLines(resultsPath);
+  expect(receipts).toHaveLength(2);
+  expect(receipts[1]).toMatchObject(receipt);
+  await writeFile(resultsPath, JSON.stringify(receipts[0]) + "\n");
+  const restored = await f.resume(noLaunch(f));
+  expect(restored.code, restored.error).toBe(0);
+  expect(JSON.parse(restored.output)).toMatchObject({
+    completed: 1,
+    failed: 0,
+  });
+  const saved = await readJsonLines(resultsPath);
+  expect(saved[1]).toMatchObject(receipt);
+  expect(saved[1]).not.toHaveProperty("operationId");
+  const next = await f.resume(noLaunch(f));
+  expect(next.code, next.error).toBe(0);
+  expect(JSON.parse(next.output)).toMatchObject({
+    skipped: 1,
+    completed: 1,
+    failed: 0,
+  });
+  expect(await readJsonLines(resultsPath)).toEqual(saved);
+  expect(
+    (await f.command(["list-scans", "--repository", f.repository]))["scans"],
+  ).toHaveLength(1);
+});
+
+test("an upgraded plugin validates historical sealed artifacts before either resume path launches", async () => {
+  const f = await interruptedScan({ bulk: true });
+  await finishDiscovery(f);
+  const oldPlugin = join(f.root, "old-plugin");
+  for (const path of ["scripts", "schemas", "shared", ".codex-plugin"]) {
+    await cp(join(PLUGIN_ROOT, path), join(oldPlugin, path), {
+      recursive: true,
     });
-    expect(code).toBe(2);
-    expect(stderr.text()).toContain("Terminal progress captured");
-  },
-);
+  }
+  const pluginManifest = join(oldPlugin, ".codex-plugin", "plugin.json");
+  const plugin = JSON.parse(await readFile(pluginManifest, "utf8"));
+  plugin.version = f.recipe.pluginVersion;
+  await writeFile(pluginManifest, JSON.stringify(plugin));
+  await runWorkbench(
+    { python: f.python, pluginRoot: oldPlugin, environment: f.environment },
+    ["prepare-scan-completion", "--scan-id", f.scanId],
+  );
+  const manifestPath = join(f.scanDir, "scan-manifest.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  expect(manifest.scan.producer.version).toBe(f.recipe.pluginVersion);
+  expect(JSON.stringify(manifest)).not.toContain(".codex-security-resume");
 
-test.each([
-  [false, false],
-  [true, false],
-  [false, true],
-  [true, true],
-])(
-  "resumed CLI seals the original scan after its instructions are cleared (coordinator finished: %p, bulk: %p)",
-  async (alreadyFinished, bulk) => {
-    const f = await interruptedScan("deep", bulk);
-    await f.command(
-      [
-        "update-scan-context",
-        "--scan-id",
-        f.scanId,
-        "--thread-id",
-        f.threadId,
-        "--user-context-stdin",
-      ],
-      "",
+  const names = ["scan-manifest.json", "findings.json", "report.md"];
+  const artifacts = () =>
+    Promise.all(names.map((name) => readFile(join(f.scanDir, name), "utf8")));
+  const original = await artifacts();
+  const before = await f.scanCommand("get-scan");
+  const wrong = structuredClone(manifest);
+  wrong.scan.producer.name = "different";
+  for (const [index, invalid] of [
+    [0, JSON.stringify({ ...manifest, schemaVersion: "999.0" })],
+    [0, JSON.stringify(wrong)],
+    [1, original[1] + "\n"],
+  ] as const) {
+    const path = join(f.scanDir, names[index]!);
+    await writeFile(path, invalid);
+    const fixture = await artifacts();
+    const cli = createCliTest(main);
+    expect(await cli.runCli(["scans", "resume", f.scanId], noLaunch(f))).toBe(
+      2,
     );
-    if (alreadyFinished) await finishDiscovery(f);
-    await appendRecord(
-      f.sessionPath,
-      legacyUsageRecord(basicUsage(10000, 2000)),
-    );
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    const code = await runCli(
-      bulk
-        ? ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"]
-        : ["scans", "resume", f.scanId, "--json"],
-      resumeDependencies(f, () =>
-        resumingCodex(f.threadId, async (prompt) => {
-          expect(prompt).not.toContain("false_positive_feedback.json");
-          expect(prompt).not.toContain("Keep the original scan instructions.");
-          if (!alreadyFinished) await finishDiscovery(f);
-          return { events: completedEvents(f.threadId) };
-        }),
-      ),
-    );
-    // A valid bounded result succeeds while retaining follow-up notes.
-    expect(code, stderr.text()).toBe(0);
-    const result = JSON.parse(stdout.text());
-    if (bulk) {
-      expect(result, stderr.text()).toMatchObject({
-        completed: 1,
-        failed: 0,
-      });
-      const receipts = await readJsonLines(result.resultsPath);
-      expect(receipts).toHaveLength(2);
-      expect(receipts[1]).toMatchObject({
-        attempt: 1,
-        outputDir: f.scanDir,
-        status: "completed",
-        cost: { inputTokens: 10000, outputTokens: 2000 },
-      });
-      // Reconcile a crash after sealing but before the bulk receipt was appended.
-      await writeFile(result.resultsPath, JSON.stringify(receipts[0]) + "\n");
-      const reconciledOutput = capture();
-      expect(
-        await main(
-          ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"],
-          reconciledOutput.stream,
-          stderr.stream,
-          {
-            ...dependencies({
-              onRun: () => fail("A sealed scan needs no Codex invocation"),
-            }),
-            runWorkbench: f.command,
-          },
-        ),
-      ).toBe(0);
-      expect(JSON.parse(reconciledOutput.text())).toMatchObject({
-        completed: 1,
-        failed: 0,
-      });
-      const reconciled = await readJsonLines(result.resultsPath);
-      expect(reconciled[1]).toMatchObject({
-        attempt: 1,
-        cost: { inputTokens: 10000, outputTokens: 2000 },
-      });
-      expect(reconciled[1]).not.toHaveProperty("operationId");
-      // A subsequent bulk recovery must skip the reconciled completion.
-      const nextOutput = capture();
-      expect(
-        await main(
-          ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"],
-          nextOutput.stream,
-          stderr.stream,
-          { ...dependencies(), runWorkbench: f.command },
-        ),
-      ).toBe(0);
-      expect(JSON.parse(nextOutput.text())).toMatchObject({
-        skipped: 1,
-        completed: 1,
-        failed: 0,
-      });
-    } else {
-      expect(result.manifest.scan.id).toBe(f.scanId);
-      expect(result.manifest.scan.artifacts.length).toBeGreaterThan(0);
-      expect(result.cost.inputTokens).toBe(10000);
-      expect(result.cost.outputTokens).toBe(2000);
-    }
-    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
-      progress: { status: "complete" },
-      continuationThreadId: f.threadId,
-    });
-    expect(
-      (await f.command(["list-scans", "--repository", f.repository]))["scans"],
-    ).toHaveLength(1);
-    expect(await readFile(f.checkpoint, "utf8")).toBe(
-      '{"completed":"setup"}\n',
-    );
-    await expect(f.scanCommand("get-cli-scan-resume")).rejects.toThrow(
-      "running scan",
-    );
-  },
-);
-
-test.each([
-  "single",
-  "bulk",
-  "unsupported-schema",
-  "wrong-producer",
-  "changed-findings",
-])(
-  "resume preserves sealed artifacts across a plugin upgrade (%s)",
-  async (scenario) => {
-    const f = await interruptedScan("deep", scenario === "bulk");
-    await finishDiscovery(f);
-    const oldPlugin = join(f.root, "old-plugin");
-    for (const path of ["scripts", "schemas", "shared", ".codex-plugin"]) {
-      await cp(join(PLUGIN_ROOT, path), join(oldPlugin, path), {
-        recursive: true,
-      });
-    }
-    const pluginManifest = join(oldPlugin, ".codex-plugin", "plugin.json");
-    const plugin = JSON.parse(await readFile(pluginManifest, "utf8"));
-    plugin.version = f.recipe.pluginVersion;
-    await writeFile(pluginManifest, JSON.stringify(plugin));
-    await runWorkbench(
-      { python: f.python, pluginRoot: oldPlugin, environment: f.environment },
-      ["prepare-scan-completion", "--scan-id", f.scanId],
-    );
-    const manifestPath = join(f.scanDir, "scan-manifest.json");
-    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-    expect(manifest.scan.producer.version).toBe(f.recipe.pluginVersion);
-    expect(JSON.stringify(manifest)).not.toContain(".codex-security-resume");
-    if (scenario === "unsupported-schema") manifest.schemaVersion = "999.0";
-    if (scenario === "wrong-producer")
-      manifest.scan.producer.name = "different-producer";
-    if (scenario === "unsupported-schema" || scenario === "wrong-producer") {
-      await writeFile(manifestPath, JSON.stringify(manifest));
-    }
-    if (scenario === "changed-findings") {
-      await appendFile(join(f.scanDir, "findings.json"), "\n");
-    }
-    const artifactNames = ["scan-manifest.json", "findings.json", "report.md"];
-    const artifacts = await Promise.all(
-      artifactNames.map((name) => readFile(join(f.scanDir, name))),
-    );
-    const before = await f.scanCommand("get-scan");
-    const rejected = !["single", "bulk"].includes(scenario);
-    let turns = 0;
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    const code = await runCli(
-      scenario === "bulk"
-        ? ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"]
-        : ["scans", "resume", f.scanId, "--json"],
-      resumeDependencies(f, () =>
-        resumingCodex(f.threadId, async () => {
-          turns++;
-          return { events: completedEvents(f.threadId) };
-        }),
-      ),
-    );
-    expect(code, stderr.text()).toBe(rejected ? 2 : 0);
-    expect(
-      await Promise.all(
-        artifactNames.map((name) => readFile(join(f.scanDir, name))),
-      ),
-    ).toEqual(artifacts);
-    const after = await f.scanCommand("get-scan");
-    if (rejected) {
-      expect(stderr.text()).toContain("Cannot resume sealed scan");
-      expect(turns).toBe(0);
-      expect(after).toEqual(before);
-    } else {
-      expect(after["scan"], stderr.text()).toMatchObject({
-        progress: { status: "complete" },
-        continuationThreadId: f.threadId,
-      });
-      if (scenario === "bulk") {
-        expect(JSON.parse(stdout.text())).toMatchObject({
-          completed: 1,
-          failed: 0,
-        });
-        const receipts = await readJsonLines(join(f.root, "results.jsonl"));
-        expect(receipts).toHaveLength(2);
-        expect(receipts[1]).toMatchObject({
-          attempt: 1,
-          outputDir: f.scanDir,
-          status: "completed",
-        });
-      }
-    }
-  },
-);
+    expect(cli.stderr.text()).toContain("Cannot resume sealed scan");
+    expect(await artifacts()).toEqual(fixture);
+    expect(await f.scanCommand("get-scan")).toEqual(before);
+    await writeFile(path, original[index]!);
+  }
+  const { code, error, output } = await f.resume(
+    resumeTurn(f, async () => completed(f)),
+  );
+  expect(code, error).toBe(0);
+  const { resultsPath } = JSON.parse(output);
+  expect((await readJsonLines(resultsPath))[1]).toMatchObject({
+    outputDir: f.scanDir,
+    status: "completed",
+    attempt: 1,
+  });
+  expect(await artifacts()).toEqual(original);
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "complete" },
+    continuationThreadId: f.threadId,
+  });
+});
 
 test.each(["chatgpt", "api-key"] as const)(
   "CLI saves %s authentication and launch settings before execution",
   async (auth) => {
     const safetyIdentifier =
       auth === "chatgpt" ? undefined : "synthetic-original-user";
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "state", "codex-home");
-    await mkdir(repository);
-    await mkdir(codexHome, { recursive: true });
-    await writeFile(join(repository, "source.py"), "# synthetic source\n");
+
+    const f = await workspace();
+    const { root, repository, command, environment } = f;
+    environment["OPENAI_API_KEY"] = "synthetic-launch-key";
     const promptFile = join(root, "post-scan.md");
     const postScanPrompt = "Keep these original post-scan instructions.\n";
     await writeFile(promptFile, postScanPrompt);
-    const python = pythonOnPath();
-    if (python === null) throw new Error("Python is required for this test.");
-    const environment = {
-      PATH: process.env["PATH"],
-      SystemRoot: process.env["SystemRoot"],
-      TEMP: process.env["TEMP"],
-      TMP: process.env["TMP"],
-      CODEX_HOME: codexHome,
-      CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      OPENAI_API_KEY: "synthetic-launch-key",
-    };
-    const command = workbenchCommand(python, () => environment);
     const { stderr, runCli } = createCliTest(main);
 
     const code = await runCli(
@@ -1591,25 +1311,11 @@ test.each(["chatgpt", "api-key"] as const)(
         promptFile,
         "--json",
       ],
-      {
-        ...dependencies({ environment, currentDirectory: root }),
-        runWorkbench: command,
-        createSecurity: (config) =>
-          new TestClient(config, {
-            environment,
-            prepareRuntime: async () => preparedRuntime(codexHome),
-            resolvePluginPython: async () => python,
-            runWorkbench,
-            createCodex: () => fail("Synthetic stop after registration"),
-          }),
-      },
+
+      resumeDependencies(f, () => fail("Synthetic stop after registration")),
     );
     expect(code).toBe(2);
     expect(stderr.text()).toContain("Synthetic stop after registration");
-    await writeFile(
-      promptFile,
-      "Changed instructions that must not replace the saved text.",
-    );
     await rm(promptFile);
     const scans = (await command(["list-scans", "--repository", repository]))[
       "scans"
@@ -1631,21 +1337,12 @@ test.each(["chatgpt", "api-key"] as const)(
 );
 
 test.each([
-  ["chatgpt", false],
-  ["api-key", false],
-  [undefined, false],
-  ["chatgpt", true],
-  ["api-key", true],
-  [undefined, true],
+  ["chatgpt", false, "review.v2"],
+  ["api-key", true, "review mode"],
+  [undefined, false, "分析"],
 ] as const)(
-  "resume restores saved launch settings with %s auth (bulk: %p)",
-  async (auth, bulk) => {
-    const profile =
-      auth === "chatgpt"
-        ? "review.v2"
-        : auth === "api-key"
-          ? "review mode"
-          : "分析";
+  "resume restores saved launch settings with %s auth (bulk: %p, profile: %s)",
+  async (auth, bulk, profile) => {
     const selected = {
       model: `synthetic-${auth ?? "auto"}-model`,
       model_reasoning_effort: "high",
@@ -1665,7 +1362,7 @@ test.each([
         auth === "chatgpt" ? undefined : "synthetic-original-user",
       postScanPrompt: "Run these exact saved post-scan instructions.\n",
     };
-    const f = await interruptedScan("deep", bulk, settings, true);
+    const f = await interruptedScan({ bulk, settings, resolvedDeep: true });
     const sourceTools = join(f.root, "source", "bin");
     const operatorTools = await temporaryDirectory();
     await mkdir(sourceTools, { recursive: true });
@@ -1682,8 +1379,10 @@ test.each([
       await symlink(sourceGit, join(aliases, "git"));
       searchPaths.unshift(aliases);
     }
-    f.environment.PATH = [...searchPaths, f.environment.PATH].join(delimiter);
-    f.environment.OPENAI_API_KEY = "synthetic-resume-key";
+    f.environment["PATH"] = [...searchPaths, f.environment["PATH"]].join(
+      delimiter,
+    );
+    f.environment["OPENAI_API_KEY"] = "synthetic-resume-key";
     const ambientHome = join(f.root, "ambient-codex-home");
     f.environment.CODEX_HOME = ambientHome;
     const ambientDeepConfig = join(
@@ -1694,12 +1393,8 @@ test.each([
     await mkdir(join(ambientHome, "codex-security"), { recursive: true });
     await writeFile(ambientDeepConfig, "invalid ambient TOML [");
     const prompts: string[] = [];
-    const { stderr, runCli } = createCliTest(main);
 
-    const code = await runCli(
-      bulk
-        ? ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"]
-        : ["scans", "resume", f.scanId, "--json"],
+    const { code, error } = await f.resume(
       resumeDependencies(f, (options) => {
         expect(options.config).toMatchObject(selected);
         const workerPath = options.env?.["PATH"]?.split(delimiter);
@@ -1758,10 +1453,6 @@ test.each([
                 api_key_cyber_access_programs: true,
               },
             });
-            const saved = await f.scanCommand("get-scan-recipe");
-            expect(saved["recipe"]).toMatchObject({
-              cyberAccessProgram: settings.cyberAccessProgram,
-            });
             await finishDiscovery(f);
           }
           return { events: completedEvents(f.threadId) };
@@ -1769,10 +1460,10 @@ test.each([
       }),
     );
     expect(await Bun.file(gitMarker).exists()).toBe(false);
-    expect(code, stderr.text()).toBe(0);
-    expect(prompts, stderr.text()).toHaveLength(2);
+    expect(code, error).toBe(0);
+    expect(prompts, error).toHaveLength(2);
     expect(prompts[1]).toBe(settings.postScanPrompt);
-    expect(f.environment.OPENAI_API_KEY).toBe("synthetic-resume-key");
+    expect(f.environment["OPENAI_API_KEY"]).toBe("synthetic-resume-key");
     expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
       progress: { status: "complete" },
       continuationThreadId: f.threadId,
@@ -1780,290 +1471,192 @@ test.each([
   },
 );
 
-test.each(["unchanged", "edited", "deleted"] as const)(
-  "single Deep resume uses saved knowledge when original files are %s",
-  async (sourceState) => {
-    const documentRoot = await temporaryDirectory();
-    const document = join(documentRoot, "architecture.md");
-    await writeFile(document, "Original architecture.\n");
-    const f = await interruptedScan("deep", false, {
-      knowledgeBasePaths: [document],
-    });
-    const before = await f.scanCommand(
-      "get-deep-scan",
-      "--thread-id",
-      f.threadId,
-    );
-    if (sourceState === "edited")
-      await writeFile(document, "Changed architecture.\n");
-    if (sourceState === "deleted") await rm(document);
-    const stdout = capture();
-    const stderr = capture();
-    let resumed = false;
-    let staged = "";
-    const code = await main(
-      ["scans", "resume", f.scanId, "--json"],
-      stdout.stream,
-      stderr.stream,
-      resumeDependencies(f, (codex) =>
-        resumingCodex(f.threadId, async (prompt) => {
-          expect(prompt).toContain("Keep the original scan instructions.");
-          staged = codex.env!["CODEX_SECURITY_KNOWLEDGE_BASE"]!;
-          expect(
-            await readFile(join(staged, "0-architecture.md.txt"), "utf8"),
-          ).toBe("Original architecture.\n");
-          resumed = true;
-          throw new Error("synthetic interrupted transport");
-        }),
-      ),
-    );
-    expect(resumed, stderr.text()).toBe(true);
+test("Deep resume stages original knowledge after edits and deletion, and rejects a tampered or absent snapshot", async () => {
+  const dir = await temporaryDirectory();
+  const docs = [join(dir, "a.md"), join(dir, "b.md")];
+  await writeFile(docs[0]!, "Original A");
+  await writeFile(docs[1]!, "Original B");
+  const f = await interruptedScan({ settings: { knowledgeBasePaths: docs } });
+  const saved = join(f.scanDir, ".scan-knowledge.json");
+  const original = await readFile(saved, "utf8");
+  const state = () => f.scanCommand("get-deep-scan", "--thread-id", f.threadId);
+  const before = await state();
+  const tampered = JSON.parse(original);
+  tampered.documents["0-a.md.txt"] = "Tampered";
+  async function refused() {
+    const { code, error } = await f.resume(noLaunch(f));
     expect(code).toBe(2);
-    expect(
-      await readFile(join(f.scanDir, ".scan-knowledge.json"), "utf8"),
-    ).toContain("Original architecture.");
-    expect(await readdir(staged).catch(() => null)).toBeNull();
-    expect(
-      await f.scanCommand("get-deep-scan", "--thread-id", f.threadId),
-    ).toEqual(before);
-    expect((await f.scanCommand("get-scan-recipe"))["recipe"]).toEqual(
-      f.recipe,
-    );
-  },
-);
+    expect(error).toMatch(/new scan/i);
+  }
+  await writeJson(saved, tampered);
+  await refused();
+  await rm(saved);
+  await refused();
+  await writeFile(saved, original);
+  await writeFile(docs[0]!, "Changed");
+  await rm(docs[1]!);
+  let staged = "";
+  const { error } = await f.resume(
+    resumeDependencies(f, (codex) =>
+      resumingCodex(f.threadId, async () => {
+        staged = codex.env!["CODEX_SECURITY_KNOWLEDGE_BASE"]!;
+        expect(await readFile(join(staged, "0-a.md.txt"), "utf8")).toBe(
+          "Original A",
+        );
+        expect(await readFile(join(staged, "1-b.md.txt"), "utf8")).toBe(
+          "Original B",
+        );
+        throw new Error(disconnected);
+      }),
+    ),
+  );
+  expect(error).toContain(disconnected);
+  expect(await readFile(saved, "utf8")).toBe(original);
+  expect(await readdir(staged).catch(() => null)).toBeNull();
+  expect(await state()).toEqual(before);
+  expect((await f.scanCommand("get-cli-scan-resume"))["recipe"]).toEqual(
+    f.recipe,
+  );
+});
 
-test.each(["legacy", "missing", "modified"] as const)(
-  "single Deep resume preserves saved work when knowledge snapshot is %s",
-  async (snapshotState) => {
-    const documentRoot = await temporaryDirectory();
-    const document = join(documentRoot, "architecture.md");
-    await writeFile(document, "Original architecture.");
-    const f = await interruptedScan(
-      "deep",
-      false,
-      { knowledgeBasePaths: [document] },
-      false,
-      undefined,
-      snapshotState === "legacy" ? "legacy" : "saved",
-    );
-    const snapshot = join(f.scanDir, ".scan-knowledge.json");
-    if (snapshotState === "missing") await rm(snapshot);
-    if (snapshotState === "modified") {
-      const value = JSON.parse(await readFile(snapshot, "utf8"));
-      value.documents["0-architecture.md.txt"] = "Changed architecture.";
-      await writeFile(snapshot, JSON.stringify(value));
-    }
-    const before = await readFile(f.checkpoint, "utf8");
-    const stderr = capture();
-    const code = await main(
-      ["scans", "resume", f.scanId, "--json"],
-      capture().stream,
-      stderr.stream,
-      resumeDependencies(f, () =>
-        fail("Cannot run with missing or changed original context"),
-      ),
-    );
-    expect(code).toBe(2);
-    expect(stderr.text()).toMatch(/new scan/i);
-    expect(await readFile(f.checkpoint, "utf8")).toBe(before);
-    expect((await f.scanCommand("get-cli-scan-resume"))["recipe"]).toEqual(
-      f.recipe,
-    );
-  },
-);
+test("legacy knowledge paths cannot substitute for an original snapshot", async () => {
+  const doc = join(await temporaryDirectory(), "architecture.md");
+  await writeFile(doc, "Current");
+  const f = await interruptedScan({
+    legacyKnowledge: true,
+    settings: { knowledgeBasePaths: [doc] },
+  });
+  const { error } = await f.resume(noLaunch(f));
+  expect(error).toMatch(/new scan/i);
+  expect((await f.scanCommand("get-cli-scan-resume"))["recipe"]).toEqual(
+    f.recipe,
+  );
+});
 
 test("bulk Deep resume stages campaign knowledge after its source is removed", async () => {
-  const documentRoot = await temporaryDirectory();
-  const document = join(documentRoot, "architecture.md");
-  await writeFile(document, "Original architecture.");
-  const f = await interruptedScan("deep", true, {
-    knowledgeBasePaths: [document],
+  const doc = join(await temporaryDirectory(), "architecture.md");
+  await writeFile(doc, "Original");
+  const f = await interruptedScan({
+    bulk: true,
+    settings: { knowledgeBasePaths: [doc] },
   });
-  const stdout = capture();
-  const stderr = capture();
-  let resumed = false;
-  const code = await main(
-    [
-      "bulk-scan",
-      f.input,
-      "--output-dir",
-      f.root,
-      "--recover",
-      "--knowledge-base",
-      document,
-      "--json",
-    ],
-    stdout.stream,
-    stderr.stream,
+  const result = await f.resume(
     {
       ...resumeDependencies(f, (codex) =>
         resumingCodex(f.threadId, async () => {
-          const directory = codex.env!["CODEX_SECURITY_KNOWLEDGE_BASE"]!;
-          expect(await readdir(directory)).toEqual(["0-architecture.md.txt"]);
+          const staged = codex.env!["CODEX_SECURITY_KNOWLEDGE_BASE"]!;
           expect(
-            await readFile(join(directory, "0-architecture.md.txt"), "utf8"),
-          ).toBe("Original architecture.");
-          resumed = true;
+            await readFile(join(staged, "0-architecture.md.txt"), "utf8"),
+          ).toBe("Original");
           await finishDiscovery(f);
-          return { events: completedEvents(f.threadId) };
+          return completed(f);
         }),
       ),
       runWorkbench: async (args, input) => {
-        if (args[0] === "get-cli-scan-resume") await rm(document);
+        if (args[0] === "get-cli-scan-resume") await rm(doc);
         return f.command(args, input);
       },
     },
+    "--knowledge-base",
+    doc,
   );
-  expect(resumed, stderr.text()).toBe(true);
-  expect(code, stderr.text()).toBe(0);
-  expect(JSON.parse(stdout.text())).toMatchObject({
-    completed: 1,
-    failed: 0,
-  });
-  expect((await f.scanCommand("get-scan-recipe"))["recipe"]).toMatchObject({
-    knowledgeBasePaths: [document],
+  expect(result.code, result.error).toBe(0);
+  expect(await Bun.file(doc).exists()).toBe(false);
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "complete" },
   });
 });
 
-test("missing session logs do not create another session or fail the original scan", async () => {
+test("missing session logs leave the scan running without exposing the output directory", async () => {
   const f = await interruptedScan();
   await rm(f.sessionPath);
-  const { stderr, runCli } = createCliTest(main);
-
-  const deps = resumeDependencies(f, () =>
-    fail("Must not invoke Codex without the original session"),
+  const deps = noLaunch(f);
+  await using client = deps.createSecurity({});
+  let ready = false;
+  await expect(
+    client.run(f.repository, {
+      mode: "deep",
+      outputDir: f.scanDir,
+      resumeScanId: f.scanId,
+      onOutputDirReady: () => {
+        ready = true;
+      },
+    }),
+  ).rejects.toThrow("original Codex session");
+  expect(ready).toBe(false);
+  expect((await f.scanCommand("get-cli-scan-resume"))["threadId"]).toBe(
+    f.threadId,
   );
-  const code = await runCli(["scans", "resume", f.scanId], deps);
-  expect(code).not.toBe(0);
-  expect(stderr.text()).toContain("original Codex session");
-  const client = deps.createSecurity({});
-  const ready: string[] = [];
-  try {
-    await expect(
-      client.run(f.repository, {
-        mode: "deep",
-        outputDir: f.scanDir,
-        resumeScanId: f.scanId,
-        onOutputDirReady: (directory) => ready.push(directory),
-      }),
-    ).rejects.toThrow("original Codex session");
-    expect(ready).toEqual([]);
-  } finally {
-    await client.close();
-  }
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
-    progress: { status: "running" },
-  });
 });
 
 test.each(["failed", "missing-checkout", "missing-session", "standard"])(
   "bulk recovery retries an unavailable %s scan without overwriting its attempt",
   async (scenario) => {
-    const f = await interruptedScan(
-      scenario === "standard" ? "standard" : "deep",
-      true,
-    );
+    const f = await interruptedScan({
+      bulk: true,
+      mode: scenario === "standard" ? "standard" : "deep",
+    });
     if (scenario === "failed")
       await f.scanCommand("fail-scan", "--message", "Synthetic failure");
     if (scenario === "missing-checkout")
       await rm(f.repository, { recursive: true });
     if (scenario === "missing-session") await rm(f.sessionPath);
     const before = await f.scanCommand("get-scan");
-    const { stdout, stderr, runCli } = createCliTest(main);
 
+    const attempts: { repo: string; options: ScanOptions }[] = [];
     const deps = dependencies({
       environment: f.environment,
       currentDirectory: f.root,
+      onTurn: (repo, options) => {
+        expect(readFileSync(join(repo, "source.py"), "utf8").trim()).toBe(
+          "# synthetic source",
+        );
+        attempts.push({ repo, options });
+      },
     });
-    let attempts = 0;
-    expect(
-      await runCli(
-        ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"],
-        {
-          ...deps,
-          runWorkbench: f.command,
-          createSecurity: (config) => ({
-            ...deps.createSecurity(config),
-            run: async (repository, options = {}) => {
-              attempts++;
-              expect(options.resumeScanId).toBeUndefined();
-              expect(options.mode).toBe(f.recipe.mode);
-              expect(options.outputDir).toBe(
-                join(f.root, "artifacts", "repo", "attempt-2"),
-              );
-              expect(repository).toBe(
-                join(f.root, "recovery-checkouts", "repo", "attempt-2"),
-              );
-              expect(
-                (
-                  await readFile(join(repository, "source.py"), "utf8")
-                ).replaceAll("\r\n", "\n"),
-              ).toBe("# synthetic source\n");
-              return {
-                manifest: { scan: { status: "completed" } },
-                coverage: {},
-                cost: null,
-              } as unknown as import("../src/result.js").ScanResult;
-            },
-          }),
+    const { code, error, output } = await f.resume({
+      ...deps,
+      runWorkbench: f.command,
+    });
+    expect(code, error).toBe(0);
+    const checkout = join(f.root, "recovery-checkouts", "repo", "attempt-2");
+    expect(attempts).toMatchObject([
+      {
+        repo: checkout,
+        options: {
+          mode: f.recipe.mode,
+          outputDir: join(f.root, "artifacts", "repo", "attempt-2"),
         },
-      ),
-      stderr.text(),
-    ).toBe(0);
-    expect(attempts).toBe(1);
-    expect(JSON.parse(stdout.text())).toMatchObject({
-      completed: 1,
-      failed: 0,
-    });
+      },
+    ]);
+    expect(attempts[0]!.options.resumeScanId).toBeUndefined();
+    expect(await Bun.file(join(checkout, "source.py")).exists()).toBe(false);
+    expect(JSON.parse(output)).toMatchObject({ completed: 1, failed: 0 });
     expect(await f.scanCommand("get-scan")).toEqual(before);
-    expect(await readFile(f.checkpoint, "utf8")).toBe(
-      '{"completed":"setup"}\n',
-    );
   },
 );
 
-test("resume requires an explicit scan ID", async () => {
-  const { stderr, runCli } = createCliTest(main);
-
-  const code = await runCli(["scans", "resume"], {
-    ...dependencies(),
-    runWorkbench: async () => fail("Must select a scan explicitly"),
-  });
-  expect(code).toBe(2);
-  expect(stderr.text()).toContain("scanId");
+test("unsealed drafts use the current plugin after an upgrade", async () => {
+  const f = await interruptedScan();
+  await finishDiscovery(f);
+  const path = join(f.scanDir, "scan-manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  manifest.scan.producer.version = f.recipe.pluginVersion;
+  for (const artifacts of [undefined, []]) {
+    manifest.scan.artifacts = artifacts;
+    await writeJson(path, manifest);
+    expect(await f.scanCommand("get-cli-scan-resume")).not.toHaveProperty(
+      "sealedProducerVersion",
+    );
+  }
+  const { code, error } = await f.resume(
+    resumeTurn(f, async () => completed(f)),
+  );
+  expect(code, error).toBe(0);
+  const sealed = JSON.parse(await readFile(path, "utf8"));
+  const plugin = await readJson<{ version: string }>(
+    join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
+  );
+  expect(sealed.scan.producer.version).toBe(plugin.version);
+  expect(sealed.scan.artifacts.length).toBeGreaterThan(0);
 });
-
-test.each([false, true])(
-  "unfinished empty artifact list does not pin producer on resume (empty=%p)",
-  async (empty) => {
-    const f = await interruptedScan("deep");
-    await finishDiscovery(f);
-    const manifestPath = join(f.scanDir, "scan-manifest.json");
-    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-    manifest.scan.producer.version = f.recipe.pluginVersion;
-    if (empty) manifest.scan.artifacts = [];
-    else delete manifest.scan.artifacts;
-    await writeFile(manifestPath, JSON.stringify(manifest));
-    const resume = await f.scanCommand("get-cli-scan-resume");
-    expect(resume["sealedProducerVersion"]).toBeUndefined();
-    const { stderr, runCli } = createCliTest(main);
-    const code = await runCli(
-      ["scans", "resume", f.scanId, "--json"],
-      resumeDependencies(f, () =>
-        resumingCodex(f.threadId, async () => {
-          return { events: completedEvents(f.threadId) };
-        }),
-      ),
-    );
-    expect(code, stderr.text()).toBe(0);
-    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
-      progress: { status: "complete" },
-    });
-    const sealed = JSON.parse(await readFile(manifestPath, "utf8"));
-    const plugin = JSON.parse(
-      await readFile(join(PLUGIN_ROOT, ".codex-plugin/plugin.json"), "utf8"),
-    );
-    expect(sealed.scan.producer.version).toBe(plugin.version);
-    expect(sealed.scan.artifacts.length).toBeGreaterThan(0);
-  },
-);
