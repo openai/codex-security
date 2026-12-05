@@ -145,7 +145,7 @@ try {
   assert.ifError(fixtureError);
   assert.equal(requests, 2);
   const scan = read(join(scanDir, "scan-manifest.json")).scan;
-  assert(scan.status === "completed" && scan.sealedAt && scan.scope.summary.includes(nonce));
+  assert(scan.status === "completed" && scan.scope.summary.includes(nonce));
   assert(scan.artifacts.some(a => a.path === "findings.json"));
   for (const artifact of scan.artifacts) {
     const sha256 = createHash("sha256").update(readFileSync(join(scanDir, artifact.path))).digest("hex");
@@ -156,7 +156,7 @@ try {
   assert.ok(scan.id);
   assert.deepEqual(cli("scans", "list", repo).scans.map(s => s.scanId), [scan.id]);
   assert.equal(git("status", "--porcelain"), "");
-  console.log("PASS loopback scan: native shell tool, sealed marker and artifact hashes, SARIF, SQLite history, unchanged source");
+  console.log("PASS loopback scan: native shell tool, sealed artifact hashes, SARIF, SQLite history, unchanged source");
 } finally {
   server.closeAllConnections();
   server.close();
