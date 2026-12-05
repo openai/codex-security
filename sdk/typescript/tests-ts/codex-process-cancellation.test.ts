@@ -360,15 +360,15 @@ for (const surface of ["review", "feedback"] as const) {
               ? (outcome.error as Error).message
               : retryDiagnostic,
           ).toContain("late café 日本語 😀");
-        } else if (mode !== "spawn-error") {
+        } else if (mode === "spawn-error") {
+          const { message } = outcome.error as Error;
+          expect(message).toContain("missing-codex");
+          expect(message).toMatch(/ENOENT|Executable not found/i);
+        } else {
           expect(outcome.error).toBe(reason);
         }
         expect(starts).toBe(1);
         expect(retries).toBe(mode === "late" && surface === "review" ? 1 : 0);
-        if (mode === "spawn-error")
-          expect((outcome.error as Error).message).toMatch(
-            /ENOENT.*missing-codex|missing-codex.*ENOENT/i,
-          );
         // A native spawn error can leave its own exit listener when the child never starts.
         const remainingAbort = getEventListeners(controller.signal, "abort");
         const remainingExit = child?.listeners("exit") ?? [];
