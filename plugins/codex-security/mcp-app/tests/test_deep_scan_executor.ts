@@ -1438,7 +1438,7 @@ function expectedProviderHeaders(environment?: NodeJS.ProcessEnv) {
 }
 
 async function testWorkerRuntimeSettings() {
-  const cases: [string, string | undefined][] = [
+  const cases: [string, string | undefined, boolean?][] = [
     ["", undefined],
     ['model_reasoning_summary = "none"\n', "none"],
     ['model_reasoning_summary = "auto"\n', "auto"],
@@ -1451,6 +1451,8 @@ async function testWorkerRuntimeSettings() {
       "none",
     ],
   ];
+  if (process.platform !== "win32")
+    cases.push(['model_reasoning_summary = "auto"\n', "auto", true]);
   const saved = [
     "PYTHON",
     "PYTHONIOENCODING",
@@ -1465,6 +1467,8 @@ async function testWorkerRuntimeSettings() {
     "CODEX_SECURITY_GIT",
     "GIT_SSH_COMMAND",
     "GIT_CONFIG_GLOBAL",
+    "GH_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
     "GIT_DIFF_OPTS",
     "GIT_GLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
@@ -1500,7 +1504,7 @@ async function testWorkerRuntimeSettings() {
     delete process.env.OPENROUTER_API_KEY;
     delete process.env.FIREWORKS_API_KEY;
     delete process.env.CODEX_SQLITE_HOME;
-    for (const [configuration, expected] of cases) {
+    for (const [configuration, expected, scriptLauncher = false] of cases) {
       for (const [name, value] of saved) {
         if (name === "TEMP" || name === "TMP") restoreEnv(name, value);
       }
@@ -2016,7 +2020,10 @@ env_key = "SYNTHETIC_GATEWAY_KEY"`,
         ),
       );
       await writeFile(promptPath, "synthetic worker configuration fixture");
-      process.env.CODEX_CLI_PATH = process.execPath;
+      const selectedExecutable = scriptLauncher
+        ? fixture.executablePath
+        : process.execPath;
+      process.env.CODEX_CLI_PATH = selectedExecutable;
       process.env.CODEX_HOME = codexHome;
       process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
       process.env.CODEX_SECURITY_PLUGIN_ROOT = path.join(
@@ -2029,6 +2036,7 @@ env_key = "SYNTHETIC_GATEWAY_KEY"`,
         (configPath) =>
           workerConfigurations.find((entry) => entry.path === configPath)!
             .permissionProfile,
+        selectedExecutable,
       );
       const nodePaths = settings.map((_, index) =>
         path.join(fixture.root, `selected node ${index}`, "node"),
@@ -2159,7 +2167,11 @@ env_key = "SYNTHETIC_GATEWAY_KEY"`,
         assert.equal(workerLaunches.length, settings.length);
         for (const [index, { model, reasoningEffort }] of settings.entries()) {
           const selectedProvider = workerConfigurations[index];
-          const workerLaunch = workerLaunchForModel(workerLaunches, model);
+          const workerLaunch = workerLaunchForModel(
+            workerLaunches,
+            model,
+            selectedExecutable,
+          );
           assert.equal(
             workerLaunch.environment.CODEX_HOME,
             await realpath(codexHome),
@@ -2569,14 +2581,14 @@ env_key = "SYNTHETIC_GATEWAY_KEY"`,
           args.includes("app-server"),
         )) {
           const preflight = await readJson(launch.markerPath);
-          const selectedProvider = workerConfigurations.find(
+          const index = workerConfigurations.findIndex(
             (entry) => preflight.configPath === entry.path,
           );
+          const selectedProvider = workerConfigurations[index];
           assert.ok(
             selectedProvider,
             "worker preflight must use the same scan environment",
           );
-          const index = workerConfigurations.indexOf(selectedProvider);
           assert.deepEqual(
             preflight.gitEnvironment,
             expectedGitEnvironment(

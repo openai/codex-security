@@ -105,6 +105,7 @@ import {
   classifyConnectionFailure,
   connectionAdviceDetail,
   CodexSecurity,
+  DEFAULT_DEPENDENCIES as DEFAULT_CLIENT_DEPENDENCIES,
   environmentValue,
   formatEnvironmentVariableRemovalGuidance,
   initialCredentialsAvailable,
@@ -115,6 +116,8 @@ import {
   runtimeScanAuthentication,
   selectedScanEnvironment,
   type DeepScanOptions,
+  type DependencyScanOptions,
+  type DependencyScanResult,
   type ScanAuthMode,
   type ScanAuthentication,
   type ScanOptions,
@@ -466,7 +469,10 @@ import {
   type ScopeProvenanceKey,
   type ProjectConfigProvenance,
 } from "./project-config.js";
-import type { ProjectScope } from "./project-config-schema.js";
+import type {
+  ProjectConfigInput,
+  ProjectScope,
+} from "./project-config-schema.js";
 import {
   saveCliContinuumAssessments,
   savedContinuumAssessments,
@@ -611,6 +617,32 @@ const CREATE_PR_OPTION = optInFlag(
 const ASSESS_PATCH_RISK_OPTION = optInFlag(
   "Assess the completed patch and return the risk report.",
 );
+
+const DEPENDENCY_SCAN_OPTION_SCHEMAS = {
+  config: PROJECT_CONFIG_OPTION,
+  auth: ScanSettingsSchema.shape.auth.describe(
+    "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto).",
+  ),
+  verbose: VERBOSE_OPTION,
+  ...modelOptions(
+    `OpenAI model to use (default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}).`,
+  ).shape,
+  provider: PROVIDER_OPTION,
+  outputDir: optionalValue("--output-dir").describe(
+    "Artifact directory outside the repository (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
+  ),
+  ...RUNTIME_OPTION_SCHEMAS,
+  maxCost: ScanSettingsSchema.shape.maxCostUsd.describe(
+    "Stop above AMOUNT in estimated USD.",
+  ),
+  showCost: SHOW_COST_OPTION,
+};
+const SCAN_REPOSITORY_ARGUMENTS = z.object({
+  repository: z
+    .string()
+    .optional()
+    .describe("Repository root to scan (default: current directory)."),
+});
 
 function optionValue(flag: string) {
   return z
@@ -1428,6 +1460,33 @@ function cliFailureSchema(...codes: [string, ...string[]]) {
   });
 }
 
+const dependencyScanOutputSchema: z.ZodType<
+  Record<string, unknown> | undefined
+> = z
+  .union([
+    z.object({
+      schemaVersion: z.literal("sca/v0"),
+      status: z.enum(["completed", "partial", "failed"]),
+      startedAt: z.string(),
+      completedAt: z.string(),
+      repository: z.object({
+        path: z.string(),
+        revision: z.string().nullable(),
+        dirty: z.boolean().nullable(),
+      }),
+      scanner: jsonDocument,
+      coverage: jsonDocument,
+      components: z.array(jsonDocument),
+      matches: z.array(jsonDocument),
+      assessments: z.array(jsonDocument),
+      diagnostics: z.array(z.string()),
+      model: jsonDocument,
+      outputDir: z.string(),
+    }),
+    cliFailureSchema("SCAN_FAILED"),
+  ])
+  .optional();
+
 const scanCommandOutputSchema: z.ZodType<
   Record<string, unknown> | number | string | undefined
 > = z
@@ -1578,6 +1637,13 @@ interface CliDependencies {
     config: CodexSecurityConfig,
     onDeepScanDiagnostic?: (event: DeepScanDiagnostic) => void,
   ): Pick<CodexSecurity, "run" | "preflight" | "validate" | "close">;
+  createDependencySecurity?: (
+    config: CodexSecurityConfig,
+    chooseAuthentication?: (
+      auth: ScanAuthMode | undefined,
+      signal: AbortSignal,
+    ) => Promise<ScanAuthMode | undefined>,
+  ) => Pick<CodexSecurity, "scanDependencies" | "close">;
   createPolicySecurity?: (config: CodexSecurityConfig) => PolicySecurity;
   policyPrompt?: PolicyPrompt;
   environment: NodeJS.ProcessEnv;
@@ -5602,7 +5668,7 @@ export async function main(
       },
     });
   function createScanCommands() {
-    return Cli.create("scan", {
+    const scan = Cli.create("scan", {
       description: "Scan a repository, selected paths, or Git changes.",
       usage: [
         {
@@ -5611,6 +5677,7 @@ export async function main(
         },
         { suffix: "--host [--diff REF]" },
         { suffix: "import (--csv FILE | --json FILE) [options]" },
+        { suffix: "dependencies [repository] [options]" },
       ],
       examples: [
         { args: { repository: "." }, options: { dryRun: true } },
@@ -5629,16 +5696,12 @@ export async function main(
         "Import existing findings without security analysis:\n" +
         "  codex-security scan import findings.csv\n" +
         "  codex-security scan import findings.json --json\n" +
-        "See scan import --help for options. Use ./import to scan a repository named import.\n" +
+        "See scan import --help for options. Use ./import or ./dependencies to scan a repository with that name.\n" +
+        "See scan dependencies --help for advisory assessment.\n" +
         "Execution failures in JSON/JSONL --full-output return ok: false and keep scan results under data.",
       destructive: true,
       alias: { config: "c" },
-      args: z.object({
-        repository: z
-          .string()
-          .optional()
-          .describe("Repository root to scan (default: current directory)."),
-      }),
+      args: SCAN_REPOSITORY_ARGUMENTS,
       options: z
         .object({
           config: PROJECT_CONFIG_OPTION,
@@ -5943,6 +6006,80 @@ export async function main(
           return;
         }
         return outcome.data;
+      },
+    });
+
+    return scan.command("dependencies", {
+      description:
+        "Scan dependency advisories and assess their static applicability.",
+      hint:
+        "Requires osv-scanner on PATH; it is not installed automatically.\n" +
+        "Scans the whole repository. Source scopes, modes, prompts, severity policy, and workflow options are not supported.\n" +
+        "Results are separate SCA artifacts: sca-result.json and report.md.\n" +
+        "Incomplete JSON/JSONL --full-output returns ok: false and keeps SCA results under data.\n" +
+        "Use codex-security scan ./dependencies to scan a repository named dependencies.",
+      destructive: true,
+      alias: { config: "c" },
+      args: SCAN_REPOSITORY_ARGUMENTS,
+      options: z.object(DEPENDENCY_SCAN_OPTION_SCHEMAS),
+      output: dependencyScanOutputSchema,
+      async run({ args, options, format, error: incurError }) {
+        let outcome: ScanOutcome;
+        try {
+          const directory = dependencies.currentDirectory();
+          const project = await selectedProjectConfig(
+            options.config,
+            dependencies,
+          );
+          requireDependencyScanConfig(project?.input);
+          const resolved = resolveScanSettings(
+            project,
+            {
+              auth: options.auth,
+              outputDir: options.outputDir,
+              maxCostUsd: options.maxCost,
+              codexOverrides: parseCodexOverrides(
+                options.codex,
+                options.model,
+                options.effort,
+                options.provider,
+                project?.input.codex,
+              ),
+            },
+            directory,
+          );
+          outcome = await withTerminalErrorsHandled(errorOutput, () =>
+            runDependencyScan(
+              {
+                repositoryPath: resolveInputPath(
+                  args.repository ?? ".",
+                  directory,
+                ),
+                auth: resolved.options.auth,
+                outputDir: resolved.options.outputDir,
+                maxCostUsd: resolved.options.maxCostUsd,
+              },
+              {
+                ...resolved.config,
+                pluginPath: options.pluginPath,
+                pythonPath: options.python,
+              },
+              options,
+              errorOutput,
+              dependencies,
+              format !== "json" && format !== "jsonl",
+            ),
+          );
+        } catch (error) {
+          const message = errorMessage(error);
+          errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
+          outcome = { exitCode: 2, error: message };
+        }
+        if (outcome.data !== undefined && useDefaultOutput(format)) {
+          exitCode = outcome.exitCode;
+          return;
+        }
+        return finishScan(outcome, format, incurError);
       },
     });
   }
@@ -8443,6 +8580,7 @@ export async function main(
   const verbIndex = firstNonGlobal(argv, commandIndex + 1, command === "scan");
   let following = argv[verbIndex];
   const scanImport = command === "scan" && following === "import";
+  const dependencyScan = command === "scan" && following === "dependencies";
   const importArgs = normalizeImportArguments(
     argv,
     verbIndex,
@@ -8453,6 +8591,7 @@ export async function main(
   if (
     command === "scan" &&
     !scanImport &&
+    !dependencyScan &&
     (literalArgs.length ||
       argv.some(
         (value, index) => index > commandIndex && isPositional(value, index),
@@ -9077,6 +9216,165 @@ export async function main(
       writeUpdateNotice();
     }
   }
+}
+
+function requireDependencyScanConfig(
+  input: ProjectConfigInput | undefined,
+): void {
+  const unsupported = [
+    ...Object.keys(input?.scan ?? {}).map((key) => `scan.${key}`),
+    ...(input?.policy?.fail_on_severity === undefined
+      ? []
+      : ["policy.fail_on_severity"]),
+  ];
+  if (unsupported.length > 0) {
+    throw new ConfigurationError(
+      `scan dependencies does not support project configuration: ${unsupported.join(", ")}. ` +
+        "Select a configuration containing only auth, codex, output, and limits settings.",
+    );
+  }
+}
+
+function scanVerbose(
+  explicit: boolean | undefined,
+  environment: NodeJS.ProcessEnv,
+): boolean {
+  const configuredLogLevel =
+    environment["CODEX_SECURITY_LOG_LEVEL"]?.trim() ||
+    environment["LOG_LEVEL"]?.trim();
+  return explicit === true || configuredLogLevel?.toLowerCase() === "debug";
+}
+
+async function runDependencyScan(
+  options: DependencyScanOptions,
+  config: CodexSecurityConfig,
+  presentation: { verbose: boolean; showCost: boolean },
+  errorOutput: Writable,
+  dependencies: CliDependencies,
+  interactive: boolean,
+): Promise<ScanOutcome> {
+  const verbose = scanVerbose(presentation.verbose, dependencies.environment);
+  const controller = new AbortController();
+  const removeSignals = listenForAbort(dependencies, controller);
+  let security: Pick<CodexSecurity, "scanDependencies" | "close"> | undefined;
+  let result: DependencyScanResult | undefined;
+  let failure: unknown;
+  const writeDiagnostic = (message: string): void => {
+    try {
+      errorOutput.write(`${diagnosticLines(message)}\n`);
+    } catch {}
+  };
+  try {
+    if (verbose) {
+      writeDiagnostic(
+        `codex-security: Dependency scan repository: ${options.repositoryPath}`,
+      );
+    }
+    security = (
+      dependencies.createDependencySecurity ??
+      ((configuration, chooseDependencyAuthentication) =>
+        new CodexSecurity(
+          configuration,
+          { ...DEFAULT_CLIENT_DEPENDENCIES, chooseDependencyAuthentication },
+          { surface: "cli" },
+        ))
+    )(
+      config,
+      interactive
+        ? async (auth, signal) =>
+            chooseInteractiveAuthentication(
+              {
+                auth,
+                config: await mergedCodexConfig(
+                  config,
+                  scanCodexHome(dependencies.environment),
+                ),
+                command: "scan",
+                signal,
+              },
+              errorOutput,
+              dependencies,
+            )
+        : undefined,
+    );
+    result = await security.scanDependencies({
+      ...options,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    failure = error;
+    // The SDK checkpoints scanner facts before an interrupted assessment.
+    if (error instanceof ScanInterruptedError && error.scanDir.length > 0) {
+      try {
+        result = JSON.parse(
+          await readFile(join(error.scanDir, "sca-result.json"), "utf8"),
+        ) as DependencyScanResult;
+      } catch (readError) {
+        writeDiagnostic(
+          `codex-security: Could not read saved dependency results: ${errorMessage(readError)}`,
+        );
+      }
+    }
+  } finally {
+    try {
+      await security?.close();
+    } catch (error) {
+      failure ??= error;
+    } finally {
+      removeSignals();
+    }
+  }
+
+  const interrupted = interruptedExitCode(controller.signal);
+  const message =
+    interrupted !== undefined
+      ? `Dependency scan ${controller.signal.reason === "SIGINT" ? "canceled" : "terminated"}.`
+      : failure !== undefined
+        ? errorMessage(failure)
+        : result?.status !== "completed" ||
+            result.coverage.status !== "complete"
+          ? `Dependency scan ${result?.status ?? "failed"}; coverage is ${result?.coverage.status ?? "unavailable"}.`
+          : undefined;
+  const exitCode = interrupted ?? (message === undefined ? 0 : 2);
+  if (message !== undefined) writeDiagnostic(`codex-security: ${message}`);
+  if (result === undefined) {
+    return {
+      exitCode,
+      error: message ?? "Dependency scan returned no result.",
+    };
+  }
+
+  const assessed = result.assessments.filter(
+    (assessment) => assessment.status === "completed",
+  ).length;
+  writeDiagnostic(
+    `Dependency scan ${result.status}: ${result.components.length} components, ` +
+      `${result.matches.length} advisory matches, ${assessed}/${result.assessments.length} assessments completed.\n` +
+      `Coverage: ${result.coverage.status}\n` +
+      `Artifacts: ${result.outputDir}`,
+  );
+  for (const diagnostic of new Set([
+    ...result.coverage.limitations,
+    ...result.diagnostics,
+  ])) {
+    writeDiagnostic(`codex-security: ${diagnostic}`);
+  }
+  if (verbose) {
+    writeDiagnostic(
+      `Scanner: ${result.scanner.name} ${result.scanner.version ?? "unknown version"}\n` +
+        `Model: ${result.model.model ?? "not used"}`,
+    );
+  }
+  if (presentation.showCost || options.maxCostUsd !== undefined) {
+    writeDiagnostic(
+      `Estimated cost: ${result.model.costUsd === null ? "unavailable" : formatUsd(result.model.costUsd)}`,
+    );
+  }
+  return {
+    exitCode,
+    data: { ...result },
+    ...(message === undefined ? {} : { error: message }),
+  };
 }
 
 async function runScanImport(
@@ -12452,12 +12750,7 @@ async function executeScan(
   const showCost = arguments_.showCost === true || maxCostUsd !== undefined;
   let phase: string | null = null;
   const targetWarnings: string[] = [];
-  const configuredLogLevel =
-    dependencies.environment["CODEX_SECURITY_LOG_LEVEL"]?.trim() ||
-    dependencies.environment["LOG_LEVEL"]?.trim();
-  const verbose =
-    arguments_.verbose === true ||
-    configuredLogLevel?.toLowerCase() === "debug";
+  const verbose = scanVerbose(arguments_.verbose, dependencies.environment);
   const writeAboveProgress = (write: () => void): void => {
     if (progress === null) {
       write();

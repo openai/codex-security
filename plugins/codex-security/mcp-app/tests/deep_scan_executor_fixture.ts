@@ -40,6 +40,7 @@ export function captureWorkerLaunches(
   originalSpawn: typeof childProcess.spawn,
   fixture: FakeCodexFixture,
   permissionProfile?: (configPath: string | undefined) => object,
+  selectedExecutable = process.execPath,
 ) {
   const launches: WorkerLaunch[] = [];
   childProcess.spawn = ((
@@ -62,8 +63,8 @@ export function captureWorkerLaunches(
       );
     launches.push({ command, args, environment, markerPath });
     return originalSpawn(
-      command,
-      command === process.execPath ||
+      command === selectedExecutable ? process.execPath : command,
+      command === selectedExecutable ||
         command === path.toNamespacedPath(process.execPath)
         ? [fixture.executablePath, ...args]
         : args,
@@ -77,6 +78,7 @@ export function captureWorkerLaunches(
 export function workerLaunchForModel(
   launches: WorkerLaunch[],
   model: string | undefined,
+  selectedExecutable = process.execPath,
 ) {
   const launch = launches.find(({ args }) =>
     model === undefined
@@ -88,9 +90,9 @@ export function workerLaunchForModel(
     launch.command,
     process.platform === "win32"
       ? path.toNamespacedPath(process.execPath)
-      : process.execPath,
+      : selectedExecutable,
   );
-  assert.equal(launch.environment.CODEX_CLI_PATH, process.execPath);
+  assert.equal(launch.environment.CODEX_CLI_PATH, selectedExecutable);
   return launch;
 }
 
