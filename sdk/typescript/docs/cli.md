@@ -1387,6 +1387,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_PROJECT_CONFIG`                                             | Selected project file; `-c` overrides it.                                                                            |
 | `CODEX_HOME`                                                                | Ambient Codex home; default `~/.codex`.                                                                              |
 | `CODEX_CLI_PATH`                                                            | Codex executable for login, setup, scans, and workers.                                                               |
+| `CODEX_MCP_NODE_PATH`                                                       | Node executable for the MCP plugin launcher. See [helper Node runtime](#helper-node-runtime).                        |
 | `PYTHON`                                                                    | Python interpreter unless an explicit option overrides it.                                                           |
 | `CODEX_SECURITY_LOG_LEVEL`                                                  | CLI diagnostics; `debug` enables verbose output.                                                                     |
 | `LOG_LEVEL`                                                                 | Fallback if `CODEX_SECURITY_LOG_LEVEL` is unset or blank.                                                            |
@@ -1452,6 +1453,21 @@ On Windows, the CLI creates `codex-home` inside its state directory using
 normal filesystem permissions. The state directory controls who can access
 stored credentials. Staged plugin files inherit permissions from their
 containing directory.
+
+#### Helper Node runtime
+
+On macOS, the plugin launcher looks for a Node runtime that can load
+`node:sqlite` and the bundled `unix.node` addon. If a helper reports
+`different Team IDs`, set `CODEX_MCP_NODE_PATH` to the absolute path of a
+compatible Node executable. For example, with Homebrew's `node@24` installed, run
+
+```sh
+export CODEX_MCP_NODE_PATH="$(brew --prefix node@24)/bin/node"
+```
+
+Restart the CLI or plugin host from that terminal. Its MCP launcher uses the
+selected executable for the server and helpers without checking compatibility.
+To restore automatic selection, run `unset CODEX_MCP_NODE_PATH` and restart again.
 
 ### Progress and cost
 
