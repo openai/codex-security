@@ -8324,7 +8324,9 @@ if __name__ == "__main__":
       },
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
-        environment: { PATH: process.env["PATH"] },
+        prepareRuntime: runtimePreparer(codexHome, () => ({
+          environment: { PATH: process.env["PATH"] ?? "" },
+        })),
         resolvePluginPython: async () => python,
         runWorkbench: async (_options, args, input) => {
           const result = mockWorkbench(args, input);
