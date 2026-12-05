@@ -25,7 +25,7 @@ class FinalizeScanTimestampsTest(unittest.TestCase):
         self.manifest["scan"]["startedAt"] = "2026-07-21T23:20:33Z"
         self.manifest["scan"]["completedAt"] = "2026-07-21T23:30:52Z"
         self.write_scan()
-        started_at = "2026-07-22T06:20:33Z"
+        started_at = "2026-07-22T06:20:33.1Z"
         before = datetime.now(timezone.utc)
 
         with mock.patch.dict(os.environ, {"CODEX_SECURITY_STARTED_AT": started_at}):
@@ -49,7 +49,7 @@ class FinalizeScanTimestampsTest(unittest.TestCase):
         self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
 
     def test_preserves_fractional_timestamps_through_sealing_and_export(self) -> None:
-        started = "2024-02-29T18:09:00.1+02:00"
+        started = "2024-02-29T18:09:00.123+02:00"
         completed = f"2024-02-29t18:09:00.{'123456789' * 8}z"
         self.manifest["scan"].update(startedAt=started, completedAt=completed)
         self.write_scan()

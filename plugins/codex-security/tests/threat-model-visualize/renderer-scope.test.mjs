@@ -296,17 +296,18 @@ test('revisiting the same destination keeps only work from successful deliveries
   effect:{...first.effect, step:2, edge:'again', basis:'hypothetical', arrival:true}};
  first.effect.outcome='limits';
  r.scenario.controls.push(later);
- r.state.proposal='later';
- r.render();
+ r.select({proposal:'later', control:'later', step:1});
+ assert.equal(r.state.step,1);
  assert.match(r.map,/data-edge="read" data-path-state="active"/);
  assert.match(r.map,/data-edge="write" data-path-state="unreached"/);
  first.effect.outcome='blocks';
  r.render();
+ assert.equal(r.state.step,0);
  assert.match(r.map,/data-edge="read" data-path-state="unreached"/);
  assert.match(r.map,/data-edge="again" data-path-state="unreached"/);
- r.state.proposal=null;
  first.effect.outcome='limits';
- r.render();
+ r.select({proposal:null, control:null});
+ assert.match(r.map,/data-control-inspect="scoped"/);
  assert.match(r.svg(),/data-edge="write" data-path-state="active"/);
 });
 test('SVG explains both continuing prevention and a separate active barrier',()=>{
@@ -514,15 +515,21 @@ test('SVG export retains dimensions and fonts while clearing only the clone tran
  assert.equal(viewport.getAttribute('transform'),transform,'export leaves the live view intact');
 });
 
-test('markerless detections retain their unverified basis in the export footer', () => {
+test('markerless controls retain their evidence qualifications in the export footer', () => {
  const r=renderer();
  const effect=r.scenario.controls[0].effect;
- Object.assign(effect,{outcome:'detects',basis:'unverified'});
  delete effect.marker;
  r.state.tab='controls';
- r.render();
- assert.match(r.trace,/EFFECT UNVERIFIED/);
- assert.match(r.svg(),/EFFECT UNVERIFIED/);
+ for (const [outcome, basis, caption] of [
+  ['detects', 'unverified', /EXISTING · EFFECT UNVERIFIED/],
+  ['limits', 'declared', /DECLARED · IF ENFORCED/],
+  ['does-not-block', 'verified', /VERIFIED · SUPPLIED EVIDENCE/],
+ ]) {
+  Object.assign(effect,{outcome,basis});
+  r.render();
+  assert.match(r.trace,caption);
+  assert.match(r.svg(),caption);
+ }
 });
 test('actor inspection retains every authorized role and its evidence',()=>{
  const r=renderer();

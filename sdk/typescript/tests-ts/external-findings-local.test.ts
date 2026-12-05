@@ -167,15 +167,24 @@ async function untrustedPath(
   return { ...withPath(environment, directories), TEST_TOOL_EXECUTED: marker };
 }
 
-async function checkoutFixture(
-  kind: "bare" | "linked-metadata" | "linked-worktree",
-) {
+type CallerKind =
+  | "checkout"
+  | "plain-with-head-directory"
+  | "bare"
+  | "linked-metadata"
+  | "linked-worktree";
+
+async function checkoutFixture(kind: CallerKind) {
   const f = await fixture({ remote: githubUrl });
   const caller = join(f.root, "caller");
   const common = join(f.root, "common.git");
+  if (kind === "checkout")
+    return { caller: f.repository, metadata: [], pointers: [] };
+  if (kind === "plain-with-head-directory")
+    return { caller, metadata: [], pointers: [] };
   if (kind === "bare") {
     f.git("init", "--quiet", "--bare", caller);
-    return { f, caller, metadata: [caller], pointers: [] };
+    return { caller, metadata: [caller], pointers: [] };
   }
   f.git("init", "--quiet", "--bare", common);
   let metadata = caller;
@@ -212,23 +221,42 @@ async function checkoutFixture(
   }
   await rm(join(common, "HEAD"));
   return {
-    f,
     caller,
     metadata: [metadata, common],
     pointers: [...pointers, join(metadata, "commondir")],
   };
 }
 
-function isolated(name: string, body: () => Promise<void>) {
+function fromCaller(
+  name: string,
+  kind: CallerKind,
+  body: (caller: Awaited<ReturnType<typeof checkoutFixture>>) => Promise<void>,
+) {
   test(name, async () => {
-    if (runTestInSubprocess(import.meta.path, name)) return;
-    const cwd = process.cwd();
-    try {
-      await body();
-    } finally {
-      process.chdir(cwd);
-    }
+    const paths = process.env["TEST_EXTERNAL_IMPORT_CALLER"];
+    if (paths) return body(JSON.parse(paths));
+    const checkout = await checkoutFixture(kind);
+    const cwd = join(checkout.caller, "src");
+    await mkdir(cwd, { recursive: true });
+    runTestInSubprocess(
+      import.meta.path,
+      name,
+      {
+        TEST_EXTERNAL_IMPORT_CALLER: JSON.stringify(checkout),
+      },
+      cwd,
+    );
   });
+}
+
+async function prepareFrom(
+  initialCaller: string,
+  repository: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  // The deferred closure must see the child's actual caller only at import time.
+  using _cwd = spyOn(process, "cwd").mockReturnValue(initialCaller);
+  return await prepareAt(repository, environment);
 }
 
 describe("local normalized scanner findings", () => {
@@ -387,27 +415,23 @@ describe("local normalized scanner findings", () => {
     expect(existsSync(stateDirectory)).toBe(false);
   });
 
-  isolated(
+  fromCaller(
     "refreshes caller protections before a deferred import while preserving the prepared destination",
-    async () => {
+    "checkout",
+    async ({ caller }) => {
       const f = await fixture();
       const first = await fixture();
-      const next = await fixture();
-      const nextDirectory = join(next.repository, "src");
-      await mkdir(nextDirectory);
       const marker = join(f.root, "tool-executed");
       const env = await untrustedPath(
-        [join(next.repository, "tools"), join(first.repository, "tools")],
+        [join(caller, "tools"), join(first.repository, "tools")],
         f.environment,
         marker,
       );
-      const unsafeState = join(next.repository, "state");
+      const unsafeState = join(caller, "state");
       const mutable = { ...env, CODEX_SECURITY_STATE_DIR: unsafeState };
-      process.chdir(first.repository);
-      const safe = await prepareAt(f.repository, env);
-      const unsafe = await prepareAt(f.repository, mutable);
+      const safe = await prepareFrom(first.repository, f.repository, env);
+      const unsafe = await prepareFrom(first.repository, f.repository, mutable);
       mutable.CODEX_SECURITY_STATE_DIR = f.stateDirectory;
-      process.chdir(nextDirectory);
       await expect(unsafe.import()).rejects.toThrow(outside);
       expect((await safe.import()).counts.created).toBe(2);
       expect(existsSync(marker)).toBe(false);
@@ -417,15 +441,14 @@ describe("local normalized scanner findings", () => {
   );
 
   for (const kind of ["bare", "linked-metadata", "linked-worktree"] as const)
-    isolated(
+    fromCaller(
       `protects ${kind} caller metadata across prepare, read and deferred import`,
-      async () => {
-        const { f, caller, metadata, pointers } = await checkoutFixture(kind);
+      kind,
+      async ({ metadata, pointers }) => {
+        const f = await fixture({ remote: githubUrl });
         const snapshot = () =>
           Promise.all(pointers.map((p) => fs.readFile(p, "utf8")));
         const before = await snapshot();
-        const cwd = join(caller, "src");
-        await mkdir(cwd);
         const marker = join(f.root, "tool-executed");
         const env = await untrustedPath(
           metadata.map((m) => join(m, "tools")),
@@ -435,9 +458,11 @@ describe("local normalized scanner findings", () => {
         for (const directory of metadata) {
           const state = join(directory, "security-state");
           const environment = { ...env, CODEX_SECURITY_STATE_DIR: state };
-          process.chdir(f.repository);
-          const prepared = await prepareAt(f.repository, environment);
-          process.chdir(cwd);
+          const prepared = await prepareFrom(
+            f.repository,
+            f.repository,
+            environment,
+          );
           await expect(prepareAt(f.repository, environment)).rejects.toThrow(
             outside,
           );
@@ -470,14 +495,13 @@ describe("local normalized scanner findings", () => {
     ["workbench-path", "read"],
     ["workbench-path", "import"],
   ] as const)
-    isolated(
+    fromCaller(
       `cancels ${operation} before a pending ${site} lookup settles`,
-      async () => {
+      "checkout",
+      async ({ caller }) => {
         const { repository, stateDirectory, environment } = await fixture({
           remote: site === "snyk-remotes" ? undefined : githubUrl,
         });
-        const caller = await fixture();
-        process.chdir(caller.repository);
         if (site === "metadata")
           await rm(join(repository, ".git"), { recursive: true });
         const controller = new AbortController();
@@ -512,7 +536,7 @@ describe("local normalized scanner findings", () => {
             path = join(repository, ".git");
             break;
           case "caller-roots":
-            path = join(caller.repository, ".git");
+            path = join(caller, ".git");
             break;
           case "plugin-manifest":
             path = fileURLToPath(
@@ -1515,18 +1539,16 @@ describe("local normalized scanner findings", () => {
     expect(existsSync(stateDirectory)).toBe(false);
   });
 
-  for (const kind of ["checkout", "plain-with-head-directory"])
-    isolated(
+  for (const kind of ["checkout", "plain-with-head-directory"] as const)
+    fromCaller(
       `ignores Git on an untrusted PATH in a ${kind} caller`,
-      async () => {
+      kind,
+      async ({ caller }) => {
         const { root, repository, environment, stateDirectory } = await fixture(
           { remote: githubUrl },
         );
-        const caller = join(root, "caller");
-        const cwd = join(caller, "src");
-        await mkdir(cwd, { recursive: true });
-        if (kind === "checkout") await mkdir(join(caller, ".git"));
-        else
+        const cwd = process.cwd();
+        if (kind === "plain-with-head-directory")
           for (const name of ["HEAD", "objects", "refs"])
             await mkdir(join(cwd, name));
         const marker = join(root, "tool-executed");
@@ -1545,7 +1567,6 @@ describe("local normalized scanner findings", () => {
           env["CODEX_HOME"] = join(cwd, ".codex");
           delete env["CODEX_SECURITY_STATE_DIR"];
         }
-        process.chdir(cwd);
         expect(
           (await prepareAt(repository, env, [githubUrl]))
             .matchesRepositoryRemote,
