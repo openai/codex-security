@@ -15,7 +15,7 @@ import type {
 const BYTES_PER_LOOKUP = 512 * 1024 * 1024;
 
 export function traceConcurrency(
-  threads = availableParallelism(),
+  threads = availableParallelism() ?? 1,
   availableBytes = process.availableMemory(),
 ): number {
   return Math.max(
