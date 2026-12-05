@@ -42,6 +42,8 @@ test("failed exclusive creation preserves the unowned staging file", async (t) =
 
 test("successful rename publishes private bytes and leaves a subsequent writer's staging file intact", async (t) => {
   const { destination } = await fixture();
+  await replaceArtifactText(destination, "");
+  assert.equal(await readFile(destination, "utf8"), "");
   let staging: PathLike | undefined;
   t.mock.method(fs, "rename", async (from: PathLike, to: PathLike) => {
     await rename(from, to);
@@ -54,6 +56,22 @@ test("successful rename publishes private bytes and leaves a subsequent writer's
     assert.equal((await stat(destination)).mode & 0o777, 0o600);
   assert.ok(staging);
   assert.equal(await readFile(staging, "utf8"), "next writer");
+});
+
+test("failed rename removes the completed staging file and preserves the original", async (t) => {
+  const { root, destination } = await fixture();
+  const failure = new Error("rename failed");
+  t.mock.method(fs, "rename", async (from: PathLike, to: PathLike) => {
+    assert.equal(to, destination);
+    assert.equal(await readFile(from, "utf8"), "replacement");
+    throw failure;
+  });
+  await assert.rejects(
+    replaceArtifactText(destination, "replacement"),
+    (error) => error === failure,
+  );
+  assert.equal(await readFile(destination, "utf8"), "original");
+  assert.deepEqual(await readdir(root), ["result.json"]);
 });
 
 for (const failure of ["write", "close", "write and close"]) {

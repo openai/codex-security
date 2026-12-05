@@ -55,7 +55,7 @@ type Report = {
 type Pair = { id: number; left: number; right: number };
 type Model = {
   grade?: (rows: Report[]) => unknown;
-  review?: (pairs: Pair[]) => unknown[];
+  review?: (pairs: Pair[]) => unknown[] | Promise<unknown[]>;
   confirm?: (a: string, b: string) => boolean;
 };
 const same = ({ id }: Pair) => ({
@@ -90,7 +90,7 @@ function compare({
   return async (prompt: string, schema: { properties: object }) => {
     const input = JSON.parse(prompt.split("\n").at(-1)!);
     if ("reviews" in schema.properties)
-      return JSON.stringify({ reviews: review(input.pairs) });
+      return JSON.stringify({ reviews: await review(input.pairs) });
     if ("sources" in schema.properties) {
       type Claim = { id: number; A: Report; B: Report };
       return JSON.stringify({
@@ -587,6 +587,79 @@ test("repeated observations share comparison inputs but retain every source reco
   assert.deepEqual(sourceTitles(result), [
     [read.title, read.title, alias.title],
   ]);
+});
+
+test("a failed review waits for its sibling before rejecting the merge", async () => {
+  const failure = new Error("review failed");
+  const release = Promise.withResolvers<void>();
+  let started = 0;
+  let settled = false;
+  const batch = merge(
+    empty(),
+    { first: [read], second: [alias], third: [broad] },
+    {
+      grade: uncertain,
+      async review() {
+        if (++started === 1) throw failure;
+        await release.promise;
+        return [];
+      },
+    },
+  ).finally(() => {
+    settled = true;
+  });
+  const rejected = assert.rejects(batch, (error) => error === failure);
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(started, 2);
+    assert.equal(settled, false);
+  } finally {
+    release.resolve();
+    await rejected;
+  }
+});
+
+test("a stale decision from a failed review cannot merge unrelated reports in later batches", async () => {
+  const result = empty();
+  const reports = Array.from({ length: 9 }, (_, id) => ({
+    ...read,
+    title: String(id),
+  }));
+  const sizes: number[] = [];
+  let stale: Pair | undefined;
+  await merge(
+    result,
+    { worker: reports },
+    {
+      grade: uncertain,
+      review(pairs) {
+        sizes.push(pairs.length);
+        if (!stale) {
+          stale = pairs[0];
+          throw unavailable;
+        }
+        const valid = pairs.filter(
+          ({ left, right }) =>
+            (left === 5 && right === 6) || (left === 7 && right === 8),
+        );
+        return [stale, ...valid].map(same);
+      },
+    },
+  );
+  assert.deepEqual(sizes, [16, 16, 4]);
+  assert.deepEqual(sourceTitles(result), [
+    ["0"],
+    ["1"],
+    ["2"],
+    ["3"],
+    ["4"],
+    ["5", "6"],
+    ["7", "8"],
+  ]);
+  assert.match(
+    result.scope?.limitations?.join(" ") ?? "",
+    /comparison unavailable/,
+  );
 });
 
 test("a report too large for even pairwise comparison cannot block later merges", async () => {
