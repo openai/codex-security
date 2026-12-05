@@ -773,7 +773,7 @@ describe("pre-1.0 release policy", () => {
     );
   });
 
-  test("recognizes the version pin in the shipped example", () => {
+  test("updates only the CLI version pin in the shipped workflow", () => {
     const source = readFileSync(
       new URL(`../../../${exampleWorkflowPath}`, import.meta.url),
       "utf8",
@@ -782,9 +782,14 @@ describe("pre-1.0 release policy", () => {
       ...history([change("fix: repair output")]),
       exampleWorkflowText: source,
     });
-    expect(
-      (plan.files as Record<string, string>)[exampleWorkflowPath],
-    ).toContain('CODEX_SECURITY_VERSION: "0.1.24"');
+    const pin = 'CODEX_SECURITY_VERSION: "0.1.24"';
+    const workflow = (plan.files as Record<string, string>)[
+      exampleWorkflowPath
+    ];
+    expect(workflow).toContain(pin);
+    expect(workflow).toBe(
+      source.replace(/CODEX_SECURITY_VERSION: "[^"]+"/u, pin),
+    );
   });
 
   test.each([

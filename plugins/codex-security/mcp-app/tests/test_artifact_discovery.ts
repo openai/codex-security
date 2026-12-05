@@ -15,6 +15,7 @@ import { gitText } from "../scripts/git.mjs";
 import type { CompactDiscoveryCandidate } from "../src/artifact-discovery.js";
 import type { ArtifactContext } from "../src/artifact-io.js";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import { readJsonLines } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const {
@@ -107,11 +108,14 @@ test("replacement merges independent observations while preserving distinct inst
     candidatesRecorded: 2,
   });
   const bytes = await readFile(ledger, "utf8");
-  const { rows }: { rows: CompactDiscoveryCandidate[] } = await list(
-    {},
-    context,
-  );
-  assert.equal(rows.length, 2);
+  const page = await list({ limit: 1 }, context);
+  assert.equal(page.rows.length, 1);
+  assert.ok(page.nextCursor);
+  const last = await list({ limit: 1, cursor: page.nextCursor }, context);
+  assert.equal(last.rows.length, 1);
+  assert.equal(last.nextCursor, undefined);
+  const rows: CompactDiscoveryCandidate[] = [...page.rows, ...last.rows];
+  assert.deepEqual(rows, await readJsonLines(ledger));
   assert.notEqual(rows[0].candidate_id, rows[1].candidate_id);
   const locations = candidate.locations.map((loc) => ({
     ...loc,

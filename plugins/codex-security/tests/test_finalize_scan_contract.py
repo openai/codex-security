@@ -1345,6 +1345,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             codeEvidence=[SOURCE_EVIDENCE],
             validation={
                 "summary": "Validation summary",
+                "method": "Source review",
                 "assertions": ["Validation assertion"],
                 "limitations": ["Validation limitation"],
             },
@@ -1373,6 +1374,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
             "Root cause summary",
             "read_input()",
             "Validation summary",
+            "Validation method: Source review",
             "Validation assertion",
             "Validation limitation",
             "Dataflow summary",
