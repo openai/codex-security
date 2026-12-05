@@ -1,5 +1,5 @@
 import { writeJsonLines } from "./support/json.js";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
@@ -102,13 +102,14 @@ describe("saved scan logs", () => {
   test("prefers a complete active copy, then an archived compressed extension preserving every event", async () => {
     const first = await temporaryHome();
     const second = await temporaryHome();
-    const third = await temporaryHome();
+    const compressed = await temporaryHome();
+    const archive = await temporaryHome();
     const a = commandEvent("first", "call-a", later);
     const b = commandEvent("duplicate", "call-b", start);
     const c = commandEvent("last", "call-c", during);
     await writeSession(first, "parent", [a]);
     const active = await writeSession(second, "parent", [a, b, b]);
-    const path = await writeSession(third, "parent", [a, b, b, c]);
+    const path = await writeSession(compressed, "parent", [a, b, b, c]);
     const contents = await readFile(path);
     await writeFile(
       path + ".zst",
@@ -118,16 +119,18 @@ describe("saved scan logs", () => {
       ]),
     );
     unlinkSync(path);
-    expect(await findScanSession(third, "parent")).toMatchObject({
+    await cp(join(compressed, "sessions"), join(archive, "archived_sessions"), {
+      recursive: true,
+    });
+    expect(await findScanSession(compressed, "parent")).toMatchObject({
       path: path + ".zst",
     });
-    await rename(join(third, "sessions"), join(third, "archived_sessions"));
     const live = await readParentLogs([first, second]);
     expect(live.sessions.map((s) => s.path)).toEqual([active]);
-    const result = await readParentLogs([third, first, second]);
+    const result = await readParentLogs([archive, first, second]);
     expect(result.sessions.map((s) => s.path)).toEqual([
       join(
-        third,
+        archive,
         "archived_sessions",
         "2026",
         "08",
