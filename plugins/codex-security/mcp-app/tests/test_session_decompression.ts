@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { buffer } from "node:stream/consumers";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 
@@ -25,11 +26,9 @@ test("ended input waits for readable demand before expanding queued frames", asy
       "a single read must not expand every queued compressed frame",
     );
 
-    const chunks = [first];
-    for await (const chunk of stream) chunks.push(chunk);
     assert.deepEqual(
-      Buffer.concat(chunks),
-      Buffer.concat([decodedFrame, decodedFrame, decodedFrame]),
+      await buffer(stream),
+      Buffer.concat([decodedFrame, decodedFrame]),
     );
   } finally {
     stream.destroy();
@@ -43,10 +42,8 @@ test("decodes concatenated frames split across compressed chunks", async () => {
     stream.write(input.subarray(offset, offset + 5));
   }
   stream.end();
-  const chunks = [];
-  for await (const chunk of stream) chunks.push(chunk);
   assert.deepEqual(
-    Buffer.concat(chunks),
+    await buffer(stream),
     Buffer.concat([decodedFrame, decodedFrame]),
   );
 });
@@ -54,11 +51,7 @@ test("decodes concatenated frames split across compressed chunks", async () => {
 test("reports a truncated tail after a complete concatenated frame", async () => {
   const stream = createZstdDecompress();
   stream.end(Buffer.concat([frame, frame.subarray(0, frame.length - 3)]));
-  await assert.rejects(async () => {
-    for await (const _chunk of stream) {
-      // Consume the complete prefix so the decoder can validate the tail.
-    }
-  }, /unexpected EOF/);
+  await assert.rejects(buffer(stream), /unexpected EOF/);
 });
 
 test("cancellation during decoded output completes the current write", async () => {
