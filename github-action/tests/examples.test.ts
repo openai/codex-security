@@ -25,10 +25,9 @@ function render(value: string, github: ReturnType<typeof context>): string {
 }
 
 test('the required PR check runs even when the scan job is skipped', () => {
-  for (const action of ['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited']) {
-    assert.ok(workflow.on.pull_request.types.includes(action), action);
-  }
   assert.equal(gate.needs, 'security');
+  // GitHub applies an implicit success() check to conditions without a status function.
+  assert.match(gate.if, /\balways\(\)/);
   assert.equal(evaluate(gate.if, context('synchronize', {}, true)), true);
   assert.deepEqual(scan.outputs, {
     'scan-status': '${{ steps.security.outputs.scan-status }}',
@@ -48,12 +47,14 @@ test('the required PR check runs even when the scan job is skipped', () => {
   assert.equal(action.with['fail-on-severity'], 'high');
 });
 
-test('new commits and retargets require a review, metadata edits leave the required check alone', () => {
+test('reviewable PR activity starts both jobs, metadata edits leave the required check alone', () => {
   const push = context('synchronize');
   const retarget = context('edited', {base: {ref: {from: 'previous-base'}}});
-  for (const github of [push, retarget]) {
-    assert.equal(evaluate(scan.if, github), true);
-    assert.equal(evaluate(gate.if, github), true);
+  for (const github of [context('opened'), push, context('reopened'), context('ready_for_review'), retarget]) {
+    const {action} = github.event;
+    assert.ok(workflow.on.pull_request.types.includes(action), action);
+    assert.equal(evaluate(scan.if, github), true, action);
+    assert.equal(evaluate(gate.if, github), true, action);
     assert.equal(render(gate.name, github), 'Codex Security / main');
   }
   for (const field of ['title', 'body']) {
