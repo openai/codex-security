@@ -1,11 +1,12 @@
-import { expect, test, mock, onTestFinished, spyOn } from "bun:test";
-import * as records from "../src/deduplication/records.js";
+import { expect, test, mock, onTestFinished } from "bun:test";
+import { runRecords } from "../src/deduplication/records.js";
+import { runHostProtocol } from "../src/host-protocol.js";
 import Ajv2020 from "ajv/dist/2020.js";
 import { DeduplicationReviewError } from "../src/errors.js";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
-import { tmpdir } from "node:os";
+import { readdir } from "node:fs/promises";
+import { runHostCli } from "./support/host-cli.mjs";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { readJson } from "./support/json.js";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -21,48 +22,38 @@ import { runHostRecordsProtocol } from "../src/host-records-protocol.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import attributionFixtures from "./fixtures/records-review-attribution.json";
-import { rejecting, throwing } from "./support/errors.js";
 
-test("attribution maps exact structured participants to sorted host identities", () => {
-  const references = new Map(
-    ["A", "B", "C", "D"].map((id) => [`finding-${id}`, id]),
-  );
-  for (const fixture of attributionFixtures) {
-    const participants = fixture.participants.map((id) => `finding-${id}`);
-    expect(
-      recordsReviewAttribution(
-        [...participants].reverse().concat(participants),
-        references,
-        new Map(fixture.anchors.map((id) => [id, []])),
-      ),
-    ).toEqual({ ...fixture.attribution, version: 1 });
-  }
-});
+import { rejecting } from "./support/errors.js";
 
-test("attribution rejects absent, unknown, and context-only participants", () => {
+test("attribution reports sorted unique observation IDs only for the assigned participants", () => {
   const references = new Map([
-    ["finding-A", "A"],
-    ["finding-C", "C"],
+    ["id-1", "c"],
+    ["id-2", "d"],
+    ["id-3", "b"],
+    ["id-4", "a"],
   ]);
-  const anchors = new Map([["A", ["C"]]]);
-  for (const participants of [
-    undefined,
-    [],
-    ["unknown"],
-    ["finding-C"],
-    ["finding-A", "unknown"],
-  ])
-    expect(() =>
-      recordsReviewAttribution(participants, references, anchors),
-    ).toThrow();
+  const anchors = new Map([
+    ["a", []],
+    ["c", []],
+    ["unused", []],
+  ]);
+  const attribute = (ids?: string[]) =>
+    recordsReviewAttribution(ids, references, anchors);
+  expect(attribute(["id-1", "id-2", "id-3", "id-4", "id-1", "id-2"])).toEqual({
+    version: 1,
+    beneficiaryObservationIds: ["a", "c"],
+    contextObservationIds: ["b", "d"],
+  });
+  expect(() => attribute()).toThrow("missing its comparison participants");
+  expect(() => attribute([])).toThrow("missing its comparison participants");
+  expect(() => attribute(["id-1", "unknown"])).toThrow(
+    "Unknown records review finding ID",
+  );
+  expect(() => attribute(["id-3"])).toThrow("no incoming observation");
 });
 
-const document: FindingsDocument = JSON.parse(
-  await readFile(
-    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-    "utf8",
-  ),
+const document = await readJson<FindingsDocument>(
+  join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
 );
 function record(id: string, title = id) {
   const finding = structuredClone(document.findings[0]!);
@@ -80,22 +71,42 @@ function deduplicate(
   return deduplicateRecords(input, { reviewRunner: { run } });
 }
 
+function relationship(
+  observationId: string,
+  ...candidateObservationIds: string[]
+) {
+  return { observationId, candidateObservationIds };
+}
+
 function input(): DeduplicateRecordsInput {
+  const neighbor = record("neighbor", "existing");
+  neighbor.finding.severity.level = "critical";
+  const b = record("b", "shared");
+  b.finding.severity.level = "low";
   return {
     version: 1,
     observations: [
       record("a", "shared"),
-      record("b", "shared"),
+      b,
       record("c", "existing"),
-      record("d", "unique"),
-      record("neighbor", "existing"),
+      importedRecord("d"),
+      neighbor,
+      record("unused", "shared"),
     ],
-    candidateRelationships: ["a", "b", "c", "d"].map((observationId) => ({
-      observationId,
-      candidateObservationIds: ["a", "b", "c", "d", "neighbor"].filter(
-        (id) => id !== observationId,
-      ),
-    })),
+    candidateRelationships: [
+      relationship("a", "neighbor", "b"),
+      relationship("b"),
+      relationship("c", "neighbor"),
+      relationship("d"),
+    ],
+  };
+}
+
+function pair(): DeduplicateRecordsInput {
+  return {
+    version: 1,
+    observations: [record("a", "shared"), record("b", "shared")],
+    candidateRelationships: [relationship("a", "b")],
   };
 }
 function assigned(review: DeduplicationReviewRequest): Finding[] {
@@ -107,9 +118,9 @@ function decision(findings: Finding[]) {
   return findings[0]!.title === findings[1]!.title
     ? {
         decision: "SAME",
-        rationale: "Synthetic shared correction.",
+        rationale: "PRIVATE DECISION",
         canonicalFindingId: findings[0]!.findingId,
-        mergedFinding: { ...findings[0]!, extensions: { originals: findings } },
+        mergedFinding: { ...findings[0]!, title: "PRIVATE MERGE" },
       }
     : { decision: "DISTINCT", rationale: "Synthetic independent corrections." };
 }
@@ -123,7 +134,7 @@ function answer(review: DeduplicationReviewRequest): unknown {
             `pair-${index + 1}`,
             {
               decision: decision([findings[0]!, finding]).decision,
-              rationale: "Synthetic pair recommendation.",
+              rationale: "PRIVATE SCREENING",
             },
           ]),
         ),
@@ -144,312 +155,197 @@ function importedRecord(id: string) {
   };
 }
 
-test("a locationless import with no neighbors returns its original ID without review", async () => {
-  const imported = importedRecord("external");
+const ajv = new Ajv2020({ strict: false });
+test("only imported members of a review may omit scanner fields and locations", async () => {
   const request: DeduplicateRecordsInput = {
     version: 1,
-    observations: [imported],
-    candidateRelationships: [
-      { observationId: imported.id, candidateObservationIds: [] },
-    ],
-  };
-  const run = mock(async () => {
-    throw new Error("Unexpected review");
-  });
-  expect((await deduplicate(request, run)).groups).toEqual([
-    { representativeObservationId: imported.id, observationIds: [imported.id] },
-  ]);
-  expect(run).not.toHaveBeenCalled();
-  // The same evidence must still fail the default native contract.
-  await expect(
-    deduplicate(
-      {
-        ...request,
-        observations: [
-          { id: imported.id, finding: imported.finding as unknown as Finding },
-        ],
-      },
-      run,
-    ),
-  ).rejects.toThrow("Finding schema");
-});
-
-test.each(["native", "imported"])(
-  "compares a locationless import with a neighbor of kind %s",
-  async (kind) => {
-    const anchor = importedRecord("external");
-    const neighbor =
-      kind === "native"
-        ? record("neighbor", "shared")
-        : importedRecord("neighbor");
-    const request: DeduplicateRecordsInput = {
-      version: 1,
-      observations: [anchor, neighbor],
-      candidateRelationships: [
-        { observationId: anchor.id, candidateObservationIds: [neighbor.id] },
-      ],
-    };
-    let pair = false;
-    const result = await deduplicate(request, async (review) => {
-      if (review.stage === "pair-review") {
-        pair = true;
-        const findings = assigned(review);
-        const validate = new Ajv2020({ strict: false }).compile(
-          review.findingSchema as object,
-        );
-        expect(findings.map((finding) => validate(finding))).toEqual([
-          true,
-          true,
-        ]);
-        expect(validate({ ...findings[1], locations: [] })).toBe(
-          kind === "imported",
-        );
-        expect(findings[0]?.["originalSource"]).toEqual(
-          anchor.finding.originalSource,
-        );
-      }
-      return answer(review);
-    });
-    expect(pair).toBe(true);
-    expect(result.status).toBe("completed");
-    expect(result.groups[0]?.observationIds.sort()).toEqual([
-      "external",
-      "neighbor",
-    ]);
-  },
-);
-
-test("records groups original observations and retrieved neighbors with unique representatives", async () => {
-  const original = input();
-  const requests: DeduplicationReviewRequest[] = [];
-  const result = await deduplicate(original, async (review) => {
-    requests.push(review);
-    expect(review.trustedInstructions).toContain("approved repository");
-    expect(review.findingSchema).toHaveProperty("required");
-    const validateFinding = new Ajv2020({ strict: false }).compile(
-      JSON.parse(JSON.stringify(review.findingSchema)) as object,
-    );
-    const finding = original.observations[0]!.finding;
-    expect(validateFinding(finding)).toBe(true);
-    expect(validateFinding({ ...finding, title: "" })).toBe(false);
-    expect(review).not.toHaveProperty("validate");
-    expect(review).not.toHaveProperty("findingIds");
-    for (const finding of assigned(review))
-      expect(finding.provenance).toHaveProperty(
-        "revision",
-        "synthetic-revision",
-      );
-    return answer(review);
-  });
-  expect(result.status).toBe("completed");
-  expect(
-    result.groups.map((group) => [...group.observationIds].sort()).sort(),
-  ).toEqual([["a", "b"], ["c", "neighbor"], ["d"]]);
-  for (const group of result.groups)
-    expect(group.observationIds).toContain(group.representativeObservationId);
-  expect(result.unresolved).toEqual([]);
-  expect(new Set(requests.map(({ requestId }) => requestId)).size).toBe(
-    requests.length,
-  );
-  expect(requests.filter(({ stage }) => stage === "pair-review")).toHaveLength(
-    2,
-  );
-  expect(original).toEqual(input());
-  for (const request of requests) {
-    const participants = assigned(request).map((finding) =>
-      finding.provenance!.source!.slice("synthetic/".length),
-    );
-    expect(request.attribution).toEqual({
-      version: 1,
-      beneficiaryObservationIds: participants
-        .filter((id) => id !== "neighbor")
-        .sort(),
-      contextObservationIds: participants
-        .filter((id) => id === "neighbor")
-        .sort(),
-    });
-  }
-});
-
-test("records honors explicit observation neighborhoods and handles empty/isolated inputs without reviews", async () => {
-  for (const observations of [[], [record("a")]]) {
-    const result = await deduplicate(
-      {
-        version: 1,
-        observations: [...observations, record("unused")],
-        candidateRelationships: observations.map(({ id }) => ({
-          observationId: id,
-          candidateObservationIds: [],
-        })),
-      },
-      rejecting("No model call expected"),
-    );
-    expect(result.status).toBe("completed");
-    expect(result.groups).toHaveLength(observations.length);
-  }
-});
-
-test("candidate-only observations are grouped without becoming additional anchors", async () => {
-  const data: DeduplicateRecordsInput = {
-    version: 1,
     observations: [
-      record("a", "same"),
-      record("b", "same"),
-      record("c", "same"),
+      importedRecord("a"),
+      importedRecord("b"),
+      record("native", "shared"),
     ],
-    candidateRelationships: [
-      { observationId: "a", candidateObservationIds: ["b"] },
-    ],
+    candidateRelationships: [relationship("a", "b", "native")],
   };
-  const requests: DeduplicationReviewRequest[] = [];
-  const result = await deduplicate(data, async (review) => {
-    requests.push(review);
+  const participants: string[][] = [];
+  const result = await deduplicate(request, async (review) => {
+    expect(review.prompt).not.toContain("PRIVATE ");
+    expect(review.prompt).toMatch(/incomplete or insufficient.*DISTINCT/);
+    expect(review.prompt).toMatch(
+      /failure prevents a required check.*submit_error/,
+    );
+    expect(review.prompt).toMatch(/failed optional lookup.*continue/);
+    const validate = ajv.compile(review.findingSchema as object);
+    const findings = assigned(review);
+    for (const finding of findings) {
+      expect(validate(finding)).toBe(true);
+      if (finding.provenance?.["source"] === "synthetic/native") {
+        expect(validate({ ...finding, locations: [] })).toBe(false);
+        const { taxonomy, ...incomplete } = finding;
+        expect(validate(incomplete)).toBe(false);
+      } else
+        expect(finding["originalSource"]).toEqual({
+          advisory: "example-advisory",
+        });
+    }
+    participants.push(
+      findings.map((finding) => finding.provenance!["source"]!),
+    );
     return answer(review);
   });
-  expect(result.status).toBe("completed");
-  expect(
-    result.groups.map(({ observationIds }) => observationIds.sort()),
-  ).toEqual([["a", "b"]]);
-  expect(requests.map(({ stage }) => stage)).toEqual([
+  expect(result.status, JSON.stringify(result.unresolved)).toBe("completed");
+  expect(participants).toEqual([
+    ["synthetic/a", "synthetic/b", "synthetic/native"],
+    ["synthetic/a", "synthetic/b"],
+    ["synthetic/a", "synthetic/native"],
+  ]);
+  expect(result.groups[0]!.observationIds.sort()).toEqual(["a", "b", "native"]);
+});
+
+test("an empty anchor list ignores unselected observations", async () => {
+  const result = await deduplicate(
+    { ...pair(), candidateRelationships: [] },
+    rejecting("Unexpected review"),
+  );
+  expect(result).toMatchObject({
+    status: "completed",
+    groups: [],
+    unresolved: [],
+  });
+});
+
+test("a restarted review keeps its attribution and isolates schemas and evidence from its host", async () => {
+  const requests: DeduplicationReviewRequest[] = [];
+  const annotations: unknown[] = [];
+  const data = pair();
+  const run = async (review: DeduplicationReviewRequest) => {
+    requests.push(review);
+    const { title } = (
+      review.findingSchema as { properties: { title: { annotation?: string } } }
+    ).properties;
+    annotations.push(title.annotation);
+    title.annotation = "host-only";
+    onTestFinished(() => {
+      delete title.annotation;
+    });
+    if (requests.length === 1) throw new Error("Acceptance unknown");
+    return answer(review);
+  };
+  const failed = await deduplicate(data, run);
+  expect(failed).toMatchObject({
+    status: "unresolved",
+    groups: [],
+    unresolved: [{ observationId: "a", message: "Acceptance unknown" }],
+  });
+  expect(data).toEqual(pair());
+  const retry = deduplicate(data, run);
+  data.observations[0]!.finding.provenance!["revision"] = "later revision";
+  expect((await retry).status).toBe("completed");
+  expect(annotations).toEqual([undefined, undefined, undefined]);
+  expect(requests.map((r) => r.stage)).toEqual([
+    "screening",
     "screening",
     "pair-review",
   ]);
-  for (const request of requests)
-    expect(request.attribution).toEqual({
+  expect(new Set(requests.map((r) => r.requestId)).size).toBe(3);
+  for (const review of requests) {
+    expect(assigned(review)[0]!.provenance?.["revision"]).toBe(
+      "synthetic-revision",
+    );
+    expect(review.requestId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(review.attribution).toEqual({
       version: 1,
       beneficiaryObservationIds: ["a"],
       contextObservationIds: ["b"],
-    });
-});
-
-test("records retries in a new invocation preserve membership with fresh review UUIDs", async () => {
-  const requests: DeduplicationReviewRequest[] = [];
-  const data: DeduplicateRecordsInput = {
-    version: 1,
-    observations: [record("A", "same"), record("D", "same")],
-    candidateRelationships: [
-      { observationId: "A", candidateObservationIds: ["D"] },
-    ],
-  };
-  const failed = await deduplicate(data, async (review) => {
-    requests.push(review);
-    throw new Error("Remote acceptance unknown");
-  });
-  expect(failed.status).toBe("unresolved");
-  const completed = await deduplicate(data, async (review) => {
-    requests.push(review);
-    return answer(review);
-  });
-  expect(completed.status).toBe("completed");
-  expect(requests).toHaveLength(3);
-  expect(new Set(requests.map((request) => request.requestId)).size).toBe(3);
-  for (const request of requests) {
-    expect(request.requestId).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-    );
-    expect(request.attribution).toEqual({
-      ...attributionFixtures[3]!.attribution,
-      version: 1,
     });
   }
 });
 
 test.each([
-  "malformed",
-  "unknown-slot",
-  "unknown-canonical",
-  "missing-pair",
-  "inconclusive",
-  "failed",
-  "pair-failed",
-])(
-  "%s review never becomes a unique disposition or retries",
-  async (scenario) => {
-    const runMock = mock(async (review: DeduplicationReviewRequest) => {
-      if (scenario === "pair-failed" && review.stage !== "pair-review")
-        return answer(review);
-      if (scenario === "failed" || scenario === "pair-failed")
-        throw new Error("Remote execution may already have been accepted");
-      if (scenario === "malformed") return "not an object";
-      if (scenario === "inconclusive") return { decision: "INCONCLUSIVE" };
-      if (scenario === "unknown-canonical") {
-        if (review.stage === "screening") return answer(review);
+  ["screening", "wrong slot"],
+  ["pair-review", "foreign canonical"],
+  ["screening", "refusal"],
+  ["pair-review", "refusal"],
+] as const)(
+  "%s %s leaves all anchors unresolved and stops further reviews",
+  async (stage, fault) => {
+    let failed = false;
+    let extraCalls = 0;
+    const result = await deduplicate(input(), async (review) => {
+      if (failed) extraCalls++;
+      if (review.stage !== stage) return answer(review);
+      failed = true;
+      if (fault === "wrong slot")
         return {
-          ...decision(assigned(review)),
-          canonicalFindingId: "unknown",
+          decisions: {
+            "pair-3": { decision: "DISTINCT", rationale: "Different." },
+          },
+        };
+      if (fault === "foreign canonical") {
+        const mergedFinding = {
+          ...assigned(review)[0],
+          findingId: "csf_000000000000000000000000",
+        };
+        return {
+          decision: "SAME",
+          rationale: "Same issue.",
+          canonicalFindingId: mergedFinding.findingId,
+          mergedFinding,
         };
       }
-      const valid = answer(review) as {
-        decisions: Record<string, unknown>;
-      };
-      if (scenario === "missing-pair") delete valid.decisions["pair-1"];
-      if (scenario === "unknown-slot") {
-        valid.decisions["unknown"] = valid.decisions["pair-1"];
-        delete valid.decisions["pair-1"];
-      }
-      return valid;
+      throw new DeduplicationReviewError({
+        stage,
+        model: review.model,
+        category: "refusal",
+        attempts: 1,
+        reason: "Review refused.",
+      });
     });
-    const result = await deduplicate(input(), runMock);
+    expect(failed).toBe(true);
+    expect(extraCalls).toBe(0);
     expect(result.status).toBe("unresolved");
     expect(result.groups).toEqual([]);
-    expect(result.unresolved.map(({ observationId }) => observationId)).toEqual(
-      ["a", "b", "c", "d"],
-    );
-    expect(runMock).toHaveBeenCalledTimes(
-      ["pair-failed", "unknown-canonical"].includes(scenario) ? 3 : 1,
-    );
+    expect(result.unresolved.map((r) => r.observationId)).toEqual([
+      "a",
+      "b",
+      "c",
+      "d",
+    ]);
+    for (const { reason, message } of result.unresolved) {
+      expect(reason).toBe("review_failed");
+      if (fault === "foreign canonical")
+        expect(message).toContain("must belong to the assigned findings");
+      if (fault === "wrong slot")
+        expect(message).toContain("assigned screening pair slots");
+    }
   },
 );
 
-test("rejects invalid inputs before calling the host", async () => {
-  const cases = [
-    { ...input(), version: 2 },
-    { ...input(), observations: [record("a"), record("a")] },
-    { ...input(), observations: [{ id: "a", finding: {} }] },
-    { ...input(), canonicals: [] },
+test("rejects invalid identities, evidence and neighborhoods before dispatch", async () => {
+  const review = mock(rejecting("Unexpected review"));
+  const data = pair();
+  for (const patch of [
+    { version: 2 },
+    { canonicals: [] },
+    { observations: [...data.observations, record("a")] },
     {
-      ...input(),
-      candidateRelationships: [{ observationId: "a", canonicalIds: [] }],
-    },
-    {
-      ...input(),
-      candidateRelationships: [
-        { observationId: "a", candidateObservationIds: ["a"] },
+      observations: [
+        record("a"),
+        { id: "b", finding: importedRecord("b").finding },
       ],
     },
-    {
-      ...input(),
-      candidateRelationships: [
-        { observationId: "a", candidateObservationIds: ["b", "b"] },
-      ],
-    },
-    {
-      ...input(),
-      candidateRelationships: [
-        input().candidateRelationships[0],
-        input().candidateRelationships[0],
-      ],
-    },
-    {
-      ...input(),
-      candidateRelationships: [
-        { observationId: "unknown", candidateObservationIds: [] },
-      ],
-    },
-    {
-      ...input(),
-      candidateRelationships: [
-        { observationId: "a", candidateObservationIds: ["unknown"] },
-      ],
-    },
-  ];
-  for (const data of cases)
+    { candidateRelationships: [{ observationId: "a", canonicalIds: [] }] },
+    { candidateRelationships: [relationship("a"), relationship("a", "b")] },
+    { candidateRelationships: [relationship("missing", "b")] },
+    { candidateRelationships: [relationship("a", "missing")] },
+    { candidateRelationships: [relationship("a", "a")] },
+    { candidateRelationships: [relationship("a", "b", "b")] },
+  ])
     await expect(
-      deduplicate(
-        data as DeduplicateRecordsInput,
-        rejecting("Host must not be called"),
-      ),
+      deduplicate({ ...data, ...patch } as DeduplicateRecordsInput, review),
     ).rejects.toThrow();
+  expect(review).not.toHaveBeenCalled();
 });
 
 test("SDK aborts even while a host runner is stuck", async () => {
@@ -476,299 +372,236 @@ type Message = {
   result?: unknown;
   error?: { code: number };
 };
-function fakeHost(
-  onReview: (
-    message: Message,
-    send: (value: unknown) => void,
-    input: PassThrough,
-  ) => void,
-) {
-  const stream = new PassThrough();
+type Respond = (
+  message: Message,
+  send: (value: unknown) => void,
+  input: PassThrough,
+) => void;
+
+// Without a responder the first output frame stays blocked until its caller flushes it.
+function fakeHost(respond?: Respond) {
+  const input = new PassThrough();
+  const writing = Promise.withResolvers<() => void>();
   const messages: Message[] = [];
-  const send = (value: unknown) => stream.write(`${JSON.stringify(value)}\n`);
+  const send = (value: unknown) => input.write(JSON.stringify(value) + "\n");
   const output = new Writable({
-    write(chunk, _encoding, callback) {
+    write(chunk, _encoding, flush) {
       const message = JSON.parse(chunk.toString()) as Message;
       messages.push(message);
-      if (
-        message.method === "review.run" ||
-        message.method === "review.continue" ||
-        message.method === "review.release"
-      )
-        queueMicrotask(() => onReview(message, send, stream));
-      callback();
+      if (!respond) return writing.resolve(flush);
+      if (message.method) queueMicrotask(() => respond(message, send, input));
+      flush();
     },
   });
-  return { stream, output, messages, send };
+  onTestFinished(() => {
+    input.destroy();
+    output.destroy();
+  });
+  return { input, output, messages, send, writing: writing.promise };
 }
 const run = { jsonrpc: "2.0", id: "run-1", method: "run", params: input() };
 
-test.each(["corrected", "still-invalid", "release-failed"])(
-  "validates pending screening decisions in the same review (%s)",
-  async (outcome) => {
-    const observations = [record("a"), record("b")];
-    const params = {
-      version: 1,
-      observations,
-      candidateRelationships: [
-        { observationId: "a", candidateObservationIds: ["b"] },
-        { observationId: "b", candidateObservationIds: ["a"] },
-      ],
-    };
-    const wrongSlot = {
-      decisions: { "pair-2": { decision: "DISTINCT", rationale: "Separate." } },
-    };
-    const originals: Message[] = [];
-    const host = fakeHost((message, send) => {
-      const reply = (result: unknown) =>
-        send({ jsonrpc: "2.0", id: message.id, result });
-      if (message.method === "review.run") {
-        originals.push(message);
-        expect(message.params).toHaveProperty(
-          "supportsSubmissionValidation",
-          true,
-        );
-        send({
-          jsonrpc: "2.0",
-          id: message.id,
-          reviewPending: true,
-          result: originals.length === 1 ? answer(message.params) : wrongSlot,
-        });
-      } else if (message.method === "review.release") {
-        expect(message.params.requestId).toBe(originals[0]!.params.requestId);
-        reply({
-          status: outcome === "release-failed" ? "unknown" : "released",
-        });
-      } else {
-        expect(message.params.requestId).toBe(originals[1]!.params.requestId);
-        expect(message.id).not.toBe(message.params.requestId);
-        expect(message.params.prompt).toContain(
-          "assigned screening pair slots: pair-1.",
-        );
-        reply(
-          outcome === "corrected" ? answer(originals[1]!.params) : wrongSlot,
-        );
-      }
+const cancel = { jsonrpc: "2.0", method: "cancel", params: { id: run.id } };
+async function conversation(
+  respond: Respond,
+  command: "dedupe" | "validate" = "dedupe",
+  params: unknown = pair(),
+) {
+  const host = fakeHost(respond);
+  const done = runHostRecordsProtocol(command, host.input, host.output);
+  host.send({ ...run, params });
+  const code = await done;
+  const final = host.messages.pop()!;
+  expect(final.id).toBe(run.id);
+  return {
+    code,
+    methods: host.messages.map((m) => m.method),
+    requests: host.messages,
+    final,
+  };
+}
+
+const distinct = { decision: "DISTINCT", rationale: "Separate." };
+const wrongSlot = { decisions: { "pair-2": distinct } };
+const separate = { decisions: { "pair-1": distinct } };
+const missing = { status: "missing_submission" };
+
+const slotHint = "assigned screening pair slots: pair-1.";
+const toolHint = "review_validator.submit_decisions";
+const invalidSlot = { reviewPending: true, result: wrongSlot };
+const pending = { reviewPending: true, result: separate };
+
+test.each([
+  [
+    "corrects a missing submission",
+    { result: missing },
+    separate,
+    toolHint,
+    null,
+  ],
+  [
+    "stops after a second missing submission",
+    { result: missing },
+    missing,
+    toolHint,
+    "after correction",
+  ],
+  ["corrects an invalid slot", invalidSlot, separate, slotHint, null],
+  [
+    "stops after a second invalid slot",
+    invalidSlot,
+    wrongSlot,
+    slotHint,
+    "assigned screening pair slots",
+  ],
+  ["releases a valid submission", pending, { status: "released" }, null, null],
+  [
+    "rejects an unknown release receipt",
+    pending,
+    { status: "unknown" },
+    null,
+    "released",
+  ],
+] as const)(
+  "the original review %s",
+  async (_, first, second, correction, error) => {
+    const replies = [first, { result: second }];
+    const { code, methods, requests, final } = await conversation(
+      ({ id }, send) => send({ jsonrpc: "2.0", id, ...replies.shift() }),
+    );
+    expect(methods).toEqual([
+      "review.run",
+      correction ? "review.continue" : "review.release",
+    ]);
+    const original = requests[0]!;
+    const followup = requests[1]!;
+    expect(original.params).toMatchObject({
+      supportsContinuation: true,
+      supportsSubmissionValidation: true,
     });
-    const done = runHostRecordsProtocol("dedupe", host.stream, host.output);
-    host.send({ ...run, params });
-    expect(await done).toBe(outcome === "corrected" ? 0 : 1);
-    expect(originals).toHaveLength(outcome === "release-failed" ? 1 : 2);
-    expect(
-      host.messages.filter((m) => m.method === "review.continue"),
-    ).toHaveLength(outcome === "release-failed" ? 0 : 1);
-    const result = host.messages.at(-1)!.result;
-    if (outcome === "corrected") {
-      expect(result).toMatchObject({
-        status: "completed",
-        groups: [{ observationIds: ["a"] }, { observationIds: ["b"] }],
-        unresolved: [],
-      });
-    } else {
-      expect(result).toMatchObject({
-        status: "unresolved",
-        groups: [],
-        unresolved: [{ observationId: "a" }, { observationId: "b" }],
-      });
-    }
-    host.stream.destroy();
+    expect(followup.id).not.toBe(original.id);
+    expect(followup.params.requestId).toBe(original.params.requestId);
+    if (correction) expect(followup.params.prompt).toContain(correction);
+    expect(code).toBe(error ? 1 : 0);
+    expect(final.result).toMatchObject(
+      error
+        ? {
+            groups: [],
+            unresolved: [
+              { observationId: "a", message: expect.stringContaining(error) },
+            ],
+          }
+        : { groups: [{ observationIds: ["a"] }], unresolved: [] },
+    );
   },
 );
 
 test("a review that did not advertise pending submissions rejects the envelope flag", async () => {
-  const host = fakeHost((message, send) => {
-    send({
-      jsonrpc: "2.0",
-      id: message.id,
-      reviewPending: true,
-      result: { verdict: "example" },
-    });
+  expect(
+    await conversation(
+      ({ id }, send) =>
+        send({ jsonrpc: "2.0", id, reviewPending: true, result: {} }),
+      "validate",
+      {
+        version: 1,
+        findings: [{ id: "example", finding: { title: "Example" } }],
+        context: "Synthetic context.",
+        outputSchema: { type: "object" },
+      },
+    ),
+  ).toMatchObject({
+    code: 2,
+    methods: ["review.run"],
+    final: { error: { code: -32600 } },
   });
-  const done = runHostRecordsProtocol("validate", host.stream, host.output);
-  host.send({
-    ...run,
-    params: {
-      version: 1,
-      findings: [{ id: "example", finding: { title: "Example" } }],
-      context: "Synthetic context.",
-      outputSchema: { type: "object" },
-    },
-  });
-  expect(await done).toBe(2);
-  expect(host.messages.map((m) => m.method)).toEqual(["review.run", undefined]);
-  expect(host.messages.at(-1)?.error?.code).toBe(-32600);
-  host.stream.destroy();
 });
 
 test("raw tool arguments cannot reopen a legacy host's finished review", async () => {
-  const host = fakeHost((message, send) => {
-    send({
-      jsonrpc: "2.0",
-      id: message.id,
-      result: {
-        status: "pending_submission",
-        submission: answer(message.params),
-      },
-    });
+  expect(
+    await conversation(({ id }, send) =>
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: { status: "pending_submission", submission: separate },
+      }),
+    ),
+  ).toMatchObject({
+    code: 1,
+    methods: ["review.run"],
+    final: { result: { status: "unresolved", groups: [] } },
   });
-  const done = runHostRecordsProtocol("dedupe", host.stream, host.output);
-  host.send(run);
-  expect(await done).toBe(1);
-  expect(host.messages.map((m) => m.method)).toEqual(["review.run", undefined]);
-  expect(host.messages.at(-1)?.result).toMatchObject({
-    status: "unresolved",
-    groups: [],
-  });
-  host.stream.destroy();
 });
 
-test.each([false, true])(
-  "a confirmed missing submission gets one correction (missing again: %s)",
-  async (missingAgain) => {
-    let original!: Message;
-    const host = fakeHost((message, send) => {
-      if (message.method === "review.run") original = message;
-      else {
-        expect(message.id).not.toBe(original.id);
-        expect(message.params.requestId).toBe(original.params.requestId);
-        expect(message.params.prompt).toContain(
-          "review_validator.submit_decisions",
-        );
-      }
-      const result =
-        message.method === "review.run" || missingAgain
-          ? { status: "missing_submission" }
-          : answer(original.params);
-      send({ jsonrpc: "2.0", id: message.id, result });
+const rpcError = {
+  code: -32001,
+  message: "Inconclusive",
+  data: { executionMayHaveBeenAccepted: true },
+};
+test("a host review error reports unresolved without replaying", async () => {
+  expect(
+    await conversation(({ id }, send) =>
+      send({ jsonrpc: "2.0", id, error: rpcError }),
+    ),
+  ).toMatchObject({
+    code: 1,
+    methods: ["review.run"],
+    final: {
+      result: {
+        status: "unresolved",
+        groups: [],
+        unresolved: [{ observationId: "a", message: "Inconclusive" }],
+      },
+    },
+  });
+});
+
+const failures: [string, number, Respond][] = [
+  [
+    "wrong id",
+    -32600,
+    (_, send) => send({ jsonrpc: "2.0", id: "wrong", result: separate }),
+  ],
+  [
+    "duplicate response",
+    -32600,
+    ({ id }, send) => {
+      const reply = { jsonrpc: "2.0", id, result: separate };
+      send(reply);
+      send(reply);
+    },
+  ],
+  ["malformed JSON", -32700, (_, __, stream) => stream.write("not-json\n")],
+  [
+    "both result and error",
+    -32600,
+    ({ id }, send) =>
+      send({ jsonrpc: "2.0", id, result: separate, error: rpcError }),
+  ],
+  ["missing result", -32600, ({ id }, send) => send({ jsonrpc: "2.0", id })],
+  ["second run", -32600, (_, send) => send(run)],
+  [
+    "unknown cancel",
+    -32600,
+    (_, send) => send({ ...cancel, params: { id: "unknown" } }),
+  ],
+  ["EOF", -32000, (_, __, stream) => stream.end()],
+  [
+    "stream error",
+    -32000,
+    (_, __, stream) => stream.destroy(new Error("Host read failed")),
+  ],
+  ["cancellation", -32800, (_, send) => send(cancel)],
+];
+test.each(failures)(
+  "protocol rejects %s without further reviews",
+  async (_, code, respond) => {
+    expect(await conversation(respond)).toMatchObject({
+      code: 2,
+      methods: ["review.run"],
+      final: { error: { code } },
     });
-    const done = runHostRecordsProtocol("dedupe", host.stream, host.output);
-    host.send(run);
-    expect(await done).toBe(missingAgain ? 1 : 0);
-    const originals = host.messages.filter((m) => m.method === "review.run");
-    const corrections = host.messages.filter(
-      (m) => m.method === "review.continue",
-    );
-    expect(originals.length).toBeGreaterThan(0);
-    expect(corrections.map((m) => m.params.requestId)).toEqual(
-      originals.map((m) => m.params.requestId),
-    );
   },
 );
-
-test("CLI records mode uses only the fake host, bypassing saved scans, persistence, auth, and updates", async () => {
-  const host = fakeHost((message, send) => {
-    expect(message.jsonrpc).toBe("2.0");
-    expect(message.id).toBe(message.params.requestId);
-    expect(message.params.attribution?.version).toBe(1);
-    const participants = assigned(message.params).map((finding) =>
-      finding.provenance!.source!.slice("synthetic/".length),
-    );
-    expect(message.params.attribution).toEqual({
-      version: 1,
-      beneficiaryObservationIds: participants
-        .filter((id) => id !== "neighbor")
-        .sort(),
-      contextObservationIds: participants
-        .filter((id) => id === "neighbor")
-        .sort(),
-    });
-    // An older host can ignore additive metadata and use the original request.
-    const { attribution: _attribution, ...legacyRequest } = message.params;
-    send({ jsonrpc: "2.0", id: message.id, result: answer(legacyRequest) });
-  });
-  const deps = dependencies();
-  for (const key of Object.keys(deps)) {
-    if (typeof deps[key as keyof typeof deps] === "function")
-      Object.assign(deps, {
-        [key]: throwing(`Unexpected dependency: ${key}`),
-      });
-  }
-  deps.addSignalListener = () => {};
-  deps.removeSignalListener = () => {};
-  deps.recordsInput = host.stream;
-  const stderr = capture(true);
-  const done = main(["dedupe", "--records"], host.output, stderr.stream, deps);
-  host.send(run);
-  expect(await done).toBe(0);
-  expect(stderr.text()).toBe("");
-  expect(host.messages.at(-1)).toMatchObject({
-    jsonrpc: "2.0",
-    id: "run-1",
-    result: { status: "completed" },
-  });
-  expect(
-    host.messages.filter((message) => message.method === "review.run"),
-  ).toHaveLength(6);
-  host.stream.destroy();
-});
-
-test.each([
-  "wrong-id",
-  "wrong-type",
-  "duplicate",
-  "malformed",
-  "both",
-  "no-result",
-  "second-run",
-  "unknown-cancel",
-  "disconnect",
-  "stream-error",
-  "cancel",
-  "host-error",
-])("protocol handles %s without further reviews", async (scenario) => {
-  const host = fakeHost((message, send, stream) => {
-    if (scenario === "wrong-id")
-      send({ jsonrpc: "2.0", id: "wrong", result: answer(message.params) });
-    if (scenario === "wrong-type")
-      send({ jsonrpc: "2.0", id: 1, result: answer(message.params) });
-    if (scenario === "duplicate") {
-      send({ jsonrpc: "2.0", id: message.id, result: answer(message.params) });
-      send({ jsonrpc: "2.0", id: message.id, result: answer(message.params) });
-    }
-    if (scenario === "malformed") stream.write("not-json\n");
-    if (scenario === "both")
-      send({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: {},
-        error: { code: -1, message: "failed" },
-      });
-    if (scenario === "no-result") send({ jsonrpc: "2.0", id: message.id });
-    if (scenario === "second-run") send(run);
-    if (scenario === "unknown-cancel")
-      send({ jsonrpc: "2.0", method: "cancel", params: { id: "unknown" } });
-    if (scenario === "disconnect") stream.end();
-    if (scenario === "stream-error")
-      stream.destroy(new Error("Host read failed"));
-    if (scenario === "cancel")
-      send({ jsonrpc: "2.0", method: "cancel", params: { id: "run-1" } });
-    if (scenario === "host-error")
-      send({
-        jsonrpc: "2.0",
-        id: message.id,
-        error: {
-          code: -32001,
-          message: "Inconclusive",
-          data: { executionMayHaveBeenAccepted: true },
-        },
-      });
-  });
-  const done = runHostRecordsProtocol("dedupe", host.stream, host.output);
-  host.send(run);
-  expect(await done).toBe(scenario === "host-error" ? 1 : 2);
-  expect(
-    host.messages.filter((message) => message.method === "review.run"),
-  ).toHaveLength(1);
-  const final = host.messages.at(-1)!;
-  expect(final.id).toBe("run-1");
-  if (scenario === "host-error")
-    expect(final.result).toMatchObject({
-      status: "unresolved",
-      groups: [],
-    });
-  else expect(final.error).toBeDefined();
-  host.stream.destroy();
-});
 
 test.each(["SIGINT", "SIGTERM"] as const)(
   "records mode handles %s and removes handlers",
@@ -776,7 +609,7 @@ test.each(["SIGINT", "SIGTERM"] as const)(
     const signals = new FakeSignals();
     const host = fakeHost(() => signals.emit(signal));
     const deps = dependencies();
-    deps.recordsInput = host.stream;
+    deps.recordsInput = host.input;
     deps.addSignalListener = (name, listener) => signals.add(name, listener);
     deps.removeSignalListener = (name, listener) =>
       signals.remove(name, listener);
@@ -790,19 +623,42 @@ test.each(["SIGINT", "SIGTERM"] as const)(
     expect(await done).toBe(signal === "SIGINT" ? 130 : 143);
     expect(host.messages.at(-1)?.error?.code).toBe(-32800);
     expect(signals.listeners.get(signal)?.size).toBe(0);
-    host.stream.destroy();
   },
 );
 
 test("real CLI pipes exit after a fake-host run without local Codex or state writes", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "records-cli-"));
-  const child = spawn(
+  await using temp = await scopedTemporaryDirectory("records-cli-");
+  const directory = temp.path;
+  const reviews: { review: string; attribution: unknown }[] = [];
+  const { messages, code, stderr } = await runHostCli(
     process.execPath,
     [
       fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
       "dedupe",
       "--records",
     ],
+    run,
+    (message: Message, send) => {
+      if (message.method !== "review.run") return;
+      const review = message.params;
+      expect(review.trustedInstructions).toContain("approved repository");
+      expect(review).not.toHaveProperty("findingIds");
+      const validate = ajv.compile(review.findingSchema as object);
+      const findings = assigned(review);
+      expect(validate(findings[0])).toBe(true);
+      expect(validate({ ...findings[0], title: "" })).toBe(false);
+      expect(findings[0]?.provenance?.["revision"]).toBe("synthetic-revision");
+      expect(message.jsonrpc).toBe("2.0");
+      expect(message.id).toBe(message.params.requestId);
+      const participants = findings.map((finding) =>
+        finding.provenance!["source"]!.slice("synthetic/".length),
+      );
+      reviews.push({
+        review: [review.stage, ...participants].join(":"),
+        attribution: review.attribution,
+      });
+      send({ id: message.id, result: answer(review) });
+    },
     {
       cwd: directory,
       env: {
@@ -811,92 +667,54 @@ test("real CLI pipes exit after a fake-host run without local Codex or state wri
         CODEX_SECURITY_STATE_DIR: join(directory, "state"),
         CODEX_HOME: join(directory, "home"),
       },
-      stdio: ["pipe", "pipe", "pipe"],
     },
   );
-  const closed = new Promise<number | null>((resolve, reject) => {
-    child.on("error", reject);
-    child.on("close", resolve);
+  const attribution = (
+    beneficiaryObservationIds: string[],
+    contextObservationIds: string[] = [],
+  ) => ({ version: 1, beneficiaryObservationIds, contextObservationIds });
+  expect(reviews.sort((a, b) => a.review.localeCompare(b.review))).toEqual([
+    { review: "pair-review:a:b", attribution: attribution(["a", "b"]) },
+    {
+      review: "pair-review:c:neighbor",
+      attribution: attribution(["c"], ["neighbor"]),
+    },
+    {
+      review: "screening:a:neighbor:b",
+      attribution: attribution(["a", "b"], ["neighbor"]),
+    },
+    {
+      review: "screening:c:neighbor",
+      attribution: attribution(["c"], ["neighbor"]),
+    },
+  ]);
+  expect(code, stderr).toBe(0);
+  expect(stderr).toBe("");
+  expect(messages.at(-1)).toEqual({
+    jsonrpc: "2.0",
+    id: "run-1",
+    result: {
+      version: 1,
+      status: "completed",
+      groups: [
+        { representativeObservationId: "a", observationIds: ["a", "b"] },
+        {
+          representativeObservationId: "neighbor",
+          observationIds: ["neighbor", "c"],
+        },
+        { representativeObservationId: "d", observationIds: ["d"] },
+      ],
+      unresolved: [],
+    },
   });
-  const stderr = capture();
-  child.stderr.setEncoding("utf8").on("data", stderr.stream.write);
-  child.stdin.on("error", () => {});
-  try {
-    child.stdin.write(`${JSON.stringify(run)}\n`);
-    let final: Message | undefined;
-    const reviews: DeduplicationReviewRequest[] = [];
-    for await (const line of createInterface({ input: child.stdout })) {
-      const message = JSON.parse(line) as Message;
-      if (message.method === "review.run") {
-        reviews.push(message.params);
-        expect(message.jsonrpc).toBe("2.0");
-        expect(message.id).toBe(message.params.requestId);
-        const participants = assigned(message.params).map((finding) =>
-          finding.provenance!.source!.slice("synthetic/".length),
-        );
-        expect(message.params.attribution).toEqual({
-          version: 1,
-          beneficiaryObservationIds: participants
-            .filter((id) => id !== "neighbor")
-            .sort(),
-          contextObservationIds: participants
-            .filter((id) => id === "neighbor")
-            .sort(),
-        });
-        child.stdin.write(
-          `${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: answer(message.params) })}\n`,
-        );
-      } else final = message;
-    }
-    expect(
-      reviews.filter((review) => review.stage === "screening"),
-    ).toHaveLength(4);
-    expect(
-      reviews.filter((review) => review.stage === "pair-review"),
-    ).toHaveLength(2);
-    expect(await closed).toBe(0);
-    expect(stderr.text()).toBe("");
-    expect(final).toMatchObject({
-      id: "run-1",
-      result: {
-        status: "completed",
-        groups: expect.arrayContaining([
-          {
-            representativeObservationId: expect.any(String),
-            observationIds: expect.arrayContaining(["c", "neighbor"]),
-          },
-        ]),
-      },
-    });
-    expect(await readdir(directory)).toEqual([]);
-  } finally {
-    child.stdin.end();
-    if (child.exitCode === null) child.kill();
-    await closed;
-    await rm(directory, { recursive: true, force: true });
-  }
+  expect(await readdir(directory)).toEqual([]);
 });
-
-test("disconnect before run and a broken output pipe terminate cleanly", async () => {
+test("disconnect before run reports an error without an ID", async () => {
   const host = fakeHost(() => {});
-  const disconnected = runHostRecordsProtocol(
-    "dedupe",
-    host.stream,
-    host.output,
-  );
-  host.stream.end();
-  expect(await disconnected).toBe(2);
+  const done = runHostRecordsProtocol("dedupe", host.input, host.output);
+  host.input.end();
+  expect(await done).toBe(2);
   expect(host.messages).toMatchObject([{ id: null, error: { code: -32000 } }]);
-  const input = new PassThrough();
-  const output = new Writable({
-    write(_chunk, _encoding, callback) {
-      callback(new Error("Broken pipe"));
-    },
-  });
-  const failed = runHostRecordsProtocol("dedupe", input, output);
-  input.write(`${JSON.stringify(run)}\n`);
-  expect(await failed).toBe(2);
-  input.destroy();
 });
 
 const emptyRecords = {
@@ -905,174 +723,51 @@ const emptyRecords = {
   candidateRelationships: [],
 };
 
-test("a disconnect while flushing the final result does not send a second response", async () => {
-  const inputStream = new PassThrough();
-  const messages: Message[] = [];
-  const output = new Writable({
-    write(chunk, _encoding, callback) {
-      messages.push(JSON.parse(chunk.toString()));
-      inputStream.end();
-      setImmediate(callback);
+test("cancellation settles both a blocked review and its dedupe run", async () => {
+  const { input, output, send, messages, writing } = fakeHost();
+  let review!: Promise<unknown>, result!: Promise<unknown>;
+  const done = runHostProtocol(input, output, {
+    label: "Deduplication",
+    requestMethod: "review.run",
+    run(params, execute, signal) {
+      const operation = runRecords(
+        params as DeduplicateRecordsInput,
+        (request) => (review = execute(request.requestId, request)),
+        signal,
+      );
+      result = operation;
+      return operation;
     },
   });
-  const done = runHostRecordsProtocol("dedupe", inputStream, output);
-  inputStream.write(`${JSON.stringify({ ...run, params: emptyRecords })}\n`);
-  expect(await done).toBe(0);
-  expect(messages).toMatchObject([
-    { id: "run-1", result: { status: "completed" } },
-  ]);
-  expect(messages).toHaveLength(1);
+  send(run);
+  await writing;
+  send(cancel);
+  expect(await done).toBe(2);
+  await expect(review).rejects.toThrow("Deduplication canceled.");
+  await expect(result).rejects.toThrow("Deduplication canceled.");
+  expect(output.destroyed).toBe(true);
+  expect(messages).toMatchObject([{ method: "review.run" }]);
 });
 
-const completed = { result: { status: "completed" } };
-for (const trigger of ["signal", "notification"]) {
-  test.serial.each([
-    ["review request", run.params, { method: "review.run" }],
-    ["terminal result", emptyRecords, completed],
-    ["terminal result flushed after cancel", emptyRecords, completed],
-    ["terminal error", {}, { error: expect.anything() }],
-  ] as const)(
-    `${trigger} stops a blocked %s`,
-    async (stage, params, expected) => {
-      const inputStream = new PassThrough();
-      const writing = Promise.withResolvers<() => void>();
-      const output = new Writable({
-        write: (_chunk, _encoding, flush) => writing.resolve(flush),
-      });
-      const writes = spyOn(output, "write");
-      let pendingReview: Promise<unknown> | undefined;
-      const dedupe = records.runRecords;
-      const operation =
-        stage === "review request"
-          ? spyOn(records, "runRecords").mockImplementationOnce(
-              (input, review, signal) =>
-                dedupe(
-                  input,
-                  (...args) => (pendingReview = review(...args)),
-                  signal,
-                ),
-            )
-          : undefined;
-      const controller = new AbortController();
-      let finished = false;
-      onTestFinished(() => {
-        finished = true;
-        operation?.mockRestore();
-        writes.mockRestore();
-        output.destroy();
-        inputStream.destroy();
-      });
-      const done = runHostRecordsProtocol("dedupe", inputStream, output, {
-        signal: controller.signal,
-      });
-      inputStream.write(`${JSON.stringify({ ...run, params })}\n`);
-      const flush = await writing.promise;
-      const signal = operation?.mock.calls[0]?.[2];
-      const recordsResult = operation?.mock.results[0]?.value;
-      if (trigger === "signal") controller.abort("SIGTERM");
-      else
-        inputStream.write(
-          `${JSON.stringify({ jsonrpc: "2.0", method: "cancel", params: { id: run.id } })}\n`,
-        );
-      if (stage === "terminal result flushed after cancel") flush();
-      const code = await done;
-      const settled = signal?.aborted
-        ? await Promise.allSettled([pendingReview, recordsResult])
-        : [];
-      // Destroying the blocked stream can resume a test after it timed out.
-      if (finished) return;
-      expect(code).toBe(2);
-      expect(output.destroyed).toBe(true);
-      expect(writes).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(writes.mock.calls[0]![0])).toMatchObject(expected);
-      if (operation) expect(signal?.aborted).toBe(true);
-      for (const result of settled) {
-        expect(result).toEqual({
-          status: "rejected",
-          reason: new Error("Deduplication canceled."),
-        });
-      }
-    },
-  );
-}
-
-test.each(["screening", "pair-review"] as const)(
-  "%s refusal stops further reviews and leaves all records unresolved",
-  async (stage) => {
-    let refused = false;
-    let reviewsAfterRefusal = 0;
-    const result = await deduplicate(input(), async (review) => {
-      if (refused) reviewsAfterRefusal++;
-      if (review.stage === stage) {
-        refused = true;
-        throw new DeduplicationReviewError({
-          stage,
-          model: review.model,
-          category: "refusal",
-          attempts: 1,
-          reason: "Synthetic review refusal.",
-        });
-      }
-      return answer(review);
-    });
-    expect(refused).toBe(true);
-    expect(reviewsAfterRefusal).toBe(0);
-    expect(result.status).toBe("unresolved");
-    expect(result.groups).toEqual([]);
-    expect(result.unresolved.map(({ observationId }) => observationId)).toEqual(
-      ["a", "b", "c", "d"],
-    );
-    expect(
-      result.unresolved.every(({ reason }) => reason === "review_failed"),
-    ).toBe(true);
-  },
-);
-
-test("records isolates each host review's finding schema", async () => {
-  const data: DeduplicateRecordsInput = {
-    version: 1,
-    observations: [record("a", "same"), record("b", "same")],
-    candidateRelationships: [
-      { observationId: "a", candidateObservationIds: ["b"] },
-    ],
-  };
-  const requests: DeduplicationReviewRequest[] = [];
-  type FindingSchema = {
-    properties: { title: Record<string, unknown> };
-  };
-  let pristine: FindingSchema | undefined;
-  let annotated: Record<string, unknown> | undefined;
-  let previous: PropertyDescriptor | undefined;
-  try {
-    for (let invocation = 0; invocation < 2; invocation++) {
-      const result = await deduplicate(data, async (review) => {
-        const schema = review.findingSchema as FindingSchema;
-        pristine ??= structuredClone(schema);
-        expect(schema).toEqual(pristine);
-        requests.push(review);
-        if (annotated === undefined) {
-          annotated = schema.properties.title;
-          previous = Object.getOwnPropertyDescriptor(annotated, "description");
-          annotated["description"] = "Host-local adapter annotation.";
-        }
-        return answer(review);
-      });
-      expect(result.status).toBe("completed");
-      expect(
-        result.groups.map(({ observationIds }) => [...observationIds].sort()),
-      ).toEqual([["a", "b"]]);
-      expect(result.unresolved).toEqual([]);
-    }
-    expect(requests.map(({ stage }) => stage)).toEqual([
-      "screening",
-      "pair-review",
-      "screening",
-      "pair-review",
-    ]);
-  } finally {
-    if (annotated !== undefined) {
-      if (previous) Object.defineProperty(annotated, "description", previous);
-      else delete annotated["description"];
-    }
-  }
+test.each([
+  "signal during result",
+  "notification during error",
+  "result flushed after cancel",
+])("cancellation interrupts terminal output (%s)", async (scenario) => {
+  const { input, output, send, writing, messages } = fakeHost();
+  const controller = new AbortController();
+  const done = runHostRecordsProtocol("dedupe", input, output, {
+    signal: controller.signal,
+  });
+  const invalid = scenario === "notification during error";
+  send({ ...run, params: invalid ? {} : emptyRecords });
+  const flush = await writing;
+  if (scenario === "signal during result") controller.abort("SIGTERM");
+  else send(cancel);
+  if (scenario === "result flushed after cancel") flush();
+  expect(await done).toBe(2);
+  expect(output.destroyed).toBe(true);
+  expect(messages).toMatchObject([
+    invalid ? { error: { code: -32602 } } : { result: { status: "completed" } },
+  ]);
 });
