@@ -16,11 +16,16 @@ test('child receives only supplied environment and literal arguments', async t =
 });
 
 test('every untrusted physical log line is prefixed and diagnostic text is preserved', () => {
-  const lines = safeLogLines('::error::sk-test/\x1b[31msecret+value\r::add-mask::other\n::set-output name=x::bad\u2028::warning::text');
-  assert.equal(lines.length, 4);
-  for (const line of lines) assert.match(line, /^\[codex-security\] /);
-  assert.ok(lines[0].includes('sk-test/secret+value'));
-  assert.ok(!lines.join('').includes('\x1b'));
+  const value = 'sk-test/secret+value';
+  const encoded = Buffer.from(value).toString('base64');
+  const escaped = encodeURIComponent(value);
+  const lines = safeLogLines(`::error::sk-test/\x1b[31msecret+value\r::add-mask::${encoded}\n::set-output name=x::${escaped}\u2028::warning::${value}`);
+  assert.deepEqual(lines, [
+    `[codex-security] ::error::${value}`,
+    `[codex-security] ::add-mask::${encoded}`,
+    `[codex-security] ::set-output name=x::${escaped}`,
+    `[codex-security] ::warning::${value}`,
+  ]);
 });
 
 test('legacy runner command markers are escaped anywhere in a diagnostic', () => {
