@@ -94,6 +94,7 @@ async function fixture(
     repositoryUrl,
     marker: "generation-1",
     environmentId: "environment-example" as string | null,
+    materializeDefaults: false,
     holdReadback: null as (() => void) | null,
     loseResponse: false,
     brokenReadback: false,
@@ -175,6 +176,21 @@ async function fixture(
           (item) =>
             item.id === decodeURIComponent(url.pathname.split("/").at(-1)!),
         );
+        if (report && state.materializeDefaults)
+          return json(response, {
+            ...report,
+            evidence: {
+              advisory_ids: [],
+              locations: [],
+              image_digests: [],
+              source_data: {},
+              ...report.evidence,
+              packages: (report.evidence.packages ?? []).map((entry) => ({
+                fixed_versions: [],
+                ...entry,
+              })),
+            },
+          });
         return json(response, report, report ? 200 : 404);
       }
       if (url.pathname.endsWith("/finding_imports")) {

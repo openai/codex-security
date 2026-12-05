@@ -115,6 +115,18 @@ test("failed scans and unrelated SARIF producers fail before publishing partial 
   const sarif = semgrepSarif();
   sarif.runs[0]!.invocations[0]!.executionSuccessful = false;
   expect(() => normalizeSemgrepFindings(sarif)).toThrow("unsuccessful");
+  Object.assign(sarif.runs[0]!.invocations[0]!, {
+    executionSuccessful: true,
+    toolExecutionNotifications: [
+      {
+        level: "warning",
+        message: { text: "A source file could not be analyzed" },
+      },
+    ],
+  });
+  expect(() => normalizeSemgrepFindings(sarif)).toThrow(
+    "scan error notifications",
+  );
   sarif.runs[0]!.tool.driver.name = "other";
   expect(() => normalizeSemgrepFindings(sarif)).toThrow(
     "Semgrep SARIF producer",
