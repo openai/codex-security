@@ -32,6 +32,7 @@ def test_plugin_manifest_references_existing_assets_and_skills() -> None:
     assert isinstance(manifest["license"], str) and manifest["license"].strip()
     assert isinstance(manifest["keywords"], list) and manifest["keywords"]
     assert all(isinstance(keyword, str) and keyword.strip() for keyword in manifest["keywords"])
+    assert manifest["apps"] == "./.app.json"
     assert manifest["skills"] == "./skills/"
     assert (PLUGIN_ROOT / manifest["skills"]).is_dir()
     assert manifest["mcpServers"] == "./.mcp.json"
@@ -114,3 +115,22 @@ def test_every_skill_has_valid_frontmatter_and_agent_interface() -> None:
         for field in ("display_name", "short_description", "default_prompt"):
             assert isinstance(interface[field], str), f"{agent_path}: {field}"
             assert interface[field].strip(), f"{agent_path}: {field}"
+
+
+def test_issue_connectors_are_optional_and_match_skill_links() -> None:
+    apps = read_json(PLUGIN_ROOT / ".app.json")["apps"]
+    declared = {app["id"] for app in apps.values()}
+    tracking_links = set()
+    for path in (PLUGIN_ROOT / "skills").rglob("*.md"):
+        links = set(re.findall(r"app://([\w-]+)", path.read_text(encoding="utf-8")))
+        assert links <= declared, path
+        if "track-findings" in path.parts:
+            tracking_links.update(links)
+
+    providers = [apps[name] for name in ("linear", "github", "atlassian")]
+    ids = {app["id"] for app in providers}
+    assert len(ids) == len(providers)
+    assert ids <= tracking_links
+    assert all(app["required"] is False for app in providers)
+    assert apps["atlassian"]["id"] == "asdk_app_6a83901dde988191b3f3cefdcc19acfa"
+    assert sorted(apps["atlassian"]["capabilities"]) == ["read", "write"]
