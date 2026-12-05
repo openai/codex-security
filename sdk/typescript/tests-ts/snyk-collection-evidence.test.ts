@@ -1,12 +1,6 @@
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import {
-  listLocalExternalFindings,
-  normalizeSnykJson,
-  prepareLocalExternalImport,
-} from "../src/index.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { normalizeSnykJson } from "../src/index.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 import { snykJson, snykPluginExport } from "./support/snyk-import-fixtures.js";
 
 test("plugin imports version collection evidence without changing occurrence identities", async () => {
@@ -21,23 +15,14 @@ test("plugin imports version collection evidence without changing occurrence ide
   }
   const scan = bundle.collection.scans[0]!;
   scan.issueCount = 3;
-  await using fixture = await localFindingsFixture({
-    remote: bundle.collection.target.repository,
-  });
-  const path = join(fixture.root, "snyk.json");
-  const options = {
-    repository: fixture.repository,
-    provider: "snyk" as const,
-    sourceKey: "example/plugin-sca",
-  };
-  const dependencies = { environment: fixture.environment };
+  await using fixture = await localReportFixture(
+    "snyk.json",
+    { provider: "snyk", sourceKey: "example/plugin-sca" },
+    { remote: bundle.collection.target.repository },
+  );
   const importBundle = async () => {
-    await writeFile(path, JSON.stringify(bundle));
-    const prepared = await prepareLocalExternalImport(
-      path,
-      options,
-      dependencies,
-    );
+    await fixture.writeJson(bundle);
+    const prepared = await fixture.prepare();
     const result = await prepared.import();
     const { findings, ...context } = bundle;
     expect(result.excluded).toEqual([]);
@@ -65,7 +50,7 @@ test("plugin imports version collection evidence without changing occurrence ide
     unchanged: 0,
   });
 
-  const stored = await listLocalExternalFindings(options, dependencies);
+  const stored = await fixture.read();
   expect(
     Object.fromEntries(stored.map((row) => [row.sourceFindingId, row.version])),
   ).toEqual({

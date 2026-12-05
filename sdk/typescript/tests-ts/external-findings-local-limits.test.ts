@@ -6,8 +6,6 @@ import {
   snapshotNormalizedFindings,
   type ExternalFindings,
 } from "../src/external-findings.js";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { listLocalExternalFindings } from "../src/external-findings-local.js";
 import { prepareNormalizedExternalPublication } from "../src/external-findings-publish.js";
 import { readExternalFindings } from "../src/external-findings-read.js";
 import {
@@ -22,7 +20,7 @@ import {
   temporaryDirectory,
   removeTemporaryDirectory,
 } from "./support/temporary-directories.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 import {
   importedAdvisory,
@@ -248,32 +246,34 @@ const evidenceLimits: [string, Partial<ExternalFindingEvidence>][] = [
   ["JSON depth", { source_data: nested }],
 ];
 
+async function normalizedFixture(provider: "wiz" | "endor", remote?: string) {
+  const source = { provider, sourceKey: "synthetic-project" };
+  const fixture = await localReportFixture("normalized.jsonl", source, {
+    remote,
+  });
+  return {
+    ...fixture,
+    options: { ...source, repository: fixture.repository },
+    writeRecords: (rows: unknown[]) =>
+      writeFile(
+        fixture.file,
+        rows.map((row) => JSON.stringify(row)).join("\n"),
+      ),
+  };
+}
+
 test("local SQLite preserves each oversized evidence field and Cloud rejects each one before authentication", async () => {
-  await using fixture = await localFindingsFixture({ remote: repositoryUrl });
+  await using fixture = await normalizedFixture("wiz", repositoryUrl);
   const inputs = evidenceLimits.map(([id, fields]) => ({
     source_finding_id: id,
     evidence: { ...normalized().evidence, ...fields },
   }));
-  const file = join(fixture.root, "normalized.jsonl");
-  await writeFile(
-    file,
-    inputs.map((record) => JSON.stringify(record)).join("\n"),
-  );
-  const options = {
-    provider: "wiz" as const,
-    repository: fixture.repository,
-    sourceKey: "synthetic-project",
-  };
-  const dependencies = { environment: fixture.environment };
-  const prepared = await prepareLocalExternalImport(
-    file,
-    options,
-    dependencies,
-  );
+  await fixture.writeRecords(inputs);
+  const prepared = await fixture.prepare();
   expect(prepared.preview.excluded).toEqual([]);
   expect((await prepared.import()).counts.created).toBe(inputs.length);
   const stored = new Map(
-    (await listLocalExternalFindings(options, dependencies)).map((finding) => [
+    (await fixture.read()).map((finding) => [
       finding.sourceFindingId,
       finding.evidence,
     ]),
@@ -282,7 +282,7 @@ test("local SQLite preserves each oversized evidence field and Cloud rejects eac
   for (const { source_finding_id, evidence } of prepared.preview.findings)
     expect(stored.get(source_finding_id)).toEqual(evidence);
 
-  const cloud = await readExternalFindings(file, options);
+  const cloud = await readExternalFindings(fixture.file, fixture.options);
   expect(cloud.findings.findings).toEqual([]);
   expect(cloud.findings.excluded.map((item) => item.source_finding_id)).toEqual(
     inputs.map((input) => input.source_finding_id),
@@ -300,8 +300,8 @@ test("local SQLite preserves each oversized evidence field and Cloud rejects eac
     await expect(
       prepareNormalizedExternalPublication(
         { read: 1, findings: [input], excluded: [] },
-        options,
-        { ...dependencies, credentials },
+        fixture.options,
+        { environment: fixture.environment, credentials },
       ),
     ).rejects.toThrow();
   }
@@ -311,30 +311,19 @@ test("local SQLite preserves each oversized evidence field and Cloud rejects eac
 test.each(["wiz", "endor"] as const)(
   "%s local imports preserve source identities longer than Cloud accepts",
   async (provider) => {
-    await using fixture = await localFindingsFixture();
+    await using fixture = await normalizedFixture(provider);
     const identity = "x".repeat(513);
     const input =
       provider === "wiz"
         ? { ...normalized(), source_finding_id: identity }
         : { ...endorFinding(), uuid: identity };
-    const file = join(fixture.root, "normalized.jsonl");
-    await writeFile(file, JSON.stringify(input));
-    const options = {
-      provider,
-      repository: fixture.repository,
-      sourceKey: "synthetic-project",
-    };
-    const dependencies = { environment: fixture.environment };
-    const prepared = await prepareLocalExternalImport(
-      file,
-      options,
-      dependencies,
-    );
+    await fixture.writeRecords([input]);
+    const prepared = await fixture.prepare();
     expect(prepared.preview.excluded).toEqual([]);
     expect((await prepared.import()).counts.created).toBe(1);
-    const stored = await listLocalExternalFindings(options, dependencies);
+    const stored = await fixture.read();
     expect(stored[0]!.sourceFindingId).toBe(identity);
-    const cloud = await readExternalFindings(file, options);
+    const cloud = await readExternalFindings(fixture.file, fixture.options);
     expect(cloud.findings.excluded[0]!.reason).toContain("512");
     const credentials = mock(async () => {
       throw new Error("Unexpected credential access");
@@ -342,8 +331,8 @@ test.each(["wiz", "endor"] as const)(
     await expect(
       prepareNormalizedExternalPublication(
         { read: 1, findings: prepared.preview.findings, excluded: [] },
-        options,
-        { ...dependencies, credentials },
+        fixture.options,
+        { environment: fixture.environment, credentials },
       ),
     ).rejects.toThrow("512");
     expect(credentials).not.toHaveBeenCalled();
@@ -538,28 +527,15 @@ test("local evidence validation keeps structure, paths, links and numeric integr
 });
 
 test("large local records still require distinct identities and matching repository provenance", async () => {
-  await using fixture = await localFindingsFixture({ remote: repositoryUrl });
+  await using fixture = await normalizedFixture("wiz", repositoryUrl);
   const input = {
     ...normalized(),
     evidence: { ...normalized().evidence, source_data: { retainedEvidence } },
   };
-  const file = join(fixture.root, "normalized.jsonl");
-  const options = {
-    provider: "wiz" as const,
-    repository: fixture.repository,
-    sourceKey: "synthetic-project",
-  };
-  const dependencies = { environment: fixture.environment };
-  await writeFile(
-    file,
-    [input, input].map((finding) => JSON.stringify(finding)).join("\n"),
-  );
-  await expect(
-    prepareLocalExternalImport(file, options, dependencies),
-  ).rejects.toThrow("Duplicate source");
-  await writeFile(
-    file,
-    JSON.stringify({
+  await fixture.writeRecords([input, input]);
+  await expect(fixture.prepare()).rejects.toThrow("Duplicate source");
+  await fixture.writeRecords([
+    {
       ...input,
       evidence: {
         ...input.evidence,
@@ -568,10 +544,8 @@ test("large local records still require distinct identities and matching reposit
           repository: { url: "https://github.com/example/other" },
         },
       },
-    }),
-  );
-  await expect(
-    prepareLocalExternalImport(file, options, dependencies),
-  ).rejects.toThrow("does not match");
-  expect(await listLocalExternalFindings(options, dependencies)).toEqual([]);
+    },
+  ]);
+  await expect(fixture.prepare()).rejects.toThrow("does not match");
+  expect(await fixture.read()).toEqual([]);
 });

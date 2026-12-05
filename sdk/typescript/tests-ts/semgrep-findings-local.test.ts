@@ -1,21 +1,12 @@
 import { access, readFile, rm, writeFile } from "node:fs/promises";
-import { gzipSync } from "node:zlib";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import {
-  listLocalExternalFindings,
-  prepareNormalizedLocalImport,
-} from "../src/external-findings-local.js";
 import {
   normalizeSemgrepFindings,
   normalizeSemgrepSarif,
   readSemgrepFindings,
 } from "../src/semgrep-findings.js";
-import {
-  localFindingsFixture,
-  localReportFixture,
-} from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 import {
   semgrepJson,
   semgrepSarif,
@@ -330,65 +321,56 @@ test.each([
   async (platform, host, checkout) => {
     const sourceRepositoryUrl = `https://${host}/team/project`;
     const originalUrl = `https://${host}/Team/Project`;
-    await using fixture = await localFindingsFixture(
+    await using fixture = await localReportFixture(
+      "semgrep-report",
+      {
+        provider: "semgrep",
+        sourceKey: "example-project:main",
+        sourceRepositoryUrl,
+      },
       checkout === "without remote"
         ? {}
         : {
             remote: `git@${host}:${checkout === "with uppercase remote" ? "Team/Project" : "team/project"}.git`,
           },
     );
-    const file = join(fixture.root, "semgrep-report");
-    const options = {
-      repository: fixture.repository,
-      provider: "semgrep" as const,
-      sourceKey: "example-project:main",
-      sourceRepositoryUrl,
-    };
-    const dependencies = {
-      environment: fixture.environment,
-      ...(platform === "known GitHub custom host"
-        ? {
-            sourceRepositories: [
-              { url: originalUrl, platform: "github" as const },
-            ],
-          }
-        : {}),
-    };
+    const sourceRepositories =
+      platform === "known GitHub custom host"
+        ? [{ url: originalUrl, platform: "github" as const }]
+        : undefined;
     const database = join(fixture.stateDirectory, "workbench.sqlite3");
-    async function writeReport(url: string, compressed = false) {
+    function writeReport(url: string, compression?: "gzip") {
       // Keep both refs: checking only the first would miss the case-distinct one.
-      const contents = JSON.stringify(
+      return fixture.writeJson(
         sarifWithRepositories([sourceRepositoryUrl, url]),
+        compression,
       );
-      await writeFile(file, compressed ? gzipSync(contents) : contents);
     }
-    await writeReport(originalUrl, true);
+    await writeReport(originalUrl, "gzip");
     if (platform === "unknown host") {
-      await expect(
-        prepareLocalExternalImport(file, options, dependencies),
-      ).rejects.toThrow("does not match");
+      await expect(fixture.prepare({ sourceRepositories })).rejects.toThrow(
+        "does not match",
+      );
       const empty = sarifWithRepositories([sourceRepositoryUrl, originalUrl]);
       empty.runs[0]!.results.length = 0;
-      await writeFile(file, JSON.stringify(empty));
-      await expect(
-        prepareLocalExternalImport(file, options, dependencies),
-      ).rejects.toThrow("does not match");
+      await fixture.writeJson(empty);
+      await expect(fixture.prepare({ sourceRepositories })).rejects.toThrow(
+        "does not match",
+      );
       await expect(access(database)).rejects.toThrow();
       await writeReport(sourceRepositoryUrl);
     }
-    const parsed = await readSemgrepFindings(file, { sourceRepositoryUrl });
-    const prepared = await prepareLocalExternalImport(
-      file,
-      options,
-      dependencies,
-    );
+    const parsed = await readSemgrepFindings(fixture.file, {
+      sourceRepositoryUrl,
+    });
+    const prepared = await fixture.prepare({ sourceRepositories });
     expect(prepared.preview.findings).toEqual(parsed.findings);
     expect((await prepared.import()).counts).toEqual({
       created: 1,
       updated: 0,
       unchanged: 0,
     });
-    const stored = await listLocalExternalFindings(options, dependencies);
+    const stored = await fixture.read();
     expect(stored[0]!.evidence).toEqual(parsed.findings[0]!.evidence);
     expect(stored[0]!.evidence.details?.repository?.url).toBe(
       sourceRepositoryUrl,
@@ -404,11 +386,7 @@ test.each([
       ],
     });
     expect(
-      (
-        await (
-          await prepareLocalExternalImport(file, options, dependencies)
-        ).import()
-      ).counts,
+      (await (await fixture.prepare({ sourceRepositories })).import()).counts,
     ).toEqual({ created: 0, updated: 0, unchanged: 1 });
     const before = await readFile(database);
     await writeReport(
@@ -416,53 +394,41 @@ test.each([
         ? originalUrl
         : `https://${host}/other/project`,
     );
-    await expect(
-      prepareLocalExternalImport(file, options, dependencies),
-    ).rejects.toThrow("does not match");
-    expect(await readFile(database)).toEqual(before);
-    expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-      stored,
+    await expect(fixture.prepare({ sourceRepositories })).rejects.toThrow(
+      "does not match",
     );
+    expect(await readFile(database)).toEqual(before);
+    expect(await fixture.read()).toEqual(stored);
   },
 );
 
 test("normalized Semgrep SDK imports retain original SARIF repository metadata through the explicit dependency", async () => {
   const sourceRepositoryUrl = "https://git.example.test/team/project";
   const originalUrl = "https://git.example.test/Team/Project";
-  await using fixture = await localFindingsFixture({
-    remote: sourceRepositoryUrl,
-  });
-  const options = {
-    repository: fixture.repository,
-    provider: "semgrep" as const,
-    sourceKey: "example-project:main",
-  };
+  await using fixture = await localReportFixture(
+    "semgrep.sarif",
+    { provider: "semgrep", sourceKey: "example-project:main" },
+    { remote: sourceRepositoryUrl },
+  );
   const parsed = normalizeSemgrepSarif(sarifWithRepositories([originalUrl]), {
     sourceRepositoryUrl,
   });
   const saved = JSON.parse(JSON.stringify(parsed));
   await expect(
-    prepareNormalizedLocalImport(saved, options, {
-      environment: fixture.environment,
+    fixture.prepareNormalized(saved, {
       sourceRepositories: [{ url: originalUrl }],
     }),
   ).rejects.toThrow("does not match");
   await expect(
     access(join(fixture.stateDirectory, "workbench.sqlite3")),
   ).rejects.toThrow();
-  const dependencies = {
-    environment: fixture.environment,
-    sourceRepositories: [{ url: originalUrl, platform: "github" as const }],
-  };
-  const prepared = await prepareNormalizedLocalImport(
-    saved,
-    options,
-    dependencies,
-  );
+  const prepared = await fixture.prepareNormalized(saved, {
+    sourceRepositories: [{ url: originalUrl, platform: "github" }],
+  });
   expect((await prepared.import()).counts.created).toBe(1);
-  expect(
-    (await listLocalExternalFindings(options, dependencies))[0]!.evidence,
-  ).toEqual(parsed.findings[0]!.evidence);
+  expect((await fixture.read())[0]!.evidence).toEqual(
+    parsed.findings[0]!.evidence,
+  );
 });
 
 test("Semgrep gzipped JSON uses the caller source URL without treating rule metadata as repository provenance", async () => {
@@ -495,7 +461,7 @@ test("Semgrep gzipped JSON uses the caller source URL without treating rule meta
       },
     ],
   };
-  await writeFile(fixture.file, gzipSync(JSON.stringify(report)));
+  await fixture.writeJson(report, "gzip");
   const parsed = await readSemgrepFindings(fixture.file, {
     sourceRepositoryUrl,
   });

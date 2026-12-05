@@ -132,15 +132,7 @@ test("a Snyk asset cannot authorize a projected row from a second repository", a
     remote: snykOptions.sourceRepositoryUrl,
   });
   await expect(
-    prepareNormalizedLocalImport(
-      normalized,
-      {
-        repository: fixture.repository,
-        provider: "snyk",
-        sourceKey: "example",
-      },
-      { environment: fixture.environment },
-    ),
+    fixture.prepareNormalized(normalized, { sourceKey: "example" }),
   ).rejects.toThrow("Snyk original issue");
 });
 
@@ -159,15 +151,7 @@ test("Snyk Open Source rows still verify the native project after losing their f
   // A changed ID and provider cannot relabel the original linked Snyk resources.
   findings[0]!.source_finding_id = "wiz-example";
   await expect(
-    prepareNormalizedLocalImport(
-      { read, findings, excluded },
-      {
-        provider: "wiz",
-        sourceKey: f.sourceKey,
-        repository: f.repository,
-      },
-      { environment: f.environment },
-    ),
+    f.prepareNormalized({ read, findings, excluded }, { provider: "wiz" }),
   ).rejects.toThrow("Snyk issue key");
 });
 
@@ -213,19 +197,11 @@ test("a saved Snyk origin cannot establish that a private host uses GitHub path 
   project.attributes.origin = "github-enterprise";
   report.projectJson = JSON.stringify(project);
   await using fixture = await snykLocalFixture({ remote: alias });
-  const settings = {
-    provider: "snyk" as const,
-    sourceKey: "example/project",
-    repository: fixture.repository,
-  };
+  const sourceKey = "example/project";
   const normalized = normalizeSnykIssues(report);
   const prepare = (
     sourceRepositories?: { url: string; platform: "github" }[],
-  ) =>
-    prepareNormalizedLocalImport(normalized, settings, {
-      environment: fixture.environment,
-      sourceRepositories,
-    });
+  ) => fixture.prepareNormalized(normalized, { sourceKey, sourceRepositories });
   await expect(prepare()).rejects.toThrow("configured remote");
   await expect(
     prepare([
@@ -243,11 +219,7 @@ test("a saved Snyk origin cannot establish that a private host uses GitHub path 
     project.relationships.target.data.attributes.url = native;
     report.projectJson = JSON.stringify(project);
     await expect(
-      prepareNormalizedLocalImport(
-        normalizeSnykIssues(report),
-        { ...settings, repository: exact.repository },
-        { environment: exact.environment },
-      ),
+      exact.prepareNormalized(normalizeSnykIssues(report), { sourceKey }),
     ).rejects.toThrow("original Snyk project");
   }
 });
@@ -321,11 +293,7 @@ test("unrelated Wiz evidence with Snyk-like field names remains importable local
   for (const source of sources) {
     finding.evidence.source_data = source;
     expect(
-      (
-        await prepareNormalizedLocalImport(input, options, {
-          environment: f.environment,
-        })
-      ).preview.findings,
+      (await f.prepareNormalized(input, options)).preview.findings,
     ).toHaveLength(1);
     await expect(
       prepareNormalizedExternalPublication(input, options, {
@@ -438,7 +406,6 @@ test("retagged original Snyk records remain scoped without a matching source ID 
   const opts = {
     provider: "wiz" as const,
     sourceKey: "example",
-    repository: f.repository,
   };
   const cloud = cloudCatalog(f.environment, snykOptions.sourceRepositoryUrl);
   for (const source of [
@@ -457,11 +424,9 @@ test("retagged original Snyk records remain scoped without a matching source ID 
         cloud,
       ),
     ).rejects.toThrow("requires the snyk provider");
-    await expect(
-      prepareNormalizedLocalImport(projected, opts, {
-        environment: f.environment,
-      }),
-    ).rejects.toThrow(/Snyk|snyk-rest/);
+    await expect(f.prepareNormalized(projected, opts)).rejects.toThrow(
+      /Snyk|snyk-rest/,
+    );
   }
   const mismatched = { ...legacy.project, id: snykOptions.organizationId };
   const target = legacy.project.relationships.target.data;
@@ -495,11 +460,9 @@ test("retagged original Snyk records remain scoped without a matching source ID 
         cloud,
       ),
     ).rejects.toThrow("requires the snyk provider");
-    await expect(
-      prepareNormalizedLocalImport(projected, opts, {
-        environment: f.environment,
-      }),
-    ).rejects.toThrow("issueJson" in resources ? /different project/ : /Snyk/);
+    await expect(f.prepareNormalized(projected, opts)).rejects.toThrow(
+      "issueJson" in resources ? /different project/ : /Snyk/,
+    );
   }
   for (const missing of ["issueJson", "projectJson"]) {
     row.evidence.source_data = { ...original, format: "reader/v1" };
@@ -511,11 +474,9 @@ test("retagged original Snyk records remain scoped without a matching source ID 
         cloud,
       ),
     ).rejects.toThrow("requires the snyk provider");
-    await expect(
-      prepareNormalizedLocalImport(projected, opts, {
-        environment: f.environment,
-      }),
-    ).rejects.toThrow(/Snyk|snyk-rest/);
+    await expect(f.prepareNormalized(projected, opts)).rejects.toThrow(
+      /Snyk|snyk-rest/,
+    );
   }
   row.source_finding_id = normalizeSnykIssues(
     snykRestFixture("open-source"),
@@ -531,11 +492,7 @@ test("retagged original Snyk records remain scoped without a matching source ID 
   ]) {
     row.evidence.source_data = { ...original, ...extra };
     await expect(
-      prepareNormalizedLocalImport(
-        projected,
-        { ...opts, provider: "snyk" },
-        { environment: f.environment },
-      ),
+      f.prepareNormalized(projected, { ...opts, provider: "snyk" }),
     ).rejects.toThrow("current collector");
   }
 });
@@ -553,15 +510,10 @@ test("an independently verified GitHub source applies to a CLI-monitored Snyk pr
   const prepare = (
     sourceRepositories?: { url: string; platform: "github" }[],
   ) =>
-    prepareNormalizedLocalImport(
-      normalized,
-      {
-        provider: "snyk",
-        repository: fixture.repository,
-        sourceKey: "example/project",
-      },
-      { environment: fixture.environment, sourceRepositories },
-    );
+    fixture.prepareNormalized(normalized, {
+      sourceKey: "example/project",
+      sourceRepositories,
+    });
   await expect(prepare()).rejects.toThrow("configured remote");
   expect(
     (await prepare([{ url, platform: "github" }])).preview.findings,
@@ -618,7 +570,6 @@ test("a serialized Snyk report keeps its monitored asset when a reader supplies 
   const options = {
     provider: "snyk" as const,
     sourceKey: "project",
-    repository: matching.repository,
   };
   await expect(
     prepareNormalizedExternalPublication(
@@ -628,11 +579,7 @@ test("a serialized Snyk report keeps its monitored asset when a reader supplies 
     ),
   ).rejects.toThrow("does not match");
   expect(
-    (
-      await prepareNormalizedLocalImport(serialized, options, {
-        environment: matching.environment,
-      })
-    ).preview.findings,
+    (await matching.prepareNormalized(serialized, options)).preview.findings,
   ).toHaveLength(1);
 
   await using foreign = await snykLocalFixture({ remote: other });
@@ -645,13 +592,9 @@ test("a serialized Snyk report keeps its monitored asset when a reader supplies 
     }),
     fields,
   );
-  await expect(
-    prepareNormalizedLocalImport(
-      foreignUrl,
-      { ...options, repository: foreign.repository },
-      { environment: foreign.environment },
-    ),
-  ).rejects.toThrow("original Snyk project");
+  await expect(foreign.prepareNormalized(foreignUrl, options)).rejects.toThrow(
+    "original Snyk project",
+  );
 });
 
 test("projected Snyk findings cannot change destination by losing the report format", async () => {
@@ -689,11 +632,9 @@ test("projected Snyk findings cannot change destination by losing the report for
         credentials,
       }),
     ).rejects.toThrow(/Snyk|snyk-rest/);
-    await expect(
-      prepareNormalizedLocalImport(projected, options, {
-        environment: f.environment,
-      }),
-    ).rejects.toThrow(/Snyk|snyk-rest/);
+    await expect(f.prepareNormalized(projected, options)).rejects.toThrow(
+      /Snyk|snyk-rest/,
+    );
   }
   expect(credentials).not.toHaveBeenCalled();
 });

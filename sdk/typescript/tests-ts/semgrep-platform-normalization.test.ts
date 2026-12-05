@@ -3,8 +3,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { semgrepJson } from "./support/semgrep-import-fixtures.js";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import { isolatedGitReportFixture as localReportFixture } from "./external-findings-local-helpers.js";
 import {
   normalizeSemgrepFindings,
@@ -130,19 +128,12 @@ test("a GitHub mapping reprojects generated severity when a backlog finding beco
   await using fixture = await localReportFixture("semgrep.json", source, {
     remote: url,
   });
-  const options = { ...source, repository: fixture.repository };
-  const dependencies = {
-    environment: fixture.environment,
+  const options = {
     sourceRepositories: [{ url, platform: "github" as const }],
   };
   await fixture.writeJson(report);
-  const file = await prepareLocalExternalImport(
-    fixture.file,
-    options,
-    dependencies,
-  );
-  const direct = () =>
-    prepareNormalizedLocalImport(batch, options, dependencies);
+  const file = await fixture.prepare(options);
+  const direct = () => fixture.prepareNormalized(batch, options);
   expect(file.preview.findings[0]!.evidence).toMatchObject({
     severity: "unknown",
     source_data: { format: "semgrep-platform-selection/v1" },

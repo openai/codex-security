@@ -1,7 +1,4 @@
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
-import { gzipSync } from "node:zlib";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import { normalizeContinuumFindings } from "../src/continuum-findings.js";
 import { projectStoredFinding } from "../src/stored-finding-projection.js";
 import {
@@ -1020,55 +1017,45 @@ test("local replay enriches one unassessed occurrence when the detailed record a
     sourceKey: "continuum/example/project",
     sourceRepositoryUrl: continuumRepository,
   };
-  const fixture = await localReportFixture("findings.json", options, {
+  await using fixture = await localReportFixture("findings.json", options, {
     remote: continuumRepository,
   });
-  try {
-    await fixture.writeJson({ items: [continuumSummary()] });
-    const previous = await createAndReplayFinding(fixture);
-    const finding = { ...continuumDetail(), createdIssueId: "oneissue" };
-    const patches = [patchArtifact("firstpatch", "+checkedExample(input)\n")];
-    const artifact = continuumValidationArtifact();
-    await writeFile(
-      fixture.file,
-      gzipSync(
-        JSON.stringify({ finding, patches, evidenceArtifacts: [artifact] }),
-      ),
-    );
-    const updated = await updateStoredFinding(fixture, previous);
-    const normalized = normalize(continuumDetail());
-    normalized.findings[0]!.evidence.details!.repository!.url =
-      "https://github.com/example/other";
-    await expect(
-      prepareNormalizedLocalImport(
-        normalized,
-        { ...options, repository: fixture.repository },
-        { environment: fixture.environment },
-      ),
-    ).rejects.toThrow(/repository|remote/i);
-    expect(updated.provider).toBe("continuum");
-    expect(updated.evidence.details?.scanner_verdict).toBe("TRUE_POSITIVE");
-    expect(updated.evidence.source_data?.["patches"]).toEqual(patches);
-    expect(updated.evidence.source_data?.["evidence_artifacts"]).toEqual([
-      {
-        ...artifact,
-        body: {
-          validationEvidence: {
-            exploitable: "EXPLOITABLE",
-            terminalStatus: "COMPLETED",
-            perFindingResults: [
-              { findingId: finding.findingId, exploitable: "EXPLOITABLE" },
-            ],
-          },
+  await fixture.writeJson({ items: [continuumSummary()] });
+  const previous = await createAndReplayFinding(fixture);
+  const finding = { ...continuumDetail(), createdIssueId: "oneissue" };
+  const patches = [patchArtifact("firstpatch", "+checkedExample(input)\n")];
+  const artifact = continuumValidationArtifact();
+  await fixture.writeJson(
+    { finding, patches, evidenceArtifacts: [artifact] },
+    "gzip",
+  );
+  const updated = await updateStoredFinding(fixture, previous);
+  const normalized = normalize(continuumDetail());
+  normalized.findings[0]!.evidence.details!.repository!.url =
+    "https://github.com/example/other";
+  await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
+    /repository|remote/i,
+  );
+  expect(updated.provider).toBe("continuum");
+  expect(updated.evidence.details?.scanner_verdict).toBe("TRUE_POSITIVE");
+  expect(updated.evidence.source_data?.["patches"]).toEqual(patches);
+  expect(updated.evidence.source_data?.["evidence_artifacts"]).toEqual([
+    {
+      ...artifact,
+      body: {
+        validationEvidence: {
+          exploitable: "EXPLOITABLE",
+          terminalStatus: "COMPLETED",
+          perFindingResults: [
+            { findingId: finding.findingId, exploitable: "EXPLOITABLE" },
+          ],
         },
       },
-    ]);
-    await expect(
-      fixture.prepare({
-        sourceRepositoryUrl: "https://github.com/example/other",
-      }),
-    ).rejects.toThrow(/repository|remote/i);
-  } finally {
-    await fixture.dispose();
-  }
+    },
+  ]);
+  await expect(
+    fixture.prepare({
+      sourceRepositoryUrl: "https://github.com/example/other",
+    }),
+  ).rejects.toThrow(/repository|remote/i);
 });

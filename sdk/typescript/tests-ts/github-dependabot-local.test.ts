@@ -1,30 +1,24 @@
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { gzipSync } from "node:zlib";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import {
-  listLocalExternalFindings,
-  prepareNormalizedLocalImport,
-} from "../src/external-findings-local.js";
 import { normalizeGitHubDependabotAlerts } from "../src/github-dependabot-findings.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 import { githubDependabotAlert } from "./support/github-dependabot-fixtures.js";
 
+function dependabotFixture(remote?: string, sourceKey = "alerts") {
+  return localReportFixture(
+    "dependabot.json.gz",
+    { provider: "github", sourceKey },
+    { remote },
+  );
+}
+
 test("two Dependabot alerts for one advisory retain separate repository histories", async () => {
-  await using fixture = await localFindingsFixture({
-    remote: "git@github.com:example/project.git",
-  });
-  const path = join(fixture.root, "dependabot.json.gz");
-  const options = {
-    repository: fixture.repository,
-    provider: "github" as const,
-    sourceKey: "github.com/example/project/dependabot",
-  };
-  const dependencies = { environment: fixture.environment };
+  await using fixture = await dependabotFixture(
+    "git@github.com:example/project.git",
+    "github.com/example/project/dependabot",
+  );
   const prepare = async (findings: unknown[]) => {
-    await writeFile(path, gzipSync(JSON.stringify(findings)));
-    return prepareLocalExternalImport(path, options, dependencies);
+    await fixture.writeJson(findings, "gzip");
+    return fixture.prepare();
   };
   const importCounts = async (alerts: unknown[]) => {
     const prepared = await prepare(alerts);
@@ -46,7 +40,7 @@ test("two Dependabot alerts for one advisory retain separate repository historie
     updated: 0,
     unchanged: 0,
   });
-  const records = await listLocalExternalFindings(options, dependencies);
+  const records = await fixture.read();
   expect(records.map((record) => record.version).sort()).toEqual([1, 2]);
   expect(
     records.every(({ assessment }) => assessment.state === "not_assessed"),
@@ -61,33 +55,25 @@ test("two Dependabot alerts for one advisory retain separate repository historie
     kind: "sast",
     repository: { url: "https://github.com/example/other" },
   };
-  await expect(
-    prepareNormalizedLocalImport(altered, options, dependencies),
-  ).rejects.toThrow(/original Dependabot alert/i);
+  await expect(fixture.prepareNormalized(altered)).rejects.toThrow(
+    /original Dependabot alert/i,
+  );
   const relabeled = structuredClone(saved.preview);
   relabeled.findings.splice(1);
   relabeled.findings[0]!.source_finding_id =
     saved.preview.findings[1]!.source_finding_id;
-  await expect(
-    prepareNormalizedLocalImport(relabeled, options, dependencies),
-  ).rejects.toThrow(/occurrence|source finding|identity|alert ID/i);
-  const foreign = normalizeGitHubDependabotAlerts(other, "local");
-  await expect(
-    prepareNormalizedLocalImport(foreign, options, dependencies),
-  ).rejects.toThrow(/configured remote/);
-  expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-    records,
+  await expect(fixture.prepareNormalized(relabeled)).rejects.toThrow(
+    /occurrence|source finding|identity|alert ID/i,
   );
+  const foreign = normalizeGitHubDependabotAlerts(other, "local");
+  await expect(fixture.prepareNormalized(foreign)).rejects.toThrow(
+    /configured remote/,
+  );
+  expect(await fixture.read()).toEqual(records);
 });
 
 test("normalized local imports bind projected Dependabot occurrences to a single repository", async () => {
-  await using fixture = await localFindingsFixture();
-  const options = {
-    repository: fixture.repository,
-    provider: "github" as const,
-    sourceKey: "alerts",
-  };
-  const deps = { environment: fixture.environment };
+  await using fixture = await dependabotFixture();
   const first = normalizeGitHubDependabotAlerts(
     githubDependabotAlert(1),
     "local",
@@ -98,43 +84,29 @@ test("normalized local imports bind projected Dependabot occurrences to a single
   );
   delete first.findings[0]!.evidence.source_data;
   await expect(
-    prepareNormalizedLocalImport(
-      {
-        ...first,
-        read: 2,
-        findings: [...first.findings, ...second.findings],
-      },
-      options,
-      deps,
-    ),
+    fixture.prepareNormalized({
+      ...first,
+      read: 2,
+      findings: [...first.findings, ...second.findings],
+    }),
   ).rejects.toThrow(/one GitHub host and repository/);
   first.findings[0]!.source_finding_id = second.findings[0]!.source_finding_id;
-  await expect(
-    prepareNormalizedLocalImport(first, options, deps),
-  ).rejects.toThrow(/source finding ID/);
+  await expect(fixture.prepareNormalized(first)).rejects.toThrow(
+    /source finding ID/,
+  );
 });
 
 test("replaying normalized Dependabot evidence keeps the caller's stored ID", async () => {
-  await using fixture = await localFindingsFixture({
-    remote: "https://github.com/example/project",
-  });
+  await using fixture = await dependabotFixture(
+    "https://github.com/example/project",
+  );
   const alert = githubDependabotAlert();
   const selection = normalizeGitHubDependabotAlerts(alert, "local");
   const finding = selection.findings[0]!;
   finding.source_finding_id = "alert-1";
   finding.evidence.url = alert.url;
-  const options = {
-    repository: fixture.repository,
-    provider: "github" as const,
-    sourceKey: "alerts",
-  };
-  const deps = { environment: fixture.environment };
   const importCounts = async () => {
-    const prepared = await prepareNormalizedLocalImport(
-      selection,
-      options,
-      deps,
-    );
+    const prepared = await fixture.prepareNormalized(selection);
     return (await prepared.import()).counts;
   };
   expect((await importCounts()).created).toBe(1);
@@ -143,18 +115,14 @@ test("replaying normalized Dependabot evidence keeps the caller's stored ID", as
   };
   expect((await importCounts()).updated).toBe(1);
   expect((await importCounts()).unchanged).toBe(1);
-  expect(
-    (await listLocalExternalFindings(options, deps)).map(
-      (row) => row.sourceFindingId,
-    ),
-  ).toEqual(["alert-1"]);
+  expect((await fixture.read()).map((row) => row.sourceFindingId)).toEqual([
+    "alert-1",
+  ]);
 });
 
 test("binds offline HTTP Enterprise alert URLs without changing the repository scheme", async () => {
   const repository = "git.example.test/example/project";
-  await using fixture = await localFindingsFixture({
-    remote: `http://${repository}`,
-  });
+  await using fixture = await dependabotFixture(`http://${repository}`);
   const alert = githubDependabotAlert(1, "example/project", "git.example.test");
   const http = {
     ...alert,
@@ -162,21 +130,15 @@ test("binds offline HTTP Enterprise alert URLs without changing the repository s
     url: alert.url.replace("https:", "http:"),
   };
   const normalized = normalizeGitHubDependabotAlerts(http, "local");
-  const options = {
-    repository: fixture.repository,
-    provider: "github" as const,
-    sourceKey: "alerts",
-  };
-  const deps = { environment: fixture.environment };
   expect(
-    (await prepareNormalizedLocalImport(normalized, options, deps)).preview
-      .findings[0]!.evidence.url,
+    (await fixture.prepareNormalized(normalized)).preview.findings[0]!.evidence
+      .url,
   ).toBe(http.html_url);
   delete normalized.findings[0]!.evidence.source_data;
   normalized.findings[0]!.evidence.url = alert.html_url;
-  await expect(
-    prepareNormalizedLocalImport(normalized, options, deps),
-  ).rejects.toThrow(/does not match a configured remote/);
+  await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
+    /does not match a configured remote/,
+  );
   expect(() =>
     normalizeGitHubDependabotAlerts({ ...http, url: alert.url }, "local"),
   ).toThrow(/API url and html_url/);

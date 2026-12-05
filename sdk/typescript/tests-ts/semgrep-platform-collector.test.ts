@@ -1,5 +1,4 @@
 import { expect, mock, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { parse as parseYaml } from "yaml";
 import { collectSemgrepPlatformFindings } from "../src/semgrep-platform-collector.js";
 import { main } from "../src/cli.js";
@@ -11,10 +10,7 @@ import {
   semgrepPlatformFindingBinding,
   semgrepPlatformFindingRepository,
 } from "../src/semgrep-platform-findings.js";
-import {
-  prepareNormalizedLocalImport,
-  selectLocalExternalFindings,
-} from "../src/external-findings-local.js";
+import { selectLocalExternalFindings } from "../src/external-findings-local.js";
 import { hostedRepositoryUrlKey } from "../src/hosted-git-repository.js";
 import { normalizeSemgrepFindings } from "../src/semgrep-findings.js";
 import { dependencies } from "./cli-fixtures.js";
@@ -252,13 +248,7 @@ test("a normalized Platform report binds native rows even when both projects hav
   await using fixture = await localReportFixture("findings.json", source, {
     remote: upstream,
   });
-  execFileSync(
-    "git",
-    ["-C", fixture.repository, "remote", "add", "fork", fork],
-    {
-      env: fixture.environment,
-    },
-  );
+  fixture.git("remote", "add", "fork", fork);
   const prepare = fixture.prepareNormalized;
   const nativeProject = { ...report.project, url: upstream };
   const row = {
@@ -316,11 +306,7 @@ test("a normalized Platform report binds native rows even when both projects hav
   delete ordinary.evidence.source_data;
   ordinary.evidence.branch = "topic";
   await expect(
-    prepareNormalizedLocalImport(
-      { ...incomplete, findings: [ordinary] },
-      { ...source, provider: "wiz", repository: fixture.repository },
-      { environment: fixture.environment },
-    ),
+    prepare({ ...incomplete, findings: [ordinary] }, { provider: "wiz" }),
   ).rejects.toThrow(/scope.*source format/i);
 
   expect(
@@ -343,14 +329,9 @@ test("a normalized Platform report binds native rows even when both projects hav
     findings: [...upstreamReport.findings, matching],
   };
   await expect(
-    prepareNormalizedLocalImport(
-      combined,
-      { ...source, repository: fixture.repository },
-      {
-        environment: fixture.environment,
-        sourceRepositories: [{ url: upstream }, { url: fork }],
-      },
-    ),
+    fixture.prepareNormalized(combined, {
+      sourceRepositories: [{ url: upstream }, { url: fork }],
+    }),
   ).rejects.toThrow(/source repository.*selected Semgrep project/i);
   const supplyChain = normalize(upstream, "77", { product: "sca" });
   for (const product of ["sast", "ai_sast", "sca"] as const) {
@@ -828,10 +809,9 @@ test("a mapped project keeps backlog lines and severity with a private GitHub re
   await fixture.writeJson(report);
   const first = await fixture.prepare();
   expect((await first.import()).counts.created).toBe(1);
-  const replay = await prepareNormalizedLocalImport(
+  const replay = await fixture.prepareNormalized(
     { read: 1, findings: first.preview.findings, excluded: [] },
-    { ...source, repository: fixture.repository },
-    { environment: fixture.environment, sourceRepositories },
+    { sourceRepositories },
   );
   expect(replay.preview.findings).toEqual(hinted.findings);
   expect((await replay.import()).counts).toEqual({
@@ -1258,27 +1238,21 @@ test("replaying two native SAST findings across selected and full imports leaves
     {
       provider: "semgrep",
       sourceKey: "example/topic",
-      sourceRepositoryUrl: url,
     },
     { remote: url },
   );
+  const prepare = () => fixture.prepare({ sourceRepositoryUrl: url });
   await fixture.writeJson(selection);
-  const prepared = await fixture.prepare();
+  const prepared = await prepare();
   expect(prepared.preview.excluded).toEqual([]);
   expect((await prepared.import()).counts).toEqual({
     created: 2,
     updated: 0,
     unchanged: 0,
   });
-  const direct = await prepareNormalizedLocalImport(
-    selected,
-    {
-      provider: "semgrep",
-      sourceKey: fixture.sourceKey,
-      repository: fixture.repository,
-    },
-    { environment: fixture.environment, sourceRepositories: [{ url }] },
-  );
+  const direct = await fixture.prepareNormalized(selected, {
+    sourceRepositories: [{ url }],
+  });
   expect((await direct.import()).counts).toEqual({
     created: 0,
     updated: 0,
@@ -1288,7 +1262,7 @@ test("replaying two native SAST findings across selected and full imports leaves
   expect(new Set(saved.map((row) => row.sourceFindingId)).size).toBe(2);
   for (const replay of [report, selection, report]) {
     await fixture.writeJson(replay);
-    expect((await (await fixture.prepare()).import()).counts).toEqual({
+    expect((await (await prepare()).import()).counts).toEqual({
       created: 0,
       updated: 0,
       unchanged: 2,
@@ -1298,7 +1272,7 @@ test("replaying two native SAST findings across selected and full imports leaves
   const changedPage = page.replace('"severity":"low"', '"severity":"high"');
   const changed = await collect(changedPage);
   await fixture.writeJson(changed);
-  expect((await (await fixture.prepare()).import()).counts).toEqual({
+  expect((await (await prepare()).import()).counts).toEqual({
     created: 0,
     updated: 1,
     unchanged: 1,
@@ -1307,7 +1281,7 @@ test("replaying two native SAST findings across selected and full imports leaves
   expect(
     revised.find((row) => row.evidence.severity === "high")?.sourceFindingId,
   ).toBe(prepared.preview.findings[0]!.source_finding_id);
-  expect((await (await fixture.prepare()).import()).counts).toEqual({
+  expect((await (await prepare()).import()).counts).toEqual({
     created: 0,
     updated: 0,
     unchanged: 2,
@@ -1583,19 +1557,13 @@ test("a verified alias remains replayable with or without a reader platform hint
   await using fixture = await localReportFixture("semgrep.json", source, {
     remote,
   });
-  const settings = { ...source, repository: fixture.repository };
   const sourceRepositories = [{ url: remote, platform: "github" as const }];
-  const dependencies = { environment: fixture.environment, sourceRepositories };
   await fixture.writeJson(report);
   const first = await fixture.prepare();
   expect((await first.import()).counts.created).toBe(2);
   const row = first.preview.findings[0]!;
   const input = { read: 1, findings: [row], excluded: [] };
-  const direct = await prepareNormalizedLocalImport(
-    input,
-    settings,
-    dependencies,
-  );
+  const direct = await fixture.prepareNormalized(input, { sourceRepositories });
   expect((await direct.import()).counts.unchanged).toBe(1);
   expect(
     semgrepPlatformFindingRepository(direct.preview.findings[0]!, "semgrep"),
@@ -1608,8 +1576,7 @@ test("a verified alias remains replayable with or without a reader platform hint
   const read = (saved: typeof report) =>
     normalizeSemgrepFindings(saved, { sourceRepositories }, "local");
   expect(read(report).findings[0]).toEqual(row);
-  const changedSpelling = await prepareNormalizedLocalImport(input, settings, {
-    ...dependencies,
+  const changedSpelling = await fixture.prepareNormalized(input, {
     sourceRepositories: [{ url: remote.toLowerCase(), platform: "github" }],
   });
   expect((await changedSpelling.import()).counts.updated).toBe(1);
@@ -1625,16 +1592,15 @@ test("a verified alias remains replayable with or without a reader platform hint
   expect(() =>
     semgrepPlatformFindingRepository(withoutProof, "semgrep"),
   ).toThrow(/witness/);
-  const dependentImport = await prepareNormalizedLocalImport(
+  const dependentImport = await fixture.prepareNormalized(
     { read: 1, findings: [withoutProof], excluded: [] },
-    settings,
-    dependencies,
+    { sourceRepositories },
   );
   const saved = await dependentImport.import();
   expect(saved.counts.updated).toBe(1);
   const retained = await selectLocalExternalFindings(
-    { repository: settings.repository, importId: saved.importId! },
-    dependencies,
+    { repository: fixture.repository, importId: saved.importId! },
+    { environment: fixture.environment, sourceRepositories },
   );
   expect(retained.findings[0]?.provenance?.sourceRepositories).toEqual(
     sourceRepositories,
@@ -1647,7 +1613,7 @@ test("a verified alias remains replayable with or without a reader platform hint
     forged.findings[0]!.evidence.source_data!["repositoryWitnessJson"] =
       JSON.stringify(witness);
     await expect(
-      prepareNormalizedLocalImport(forged, settings, dependencies),
+      fixture.prepareNormalized(forged, { sourceRepositories }),
     ).rejects.toThrow(/alias|repository/);
   }
 
@@ -1661,10 +1627,9 @@ test("a verified alias remains replayable with or without a reader platform hint
   target.source_finding_id = "caller-managed";
   const data = target.evidence.source_data!;
   const prepare = () =>
-    prepareNormalizedLocalImport(
+    fixture.prepareNormalized(
       { read: 1, findings: [target], excluded: [] },
-      settings,
-      dependencies,
+      { sourceRepositories },
     );
   const firstTarget = await prepare();
   expect((await firstTarget.import()).counts.created).toBe(1);

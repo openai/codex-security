@@ -1,5 +1,4 @@
 import { expect, mock, test } from "bun:test";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import { prepareNormalizedExternalPublication } from "../src/external-findings-publish.js";
 import { collectSelectedSemgrepGuardianFindings } from "../src/semgrep-guardian-findings.js";
 import { stableId } from "../src/scanner-import.js";
@@ -70,18 +69,9 @@ test("a signed-in Guardian selection and Web API collection keep independent row
   });
   expect(await fixture.read()).toHaveLength(0);
   expect((await preview.import()).counts.created).toBe(1);
-  const replay = await prepareNormalizedLocalImport(
-    preview.preview,
-    {
-      repository: fixture.repository,
-      provider: "semgrep",
-      sourceKey: fixture.sourceKey,
-    },
-    {
-      environment: fixture.environment,
-      sourceRepositories: [{ url: sourceRepositoryUrl }],
-    },
-  );
+  const replay = await fixture.prepareNormalized(preview.preview, {
+    sourceRepositories: [{ url: sourceRepositoryUrl }],
+  });
   expect((await replay.import()).counts.unchanged).toBe(1);
 
   // Guardian returns a string; the Web API can send the same digits as a JSON integer.
@@ -427,15 +417,7 @@ test("Guardian binds the collection, saved selection and normalized replay to th
   ).toBe(1);
 
   await expect(
-    prepareNormalizedLocalImport(
-      normalized,
-      {
-        repository: fixture.repository,
-        sourceKey: fixture.sourceKey,
-        provider: "github",
-      },
-      { environment: fixture.environment },
-    ),
+    fixture.prepareNormalized(normalized, { provider: "github" }),
   ).rejects.toThrow(/semgrep provider/);
 
   // Multiple configured remotes cannot justify substituting a different retained mapping.
