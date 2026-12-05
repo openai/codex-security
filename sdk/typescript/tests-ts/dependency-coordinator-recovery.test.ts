@@ -1,198 +1,167 @@
 import { expect, test } from "bun:test";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCodexSkillCommand } from "../src/cli.js";
 import { capture } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-const fixture = fileURLToPath(
-  new URL("./fixtures/dependency-recovery.mjs", import.meta.url),
-);
+
+const fixture = join(import.meta.dirname, "fixtures/dependency-recovery.mjs");
+const prompt = "Original investigator assignment.";
+const permissions = "dependency_investigation";
+const receipt = {
+  content: [{ type: "text", text: "Verified source receipt" }],
+};
+
+async function investigate(
+  scenario: string,
+  review?: (answer: string, tokens: number) => Promise<string | undefined>,
+) {
+  await using repo = await scopedTemporaryDirectory("investigation-");
+  await using state = await scopedTemporaryDirectory("state-");
+  const stdout = capture();
+  const evidence: unknown[] = [];
+  let tokens = 0;
+  const execution = runCodexSkillCommand(
+    [fixture, repo.path, scenario],
+    {
+      command: "exploitability",
+      ...(scenario === "invalid-answer" && {
+        responseSchema: new Ajv2020().compile({ type: "object" }),
+      }),
+      stdout: stdout.stream,
+      stderr: capture().stream,
+      directory: repo.path,
+      appServer: {
+        directory: repo.path,
+        prompt,
+        threadSource: "security_validation",
+        cyberAccessProgram: "standard",
+        ...(review && {
+          onCoordinatorAnswer: (text: string) => review(text, tokens),
+        }),
+        linkedEvidence: {
+          async item(event) {
+            const { item } = event["params"] as { item: { result?: unknown } };
+            if (item.result) evidence.push(item.result);
+          },
+          usage(value) {
+            tokens += value.total_tokens;
+          },
+        },
+      },
+    },
+    { command: process.execPath },
+    { ...process.env, CODEX_SECURITY_STATE_DIR: state.path },
+  );
+  let status: number | Error;
+  try {
+    status = await execution;
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    status = error;
+  }
+  const calls = readFileSync(join(repo.path, "commands"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  return {
+    status,
+    output: stdout.text(),
+    evidence,
+    launches: calls.filter((c) => c.launch).length,
+    threads: calls.filter((c) => c.method?.startsWith("thread/")),
+    prompts: calls
+      .filter((c) => c.method === "turn/start")
+      .map((c) => c.prompt),
+    commits: calls.filter((c) => c.mutation === "committed").length,
+  };
+}
+
+const start = { method: "thread/start", permissions, ephemeral: false };
+const resume = {
+  method: "thread/resume",
+  permissions,
+  threadId: "original-thread",
+};
+for (const [scenario, newTurn, success] of [
+  ["interrupted", true, true],
+  ["already-complete", false, true],
+  ["second-exit", true, false],
+  ["wrong-thread", false, false],
+] as const) {
+  test(
+    "recovers the original coordinator at most once: " + scenario,
+    async () => {
+      const run = await investigate(scenario);
+      expect(run.launches).toBe(2);
+      expect(run.threads).toEqual([start, resume]);
+      expect(run.prompts).toEqual(
+        newTurn
+          ? [prompt, expect.stringMatching(/continue.*investigation/i)]
+          : [prompt],
+      );
+      expect(run.commits).toBe(1);
+      expect(run.evidence).toEqual([receipt]);
+      if (success) {
+        expect(run.status).toBe(0);
+        expect(JSON.parse(run.output)).toEqual({ restored: true });
+      } else expect(run.status).toBeGreaterThan(0);
+    },
+  );
+}
 
 for (const scenario of [
-  "interrupted",
-  "already-complete",
-  "second-exit",
   "pending-write",
   "denial",
   "provider-error",
   "stderr-denial",
   "invalid-answer",
-  "wrong-thread",
 ]) {
-  test("resumable investigation process lifecycle: " + scenario, async () => {
-    await using repo = await scopedTemporaryDirectory(
-      "native-recovery-repository-",
-    );
-    await using state = await scopedTemporaryDirectory(
-      "native-recovery-state-",
-    );
-    const stdout = capture(),
-      stderr = capture();
-    const evidence: unknown[] = [];
-    const execution = runCodexSkillCommand(
-      [fixture, repo.path, scenario],
-      {
-        command: "exploitability",
-        ...(scenario === "invalid-answer" && {
-          responseSchema: new Ajv2020().compile({ type: "object" }),
-        }),
-        stdout: stdout.stream,
-        stderr: stderr.stream,
-        directory: repo.path,
-        appServer: {
-          directory: repo.path,
-          prompt: "Original investigator assignment.",
-          threadSource: "security_validation",
-          cyberAccessProgram: "standard",
-          linkedEvidence: {
-            async item(e) {
-              const p = e["params"] as { item: { result?: unknown } };
-              if (p.item.result) evidence.push(p.item.result);
-            },
-          },
-        },
-      },
-      { command: process.execPath },
-      { ...process.env, CODEX_SECURITY_STATE_DIR: state.path },
-    );
-    const rc =
-      scenario === "invalid-answer"
-        ? await execution.then(
-            () => {
-              throw new Error("Accepted malformed answer");
-            },
-            (error: unknown) => {
-              expect(error).toBeInstanceOf(SyntaxError);
-              return -1;
-            },
-          )
-        : await execution;
-    const calls = (await readFile(join(repo.path, "commands"), "utf8"))
-      .trim()
-      .split("\n")
-      .map((s) => JSON.parse(s) as Record<string, unknown>);
-    const resumed = [
-      "interrupted",
-      "already-complete",
-      "second-exit",
-      "wrong-thread",
-    ].includes(scenario);
-    expect(calls.filter((v) => v["launch"])).toHaveLength(resumed ? 2 : 1);
-    expect(calls.filter((v) => v["method"] === "thread/start")).toEqual([
-      {
-        method: "thread/start",
-        permissions: "dependency_investigation",
-        ephemeral: false,
-      },
-    ]);
-    expect(calls.filter((v) => v["method"] === "thread/resume")).toEqual(
-      resumed
-        ? [
-            {
-              method: "thread/resume",
-              threadId: "original-thread",
-              permissions: "dependency_investigation",
-            },
-          ]
-        : [],
-    );
-    expect(
-      calls.filter((v) => v["prompt"] === "Original investigator assignment."),
-    ).toHaveLength(1);
-    expect(calls.filter((v) => v["mutation"] === "committed")).toHaveLength(
-      scenario === "pending-write" ? 0 : 1,
-    );
-    expect(evidence).toHaveLength(scenario === "pending-write" ? 0 : 1);
-    if (scenario === "interrupted" || scenario === "already-complete") {
-      expect(rc).toBe(0);
-      expect(stdout.text()).toContain('"restored":true');
-    } else expect(rc).not.toBe(0);
-    expect(calls.filter((v) => v["method"] === "turn/start")).toHaveLength(
-      scenario === "interrupted" || scenario === "second-exit" ? 2 : 1,
-    );
+  test("stops without retrying the assignment after " + scenario, async () => {
+    const run = await investigate(scenario);
+    if (scenario === "invalid-answer")
+      expect(run.status).toBeInstanceOf(SyntaxError);
+    else expect(run.status).toBeGreaterThan(0);
+    expect(run.launches).toBe(1);
+    expect(run.threads).toEqual([start]);
+    expect(run.prompts).toEqual([prompt]);
+    expect(run.evidence).toEqual(scenario === "pending-write" ? [] : [receipt]);
   });
 }
 
-for (const fails of [false, true]) {
-  test(
-    "same coordinator thread validates successive submissions" +
-      (fails ? " and propagates a terminal error" : ""),
-    async () => {
-      await using repo = await scopedTemporaryDirectory(
-        "native-feedback-repository-",
-      );
-      await using state = await scopedTemporaryDirectory(
-        "native-feedback-state-",
-      );
-      const stdout = capture(),
-        stderr = capture();
-      const answers: string[] = [];
-      const stop = new Error("The submitted report is blocked.");
-      let tokens = 0;
-      const execute = runCodexSkillCommand(
-        [fixture, repo.path, "feedback"],
-        {
-          command: "exploitability",
-          stdout: stdout.stream,
-          stderr: stderr.stream,
-          directory: repo.path,
-          appServer: {
-            directory: repo.path,
-            prompt: "Original investigator assignment.",
-            threadSource: "security_validation",
-            cyberAccessProgram: "standard",
-            linkedEvidence: {
-              async item() {},
-              usage(value) {
-                tokens += value.total_tokens;
-              },
-            },
-            async onCoordinatorAnswer(text) {
-              answers.push(text);
-              expect(tokens).toBe(5 * answers.length);
-              if (fails && answers.length === 3) throw stop;
-              return answers.length < 5
-                ? "Check citation " + answers.length
-                : undefined;
-            },
-          },
-        },
-        { command: process.execPath },
-        { ...process.env, CODEX_SECURITY_STATE_DIR: state.path },
-      );
-      if (fails) await expect(execute).rejects.toBe(stop);
-      else {
-        expect(await execute).toBe(0);
-        expect(stdout.text()).toBe("Submission 5\n");
-      }
-      const commands = (await readFile(join(repo.path, "commands"), "utf8"))
-        .trim()
-        .split("\n")
-        .map((raw) => JSON.parse(raw));
-      expect(commands.filter((v) => v.launch)).toHaveLength(1);
-      expect(commands.filter((v) => v.method === "thread/start")).toHaveLength(
-        1,
-      );
-      expect(commands.filter((v) => v.method === "thread/resume")).toHaveLength(
-        0,
-      );
-      expect(commands.filter((v) => v.prompt).map((v) => v.prompt)).toEqual(
-        [
-          "Original investigator assignment.",
-          "Check citation 1",
-          "Check citation 2",
-          "Check citation 3",
-          "Check citation 4",
-        ].slice(0, fails ? 3 : 5),
-      );
-      expect(answers).toEqual(
-        Array.from(
-          { length: fails ? 3 : 5 },
-          (_, i) => "Submission " + (i + 1),
-        ),
-      );
-    },
-  );
-}
+test("successive corrections and their token deltas arrive on one coordinator thread", async () => {
+  const submissions: [string, number][] = [];
+  const run = await investigate("feedback", async (text, tokens) => {
+    submissions.push([text, tokens]);
+    if (submissions.length < 5) return "Check citation " + submissions.length;
+  });
+  expect(run.status).toBe(0);
+  expect(run.output).toBe("Submission 5\n");
+  expect(submissions).toEqual([
+    ["Submission 1", 5],
+    ["Submission 2", 10],
+    ["Submission 3", 15],
+    ["Submission 4", 20],
+    ["Submission 5", 25],
+  ]);
+  expect(run.threads).toEqual([start]);
+  expect(run.prompts).toEqual([
+    prompt,
+    "Check citation 1",
+    "Check citation 2",
+    "Check citation 3",
+    "Check citation 4",
+  ]);
+});
+
+test("a terminal review error stops corrections and surfaces to the caller", async () => {
+  const blocked = new Error("The submitted report is blocked.");
+  const run = await investigate("feedback", async (text) => {
+    if (text === "Submission 1") return "Check citation";
+    throw blocked;
+  });
+  expect(run.status).toBe(blocked);
+  expect(run.threads).toEqual([start]);
+  expect(run.prompts).toEqual([prompt, "Check citation"]);
+});

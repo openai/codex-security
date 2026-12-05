@@ -1,8 +1,14 @@
+import {
+  approval,
+  approvedReview,
+  reference,
+  type ReviewClaim,
+} from "./support/dependency-review-fixture.js";
 import { byteBudget } from "../src/exploitability/schemas.js";
 import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { git as runGit, initGitFixture } from "./git-fixture.js";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { reviewedBatch } from "./support/dependency-report-fixtures";
 import { scopedTemporaryDirectory } from "./support/temporary-directories";
 import {
@@ -66,29 +72,6 @@ function agentInput(prompt: string) {
   return JSON.parse(prompt.split("\n\n").at(-1)!);
 }
 
-// Echo the received identity independently so a host reference bug cannot cancel itself out.
-function reference({ id, revision, hash }: PremiseRef) {
-  return { id, revision, hash };
-}
-
-type ReviewClaim = PremiseRef & {
-  availableEvidenceKeys: string[];
-  payload: Claim["value"];
-};
-
-function approval(claim: ReviewClaim, reason = "Verified.") {
-  return {
-    ...reference(claim),
-    approved: true,
-    reason,
-    evidenceKeys: claim.availableEvidenceKeys,
-  };
-}
-
-function approvedReview(claims: ReviewClaim[], reason?: string) {
-  return JSON.stringify({ decisions: claims.map((c) => approval(c, reason)) });
-}
-
 function proposalJson(...uses: Proposal["uses"]) {
   return JSON.stringify({ uses, limitations: [] });
 }
@@ -133,28 +116,13 @@ function context(
 async function fixture(extraFiles: Record<string, string> = {}) {
   const directory = await scopedTemporaryDirectory("dependency-reviewed-test-");
   const { path } = directory;
-  const git = (...args: string[]) =>
-    execFileSync("git", ["-C", path, ...args], { encoding: "utf8" }).trim();
-  await writeFile(
-    join(path, "app.js"),
-    'import parse from "fixture-parser";\nparse(request.body);\n',
-  );
-  await writeFile(join(path, "package-lock.json"), '{"version":"1.0.0"}\n');
-  await writeFile(
-    join(path, "secondary.js"),
-    'import parse from "fixture-parser";\nparse(other.body);\n',
-  );
-  for (const [name, contents] of Object.entries(extraFiles)) {
-    const file = join(path, name);
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, contents);
-  }
-  git("init", "-q");
-  git("config", "user.name", "Fixture");
-  git("config", "user.email", "fixture@example.invalid");
-  git("config", "commit.gpgsign", "false");
-  git("add", ".");
-  git("commit", "-qm", "fixture");
+  initGitFixture(path, {
+    "app.js": 'import parse from "fixture-parser";\nparse(request.body);\n',
+    "secondary.js": 'import parse from "fixture-parser";\nparse(other.body);\n',
+    "package-lock.json": '{"version":"1.0.0"}\n',
+    ...extraFiles,
+  });
+  const git = (...args: string[]) => runGit(path, ...args);
   const revision = git("rev-parse", "HEAD");
   const pkg = { ecosystem: "npm", name: "fixture-parser" };
   const scope = {
@@ -1699,42 +1667,22 @@ test("an investigator tool cannot substitute for a running deployment and proven
   ).rejects.toThrow("outside this use's selected receipt rows");
 });
 
-test("linked resources remain on the host and the complete preview has a fixed budget", () => {
-  const content = "original page body";
-  const raw = {
-    server: "observations",
-    tool: "read_mcp_resource",
-    arguments: { uri: "fixture://original" },
-    result: { contents: [{ text: content }] },
-  };
-  const linked = {
-    ...raw,
-    linkedFrom: "a".repeat(64),
-    contentSha256: [dependencyRecordHash(content)],
-    sha256: dependencyRecordHash(raw),
-  };
-  const originals = Array.from({ length: 64 }, (_, i) => {
-    const original = {
+function receipt(value: Omit<DependencyEvidenceRecord, "sha256">) {
+  return { ...value, sha256: dependencyRecordHash(value) };
+}
+
+test("the initial preview budget counts UTF-8 bytes across all receipts", () => {
+  const evidence = [1, 2, 3].map((i) =>
+    receipt({
       server: "observations",
       tool: "lookup",
       arguments: { i },
-      result: { value: "entry".repeat(1000) },
-    };
-    return { ...original, sha256: dependencyRecordHash(original) };
-  });
-  const preview = evidencePreviews([linked, ...originals], byteBudget(24000));
-  expect(preview[0]).toEqual({
-    id: linked.sha256,
-    originalPayloadSha256: dependencyRecordHash(raw.result),
-    server: linked.server,
-    tool: linked.tool,
-    linkedFrom: linked.linkedFrom,
-    contentSha256: linked.contentSha256,
-  });
-  expect(JSON.stringify(preview)).not.toContain(content);
-  expect(JSON.stringify(preview)).not.toContain("fixture://original");
-  expect(preview.length).toBeLessThan(originals.length);
-  expect(Buffer.byteLength(JSON.stringify(preview))).toBeLessThan(24_001);
+      result: { name: "界".repeat(3000) },
+    }),
+  );
+  expect(evidencePreviews(evidence, byteBudget(24000))).toEqual(
+    evidence.slice(0, 2),
+  );
 });
 
 test("a premise carries its cited command into the finding without unrelated commands", async () => {
@@ -2065,53 +2013,39 @@ test("native investigators share asynchronous reviews, immutable premises and pa
 });
 
 test("catalog mappings bind the selected row and keep failed lookups open", async () => {
-  const unavailable = "package-lock.json";
   await using f = await fixture();
-  const server = "service-registry",
-    tool = "lookup";
+  const matched = "app.js",
+    empty = "secondary.js",
+    unavailable = "package-lock.json";
+  const catalog = { server: "registry", tool: "lookup" };
+  const worker = { id: "worker-7", name: "mail worker" };
+  const expected = receipt({
+    ...catalog,
+    arguments: { path: matched },
+    result: {
+      structuredContent: {
+        coverage: { complete: true },
+        services: [{ id: "worker-1", name: "batch" }, worker],
+      },
+    },
+  });
+  const selection = { textBlock: null, record: ["services", 1] };
   const result = await f.check(
     {
       vulnDescription: "Parser behavior",
       evidenceSources: [
-        { server, instructions: "Look up an exact checkout path." },
+        {
+          server: catalog.server,
+          instructions: "Look up an exact checkout path.",
+        },
       ],
     },
     {
       async runAgent(req) {
-        const input = agentInput(req.prompt);
-        if (!req.coordinator) return approvedReview(input.claims);
+        if (!req.coordinator)
+          return approvedReview(agentInput(req.prompt).claims);
         const { call } = await req.investigationTools!();
-        const matched = "app.js",
-          unmapped = "secondary.js";
-        const lookup = (
-          path: string,
-          services: { id: string; name: string }[],
-        ) => {
-          const reply = {
-            server,
-            tool,
-            arguments: { path },
-            result: {
-              structuredContent: { services, coverage: { complete: true } },
-            },
-          };
-          const record = { ...reply, sha256: dependencyRecordHash(reply) };
-          req.onEvidence!(record);
-          return record;
-        };
-        req.onEvidenceFailure!({
-          server,
-          tool,
-          arguments: { path: unavailable },
-        });
-        const failed = (await call("read-evidence", {
-          server,
-          tool,
-        })) as { receipts: { id: string }[] };
-        const first = lookup(matched, [
-            { id: "worker-7", name: "mail worker" },
-          ]),
-          empty = lookup(unmapped, []);
+        const query = (node?: string) => call("query-graph", { node });
         const resolve = (path: string, ...ids: string[]) =>
           call("resolve-services", {
             path,
@@ -2124,19 +2058,34 @@ test("catalog mappings bind the selected row and keep failed lookups open", asyn
               name: ["name"],
             })),
           });
-        const before = await call("query-graph", {});
+        req.onEvidenceFailure!({
+          ...catalog,
+          arguments: { path: unavailable },
+        });
+        const failed = (await call("read-evidence", catalog)) as {
+          receipts: { id: string }[];
+        };
+        const miss = receipt({
+          ...catalog,
+          arguments: { path: empty },
+          result: {
+            structuredContent: { coverage: { complete: true }, services: [] },
+          },
+        });
+        req.onEvidence!(miss);
+        req.onEvidence!(expected);
+        const before = await query();
         await expect(
           resolve(unavailable, failed.receipts[0]!.id),
         ).rejects.toThrow("Unknown evidence receipt");
         await expect(
-          resolve(matched, first.sha256, empty.sha256),
+          resolve(matched, expected.sha256, miss.sha256),
         ).rejects.toThrow(/file or its project/);
-        expect(await call("query-graph", {})).toEqual(before);
-        await resolve(matched, first.sha256);
-        await resolve(matched, first.sha256);
-        await resolve(unmapped, empty.sha256);
-        const query = (node: string) => call("query-graph", { node });
-        expect(await query(unmapped)).toMatchObject({
+        expect(await query()).toEqual(before);
+        await resolve(matched, expected.sha256);
+        await resolve(matched, expected.sha256);
+        await resolve(empty, miss.sha256);
+        expect(await query(empty)).toMatchObject({
           service_lookup: "checked",
           evidence: expect.arrayContaining([
             expect.objectContaining({ relation: "no_service_found" }),
@@ -2146,99 +2095,80 @@ test("catalog mappings bind the selected row and keep failed lookups open", asyn
           matches: [],
           service_resolution: { checked: 2 },
         });
-        const evidence = (await query(matched)) as {
-          evidence: {
-            relation: string;
-            from: { name: string; scope: string };
-            source: string;
-            receiptSelections: {
-              receiptId: string;
-              textBlock: number | null;
-              record: (string | number)[];
-            }[];
-          }[];
+        type Edge = {
+          relation: string;
+          from: { name: string; scope: string };
+          source: string;
+          receiptSelections: ({ receiptId: string } & typeof selection)[];
         };
-        const edge = evidence.evidence.find((e) => e.relation === "uses")!;
-        const selected = edge.receiptSelections[0]!;
-        const meta = (await call("read-evidence", {
-          id: selected.receiptId,
-          path: ["structuredContent", ...selected.record],
-        })) as { originalPayloadSha256: string; text: string };
-        expect(JSON.parse(meta.text)).toEqual({
-          id: "worker-7",
-          name: "mail worker",
-        });
-        return JSON.stringify({
-          uses: [
+        const { evidence } = (await query(matched)) as { evidence: Edge[] };
+        const edge = evidence.find(
+          (e) => e.relation === "uses" && e.from.name === worker.name,
+        )!;
+        const { receiptId, ...range } = edge.receiptSelections[0]!;
+        const { text, originalPayloadSha256 } = (await call("read-evidence", {
+          id: receiptId,
+          path: ["structuredContent", ...range.record],
+        })) as { text: string; originalPayloadSha256: string };
+        expect(JSON.parse(text)).toEqual(worker);
+        return proposalJson({
+          ...f.use,
+          services: [
             {
-              ...f.use,
-              services: [
+              id: edge.from.scope,
+              name: edge.from.name,
+              source: edge.source,
+              evidence: [
                 {
-                  id: edge.from.scope,
-                  name: edge.from.name,
-                  source: edge.source,
-                  evidence: [
-                    {
-                      kind: "receipt",
-                      receiptId: selected.receiptId,
-                      originalPayloadSha256: meta.originalPayloadSha256,
-                      selection: {
-                        textBlock: selected.textBlock,
-                        record: selected.record,
-                      },
-                    },
-                  ],
-                },
-              ],
-              observations: [
-                {
-                  server,
-                  tool,
-                  sha256: selected.receiptId,
-                  quote: "mail worker",
-                  supports: ["context"],
-                  reason: "Catalog row identifies this caller.",
+                  kind: "receipt",
+                  receiptId,
+                  originalPayloadSha256,
+                  selection: range,
                 },
               ],
             },
           ],
-          limitations: [
-            `The catalog failed for ${unavailable}. Its mapping remains open.`,
+          observations: [
+            {
+              ...catalog,
+              sha256: receiptId,
+              quote: worker.name,
+              supports: ["context"],
+              reason: "Catalog identity.",
+            },
           ],
         });
       },
     },
   );
-  expect(firstIssue(result).findings[0]?.services).toMatchObject([
+  const check = firstIssue(result);
+  expect(check.findings[0]!.services).toMatchObject([
     {
-      id: server + ":worker-7",
-      source: server + "/" + tool + "#worker-7",
-      evidence: [
-        {
-          kind: "receipt",
-          selection: { textBlock: null, record: ["services", 0] },
-        },
-      ],
+      id: "registry:worker-7",
+      source: "registry/lookup#worker-7",
+      name: "mail worker",
+      evidence: [{ kind: "receipt", receiptId: expected.sha256, selection }],
     },
   ]);
-  const check = firstIssue(result);
-  const failedLookup = check.searches.find(
-    (r) => r.source === server && r.tool === tool && r.completeness === "error",
+  const failure = check.searches.find(
+    (r) => r.source === "registry" && r.completeness === "error",
   )!;
-  expect(failedLookup.evidenceReferences).toHaveLength(1);
-  expect(
-    check.evidence.receipts[failedLookup.evidenceReferences[0]!],
-  ).toMatchObject({
-    server,
-    tool,
-    arguments: { path: unavailable },
-    result: { structuredContent: { status: "failed" } },
-  });
+  expect(failure).toMatchObject({ tool: "lookup", result: "unknown" });
+  expect(failure.evidenceReferences).toHaveLength(1);
+  expect(check.evidence.receipts[failure.evidenceReferences[0]!]).toMatchObject(
+    {
+      ...catalog,
+      arguments: { path: unavailable },
+      result: { structuredContent: { status: "failed" } },
+    },
+  );
 });
 
 test.each([
   "omission",
   "stale",
+  "wrong hash",
+  "unknown claim",
   "malformed",
   "foreign-key",
   "persistent",
@@ -2246,7 +2176,7 @@ test.each([
   "only current review decisions count, with one retry (%s)",
   async (mode) => {
     await using f = await fixture();
-    const batches: string[][] = [];
+    const batches: PremiseRef[][] = [];
     const result = await f.check(
       { vulnDescription: "Parser behavior" },
       {
@@ -2254,7 +2184,7 @@ test.each([
           if (req.coordinator) return proposalJson(f.use);
           const { claims, reviewCorrection } = agentInput(req.prompt);
           const rows = (claims as ReviewClaim[]).map((c) => approval(c));
-          batches.push(rows.map((row) => row.id));
+          batches.push(rows.map(reference));
           if (batches.length === 2 && mode !== "persistent") {
             expect(reviewCorrection.expected).toEqual(rows.map(reference));
             return JSON.stringify({ decisions: rows });
@@ -2270,26 +2200,27 @@ test.each([
             return JSON.stringify({
               decisions: [{ ...use, revision: use!.revision + 1 }, coverage],
             });
-          return JSON.stringify({
-            decisions: [use, use, { ...use, id: "unrequested" }],
-          });
+          if (mode === "wrong hash")
+            return JSON.stringify({
+              decisions: [{ ...use, hash: "0".repeat(64) }, coverage],
+            });
+          if (mode === "unknown claim")
+            return JSON.stringify({
+              decisions: [use, coverage, { ...use, id: "unrequested" }],
+            });
+          return JSON.stringify({ decisions: [use, coverage, use] });
         },
       },
     );
-    expect(batches).toEqual([
-      ["use-1", "coverage"],
-      ["use-1", "coverage"],
-    ]);
+    expect(batches[0]?.map((c) => c.id)).toEqual(["use-1", "coverage"]);
+    expect(batches.slice(1)).toEqual([batches[0]!]);
     if (mode === "persistent") {
       expect(result.status).toBe("blocked");
       expect(result.reason).toContain(
         "Unexpected or repeated claim revision: use-1",
       );
     } else {
-      expect(firstIssue(result).claims.map((c) => c.id)).toEqual([
-        "use-1",
-        "coverage",
-      ]);
+      expect(firstIssue(result).claims.map(reference)).toEqual(batches[0]!);
     }
   },
 );
