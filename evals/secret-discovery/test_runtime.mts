@@ -6,11 +6,11 @@ import childProcess, { spawn } from "node:child_process";
 import {
   access,
   chmod,
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
-  realpath,
   rename,
   rm,
   stat,
@@ -23,135 +23,93 @@ import { delimiter, dirname, join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { Codex } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import {
-  codexSettings,
-  preflightEval,
-  prepareEval,
-  runPreparedEval,
-} from "./harness.mts";
+import { codexSettings, preflightEval } from "./harness.mts";
 import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   withEvalState,
 } from "./runtime.mts";
 
 const unixOnly = { skip: process.platform === "win32", timeout: 15000 };
-const sdkUrl = new URL(
-  "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js",
-  import.meta.url,
-).href;
 const tomlUrl = new URL(
   "../../sdk/typescript/node_modules/smol-toml/dist/index.js",
   import.meta.url,
 ).href;
-const harnessUrl = new URL("./harness.mts", import.meta.url).href;
-const runtimeUrl = new URL("./runtime.mts", import.meta.url).href;
-
-type RpcCall = { method: string; params: Record<string, unknown> };
-async function readCalls(directory: string): Promise<RpcCall[]> {
-  return (await readFile(join(directory, "rpc.jsonl"), "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-}
-
 const createHome = (root = tmpdir()) => mkdtemp(join(root, "eval-home-test-"));
 
-test("saved login refresh survives cleanup without importing config or changing permissions", async (t) => {
-  const ambient = await mkdtemp(join(tmpdir(), "eval-login-test-"));
-  t.after(() => rm(ambient, { recursive: true, force: true }));
+async function temp(t: TestContext) {
+  const dir = await temporaryDirectory("eval-test-", true);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("a temporary home shares login refreshes and keeps ambient configuration private", async (t) => {
+  const ambient = await temp(t);
   const auth = join(ambient, "auth.json");
-  await writeFile(auth, '{"tokens":{"refresh_token":"synthetic-original"}}');
+  await writeFile(auth, "original");
   if (process.platform !== "win32") await chmod(auth, 0o640);
-  const originalMode = (await stat(auth)).mode;
-  await writeFile(
-    join(ambient, "config.toml"),
-    '[mcp_servers.unrelated]\ncommand="unused"\n',
-  );
-  let home: string | undefined;
-  await withEvalState(createHome, ambient, async (state) => {
-    home = state.home;
-    assert.equal(dirname(home), await realpath(ambient));
+  const { mode } = await stat(auth);
+  await writeFile(join(ambient, "config.toml"), "private");
+  await withEvalState(createHome, ambient, async ({ home }) => {
+    assert.equal(dirname(home), ambient);
     assert.deepEqual(await readdir(home), ["auth.json"]);
-    assert.equal(
-      (await stat(join(home, "auth.json"))).ino,
-      (await stat(auth)).ino,
-    );
-    assert.equal((await stat(auth)).mode, originalMode);
-    const env = { OPENAI_API_KEY: "synthetic-env-key" };
-    assert.equal(codexSettings(home, "/tmp/bin/codex", env).apiKey, undefined);
-    const explicit = codexSettings(home, "/tmp/bin/codex", {
-      ...env,
-      CODEX_API_KEY: "synthetic-explicit-key",
-    });
-    assert.equal(explicit.env.CODEX_API_KEY, "synthetic-explicit-key");
-    // The pinned native file store truncates and writes the existing auth file.
-    await writeFile(
-      join(home, "auth.json"),
-      '{"tokens":{"refresh_token":"synthetic-refreshed"}}',
-    );
+    assert.equal((await stat(join(home, "auth.json"))).mode, mode);
+    await writeFile(join(home, "auth.json"), "refresh");
+    assert.equal(await readFile(auth, "utf8"), "refresh");
   });
-  assert.equal(
-    (await readJson(auth)).tokens.refresh_token,
-    "synthetic-refreshed",
-  );
-  assert.equal((await stat(auth)).mode, originalMode);
-  await assert.rejects(access(home!), { code: "ENOENT" });
-  assert.equal(
-    await readFile(join(ambient, "config.toml"), "utf8"),
-    '[mcp_servers.unrelated]\ncommand="unused"\n',
-  );
+  assert.deepEqual((await readdir(ambient)).sort(), [
+    "auth.json",
+    "config.toml",
+  ]);
+  assert.equal((await stat(auth)).mode, mode);
+  assert.equal(await readFile(auth, "utf8"), "refresh");
+  assert.equal(await readFile(join(ambient, "config.toml"), "utf8"), "private");
 });
 
 test("missing file login creates an empty temporary home", async (t) => {
-  const ambient = await mkdtemp(join(tmpdir(), "eval-login-test-"));
-  t.after(() => rm(ambient, { recursive: true, force: true }));
+  const ambient = await temp(t);
   await withEvalState(createHome, ambient, async ({ home }) => {
     assert.deepEqual(await readdir(home), []);
   });
 });
 
 test(
-  "symlink-backed login creates its private home beside the canonical file",
+  "a symlinked login keeps the temporary home on the canonical file's filesystem",
   unixOnly,
   async (t) => {
-    const directory = await mkdtemp(join(tmpdir(), "eval-login-test-"));
-    t.after(() => rm(directory, { recursive: true, force: true }));
-    const ambient = join(directory, "ambient");
-    const store = join(directory, "store");
-    await mkdir(ambient);
-    await mkdir(store);
-    const auth = join(store, "saved.json");
-    await writeFile(auth, '{"OPENAI_API_KEY":"synthetic-file-key"}');
+    const ambient = await temp(t);
+    const store = await temp(t);
+    const auth = join(store, "saved");
+    await writeFile(auth, "saved");
     await symlink(auth, join(ambient, "auth.json"));
     await withEvalState(createHome, ambient, async ({ home }) => {
-      assert.equal(dirname(home), await realpath(store));
-      assert.equal(
-        (await stat(join(home, "auth.json"))).ino,
-        (await stat(auth)).ino,
-      );
+      assert.equal(dirname(home), store);
+      await writeFile(join(home, "auth.json"), "refresh");
     });
-    await access(auth);
+    assert.equal(await readFile(auth, "utf8"), "refresh");
   },
 );
 
-test("an eval does not overwrite a later replacement login", async (t) => {
-  const ambient = await mkdtemp(join(tmpdir(), "eval-login-test-"));
-  t.after(() => rm(ambient, { recursive: true, force: true }));
+test("a concurrent replacement login survives a refresh of the old file", async (t) => {
+  const ambient = await temp(t);
   const auth = join(ambient, "auth.json");
-  await writeFile(auth, '{"OPENAI_API_KEY":"synthetic-original-key"}');
+  await writeFile(auth, "original");
   await withEvalState(createHome, ambient, async ({ home }) => {
     await rename(auth, join(ambient, "old-auth.json"));
-    await writeFile(auth, '{"OPENAI_API_KEY":"synthetic-replacement-key"}');
-    await writeFile(
-      join(home, "auth.json"),
-      '{"OPENAI_API_KEY":"synthetic-refreshed-key"}',
-    );
+    await writeFile(auth, "replacement");
+    await writeFile(join(home, "auth.json"), "refresh");
   });
-  assert.equal(
-    (await readJson(auth)).OPENAI_API_KEY,
-    "synthetic-replacement-key",
-  );
+  assert.equal(await readFile(auth, "utf8"), "replacement");
 });
+
+async function asWindows<T>(action: () => T) {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    return await action();
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+}
 
 async function captureSdkLaunch(
   t: TestContext,
@@ -188,58 +146,30 @@ test("the SDK launches long Windows paths with the native namespace prefix", asy
     "codex.exe",
   );
   assert.ok(executable.length > 260);
-  const platform = Object.getOwnPropertyDescriptor(process, "platform");
-  let settings;
-  try {
-    Object.defineProperty(process, "platform", { value: "win32" });
-    settings = codexSettings("C:\\synthetic-home", executable, {});
-  } finally {
-    Object.defineProperty(process, "platform", platform!);
-  }
-  assert.equal(settings.env.CODEX_CLI_PATH, executable);
-
+  const settings = await asWindows(() =>
+    codexSettings("C:\\synthetic-home", executable, {}),
+  );
   const [launched] = await captureSdkLaunch(t, settings);
-  assert.equal(launched, win32.toNamespacedPath(executable));
+  assert.equal(settings.env.CODEX_CLI_PATH, executable);
+  assert.equal(launched, "\\\\?\\" + executable);
 });
 
-test("the SDK executable override preserves bundled tools at the child boundary", async (t) => {
-  const directory = await temporaryDirectory("eval-tools-test-", true);
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const executable = join(directory, "bin", "codex");
+test("Windows tool lookup preserves the preferred Path alias at launch", async (t) => {
+  const directory = await temp(t);
+  const executable = join(directory, "bin", "codex.exe");
   const tools = join(directory, "codex-path");
   await mkdir(dirname(executable));
-  await writeFile(executable, "synthetic executable; never launched\n");
+  await writeFile(executable, "");
   await mkdir(tools);
-  const inherited = {
-    Path: [tools, join(directory, "other tools"), tools].join(delimiter),
-    PATH: [tools, join(directory, "unix tools"), tools].join(delimiter),
-  };
-  const original = { ...inherited };
-  const environments = [];
-  for (const environment of [{}, inherited]) {
-    const settings = codexSettings(directory, executable, environment);
-    const [, , options] = await captureSdkLaunch(t, settings);
-    environments.push(options!.env!);
-  }
-  assert.deepEqual(
-    environments.map((environment) =>
-      Object.fromEntries(
-        Object.entries(environment).filter(
-          ([key]) => key.toLowerCase() === "path",
-        ),
-      ),
-    ),
-    [
-      { PATH: tools },
-      process.platform === "win32"
-        ? { Path: [tools, join(directory, "other tools")].join(delimiter) }
-        : {
-            ...inherited,
-            PATH: [tools, join(directory, "unix tools")].join(delimiter),
-          },
-    ],
+  const settings = await asWindows(() =>
+    codexSettings(directory, executable, {
+      Path: ["preferred", tools].join(delimiter),
+      PATH: "other",
+    }),
   );
-  assert.deepEqual(inherited, original);
+  const [, , options] = await captureSdkLaunch(t, settings);
+  assert.equal(options!.env!.PATH, undefined);
+  assert.equal(options!.env!.Path, [tools, "preferred"].join(delimiter));
 });
 
 async function waitForFile(path: string) {
@@ -255,14 +185,8 @@ async function waitForFile(path: string) {
   throw new Error(`Timed out waiting for ${path}`);
 }
 
-async function nativeFixture(
-  t: TestContext,
-  mode = "complete",
-  account: { type: string } | null = null,
-) {
-  const directory = await temporaryDirectory("eval-runtime-test-", true);
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const prepared = await prepareEval(join(directory, "eval"));
+async function nativeFixture(t: TestContext, mode = "complete") {
+  const directory = await temp(t);
   const home = join(directory, "home[private]");
   await mkdir(home);
   const executable = join(directory, "native[local]", "bin", "codex.mjs");
@@ -272,42 +196,16 @@ async function nativeFixture(
   await writeFile(join(tools, "rg"), "#!/bin/sh\necho synthetic rg\n", {
     mode: 0o755,
   });
-  const result = {
-    findings: prepared.fixture.positives.map((expected) => ({
-      taxonomy: { category: "hardcoded-credentials", cwe: [expected.cwes[0]] },
-      locations: [
-        { path: expected.path, startLine: expected.line, role: "root_control" },
-      ],
-      codeEvidence: [
-        {
-          id: expected.id,
-          label: "Credential declaration",
-          path: expected.path,
-          startLine: expected.line,
-          code: prepared.fixture.files[expected.path]
-            .split("\n")
-            .slice(expected.line - 1, expected.endLine)
-            .join("\n"),
-          explanation: "Source-backed credential declaration.",
-        },
-      ],
-    })),
-    coverage: {
-      surfaces: [],
-      explicitExclusions: [],
-      deferred: [],
-    },
-  };
   // Fixed, offline app-server and exec protocol; only generated source and auth exist here.
   await writeFile(
     executable,
     `#!${process.execPath}
-import { existsSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parse } from ${JSON.stringify(tomlUrl)};
-const scenario = ${JSON.stringify({ directory, mode, result, account })};
+const scenario = ${JSON.stringify({ directory, mode })};
 const args = process.argv.slice(2);
 const kind = args.includes("app-server") ? "preflight" : "exec";
 const cwd = args.includes("--cd") ? args[args.indexOf("--cd") + 1] : process.cwd();
@@ -320,7 +218,7 @@ const overrides = new Map(args.flatMap((arg, index) => {
 const config = parse([...overrides.values()].join("\\n"));
 const record = (name, value) => writeFileSync(join(scenario.directory, name + ".json"), JSON.stringify(value));
 const bundledTool = execFileSync("rg", ["--version"], { encoding: "utf8" }).trim();
-record(kind, { args, cwd: process.cwd(), effectiveCwd: cwd, config, env: process.env, pid: process.pid, bundledTool });
+record(kind, { args, cwd, config, env: process.env, bundledTool });
 process.on("SIGTERM", () => {
   setTimeout(() => {
     record(kind + "-stopped", { sourceExists: existsSync(cwd), homeExists: existsSync(process.env.CODEX_HOME) });
@@ -333,7 +231,9 @@ if (kind === "preflight") {
   const lines = createInterface({ input: process.stdin });
   lines.on("line", (line) => {
     const request = JSON.parse(line);
-    appendFileSync(join(scenario.directory, "rpc.jsonl"), JSON.stringify(request) + "\\n");
+    if (request.method === "account/read") record("account", request.params);
+    if (request.method === "config/read") record("config", request.params);
+    if (request.method === "permissionProfile/list") record("profile", request.params);
     if (request.method === "initialized") return;
     if (request.method === "account/read" && scenario.mode === "account-error") {
       send({ jsonrpc: "2.0", id: request.id, error: { code: -32603, message: "Synthetic account lookup failure" } });
@@ -345,414 +245,357 @@ if (kind === "preflight") {
       data: [{ id: config.default_permissions, allowed: scenario.mode !== "managed-rejection" }], nextCursor: null,
     };
     if (request.method === "configRequirements/read") result = { requirements: null };
-    if (request.method === "account/read") result = { account: scenario.account, requiresOpenaiAuth: true };
+    if (request.method === "account/read") result = { account: scenario.mode === "saved" ? { type:"chatgpt" } : null, requiresOpenaiAuth: true };
     send({ jsonrpc: "2.0", id: request.id, result });
   });
 } else {
-  process.stdin.resume();
-  process.stdin.on("end", () => {
+  const prompt = (await process.stdin.toArray()).join("");
+  const schema = JSON.parse(readFileSync(args[args.indexOf("--output-schema")+1], "utf8"));
+  record("input", {prompt, schema});
+  if (scenario.mode === "block") {
+    writeFileSync(join(process.env.CODEX_HOME, "auth.json"), '{"tokens":{"refresh_token":"synthetic-refreshed"}}');
     record("ready", {});
-    if (scenario.mode === "block") {
-      writeFileSync(join(process.env.CODEX_HOME, "auth.json"), '{"tokens":{"refresh_token":"synthetic-refreshed"}}');
-      setInterval(() => {}, 1000); return;
-    }
-    send({ type: "item.completed", item: { id: "final", type: "agent_message", text: JSON.stringify(scenario.result) } });
-    if (scenario.mode.startsWith("fallback-")) {
-      const message = "Configured value for \x60permission_profile\x60 is disallowed by requirements; falling back from \x60" + config.default_permissions + "\x60 to required value \x60:read-only\x60.";
-      send(scenario.mode === "fallback-item"
-        ? { type: "item.completed", item: { id: "warning", type: "error", message } }
-        : { type: "error", message });
-      setInterval(() => {}, 1000);
-    } else {
-      send({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } });
-    }
-  });
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
+  function report(id, path, startLine) {
+    const code = readFileSync(join(cwd, path), "utf8").split("\\n")[startLine - 1];
+    const finding = {
+      taxonomy: { category:"credential", cwe:["CWE-798"] },
+      locations: [{path, startLine}], codeEvidence: [{path, startLine, code}],
+    };
+    send({ type:"item.completed", item: {id, type:"agent_message", text: JSON.stringify({ findings: [finding] }) } });
+  }
+  report("intermediate", "src/client.py", 3);
+  report("final", "src/retired.py", 2);
+  if (scenario.mode.startsWith("fallback-")) {
+    const message = "Configured value for \x60permission_profile\x60 is disallowed by requirements; falling back from \x60" + config.default_permissions + "\x60 to required value \x60:read-only\x60.";
+    send(scenario.mode === "fallback-item"
+      ? { type: "item.completed", item: { id: "warning", type: "error", message } }
+      : { type: "error", message });
+    setInterval(() => {}, 1000);
+  } else {
+    send({ type: "turn.completed", usage: { input_tokens: 12, cached_input_tokens: 5, output_tokens: 7 } });
+  }
 }
 `,
     { mode: 0o755 },
   );
-  const settings = codexSettings(home, executable, {
-    PATH: dirname(process.execPath),
-    Path: join(directory, "unrelated alias"),
-    HOME: home,
-    OPENAI_API_KEY: "synthetic-env-key",
-    DATABASE_URL: "synthetic-unrelated-secret",
+  return { directory, home, executable };
+}
+
+// The entry point always resolves its bundled CLI. Substitute the offline executable
+// at that boundary and keep the reports in the private fixture.
+async function launch(t: TestContext, mode = "complete") {
+  const { directory, home, executable } = await nativeFixture(t, mode);
+  const base = join(directory, "evals", "secret-discovery");
+  const entry = join(base, "run.mts");
+  await mkdir(base, { recursive: true });
+  await copyFile(join(import.meta.dirname, "run.mts"), entry);
+  const sdk = join(directory, "sdk/typescript");
+  const source = new URL("../../sdk/typescript/", import.meta.url);
+  await mkdir(join(sdk, "dist"), { recursive: true });
+  for (const name of ["node_modules", "dist/auth.js"]) {
+    await symlink(new URL(name, source), join(sdk, name));
+  }
+  await writeFile(
+    join(sdk, "dist/runtime.js"),
+    `
+export { createIsolatedHome } from ${JSON.stringify(new URL("dist/runtime.js", source).href)};
+export const resolveCodexCommand = () => ({ command: ${JSON.stringify(executable)} });
+`,
+  );
+  for (const name of ["runtime.mts", "harness.mts"]) {
+    await symlink(join(import.meta.dirname, name), join(base, name));
+  }
+  // A malformed file is still present when the native account resolver returns null.
+  await writeFile(join(home, "auth.json"), "{");
+  await symlink(directory, join(directory, "alias"));
+  const child = spawn(
+    process.execPath,
+    ["--experimental-strip-types", entry, "fixture-model"],
+    {
+      env: {
+        PATH: dirname(process.execPath),
+        HOME: home,
+        TMPDIR: join(directory, "alias"),
+        CODEX_HOME: home,
+        CODEX_SQLITE_HOME: "/ambient",
+        CODEX_CLI_PATH: "/ambient",
+        CODEX_API_KEY: "  ",
+        OPENAI_API_KEY: " synthetic-env-key ",
+        DATABASE_URL: "private",
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    },
+  );
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
   });
-  const preflight = (initial = settings) =>
-    preflightEval(prepared, initial, new AbortController().signal);
-  return { directory, prepared, settings, executable, result, preflight };
+  const exited = once(child, "close");
+  t.after(() => {
+    if (child.exitCode === null) child.kill("SIGKILL");
+  });
+  async function finish(code: number) {
+    assert.deepEqual(await exited, [code, null], stderr);
+    const reports = join(base, "reports");
+    const [run] = await readdir(reports);
+    return { stderr, output: join(reports, run) };
+  }
+  return { directory, home, executable, child, exited, finish };
 }
 
 test(
-  "native preflight and SDK exec share effective settings and fallback auth",
+  "the eval CLI saves and grades the last SDK answer with the preflighted read-only profile",
   unixOnly,
   async (t) => {
-    const native = await nativeFixture(t);
-    const { directory, prepared, settings: original, result } = native;
-    const settings = await native.preflight();
-    const { report, semanticResult } = await runPreparedEval(
-      prepared,
-      new Codex(settings),
+    const { directory, home, executable, finish } = await launch(t);
+    const { output, stderr } = await finish(1); // one of six declarations found
+    assert.deepEqual(
+      (await readdir(output)).sort(),
+      ["report.json", "result.json"],
+      stderr,
     );
-    assert.equal(report.passed, true);
-    assert.deepEqual(semanticResult, result);
+    const report = await readJson(join(output, "report.json"));
+    assert.deepEqual(
+      report.cases.filter((c: { found: boolean }) => c.found),
+      [{ id: "unused-source", found: true }],
+    );
+    assert.equal(report.recall, 1 / 6);
+    assert.deepEqual(report.errors, ["missing retained secret findings"]);
+    assert.partialDeepStrictEqual(report.usage, {
+      input_tokens: 12,
+      cached_input_tokens: 5,
+      output_tokens: 7,
+    });
+    assert.equal(report.requestedModel, "fixture-model");
+    const result = await readJson(join(output, "result.json"));
+    assert.deepEqual(result.findings[0].locations, [
+      { path: "src/retired.py", startLine: 2 },
+    ]);
+
     const preflight = await readJson(join(directory, "preflight.json"));
     const exec = await readJson(join(directory, "exec.json"));
-    assert.equal(preflight.cwd, prepared.repo);
-    assert.equal(exec.effectiveCwd, prepared.repo);
-    assert.equal(exec.config.model_provider, undefined);
-    assert.deepEqual(preflight.config, exec.config);
-    assert.deepEqual(exec.config.features, {
-      memories: false,
-      apps: false,
-      plugins: false,
-      multi_agent: false,
-      shell_snapshot: false,
-    });
-    assert.deepEqual(exec.config.shell_environment_policy, {
-      inherit: "core",
-      ignore_default_excludes: false,
-    });
-    assert.equal(exec.config.allow_login_shell, false);
-    assert.equal(exec.config.windows.sandbox, "elevated");
-    assert.equal(exec.config.approval_policy, "never");
-    assert.equal(exec.config.model_reasoning_effort, "xhigh");
-    assert.equal(exec.config.web_search, "disabled");
-    assert.equal(
-      exec.config.default_permissions,
-      DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
-    );
-    assert.equal(
-      exec.config.permissions[DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID].network
-        .enabled,
-      false,
-    );
-    assert.deepEqual(
-      exec.config.permissions[DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID]
-        .filesystem[settings.env.CODEX_HOME],
-      { ".": "deny" },
-    );
-    assert.deepEqual(
-      exec.config.permissions[DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID]
-        .filesystem[dirname(dirname(settings.env.CODEX_CLI_PATH))],
-      { ".": "read" },
-    );
+    const input = await readJson(join(directory, "input.json"));
+    const root = dirname(exec.cwd);
+    assert.equal(dirname(root), directory); // canonicalized TMPDIR symlink
+    assert.equal(exec.cwd, join(root, "repository"));
+    assert.equal(preflight.cwd, exec.cwd);
+    for (const request of ["config", "profile"]) {
+      assert.equal(
+        (await readJson(join(directory, request + ".json"))).cwd,
+        exec.cwd,
+      );
+    }
     assert.equal(exec.args.includes("--sandbox"), false);
     assert.equal(
       exec.args[exec.args.indexOf("--add-dir") + 1],
-      prepared.runtime,
+      join(root, "runtime"),
     );
-    for (const entry of [preflight, exec])
-      assert.equal(entry.bundledTool, "synthetic rg");
-    assert.equal(exec.env.CODEX_HOME, settings.env.CODEX_HOME);
-    assert.equal(exec.env.CODEX_SQLITE_HOME, settings.env.CODEX_HOME);
-    assert.equal(exec.env.DATABASE_URL, undefined);
+    assert.ok(input.prompt.includes(exec.cwd));
+    assert.ok(
+      input.prompt.endsWith(
+        await readFile(
+          join(
+            import.meta.dirname,
+            "../../plugins/codex-security/references/core-scan.md",
+          ),
+          "utf8",
+        ),
+      ),
+    );
+    assert.ok(input.schema.required.includes("findings"));
+
+    const privateHome = exec.env.CODEX_HOME;
+    assert.equal(dirname(privateHome), home);
+    const profile = DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID;
+    assert.deepEqual(preflight.config, exec.config);
+    assert.equal(exec.config.model_provider, undefined);
+    assert.partialDeepStrictEqual(exec.config, {
+      default_permissions: profile,
+      features: {
+        memories: false,
+        apps: false,
+        plugins: false,
+        multi_agent: false,
+        shell_snapshot: false,
+      },
+      shell_environment_policy: {
+        inherit: "core",
+        ignore_default_excludes: false,
+      },
+      allow_login_shell: false,
+      windows: { sandbox: "elevated" },
+      approval_policy: "never",
+      model_reasoning_effort: "xhigh",
+      web_search: "disabled",
+    });
+    assert.deepEqual(exec.config.permissions[profile], {
+      filesystem: {
+        ":minimal": "read",
+        ":workspace_roots": "read",
+        [dirname(dirname(executable))]: { ".": "read" },
+        [privateHome]: { ".": "deny" },
+      },
+      network: { enabled: false },
+    });
+    for (const { env, bundledTool } of [preflight, exec]) {
+      assert.equal(bundledTool, "synthetic rg");
+      assert.equal(env.CODEX_HOME, privateHome);
+      assert.equal(env.CODEX_SQLITE_HOME, privateHome);
+      assert.equal(env.CODEX_CLI_PATH, executable);
+      assert.equal(env.DATABASE_URL, undefined);
+    }
+    assert.deepEqual(await readJson(join(directory, "account.json")), {
+      refreshToken: false,
+    });
+    assert.equal(preflight.env.CODEX_API_KEY, "  ");
     assert.equal(exec.env.CODEX_API_KEY, "synthetic-env-key");
-    assert.equal(original.apiKey, undefined);
-    const {
-      CODEX_INTERNAL_ORIGINATOR_OVERRIDE,
-      CODEX_API_KEY,
-      ...execEnvironment
-    } = exec.env;
-    assert.deepEqual(execEnvironment, preflight.env);
-    const calls = await readCalls(directory);
-    assert.deepEqual(
-      calls.map((call) => call.method),
-      [
-        "initialize",
-        "initialized",
-        "config/read",
-        "permissionProfile/list",
-        "account/read",
-      ],
-    );
-    for (const call of calls.slice(2, 4))
-      assert.equal(call.params.cwd, prepared.repo);
-    assert.deepEqual(calls[4].params, { refreshToken: false });
+    assert.equal(await readFile(join(home, "auth.json"), "utf8"), "{");
+    for (const path of [privateHome, root])
+      await assert.rejects(access(path), { code: "ENOENT" });
   },
 );
 
-for (const {
-  name,
-  authFile,
-  account,
-  codexApiKey,
-  openAiApiKey = " synthetic-env-key \n ",
-  expectedKey,
-} of [
-  {
-    name: "missing file login",
-    expectedKey: "synthetic-env-key",
-  },
-  {
-    name: "empty auth file",
-    authFile: "",
-    expectedKey: "synthetic-env-key",
-  },
-  {
-    name: "malformed auth file",
-    authFile: "{",
-    expectedKey: "synthetic-env-key",
-  },
-  {
-    name: "auth file without an account",
-    authFile: "{}",
-    expectedKey: "synthetic-env-key",
-  },
-  {
-    name: "native-recognized saved API key",
-    authFile: '{"OPENAI_API_KEY":"synthetic-file-key"}',
-    account: { type: "apiKey" },
-  },
-  {
-    name: "native-recognized saved ChatGPT login",
-    authFile: '{"tokens":{"refresh_token":"synthetic-saved"}}',
-    account: { type: "chatgpt" },
-  },
-  {
-    name: "blank Codex key",
-    codexApiKey: " \t ",
-    expectedKey: "synthetic-env-key",
-  },
-  {
-    name: "explicit Codex key with a malformed auth file",
-    authFile: "{",
-    account: { type: "apiKey" },
-    codexApiKey: "synthetic-codex-key",
-    expectedKey: "synthetic-codex-key",
-  },
-  { name: "blank OpenAI key", openAiApiKey: " \t " },
-]) {
-  test(`native auth precedence with ${name}`, unixOnly, async (t) => {
-    const native = await nativeFixture(t, "complete", account);
-    const { directory, prepared, settings: original } = native;
-    const ambient = original.env.CODEX_HOME;
-    if (authFile !== undefined)
-      await writeFile(join(ambient, "auth.json"), authFile);
-    await withEvalState(createHome, ambient, async ({ home }) => {
-      const initialSettings = codexSettings(home, original.codexPathOverride, {
-        ...original.env,
-        CODEX_API_KEY: codexApiKey,
-        OPENAI_API_KEY: openAiApiKey,
-      });
-      const settings = await native.preflight(initialSettings);
-      const { report } = await runPreparedEval(prepared, new Codex(settings));
-      assert.equal(report.passed, true);
-      assert.equal(initialSettings.apiKey, undefined);
-      const preflight = await readJson(join(directory, "preflight.json"));
-      const exec = await readJson(join(directory, "exec.json"));
-      assert.equal(preflight.env.CODEX_API_KEY, codexApiKey);
-      assert.equal(exec.env.CODEX_API_KEY, expectedKey);
-      assert.equal(preflight.env.CODEX_HOME, home);
-      assert.equal(exec.env.CODEX_HOME, home);
-      const calls = await readCalls(directory);
-      const accountCalls = calls.filter(
-        (call) => call.method === "account/read",
-      );
-      assert.equal(
-        accountCalls.length,
-        openAiApiKey.trim() && !codexApiKey?.trim() ? 1 : 0,
-      );
-      if (accountCalls.length)
-        assert.deepEqual(accountCalls[0].params, { refreshToken: false });
-      if (authFile !== undefined) {
-        assert.equal(await readFile(join(home, "auth.json"), "utf8"), authFile);
-        assert.equal(
-          await readFile(join(ambient, "auth.json"), "utf8"),
-          authFile,
-        );
-      }
+test(
+  "a saved native account takes precedence over the OpenAI key",
+  unixOnly,
+  async (t) => {
+    const { directory, home, executable } = await nativeFixture(t, "saved");
+    const settings = codexSettings(home, executable, {
+      OPENAI_API_KEY: "fallback",
     });
-  });
-}
+    const resolved = await preflightEval(
+      { repo: directory },
+      settings,
+      new AbortController().signal,
+    );
+    assert.deepEqual(await readJson(join(directory, "account.json")), {
+      refreshToken: false,
+    });
+    assert.equal(resolved.apiKey, undefined);
+    assert.equal(resolved.env.CODEX_API_KEY, undefined);
+  },
+);
 
-for (const codexApiKey of [undefined, "synthetic-explicit-key"]) {
-  test(
-    `Windows mixed-case auth snapshot with ${codexApiKey ? "explicit" : "fallback"} key`,
-    unixOnly,
-    async (t) => {
-      const native = await nativeFixture(t);
-      const { directory, prepared, settings: original } = native;
-      const {
-        OPENAI_API_KEY,
-        Path: ignoredPathAlias,
-        ...environment
-      } = original.env;
-      environment.OpenAI_API_Key = " synthetic-fallback-key ";
-      if (codexApiKey) environment.CodeX_Api_Key = codexApiKey;
-      const platform = Object.getOwnPropertyDescriptor(process, "platform");
-      let settings;
-      try {
-        Object.defineProperty(process, "platform", { value: "win32" });
-        const snapshot = codexSettings(
-          original.env.CODEX_HOME,
-          original.codexPathOverride,
-          environment,
+test(
+  "blank OpenAI keys and explicit Codex keys skip native account lookup",
+  unixOnly,
+  async (t) => {
+    const { directory, home, executable } = await nativeFixture(
+      t,
+      "account-error",
+    );
+    for (const env of [
+      { OPENAI_API_KEY: "  " },
+      { CODEX_API_KEY: "explicit", OPENAI_API_KEY: "fallback" },
+    ]) {
+      const settings = codexSettings(home, executable, env);
+      const resolved = await preflightEval(
+        { repo: directory },
+        settings,
+        new AbortController().signal,
+      );
+      assert.equal(resolved.apiKey, undefined);
+      assert.equal(resolved.env.CODEX_API_KEY, env.CODEX_API_KEY);
+    }
+    await assert.rejects(access(join(directory, "account.json")), {
+      code: "ENOENT",
+    });
+  },
+);
+
+test(
+  "Windows auth precedence recognizes mixed-case keys in a plain environment snapshot",
+  unixOnly,
+  async (t) => {
+    const { directory, home, executable } = await nativeFixture(t);
+    for (const key of [undefined, "explicit"]) {
+      const resolved = await asWindows(() => {
+        const settings = codexSettings(home, executable, {
+          OpenAI_API_Key: " fallback ",
+          CodeX_Api_Key: key,
+        });
+        return preflightEval(
+          { repo: directory },
+          settings,
+          new AbortController().signal,
         );
-        assert.equal(snapshot.env.OPENAI_API_KEY, undefined);
-        assert.equal(snapshot.env.OpenAI_API_Key, environment.OpenAI_API_Key);
-        settings = await native.preflight(snapshot);
-      } finally {
-        Object.defineProperty(process, "platform", platform!);
-      }
-      await runPreparedEval(prepared, new Codex(settings));
-      const exec = await readJson(join(directory, "exec.json"));
-      assert.equal(
-        exec.env.CODEX_API_KEY,
-        codexApiKey ? undefined : "synthetic-fallback-key",
-      );
-      assert.equal(exec.env.CodeX_Api_Key, codexApiKey);
-      const calls = await readCalls(directory);
-      assert.equal(
-        calls.filter((call) => call.method === "account/read").length,
-        codexApiKey ? 0 : 1,
-      );
-    },
-  );
-}
+      });
+      assert.equal(resolved.apiKey, key ? undefined : "fallback");
+      assert.equal(resolved.env.CodeX_Api_Key, key);
+    }
+  },
+);
 
-for (const [mode, expectedError] of [
+for (const [mode, error] of [
   ["managed-rejection", /managed Codex policy rejected/],
   ["account-error", /account\/read/],
 ] as const) {
-  test(`${mode} prevents starting the SDK exec turn`, unixOnly, async (t) => {
-    const native = await nativeFixture(t, mode);
-    const { directory, prepared } = native;
-    await assert.rejects(async () => {
-      const resolved = await native.preflight();
-      await runPreparedEval(prepared, new Codex(resolved));
-    }, expectedError);
+  test(mode + " fails before the CLI launches exec", unixOnly, async (t) => {
+    const { directory, finish } = await launch(t, mode);
+    const { stderr, output } = await finish(1);
+    assert.match(stderr, error);
     await assert.rejects(access(join(directory, "exec.json")), {
       code: "ENOENT",
     });
     await access(join(directory, "preflight-stopped.json"));
+    assert.deepEqual(await readdir(output), []);
   });
 }
 
 for (const mode of ["fallback-item", "fallback-error"]) {
   test(
-    `${mode} aborts the real SDK turn and discards its response`,
+    mode + " after an answer stops the worker and discards the report",
     unixOnly,
     async (t) => {
-      const native = await nativeFixture(t, mode);
-      const { directory, prepared } = native;
-      const resolved = await native.preflight();
-      await assert.rejects(
-        runPreparedEval(prepared, new Codex(resolved)),
-        /results were discarded/,
-      );
-      await access(join(directory, "exec-stopped.json"));
+      const { directory, finish } = await launch(t, mode);
+      const { stderr, output } = await finish(1);
+      assert.match(stderr, /results were discarded/);
+      assert.deepEqual(await readJson(join(directory, "exec-stopped.json")), {
+        sourceExists: true,
+        homeExists: true,
+      });
+      assert.deepEqual(await readdir(output), []);
     },
   );
 }
 
-for (const [signal, exitCode] of [
+for (const [signal, code] of [
   ["SIGINT", 130],
   ["SIGTERM", 143],
 ] as const) {
   test(
-    `${signal} awaits the SDK child before cleanup and preserves refreshed login`,
+    signal +
+      " waits for the worker before removing private state and preserves its refresh",
     unixOnly,
     async (t) => {
-      const { directory, executable } = await nativeFixture(t, "block");
-      const ambient = join(directory, "ambient");
-      await mkdir(ambient);
-      await writeFile(
-        join(ambient, "auth.json"),
-        '{"tokens":{"refresh_token":"synthetic-original"}}',
+      const { directory, home, child, exited, finish } = await launch(
+        t,
+        "block",
       );
-      const driver = join(directory, "driver.mjs");
-      await writeFile(
-        driver,
-        `
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { Codex } from ${JSON.stringify(sdkUrl)};
-import { codexSettings, preflightEval, prepareEval, runPreparedEval } from ${JSON.stringify(harnessUrl)};
-import { withEvalState } from ${JSON.stringify(runtimeUrl)};
-await withEvalState(
-  (base) => mkdtemp(join(base, "signal-home-")),
-  ${JSON.stringify(ambient)},
-async ({ root, home, signal }) => {
-  await writeFile(join(${JSON.stringify(directory)}, "state.json"), JSON.stringify({ root, home }));
-  const prepared = await prepareEval(root);
-  const settings = await preflightEval(prepared,
-    codexSettings(home, ${JSON.stringify(executable)}, { PATH: ${JSON.stringify(dirname(process.execPath))}, HOME: home }), signal);
-  await runPreparedEval(prepared, new Codex(settings), { signal });
-});
-`,
-      );
-      const child = spawn(
-        process.execPath,
-        ["--experimental-strip-types", driver],
-        {
-          env: {
-            PATH: dirname(process.execPath),
-            HOME: directory,
-            TMPDIR: directory,
-          },
-          stdio: ["ignore", "ignore", "pipe"],
-        },
-      );
-      let stderr = "";
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk;
-      });
-      t.after(() => {
-        if (child.exitCode === null) child.kill("SIGKILL");
-      });
-      const exited: Promise<unknown> = once(child, "exit");
       await Promise.race([
         waitForFile(join(directory, "ready.json")),
         exited.then(() => {
-          throw new Error(`Driver exited before exec was ready: ${stderr}`);
+          throw new Error("Eval exited before exec was ready");
         }),
       ]);
       child.kill(signal);
-      assert.deepEqual(await exited, [exitCode, null], stderr);
-      const stopped = await readJson(join(directory, "exec-stopped.json"));
-      assert.deepEqual(stopped, { sourceExists: true, homeExists: true });
-      const state = await readJson(join(directory, "state.json"));
-      for (const path of [state.root, state.home]) {
+      const { output } = await finish(code);
+      assert.deepEqual(await readdir(output), []);
+      assert.deepEqual(await readJson(join(directory, "exec-stopped.json")), {
+        sourceExists: true,
+        homeExists: true,
+      });
+      const exec = await readJson(join(directory, "exec.json"));
+      for (const path of [dirname(exec.cwd), exec.env.CODEX_HOME]) {
         await assert.rejects(access(path), { code: "ENOENT" });
       }
       assert.equal(
-        (await readJson(join(ambient, "auth.json"))).tokens.refresh_token,
+        (await readJson(join(home, "auth.json"))).tokens.refresh_token,
         "synthetic-refreshed",
       );
     },
   );
 }
-
-test(
-  "fixture roots are canonical when the temporary directory is a symlink",
-  unixOnly,
-  async (t) => {
-    const directory = await mkdtemp(join(tmpdir(), "eval-aliased-temp-"));
-    t.after(() => rm(directory, { recursive: true, force: true }));
-    const actual = join(directory, "actual");
-    const alias = join(directory, "alias");
-    await mkdir(actual);
-    await symlink(actual, alias);
-    childProcess.execFileSync(
-      process.execPath,
-      [
-        "--experimental-strip-types",
-        "--input-type=module",
-        "--eval",
-        `
-    import assert from "node:assert/strict";
-    import { mkdtemp, realpath } from "node:fs/promises";
-    import { tmpdir } from "node:os";
-    import { join } from "node:path";
-    import { withEvalState } from ${JSON.stringify(runtimeUrl)};
-    await withEvalState(async () => await mkdtemp(join(tmpdir(), "home-")), join(tmpdir(), "missing-synthetic-home"), async ({root}) => {
-      assert.equal(root, await realpath(root));
-    });
-  `,
-      ],
-      { env: { ...process.env, TMPDIR: alias }, stdio: "pipe" },
-    );
-    assert.deepEqual(await readdir(actual), []);
-  },
-);
