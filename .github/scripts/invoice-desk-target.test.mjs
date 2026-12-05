@@ -53,15 +53,15 @@ test("approval rechecks the originally selected PR and revision", async () => {
 
 test("a PR must still be open against this repository's main branch", async () => {
   const pr = pullRequest();
+  const target = await resolveScanTarget(context, () => pr);
   for (const change of [
     { state: "closed" },
     { base: { ...pr.base, ref: "release" } },
     { base: { ...pr.base, repo: { full_name: "other/invoices" } } },
   ]) {
-    assert.equal(
-      await resolveScanTarget(context, () => ({ ...pr, ...change })),
-      null,
-    );
+    const lookup = () => ({ ...pr, ...change });
+    assert.equal(await resolveScanTarget(context, lookup), null);
+    assert.equal(await resolveScanTarget({ ...context, target }, lookup), null);
   }
 });
 

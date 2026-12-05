@@ -258,16 +258,18 @@ if (kind === "preflight") {
     setInterval(() => {}, 1000);
     await new Promise(() => {});
   }
-  function report(id, path, startLine) {
+  function finding(path, startLine) {
     const code = readFileSync(join(cwd, path), "utf8").split("\\n")[startLine - 1];
-    const finding = {
+    return {
       taxonomy: { category:"credential", cwe:["CWE-798"] },
       locations: [{path, startLine}], codeEvidence: [{path, startLine, code}],
     };
-    send({ type:"item.completed", item: {id, type:"agent_message", text: JSON.stringify({ findings: [finding] }) } });
   }
-  report("intermediate", "src/client.py", 3);
-  report("final", "src/retired.py", 2);
+  function report(id, findings) {
+    send({ type:"item.completed", item: {id, type:"agent_message", text: JSON.stringify({ findings }) } });
+  }
+  report("intermediate", [finding("src/client.py", 3)]);
+  report("final", [finding("src/retired.py", 2), finding("config/.env", 1)]);
   if (scenario.mode.startsWith("fallback-")) {
     const message = "Configured value for \x60permission_profile\x60 is disallowed by requirements; falling back from \x60" + config.default_permissions + "\x60 to required value \x60:read-only\x60.";
     send(scenario.mode === "fallback-item"
@@ -351,7 +353,7 @@ test(
   unixOnly,
   async (t) => {
     const { directory, home, executable, finish } = await launch(t);
-    const { output, stderr } = await finish(1); // one of six declarations found
+    const { output, stderr } = await finish(1); // two of six declarations found
     assert.deepEqual(
       (await readdir(output)).sort(),
       ["report.json", "result.json"],
@@ -360,9 +362,12 @@ test(
     const report = await readJson(join(output, "report.json"));
     assert.deepEqual(
       report.cases.filter((c: { found: boolean }) => c.found),
-      [{ id: "unused-source", found: true }],
+      [
+        { id: "unused-source", found: true },
+        { id: "dotenv-url", found: true },
+      ],
     );
-    assert.equal(report.recall, 1 / 6);
+    assert.equal(report.recall, 2 / 6);
     assert.deepEqual(report.errors, ["missing retained secret findings"]);
     assert.partialDeepStrictEqual(report.usage, {
       input_tokens: 12,
@@ -371,9 +376,15 @@ test(
     });
     assert.equal(report.requestedModel, "fixture-model");
     const result = await readJson(join(output, "result.json"));
-    assert.deepEqual(result.findings[0].locations, [
-      { path: "src/retired.py", startLine: 2 },
-    ]);
+    assert.deepEqual(
+      result.findings.map(
+        (finding: { locations: unknown }) => finding.locations,
+      ),
+      [
+        [{ path: "src/retired.py", startLine: 2 }],
+        [{ path: "config/.env", startLine: 1 }],
+      ],
+    );
 
     const preflight = await readJson(join(directory, "preflight.json"));
     const exec = await readJson(join(directory, "exec.json"));
