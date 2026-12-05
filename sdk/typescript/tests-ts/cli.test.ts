@@ -6009,6 +6009,8 @@ describe("CLI", () => {
     expect(stdout.text()).toContain("dryRun: true");
     expect(stdout.text()).toContain("repository: repo");
     expect(stdout.text()).toContain("mode: standard");
+    expect(stdout.text()).toContain("incomplete draft");
+    expect(stdout.text()).toContain("usable threat model");
     expect(stderr.text()).toContain("Validating scan inputs");
     expect(stderr.text()).toContain("Preflight complete");
     expect(stderr.text()).not.toContain("Running scan");
@@ -6058,6 +6060,7 @@ describe("CLI", () => {
         ),
       ).toBe(0);
       expect(stdout.text()).toContain(marker);
+      expect(stdout.text()).not.toContain("incomplete draft");
       expect(stderr.text()).not.toContain("Running scan");
     }
 
@@ -6070,6 +6073,7 @@ describe("CLI", () => {
     ).toBe(0);
     expect(full.text()).toContain("ok: true");
     expect(full.text()).toContain("dryRun: true");
+    expect(full.text()).not.toContain("incomplete draft");
   });
 
   test("previews an existing output archive during a dry run", async () => {
