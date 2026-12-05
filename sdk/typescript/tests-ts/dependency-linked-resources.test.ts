@@ -33,7 +33,11 @@ function capture() {
       disabled: { enabled: false },
       noResources: { disabled_tools: ["read_mcp_resource"] },
     },
-    onEvidence: (r) => records.push(r),
+    onEvidence: (receipt) => {
+      const { sha256, ...record } = receipt;
+      expect(sha256).toBe(dependencyRecordHash(record));
+      records.push(receipt);
+    },
     onDiagnostic: (m) => diagnostics.push(m),
   });
   return { records, diagnostics, follow };
