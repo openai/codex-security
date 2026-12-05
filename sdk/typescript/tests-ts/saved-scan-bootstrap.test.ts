@@ -588,7 +588,17 @@ posix(
 const nativeCaller =
   "native helpers protect a different caller and its enclosing checkout";
 posix(nativeCaller, async () => {
-  if (runTestInSubprocess(import.meta.path, nativeCaller)) return;
+  const input = process.env["CODEX_SECURITY_NATIVE_CALLER_FIXTURE"];
+  if (input !== undefined) {
+    const { environment, repository, finding } = JSON.parse(input);
+    const local = new LocalDeduplication(
+      environment,
+      { allRepositories: true },
+      repository,
+    );
+    await local.potentialDuplicates(finding);
+    return;
+  }
   const f = await pair();
   const seeded = await deduplicateScanInternal(
     f.first,
@@ -599,29 +609,21 @@ posix(nativeCaller, async () => {
   const nested = join(caller, "nested");
   await mkdir(nested, { recursive: true });
   const marker = await probe(join(caller, "node"));
-  const check = async (directory: string) => {
-    process.chdir(directory);
-    const environment = {
-      ...f.environment,
-      PYTHON: f.python,
-      PATH: caller + delimiter + f.environment.PATH,
-    };
-    const local = new LocalDeduplication(
-      environment,
-      { allRepositories: true },
-      f.repository,
-    );
-    await local.potentialDuplicates(seeded.duplicateGroups[0]![0]!);
-    expect(existsSync(marker)).toBe(false);
+  const fixture = {
+    CODEX_SECURITY_NATIVE_CALLER_FIXTURE: JSON.stringify({
+      environment: {
+        ...f.environment,
+        PYTHON: f.python,
+        PATH: caller + delimiter + f.environment.PATH,
+      },
+      repository: f.repository,
+      finding: seeded.duplicateGroups[0]![0]!,
+    }),
   };
-  const original = process.cwd();
-  try {
-    await check(caller);
-    await mkdir(join(caller, ".git"));
-    await check(nested);
-  } finally {
-    process.chdir(original);
-  }
+  runTestInSubprocess(import.meta.path, nativeCaller, fixture, caller);
+  await mkdir(join(caller, ".git"));
+  runTestInSubprocess(import.meta.path, nativeCaller, fixture, nested);
+  expect(existsSync(marker)).toBe(false);
 });
 
 test("history that excludes the host Git requires an explicit scan, including a lost group acknowledgement", async () => {
@@ -864,7 +866,35 @@ for (const history of ["scan", "workspace"] as const) {
 const pythonCaller =
   "Python discovery protects nested and aliased binaries in the caller's PATH";
 posix(pythonCaller, async () => {
-  if (runTestInSubprocess(import.meta.path, pythonCaller)) return;
+  const input = process.env["CODEX_SECURITY_PYTHON_CALLER_FIXTURE"];
+  if (input !== undefined) {
+    const { environment, repository, python, scanId } = JSON.parse(input);
+    if (environment.PYTHON) {
+      await expect(
+        resolvePluginPython({ protectedRoot: repository, environment }),
+      ).rejects.toThrow(unusablePython);
+      return;
+    }
+    const command = ["get-scan", "--scan-id", scanId];
+    const options = {
+      environment,
+      protectedRoot: repository,
+      pluginRoot: PLUGIN_ROOT,
+      managedRuntimeRoots: [],
+    };
+    for (const settings of [
+      {},
+      { environment: { ...environment, PYTHON: ".python" } },
+      { configuredPath: ".python" },
+    ]) {
+      const selected = await resolvePluginPython({ ...options, ...settings });
+      expect(await realpath(selected)).toBe(await realpath(python));
+    }
+    expect((await runWorkbench(options, command))["scan"]).toMatchObject({
+      scanId,
+    });
+    return;
+  }
   const f = await workspace();
   const scanId = (await f.register(f.repository))[0]!.scanId;
   const caller = join(f.root, "caller");
@@ -892,40 +922,28 @@ posix(pythonCaller, async () => {
   // The bootstrap receives a caller independently of the process cwd.
   const workbench = await f.workbench(scanId, caller, environment);
   expect((await workbench(command))["scan"]).toMatchObject({ scanId });
-  const original = process.cwd();
-  try {
-    process.chdir(caller);
-    const options = {
-      environment,
-      protectedRoot: f.repository,
-      pluginRoot: PLUGIN_ROOT,
-      managedRuntimeRoots: [],
-    };
-    for (const settings of [
-      {},
-      { environment: { ...environment, PYTHON: ".python" } },
-      { configuredPath: ".python" },
-    ]) {
-      const selected = await resolvePluginPython({ ...options, ...settings });
-      expect(await realpath(selected)).toBe(await realpath(f.python));
-    }
-    expect((await runWorkbench(options, command))["scan"]).toMatchObject({
-      scanId,
-    });
-    await mkdir(join(caller, ".git"));
-    process.chdir(nested);
-    const explicit = { ...environment, PYTHON: join(caller, "python3") };
-    await expect(
-      resolvePluginPython({ ...options, environment: explicit }),
-    ).rejects.toThrow(unusablePython);
-    process.chdir(original);
-    await expect(
-      resolvePluginPython({ protectedRoot: nested, environment: explicit }),
-    ).rejects.toThrow(unusablePython);
-    for (const marker of markers) expect(existsSync(marker)).toBe(false);
-  } finally {
-    process.chdir(original);
-  }
+  const check = (cwd: string, environment: NodeJS.ProcessEnv) =>
+    runTestInSubprocess(
+      import.meta.path,
+      pythonCaller,
+      {
+        CODEX_SECURITY_PYTHON_CALLER_FIXTURE: JSON.stringify({
+          environment,
+          repository: f.repository,
+          python: f.python,
+          scanId,
+        }),
+      },
+      cwd,
+    );
+  check(caller, environment);
+  await mkdir(join(caller, ".git"));
+  const explicit = { ...environment, PYTHON: join(caller, "python3") };
+  check(nested, explicit);
+  await expect(
+    resolvePluginPython({ protectedRoot: nested, environment: explicit }),
+  ).rejects.toThrow(unusablePython);
+  for (const marker of markers) expect(existsSync(marker)).toBe(false);
 });
 
 posix(

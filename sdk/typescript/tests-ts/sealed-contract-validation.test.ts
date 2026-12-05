@@ -267,18 +267,36 @@ test("tracking uses the historical whitespace class for threat models", async ()
   await profiles(scan, "accept", "scan-manifest.json");
 });
 
-test("tracking's final-newline exception applies to evidence, writeup and snapshot while protecting identity slugs", async () => {
-  const scan = await fixture();
-  const finding = scan.findings.findings[0]!;
-  finding.codeEvidence = [{ ...evidence, id: "proof\n" }];
-  finding.writeup = { reportPath: "findings/proof/proof.md\n" };
-  scan.manifest.scan.target.snapshotDigest += "\n";
-  await scan.save();
-  await profiles(scan, "accept", pattern);
-  finding.identity.instance = "proof\n";
-  await scan.save();
-  await expect(validateTrackingSource(scan.scanDir)).rejects.toThrow(pattern);
-});
+test.each([
+  ["evidence ID", "/findings/0/codeEvidence/0/id"],
+  ["writeup path", "/findings/0/writeup/reportPath"],
+  ["snapshot digest", "/scan/target/snapshotDigest"],
+] as const)(
+  "only tracking accepts a final newline in %s",
+  async (field, path) => {
+    const scan = await fixture();
+    const finding = scan.findings.findings[0]!;
+    if (field === "evidence ID")
+      finding.codeEvidence = [{ ...evidence, id: "proof\n" }];
+    else if (field === "writeup path")
+      finding.writeup = { reportPath: "findings/proof/proof.md\n" };
+    else scan.manifest.scan.target.snapshotDigest += "\n";
+    await scan.save();
+    await profiles(scan, "accept", path);
+  },
+);
+
+test.each(["ruleId", "anchor", "instance"] as const)(
+  "both readers reject a final newline in %s",
+  async (field) => {
+    const scan = await fixture();
+    const finding = scan.findings.findings[0]!;
+    if (field === "ruleId") finding.ruleId = "proof\n";
+    else finding.identity[field] = "proof\n";
+    await scan.save();
+    await profiles(scan, pattern, pattern);
+  },
+);
 
 const unicode = "expected well-formed Unicode JSON strings";
 test("tracking checks Unicode after discarding invalid legacy evidence and unknown references", async () => {
