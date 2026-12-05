@@ -157,7 +157,14 @@ test.each([
       },
     );
     expect(modelProvider).toBe("openai");
-    if (command === "verify-fix") expect(thread.daybreakEnabled).toBe(true);
+    if (command === "verify-fix") {
+      expect(thread).toMatchObject({
+        threadSource: "security_validation",
+        sandbox: "read-only",
+        approvalPolicy: "on-request",
+        daybreakEnabled: true,
+      });
+    }
     expect(inspection.config.mcp_servers?.synthetic !== undefined).toBe(
       trust === "trusted",
     );

@@ -17,7 +17,7 @@ export async function completedUsageFixture(
   operation: "patch" | "validation",
   ending: string,
   response: string,
-  receipt: Record<string, number>,
+  receipt: Record<string, number> | null,
 ) {
   const repository = join(root, "repository");
   const codexHome = join(root, "codex-home");

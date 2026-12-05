@@ -63,6 +63,7 @@ export async function publicationHistory(
 export async function seedPublicationScan(
   databasePath: string,
   scanDirectory: string,
+  time = "2026-08-01T00:00:00Z",
 ) {
   const { scanId, findings } = await readJson<FindingsDocument>(
     join(scanDirectory, "findings.json"),
@@ -72,7 +73,6 @@ export async function seedPublicationScan(
   using database = new Database(databasePath);
   database.run("PRAGMA foreign_keys = ON");
   const workspaceId = crypto.randomUUID();
-  const time = "2026-08-01T00:00:00Z";
   database.transaction(() => {
     database.run(
       "INSERT INTO workspaces (id, created_at, updated_at) VALUES (?1, ?2, ?2)",

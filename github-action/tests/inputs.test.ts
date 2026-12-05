@@ -48,10 +48,12 @@ test('model and effort accept arbitrary strings without introducing CLI options'
   assert.ok(argsFor({mode:'deep', effort:'future-effort'}).includes('--effort=future-effort'));
 });
 
-test('explicit Cyber access selections reach the CLI', () => {
-  for (const program of ['standard', 'daybreak_blue', 'daybreak_red']) {
-    const args = argsFor({'cyber-access-program':program});
-    assert.equal(args[args.indexOf('--cyber-access-program') + 1], program);
+test('explicit Cyber access selections reach the CLI in both scan modes', () => {
+  for (const mode of ['standard', 'deep']) {
+    for (const program of ['standard', 'daybreak_blue', 'daybreak_red']) {
+      const args = argsFor({mode, 'cyber-access-program':program});
+      assert.equal(args[args.indexOf('--cyber-access-program') + 1], program, mode);
+    }
   }
   assert.throws(() => parse({'cyber-access-program':'unsupported'}), /cyber-access-program must be one of/);
 });

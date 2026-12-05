@@ -8070,25 +8070,27 @@ if __name__ == "__main__":
   test("resolves explicit scoped files with the selected sandbox helper", async () => {
     const name =
       "resolves explicit scoped files with the selected sandbox helper";
-    if (runTestInSubprocess(import.meta.path, name)) return;
+    if (
+      runTestInSubprocess(
+        import.meta.path,
+        name,
+        {},
+        await temporaryDirectory(),
+      )
+    )
+      return;
     const f = await scopedInventoryFixture("selected plugin");
-    const caller = join(f.root, "caller");
+    const caller = process.cwd();
     const tools = join(caller, "tools");
     await mkdir(tools, { recursive: true });
     gitText(["init", "-q", caller]);
     f.environment.PATH = tools + delimiter + f.environment.PATH;
-    const cwd = process.cwd();
     const target = ["src/a.py", "src/keep.tmp"];
-    try {
-      process.chdir(caller);
-      await f.run({ target }, async function* (env) {
-        expect(env["PATH"]?.split(delimiter)).toContain(tools);
-        expect(await f.inventory(env)).toEqual(target);
-      });
-      expect(await f.historyTotal()).toBe(2);
-    } finally {
-      process.chdir(cwd);
-    }
+    await f.run({ target }, async function* (env) {
+      expect(env["PATH"]?.split(delimiter)).toContain(tools);
+      expect(await f.inventory(env)).toEqual(target);
+    });
+    expect(await f.historyTotal()).toBe(2);
   });
 
   test.each(["parent marker", "no progress observer"] as const)(

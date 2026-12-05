@@ -9,6 +9,7 @@ import {
   type WorkflowState,
 } from "../src/finding-workflow.js";
 import { publishScanToCustomInternal } from "../src/custom-publish.js";
+import { prepareScanPublication } from "../src/publication.js";
 import {
   type DeduplicateScanOptions,
   deduplicateScanDirectoryInternal,
@@ -518,16 +519,18 @@ test("saves an overlapping pair review after screening fails and reuses it at lo
 });
 
 async function groupWrite(withWorkflow = true) {
-  const { environment, document, workbench, dedupe } = await fixture();
+  const { environment, document, scanDir, workbench, dedupe } =
+    await fixture(2);
   const local = document.findings[0]!;
   const foreign = { ...local, findingId: `csf_${"0".repeat(24)}` };
-  const groups = [[foreign.findingId, local.findingId]];
+  const localIds = document.findings.map((finding) => finding.findingId).sort();
+  const groups = [[foreign.findingId, ...localIds]];
   const result = {
     scanId: document.scanId,
     deduplicationStatus: "completed" as const,
     duplicateGroups: groups,
     uniqueFindingIds: [foreign.findingId],
-    scanRepresentativeFindingIds: [local.findingId],
+    scanRepresentativeFindingIds: [localIds[0]!],
   };
   const workflow = new FindingWorkflow("interrupted-group", environment);
   const stage = async () => (await workflow.get())!.stages.dedupe;
@@ -564,9 +567,9 @@ async function groupWrite(withWorkflow = true) {
     const lookups = fetch.mock.calls.filter(([url]) =>
       url.pathname.endsWith("/potential-duplicates"),
     );
-    expect(lookups).toHaveLength(1);
-    expect(reviewer.screen).toHaveBeenCalledTimes(1);
-    expect(reviewer.reviewPair).toHaveBeenCalledTimes(1);
+    expect(lookups).toHaveLength(2);
+    expect(reviewer.screen).toHaveBeenCalledTimes(2);
+    expect(reviewer.reviewPair).toHaveBeenCalledTimes(2);
   }
   return {
     run,
@@ -575,6 +578,7 @@ async function groupWrite(withWorkflow = true) {
     post,
     pending,
     result,
+    scanDir,
     environment,
     workbench,
     expectWrites,
@@ -600,7 +604,7 @@ test.each([true, false])(
   },
 );
 
-test("an interrupted request replays a legacy pending write and recovers the scan-local representative", async () => {
+test("an interrupted request replays a legacy pending write and prepares only the scan-local representative for publication", async () => {
   const f = await groupWrite();
   const controller = new AbortController();
   const error = new Error("Canceled during group write");
@@ -617,7 +621,17 @@ test("an interrupted request replays a legacy pending write and recovers the sca
     .scanRepresentativeFindingIds;
   await restoreLegacyWorkflow(f.environment, state);
   expect(await f.run()).toEqual(f.result);
-  expect(await f.run()).toEqual(f.result);
+  const cached = await f.run();
+  expect(cached).toEqual(f.result);
+  const publication = await prepareScanPublication(f.scanDir, {
+    destination: "linear",
+    teamId: "synthetic-team",
+    environment: f.environment,
+    findingIds: cached.scanRepresentativeFindingIds,
+  });
+  expect(publication.issues.map((issue) => issue.findingId)).toEqual(
+    f.result.scanRepresentativeFindingIds,
+  );
   const saved = await f.stage();
   expect(saved.status).toBe("completed");
   expect(saved.pendingWrite).toBeUndefined();

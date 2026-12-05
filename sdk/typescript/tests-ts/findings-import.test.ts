@@ -222,6 +222,22 @@ test.each([
   },
 );
 
+test("binds a CSV candidate ID independently of its closure note", async () => {
+  const imported = await parseCsv(
+    csvSource({
+      candidate_id: "candidate-1",
+      note: "Covered by an existing guard.",
+      status: "closed",
+      close_reason: "false_positive",
+    }),
+  );
+  const [row] = bindImportedFindings(imported, "csv", "scan", "target");
+  expect(row!.extensions?.["candidateId"]).toBe("candidate-1");
+  expect(row!.validation!.summary).toEndWith(
+    "Source note: Covered by an existing guard.",
+  );
+});
+
 test.each(["false_positive", "wont_fix"])(
   "requires a substantive note for %s",
   async (close_reason) => {
