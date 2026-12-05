@@ -271,8 +271,13 @@ const code = await main(
 assert.equal(errors.read(), null);
 assert.equal(code, 0);
 const text = output.read().toString();
-assert.match(text, /\n {2}SEC-400 safe\n/u);
-assert.ok(text.includes(validUrl));
+const issueRows = text.split("\n").filter((line) => line.startsWith("  SEC-"));
+assert.deepEqual(issueRows, [
+  "  SEC-400 safe",
+  `  SEC-401  ${validUrl}`,
+  "  SEC-402",
+  "  SEC-403",
+]);
 assert.doesNotMatch(text, /[\u001b\u009f]|javascript:|private/u);
 assert.deepEqual(listeners(), before);
 console.log(
