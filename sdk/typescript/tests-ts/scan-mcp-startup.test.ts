@@ -1,19 +1,23 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Codex } from "@openai/codex-sdk";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
 import { scanRuntimeDependencies } from "./support/api-events.js";
-import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
+
+const { temporaryDirectory, cleanup } =
+  createApiTestFixtures("scan-mcp-startup-");
+afterEach(cleanup);
 
 test.each(["standard", "deep"] as const)(
   "the %s scan exposes a slow MCP tool in its first model request",
   async (mode) => {
-    await using root = await scopedTemporaryDirectory("scan-mcp-startup-");
-    const repository = join(root.path, "repository");
-    const home = join(root.path, "codex-home");
-    const scanDir = join(root.path, "scan");
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const home = join(root, "codex-home");
+    const scanDir = join(root, "scan");
     for (const path of [repository, home, scanDir])
       await mkdir(path, { mode: 0o700 });
     let firstRequest: { tools: unknown } | undefined;
@@ -97,7 +101,7 @@ test.each(["standard", "deep"] as const)(
       },
     });
     await using client = TestClient.withDependencies({
-      environment: { CODEX_SECURITY_STATE_DIR: join(root.path, "state") },
+      environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
       ...scanRuntimeDependencies(home, scanDir),
       createCodex: () => ({
         startThread: () =>
