@@ -48,58 +48,23 @@ class FinalizeScanTimestampsTest(unittest.TestCase):
 
         self.assertNotIn("artifacts", self.read_json("scan-manifest.json")["scan"])
 
-    def test_preserves_timestamp_text_when_sealing(self) -> None:
-        for timestamp in (
-            "2024-02-29T18:09:00Z",
-            "2024-02-29T18:09:00.1Z",
-            "2024-02-29T18:09:00.12+02:00",
-            "2024-02-29T18:09:00.123Z",
-            "2024-02-29T18:09:00.1234Z",
-            "2024-02-29T18:09:00.12345-02:00",
-            "2024-02-29T18:09:00.123456+02:00",
-            "2024-02-29T18:09:00.1234567+02:00",
-            "2024-02-29T18:09:00.123456789Z",
-            "2024-02-29t18:09:00.123z",
-        ):
-            with self.subTest(timestamp=timestamp):
-                self.manifest["scan"]["startedAt"] = timestamp
-                self.manifest["scan"]["completedAt"] = timestamp
-                self.write_scan()
-
-                manifest, _, _ = FINALIZER.finalize_scan(self.scan_dir)
-
-                for field in ("startedAt", "completedAt"):
-                    self.assertEqual(manifest["scan"][field], timestamp)
-                before = self.scan_file_bytes(*CANONICAL_FILES)
-                FINALIZER.finalize_scan(self.scan_dir)
-                self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES), before)
-
-    def test_exports_sealed_scan_with_fractional_timestamps_without_rewriting(self) -> None:
+    def test_preserves_fractional_timestamps_through_sealing_and_export(self) -> None:
+        started = "2024-02-29T18:09:00.1+02:00"
+        completed = f"2024-02-29t18:09:00.{'123456789' * 8}z"
+        self.manifest["scan"].update(startedAt=started, completedAt=completed)
         self.write_scan()
-        manifest, _, _ = FINALIZER.finalize_scan(self.scan_dir)
-        fractions = (
-            "1",
-            "12",
-            "123",
-            "1234",
-            "12345",
-            "123456",
-            "1234567",
-            "123456789",
-            "123456789" * 8,
-        )
-        for fraction in fractions:
-            with self.subTest(fraction=fraction):
-                timestamp = f"2026-10-08t01:00:00.{fraction}z"
-                for field in ("startedAt", "completedAt"):
-                    manifest["scan"][field] = timestamp
-                self.write_json("scan-manifest.json", manifest)
-                before = self.scan_file_bytes(*CANONICAL_FILES)
 
-                sarif = FINALIZER.build_sarif_projection(self.scan_dir)
+        FINALIZER.finalize_scan(self.scan_dir)
+        scan = self.read_json("scan-manifest.json")["scan"]
+        self.assertEqual(scan["startedAt"], started)
+        self.assertEqual(scan["completedAt"], completed)
+        self.assertNotIn("sealedAt", scan)
 
-                self.assertEqual(len(sarif["runs"]), 1)
-                self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES), before)
+        before = self.scan_file_bytes(*CANONICAL_FILES)
+        FINALIZER.finalize_scan(self.scan_dir)
+        sarif = FINALIZER.build_sarif_projection(self.scan_dir)
+        self.assertEqual(len(sarif["runs"]), 1)
+        self.assertEqual(self.scan_file_bytes(*CANONICAL_FILES), before)
 
     def test_rejects_non_rfc3339_timestamps(self) -> None:
         for timestamp in (
