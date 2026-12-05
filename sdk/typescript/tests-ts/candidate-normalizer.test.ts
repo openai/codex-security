@@ -352,6 +352,7 @@ require("node:module").syncBuiltinESMExports();
 
   test("reports rejected candidate input rows without replacing existing output", () => {
     const f = fixture();
+    const invalidStart = "start_line: expected a positive integer";
     const cases: [Row, string][] = [
       [candidate([location("app/missing.py")]), "missing.py"],
       [
@@ -363,9 +364,12 @@ require("node:module").syncBuiltinESMExports();
         "repository-relative path without traversal",
       ],
       [candidate([location("app")]), "path: expected a regular file"],
+      [candidate([location("app/routes.py", 0)]), invalidStart],
+      [candidate([location("app/routes.py", 1.5)]), invalidStart],
+      [candidate([{ ...location(), start_line: "1" }]), invalidStart],
       [
-        candidate([location("app/routes.py", 0)]),
-        "start_line: expected a positive integer",
+        candidate([{ ...location(), end_line: 2.5 }]),
+        "end_line: expected a positive integer",
       ],
       [
         candidate(undefined, { technically_validated: true }),

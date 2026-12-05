@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sqlite3
@@ -1010,7 +1011,7 @@ def test_sdk_scan_begin_claims_its_existing_scan(tmp_path: Path) -> None:
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("claim_kind", ("ordinary", "recovery", "legacy"))
 def test_sdk_scan_joins_only_with_current_delivered_handoff(
-    tmp_path: Path, claim_kind: str
+    tmp_path: Path, claim_kind: str, workbench_api
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     scan_dir = tmp_path / "scan"
@@ -1040,38 +1041,43 @@ def test_sdk_scan_joins_only_with_current_delivered_handoff(
             check=check,
         )
 
-    def ownership():
-        with sqlite3.connect(database) as db:
-            return db.execute(
+    with closing(sqlite3.connect(database)) as db:
+        db.row_factory = sqlite3.Row
+
+        def ownership():
+            row = db.execute(
                 "SELECT deep_scan_owner_thread_id, workspaces.thread_id, handoff_claim_token, handoff_status, "
                 "scans.updated_at, workspaces.updated_at FROM scans JOIN workspaces ON workspace_id=workspaces.id"
             ).fetchone()
+            return tuple(row)
 
-    before = ownership()
-    assert before[:4] == (None, None, stored, "delivered")
-    wrong = str(uuid.uuid4())
-    if claim_kind == "legacy":
-        assert "claim-token" in claim("malformed")["stderr"]
+        before = ownership()
+        assert before[:4] == (None, None, stored, "delivered")
+        wrong = str(uuid.uuid4())
+        if claim_kind == "legacy":
+            assert "claim-token" in claim("malformed")["stderr"]
+            assert ownership() == before
+        assert "owned by another continuation" in claim(wrong)["stderr"]
         assert ownership() == before
-    assert "owned by another continuation" in claim(wrong)["stderr"]
-    assert ownership() == before
-    if claim_kind == "ordinary":
-        assert "owned by another continuation" in claim(None)["stderr"]
-        assert ownership() == before
-        # Simulate a handoff changing between the workspace and scan ownership writes.
-        for change in (f"handoff_claim_token = '{wrong}'", "handoff_status = 'pending'"):
-            with sqlite3.connect(database) as db:
+        if claim_kind == "ordinary":
+            assert "owned by another continuation" in claim(None)["stderr"]
+            assert ownership() == before
+            deep = load_script("deep_scan_workbench")
+            deep.configure(workbench_api["_WORKBENCH_DB_CONTEXT"])
+            args = argparse.Namespace(claim_token=stored)
+            for change in (f"handoff_claim_token = '{wrong}'", "handoff_status = 'pending'"):
                 db.execute(
-                    "CREATE TRIGGER replace_claim BEFORE UPDATE OF thread_id ON workspaces "
+                    "CREATE TEMP TRIGGER replace_claim BEFORE UPDATE OF thread_id ON workspaces "
                     f"BEGIN UPDATE scans SET {change} WHERE workspace_id=NEW.id; END"
                 )
-            assert "owning Codex thread" in claim(stored)["stderr"]
-            assert ownership() == before
-            with sqlite3.connect(database) as db:
+                with pytest.raises(SystemExit, match="owning Codex thread"):
+                    deep.begin_deep_scan_for_scan(db, scan_id, "requester", args)
+                # A failed claim must roll back before its caller closes the connection.
+                assert ownership() == before
                 db.execute("DROP TRIGGER replace_claim")
 
-    assert claim(stored, check=True)["startDisposition"] == "joined"
-    assert ownership()[:4] == ("requester", "requester", stored, "delivered")
+        assert claim(stored, check=True)["startDisposition"] == "joined"
+        assert ownership()[:4] == ("requester", "requester", stored, "delivered")
 
 
 def test_replaceable_discovery_failures_count_once_and_reset_on_success(
