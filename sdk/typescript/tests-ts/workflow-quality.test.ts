@@ -39,6 +39,7 @@ function eventContext(
       run_id: 123,
     },
     always: () => true,
+    fromJSON: JSON.parse,
   };
 }
 
@@ -78,24 +79,30 @@ test.each([
     expect(
       interpolate(ci.concurrency!["cancel-in-progress"] as string, context),
     ).toBe(action === "push" ? "false" : "true");
-    const sdkGate = ci.jobs["test"]!.if!;
-    expect(ci.jobs["windows-test"]!.if).toBe(sdkGate);
-    const needs = {
-      "classify-changes": { outputs: { "source-required": "true" } },
-      package: { result: "success" },
-      "static-checks": { result: "failure" },
-    };
-    const run = (cancelled = false) =>
-      interpolate(sdkGate, { ...context, needs, cancelled: () => cancelled });
-    expect(run()).toBe(String(action === "push" || action === "edited"));
-    needs["static-checks"].result = "success";
-    expect(run()).toBe("true");
-    expect(run(true)).toBe("false");
-    needs.package.result = "failure";
-    expect(run()).toBe("false");
-    needs.package.result = "success";
-    needs["classify-changes"].outputs["source-required"] = "false";
-    expect(run()).toBe("false");
+    for (const name of ["test", "windows-test"]) {
+      const sdkShards = { test: true, "windows-test": true };
+      const outputs = { required: JSON.stringify(sdkShards) };
+      const needs = {
+        "classify-changes": { outputs },
+        package: { result: "success" },
+        "static-checks": { result: "failure" },
+      };
+      const run = (cancelled = false) =>
+        interpolate(ci.jobs[name]!.if!, {
+          ...context,
+          needs,
+          cancelled: () => cancelled,
+        });
+      expect(run()).toBe(String(action === "push" || action === "edited"));
+      needs["static-checks"].result = "success";
+      expect(run()).toBe("true");
+      expect(run(true)).toBe("false");
+      needs.package.result = "failure";
+      expect(run()).toBe("false");
+      needs.package.result = "success";
+      outputs.required = JSON.stringify({ ...sdkShards, [name]: false });
+      expect(run()).toBe("false");
+    }
   },
 );
 
@@ -205,14 +212,19 @@ test("classification uses the PR merge diff and validates retargeted merge paren
       );
     const result = classify();
     expect(result.status, result.stderr).toBe(0);
-    const outputs = Object.fromEntries(
-      (await readFile(output, "utf8"))
-        .trim()
-        .split("\n")
-        .map((line) => line.split("=")),
-    );
-    expect(outputs["source-required"]).toBe("false");
-    expect(outputs["workflow-quality"]).toBe("false");
+    const required = (data: string) => {
+      const outputs = Object.fromEntries(
+        data
+          .trim()
+          .split("\n")
+          .map((line) => line.split("=")),
+      );
+      return JSON.parse(outputs["required"]!);
+    };
+    expect(required(await readFile(output, "utf8"))).toMatchObject({
+      test: false,
+      "workflow-quality": false,
+    });
 
     const base = git("rev-parse", "HEAD^1").trim();
     const head = git("rev-parse", "docs").trim();
@@ -242,7 +254,7 @@ test("classification uses the PR merge diff and validates retargeted merge paren
       });
       expect(retarget.status, retarget.stderr).toBe(valid ? 0 : 1);
       const selection = await readFile(output, "utf8");
-      if (valid) expect(selection).toContain("workflow-quality=true");
+      if (valid) expect(required(selection)["workflow-quality"]).toBe(true);
       else {
         expect(retarget.stderr).toContain(base);
         expect(retarget.stderr).toContain(head);

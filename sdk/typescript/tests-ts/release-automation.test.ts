@@ -3745,9 +3745,6 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     });
     expect(checkout).not.toHaveProperty("if");
 
-    expect(workflow.jobs["static-checks"]?.if).toBe(
-      "needs.classify-changes.outputs.source-run == ''",
-    );
     const gate = workflow.jobs["ci"]!;
     const checks = Object.entries(workflow.jobs).filter(
       ([name]) => name !== "classify-changes" && name !== "ci",
@@ -3760,53 +3757,33 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
       uses: "./.github/workflows/action-ci.yml",
       with: {
         "sdk-contracts":
-          "${{ needs.classify-changes.outputs.source-required == 'false' }}",
+          "${{ !fromJSON(needs.classify-changes.outputs.required).test }}",
       },
     });
     const sdkShards = ["test", "windows-test"];
-    for (const [name, job] of checks) {
-      if (sdkShards.includes(name))
-        expect(job.needs).toContain("static-checks");
-      else
-        expect(job.if ?? "", name).not.toMatch(
-          /\b(always|failure|cancelled)\(/u,
-        );
-    }
-
-    // With no job results, the gate must report exactly the jobs enabled in YAML.
-    const { failedChecks } = (await import(
-      new URL("../../../.github/scripts/check-ci-results.mjs", import.meta.url)
+    expect(classifier.outputs!).toMatchObject({
+      "source-run": "${{ steps.proof.outputs.source-run }}",
+      "audit-lockfiles": "${{ steps.scope.outputs.audit-lockfiles }}",
+      required: "${{ steps.scope.outputs.required || '{}' }}",
+    });
+    const { selectChecks } = await import(
+      new URL("../../../.github/scripts/select-ci-checks.mjs", import.meta.url)
         .href
-    )) as { failedChecks(needs: unknown): string[] };
-    const classifierOutputs = classifier.outputs!;
-    expect(classifierOutputs["source-run"]).toBe(
-      "${{ steps.proof.outputs.source-run }}",
     );
-    const flags = Object.keys(classifierOutputs).filter(
-      (key) =>
-        !["source-run", "edit-attempt"].includes(key) &&
-        !key.endsWith("-matrix"),
+    const full = selectChecks([], { event: "push" });
+    expect(new Set(Object.keys(full.required))).toEqual(
+      new Set(checks.map(([name]) => name)),
     );
-    for (const enabled of flags) {
-      expect(classifierOutputs[enabled]).toBe(
-        `\${{ steps.scope.outputs.${enabled} }}`,
-      );
-      const outputs = Object.fromEntries(
-        flags.map((key) => [key, String(key === enabled)]),
-      );
-      const scheduled = checks.filter(
-        ([name, job]) =>
-          name === "static-checks" ||
-          !job.if ||
-          (sdkShards.includes(name) && enabled === "source-required") ||
-          job.if === `needs.classify-changes.outputs.${enabled} == 'true'`,
-      );
-      expect(
-        new Set(
-          failedChecks({ "classify-changes": { result: "success", outputs } }),
-        ),
-        enabled,
-      ).toEqual(new Set(scheduled.map(([name]) => name)));
+    for (const [name, job] of checks) {
+      if (sdkShards.includes(name)) {
+        expect(job.needs).toContain("static-checks");
+        expect(job.if).toContain(
+          `fromJSON(needs['classify-changes'].outputs.required)['${name}']`,
+        );
+      } else
+        expect(job.if).toBe(
+          `fromJSON(needs.classify-changes.outputs.required).${name}`,
+        );
     }
     expect(
       gate.steps!.find(({ name }) => name === "Require selected checks"),
