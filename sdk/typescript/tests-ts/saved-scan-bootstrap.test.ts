@@ -946,60 +946,83 @@ posix(pythonCaller, async () => {
   for (const marker of markers) expect(existsSync(marker)).toBe(false);
 });
 
-posix(
-  "unrelated saved checkouts allow a configured interpreter but never supply it through PATH",
-  async () => {
-    const f = await pair(true);
-    const workflowId = "scoped-bootstrap";
-    await deduplicateScanInternal(
-      f.first,
-      { workflowId, embedding: f.embedding },
-      { environment: f.environment, reviewer: f.reviewer },
+test("latest and workflow accept a configured interpreter inside unrelated saved history", async () => {
+  const f = await pair(true);
+  const workflowId = "scoped-bootstrap";
+  await deduplicateScanInternal(
+    f.first,
+    { workflowId, embedding: f.embedding },
+    { environment: f.environment, reviewer: f.reviewer },
+  );
+  const unrelated = join(f.root, "other");
+  git(f.root, "clone", "-q", f.repository, unrelated);
+  const target = join(unrelated, "component");
+  await commitComponents(unrelated, target);
+  await f.scan(target);
+  async function workflow(python: string) {
+    const workbench = await f.workbench({ workflowId }, f.repository, {
+      PYTHON: python,
+    });
+    const result = await workbench(
+      ["finding-workflow"],
+      JSON.stringify({ id: workflowId, action: "get" }),
     );
-    const unrelated = join(f.root, "other");
-    git(f.root, "clone", "-q", f.repository, unrelated);
-    const target = join(unrelated, "component");
-    await commitComponents(unrelated, target);
-    await f.scan(target);
-    await rm(target, { recursive: true });
-    const python = join(unrelated, "python3");
-    const marker = await probe(python, f.python);
-    const discover = {
-      PATH: unrelated + delimiter + f.environment.PATH,
-      XDG_CACHE_HOME: join(f.root, "empty-cache"),
-    };
-    for (const PYTHON of [undefined, "python3"])
-      expect(
-        await f.select("latest", f.repository, { ...discover, PYTHON }),
-      ).toBe(f.second);
-    expect(existsSync(marker)).toBe(false);
-    expect(await f.select("latest", f.repository, { PYTHON: python })).toBe(
-      f.second,
-    );
+    return result["workflow"];
+  }
+  const runtime = join(target, "venv");
+  const configured = join(
+    runtime,
+    process.platform === "win32" ? "Scripts/python.exe" : "bin/python3",
+  );
+  // Inherit packages such as tomli when the parent is itself a Python 3.10 venv.
+  execFileSync(f.python, [
+    "-I",
+    "-c",
+    [
+      "import pathlib, site, sys, venv",
+      "venv.create(sys.argv[1], system_site_packages=True)",
+      "library = next(pathlib.Path(sys.argv[1]).rglob('site-packages'))",
+      "(library / 'parent.pth').write_text('\\n'.join(site.getsitepackages()), encoding='utf-8')",
+    ].join("\n"),
+    runtime,
+  ]);
+  expect(await f.select("latest", f.repository, { PYTHON: configured })).toBe(
+    f.second,
+  );
+  expect(await workflow(configured)).toMatchObject({ scanId: f.first });
+
+  if (process.platform === "win32") return;
+  await rm(target, { recursive: true });
+  const python = join(unrelated, "python3");
+  const marker = await probe(python, f.python);
+  const discover = {
+    PATH: unrelated + delimiter + f.environment.PATH,
+    XDG_CACHE_HOME: join(f.root, "empty-cache"),
+  };
+  for (const PYTHON of [undefined, "python3"])
+    expect(
+      await f.select("latest", f.repository, { ...discover, PYTHON }),
+    ).toBe(f.second);
+  expect(existsSync(marker)).toBe(false);
+  expect(await f.select("latest", f.repository, { PYTHON: python })).toBe(
+    f.second,
+  );
+  expect(existsSync(marker)).toBe(true);
+  await rm(marker);
+  const blocked = join(f.root, "private");
+  await mkdir(blocked);
+  using db = f.open();
+  db.query(
+    "UPDATE scans SET status='failed',target_path=?,target_id=NULL WHERE id=?",
+  ).run(join(blocked, "target"), f.second);
+  await chmod(blocked, 0);
+  try {
+    expect(await workflow(python)).toMatchObject({ scanId: f.first });
     expect(existsSync(marker)).toBe(true);
-    await rm(marker);
-    const blocked = join(f.root, "private");
-    await mkdir(blocked);
-    using db = f.open();
-    db.query(
-      "UPDATE scans SET status='failed',target_path=?,target_id=NULL WHERE id=?",
-    ).run(join(blocked, "target"), f.second);
-    await chmod(blocked, 0);
-    try {
-      const workbench = await f.workbench({ workflowId }, f.repository, {
-        PYTHON: python,
-      });
-      const result = await workbench(
-        ["finding-workflow"],
-        JSON.stringify({ id: workflowId, action: "get" }),
-      );
-      expect(result["workflow"]).toMatchObject({ scanId: f.first });
-      expect(existsSync(marker)).toBe(true);
-    } finally {
-      await chmod(blocked, 0o700);
-    }
-  },
-);
+  } finally {
+    await chmod(blocked, 0o700);
+  }
+});
 
 posix(
   "legacy workflow state protects its bound target before Python discovery",
