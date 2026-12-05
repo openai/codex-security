@@ -11,7 +11,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import * as filesystem from "node:fs/promises";
+import commonJsFilesystem, * as filesystem from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
@@ -1177,46 +1177,48 @@ describe("multiscan", () => {
   });
 
   test.each(["plugin resolution", "contract validation"])(
-    "preserves cancellation during %s without rescanning",
+    "preserves cancellation during %s before creating resume workers",
     async (phase) => {
       const { paths } = await repositoryFixture("cancel");
       const pluginPath = await customPlugin(paths.root, "zip");
-      const { ledger, run, configured } = await sealed(paths, {
+      const { ledger, configured } = await sealed(paths, {
         config: { pluginPath },
       });
+      using createSecurity = spyOn(configured, "createSecurity");
       const before = await readFile(ledger);
       const reason = new Error("Resume canceled");
       const controller = new AbortController();
-      const load = contracts.loadContract;
-      const resolve = runtime.resolvePluginPath;
-      using resolution = spyOn(runtime, "resolvePluginPath").mockImplementation(
-        (...args) => {
-          if (phase === "plugin resolution") controller.abort(reason);
-          return resolve(...args);
-        },
-      );
-      using validation = spyOn(contracts, "loadContract").mockImplementation(
-        async (...args) => {
-          if (phase === "contract validation") controller.abort(reason);
-          return load(...args);
-        },
-      );
+      using resolution = spyOn(runtime, "resolvePluginPath");
+      using validation = spyOn(contracts, "loadContract");
+      const extracting = phase === "plugin resolution";
+      const stage = extracting ? resolution : validation;
+      // ZIP checksum verification reads via ESM. The bundled validator uses CommonJS.
+      const files = extracting ? filesystem : commonJsFilesystem;
+      const read = files.readFile;
+      const schemas: string[] = [];
+      using _read = spyOn(files, "readFile").mockImplementation((async (
+        ...args: Parameters<typeof read>
+      ) => {
+        const bytes = await read(...args);
+        const name = basename(String(args[0]));
+        if (stage.mock.calls.length && name.endsWith(".schema.json")) {
+          schemas.push(name);
+          controller.abort(reason);
+        }
+        return bytes;
+      }) as typeof read);
       await expect(
         runMultiscan({ ...configured, signal: controller.signal }),
       ).rejects.toBe(reason);
+      expect(schemas).toHaveLength(1);
+      await expect(stage.mock.results.at(-1)?.value).rejects.toBe(reason);
       expect(resolution.mock.lastCall?.[2]).toBe(controller.signal);
-      if (phase === "plugin resolution") {
-        await expect(resolution.mock.results.at(-1)?.value).rejects.toBe(
-          reason,
-        );
+      if (extracting) {
         expect(validation).not.toHaveBeenCalled();
       } else {
-        await expect(validation.mock.results.at(-1)?.value).rejects.toBe(
-          reason,
-        );
         expect(validation.mock.lastCall?.[1].signal).toBe(controller.signal);
       }
-      expect(run).toHaveBeenCalledTimes(1);
+      expect(createSecurity).not.toHaveBeenCalled();
       expect(await readFile(ledger)).toEqual(before);
       await expectCleanup(paths.output);
     },
