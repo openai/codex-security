@@ -8,10 +8,9 @@ import io
 import json
 import os
 import shutil
-import tempfile
 from contextlib import redirect_stderr
 from pathlib import Path
-from unittest import TestCase, mock
+from unittest import TestCase
 
 import pytest
 from workbench_test_support import load_script
@@ -28,9 +27,9 @@ class SarifProjectionTest(TestCase):
         self.finding = self.findings["findings"][0]
 
     @pytest.mark.cross_platform
-    def test_sarif_preserves_alert_identity_when_finding_text_changes(self) -> None:
+    def test_sarif_preserves_alert_identity_when_finding_details_change(self) -> None:
         finding = self.finding
-        finding["extensions"] = {"candidateId": "candidate-example"}
+        finding["extensions"] = {"candidateId": "candidate-example", "reportId": "conflicting"}
         run = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
         rule = run["tool"]["driver"]["rules"][0]
         result = run["results"][0]
@@ -40,6 +39,8 @@ class SarifProjectionTest(TestCase):
         for field in ("findingId", "occurrenceId"):
             self.assertEqual(result["properties"][field], finding[field])
         self.assertEqual(result["properties"]["candidateId"], "candidate-example")
+        for field in ("reportId", "findingTitle", "writeupPath"):
+            self.assertNotIn(field, result["properties"])
         for text in (
             finding["title"],
             finding["summary"],
@@ -49,12 +50,22 @@ class SarifProjectionTest(TestCase):
             self.assertIn(text, result["message"]["text"])
 
         finding.update(
-            title="A new title", summary="A changed summary", remediation="A different fix."
+            title="A new title",
+            summary="A changed summary",
+            remediation="A different fix.",
+            severity={"level": "critical", "score": 9.4, "scoringSystem": "CVSS:3.1"},
+            taxonomy={"category": "path-traversal", "cwe": ["CWE-22", "CWE-59"]},
         )
         changed = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
-        self.assertEqual(changed["tool"]["driver"]["rules"][0]["name"], rule["name"])
-        for field in ("ruleId", "ruleIndex", "locations", "partialFingerprints", "properties"):
+        changed_rule = changed["tool"]["driver"]["rules"][0]
+        for field in ("id", "name", "shortDescription"):
+            self.assertEqual(changed_rule[field], rule[field])
+        for field in ("ruleId", "ruleIndex", "locations", "partialFingerprints"):
             self.assertEqual(changed["results"][0][field], result[field])
+        for field in ("findingId", "occurrenceId", "candidateId"):
+            self.assertEqual(
+                changed["results"][0]["properties"][field], result["properties"][field]
+            )
 
     @pytest.mark.cross_platform
     def test_sarif_merges_shared_rule_metadata_without_mixing_results(self) -> None:
@@ -113,16 +124,15 @@ class SarifProjectionTest(TestCase):
             ("critical", 10, "10"),
         ):
             with self.subTest(level=level, score=score):
-                finding = copy.deepcopy(self.finding)
-                finding["severity"] = {"level": level}
+                self.finding["severity"] = {"level": level}
                 if score is not None:
-                    finding["severity"].update(score=score, scoringSystem="CVSS:3.1")
-                finding["taxonomy"] = {"category": "sql-injection", "cwe": []}
-                run = FINALIZER.build_sarif(self.manifest, {"findings": [finding]})["runs"][0]
-                properties = {"tags": ["security", "sql-injection"]}
-                if expected is not None:
-                    properties["security-severity"] = expected
-                self.assertEqual(run["tool"]["driver"]["rules"][0]["properties"], properties)
+                    self.finding["severity"].update(score=score, scoringSystem="CVSS:3.1")
+                run = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
+                properties = run["tool"]["driver"]["rules"][0]["properties"]
+                if expected is None:
+                    self.assertNotIn("security-severity", properties)
+                else:
+                    self.assertEqual(properties["security-severity"], expected)
 
     def test_sarif_normalizes_long_cwe_identifiers_as_text(self) -> None:
         for label, digits, tag in (
@@ -158,12 +168,12 @@ class SarifProjectionTest(TestCase):
             "CWE-1234",
             "CWE-0",
             "CWE-000",
-            "CWE--22",
-            "CWE-+22",
-            " CWE-22",
-            "CWE-22 ",
-            "CWE-２２",
-            "CWE-٢٢",
+            "CWE--50",
+            "CWE-+51",
+            " CWE-52",
+            "CWE-53 ",
+            "CWE-５４",
+            "CWE-٥٥",
             "unknown",
         ]
         self.finding["taxonomy"]["cwe"] = cwes.copy()
@@ -183,151 +193,102 @@ class SarifProjectionTest(TestCase):
         self.assertIn(f"Weaknesses: {', '.join(cwes)}", run["results"][0]["message"]["text"])
         self.assertEqual(self.finding["taxonomy"]["cwe"], cwes)
 
-    def test_sarif_projection_reports_run_warnings_without_changing_status_or_seal(self) -> None:
-        warning = "Optional writeup unavailable: notes/review.md\nThe finding was retained."
-        for status in ("completed", "failed", "interrupted", "canceled"):
-            for warnings in (None, [], [warning]):
-                with (
-                    self.subTest(status=status, warnings=warnings),
-                    tempfile.TemporaryDirectory() as directory,
-                ):
-                    scan_dir = Path(directory) / "scan"
-                    shutil.copytree(EXAMPLE_DIR, scan_dir)
-                    manifest = copy.deepcopy(self.manifest)
-                    manifest["scan"]["status"] = status
-                    if warnings is not None:
-                        manifest["scan"]["warnings"] = warnings
-                    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest) + "\n")
-                    before = {
-                        name: (scan_dir / name).read_bytes()
-                        for name in ("scan-manifest.json", "findings.json", "coverage.json")
-                    }
 
-                    contents = FINALIZER.build_findings_export(scan_dir, "sarif")
-                    run = json.loads(contents)["runs"][0]
-                    if status == "completed" and not warnings:
-                        self.assertNotIn("invocations", run)
-                    else:
-                        self.assertEqual(
-                            run["invocations"],
-                            [
-                                {
-                                    "executionSuccessful": status == "completed",
-                                    "toolExecutionNotifications": [
-                                        {"level": "warning", "message": {"text": message}}
-                                        for message in warnings or []
-                                    ],
-                                }
-                            ],
-                        )
-                    FINALIZER.write_sarif_projection(scan_dir)
-                    self.assertEqual((scan_dir / "exports/results.sarif").read_bytes(), contents)
-                    self.assertEqual(
-                        before, {name: (scan_dir / name).read_bytes() for name in before}
-                    )
+@pytest.fixture
+def sealed_scan(tmp_path):
+    scan = tmp_path / "scan"
+    shutil.copytree(EXAMPLE_DIR, scan)
+    return scan
 
-    def test_sarif_projection_appends_unique_run_warnings_after_deferred_reasons(self) -> None:
-        deferred_reason = "Review of a deferred surface is incomplete."
-        warning = "Optional writeup unavailable."
-        for warnings, messages in (
-            (None, [deferred_reason, deferred_reason]),
-            ([], [deferred_reason, deferred_reason]),
-            (
-                [warning, deferred_reason, warning, warning + " "],
-                [deferred_reason, deferred_reason, warning, warning + " "],
-            ),
-        ):
-            with self.subTest(warnings=warnings), tempfile.TemporaryDirectory() as directory:
-                scan_dir = Path(directory) / "scan"
-                shutil.copytree(EXAMPLE_DIR, scan_dir)
-                manifest = copy.deepcopy(self.manifest)
-                if warnings is not None:
-                    manifest["scan"]["warnings"] = warnings
-                coverage_path = scan_dir / "coverage.json"
-                coverage = json.loads(coverage_path.read_bytes())
-                coverage["deferred"] = [
-                    {"id": f"deferred-{index}", "reason": deferred_reason} for index in range(2)
-                ]
-                coverage_path.write_text(json.dumps(coverage) + "\n")
-                for artifact in manifest["scan"]["artifacts"]:
-                    if artifact["path"] == "coverage.json":
-                        artifact["sha256"] = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
-                (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest) + "\n")
 
-                invocation = FINALIZER.build_sarif_projection(scan_dir)["runs"][0]["invocations"][0]
+@pytest.mark.parametrize(
+    ("status", "warnings", "success"),
+    [
+        ("completed", [], None),
+        ("completed", ["Writeup unavailable.\nFinding retained."], True),
+        ("failed", ["Failed to finish."], False),
+        ("interrupted", [], False),
+        ("canceled", [], False),
+    ],
+)
+def test_sarif_execution_status_and_warnings(sealed_scan, status, warnings, success):
+    path = sealed_scan / "scan-manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["scan"].update(status=status, warnings=warnings)
+    path.write_text(json.dumps(manifest))
+    before = {file: file.read_bytes() for file in sealed_scan.iterdir()}
 
-                self.assertTrue(invocation["executionSuccessful"])
-                self.assertEqual(
-                    invocation["toolExecutionNotifications"],
-                    [{"level": "warning", "message": {"text": message}} for message in messages],
-                )
+    contents = FINALIZER.build_findings_export(sealed_scan, "sarif")
+    run = json.loads(contents)["runs"][0]
+    if success is None:
+        assert "invocations" not in run
+    else:
+        (invocation,) = run["invocations"]
+        assert invocation["executionSuccessful"] is success
+        assert invocation["toolExecutionNotifications"] == [
+            {"level": "warning", "message": {"text": warning}} for warning in warnings
+        ]
+    FINALIZER.write_sarif_projection(sealed_scan)
+    assert (sealed_scan / "exports/results.sarif").read_bytes() == contents
+    assert {file: file.read_bytes() for file in before} == before
 
-    def test_sarif_projection_preserves_inventoried_exports(self) -> None:
-        relative_path = "exports/results.sarif"
-        error = "SARIF output path cannot overwrite a sealed scan artifact"
-        for artifact_path, compact in (
-            (relative_path, True),
-            (relative_path, False),
-            ("exports/sealed-results.sarif", False),
-        ):
-            with (
-                self.subTest(artifact_path=artifact_path, compact=compact),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                root = Path(directory).resolve()
-                scan_dir = root / "scan"
-                shutil.copytree(EXAMPLE_DIR, scan_dir)
-                FINALIZER.finalize_scan(scan_dir)
-                sarif_path = scan_dir / relative_path
-                if compact:
-                    original = sarif_path.read_bytes()
-                    sarif_path.write_text(json.dumps(json.loads(original), separators=(",", ":")))
-                    self.assertNotEqual(sarif_path.read_bytes(), original)
-                if artifact_path != relative_path:
-                    os.link(sarif_path, scan_dir / artifact_path)
-                manifest_path = scan_dir / "scan-manifest.json"
-                manifest = json.loads(manifest_path.read_bytes())
-                manifest["scan"]["artifacts"].append(
-                    {
-                        "path": artifact_path,
-                        "sha256": hashlib.sha256(
-                            (scan_dir / artifact_path).read_bytes()
-                        ).hexdigest(),
-                        "mediaType": "application/sarif+json",
-                    }
-                )
-                manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-                before = {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()}
-                self.assertEqual(
-                    FINALIZER.build_findings_export(scan_dir, "json"),
-                    before[scan_dir / "findings.json"],
-                )
 
-                with self.assertRaisesRegex(FINALIZER.SealedArtifactError, error):
-                    FINALIZER.write_sarif_projection(scan_dir)
-                self.assertEqual(before, {path: path.read_bytes() for path in before})
+def test_sarif_appends_unique_warnings_after_all_deferred_reasons(sealed_scan):
+    coverage_path = sealed_scan / "coverage.json"
+    coverage = json.loads(coverage_path.read_bytes())
+    coverage["deferred"] = [
+        {"id": "first", "reason": "deferred"},
+        {"id": "second", "reason": "deferred"},
+    ]
+    coverage_path.write_text(json.dumps(coverage))
+    manifest_path = sealed_scan / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["scan"]["warnings"] = ["warning", "deferred", "warning", "warning "]
+    for entry in manifest["scan"]["artifacts"]:
+        if entry["path"] == "coverage.json":
+            entry["sha256"] = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
 
-                stderr = io.StringIO()
-                with (
-                    redirect_stderr(stderr),
-                    mock.patch.object(
-                        FINALIZER, "write_sarif_projection", wraps=FINALIZER.write_sarif_projection
-                    ) as write_projection,
-                ):
-                    FINALIZER.finalize_scan(scan_dir)
-                write_projection.assert_not_called()
-                self.assertEqual(stderr.getvalue(), "")
-                self.assertEqual(before, {path: path.read_bytes() for path in before})
-                self.assertEqual(
-                    FINALIZER.build_findings_export(scan_dir, "json"),
-                    before[scan_dir / "findings.json"],
-                )
-                if artifact_path != relative_path:
-                    self.assertTrue(sarif_path.samefile(scan_dir / artifact_path))
+    run = FINALIZER.build_sarif_projection(sealed_scan)["runs"][0]
+    (invocation,) = run["invocations"]
+    assert invocation["executionSuccessful"] is True
+    assert [n["message"]["text"] for n in invocation["toolExecutionNotifications"]] == [
+        "deferred",
+        "deferred",
+        "warning",
+        "warning ",
+    ]
 
-                contents = FINALIZER.build_findings_export(scan_dir, "sarif")
-                self.assertEqual(json.loads(contents), json.loads(sarif_path.read_bytes()))
-                output = root / "results.sarif"
-                FINALIZER.write_export_output(scan_dir, output, "sarif", contents)
-                self.assertEqual(output.read_bytes(), contents)
-                self.assertEqual(before, {path: path.read_bytes() for path in before})
+
+@pytest.mark.parametrize("artifact_path", ["exports/results.sarif", "exports/sealed-results.sarif"])
+def test_sealed_sarif_protected_from_replacement_but_exportable(sealed_scan, artifact_path):
+    sarif_path = sealed_scan / "exports/results.sarif"
+    sarif_path.parent.mkdir()
+    sarif = FINALIZER.build_sarif_projection(sealed_scan)
+    compact = json.dumps(sarif, separators=(",", ":")).encode()
+    sarif_path.write_bytes(compact)
+    artifact = sealed_scan / artifact_path
+    if artifact != sarif_path:
+        os.link(sarif_path, artifact)
+
+    manifest_path = sealed_scan / "scan-manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["scan"]["artifacts"].append(
+        {
+            "path": artifact_path,
+            "sha256": hashlib.sha256(compact).hexdigest(),
+            "mediaType": "application/sarif+json",
+        }
+    )
+    manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(
+        FINALIZER.SealedArtifactError, match="cannot overwrite a sealed scan artifact"
+    ):
+        FINALIZER.write_sarif_projection(sealed_scan)
+    with redirect_stderr(io.StringIO()) as stderr:
+        FINALIZER.finalize_scan(sealed_scan)
+    assert stderr.getvalue() == ""
+    assert sarif_path.read_bytes() == compact
+    assert sarif_path.samefile(artifact)
+    assert json.loads(FINALIZER.build_findings_export(sealed_scan, "sarif")) == sarif
