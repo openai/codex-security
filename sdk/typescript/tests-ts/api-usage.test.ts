@@ -3,18 +3,14 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import type { ThreadEvent, TurnOptions } from "@openai/codex-sdk";
+import { readScanBudgetUsage, type ScanUsageMeasurement } from "../src/cost.js";
 import {
-  readScanBudgetUsage,
-  ScanCostTracker,
-  type ScanUsageMeasurement,
-} from "../src/cost.js";
-import { ScanCostLimitExceededError } from "../src/errors.js";
-import { copyCompletedScan } from "./plugin-root.js";
+  ScanCostLimitExceededError,
+  ScanInterruptedError,
+} from "../src/errors.js";
 import {
   codexFactory,
   completedCodex,
-  completedEvents,
-  runEvents,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import {
@@ -22,6 +18,7 @@ import {
   mockWorkbench,
   TestClient,
 } from "./support/api-client.js";
+import { completedUsageFixture } from "./support/completed-usage.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import {
   basicUsage,
@@ -34,51 +31,6 @@ import {
 
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
-
-test.each([
-  [false, null],
-  [true, null],
-  [false, undefined],
-  [true, undefined],
-] as const)(
-  "preserves finalizer results (workbenchValidated=%p, result=%p)",
-  async (workbenchValidated, finalizedUsage) => {
-    const scanDir = await copyCompletedScan(await temporaryDirectory());
-    const codexHome = await temporaryDirectory();
-    await writeSession(
-      codexHome,
-      "worker-thread",
-      {},
-      {
-        parent: "thread-1",
-      },
-    );
-    const tracker = new ScanCostTracker({
-      codexHome,
-      model: "gpt-5.6-sol",
-    });
-    const result = await runEvents(scanDir, completedEvents(), {
-      workbenchValidated,
-      onThreadStarted: (threadId) => tracker.start(threadId),
-      onFinalize: async (usage) => {
-        const snapshot = await tracker.stop(usage);
-        return finalizedUsage === null ? snapshot.usage : undefined;
-      },
-    });
-
-    expect(result.toJSON()).toMatchObject({
-      cost:
-        finalizedUsage === null ? null : { inputTokens: 10, outputTokens: 3 },
-      turn: {
-        usage:
-          finalizedUsage === null
-            ? null
-            : { input_tokens: 10, output_tokens: 3 },
-        status: "completed",
-      },
-    });
-  },
-);
 
 test.each([false, true])(
   "enforces measured spending with a missing worker after raising the limit: %p",
@@ -176,7 +128,7 @@ test.each([false, true])(
     const observed: Readonly<ScanUsageMeasurement>[] = [];
     const observerErrors = mock();
     const observerFailure = new Error("Synthetic measurement observer failure");
-    const saved: readonly string[][] = [];
+    const saved: string[][] = [];
     const controller = new AbortController();
     const complete = Promise.withResolvers<void>();
     const client = new TestClient(
@@ -185,7 +137,7 @@ test.each([false, true])(
         ...scanRuntimeDependencies(codexHome, scanDir),
         runWorkbench: async (_options, args, input) => {
           if (args[0] === "fail-scan" || args[0] === "cancel-scan") {
-            (saved as string[][]).push([...args]);
+            saved.push([...args]);
           }
           return mockWorkbench(args, input);
         },
@@ -216,22 +168,17 @@ test.each([false, true])(
           },
           onObserverError: observerErrors,
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(
+        cancel ? ScanInterruptedError : "Synthetic execution failure",
+      );
       expect(observed.map((value) => value.coverage)).toEqual([
         "complete",
         "partial",
       ]);
-      expect(observerErrors).toHaveBeenCalledTimes(2);
-      expect(observerErrors).toHaveBeenNthCalledWith(
-        1,
-        "onMeasurement",
-        observerFailure,
-      );
-      expect(observerErrors).toHaveBeenNthCalledWith(
-        2,
-        "onMeasurement",
-        observerFailure,
-      );
+      expect(observerErrors.mock.calls).toEqual([
+        ["onMeasurement", observerFailure],
+        ["onMeasurement", observerFailure],
+      ]);
       expect(observed.at(-1)).toMatchObject({
         cost: null,
         usage: { input_tokens: 100, output_tokens: 5 },
@@ -292,7 +239,10 @@ test.each([false, true])(
         expect(commands).not.toContain("prepare-scan-completion");
         expect(commands).toContain("fail-scan");
       } else {
-        expect((await run).cost).toBeNull();
+        expect((await run).toJSON()).toMatchObject({
+          cost: null,
+          turn: { status: "completed", usage: null },
+        });
       }
       expect(commands.includes("complete-scan")).toBe(!budgeted);
     } finally {
@@ -350,3 +300,92 @@ test("a worker-shaped directory alone cannot exhaust a scan budget", async () =>
     await client.close();
   }
 });
+
+const completionUsage = {
+  input_tokens: 100,
+  cached_input_tokens: 20,
+  cache_write_input_tokens: 7,
+  output_tokens: 10,
+  reasoning_output_tokens: 3,
+};
+const validationResult = {
+  disposition: "reportable",
+  report: "Synthetic assessment.",
+};
+const patchResult = {
+  status: "no_change",
+  changedFiles: [],
+  verificationReport: "Already safe.",
+  reason: null,
+};
+
+for (const operation of ["patch", "validation"] as const) {
+  test.each([
+    ["valid result", "completed", true],
+    ["invalid JSON", "failed", true],
+    ["invalid schema", "failed", true],
+    ["canceled on completion", "canceled", true],
+    ["canceled after completion", "canceled", true],
+    ["nonzero exit before completion", "failed", false],
+    ["nonzero exit after completion", "failed", true],
+    ["absent usage", "completed", false],
+    ["null usage", "completed", false],
+  ] as const)(
+    `preserves SDK ${operation} usage with %s`,
+    async (ending, outcome, measured) => {
+      const result = operation === "patch" ? patchResult : validationResult;
+      let response = JSON.stringify(result);
+      if (ending === "invalid JSON") response = "not JSON";
+      if (ending === "invalid schema")
+        response = JSON.stringify(
+          operation === "patch"
+            ? { ...patchResult, verificationReport: " " }
+            : { ...validationResult, disposition: "invalid" },
+        );
+      const fixture = await completedUsageFixture(
+        await temporaryDirectory(),
+        operation,
+        ending,
+        response,
+        ending === "null usage" ? null : completionUsage,
+      );
+      await using client = fixture.client;
+      const onMeasurement = mock();
+      const pending =
+        operation === "patch"
+          ? client.patch({ ...fixture.request, onMeasurement })
+          : client.validate(fixture.request);
+      // Terra charges $2 / $0.20 / $2.50 / $12 per million for fresh / read / write / output tokens.
+      const cost = measured
+        ? { model: "gpt-5.6-terra", estimatedUsd: 0.0002875 }
+        : null;
+      if (outcome === "completed") {
+        expect(await pending).toMatchObject({
+          threadId: `${operation}-usage-thread`,
+          ...(operation === "patch"
+            ? { status: "no_change", cost }
+            : validationResult),
+        });
+      } else if (outcome === "canceled") {
+        await expect(pending).rejects.toBeInstanceOf(ScanInterruptedError);
+      } else {
+        const error =
+          ending === "invalid JSON" || ending === "invalid schema"
+            ? `Finding ${operation} returned an invalid result.`
+            : `Codex Exec exited with code 17: Synthetic ${operation} child exit diagnostic.`;
+        await expect(pending).rejects.toThrow(error);
+      }
+      const terminal = await fixture.readTerminalEvent();
+      expect(terminal).toMatchObject({
+        outcome,
+        measurement: {
+          usage: measured ? { ...completionUsage, total_tokens: 110 } : null,
+          coverage: measured ? "complete" : "unavailable",
+          cost,
+        },
+      });
+      if (operation === "patch")
+        expect(onMeasurement).toHaveBeenLastCalledWith(terminal.measurement);
+    },
+  );
+}

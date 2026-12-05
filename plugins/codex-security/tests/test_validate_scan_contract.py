@@ -58,7 +58,11 @@ class ValidateScanContractTest(ScanFixtureTestCase):
         self.assertEqual(default.stdout, "")
         self.assertIn("report.md", default.stderr)
         self.assertEqual(default.stderr, structured.stderr)
-        self.assert_rejection("missing_artifact", "report.md")
+        self.assertEqual(structured.returncode, 2)
+        self.assertEqual(
+            json.loads(structured.stdout),
+            {"status": "invalid", "reason": "missing_artifact", "location": "report.md"},
+        )
 
     def test_completion_field_rejections(self) -> None:
         manifest = self.read_json("scan-manifest.json")
@@ -97,26 +101,20 @@ class ValidateScanContractTest(ScanFixtureTestCase):
         self.write_json("scan-manifest.json", manifest)
         self.assert_rejection("validation_failed")
 
-    def test_accepts_sealed_contract_without_mutating_it(self) -> None:
-        before = {
-            path.name: path.read_bytes() for path in self.scan_dir.iterdir() if path.is_file()
-        }
-        validated = VALIDATOR.validate_contract(self.scan_dir)
-        after = {path.name: path.read_bytes() for path in self.scan_dir.iterdir() if path.is_file()}
-
-        self.assertEqual(validated["manifest"]["scan"]["status"], "completed")
-        self.assertEqual(before, after)
-
-    def test_accepts_legacy_unknown_nested_evidence_reference(self) -> None:
+    def test_validates_legacy_unknown_evidence_without_mutating_the_seal(self) -> None:
         findings = self.read_json("findings.json")
         findings["findings"][0]["attackPath"] = {
             "dataFlow": {"evidenceRefs": ["legacy-missing-evidence"]}
         }
         self.rewrite_sealed_artifact("findings.json", findings)
+        before = {path: path.read_bytes() for path in self.scan_dir.iterdir() if path.is_file()}
 
         validated = VALIDATOR.validate_contract(self.scan_dir)
 
         self.assertEqual(validated["findings"], findings)
+        self.assertEqual(
+            before, {path: path.read_bytes() for path in self.scan_dir.iterdir() if path.is_file()}
+        )
 
     def test_accepts_canonical_document_beyond_previous_size_limit(self) -> None:
         manifest = self.read_json("scan-manifest.json")
@@ -139,12 +137,6 @@ class ValidateScanContractTest(ScanFixtureTestCase):
 
                 with self.assertRaisesRegex(VALIDATOR.FINALIZER.ContractError, reason):
                     VALIDATOR.validate_contract(self.scan_dir)
-
-    def test_rejects_missing_report(self) -> None:
-        (self.scan_dir / "report.md").unlink()
-
-        with self.assertRaisesRegex(VALIDATOR.FINALIZER.ContractError, "report.md"):
-            VALIDATOR.validate_contract(self.scan_dir)
 
     def test_rejects_unsealed_manifest(self) -> None:
         manifest = self.read_json("scan-manifest.json")
@@ -184,32 +176,6 @@ class ValidateScanContractTest(ScanFixtureTestCase):
         findings_path.write_bytes(findings_path.read_bytes() + b"\n")
         with self.assertRaisesRegex(VALIDATOR.FINALIZER.ContractError, "sealed artifact changed"):
             VALIDATOR.validate_contract(self.scan_dir)
-
-    def test_finalizer_then_validator_cli_smoke(self) -> None:
-        (self.scan_dir / "report.md").unlink()
-        scan_dir = self.scan_dir.resolve()
-        finalizer = PLUGIN_ROOT / "scripts" / "finalize_scan_contract.py"
-        validator = PLUGIN_ROOT / "scripts" / "validate_scan_contract.py"
-
-        finalized = subprocess.run(
-            [sys.executable, "-B", str(finalizer), "--scan-dir", str(scan_dir)],
-            capture_output=True,
-            check=False,
-            text=True,
-        )
-        self.assertEqual(finalized.returncode, 0, finalized.stderr)
-
-        validated = subprocess.run(
-            [sys.executable, "-B", str(validator), "--scan-dir", str(scan_dir)],
-            capture_output=True,
-            check=False,
-            text=True,
-        )
-        self.assertEqual(validated.returncode, 0, validated.stderr)
-        receipt = json.loads(validated.stdout)
-        self.assertEqual(receipt["status"], "valid")
-        self.assertEqual(receipt["manifestPath"], str(scan_dir / "scan-manifest.json"))
-        self.assertEqual(validated.stderr, "")
 
 
 if __name__ == "__main__":

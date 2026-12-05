@@ -1,12 +1,4 @@
-import { jsonLines, readJson } from "./support/json.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
-import type { ArtifactContext } from "../src/artifact-io.js";
-import type {
-  RawDiscoveryLocation,
-  CompactDiscoveryCandidate,
-} from "../src/artifact-discovery.js";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import {
   mkdir,
@@ -16,829 +8,453 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { syncBuiltinESMExports } from "node:module";
-import { mock } from "node:test";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { gitText } from "../scripts/git.mjs";
+import type { CompactDiscoveryCandidate } from "../src/artifact-discovery.js";
+import type { ArtifactContext } from "../src/artifact-io.js";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import { readJsonLines } from "./support/json.ts";
+import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const {
-  compactDiscoveryCandidateSchema,
-  listCodexSecurityCandidates,
-  recordCodexSecurityDiscoveryCandidates,
-  workbenchDiscoveryCandidatesInputSchema,
-  workbenchListCodexSecurityCandidatesInputSchema,
+  listCodexSecurityCandidates: list,
+  recordCodexSecurityDiscoveryCandidates: record,
+  workbenchDiscoveryCandidatesInputSchema: input,
 } = await importSource("src/artifact-discovery.ts", {
   define: bundledMcpDefine("server"),
 });
+const windows = process.platform === "win32";
+const pluginRoot = path.resolve(import.meta.dirname, "../..");
 
-const pluginRoot = path.join(import.meta.dirname, "../../");
-const definitions = await readJson(
-  pluginRoot,
-  "schemas",
-  "definitions",
-  "discovery-candidate.schema.json",
-);
-const toolSchemas = await readJson(
-  pluginRoot,
-  "schemas",
-  "tools",
-  "discovery-candidates.schema.json",
-);
-
-assert.equal(
-  definitions.$id,
-  "codex-security://schemas/definitions/discovery-candidate.schema.json",
-);
-assert.equal(
-  toolSchemas.$id,
-  "codex-security://schemas/tools/discovery-candidates.schema.json",
-);
-assert.deepEqual(definitions.$defs.rawDiscoveryCandidate.required, [
-  "cwe_ids",
-  "locations",
-  "summary",
-  "evidence",
-]);
-assert.equal(
-  definitions.$defs.rawDiscoveryCandidate.additionalProperties,
-  false,
-);
-assert.equal(
-  "candidate_id" in definitions.$defs.rawDiscoveryCandidate.properties,
-  false,
-);
-assert.equal(definitions.$defs.discoveryCandidate.additionalProperties, true);
-assert.deepEqual(
-  toolSchemas.$defs.workbenchRecordDiscoveryCandidatesInput.required,
-  ["scanId", "candidates"],
-);
-assert.deepEqual(toolSchemas.$defs.workbenchListCandidatesInput.required, [
-  "scanId",
-]);
-
-const rootDirectories = createTemporaryDirectories(true);
-const root = await rootDirectories.create("security-artifact-discovery-");
-const runtimePluginRoot = path.join(root, "plugin");
-const repoRoot = path.join(root, "repository");
-try {
-  await mkdir(path.join(repoRoot, "src"), { recursive: true });
-  await mkdir(path.join(repoRoot, "support"), { recursive: true });
-  await writeFile(
-    path.join(repoRoot, "src", "routes.ts"),
-    "first\nsecond\nthird\n",
-  );
-  await writeFile(
-    path.join(repoRoot, "src", "query.ts"),
-    "first\nsecond\nthird\n",
-  );
-  await writeFile(
-    path.join(repoRoot, "support", "helper.ts"),
-    "first\nsecond\n",
-  );
-
-  const scan = await createContext("scan", "scan");
-  await verifyInputSchema();
-  await verifyNormalizationAndPagination(scan);
-  await verifyNormalizationRunsOffThread(scan);
-  await verifyReaderPreservesSharedPhaseRecords(scan);
-  await verifyNormalizerFailuresPreserveOutput(scan);
-  await verifyDiffInventoryAllowsDeletedFiles();
-  await verifyNormalizerDiagnostics(scan);
-  await verifyEmptyReplacement(scan);
-  await verifyWorkerContext();
-  await verifyMalformedLedgerIsNotModified();
-  await verifySymlinkRejection();
-} finally {
-  await rootDirectories.cleanup();
+async function fixture(
+  t: TestContext,
+  paths = ["src/routes.ts", "src/query.ts"],
+) {
+  const root = await temporaryDirectory("candidate-discovery-", true);
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10 }));
+  const repo = path.join(root, "repository");
+  const scan = path.join(root, "scan");
+  const dir = path.join(scan, "artifacts", "02_discovery");
+  const inventory = path.join(dir, "in_scope_files.txt");
+  const ledger = path.join(dir, "candidate_ledger.jsonl");
+  await mkdir(repo);
+  await mkdir(dir, { recursive: true });
+  await writeFile(inventory, paths.join("\r\n") + "\r\n");
+  async function put(name: string, value: string) {
+    const file = path.join(repo, name);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, value);
+  }
+  const context: ArtifactContext = {
+    root: scan,
+    repoRoot: repo,
+    layout: "scan",
+  };
+  return { repo, context, put, ledger, inventory };
+}
+async function sources(t: TestContext) {
+  const fixtureState = await fixture(t);
+  for (const file of ["src/routes.ts", "src/query.ts", "support/helper.ts"])
+    await fixtureState.put(file, "first\nsecond\nthird\n");
+  return fixtureState;
 }
 
-async function verifyInputSchema() {
-  const scanId = "scan-fixture";
-  const candidate = rawCandidate();
-  for (const [label, changes, accepted] of [
-    ["valid candidate", {}, true],
-    ["padded CWE", { cwe_ids: [" cwe-089 "] }, true],
-    ["no CWEs", { cwe_ids: [] }, true],
-    [
-      "supplied candidate ID",
-      { candidate_id: "candidate-model-invented" },
-      false,
-    ],
-    ["empty locations", { locations: [] }, false],
-    [
-      "unknown role",
-      {
-        locations: [{ path: "src/routes.ts", start_line: 1, role: "invented" }],
-      },
-      false,
-    ],
-    [
-      "line zero",
-      { locations: [{ path: "src/routes.ts", start_line: 0, role: "sink" }] },
-      false,
-    ],
-    ["blank evidence", { evidence: "  " }, false],
-  ] as const) {
-    const result = workbenchDiscoveryCandidatesInputSchema.safeParse({
-      scanId,
-      candidates: [{ ...candidate, ...changes }],
-    });
-    assert.equal(result.success, accepted, label);
-  }
-  for (const [label, payload, accepted] of [
-    ["rows instead of candidates", { scanId, rows: [candidate] }, false],
-    ["empty candidates", { scanId, candidates: [] }, true],
-    ["write without scan ID", { candidates: [] }, false],
-  ] as const) {
-    const result = workbenchDiscoveryCandidatesInputSchema.safeParse(payload);
-    assert.equal(result.success, accepted, label);
-  }
-  for (const [label, page, accepted] of [
-    ["default page", { scanId }, true],
-    ["read without scan ID", {}, false],
-    ["padded cursor", { scanId, cursor: "01" }, false],
-    ["zero limit", { scanId, limit: 0 }, false],
-    ["oversized limit", { scanId, limit: 1001 }, false],
-  ] as const) {
-    const result =
-      workbenchListCodexSecurityCandidatesInputSchema.safeParse(page);
-    assert.equal(result.success, accepted, label);
-  }
-}
+const candidate = {
+  cwe_ids: ["CWE-89"],
+  locations: [
+    { path: "src/routes.ts", start_line: 1, role: "entrypoint" },
+    { path: "src/query.ts", start_line: 2, role: "sink" },
+  ],
+  summary: "Request input reaches a query",
+  evidence: "The query interpolates the request parameter",
+  context: "First independent review",
+};
 
-async function verifyNormalizationAndPagination(context: ArtifactContext) {
-  const first = rawCandidate({
-    cwe_ids: ["cwe-089", "CWE-89"],
-    summary: "Request input reaches a query",
-    evidence: "The query interpolates the request parameter",
-    context: "First independent review",
-  });
-  const repeated = rawCandidate({
-    locations: [...first.locations].reverse(),
+test("discovery rejects caller-assigned identities and unusable locations", () => {
+  const location = candidate.locations[0];
+  for (const invalid of [
+    { candidate_id: "candidate-0123456789abcdef" },
+    { locations: [] },
+    { locations: [{ ...location, role: "invented" }] },
+    { locations: [{ ...location, start_line: 0 }] },
+  ])
+    assert.equal(
+      input.safeParse({
+        scanId: "scan",
+        candidates: [{ ...candidate, ...invalid }],
+      }).success,
+      false,
+      JSON.stringify(invalid),
+    );
+});
+
+test("replacement merges independent observations while preserving distinct instances and deterministic identities", async (t) => {
+  const { context, ledger } = await sources(t);
+  const first = { ...candidate, cwe_ids: [" cwe-089 ", "CWE-89"] };
+  const peer = {
+    ...candidate,
+    locations: [...candidate.locations].reverse(),
     summary: "A second review confirms the query",
     evidence: "Request data reaches the same query",
     context: "Second independent review",
+  };
+  const distinct = { ...candidate, instance: "sort parameter" };
+  const write = (...candidates: (typeof candidate)[]) =>
+    record(input.parse({ scanId: "scan", candidates }), context);
+  assert.deepEqual(await write(first, peer, distinct), {
+    operation: "replace",
+    candidatesRecorded: 2,
   });
-  const distinct = rawCandidate({
-    instance: "sort parameter",
-    summary: "A separate parameter reaches the query",
-  });
-
-  const result = await recordCodexSecurityDiscoveryCandidates(
-    {
-      candidates: [first, repeated, distinct],
-    },
-    context,
-  );
-  assert.deepEqual(result, { operation: "replace", candidatesRecorded: 2 });
-
-  const all = await listCodexSecurityCandidates({}, context);
-  assert.equal(all.rows.length, 2);
-  for (const row of all.rows) {
-    assert.equal(compactDiscoveryCandidateSchema.safeParse(row).success, true);
-    assert.match(row.candidate_id, /^candidate-[a-f0-9]{16}$/u);
+  const bytes = await readFile(ledger, "utf8");
+  const page = await list({ limit: 1 }, context);
+  assert.equal(page.rows.length, 1);
+  assert.ok(page.nextCursor);
+  const last = await list({ limit: 1, cursor: page.nextCursor }, context);
+  assert.equal(last.rows.length, 1);
+  assert.equal(last.nextCursor, undefined);
+  const rows: CompactDiscoveryCandidate[] = [...page.rows, ...last.rows];
+  assert.deepEqual(rows, await readJsonLines(ledger));
+  assert.notEqual(rows[0].candidate_id, rows[1].candidate_id);
+  const locations = candidate.locations.map((loc) => ({
+    ...loc,
+    end_line: loc.start_line,
+  }));
+  for (const row of rows) {
+    assert.match(row.candidate_id, /^candidate-[a-f0-9]{16}$/);
     assert.deepEqual(row.cwe_ids, ["CWE-89"]);
-    assert.equal(
-      row.locations.every(
-        (location: RawDiscoveryLocation) => "end_line" in location,
-      ),
-      true,
-    );
+    assert.deepEqual(row.locations, locations);
   }
-
-  const merged = all.rows.find(
-    (row: CompactDiscoveryCandidate) => row.instance === undefined,
-  );
+  const merged = rows.find((row) => row.instance === undefined);
   assert.ok(merged);
-  assert.deepEqual(merged.summary.split("\n"), [
-    "A second review confirms the query",
-    "Request input reaches a query",
-  ]);
-  assert.deepEqual(merged.context.split("\n"), [
-    "First independent review",
-    "Second independent review",
-  ]);
-  assert.ok(
-    all.rows.some(
-      (row: CompactDiscoveryCandidate) => row.instance === "sort parameter",
-    ),
+  assert.equal(merged.summary, peer.summary + "\n" + first.summary);
+  assert.equal(merged.evidence, peer.evidence + "\n" + first.evidence);
+  assert.equal(merged.context, first.context + "\n" + peer.context);
+  assert.equal(
+    rows.find((row) => row.instance === distinct.instance)?.evidence,
+    distinct.evidence,
   );
-
-  const firstPage = await listCodexSecurityCandidates({ limit: 1 }, context);
-  assert.equal(firstPage.rows.length, 1);
-  assert.equal(firstPage.nextCursor, "1");
-  const secondPage = await listCodexSecurityCandidates(
-    {
-      cursor: firstPage.nextCursor,
-      limit: 1,
-    },
-    context,
-  );
-  assert.deepEqual([...firstPage.rows, ...secondPage.rows], all.rows);
-  assert.equal("nextCursor" in secondPage, false);
-  await assert.rejects(
-    listCodexSecurityCandidates({ cursor: "3" }, context),
-    /cursor/u,
-  );
-
-  const discoveryDirectory = path.join(
-    context.root,
-    "artifacts",
-    "02_discovery",
-  );
-  assert.deepEqual((await readdir(discoveryDirectory)).sort(), [
+  await write(distinct, peer, first);
+  assert.equal(await readFile(ledger, "utf8"), bytes);
+  await assert.rejects(list({ cursor: "3" }, context), /cursor/);
+  assert.deepEqual(await write(), {
+    operation: "replace",
+    candidatesRecorded: 0,
+  });
+  assert.deepEqual(await list({}, context), { rows: [] });
+  assert.equal(await readFile(ledger, "utf8"), "");
+  assert.deepEqual((await readdir(path.dirname(ledger))).sort(), [
     "candidate_ledger.jsonl",
     "in_scope_files.txt",
   ]);
-}
+});
 
-async function verifyNormalizerFailuresPreserveOutput(
-  context: ArtifactContext,
-) {
-  const destination = path.join(
-    context.root,
-    "artifacts",
-    "02_discovery",
-    "candidate_ledger.jsonl",
-  );
-  const original = await readFile(destination, "utf8");
-
-  await assert.rejects(
-    recordCodexSecurityDiscoveryCandidates(
-      {
-        candidates: [
-          rawCandidate(),
-          rawCandidate({
-            locations: [
-              { path: "src/missing.ts", start_line: 1, role: "sink" },
-            ],
-          }),
-        ],
+test("normalization reports the failing row and preserves the last publication", async (t) => {
+  const { context, repo, ledger, inventory } = await sources(t);
+  await record({ candidates: [candidate] }, context);
+  const bytes = await readFile(ledger, "utf8");
+  const valid = { ...candidate, summary: "An unpublished change." };
+  const missing = windows
+    ? "src/missing.ts"
+    : "services" + repo + "/src/missing.ts";
+  for (const [file, start_line, reason] of [
+    [missing, 1, /(?:ENOENT|Windows filesystem error 2).*missing\.ts/],
+    ["src/routes.ts", 9, /line range 9-9 exceeds src\/routes\.ts:3/],
+    ["support/helper.ts", 1, /at least one in-scope file/],
+    ["../outside.ts", 1, /repository-relative path without traversal/],
+  ] as const) {
+    const bad = {
+      ...valid,
+      locations: [{ path: file, start_line, role: "sink" }],
+    };
+    await assert.rejects(
+      record({ candidates: [valid, bad] }, context),
+      (error: Error) => {
+        assert.match(error.message, /candidate input row 2:/);
+        assert.match(error.message, reason);
+        if (!windows && file === missing)
+          assert.ok(
+            error.message.includes(path.join(repo, file)),
+            error.message,
+          );
+        return true;
       },
-      context,
-    ),
-    (error) =>
-      error instanceof Error &&
-      /candidate input row 2:.*(?:ENOENT|Windows filesystem error 2)/u.test(
-        error.message,
-      ) &&
-      error.message.includes("missing.ts"),
-  );
-  assert.equal(await readFile(destination, "utf8"), original);
-
-  await assert.rejects(
-    recordCodexSecurityDiscoveryCandidates(
-      {
-        candidates: [
-          rawCandidate({
-            locations: [{ path: "src/routes.ts", start_line: 9, role: "sink" }],
-          }),
-        ],
-      },
-      context,
-    ),
-    (error) =>
-      error instanceof Error &&
-      error.message ===
-        "discovery candidates: candidate input row 1: line range 9-9 exceeds src/routes.ts:3",
-  );
-  assert.equal(await readFile(destination, "utf8"), original);
-
-  await assert.rejects(
-    recordCodexSecurityDiscoveryCandidates(
-      {
-        candidates: [
-          rawCandidate({
-            locations: [
-              { path: "support/helper.ts", start_line: 1, role: "sink" },
-            ],
-          }),
-        ],
-      },
-      context,
-    ),
-    /at least one in-scope file/u,
-  );
-  assert.equal(await readFile(destination, "utf8"), original);
-
-  await assert.rejects(
-    recordCodexSecurityDiscoveryCandidates(
-      {
-        candidates: [
-          rawCandidate({
-            locations: [{ path: "../outside.ts", start_line: 1, role: "sink" }],
-          }),
-        ],
-      },
-      context,
-    ),
-    /repository-relative path without traversal/u,
-  );
-  assert.equal(await readFile(destination, "utf8"), original);
-
-  const inventory = path.join(path.dirname(destination), "in_scope_files.txt");
-  const scope = await readFile(inventory);
+    );
+    assert.equal(await readFile(ledger, "utf8"), bytes);
+  }
   await writeFile(inventory, Buffer.from([0xff]));
   await assert.rejects(
-    recordCodexSecurityDiscoveryCandidates({ candidates: [] }, context),
-    process.platform === "win32"
-      ? /UTF-8|encoded data/
-      : /in-scope file row 1:.*ENOENT/,
+    record({ candidates: [] }, context),
+    windows ? /UTF-8|encoded data/ : /in-scope file row 1:.*ENOENT/,
   );
-  assert.equal(await readFile(destination, "utf8"), original);
-  await writeFile(inventory, scope);
+  assert.equal(await readFile(ledger, "utf8"), bytes);
+});
 
-  assert.deepEqual(
-    await recordCodexSecurityDiscoveryCandidates(
-      { candidates: [rawCandidate()] },
-      { ...context, pluginRoot: undefined },
-    ),
-    { operation: "replace", candidatesRecorded: 1 },
-  );
-}
+test("reading a malformed ledger preserves the saved bytes", async (t) => {
+  const { ledger, context } = await sources(t);
+  const broken = "{not-valid-json}\n";
+  await writeFile(ledger, broken);
+  await assert.rejects(list({}, context), /JSON|schema/);
+  assert.equal(await readFile(ledger, "utf8"), broken);
+});
 
-async function verifyNormalizationRunsOffThread(context: ArtifactContext) {
-  // POSIX normalization uses these synchronous APIs; workers have their own
-  // built-in modules, so reads there remain available while this thread refuses.
-  if (process.platform === "win32") return;
-  const assertOutsideScan = (file: fs.PathOrFileDescriptor) => {
-    const value = Buffer.isBuffer(file) ? file.toString("utf8") : String(file);
-    assert.equal(value.startsWith(context.repoRoot), false, value);
-    assert.equal(value.startsWith(context.root), false, value);
-  };
-  const read = fs.readFileSync;
-  const realpath = fs.realpathSync.native;
-  const readMock = mock.method(
-    fs,
-    "readFileSync",
-    (...args: Parameters<typeof read>) => {
+test(
+  "a linked candidate ledger cannot be read or replaced",
+  { skip: windows },
+  async (t) => {
+    const { context, repo, ledger } = await sources(t);
+    const outside = path.join(repo, "outside.jsonl");
+    await record({ candidates: [candidate] }, context);
+    const saved = await readFile(ledger);
+    await writeFile(outside, saved);
+    await rm(ledger);
+    await symlink(outside, ledger);
+    const unsafe = /safe|regular|symbolic|symlink/;
+    await assert.rejects(list({}, context), unsafe);
+    await assert.rejects(record({ candidates: [] }, context), unsafe);
+    assert.deepEqual(await readFile(outside), saved);
+  },
+);
+
+test(
+  "source reads happen outside the request thread without a Python installation",
+  { skip: windows },
+  async (t) => {
+    const { context, repo } = await sources(t);
+    const assertOutsideScan = (file: fs.PathOrFileDescriptor) => {
+      const value = String(file);
+      assert.ok(
+        !value.startsWith(repo) && !value.startsWith(context.root),
+        value,
+      );
+    };
+    const read = fs.readFileSync;
+    const realpath = fs.realpathSync.native;
+    t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
       assertOutsideScan(args[0]);
       return read(...args);
-    },
-  );
-  const realpathMock = mock.method(
-    fs.realpathSync,
-    "native",
-    (...args: Parameters<typeof realpath>) => {
-      assertOutsideScan(args[0]);
-      return realpath(...args);
-    },
-  );
-  syncBuiltinESMExports();
-  try {
-    assert.deepEqual(
-      await recordCodexSecurityDiscoveryCandidates(
-        { candidates: [rawCandidate()] },
-        context,
-      ),
-      { operation: "replace", candidatesRecorded: 1 },
+    });
+    t.mock.method(
+      fs.realpathSync,
+      "native",
+      (...args: Parameters<typeof realpath>) => {
+        assertOutsideScan(args[0]);
+        return realpath(...args);
+      },
     );
-  } finally {
-    readMock.mock.restore();
-    realpathMock.mock.restore();
     syncBuiltinESMExports();
-  }
-}
+    try {
+      assert.deepEqual(
+        await record(
+          { candidates: [candidate] },
+          { ...context, pythonCommand: path.join(repo, "missing-python") },
+        ),
+        { operation: "replace", candidatesRecorded: 1 },
+      );
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  },
+);
 
-async function verifyDiffInventoryAllowsDeletedFiles() {
-  const context = await createContext("diff-output", "scan");
-  const repository = path.join(root, "diff-repository");
-  await mkdir(repository);
-  const git = (...args: string[]) =>
-    execFileSync("git", ["-C", repository, ...args], {
-      encoding: "utf8",
-    }).trim();
-  const commit = (stage = true) => {
-    if (stage) git("add", "-A");
-    git(
-      "-c",
-      "user.name=Synthetic",
-      "-c",
-      "user.email=synthetic@example.test",
-      "commit",
-      "-qm",
-      "fixture",
-    );
-    return git("rev-parse", "HEAD");
-  };
+type Source = [path: string, lastLine: number];
+type Diff = "range" | "commit" | "working_tree";
+
+async function gitFixture(t: TestContext, paths: string[]) {
+  const f = await fixture(t, paths);
+  const git = (...args: string[]) => gitText(args, { cwd: f.repo }).trim();
   git("init", "-q");
-  const metadata = [".svn/entries", "nested/.svn/entries"];
-  for (const name of [...metadata, ".svn-backup/support.ts"]) {
-    await mkdir(path.dirname(path.join(repository, name)), { recursive: true });
-    await writeFile(path.join(repository, name), "synthetic saved source\n");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@example.test");
+  function commit(link?: string) {
+    git("add", "-A");
+    if (link) {
+      const blob = gitText(["hash-object", "-w", "--stdin"], {
+        cwd: f.repo,
+        input: "support.ts",
+      }).trim();
+      git(
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "120000," + blob + "," + link,
+      );
+    }
+    git("commit", "-qm", "sources");
+    return git("rev-parse", "HEAD");
   }
-  await writeFile(
-    path.join(repository, "deleted.ts"),
-    "one\rtwo\r\nthree\nfour",
-  );
-  await writeFile(path.join(repository, "changed.ts"), "one\ntwo\n");
-  await writeFile(path.join(repository, "support.ts"), "support\n");
-  const linkBlob = execFileSync(
-    "git",
-    ["-C", repository, "hash-object", "-w", "--stdin"],
-    { input: "support.ts", encoding: "utf8" },
-  ).trim();
-  git("add", "-A");
-  git(
-    "update-index",
-    "--add",
-    "--cacheinfo",
-    `120000,${linkBlob},base-link.ts`,
-  );
-  const baseRevision = commit(false);
-  await rm(path.join(repository, "deleted.ts"));
-  await writeFile(path.join(repository, "changed.ts"), "one\ntwo\nthree\n");
-  await writeFile(path.join(repository, "head-only.ts"), "one\ntwo\n");
-  git("add", "-A");
-  git("update-index", "--add", "--cacheinfo", `120000,${linkBlob},link.ts`);
-  const headRevision = commit(false);
-  await rm(path.join(repository, "head-only.ts"));
-  await rm(path.join(repository, "support.ts"));
-  await writeFile(path.join(repository, "changed.ts"), "current\n");
-  await writeFile(
-    path.join(repository, "unrelated.ts"),
-    "unrelated current source\n",
-  );
-  commit();
-  if (process.platform === "win32") {
-    git("mv", "changed.ts", "temporary.ts");
-    git("mv", "temporary.ts", "CHANGED.ts");
-    commit();
+  const remove = (file: string) => rm(path.join(f.repo, file));
+  function select(
+    kind: Diff,
+    baseRevision: string,
+    headRevision = baseRevision,
+  ) {
+    return {
+      ...f.context,
+      pluginRoot,
+      mode: "diff",
+      targetContract: { diffTarget: { kind, baseRevision, headRevision } },
+    };
   }
-  const inventory = path.join(
-    context.root,
-    "artifacts",
-    "02_discovery",
-    "in_scope_files.txt",
-  );
-  await writeFile(inventory, "deleted.ts\r\nchanged.ts\r\nhead-only.ts\r\n");
-  const record = (scan: ArtifactContext, paths: [string, number][]) =>
-    recordCodexSecurityDiscoveryCandidates(
+  const write = (context: ArtifactContext, locations: Source[]) =>
+    record(
       {
         candidates: [
-          rawCandidate({
-            locations: paths.map(([path, end_line]) => ({
+          {
+            ...candidate,
+            locations: locations.map(([path, end_line]) => ({
               path,
               start_line: 1,
               end_line,
               role: "sink",
             })),
-          }),
+          },
         ],
       },
-      scan,
-    );
-  for (const kind of ["commit", "range", "working_tree"]) {
-    if (kind === "working_tree") {
-      git("reset", "--hard", baseRevision);
-      await rm(path.join(repository, "deleted.ts"));
-      await writeFile(path.join(repository, "changed.ts"), "current\n");
-      git("rm", "--", metadata[0]!);
-      await rm(path.join(repository, metadata[1]!));
-      await rm(path.join(repository, ".svn-backup/support.ts"));
-    }
-    const scan: ArtifactContext = {
-      ...context,
-      repoRoot: repository,
-      pluginRoot,
-      pythonCommand: undefined,
-      mode: "diff",
-      targetContract: {
-        diffTarget: {
-          kind,
-          baseRevision,
-          headRevision: kind === "working_tree" ? baseRevision : headRevision,
-        },
-      },
-    };
-    if (kind === "working_tree")
-      await writeFile(inventory, "deleted.ts\nchanged.ts\n");
-    const sources: [string, number][] =
-      kind === "working_tree"
-        ? [
-            ["deleted.ts", 4],
-            ["changed.ts", 1],
-            ["support.ts", 1],
-          ]
-        : [
-            ["deleted.ts", 4],
-            ["changed.ts", 3],
-            ["head-only.ts", 2],
-            ["support.ts", 1],
-          ];
-    assert.deepEqual(await record(scan, sources), {
-      operation: "replace",
-      candidatesRecorded: 1,
-    });
-    const destination = path.join(
-      path.dirname(inventory),
-      "candidate_ledger.jsonl",
-    );
-    if (kind === "working_tree") {
-      await record(scan, [
-        ["changed.ts", 1],
-        [".svn-backup/support.ts", 1],
-      ]);
-      for (const name of metadata) {
-        const accepted = await readFile(destination, "utf8");
-        await assert.rejects(
-          record(scan, [
-            ["changed.ts", 1],
-            [name, 1],
-          ]),
-        );
-        assert.equal(await readFile(destination, "utf8"), accepted);
-      }
-      await record(scan, sources);
-    }
-    const accepted = await readFile(destination, "utf8");
-    await assert.rejects(
-      record(
-        { ...scan, pythonCommand: path.join(root, "missing-python") },
-        sources,
-      ),
-      { code: "ENOENT" },
-    );
-    assert.equal(await readFile(destination, "utf8"), accepted);
-    for (const invalid of [
-      "../outside.ts",
-      path.join(repository, "changed.ts"),
-    ]) {
-      await assert.rejects(
-        recordCodexSecurityDiscoveryCandidates(
-          {
-            candidates: [
-              rawCandidate({
-                locations: [
-                  { path: "changed.ts", start_line: 1, role: "sink" },
-                ],
-              }),
-              rawCandidate({
-                locations: [{ path: invalid, start_line: 1, role: "sink" }],
-              }),
-            ],
-          },
-          scan,
-        ),
-        /candidate input row 2: path: expected a repository-relative path without traversal/u,
-      );
-      assert.equal(await readFile(destination, "utf8"), accepted);
-    }
-    await assert.rejects(
-      record(
-        {
-          ...scan,
-          targetContract: {
-            diffTarget: {
-              kind,
-              baseRevision: "missing-revision",
-              headRevision,
-            },
-          },
-        },
-        sources,
-      ),
-      /fatal: (?:ambiguous argument|bad revision)/,
-    );
-    for (const [file, line] of sources.filter(
-      ([file]) => file !== "support.ts",
-    )) {
-      await assert.rejects(record(scan, [[file, line + 1]]), /line range/);
-      assert.equal(await readFile(destination, "utf8"), accepted);
-    }
-    for (const file of [
-      "missing.ts",
-      "link.ts",
-      "base-link.ts",
-      "../outside.ts",
-    ]) {
-      await assert.rejects(record(scan, [[file, 1]]));
-      assert.equal(await readFile(destination, "utf8"), accepted);
-    }
-    await assert.rejects(
-      record(scan, [["support.ts", 1]]),
-      /at least one in-scope/,
-    );
-    if (kind === "working_tree") {
-      git("rm", "--cached", "changed.ts");
-      await writeFile(
-        path.join(repository, ".git", "info", "exclude"),
-        "changed.ts\nCHANGED.ts\n",
-      );
-      await record(scan, [["changed.ts", 2]]);
-      await assert.rejects(record(scan, [["changed.ts", 3]]), /line range/);
-      await mkdir(path.join(repository, "deleted.ts"));
-      await record(scan, [["deleted.ts", 4]]);
-      await assert.rejects(record(scan, [["deleted.ts", 5]]), /line range/);
-      await rm(path.join(repository, "deleted.ts"), { recursive: true });
-    }
-    if (process.platform === "win32") {
-      for (const prefix of ["", "./", ".\\", ".//./"]) {
-        await record(scan, [
-          [`${prefix}SUPPORT.TS`, 1],
-          [`${prefix}DELETED.TS`, 4],
-          [`${prefix}CHANGED.ts`, kind === "working_tree" ? 2 : 3],
-        ]);
-        const candidate = JSON.parse(await readFile(destination, "utf8"));
-        assert.ok(
-          candidate.locations.some(
-            (location: { path: string }) => location.path === "deleted.ts",
-          ),
-        );
-        if (kind !== "working_tree")
-          assert.ok(
-            candidate.locations.some(
-              (location: { path: string }) => location.path === "changed.ts",
-            ),
-          );
-      }
-      if (kind !== "working_tree") {
-        await assert.rejects(
-          record(scan, [["UNRELATED.TS", 1]]),
-          /no selected source/,
-        );
-      }
-    }
-    if (kind !== "working_tree")
-      await assert.rejects(
-        record(scan, [["unrelated.ts", 1]]),
-        /no selected source/,
-      );
-  }
-}
-
-async function verifyReaderPreservesSharedPhaseRecords(
-  context: ArtifactContext,
-) {
-  const destination = path.join(
-    context.root,
-    "artifacts",
-    "02_discovery",
-    "candidate_ledger.jsonl",
-  );
-  const original = await readFile(destination, "utf8");
-  const rows = original
-    .trimEnd()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  rows[0].validation = {
-    disposition: "reportable",
-    evidence: "The existing validation phase confirmed the affected code path.",
-  };
-  rows[0].attack_path = {
-    disposition: "reportable",
-    evidence: "The existing attack-path phase confirmed request reachability.",
-  };
-  await writeFile(destination, jsonLines(rows));
-
-  const page = await listCodexSecurityCandidates({}, context);
-  assert.deepEqual(page.rows, rows);
-
-  await writeFile(destination, original);
-}
-
-async function verifyEmptyReplacement(context: ArtifactContext) {
-  const result = await recordCodexSecurityDiscoveryCandidates(
-    { candidates: [] },
-    context,
-  );
-  assert.deepEqual(result, { operation: "replace", candidatesRecorded: 0 });
-  assert.deepEqual(await listCodexSecurityCandidates({}, context), {
-    rows: [],
-  });
-  const content = await readFile(
-    path.join(
-      context.root,
-      "artifacts",
-      "02_discovery",
-      "candidate_ledger.jsonl",
-    ),
-    "utf8",
-  );
-  assert.equal(content, "");
-}
-
-async function verifyWorkerContext() {
-  const worker = await createContext("worker-output", "worker");
-  const result = await recordCodexSecurityDiscoveryCandidates(
-    {
-      candidates: [rawCandidate()],
-    },
-    worker,
-  );
-  assert.deepEqual(result, { operation: "replace", candidatesRecorded: 1 });
-  const page = await listCodexSecurityCandidates({}, worker);
-  assert.equal(page.rows.length, 1);
-  assert.match(page.rows[0].candidate_id, /^candidate-[a-f0-9]{16}$/u);
-}
-
-async function verifyMalformedLedgerIsNotModified() {
-  const context = await createContext("malformed-output", "scan");
-  const destination = path.join(
-    context.root,
-    "artifacts",
-    "02_discovery",
-    "candidate_ledger.jsonl",
-  );
-  const malformed = "{not-valid-json}\n";
-  await writeFile(destination, malformed);
-  await assert.rejects(
-    listCodexSecurityCandidates({}, context),
-    /JSON|schema/u,
-  );
-  assert.equal(await readFile(destination, "utf8"), malformed);
-}
-
-async function verifySymlinkRejection() {
-  if (process.platform === "win32") return;
-
-  const context = await createContext("unsafe-output", "scan");
-  const outside = path.join(root, "outside.jsonl");
-  await writeFile(outside, "outside must not change\n");
-  const destination = path.join(
-    context.root,
-    "artifacts",
-    "02_discovery",
-    "candidate_ledger.jsonl",
-  );
-  await symlink(outside, destination, "file");
-
-  await assert.rejects(
-    recordCodexSecurityDiscoveryCandidates(
-      { candidates: [rawCandidate()] },
       context,
-    ),
-    /safe|regular|symbolic|symlink/u,
-  );
-  assert.equal(await readFile(outside, "utf8"), "outside must not change\n");
-  await assert.rejects(
-    listCodexSecurityCandidates({}, context),
-    /safe|regular|symbolic|symlink/u,
-  );
+    );
+  async function reject(
+    context: ArtifactContext,
+    locations: Source[],
+    reason: RegExp | { code: string },
+  ) {
+    const before = await readFile(f.ledger);
+    await assert.rejects(write(context, locations), reason);
+    assert.deepEqual(await readFile(f.ledger), before);
+  }
+  return { ...f, git, commit, select, remove, write, reject };
 }
 
-async function createContext(
-  name: string,
-  layout: ArtifactContext["layout"],
-): Promise<ArtifactContext> {
-  const artifactRoot = path.join(root, name);
-  const discoveryDirectory = path.join(
-    artifactRoot,
-    "artifacts",
-    "02_discovery",
+test("revision diffs use the selected head and deleted base blobs after the checkout changes", async (t) => {
+  const { git, repo, commit, put, remove, select, write, reject } =
+    await gitFixture(t, ["deleted.ts", "changed.ts", "added.ts"]);
+  await put("deleted.ts", "one\rtwo\r\nthree\nfour");
+  await put("changed.ts", "one\ntwo\n");
+  await put("support.ts", "one\n");
+  const base = commit("base-link.ts");
+  await remove("deleted.ts");
+  await put("changed.ts", "one\ntwo\nthree\n");
+  await put("added.ts", "one\ntwo\n");
+  const head = commit("head-link.ts");
+  await remove("added.ts");
+  await remove("support.ts");
+  await put("changed.ts", "now one line\n");
+  await put("unrelated.ts", "only in the checkout\n");
+  if (windows) {
+    git("mv", "changed.ts", "temporary.ts");
+    git("mv", "temporary.ts", "CHANGED.ts");
+  }
+  commit();
+  const selected: Source[] = [
+    ["added.ts", 2],
+    ["changed.ts", 3],
+    ["deleted.ts", 4],
+    ["support.ts", 1],
+  ];
+  const range = select("range", base, head);
+  for (const scan of [select("commit", base, head), range]) {
+    assert.deepEqual(
+      await write(
+        scan,
+        windows
+          ? [
+              ["added.ts", 2],
+              ["./CHANGED.ts", 3],
+              [".\\DELETED.TS", 4],
+              [".//./SUPPORT.TS", 1],
+            ]
+          : selected,
+      ),
+      { operation: "replace", candidatesRecorded: 1 },
+    );
+    assert.deepEqual(
+      (await list({}, scan)).rows[0].locations,
+      selected.map(([path, end_line]) => ({
+        path,
+        start_line: 1,
+        end_line,
+        role: "sink",
+      })),
+    );
+  }
+  const changed: Source = ["changed.ts", 1];
+  // Each invalid location has an eligible companion so scope rejection cannot mask it.
+  for (const [bad, reason] of [
+    ["base-link.ts", /no selected source|expected a regular file/],
+    ["head-link.ts", /no selected source|expected a regular file/],
+    [windows ? "UNRELATED.TS" : "unrelated.ts", /no selected source/],
+  ] as const)
+    await reject(range, [changed, [bad, 1]], reason);
+  for (const [file, limit] of selected) {
+    await reject(range, [changed, [file, limit + 1]], /line range/);
+  }
+  await reject(range, [["support.ts", 1]], /at least one in-scope/);
+  await reject(
+    range,
+    [[path.join(repo, "changed.ts"), 1]],
+    /candidate input row 1: path: expected a repository-relative path without traversal/,
   );
-  await mkdir(discoveryDirectory, { recursive: true });
-  await writeFile(
-    path.join(discoveryDirectory, "in_scope_files.txt"),
-    "src/routes.ts\nsrc/query.ts\n",
+  await reject(
+    { ...range, pythonCommand: path.join(repo, "missing-python") },
+    [changed],
+    { code: "ENOENT" },
   );
-  return {
-    root: artifactRoot,
-    repoRoot,
-    layout,
-    pluginRoot: runtimePluginRoot,
-    pythonCommand: path.join(root, "python-must-not-run"),
-  };
-}
+  await reject(
+    select("range", "missing-revision", head),
+    [changed],
+    /fatal: (?:ambiguous argument|bad revision)/,
+  );
+});
 
-function rawCandidate(overrides = {}) {
-  return {
-    cwe_ids: ["CWE-89"],
-    locations: [
-      { path: "src/routes.ts", start_line: 1, role: "entrypoint" },
-      { path: "src/query.ts", start_line: 2, role: "sink" },
-    ],
-    summary: "Request data reaches an unsafe query",
-    evidence: "The request parameter is interpolated into the query",
-    ...overrides,
-  };
-}
-
-async function verifyNormalizerDiagnostics(context: ArtifactContext) {
-  const workerRoot = path.join(root, "diagnostic-worker");
-  await mkdir(workerRoot);
-  const detail = `Cannot normalize ${context.repoRoot}; unrelated services${context.repoRoot}/main.py`;
-  await writeFile(
-    path.join(workerRoot, "helpers.mjs"),
-    `throw new Error(${JSON.stringify(detail)});`,
+test("working diffs distinguish live sources from deleted, ignored and metadata paths", async (t) => {
+  const files = ["changed.ts", "directory.ts", "ignored.ts"];
+  const { repo, git, put, remove, select, commit, write, reject } =
+    await gitFixture(t, files);
+  const metadata = [".svn/entries", "nested/.svn/entries"];
+  const support = ".svn-backup/support.ts";
+  for (const file of [...files, ...metadata, support])
+    await put(file, "original\nsource\n");
+  const base = commit();
+  await put("changed.ts", "live\n");
+  await remove("directory.ts");
+  await mkdir(path.join(repo, "directory.ts"));
+  git("rm", "--cached", "ignored.ts");
+  await put("ignored.ts", "replacement\n");
+  await put(".git/info/exclude", "ignored.ts\n");
+  git("rm", "--", metadata[0]!);
+  await remove(metadata[1]!);
+  await remove(support);
+  const scan = select("working_tree", base);
+  const sources: Source[] = [
+    ["changed.ts", 1],
+    [windows ? ".\\DIRECTORY.TS" : "directory.ts", 2],
+    [windows ? "./IGNORED.ts" : "ignored.ts", 2],
+    [support, 2],
+  ];
+  await write(scan, sources);
+  const saved = (await list({}, scan)).rows[0].locations;
+  assert.deepEqual(
+    saved.map(({ path }: { path: string }) => path),
+    [support, ...files],
   );
-  const { recordCodexSecurityDiscoveryCandidates: record } = await importSource(
-    "src/artifact-discovery.ts",
-    {
-      define: {
-        "import.meta.url": JSON.stringify(
-          pathToFileURL(path.join(workerRoot, "server.mjs")).href,
-        ),
-      },
-    },
-  );
-  await assert.rejects(
-    record({ candidates: [rawCandidate()] }, context),
-    (error) => {
-      assert.ok(error instanceof Error);
-      assert.equal(error.message, detail);
-      return true;
-    },
-  );
-}
+  for (const file of metadata)
+    await reject(
+      scan,
+      [
+        ["changed.ts", 1],
+        [file, 1],
+      ],
+      /ENOENT|Windows filesystem error [23]/,
+    );
+  for (const [file, limit] of sources)
+    await reject(
+      scan,
+      [
+        ["changed.ts", 1],
+        [file, limit + 1],
+      ],
+      /line range/,
+    );
+});

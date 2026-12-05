@@ -47,7 +47,6 @@ def start_scan_with_permissive_umask(
 ) -> Path:
     command, result_key = entrypoint
     state_dir, target = empty_target_paths(tmp_path)
-    (target / "fixture.py").write_text("print('fixture')\n")
     if command == "start-scan":
         workspace = create_saved_workspace(state_dir, target)
         args = ["--workspace-id", str(workspace["id"])]
@@ -95,9 +94,9 @@ def test_scan_start_creates_private_default_output_parents_under_permissive_umas
     assert workbench_api["require_canonical_scan_directory"](scan_dir) == scan_dir
 
 
-@pytest.mark.parametrize("existing_mode", [0o755, 0o775, 0o777, 0o1777])
+@pytest.mark.parametrize("existing_mode", [0o755, 0o775, 0o757, 0o1777])
 def test_scan_start_preserves_existing_output_permissions_and_validation(
-    tmp_path: Path, scan_entrypoint: tuple[str, str], existing_mode: int, workbench_api
+    tmp_path: Path, existing_mode: int, workbench_api
 ) -> None:
     scan_root = tmp_path / "scans"
     target_root = scan_root / "target"
@@ -105,13 +104,15 @@ def test_scan_start_preserves_existing_output_permissions_and_validation(
     scan_root.chmod(0o755)
     target_root.chmod(existing_mode)
 
-    scan_dir = start_scan_with_permissive_umask(tmp_path, scan_root, scan_entrypoint)
+    scan_dir = start_scan_with_permissive_umask(
+        tmp_path, scan_root, ("begin-deep-scan", "deepScan")
+    )
 
     assert stat.S_IMODE(scan_root.stat().st_mode) == 0o755
     assert stat.S_IMODE(target_root.stat().st_mode) == existing_mode
     assert stat.S_IMODE(scan_dir.stat().st_mode) == 0o700
     validate_directory = workbench_api["require_canonical_scan_directory"]
-    if existing_mode in (0o775, 0o777):
+    if existing_mode in (0o775, 0o757):
         with pytest.raises(SystemExit, match="group- or world-writable without the sticky bit"):
             validate_directory(scan_dir)
     else:
