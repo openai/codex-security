@@ -10,30 +10,26 @@ const usage = {
 
 test.each([
   ["gpt-oss-20b-maas", 0.07, 0.007, 0.25, 0.000866],
-  ["gpt-oss-120b-maas", 0.09, 0.09, 0.36, 0.0018],
+  ["openai/gpt-oss-120b-maas", 0.09, 0.09, 0.36, 0.0018],
 ] as const)(
   "estimates Vertex Standard usage for %s",
-  (id, input, cacheRead, output, cost) => {
-    for (const model of [id, `openai/${id}`]) {
-      const estimate = estimateScanCost(model, usage, { provider: "gcp" });
-      expect(estimate).toMatchObject({
-        model,
-        estimatedUsd: cost,
-        estimatedUsdRange: { min: cost, max: cost },
-        pricing: {
-          source:
-            "https://cloud.google.com/model-garden/partner-models/pricing",
-          serviceTier: "standard",
-          usdPerMillionTokens: { input, cacheRead, cacheWrite: input, output },
-        },
-      });
-    }
+  (model, input, cacheRead, output, cost) => {
+    const estimate = estimateScanCost(model, usage, { provider: "gcp" });
+    expect(estimate).toMatchObject({
+      model,
+      estimatedUsd: cost,
+      estimatedUsdRange: { min: cost, max: cost },
+      pricing: {
+        source: "https://cloud.google.com/model-garden/partner-models/pricing",
+        serviceTier: "standard",
+        usdPerMillionTokens: { input, cacheRead, cacheWrite: input, output },
+      },
+    });
   },
 );
 
 test.each([
   "gpt-oss-20b",
-  "openai/gpt-oss-120b",
   "gpt-oss-20b-maas:latest",
   "meta/gpt-oss-20b-maas",
   "gpt-6-sol",

@@ -31,36 +31,34 @@ export async function completedUsageFixture(
     CODEX_SECURITY_STATE_DIR: state,
     OPENAI_API_KEY: `synthetic-${operation}-usage-key`,
   };
-  const usage =
-    ending === "null usage"
-      ? null
-      : ending === "absent usage" || ending === "nonzero exit before completion"
-        ? undefined
-        : receipt;
-  const canceled =
-    ending === "canceled after completion" ||
-    ending === "canceled on completion";
-  const failedExit = ending.startsWith("nonzero exit");
+  const events = [
+    { type: "thread.started", thread_id: `${operation}-usage-thread` },
+    {
+      type: "item.completed",
+      item: { id: "result", type: "agent_message", text: response },
+    },
+    {
+      type: "turn.completed",
+      usage: ending === "absent usage" ? undefined : receipt,
+    },
+  ];
+  if (ending === "nonzero exit before completion") events.pop();
   const childScript = join(root, `${operation}-child.mjs`);
   await writeFile(
     childScript,
-    [
-      "for await (const _chunk of process.stdin) {}",
-      "const send = (event) => console.log(JSON.stringify(event));",
-      `send({ type: "thread.started", thread_id: "${operation}-usage-thread" });`,
-      `send(${JSON.stringify({ type: "item.completed", item: { id: "result", type: "agent_message", text: response } })});`,
-      ...(ending === "nonzero exit before completion"
-        ? []
-        : [`send(${JSON.stringify({ type: "turn.completed", usage })});`]),
-      ...(canceled
-        ? ["setInterval(() => {}, 1_000);", "await new Promise(() => {});"]
-        : failedExit
-          ? [
-              `process.stderr.write("Synthetic ${operation} child exit diagnostic.\\n");`,
-              "process.exit(17);",
-            ]
-          : ["process.exit(0);"]),
-    ].join("\n"),
+    `
+    for await (const _chunk of process.stdin) {}
+    for (const event of ${JSON.stringify(events)}) console.log(JSON.stringify(event));
+    if (${ending.startsWith("canceled")}) {
+      setInterval(() => {}, 1_000);
+      await new Promise(() => {});
+    }
+    if (${ending.startsWith("nonzero exit")}) {
+      console.error("Synthetic ${operation} child exit diagnostic.");
+      process.exit(17);
+    }
+    process.exit(0);
+  `,
   );
   let executions = 0;
   const client = new TestClient(
@@ -118,10 +116,6 @@ export async function completedUsageFixture(
 
   return {
     client,
-    model,
-    usage,
-    canceled,
-    failedExit,
     request: {
       repositoryPath: repository,
       finding: "Synthetic candidate finding.",
