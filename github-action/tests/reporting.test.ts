@@ -41,7 +41,10 @@ test('multiline finding text cannot introduce Markdown, raw HTML or mentions', (
   const summary = summarize({findings:[{severity:'high', title, summary:'</pre>\n\n<script>'}]});
   assert.ok(summary.includes('Title&#10;&#10;!&#91;preview&#93;(url)&#13;&#10;&#13;&#10;&lt;img&gt; &#64;someone'));
   assert.ok(summary.includes('&lt;/pre&gt;&#10;&#10;&lt;script&gt;'));
-  assert.doesNotMatch(summary, /<img>|<script>|@someone/);
+  const lower = summary.toLowerCase();
+  for (const fragment of ['<img', '<script', '@someone']) {
+    assert.ok(!lower.includes(fragment), fragment);
+  }
 });
 
 test('model, scope, source locations and diagnostics keep Markdown punctuation literal', () => {

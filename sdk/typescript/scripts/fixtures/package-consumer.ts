@@ -4,7 +4,7 @@ export { sdk, server };
 
 // The smoke runner imports this consumer after compiling it with NodeNext.
 // These examples check the installed declaration files.
-async function scan(repository: string, file: string) {
+export async function scan(repository: string, file: string) {
   const input: sdk.ProjectConfigInput = {
     scan: {
       mode: "deep",
@@ -50,7 +50,7 @@ async function scan(repository: string, file: string) {
   new sdk.CodexSecurity({}, undefined as never, undefined as never);
 }
 
-async function remediate(
+export async function remediate(
   repositoryPath: string,
   finding:
     | sdk.Finding
@@ -83,7 +83,7 @@ async function remediate(
   }
 }
 
-async function classify(
+export async function classify(
   findings: sdk.Finding[],
   dir: string,
   scanId: string,
@@ -131,7 +131,10 @@ async function classify(
   }) satisfies Promise<sdk.DeduplicateScanResult>;
 }
 
-function compare(input: sdk.DeduplicateRecordsInput, signal: AbortSignal) {
+export function compare(
+  input: sdk.DeduplicateRecordsInput,
+  signal: AbortSignal,
+) {
   const pair: sdk.ScanComparisonInput = {
     before: [],
     after: [],
@@ -171,7 +174,7 @@ function compare(input: sdk.DeduplicateRecordsInput, signal: AbortSignal) {
   }) satisfies Promise<sdk.DeduplicateRecordsResult>;
 }
 
-async function imported(
+export async function imported(
   file: string,
   options: sdk.ExternalPublicationOptions,
   local: sdk.NormalizedLocalImportOptions,
@@ -226,7 +229,7 @@ async function imported(
   ) satisfies sdk.ExternalFindings;
 }
 
-async function owners(repository: string, findings: sdk.OwnerFinding[]) {
+export async function owners(repository: string, findings: sdk.OwnerFinding[]) {
   type Owner = sdk.OwnerSuggestion["owner"];
   const email = "alex@example.test";
   [
@@ -245,7 +248,7 @@ async function owners(repository: string, findings: sdk.OwnerFinding[]) {
   }
 }
 
-function hosted(
+export function hosted(
   input: sdk.HostedScanInput,
   executor: sdk.ScanExecutor,
   signal: AbortSignal,
@@ -275,10 +278,10 @@ function hosted(
     options,
   ) satisfies Promise<sdk.HostedScanResult>;
   // @ts-expect-error Hosted execution uses the standalone API.
-  const unsupported: sdk.ScanOptions = { hosted: {} };
+  ({ hosted: {} }) satisfies sdk.ScanOptions;
 }
 
-function storage(key: () => Promise<string>) {
+export function storage(key: () => Promise<string>) {
   new server.SqliteFindingsStore();
   new server.OpenAiFindingEmbedder(
     key,
