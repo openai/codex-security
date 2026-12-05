@@ -32,7 +32,12 @@ interface CoverageFixtureOptions {
   // Prepopulate an accepted legacy reducer from the first N discovery workers.
   acceptedWorkers?: number;
   acceptedFindings?: JsonObject[];
-  outcome?: "completion" | "recovery" | "no parent" | "frozen recovery";
+  outcome?:
+    | "completion"
+    | "recovery"
+    | "no parent"
+    | "frozen recovery"
+    | "cancellation";
 }
 interface ProjectedRecord {
   id?: string;
@@ -390,7 +395,19 @@ export async function publishCoverageFixture(
       "v1 reducers remain readable by earlier binaries",
     );
   }
-  if (outcome === "no parent") {
+  const beforeCancellation =
+    outcome === "cancellation"
+      ? await readFixtureCoverage(run.scanDir)
+      : undefined;
+  if (outcome === "cancellation")
+    await runWorkbench([
+      "cancel-scan",
+      "--scan-id",
+      run.scanId,
+      "--thread-id",
+      threadId,
+    ]);
+  else if (outcome === "no parent") {
     const recovered = await runWorkbench([
       "recover-scan-results",
       "--scan-id",
@@ -436,6 +453,7 @@ export async function publishCoverageFixture(
     assert.equal(await readFile(file, "utf8"), bytes);
   return {
     scanDir: run.scanDir,
+    beforeCancellation,
     coverage: await readFixtureCoverage(run.scanDir),
     workers: accepted.persistedWorkers!.filter(
       (worker) => worker.kind === "discovery",
