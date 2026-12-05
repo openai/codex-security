@@ -60,7 +60,7 @@ function fixture(repo) {
     [tagPath]: { object: { type: "commit", sha } },
     [`${commentPath}?per_page=100`]: comments,
   };
-  const read = (path) => {
+  const read = async (path) => {
     assert.ok(path in responses, `Unexpected GET ${path}`);
     const value = responses[path];
     if (value instanceof Error) throw value;
@@ -68,7 +68,7 @@ function fixture(repo) {
   };
   const github = {
     list: read,
-    request(method, path, body) {
+    async request(method, path, body) {
       if (method === "GET") return read(path);
       writes.push({ method, path, body });
       switch (`${method} ${path}`) {
@@ -307,6 +307,7 @@ test("keeps one comment across CI, verification, and protected approval", async 
   const f = fixture();
   f.setRun(1, "node-ci").path += "@main";
   await f.watch(1);
+  assert.deepEqual(f.writes, []);
   assert.equal((await f.update(1)).action, "created");
   f.complete(1, "success");
   f.setRun(2, "node-release", { status: "waiting" }).path += "@npm-v99.1.2";
@@ -481,13 +482,16 @@ test("reports cancelled verification shards even when the overall run fails", as
   assert.match(f.body(), /npm release status \| Failed/u);
 });
 
-test("a failed handoff remains visible after successful npm publication", async () => {
+test("the handoff reports its own outcome after successful npm publication", async () => {
   const f = fixture();
   f.setRun(2, "node-release", { conclusion: "failure" });
   f.jobs(2, [job("publish"), job("dispatch GitHub release", "failure")]);
   await f.update(2);
-  assert.match(f.body(), /Protected npm publication \| Passed/u);
   assert.match(f.body(), /Start GitHub publication \| Failed/u);
+  f.jobs(2, [job("publish"), job("dispatch GitHub release", "cancelled")]);
+  await f.update(2);
+  assert.match(f.body(), /Protected npm publication \| Passed/u);
+  assert.match(f.body(), /Start GitHub publication \| Cancelled/u);
   assert.doesNotMatch(f.body(), /## Automated release complete/u);
 });
 
