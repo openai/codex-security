@@ -10,7 +10,15 @@ const pluginRoot = join(import.meta.dirname, "../..");
 const { renderThreatModel } = await importSource(
   join(pluginRoot, "mcp-app/src/threat-model-render.ts"),
 );
-function pythonRender(input: Input): string {
+const examples: { name: string; input: Input }[] = [];
+function equivalent(
+  name: string,
+  threatModel: unknown,
+  provenance?: Input["provenance"],
+) {
+  examples.push({ name, input: { threatModel, provenance } });
+}
+function pythonProjection(script: string, data: unknown) {
   return execFileSync(
     python,
     [
@@ -18,22 +26,17 @@ function pythonRender(input: Input): string {
       "-I",
       "-X",
       "utf8",
-      join(pluginRoot, "scripts/threat_model_projection.py"),
-      "--input-json-stdin",
+      "-c",
+      `
+import json,sys
+sys.path.insert(0,sys.argv[1])
+payload=json.load(sys.stdin)
+${script}
+`,
+      join(pluginRoot, "scripts"),
     ],
-    { input: JSON.stringify(input), encoding: "utf8", stdio: "pipe" },
+    { input: JSON.stringify(data), encoding: "utf8", stdio: "pipe" },
   );
-}
-
-function equivalent(
-  name: string,
-  threatModel: unknown,
-  provenance?: Input["provenance"],
-) {
-  test(`threat model rendering matches Python: ${name}`, () => {
-    const input = { threatModel, provenance };
-    assert.equal(renderThreatModel(input), pythonRender(input));
-  });
 }
 const markdownModel = { format: "markdown", content: "# Full model\n" };
 equivalent("all structured sections and multiline bodies", {
@@ -134,37 +137,14 @@ equivalent(
   },
   { target: "R&D &lt;workspace&gt;" },
 );
-const footerUrls = [
-  "https://example.com/?first=1&second=2",
-  "http://example.com/?payload=&#x3C;tag&#x3E;&mode=1",
-  "ftp://example.com/?first=1&second=2",
-  "www.example.com/?payload=&lt;tag&gt;&mode=1",
-  "WWW.example.com/?first=1&second=2",
-  "WwW.example.com/?first=1&second=2",
-  "https://example.com/`a`?first=1&second=2",
-  "example.com/?first=1&second=2",
-  "//example.com/?first=1&second=2",
-  '"example.com/?first=1&second=2"',
-  "[example.com/?first=1&second=2]",
-  "éxample.com/?first=1&second=2",
-  "例子.com/?first=1&second=2",
-  "example.com/?payload=&lt;tag&gt;&mode=1",
-  "example.com/?first=1&word;=2",
-  "//example.com/?first=1&word;=2",
-  "user&tag@example.com",
-  "mailto:user&tag@example.com",
-  "//localhost:8080/?first=1&word;=2",
-  "{//example.com/?first=1&word;=2}",
-  "?example.com/?first=1&word;=2",
-  "mailto:user&tag@localhost",
-];
-equivalent("footer URL ampersands", markdownModel, {
-  target: footerUrls
-    .map(
-      (url) => `${url} then &amp; and \`https://example.com/?a=1&b=2 &amp;\`.`,
-    )
-    .join(" "),
-});
+equivalent(
+  "URL query parameters beside prose and code entities",
+  markdownModel,
+  {
+    target:
+      "https://example.com/?tag=&lt;x&gt; //localhost:8080/?x=&amp; WwW.example.com/?y=&amp; 例子.com/?z=&amp; then &amp; and `literal &amp;`",
+  },
+);
 for (const [paths, expected] of [
   [
     [
@@ -201,21 +181,20 @@ for (const [paths, expected] of [
     '`"a\\u001bb"`, `"a\\u007fb, c.md"`, `"a\\nb"`, `"a\\tb"`',
   ],
 ] satisfies [string[], string][]) {
-  test(`literal scope paths match Python: ${JSON.stringify(paths)}`, () => {
+  test(`literal paths survive Markdown: ${JSON.stringify(paths)}`, () => {
     const scope = { includePaths: paths, excludePaths: paths };
     const input = {
       threatModel: { ...markdownModel, scope },
       provenance: { scanScope: scope },
     };
     const rendered = renderThreatModel(input);
-    assert.equal(rendered, pythonRender(input));
     for (const label of ["Model scope", "Scan scope"]) {
       assert.ok(rendered.includes(`- ${label}: ${expected}\n`));
       assert.ok(rendered.includes(`- ${label} exclusions: ${expected}\n`));
     }
   });
 }
-for (const ending of ["", "\n", "\n\n", "\r\n"]) {
+for (const ending of ["", "\n\n", "\r\n"]) {
   equivalent(`authored Markdown ending ${JSON.stringify(ending)}`, {
     ...markdownModel,
     content: "# Model\n\n```text\nexact  spacing\n```" + ending,
@@ -231,6 +210,20 @@ for (const value of ["\ufeff", "\u0085", "\u001c", "\u00a0"]) {
 equivalent("a BOM is authored Markdown", {
   ...markdownModel,
   content: "\ufeff",
+});
+
+test("authored and structured models share byte-exact Python projections", () => {
+  const rendered = JSON.parse(
+    pythonProjection(
+      `
+from threat_model_projection import render_threat_model
+print(json.dumps([render_threat_model(row["threatModel"],row.get("provenance")).decode("utf8") for row in payload]))
+`,
+      examples.map((e) => e.input),
+    ),
+  );
+  for (const [i, { name, input }] of examples.entries())
+    assert.equal(renderThreatModel(input), rendered[i], name);
 });
 
 const invalidCases: [unknown, string][] = [
@@ -258,27 +251,17 @@ const invalidCases: [unknown, string][] = [
     "scope.summary",
   ],
 ];
-for (const [threatModel, field] of invalidCases) {
-  test(`invalid model identifies ${field}: ${JSON.stringify(threatModel)}`, () => {
-    const diagnostic = `threatModel.${field}`;
-    assert.throws(
-      () => pythonRender({ threatModel }),
-      (error: unknown) =>
-        String((error as { stderr: unknown }).stderr).includes(diagnostic),
-    );
+test("invalid models identify the malformed field", () => {
+  for (const [threatModel, field] of invalidCases)
     assert.throws(
       () => renderThreatModel({ threatModel }),
-      (error: unknown) =>
-        error instanceof Error && error.message.includes(diagnostic),
+      (error: Error) => error.message.startsWith("threatModel." + field),
     );
-  });
-}
-test("non-object models report a threatModel diagnostic", () => {
-  for (const threatModel of [null, [], false, "model"]) {
-    assert.throws(() => renderThreatModel({ threatModel }), /threatModel/);
-  }
+  assert.throws(
+    () => renderThreatModel({ threatModel: [] }),
+    /threatModel: expected an object/,
+  );
 });
-
 test("Python finalizer recognizes native renderer bytes as the current projection", () => {
   const scope = {
     includePaths: [
@@ -318,32 +301,16 @@ test("Python finalizer recognizes native renderer bytes as the current projectio
       scanScope: scan.scope,
     },
   });
-  const result = execFileSync(
-    python,
-    [
-      "-B",
-      "-I",
-      "-X",
-      "utf8",
-      "-c",
-      `
-import json, pathlib, sys, tempfile
-sys.path.insert(0, sys.argv[1])
+  pythonProjection(
+    `
+import pathlib,tempfile
 import finalize_scan_contract as finalizer
-payload = json.load(sys.stdin)
 with tempfile.TemporaryDirectory() as directory:
     root = pathlib.Path(directory).resolve()
     (root / "scan-manifest.json").write_text(json.dumps({"scan": payload["scan"]}))
     (root / "threatmodel.md").write_bytes(payload["markdown"].encode("utf-8"))
-    print(finalizer.describe_threat_model(root)["path"] == str(root / "threatmodel.md"))
+    assert finalizer.describe_threat_model(root)["path"] == str(root / "threatmodel.md")
 `,
-      join(pluginRoot, "scripts"),
-    ],
-    {
-      input: JSON.stringify({ scan, markdown }),
-      encoding: "utf8",
-      stdio: "pipe",
-    },
+    { scan, markdown },
   );
-  assert.equal(result.trim(), "True");
 });

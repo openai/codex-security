@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { startRpcServer } from "./support/rpc-server.ts";
@@ -61,6 +61,7 @@ test("installed worker MCP saves threat models without Python", async (t) => {
       arguments: { ...draft, threatModel },
     });
     assert.equal(result.structuredContent.warnings, undefined);
+    assert.equal((await readdir(join(artifactRoot, "checkpoints"))).length, 1);
     const documentPath = join(artifactRoot, "threatmodel.md");
     const document = await readFile(documentPath, "utf8");
     assert.ok(document.startsWith(content));
