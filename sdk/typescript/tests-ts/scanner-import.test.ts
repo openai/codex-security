@@ -28,17 +28,32 @@ test("distinguishes unreadable bytes from decoding and JSON errors", async () =>
   await expect(readScannerJson(path)).rejects.toMatchObject({
     code: "Z_BUF_ERROR",
   });
-  await writeFile(path, gzipSync(Uint8Array.of(0xff)));
+  function parserMessage(parse: () => unknown) {
+    try {
+      parse();
+    } catch (error) {
+      if (error instanceof Error) return error.message;
+      throw error;
+    }
+    throw new Error("Expected the native parser to reject the fixture");
+  }
+  const invalid = Uint8Array.of(0xff);
+  const decoding = parserMessage(() =>
+    new TextDecoder("utf-8", { fatal: true }).decode(invalid),
+  );
+  await writeFile(path, gzipSync(invalid));
   await expect(readScannerText(path)).rejects.toBeInstanceOf(TypeError);
   await expect(readScannerJson(path)).rejects.toMatchObject({
     name: "CodexSecurityError",
-    message: expect.stringContaining("not valid UTF-8"),
+    message: expect.stringContaining(`not valid UTF-8. ${decoding}`),
     cause: expect.any(TypeError),
   });
   await writeFile(path, "{");
   await expect(readScannerJson(path)).rejects.toMatchObject({
     name: "CodexSecurityError",
-    message: expect.stringContaining("could not be parsed"),
+    message: expect.stringContaining(
+      `could not be parsed. ${parserMessage(() => JSON.parse("{"))}`,
+    ),
     cause: expect.any(SyntaxError),
   });
 });
