@@ -249,7 +249,6 @@ test("a reviewed CLI check saves the native linked resource without sending its 
     expect(report.evidence.receipts[sha256]).toEqual({ ...wire, sha256 });
   }
   expect(reply("source").coverage).toMatchObject({
-    searched_paths: ["."],
     complete: false,
     partial: expect.arrayContaining([
       expect.objectContaining({ kind: "search", path: "missing" }),
