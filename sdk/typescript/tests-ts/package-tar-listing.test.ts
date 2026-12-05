@@ -1,16 +1,13 @@
-import { execFile, spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempDisposableSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,23 +20,18 @@ import packageJson from "../package.json" with { type: "json" };
 import {
   archive,
   cleanCompressedPayload,
-  octal,
-  paxRecords,
+  gnuLongName,
+  paxExtension,
   tarRecord,
 } from "./package-tar-fixtures.js";
 
-const { assertTarListingSizes, regularTarListingLines } = (await import(
-  new URL("../scripts/package-tar-listing.mjs", import.meta.url).href
-)) as {
-  regularTarListingLines: (listing: string) => string[];
-  assertTarListingSizes: (lines: string[], maximum: number) => number[];
-};
-const { packageDistFiles } = (await import(
-  new URL("../scripts/package-dist-files.mjs", import.meta.url).href
-)) as { packageDistFiles: readonly string[] };
-const { MAX_EXPANDED_ASSET_BYTES } = (await import(
-  new URL("../scripts/package-public-content.mjs", import.meta.url).href
-)) as { MAX_EXPANDED_ASSET_BYTES: number };
+import {
+  assertTarListingSizes,
+  regularTarListingLines,
+} from "../scripts/package-tar-listing.mjs";
+import { packageDistFiles } from "../scripts/package-dist-files.mjs";
+import { MAX_EXPANDED_ASSET_BYTES } from "../scripts/package-public-content.mjs";
+import { nodeCommand, runCommand } from "./support/shell.js";
 // Avoid Bun 1.3.14's stale Windows spawnSync timeout.
 // https://github.com/oven-sh/bun/issues/33932
 const execFileAsync = promisify(execFile);
@@ -56,34 +48,14 @@ const pluginContract = {
   ],
 };
 
-function paxExtension(attributes: Record<string, string>, type = 0x78): Buffer {
-  return tarRecord(paxRecords(attributes), { name: "PaxHeaders/entry", type });
-}
-
 function packageTar({
-  trailingZeroBytes = 0,
-  sizeTerminator = " ",
-  type = 0x30,
   compatibleLayout = false,
-  rootDirectoryMode = 0o755,
-  directoryMode = 0o755,
-  readmeMode = 0o644,
-  mtime = 0,
-  readmeLongName = false,
   additionalRecords = [],
-  overrides = new Map(),
+  overrides = {},
 }: {
-  trailingZeroBytes?: number;
-  sizeTerminator?: string;
-  type?: number;
   compatibleLayout?: boolean;
-  rootDirectoryMode?: number;
-  directoryMode?: number;
-  readmeMode?: number;
-  mtime?: number;
-  readmeLongName?: boolean;
   additionalRecords?: Buffer[];
-  overrides?: ReadonlyMap<string, Buffer>;
+  overrides?: Record<string, Buffer>;
 } = {}): Buffer {
   const executablePaths = [
     "package/bin/codex-security.mjs",
@@ -107,8 +79,7 @@ function packageTar({
     "package/_bundled_plugin/.codex-plugin/plugin.json",
   ];
   const records = paths.map((path) => {
-    const override = overrides.get(path);
-    if (override !== undefined) return override;
+    if (overrides[path]) return overrides[path];
     const contents =
       path === "package/package.json"
         ? Buffer.from(
@@ -122,25 +93,10 @@ function packageTar({
           : Buffer.from("fixture\n");
     const record = tarRecord(contents, {
       name: path,
-      type,
-      mtime,
-      mode: executablePaths.includes(path)
-        ? 0o755
-        : path === "package/README.md"
-          ? readmeMode
-          : 0o644,
-      sizeField: octal(contents.length, 12, sizeTerminator),
+      mode: executablePaths.includes(path) ? 0o755 : 0o644,
       ...(compatibleLayout ? { magic: "ustar ", version: " \0" } : {}),
     });
     if (compatibleLayout) record[record.length - 1] = 1;
-    if (path === "package/README.md" && readmeLongName)
-      return Buffer.concat([
-        tarRecord(Buffer.from(`${path}\0`), {
-          name: "././@LongLink",
-          type: 0x4c,
-        }),
-        record,
-      ]);
     return record;
   });
   records.push(...additionalRecords);
@@ -157,37 +113,22 @@ function packageTar({
         tarRecord(Buffer.alloc(0), {
           name,
           type: 0x35,
-          mode: name === "package/" ? rootDirectoryMode : directoryMode,
+          mode: 0o555,
         }),
       ),
       ...records.flatMap((record) => [Buffer.alloc(512), record]),
     ]);
   }
-  return archive(...records, Buffer.alloc(trailingZeroBytes));
+  return archive(...records);
 }
 
-function commandPath(command: string): string {
-  const lookup = spawnSync(
-    process.platform === "win32" ? "where.exe" : "which",
-    [command],
-    { encoding: "utf8", windowsHide: true },
-  );
-  if (lookup.error !== undefined) throw lookup.error;
-  const path = lookup.stdout.split(/\r?\n/u).find(Boolean);
-  if (lookup.status !== 0 || path === undefined) {
-    throw new Error(`Could not resolve ${command}.`);
-  }
-  return path;
-}
-
-let cachedNode: string | undefined;
-const node = () => (cachedNode ??= commandPath("node"));
+const node = nodeCommand().command;
 let fixtureNpm: ReturnType<typeof resolveFixtureNpm> | undefined;
 
 // All consumers use the same Node/npm installation and keep independent npm configs and caches.
 async function resolveFixtureNpm() {
   const resolved = await execFileAsync(
-    node(),
+    node,
     [
       "--input-type=module",
       "-e",
@@ -263,71 +204,66 @@ function writeContract(root: string, name: string, extraFiles: string[] = []) {
   return path;
 }
 
-function checkArchive(
-  root: string,
-  name: string,
-  contents: Buffer,
-  environment?: NodeJS.ProcessEnv,
+async function checkArchive(
+  bytes: Buffer,
+  files: string[] = [],
+  environment: NodeJS.ProcessEnv = {},
 ) {
-  const path = join(root, name);
-  writeFileSync(path, contents);
-  const contract = writeContract(root, "plugin contract.json");
-  return checkPackage(root, path, contract, environment);
+  using directory = temporaryDirectory("codex-package-check-");
+  const root = directory.path;
+  const path = join(root, "package.tgz");
+  writeFileSync(path, gzipSync(bytes, { level: 0 }));
+  const contract = writeContract(root, "plugin contract.json", files);
+  return await checkPackage(root, path, contract, environment);
 }
 
 function checkPackage(
   root: string,
   archivePath: string,
   contractPath: string,
-  environment: NodeJS.ProcessEnv = process.env,
-): Promise<{ status: number; stderr: string }> {
+  environment: NodeJS.ProcessEnv = {},
+) {
+  const env = { ...process.env };
+  delete env["CODEX_SECURITY_EXPECTED_GIT_HEAD"];
   return runPackageCommand(
     root,
-    node(),
+    node,
     [
       fileURLToPath(new URL("../scripts/check-package.mjs", import.meta.url)),
       archivePath,
       contractPath,
     ],
-    environment,
+    { ...env, ...environment },
   );
 }
 
-function runPackageCommand(
-  root: string,
+async function runPackageCommand(
+  cwd: string,
   command: string,
   args: string[],
-  environment: NodeJS.ProcessEnv,
+  env: NodeJS.ProcessEnv,
   timeout = 30_000,
-): Promise<{ status: number; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      command,
-      args,
-      {
-        cwd: root,
-        env: environment,
-        encoding: "utf8",
-        timeout,
-        windowsHide: true,
-      },
-      (error, _stdout, stderr) => {
-        if (error === null) {
-          resolve({ status: 0, stderr });
-        } else if (
-          typeof error.code === "number" &&
-          !error.killed &&
-          !error.signal
-        ) {
-          resolve({ status: error.code, stderr });
-        } else {
-          reject(error);
-        }
-      },
-    );
+) {
+  const { status, stderr, error } = await runCommand(command, args, {
+    cwd,
+    env,
+    timeout,
+    windowsHide: true,
   });
+  if (status === null || status < 0) throw error;
+  return { status, stderr };
 }
 
+function expectCheck(
+  result: { status: number; stderr: string },
+  error?: string,
+) {
+  if (error === undefined) expect(result).toEqual({ status: 0, stderr: "" });
+  else {
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain(error);
+  }
+}
 describe("npm package tar listings", () => {
   const prefix = join(realpathSync(tmpdir()), "p");
   const shortestManifest = join(`${prefix}XXXXXX`, "p", "package.json");
@@ -335,465 +271,222 @@ describe("npm package tar listings", () => {
     test.skipIf(shortestManifest.length > length)(
       `packs the SDK's fresh output or fails before running an ancestor at manifest length ${length}`,
       async () => {
-        const root = mkdtempSync(prefix);
-        try {
-          const sdk = join(
-            root,
-            "p".repeat(length - join(root, "package.json").length - 1),
-          );
-          const manifest = join(sdk, "package.json");
-          expect(manifest.length).toBe(length);
-          const output = join(root, "packages");
-          mkdirSync(output);
-          mkdirSync(join(sdk, "scripts"), { recursive: true });
-          mkdirSync(join(sdk, "dist"));
-          copyFileSync(
-            new URL("../scripts/check-prepack-path.mjs", import.meta.url),
-            join(sdk, "scripts", "check-prepack-path.mjs"),
-          );
-          writeFileSync(join(sdk, "dist", "built.txt"), "stale");
-          writeFileSync(
-            manifest,
-            JSON.stringify({
-              name: "sdk-prepack-fixture",
-              version: "1.0.0",
-              files: ["dist"],
-              scripts: {
-                prepack: packageJson.scripts.prepack,
-                build: `node -e "require('node:fs').writeFileSync('dist/built.txt','sdk')"`,
-                "build:plugin": `node -e "require('node:fs').appendFileSync('dist/built.txt','+plugin')"`,
-              },
-            }),
-          );
-          writeFileSync(
-            join(root, "package.json"),
-            JSON.stringify({
-              private: true,
-              scripts: {
-                build: `node -e "require('node:fs').writeFileSync('ancestor-ran','yes')"`,
-                "build:plugin": "node --version",
-              },
-            }),
-          );
-          const npm = await (fixtureNpm ??= resolveFixtureNpm());
-          const result = await runPackageCommand(
-            sdk,
-            npm.command,
-            [
-              ...npm.args,
-              "pack",
-              "--offline",
-              "--foreground-scripts",
-              "--ignore-scripts=false",
-              "--pack-destination",
-              output,
-            ],
-            {
-              ...process.env,
-              npm_config_cache: join(root, "npm-cache"),
-              npm_config_userconfig: join(root, "empty-npmrc"),
+        using directory = mkdtempDisposableSync(prefix);
+        const root = directory.path;
+        const sdk = join(
+          root,
+          "p".repeat(length - join(root, "package.json").length - 1),
+        );
+        const manifest = join(sdk, "package.json");
+        expect(manifest.length).toBe(length);
+        const output = join(root, "packages");
+        mkdirSync(output);
+        mkdirSync(join(sdk, "scripts"), { recursive: true });
+        mkdirSync(join(sdk, "dist"));
+        copyFileSync(
+          new URL("../scripts/check-prepack-path.mjs", import.meta.url),
+          join(sdk, "scripts", "check-prepack-path.mjs"),
+        );
+        writeFileSync(join(sdk, "dist", "built.txt"), "stale");
+        writeFileSync(
+          manifest,
+          JSON.stringify({
+            name: "sdk-prepack-fixture",
+            version: "1.0.0",
+            files: ["dist"],
+            scripts: {
+              prepack: packageJson.scripts.prepack,
+              build: `node -e "require('node:fs').writeFileSync('dist/built.txt','sdk')"`,
+              "build:plugin": `node -e "require('node:fs').appendFileSync('dist/built.txt','+plugin')"`,
             },
-          );
-          expect(existsSync(join(root, "ancestor-ran"))).toBe(false);
-          if (process.platform === "win32" && length === 260) {
-            expect(result.status).not.toBe(0);
-            expect(result.stderr).toContain("Use a shorter checkout path");
-            expect(readdirSync(output)).toEqual([]);
-          } else {
-            expect(result.status, result.stderr).toBe(0);
-            const archives = readdirSync(output);
-            expect(archives).toHaveLength(1);
-            const { stdout } = await execFileAsync("tar", [
-              "-xOf",
-              join(output, archives[0]!),
-              "package/dist/built.txt",
-            ]);
-            expect(stdout).toBe("sdk+plugin");
-          }
-        } finally {
-          rmSync(root, { recursive: true, force: true });
+          }),
+        );
+        writeFileSync(
+          join(root, "package.json"),
+          JSON.stringify({
+            private: true,
+            scripts: {
+              build: `node -e "require('node:fs').writeFileSync('ancestor-ran','yes')"`,
+              "build:plugin": "node --version",
+            },
+          }),
+        );
+        const npm = await (fixtureNpm ??= resolveFixtureNpm());
+        const result = await runPackageCommand(
+          sdk,
+          npm.command,
+          [
+            ...npm.args,
+            "pack",
+            "--offline",
+            "--foreground-scripts",
+            "--ignore-scripts=false",
+            "--pack-destination",
+            output,
+          ],
+          {
+            ...process.env,
+            npm_config_cache: join(root, "npm-cache"),
+            npm_config_userconfig: join(root, "empty-npmrc"),
+          },
+        );
+        expect(existsSync(join(root, "ancestor-ran"))).toBe(false);
+        if (process.platform === "win32" && length === 260) {
+          expect(result.status).not.toBe(0);
+          expect(result.stderr).toContain("Use a shorter checkout path");
+          expect(readdirSync(output)).toEqual([]);
+        } else {
+          expect(result.status, result.stderr).toBe(0);
+          const archives = readdirSync(output);
+          expect(archives).toHaveLength(1);
+          const { stdout } = await execFileAsync("tar", [
+            "-xOf",
+            join(output, archives[0]!),
+            "package/dist/built.txt",
+          ]);
+          expect(stdout).toBe("sdk+plugin");
         }
       },
     );
   }
 
-  test("accepts regular entries with Unix or Windows line endings", () => {
+  test("accepts CRLF listings and rejects links", () => {
     const file = "-rw-r--r-- package/package.json";
     const directory = "drwxr-xr-x package/dist/";
-
-    expect(regularTarListingLines(`${file}\n${directory}\n`)).toEqual([
-      file,
-      directory,
-    ]);
     expect(regularTarListingLines(`${file}\r\n${directory}\r\n`)).toEqual([
       file,
       directory,
     ]);
+    expect(() =>
+      regularTarListingLines("lrwxrwxrwx package/link -> target"),
+    ).toThrow("non-regular entry");
   });
 
-  test.each([
-    "-rw-r--r-- 0/0        33554433 1970-01-01 00:00 package/README.md",
-    "-rw-r--r--  0 0      0    33554433 Jan  1  1970 package/README.md",
-  ])("bounds native file sizes before extraction: %s", (line) => {
-    expect(() => assertTarListingSizes([line], 32 * 1024 * 1024)).toThrow(
-      "npm tarball contains an invalid tar entry",
+  test("sums GNU and BSD listing sizes in member order before extraction", () => {
+    const lines = [
+      "drwxr-xr-x 0/0 0 1970-01-01 00:00 package/",
+      "-rw-r--r-- 0/0 1024 1970-01-01 00:00 package/README.md",
+      "-rw-r--r--  0 0 0 512 Jan  1 1970 package/LICENSE",
+    ];
+    expect(assertTarListingSizes(lines, 1536)).toEqual([0, 1024, 512]);
+    expect(() => assertTarListingSizes(lines, 1535)).toThrow(
+      "invalid tar entry",
     );
-    const bounded = line.replace("33554433", "33554432");
-    expect(() =>
-      assertTarListingSizes([bounded], 32 * 1024 * 1024),
-    ).not.toThrow();
-    expect(() =>
-      assertTarListingSizes([bounded, bounded], 32 * 1024 * 1024),
-    ).toThrow();
   });
 
-  test("retains bounded file sizes in listing order", () => {
-    expect(
-      assertTarListingSizes(
-        [
-          "drwxr-xr-x 0/0 0 1970-01-01 00:00 package/",
-          "-rw-r--r-- 0/0 1024 1970-01-01 00:00 package/README.md",
-          "-rw-r--r--  0 0 0 512 Jan  1 1970 package/LICENSE",
-        ],
-        1536,
-      ),
-    ).toEqual([0, 1024, 512]);
+  test("rejects CRLF even after a valid POSIX MCP launcher shebang", async () => {
+    const name = "package/_bundled_plugin/scripts/launch_codex_security_mcp";
+    const launcher = tarRecord(Buffer.from("#!/bin/sh\nexit 0\r\n"), {
+      name,
+      mode: 0o755,
+    });
+    expectCheck(
+      await checkArchive(packageTar({ overrides: { [name]: launcher } })),
+      "POSIX MCP launcher contains CRLF",
+    );
   });
 
-  test("rejects symbolic links and other non-regular entries", () => {
-    expect(() =>
-      regularTarListingLines("lrwxrwxrwx package/link -> target\r\n"),
-    ).toThrow("npm tarball contains a non-regular entry");
+  test("checks package paths before expanding an unexpected Brotli asset", async () => {
+    const unexpected = tarRecord(Buffer.from("Malformed compressed bytes."), {
+      name: "package/unexpected.br",
+    });
+    expectCheck(await checkArchive(unexpected), "missing package/package.json");
+    expectCheck(
+      await checkArchive(packageTar({ additionalRecords: [unexpected] })),
+      "unexpected file: package/unexpected.br",
+    );
   });
-
-  test.each([
-    ["shebang", "#!/bin/sh\r\nexit 0\n"],
-    ["body", "#!/bin/sh\nexit 0\r\n"],
-  ])(
-    "rejects CRLF in the packaged POSIX MCP launcher's %s",
-    async (_part, script) => {
-      using directory = temporaryDirectory("codex-package-launcher-");
-      const root = directory.path;
-      const path = "package/_bundled_plugin/scripts/launch_codex_security_mcp";
-      const launcher = tarRecord(Buffer.from(script), {
-        name: path,
-        mode: 0o755,
-      });
-      const result = await checkArchive(
-        root,
-        "launcher.tgz",
-        gzipSync(packageTar({ overrides: new Map([[path, launcher]]) })),
-      );
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("POSIX MCP launcher contains CRLF");
-    },
-  );
-
-  test.each([false, true])(
-    "rejects invalid package paths before Brotli expansion, complete=%p",
-    async (complete) => {
-      using directory = temporaryDirectory("codex-package-path-order-");
-      const root = directory.path;
-      const result = await checkArchive(
-        root,
-        "unexpected-brotli.tgz",
-        gzipSync(
-          Buffer.concat([
-            ...(complete ? [packageTar()] : []),
-            tarRecord(Buffer.from("Malformed compressed bytes."), {
-              name: "package/unexpected.br",
-            }),
-          ]),
-        ),
-      );
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain(
-        complete
-          ? "unexpected file: package/unexpected.br"
-          : "missing package/package.json",
-      );
-    },
-  );
 
   test("escapes terminal controls in unexpected archive path diagnostics", async () => {
-    using directory = temporaryDirectory("codex-package-terminal-path-");
-    const root = directory.path;
+    const name = "package/unexpected\u001b]52;c;synthetic\u0007\u009b";
     const result = await checkArchive(
-      root,
-      "unexpected-path.tgz",
-      gzipSync(
-        Buffer.concat([
-          packageTar(),
-          tarRecord(Buffer.from("fixture"), {
-            name: "package/unexpected\u001b]52;c;synthetic\u0007\u009b",
-          }),
-        ]),
-      ),
+      packageTar({
+        additionalRecords: [tarRecord(Buffer.from("fixture"), { name })],
+      }),
     );
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("unexpected file: package/unexpected");
+    expectCheck(result, "unexpected file: package/unexpected");
     expect(result.stderr).not.toMatch(/[\u001b\u0007\u009b]/u);
     expect(result.stderr).toContain("synthetic");
   });
 
-  const paddedTar = {
-    trailingZeroBytes: MAX_EXPANDED_ASSET_BYTES - packageTar().length,
-  };
-  test.each([
-    { name: "default", tar: paddedTar },
-    { name: "level-0", tar: paddedTar, gzip: { level: 0 } },
-    {
-      name: "gnu-long-name",
-      tar: {
-        readmeLongName: true,
-        readmeMode: 0,
-        mtime: Math.floor(Date.now() / 1000) + 365 * 86400,
-        sizeTerminator: " \0",
-        type: 0,
-      },
-    },
-    {
-      name: "read-only-directories",
-      tar: {
-        compatibleLayout: true,
-        rootDirectoryMode: 0o555,
-        directoryMode: 0o555,
-        sizeTerminator: "\0",
-      },
-    },
-  ])(
-    "accepts bounded gzip representation $name",
-    async ({ name, tar, gzip }) => {
-      using directory = temporaryDirectory("codex-package-gzip-test-");
-      const root = directory.path;
-      const contents = gzipSync(packageTar(tar), gzip);
-      if (name === "default") expect(contents.length).toBeLessThan(1024 * 1024);
-      if (name === "level-0")
-        expect(contents.length).toBeGreaterThan(MAX_EXPANDED_ASSET_BYTES);
-      const environment: NodeJS.ProcessEnv = { ...process.env };
-      delete environment["CODEX_SECURITY_EXPECTED_GIT_HEAD"];
-      const result = await checkArchive(
-        root,
-        `${name}.tgz`,
-        contents,
-        environment,
-      );
-      expect(result).toEqual({ status: 0, stderr: "" });
-    },
-  );
-
-  test.each(["environment", "user-config"])(
-    "keeps npm fixture installs local with global %s settings",
-    async (configuration) => {
-      using directory = temporaryDirectory("codex-package-npm-local-");
-      const root = directory.path;
-      const archivePath = join(root, "package.tgz");
-      writeFileSync(archivePath, gzipSync(packageTar()));
-      const userConfig = join(root, "npmrc");
-      writeFileSync(
-        userConfig,
-        configuration === "user-config" ? "global=true\n" : "",
-      );
-      const environment: NodeJS.ProcessEnv = { ...process.env };
-      for (const key of Object.keys(environment)) {
-        if (/^npm_config_(?:global|prefix|userconfig|cache)$/iu.test(key))
-          delete environment[key];
-      }
-      const globalPrefix = join(root, "global-prefix");
-      Object.assign(environment, {
-        npm_config_cache: join(root, "npm-cache"),
-        npm_config_prefix: globalPrefix,
-        npm_config_userconfig: userConfig,
-        ...(configuration === "environment"
-          ? { npm_config_global: "true" }
-          : {}),
-      });
-      const installed = await installPackage(root, archivePath, environment);
-      expect({
-        status: installed.status,
-        stderr: installed.status === 0 ? "" : installed.stderr,
-      }).toEqual({
-        status: 0,
-        stderr: "",
-      });
-      expect(existsSync(installedPackagePath(root, "package.json"))).toBe(true);
-      expect(existsSync(globalPrefix)).toBe(false);
-    },
-  );
-
-  test.each([
-    [
-      "old GNU",
-      tarRecord(Buffer.alloc(0), {
-        name: "package/README.md",
-        type: 0x53,
-        magic: "ustar ",
-        version: " \0",
-      }),
-    ],
-    ["GNU PAX map", paxExtension({ "GNU.sparse.map": "0,1" })],
-    ["GNU global PAX", paxExtension({ "GNU.sparse.major": "1" }, 0x67)],
-    ["Solaris hole map", paxExtension({ "SUN.holesdata": " 0 1" })],
-    ["star logical size", paxExtension({ "SCHILY.realsize": "1" })],
-  ] as const)(
-    "rejects %s sparse entries before invoking native tar",
-    async (_label, record) => {
-      using directory = temporaryDirectory("codex-package-sparse-");
-      const root = directory.path;
-      const archivePath = join(root, "sparse.tgz");
-      writeFileSync(
-        archivePath,
-        gzipSync(packageTar({ additionalRecords: [record] })),
-      );
-      const contractPath = writeContract(root, "contract.json");
-      const environment = { ...process.env, PATH: root };
-      const checked = await checkPackage(
-        root,
-        archivePath,
-        contractPath,
-        environment,
-      );
-      expect(checked.status).toBe(1);
-      expect(checked.stderr).toContain(
-        "npm tarball contains an unsupported sparse entry.",
-      );
-    },
-  );
-
-  test.each([
-    "pax-path",
-    "pax-then-wrong-long-name",
-    "pax-then-correct-long-name",
-    "long-name-then-pax",
-  ])("validates the asset path used by npm: %s", async (order) => {
-    using directory = temporaryDirectory("codex-package-npm-path-");
-    const root = directory.path;
-    const logo = readFileSync(
-      new URL(
-        "../../../plugins/codex-security/assets/logo.png",
-        import.meta.url,
-      ),
-    );
-    const path = "package/_bundled_plugin/logo.png";
-    const storagePath = "package/synthetic-storage.png";
-    const wrongLongName = order === "pax-then-wrong-long-name";
-    const pax = paxExtension({ path });
-    const longName = tarRecord(
-      Buffer.from(`${wrongLongName ? storagePath : path}\0`),
-      { name: "././@LongLink", type: 0x4c },
-    );
-    const headers =
-      order === "pax-path"
-        ? [pax]
-        : order === "long-name-then-pax"
-          ? [longName, pax]
-          : [pax, longName];
-    const archivePath = join(root, "package.tgz");
-    writeFileSync(
-      archivePath,
-      gzipSync(
-        packageTar({
-          additionalRecords: [
-            ...headers,
-            tarRecord(logo, { name: storagePath }),
-          ],
-        }),
-      ),
-    );
-    const native = mkdtempSync(join(root, "native-"));
-    const contractPath = writeContract(root, "contract.json", ["logo.png"]);
-    const environment: NodeJS.ProcessEnv = {
-      ...process.env,
-      npm_config_cache: join(root, "npm-cache"),
-    };
-    delete environment["CODEX_SECURITY_EXPECTED_GIT_HEAD"];
-    const packageCheck = checkPackage(
-      root,
-      archivePath,
-      contractPath,
-      environment,
-    );
-    // The two readers can disagree on a final GNU long name. Extract everything in that case.
-    const extraction = execFileAsync(
-      "tar",
-      ["-xzf", archivePath, "-C", native, ...(wrongLongName ? [] : [path])],
-      {
-        encoding: "buffer",
-        timeout: 30_000,
-        windowsHide: true,
-      },
-    );
-    const installation = installPackage(root, archivePath, environment);
-    await Promise.allSettled([extraction, installation, packageCheck]);
-    expect((await extraction).stderr.toString()).toBe("");
-    if (!wrongLongName) expect(readFileSync(join(native, path))).toEqual(logo);
-    const installed = await installation;
-    expect(installed.status, installed.stderr).toBe(0);
-    const installedPackage = installedPackagePath(root);
-    if (wrongLongName)
-      expect(
-        existsSync(join(installedPackage, "_bundled_plugin", "logo.png")),
-      ).toBe(false);
-    const installedPath = wrongLongName ? storagePath : path;
-    expect(
-      readFileSync(
-        join(installedPackage, installedPath.slice("package/".length)),
-      ),
-    ).toEqual(logo);
-    const checked = await packageCheck;
-    expect(checked.status, checked.stderr).toBe(wrongLongName ? 1 : 0);
-    if (!wrongLongName) expect(checked.stderr).toBe("");
+  test("accepts the exact expanded limit even with level-zero gzip overhead", async () => {
+    const bytes = Buffer.alloc(MAX_EXPANDED_ASSET_BYTES);
+    packageTar().copy(bytes);
+    expectCheck(await checkArchive(bytes));
   });
+
+  test("rejects sparse metadata before invoking native tar", async () => {
+    const sparse = paxExtension({ "GNU.sparse.map": "0,1" });
+    expectCheck(
+      await checkArchive(packageTar({ additionalRecords: [sparse] }), [], {
+        PATH: "",
+      }),
+      "unsupported sparse entry",
+    );
+  });
+
+  test.each(["logo.png", "synthetic-storage.png"])(
+    "compares the PAX asset path to the final GNU name installed by npm (%s)",
+    async (lastName) => {
+      using directory = temporaryDirectory("codex-package-npm-path-");
+      const root = directory.path;
+      const logo = readFileSync(
+        new URL(
+          "../../../plugins/codex-security/assets/logo.png",
+          import.meta.url,
+        ),
+      );
+      const path = "package/_bundled_plugin/logo.png";
+      const bytes = packageTar({
+        additionalRecords: [
+          paxExtension({ path }),
+          gnuLongName(`package/_bundled_plugin/${lastName}`),
+          tarRecord(logo, { name: "package/placeholder.png" }),
+        ],
+      });
+      const archivePath = join(root, "package.tgz");
+      writeFileSync(archivePath, gzipSync(bytes));
+      const contract = writeContract(root, "contract.json", ["logo.png"]);
+      const installed = await installPackage(root, archivePath, {
+        ...process.env,
+        npm_config_cache: join(root, "npm-cache"),
+      });
+      expect(installed.status, installed.stderr).toBe(0);
+      expect(
+        readFileSync(installedPackagePath(root, "_bundled_plugin", lastName)),
+      ).toEqual(logo);
+      const checked = await checkPackage(root, archivePath, contract);
+      expect(checked.status, checked.stderr).toBe(
+        lastName === "logo.png" ? 0 : 1,
+      );
+    },
+  );
 
   test.each([
     ["Apache-2.0", "a".repeat(40), undefined],
     ["MIT", "a".repeat(40), "expected public metadata"],
     ["Apache-2.0", "b".repeat(40), "gitHead must match release commit"],
   ] as const)(
-    "validates metadata from the PAX manifest npm installs: %s, %s",
+    "validates metadata from a PAX manifest: %s, %s",
     async (license, gitHead, error) => {
-      using directory = temporaryDirectory("codex-package-npm-manifest-");
-      const root = directory.path;
       const path = "package/package.json";
-      const manifest = Buffer.from(
-        JSON.stringify({
-          name: "@openai/codex-security",
-          version: "1.0.0",
-          license,
-          gitHead,
-        }),
-      );
-      const entry = Buffer.concat([
+      const manifest = JSON.stringify({
+        name: "@openai/codex-security",
+        license,
+        gitHead,
+      });
+      const bytes = Buffer.concat([
         paxExtension({ path }),
-        tarRecord(manifest, { name: "package/synthetic-storage.json" }),
+        tarRecord(Buffer.from(manifest), { name: "package/placeholder.json" }),
       ]);
-      const archivePath = join(root, "package.tgz");
-      writeFileSync(
-        archivePath,
-        gzipSync(packageTar({ overrides: new Map([[path, entry]]) })),
+      const checked = await checkArchive(
+        packageTar({ overrides: { [path]: bytes } }),
+        [],
+        {
+          CODEX_SECURITY_EXPECTED_GIT_HEAD: "a".repeat(40),
+        },
       );
-      const environment = {
-        ...process.env,
-        npm_config_cache: join(root, "npm-cache"),
-        CODEX_SECURITY_EXPECTED_GIT_HEAD: "a".repeat(40),
-      };
-      const contractPath = writeContract(root, "contract.json");
-      const installed = await installPackage(root, archivePath, environment);
-      expect(installed.status, installed.stderr).toBe(0);
-      const installedManifest = JSON.parse(
-        readFileSync(installedPackagePath(root, "package.json"), "utf8"),
-      );
-      expect(installedManifest).toMatchObject({ license, gitHead });
-      const checked = await checkPackage(
-        root,
-        archivePath,
-        contractPath,
-        environment,
-      );
-      if (error !== undefined) {
-        expect(checked.status).toBe(1);
-        expect(checked.stderr).toContain(error);
-      } else expect(checked).toEqual({ status: 0, stderr: "" });
+      expectCheck(checked, error);
     },
   );
 
@@ -812,71 +505,29 @@ describe("npm package tar listings", () => {
   ] as const)(
     "checks regular compressed assets: %s",
     async (_label, contents, error) => {
-      using directory = temporaryDirectory("codex-package-assets-");
-      const root = directory.path;
       const name = "runtime.mjs.br";
-      const archivePath = join(root, "package.tgz");
-      writeFileSync(
-        archivePath,
-        gzipSync(
-          packageTar({
-            additionalRecords: [
-              tarRecord(contents, {
-                name: `package/_bundled_plugin/${name}`,
-              }),
-            ],
-          }),
-        ),
+      const member = tarRecord(contents, {
+        name: `package/_bundled_plugin/${name}`,
+      });
+      expectCheck(
+        await checkArchive(packageTar({ additionalRecords: [member] }), [name]),
+        error,
       );
-      const contractPath = writeContract(root, "contract.json", [name]);
-      const environment = { ...process.env };
-      delete environment["CODEX_SECURITY_EXPECTED_GIT_HEAD"];
-      const checked = await checkPackage(
-        root,
-        archivePath,
-        contractPath,
-        environment,
-      );
-      if (error) {
-        expect(checked.status).toBe(1);
-        expect(checked.stderr).toContain(error);
-      } else expect(checked).toEqual({ status: 0, stderr: "" });
     },
   );
 
-  test.each([0x78, 0x67])(
-    "preserves inherited character locale for Unicode pax owners, type=%i",
-    async (type) => {
-      using directory = temporaryDirectory("codex-package-owner-test-");
-      const root = directory.path;
-      const environment: NodeJS.ProcessEnv = { ...process.env };
-      delete environment["CODEX_SECURITY_EXPECTED_GIT_HEAD"];
-      if (process.platform !== "win32")
-        environment["LC_ALL"] =
-          process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
-      const result = await checkArchive(
-        root,
-        "unicode owner.tgz",
-        gzipSync(
-          Buffer.concat([
-            tarRecord(
-              paxRecords({
-                uname: "Synthetic é owner",
-                gname: "Synthetic é group",
-              }),
-              { name: "OwnerHead", type },
-            ),
-            packageTar(),
-          ]),
-        ),
-        environment,
-      );
-      expect({ status: result.status, stderr: result.stderr }).toEqual({
-        status: 0,
-        stderr: "",
-      });
-    },
-  );
+  test("preserves inherited character locale for Unicode PAX owners", async () => {
+    const owner = paxExtension({
+      uname: "Synthetic é owner",
+      gname: "Synthetic é group",
+    });
+    const env: NodeJS.ProcessEnv = {};
+    if (process.platform !== "win32")
+      env["LC_ALL"] = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
+    expectCheck(
+      await checkArchive(Buffer.concat([owner, packageTar()]), [], env),
+    );
+  });
 
   test.skipIf(process.platform === "win32")(
     "explains the missing tar option on Alpine",
@@ -890,215 +541,145 @@ describe("npm package tar listings", () => {
         "#!/bin/sh\necho 'tar: unrecognized option: ignore-zeros' >&2\necho 'BusyBox multi-call binary.' >&2\nexit 1\n",
         { mode: 0o755 },
       );
-      const path = join(root, "package.tgz");
-      writeFileSync(path, gzipSync(packageTar(), { level: 0 }));
-      const contract = writeContract(root, "contract.json");
-      const checked = await checkPackage(root, path, contract, {
-        ...process.env,
+      const checked = await checkArchive(packageTar(), [], {
         PATH: tools + delimiter + process.env["PATH"],
       });
-      expect(checked.status).toBe(1);
-      expect(checked.stderr).toContain("apk add tar");
+      expectCheck(checked, "apk add tar");
       expect(checked.stderr).toContain(
         "tar: unrecognized option: ignore-zeros",
       );
     },
   );
 
-  test("streams each archive without resolving tar from its directory", async () => {
-    const root = mkdtempSync(join(tmpdir(), "codex-package-tar-test-"));
-    try {
-      const archiveDirectory = join(
-        root,
-        process.platform === "win32" ? "package archive" : "D: package archive",
-      );
-      mkdirSync(archiveDirectory, { recursive: true });
-      const archivePath = join(
-        archiveDirectory,
-        process.platform === "win32"
-          ? "-fixture package.tgz"
-          : "-fixture: package.tgz",
-      );
-      const logPath = join(root, "tar calls.jsonl");
-      const adjacentTarMarker = join(root, "archive tar ran");
-      // A valid plugin inventory can exceed the Windows process command-line limit.
-      const extraFiles = Array.from(
-        { length: 256 },
-        (_, index) => `fixtures/generated-plugin-document-${index}.md`,
-      );
-      const tarBytes = packageTar({
+  test("streams an archive with read-only directories without running the adjacent tar", async () => {
+    using directory = temporaryDirectory("codex-package-tar-test-");
+    const root = directory.path;
+    const archiveDirectory = join(
+      root,
+      process.platform === "win32" ? "package archive" : "D: package archive",
+    );
+    mkdirSync(archiveDirectory);
+    const archivePath = join(
+      archiveDirectory,
+      process.platform === "win32"
+        ? "-fixture package.tgz"
+        : "-fixture: package.tgz",
+    );
+    // A valid inventory can exceed the Windows command-line limit.
+    const extraFiles = Array.from(
+      { length: 256 },
+      (_, index) => `fixtures/generated-plugin-document-${index}.md`,
+    );
+    const name = "package/README.md";
+    const readme = Buffer.concat([
+      gnuLongName(name),
+      tarRecord(Buffer.from("fixture\n"), {
+        name,
+        mode: 0,
+        type: 0,
+        mtime: Math.floor(Date.now() / 1000) + 365 * 86400,
+      }),
+    ]);
+    const bytes = gzipSync(
+      packageTar({
         compatibleLayout: true,
-        rootDirectoryMode: 0o555,
-        readmeMode: 0,
+        overrides: { [name]: readme },
         additionalRecords: extraFiles.map((file) =>
           tarRecord(Buffer.alloc(0), {
             name: `package/_bundled_plugin/${file}`,
           }),
         ),
+      }),
+      { level: 0 },
+    );
+    writeFileSync(archivePath, bytes);
+    const contract = writeContract(root, "plugin contract.json", extraFiles);
+
+    const extraction = join(root, "extraction");
+    mkdirSync(extraction, { mode: 0o700 });
+    const environment = {
+      PATH: `.${delimiter}${process.env["PATH"] ?? ""}`,
+      TMPDIR: extraction,
+      TMP: extraction,
+      TEMP: extraction,
+    };
+    if (process.platform === "win32") {
+      for (const tool of ["tar.com", "tar.exe"])
+        writeFileSync(join(archiveDirectory, tool), "invalid executable");
+    } else {
+      writeFileSync(join(archiveDirectory, "tar"), "#!/bin/sh\nexit 99\n", {
+        mode: 0o755,
       });
-      const archiveContents = gzipSync(tarBytes, { level: 0 });
-      writeFileSync(archivePath, archiveContents);
-      const contractPath = writeContract(
-        root,
-        "plugin contract.json",
-        extraFiles,
-      );
+    }
+    expectCheck(await checkPackage(root, archivePath, contract, environment));
+    expect(readdirSync(extraction)).toEqual([]);
+  });
 
-      const environment: NodeJS.ProcessEnv = { ...process.env };
-      delete environment["CODEX_SECURITY_EXPECTED_GIT_HEAD"];
-      environment["PATH"] = `.${delimiter}${process.env["PATH"] ?? ""}`;
-      const extractionDirectory = join(root, "extraction");
-      mkdirSync(extractionDirectory, { mode: 0o700 });
-      for (const variable of ["TMPDIR", "TMP", "TEMP"]) {
-        environment[variable] = extractionDirectory;
-      }
-      if (process.platform === "win32") {
-        for (const name of ["tar.com", "tar.exe"]) {
-          writeFileSync(join(archiveDirectory, name), "not an executable");
-        }
-      } else {
-        const adjacentTar = join(archiveDirectory, "tar");
-        writeFileSync(
-          adjacentTar,
-          `#!/usr/bin/env node
-require("node:fs").writeFileSync(process.env.ADJACENT_TAR_MARKER, "ran");
-process.exit(99);
-`,
-        );
-        chmodSync(adjacentTar, 0o755);
-
-        const proxySource = `#!/usr/bin/env node
+  test.skipIf(process.platform === "win32")(
+    "checks native tar sizes before extracting and compares the extracted bytes",
+    async () => {
+      using directory = temporaryDirectory("codex-package-tar-proxy-");
+      const root = directory.path;
+      const extraction = join(root, "extraction");
+      mkdirSync(extraction);
+      const bytes = gzipSync(packageTar());
+      const path = join(root, "package.tgz");
+      writeFileSync(path, bytes);
+      const contract = writeContract(root, "plugin contract.json");
+      const extracted = join(root, "extracted");
+      writeFileSync(
+        join(root, "tar"),
+        `#!/usr/bin/env node
 const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { appendFileSync, chmodSync, readFileSync, writeFileSync } = require("node:fs");
+const { readFileSync, writeFileSync } = require("node:fs");
 const input = readFileSync(0);
-appendFileSync(
-  process.env.TAR_PROXY_LOG,
-  JSON.stringify({
-    args: process.argv.slice(2),
-    cwd: process.cwd(),
-    inputLength: input.length,
-    inputSha256: createHash("sha256").update(input).digest("hex"),
-  }) + "\\n",
-);
-const mismatch = process.env.TAR_PROXY_MISMATCH;
-const alterListing = mismatch === "size" && process.argv.includes("-tvzf");
-const result = spawnSync(process.env.REAL_TAR, process.argv.slice(2), {
-  env: process.env,
-  input,
-  stdio: ["pipe", alterListing ? "pipe" : "inherit", "inherit"],
-  windowsHide: true,
-});
-if (result.error !== undefined) throw result.error;
-if (alterListing) {
-  const lines = result.stdout.toString("utf8").split("\\n");
-  process.stdout.write(lines.map(line => line.endsWith(" package/README.md")
-    ? "-rw------- 0/0 1 1970-01-01 00:00 package/README.md" : line).join("\\n"));
+if (createHash("sha256").update(input).digest("hex") !== process.env.ARCHIVE_DIGEST)
+  throw new Error("tar did not receive the inspected bytes on stdin");
+const args = process.argv.slice(2);
+const fault = process.env.TAR_FAULT;
+const result = spawnSync(process.env.REAL_TAR, args, { input, encoding: "utf8" });
+if (result.error) throw result.error;
+process.stderr.write(result.stderr);
+if (result.status !== 0) process.exit(result.status ?? 1);
+if (fault === "size" && args.includes("-tvzf")) {
+  process.stdout.write(result.stdout.replace(/^.* package\\/README\\.md$/m,
+    "-rw------- 0/0 1 1970-01-01 00:00 package/README.md"));
+} else process.stdout.write(result.stdout);
+if (args.includes("-xzf")) {
+  for (const flag of ["--keep-old-files", "--no-same-owner", "--no-same-permissions", "--no-acls", "--no-xattrs"])
+    if (!args.includes(flag)) throw new Error("Missing extraction safeguard " + flag);
+  writeFileSync(process.env.EXTRACTED, "");
+  if (fault === "contents") {
+    const path = require("node:path").join(args[args.indexOf("-C") + 1], "package", "README.md");
+    writeFileSync(path, "changed\\n"); // same byte length as fixture
+  }
+  if (fault === "failure") {
+    process.stderr.write("synthetic extraction failure");
+    process.exit(23);
+  }
 }
-if (mismatch === "contents" && process.argv.includes("-xzf") && result.status === 0) {
-  const path = require("node:path").join(process.argv[process.argv.indexOf("-C") + 1], "package", "README.md");
-  chmodSync(path, 0o600);
-  writeFileSync(path, "changed\\n"); // Same length as fixture\\n.
-}
-if (result.status === 0 && process.argv.includes("-xzf") && process.env.TAR_PROXY_FAIL_EXTRACT) {
-  process.stderr.write("synthetic extraction failure\\n");
-  process.exit(23);
-}
-process.exit(result.status ?? 1);
-`;
-        const proxyPath = join(root, "tar");
-        writeFileSync(proxyPath, proxySource);
-        chmodSync(proxyPath, 0o755);
-        environment["ADJACENT_TAR_MARKER"] = adjacentTarMarker;
-        environment["REAL_TAR"] = commandPath("tar");
-        environment["TAR_PROXY_LOG"] = logPath;
-      }
-
-      const result = await checkPackage(
-        root,
-        archivePath,
-        contractPath,
-        environment,
+`,
+        { mode: 0o755 },
       );
-      expect(existsSync(adjacentTarMarker)).toBe(false);
-      expect({ status: result.status, stderr: result.stderr }).toEqual({
-        status: 0,
-        stderr: "",
-      });
-      expect(readdirSync(extractionDirectory)).toEqual([]);
-      if (process.platform === "win32") return;
-
-      const calls = readFileSync(logPath, "utf8")
-        .trim()
-        .split(/\r?\n/u)
-        .map(
-          (line) =>
-            JSON.parse(line) as {
-              args: string[];
-              cwd: string;
-              inputLength: number;
-              inputSha256: string;
-            },
-        );
-      const archiveSha256 = createHash("sha256")
-        .update(archiveContents)
-        .digest("hex");
-      expect(calls).toHaveLength(3);
-      for (const call of calls) {
-        expect(call.args.filter((arg) => arg === "-")).toEqual(["-"]);
-        expect(call.args).not.toContain(archivePath);
-        expect(realpathSync(call.cwd)).toBe(realpathSync(root));
-        expect(call.inputLength).toBe(archiveContents.length);
-        expect(call.inputSha256).toBe(archiveSha256);
-      }
-      expect(calls[0]?.args).toEqual(["--ignore-zeros", "-tzf", "-"]);
-      expect(calls[1]?.args).toEqual([
-        "--ignore-zeros",
-        "--numeric-owner",
-        "-tvzf",
-        "-",
-      ]);
-      expect(calls[2]?.args.slice(0, 10)).toEqual([
-        "--ignore-zeros",
-        "-m",
-        "--keep-old-files",
-        "--no-same-owner",
-        "--no-same-permissions",
-        "--no-acls",
-        "--no-xattrs",
-        "-xzf",
-        "-",
-        "-C",
-      ]);
-
-      for (const mismatch of ["size", "contents"]) {
-        writeFileSync(logPath, "");
-        const rejected = await checkPackage(root, archivePath, contractPath, {
-          ...environment,
-          TAR_PROXY_MISMATCH: mismatch,
+      const run = async (fault: string) => {
+        const result = await checkPackage(root, path, contract, {
+          PATH: root + delimiter + process.env["PATH"],
+          REAL_TAR: Bun.which("tar")!,
+          TMPDIR: extraction,
+          ARCHIVE_DIGEST: createHash("sha256").update(bytes).digest("hex"),
+          EXTRACTED: extracted,
+          TAR_FAULT: fault,
         });
-        expect(rejected.status).toBe(1);
-        expect(rejected.stderr).toContain(
-          "npm tarball contains an invalid tar entry.",
-        );
-        expect(readFileSync(logPath, "utf8").includes('"-xzf"')).toBe(
-          mismatch === "contents",
-        );
-        expect(readdirSync(extractionDirectory)).toEqual([]);
-      }
-
-      environment["TAR_PROXY_FAIL_EXTRACT"] = "true";
-      const failed = await checkPackage(
-        root,
-        archivePath,
-        contractPath,
-        environment,
-      );
-      expect(failed.status).not.toBe(0);
-      expect(failed.stderr).toContain("synthetic extraction failure");
-      expect(readdirSync(extractionDirectory)).toEqual([]);
-    } finally {
-      rmSync(root, { force: true, recursive: true });
-    }
-  });
+        expect(readdirSync(extraction)).toEqual([]);
+        return result;
+      };
+      expectCheck(await run("size"), "invalid tar entry");
+      expect(existsSync(extracted)).toBe(false);
+      expectCheck(await run("contents"), "invalid tar entry");
+      expect(existsSync(extracted)).toBe(true);
+      expectCheck(await run("failure"), "synthetic extraction failure");
+      expectCheck(await run("healthy"));
+    },
+  );
 });

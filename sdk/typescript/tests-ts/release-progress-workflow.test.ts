@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderProgress } from "../../../.github/scripts/release-progress.mjs";
-import { workflow } from "./support/workflow.js";
+import { workflow, expression, interpolate } from "./support/workflow.js";
 
 const progress = workflow("release-progress");
 const identifyJob = progress.jobs["identify"]!;
@@ -123,7 +123,7 @@ test("main CI completions report independently of cutting a release", () => {
     group: "node-release-cut",
     queue: "max",
   });
-  const selected = new Function("github", `return (${report.if})`);
+  const selected = (github: unknown) => expression(report.if!, { github });
   const context = {
     repository: "openai/codex-security",
     event_name: "workflow_run",
@@ -213,20 +213,10 @@ function refreshGroup(
   name: string,
   inputs: Record<string, unknown> = {},
 ) {
-  return progress.concurrency!.group.replace(
-    /\$\{\{(.*?)\}\}/gu,
-    (_, expression) =>
-      String(
-        new Function(
-          "github",
-          "inputs",
-          `return ${expression.replaceAll("inputs.run-id", 'inputs["run-id"]')}`,
-        )(
-          { run_id: id, event: { action, workflow_run: { id: 101, name } } },
-          inputs,
-        ),
-      ),
-  );
+  return interpolate(progress.concurrency!.group, {
+    github: { run_id: id, event: { action, workflow_run: { id: 101, name } } },
+    inputs,
+  });
 }
 
 test("same-run refreshes coalesce without blocking observers or other stages", () => {
@@ -242,4 +232,47 @@ test("same-run refreshes coalesce without blocking observers or other stages", (
       "release-progress-${{ github.repository }}-${{ needs.identify.outputs.version }}",
     queue: "max",
   });
+});
+
+test("optional progress updates use main and keep write permissions scoped to their job", () => {
+  const report = progress.jobs["report"]!;
+  const watch = progress.jobs["watch"]!;
+  expect(progress.concurrency?.["cancel-in-progress"]).toBe(false);
+  expect(report.needs).toBe("identify");
+  expect(watch.needs).toBe("report");
+  expect(report.permissions).toEqual({
+    actions: "read",
+    contents: "read",
+    "pull-requests": "write",
+  });
+  expect(watch.permissions).toEqual({ actions: "write", contents: "read" });
+  for (const job of [report, watch]) {
+    expect(job["continue-on-error"]).toBe(true);
+    const checkout = job.steps!.find((step) =>
+      step.uses?.startsWith("actions/checkout@"),
+    );
+    expect(checkout?.with).toMatchObject({
+      ref: "refs/heads/main",
+      "persist-credentials": false,
+    });
+  }
+  expect(watch.steps!.at(-1)!.env?.["RELEASE_PROGRESS_WATCH"]).toBe("true");
+});
+test("a progress observer requires a PR and an active run or explicit watch request", () => {
+  const enabled = (
+    event_name: string,
+    action: string,
+    watch: boolean,
+    pull = "23",
+  ) =>
+    expression(progress.jobs["watch"]!.if!, {
+      needs: { report: { outputs: { pull } } },
+      github: { event_name, event: { action } },
+      inputs: { watch },
+    });
+  expect(enabled("workflow_run", "in_progress", false)).toBe(true);
+  expect(enabled("workflow_run", "completed", false)).toBe(false);
+  expect(enabled("workflow_dispatch", "", false)).toBe(false);
+  expect(enabled("workflow_dispatch", "", true)).toBe(true);
+  expect(enabled("workflow_dispatch", "", true, "")).toBe(false);
 });
