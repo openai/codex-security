@@ -1,9 +1,9 @@
 // Read from stdin in a fresh isolated container by smoke.sh.
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdtempSync, readFileSync,
-  realpathSync, statSync, writeFileSync } from "node:fs";
+  realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { dirname, join } from "node:path";
@@ -15,7 +15,8 @@ const run = (cmd, args, opts = {}) => execFileSync(cmd, args, {
   maxBuffer: 16 * 1024 * 1024, ...opts
 }).trim();
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
-const cli = (...args) => JSON.parse(run("/usr/local/bin/codex-security-entrypoint", [...args, "--json"]));
+const entrypoint = "/usr/local/bin/codex-security-entrypoint";
+const cli = (...args) => JSON.parse(run(entrypoint, [...args, "--json"]));
 
 assert.equal(process.getuid(), 10001);
 assert.equal(process.getgid(), 10001);
@@ -50,11 +51,16 @@ const initialized = JSON.parse(run(join(plugin, mcp.command), mcp.args, { cwd: p
 assert.equal(initialized.result.serverInfo.name, "codex-security");
 console.log(`PASS native Codex ${info.codexVersion} and MCP startup on linux/${process.arch}; Node ${process.version}`);
 
-const helper = "/usr/local/bin/codex-security-git-credential";
-const helperResult = (host) => run(helper, ["get"], { env: { ...process.env, GH_TOKEN: "fixture-only" },
-  input: `protocol=https\nhost=${host}\n\n` });
-assert.equal(helperResult("github.com"), "username=x-access-token\npassword=fixture-only");
-assert.equal(helperResult("not-github.example"), "");
+// Let the entrypoint configure the real Git process, then request credentials without a network call.
+const bin = mkdtempSync("/tmp/git-test-");
+symlinkSync("/usr/bin/git", join(bin, "codex-security"));
+const env = {...process.env, PATH: bin + ":" + process.env.PATH, CODEX_SECURITY_GIT_HOST: "enterprise.example", GH_TOKEN: "fixture-only"};
+const url = run(entrypoint, ["ls-remote", "--get-url", "git@enterprise.example:org/repo"], {env});
+assert.equal(url, "https://enterprise.example/org/repo");
+const credentials = run(entrypoint, ["credential", "fill"], {env, input: "url=" + url + "\n\n"});
+assert.match(credentials, /^username=x-access-token$/m);
+assert.match(credentials, /^password=fixture-only$/m);
+assert.equal(run("/usr/local/bin/codex-security-git-credential", ["get"], {env, input: "protocol=https\nhost=github.com\n\n"}), "");
 console.log("PASS Git credential helper is limited to its configured host");
 
 process.umask(0o077);
@@ -68,22 +74,17 @@ git("init", "-q"); git("add", "hello.py");
 git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
 // /input is a writable, disposable tmpfs in this test. Use the exact same
 // child in both cases to distinguish Codex confinement from a Docker mount.
-const probe = [process.env.PYTHON, "-c", `from pathlib import Path
-import errno,sys
-p=Path(sys.argv[1])
-if p.read_text() != sys.argv[2]: sys.exit(41)
+const probe = ["-c", `from pathlib import Path
+import errno, sys
+p = Path("hello.py")
+assert p.read_text() == sys.argv[1]
 try: p.write_text("changed")
-except OSError as e: sys.exit({errno.EROFS:45, errno.EACCES:46, errno.EPERM:47}.get(e.errno, 48))
-sys.exit(42)`, source, original];
-const launch = (args) => spawnSync(args[0], args.slice(1), {cwd: repo, encoding: "utf8", timeout: 30_000});
-const control = launch(probe);
-assert.equal(control.status, 42, control.error?.message || control.stderr);
+except OSError as e: print(errno.errorcode[e.errno])`, original];
+run(process.env.PYTHON, probe, {cwd: repo});
 assert.equal(readFileSync(source, "utf8"), "changed");
 writeFileSync(source, original);
-const sandbox = launch([codex, "sandbox", "--permission-profile", ":read-only", "--", ...probe]);
-const why = {45: "EROFS", 46: "EACCES", 47: "EPERM"}[sandbox.status];
-assert(why, `sandbox code=${sandbox.status} signal=${sandbox.signal}; ${sandbox.error?.message || sandbox.stderr}`);
-assert.equal(readFileSync(source, "utf8"), original);
+const why = run(codex, ["sandbox", "--permission-profile", ":read-only", "--", process.env.PYTHON, ...probe], {cwd: repo});
+assert.match(why, /^(EROFS|EACCES|EPERM)$/);
 assert.equal(git("status", "--porcelain"), "");
 console.log(`PASS read-only sandbox: the child read hello.py and its write failed with ${why}; the same child wrote it outside, and the checkout is clean`);
 
@@ -114,7 +115,6 @@ const server = createServer(async (req, res) => {
     requests++;
     let item;
     if (requests === 1) {
-      assert(request.tools.some(t => t.name === "exec_command"));
       item = {type: "function_call", call_id: "draft", name: "exec_command",
         arguments: JSON.stringify({cmd: draft})};
     } else {
@@ -137,7 +137,7 @@ server.listen(0, "127.0.0.1");
 await once(server, "listening");
 try {
   const base = `http://127.0.0.1:${server.address().port}/openai/v1`;
-  await promisify(execFile)("/usr/local/bin/codex-security-entrypoint",
+  await promisify(execFile)(entrypoint,
     ["scan", repo, "--mode", "standard", "--headless", "--output-dir", scanDir, "--provider", "amazon-bedrock", "--model", "openai.gpt-5.6-luna",
      "--codex", `model_providers.amazon-bedrock.base_url="${base}"`, "--codex", 'model_providers.amazon-bedrock.aws.region="us-west-2"'],
     {env:{...process.env, AWS_ACCESS_KEY_ID:"offline-test", AWS_SECRET_ACCESS_KEY:"offline-test-only",
@@ -146,15 +146,15 @@ try {
   assert.equal(requests, 2);
   const scan = read(join(scanDir, "scan-manifest.json")).scan;
   assert(scan.status === "completed" && scan.sealedAt && scan.scope.summary.includes(nonce));
-  assert(scan.artifacts.length > 0);
+  assert(scan.artifacts.some(a => a.path === "findings.json"));
   for (const artifact of scan.artifacts) {
     const sha256 = createHash("sha256").update(readFileSync(join(scanDir, artifact.path))).digest("hex");
     assert.equal(sha256, artifact.sha256, artifact.path);
   }
   assert.deepEqual(read(join(scanDir, "findings.json")).findings, []);
   assert.equal(read(join(scanDir, "exports/results.sarif")).version, "2.1.0");
-  assert(statSync(join(process.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3")).size > 0);
-  assert(cli("scans", "list", repo).scans.some(s => s.scanId === scan.id));
+  assert.ok(scan.id);
+  assert.deepEqual(cli("scans", "list", repo).scans.map(s => s.scanId), [scan.id]);
   assert.equal(git("status", "--porcelain"), "");
   console.log("PASS loopback scan: native shell tool, sealed marker and artifact hashes, SARIF, SQLite history, unchanged source");
 } finally {

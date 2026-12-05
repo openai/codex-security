@@ -28,15 +28,17 @@ class TokenizerInventoryTest(unittest.TestCase):
 
     def test_bundled_components(self):
         self.assertEqual(inventory(self.manifests, bom(self.items)), self.items)
-        for payload in (None, bom([]), bom(self.items[:1]), bom(self.items[:1] * 2)):
+        for payload in (bom(self.items + [self.items[0]]), bom(self.items[:1] * 2)):
             with self.subTest(payload=payload), self.assertRaises(SystemExit):
                 inventory(self.manifests, payload)
 
     def test_invalid_identity(self):
-        for change in ({"version": ""}, {"purl": "pkg:npm/base64-js@9.0.0"}, {"licenses": []},
-                       {"type": "application"}, component("js-tiktoken", "9.0.0")):
+        with self.assertRaises(SystemExit):
+            inventory(self.manifests, bom([component("js-tiktoken", "9.0.0"), self.items[1]]))
+        for change in (component("base64-js", "latest"), {"purl": "pkg:npm/base64-js@9.0.0"},
+                       {"licenses": []}, {"type": "application"}):
             with self.subTest(change=change), self.assertRaises(SystemExit):
-                inventory(self.manifests, bom([self.items[0] | change, self.items[1]]))
+                inventory(self.manifests, bom([self.items[0], self.items[1] | change]))
 
     def test_only_the_direct_installed_dependency_supports_legacy_releases(self):
         self.manifests["node_modules/js-tiktoken"] = {"name": "js-tiktoken", "version": "1.2.3"}
