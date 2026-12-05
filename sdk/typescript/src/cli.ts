@@ -5625,7 +5625,7 @@ export async function main(
         "CLI input/output paths are relative to the current directory (scope paths are repository-relative). Flags override project configuration, except model and effort selected by a native Codex profile; displayed defaults are built-in defaults. Use init to create a config and info -c FILE --json to inspect it.\n\n" +
         "Automation and results:\n" +
         "  codex-security scan . --auth api-key --json --fail-on-severity high > ../findings.json\n" +
-        "The API-key example requires OPENAI_API_KEY or CODEX_API_KEY. Progress and summaries go to stderr. Completed scans leave stdout empty unless an output option is selected. --json writes results to stdout. Exit codes: 0 success (findings are report-only by default), 1 severity policy failed or patch blocked, 2 execution failure, 130/143 interrupted/terminated. Browse saved results with scans and findings; use export to save reports.\n\n" +
+        "The API-key example requires OPENAI_API_KEY or CODEX_API_KEY. Progress and summaries go to stderr, including reviewed findings and subsequent changes during local Standard, Diff, and Deep scans. Completed scans leave stdout empty unless an output option is selected. --json writes results to stdout. Exit codes: 0 success (findings are report-only by default), 1 severity policy failed or patch blocked, 2 execution failure, 130/143 interrupted/terminated. Browse saved results with scans and findings; use export to save reports.\n\n" +
         "Import existing findings without security analysis:\n" +
         "  codex-security scan import findings.csv\n" +
         "  codex-security scan import findings.json --json\n" +
@@ -12431,6 +12431,8 @@ async function executeScan(
   let firstSignalAt = 0;
   let progress: Progress | null = null;
   let dashboard: ScanDashboard | null = null;
+  // The alternate-screen dashboard is cleared when the scan ends.
+  const dashboardFindingUpdates: string[] = [];
   let lastWorkerUpdate = "";
   let lastProgressUpdate = "";
   let workerCapacity: { planned: number; started: number } | null = null;
@@ -13061,6 +13063,26 @@ async function executeScan(
         scanInput.isTTY === true
           ? dashboard?.recordDetails.bind(dashboard)
           : undefined,
+      onFindingUpdate: (update) => {
+        const location = update.locations[0];
+        const details = [
+          `Finding ${update.kind}`,
+          update.findingId,
+          `[${update.severity}] ${update.title}`,
+        ];
+        if (location) details.push(`${location.file}:${location.line}`);
+        if (update.changedFields?.length)
+          details.push(`Changed: ${update.changedFields.join(", ")}`);
+        if (update.kind === "updated")
+          details.push(...[update.validation, update.summary].filter(Boolean));
+        const message = diagnosticValue(details.join(" · "));
+        if (dashboard !== null) {
+          dashboardFindingUpdates.push(message);
+          dashboard.note(message);
+        } else {
+          writeAboveProgress(() => progress?.stage(message));
+        }
+      },
       onProgress: (update) => {
         const key = `${update.phase}:${update.filesCompleted}:${update.filesTotal}:${update.reviewItems?.completed}:${update.reviewItems?.total}`;
         if (key === lastProgressUpdate) return;
@@ -13389,6 +13411,15 @@ async function executeScan(
     failure = error;
   } finally {
     stopPresentation();
+    if (dashboardFindingUpdates.length > 0) {
+      try {
+        errorOutput.write(
+          `\n  FINDING UPDATES\n  ${dashboardFindingUpdates.join("\n  ")}\n`,
+        );
+      } catch {
+        // Finding updates are optional progress output.
+      }
+    }
     if (security !== null) {
       diagnostic("runtime.cleanup.started");
       await security.close().then(

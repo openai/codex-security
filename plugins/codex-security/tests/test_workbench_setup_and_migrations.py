@@ -124,6 +124,7 @@ EXPECTED_MIGRATIONS = [
     (72, "retain external finding import selections and provenance"),
     (81, "retain native investigation time allowances"),
     (82, "retain completed scan history evidence"),
+    (87, "Standard scan reviewed finding updates"),
 ]
 
 
