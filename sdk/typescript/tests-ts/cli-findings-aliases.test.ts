@@ -213,7 +213,7 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform === "win32")(
-  "scans list excludes tools in a former checkout and forwards configured Git",
+  "scans list excludes Git in a former checkout and forwards configured Git",
   async () => {
     await using temp = await scopedTemporaryDirectory(
       "history-checkout-tools-",
@@ -247,11 +247,9 @@ test.skipIf(process.platform === "win32")(
     git(target, "init", "-q");
     const tools = join(former, "bin");
     await mkdir(tools);
-    for (const tool of ["git", "python3"]) {
-      await writeFile(join(tools, tool), '#!/bin/sh\n: > "$0-ran"\nexit 1\n', {
-        mode: 0o700,
-      });
-    }
+    await writeFile(join(tools, "git"), '#!/bin/sh\n: > "$0-ran"\nexit 1\n', {
+      mode: 0o700,
+    });
     const configured = join(temp.path, "selected-git");
     await symlink(Bun.which("git")!, join(temp.path, "git"));
     await writeFile(
@@ -284,7 +282,6 @@ test.skipIf(process.platform === "win32")(
         ),
       ).toEqual(binding === "" ? [] : [scan["scanId"]]);
       expect(existsSync(join(tools, "git-ran"))).toBe(false);
-      expect(existsSync(join(tools, "python3-ran"))).toBe(false);
       if (binding === configured)
         expect(existsSync(configured + "-ran")).toBe(true);
     }

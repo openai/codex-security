@@ -351,7 +351,6 @@ import {
   logoutCredentialHome,
   executablePathForSpawn,
   environmentWithGit,
-  isPythonPathCandidate,
   expandHome,
   resolveInputPath,
   resolveParentTraversal,
@@ -1786,27 +1785,31 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
           (await gitMarkerRoot(root, signal, "outermost")) ?? root,
       ),
     );
-    const configuredPython =
-      pythonPath ?? environmentEntry(environment, "PYTHON");
-    const boundaries =
-      configuredPython && isPythonPathCandidate(configuredPython)
-        ? undefined
-        : await savedCheckoutBoundaries(environment);
     const python = await resolvePluginPython({
       configuredPath: pythonPath,
       environment,
       signal,
       protectedRoot: protectedRoot === undefined ? undefined : protectedRoots,
-      discoveryProtectedRoots: boundaries
-        ? await savedDiscoveryRoots(
-            boundaries,
-            [...boundaries.byTarget.keys()],
-            signal,
-          )
-        : undefined,
-      allowPathLookup: boundaries?.complete,
     });
-    if (
+    // The workbench skips Git discovery if any saved checkout root is missing.
+    const saved =
+      configuredGit === undefined
+        ? await savedCheckoutBoundaries(environment)
+        : undefined;
+    if (saved && !saved.complete) {
+      const roots = await savedDiscoveryRoots(
+        saved,
+        [
+          process.cwd(),
+          ...saved.byTarget.keys(),
+          ...protectedRoots,
+          ...gitProtectedRoots,
+        ],
+        signal,
+      );
+      const git = await inspectTrustedExecutable("git", environment, roots);
+      environment = environmentWithGit(environment, git);
+    } else if (
       checkingTarget &&
       gitProtectedRoots.length > 0 &&
       (configuredGit === undefined || isAbsolute(configuredGit))

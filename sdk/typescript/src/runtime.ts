@@ -223,10 +223,6 @@ export interface PluginPythonOptions {
   homeDirectory?: string;
   managedRuntimeRoots?: readonly string[];
   protectedRoot?: string | readonly string[];
-  /** @internal Additional roots excluded only from ambient interpreter discovery. */
-  discoveryProtectedRoots?: readonly string[];
-  /** @internal Ambient PATH lookup requires a known boundary for saved Git targets. */
-  allowPathLookup?: boolean;
   currentDirectory?: string;
   signal?: AbortSignal;
 }
@@ -3088,10 +3084,7 @@ export async function resolvePluginPython(
   }
   // Named interpreters are ambient PATH discovery, even when PYTHON names one.
   // Explicit trusted paths and managed runtimes retain their existing precedence.
-  const discoveryRoots = [
-    ...protectedRoot,
-    ...(options.discoveryProtectedRoots ?? []),
-  ];
+  const discoveryRoots = [...protectedRoot];
   for (const directory of callerDirectories) {
     const physical =
       directory === cwd
@@ -3106,14 +3099,7 @@ export async function resolvePluginPython(
     )
       discoveryRoots.push(directory);
   }
-  const missingBoundaryMessage =
-    "Could not establish the saved checkout boundary for Python discovery. Set PYTHON to an absolute trusted interpreter.";
   if (options.configuredPath !== undefined) {
-    if (
-      !isPythonPathCandidate(options.configuredPath) &&
-      options.allowPathLookup === false
-    )
-      throw new PluginPythonUnavailableError(missingBoundaryMessage);
     return await requirePython(
       options.configuredPath,
       "configured plugin Python",
@@ -3126,8 +3112,6 @@ export async function resolvePluginPython(
   }
   const inherited = environmentValue(environment, "PYTHON", true);
   if (inherited) {
-    if (!isPythonPathCandidate(inherited) && options.allowPathLookup === false)
-      throw new PluginPythonUnavailableError(missingBoundaryMessage);
     const roots = isPythonPathCandidate(inherited)
       ? protectedRoot
       : discoveryRoots;
@@ -3191,8 +3175,6 @@ export async function resolvePluginPython(
     }
   }
 
-  if (options.allowPathLookup === false)
-    throw new PluginPythonUnavailableError(missingBoundaryMessage);
   for (const candidate of process.platform === "win32"
     ? ["python", "python3", "py"]
     : ["python3", "python"]) {

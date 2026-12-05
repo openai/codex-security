@@ -138,7 +138,7 @@ test.each([
   { recorded: true, corrected: true },
   { recorded: false, corrected: true },
 ])(
-  "a rejected workspace excludes its former checkout from Python discovery: %j",
+  "a rejected workspace retains its recorded checkout roots: %j",
   async ({ recorded, corrected }) => {
     const root = await temporaryDirectory();
     const checkout = join(root, "untrusted");
@@ -184,22 +184,7 @@ test.each([
     });
     expect(boundaries?.complete).toBe(recorded);
     const roots = await savedDiscoveryRoots(boundaries, []);
-    if (recorded) expect(roots).toContain(checkout);
-
-    if (process.platform !== "win32") {
-      const marker = join(root, "probed");
-      await writePythonProbe(join(checkout, "python3"));
-      await expect(
-        resolvePluginPython({
-          configuredPath: "python3",
-          environment: { PATH: checkout, TEST_PYTHON_PROBE: marker },
-          discoveryProtectedRoots: roots,
-          allowPathLookup: boundaries?.complete,
-          managedRuntimeRoots: [],
-        }),
-      ).rejects.toThrow();
-      expect(existsSync(marker)).toBe(false);
-    }
+    expect(roots.includes(checkout)).toBe(recorded);
   },
 );
 
@@ -918,7 +903,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-  "a replacement nested checkout cannot supply Git or Python from its former parent",
+  "saved scans protect recorded checkouts and remain readable without a checkout root",
   async () => {
     const f = await fixture(true);
     const outer = join(f.root, "former-checkout");
@@ -984,89 +969,21 @@ test.skipIf(process.platform === "win32")(
     } finally {
       db.close();
     }
-    for (const configured of [undefined, "git"])
-      await expect(latest(configured)).rejects.toThrow(
-        "codex-security dedupe --scan SCAN_ID",
-      );
-    await expect(getById()).rejects.toThrow("absolute trusted interpreter");
     expect(await latest(hostGit)).toBe(f.second.scanId);
+    const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const listed = spawnSync(
+      process.execPath,
+      [cli, "scans", "list", caller, "--json"],
+      { cwd: caller, env: f.environment, encoding: "utf8" },
+    );
+    expect(listed.status, listed.stderr).toBe(0);
+    expect(JSON.parse(listed.stdout).scans).toContainEqual(
+      expect.objectContaining({ scanId: f.second.scanId }),
+    );
     expect(existsSync(gitProbe)).toBe(false);
     expect(existsSync(pythonProbe)).toBe(false);
   },
 );
-
-for (const history of ["scan", "workspace"] as const) {
-  test.skipIf(process.platform === "win32")(
-    `scans list avoids ambient Python from a former unborn checkout with a legacy ${history}`,
-    async () => {
-      const f = await workspace();
-      const former = join(f.root, "former");
-      const target = join(former, "component");
-      await mkdir(target, { recursive: true });
-      git(former, "init", "-q");
-      const scanDir = join(f.root, "scan");
-      let expected: string[] = [];
-      if (history === "scan") {
-        expected = [await registerScan({ ...f, repository: target }, scanDir)];
-      } else {
-        await runWorkbench({ ...f, pluginRoot: PLUGIN_ROOT }, [
-          "create-workspace",
-          "--workspace-id",
-          "00000000-0000-4000-8000-000000000001",
-          "--target-path",
-          target,
-        ]);
-      }
-      const state = await copyLegacyWorkbench(f, 60);
-      await rename(join(former, ".git"), join(f.root, "previous-metadata"));
-      const executable = join(former, "python3");
-      await writeFile(
-        executable,
-        '#!/bin/sh\nprintf probed > "$0.ran"\nexit 1\n',
-        { mode: 0o700 },
-      );
-      const cache = join(f.root, "cache");
-      const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-      const command = ["scans", "list", "--scan-root", scanDir, "--json"];
-      function list(python?: string) {
-        return spawnSync(process.execPath, [cli, ...command], {
-          cwd: f.repository,
-          env: {
-            ...f.environment,
-            CODEX_SECURITY_STATE_DIR: state,
-            XDG_CACHE_HOME: cache,
-            PYTHON: python,
-            PATH: former + delimiter + f.environment.PATH,
-          },
-          encoding: "utf8",
-        });
-      }
-      for (const python of [undefined, "python3"]) {
-        const result = list(python);
-        expect(existsSync(executable + ".ran")).toBe(false);
-        expect(result.status).toBe(2);
-        expect(result.stderr).toContain("absolute trusted interpreter");
-      }
-      const managed = join(
-        cache,
-        "codex-runtimes",
-        "codex-primary-runtime/dependencies/python/bin/python3",
-      );
-      await mkdir(dirname(managed), { recursive: true });
-      await symlink(f.python, managed);
-      for (const python of [f.python, undefined]) {
-        const result = list(python);
-        expect(result.status, result.stderr).toBe(0);
-        expect(
-          JSON.parse(result.stdout).scans.map(
-            (scan: { scanId: string }) => scan.scanId,
-          ),
-        ).toEqual(expected);
-        expect(existsSync(executable + ".ran")).toBe(false);
-      }
-    },
-  );
-}
 
 test("latest explains the explicit scan-ID fallback when history protects the host Git", async () => {
   const f = await fixture(true);
@@ -2223,31 +2140,6 @@ test.skipIf(process.platform === "win32")(
         runWorkbench: workbench,
       }),
     ).rejects.toThrow("PYTHON interpreter is unavailable or unusable");
-    expect(existsSync(marker)).toBe(false);
-  },
-);
-
-test.skipIf(process.platform === "win32").each([undefined, "python3"])(
-  "latest excludes unrelated historical checkouts from Python PATH discovery (PYTHON: %p)",
-  async (namedPython) => {
-    const f = await fixture(true);
-    const unrelated = join(f.root, "unrelated-path-checkout");
-    execFileSync("git", ["clone", "--quiet", f.repository, unrelated]);
-    await f.scan("unrelated-path-scan", unrelated);
-    const marker = join(f.root, "unrelated-python-probed");
-    await writeFile(
-      join(unrelated, "python3"),
-      `#!/bin/sh\nprintf probed > ${JSON.stringify(marker)}\nexec ${JSON.stringify(f.python)} "$@"\n`,
-      { mode: 0o700 },
-    );
-    expect(
-      await latestId(f, f.repository, {
-        ...f.environment,
-        PATH: `${unrelated}${delimiter}${f.environment.PATH ?? ""}`,
-        XDG_CACHE_HOME: join(f.root, "empty-runtime-cache"),
-        ...(namedPython === undefined ? {} : { PYTHON: namedPython }),
-      }),
-    ).toBe(f.second.scanId);
     expect(existsSync(marker)).toBe(false);
   },
 );
