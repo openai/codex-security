@@ -285,9 +285,11 @@ def test_recovery_honors_rejection_committed_before_result_replacement(
         )
 
 
-def save_disposition(scan, directory, disposition):
+def save_disposition(scan, directory, disposition, *, title=None):
     directory.mkdir(parents=True, exist_ok=True)
     finding = copy.deepcopy(scan.findings[0])
+    if title is not None:
+        finding["title"] = title
     finding["extensions"] = {"candidateId": "candidate-disposition"}
     draft = scan.worker_draft(
         [finding] if disposition == "reported" else [],
@@ -398,7 +400,13 @@ def test_newer_checkpoint_disposition_precedes_older_archived_head(
 
 
 @pytest.mark.parametrize(
-    "head_change,root_head", [("replaced", False), ("removed", True), ("missing-checkpoint", False)]
+    "head_change,root_head",
+    [
+        ("replaced", False),
+        ("removed", True),
+        ("missing-checkpoint", False),
+        ("newer-report", False),
+    ],
 )
 def test_frozen_stopped_replay_ignores_later_worker_head_changes(
     publication_scan, monkeypatch, head_change, root_head
@@ -410,7 +418,10 @@ def test_frozen_stopped_replay_ignores_later_worker_head_changes(
     result = scan.scan_dir / "result.json" if root_head else scan.add_worker(status="canceled")
     previous = save_disposition(scan, result.parent, "reported")
     result.write_text(json.dumps(previous))
-    save_disposition(scan, result.parent, "rejected")
+    if head_change == "newer-report":
+        save_disposition(scan, result.parent, "reported", title="Captured worker report")
+    else:
+        save_disposition(scan, result.parent, "rejected")
     directory = result.parent.relative_to(scan.scan_dir).as_posix()
     head = result.parent / "checkpoint-head.json"
     original_head = (head.read_bytes(), head.stat().st_mtime_ns)
@@ -441,6 +452,8 @@ def test_frozen_stopped_replay_ignores_later_worker_head_changes(
     original_run = dict(scan.run_row())
     if head_change == "replaced":
         save_disposition(scan, result.parent, "reported")
+    elif head_change == "newer-report":
+        save_disposition(scan, result.parent, "reported", title="Later worker report")
     elif head_change == "removed":
         head.unlink()
     else:
@@ -448,8 +461,9 @@ def test_frozen_stopped_replay_ignores_later_worker_head_changes(
 
     replayed = scan.preserve()
 
-    assert replayed["findingCount"] == 0
-    assert json.loads((scan.scan_dir / "findings.json").read_text())["findings"] == []
+    expected = ["Captured worker report"] if head_change == "newer-report" else []
+    assert replayed["findingCount"] == len(expected)
+    assert [finding["title"] for finding in scan.published_findings()] == expected
     assert json.loads(result.read_text()) == previous
     row = scan.scan_row()
     assert row["failure_message"] == "Audit stopped."
