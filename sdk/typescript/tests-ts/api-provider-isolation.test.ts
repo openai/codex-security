@@ -718,9 +718,11 @@ function captureRequests(requests: ProviderRequest[]) {
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
-      if (request.method !== "POST") return Response.json({});
+      const path = new URL(request.url).pathname;
+      if (request.method !== "POST" || !path.endsWith("/responses"))
+        return Response.json({});
       requests.push({
-        path: new URL(request.url).pathname,
+        path,
         authorization: request.headers.get("Authorization"),
         token: request.headers.get("X-Synthetic-Token"),
       });
