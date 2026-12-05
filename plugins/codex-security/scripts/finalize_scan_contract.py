@@ -35,6 +35,7 @@ from legacy_findings import (
     _legacy_sealed_findings_for_validation,
     _normalize_legacy_string_list_fields,
 )
+from owner_results import verified_owner_results
 from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
 )
@@ -3111,6 +3112,31 @@ def manifest_is_sealed(scan: dict[str, Any]) -> bool:
     return scan.get("artifacts") not in (None, [])
 
 
+def _record_owner_results(
+    findings: list[dict[str, Any]],
+    repository: Path | None,
+    target: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    try:
+        for finding, revision, suggestions in verified_owner_results(
+            findings, repository, target, warnings
+        ):
+            try:
+                _require_safe_json_value(suggestions, "owner suggestions")
+            except ContractError as error:
+                warnings.append(f"Skipped owner for {finding['occurrenceId']}: {error}")
+                continue
+            extensions = finding.setdefault("extensions", {})
+            hint = extensions.get("ownerSuggestion")
+            if not isinstance(hint, dict):
+                hint = extensions["ownerSuggestion"] = {}
+            hint["revision"] = revision
+            hint["suggestions"] = suggestions
+    except Exception as error:
+        warnings.append(f"Optional owner suggestions could not be completed: {error}")
+
+
 def _prepare_scan_finalization(
     scan_dir: Path,
     schema_dir: Path | None = None,
@@ -3121,6 +3147,7 @@ def _prepare_scan_finalization(
     allow_missing_writeups: bool = False,
     draft_documents: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None,
     finding_scope: list[tuple[str, bool]] | None = None,
+    owner_repository: Path | None = None,
 ) -> PreparedScanFinalization:
     """Prepare validated documents and warnings without writing any output files."""
 
@@ -3268,6 +3295,12 @@ def _prepare_scan_finalization(
         report_markdown_bytes = _generate_report_projection(manifest, findings, coverage)
         _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
     else:
+        _record_owner_results(
+            findings["findings"],
+            owner_repository if scan["status"] == "completed" else None,
+            scan["target"],
+            warnings,
+        )
         findings_bytes = _contract_json_bytes("findings.json", findings)
         coverage_bytes = _contract_json_bytes("coverage.json", coverage)
         if inline_review:

@@ -1,6 +1,8 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { ownerPlugin } from "../src/owner-plugin.js";
+import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import { ScanResult } from "../src/result.js";
 import { writeScanOwnerSuggestions } from "../src/scan-owner-suggestions.js";
 import { fakeResult } from "./cli-fixtures.js";
@@ -33,6 +35,33 @@ async function fixture() {
   });
   return { repository, result };
 }
+
+test.skipIf(process.platform === "win32")(
+  "owner preparation uses the active campaign, even for a previously loaded resolver",
+  async () => {
+    const { repository } = await fixture();
+    const sibling = await temporaryDirectory();
+    // The only candidate is an alias for the real Git. Its directory is
+    // selectable by one caller but belongs to the other caller's campaign.
+    const systemGit = Bun.which("git");
+    if (!systemGit) throw new Error("This fixture needs Git.");
+    await symlink(systemGit, join(sibling, "git"));
+    const owners = await ownerPlugin();
+    const prepare = () =>
+      owners.prepare(repository, [], { ...process.env, PATH: sibling });
+    const revision = git(repository, "rev-parse", "HEAD");
+    expect((await prepare()).revision).toBe(revision);
+    await Promise.all([
+      withProtectedExecutableRoots([repository, sibling], async () => {
+        await expect(prepare()).rejects.toThrow("Git is required");
+      }),
+      withProtectedExecutableRoots([repository], async () => {
+        expect((await prepare()).revision).toBe(revision);
+      }),
+    ]);
+    expect((await prepare()).revision).toBe(revision);
+  },
+);
 
 test.each(["git_revision", "git_diff"] as const)(
   "writes a v2 owner artifact for %s beside unchanged sealed base artifacts",
@@ -220,13 +249,12 @@ test.each([
       { codex: { startThread: inference } },
     );
     const report = JSON.parse(await readFile(path!, "utf8"));
-    expect(report.results[0].status).toBe(
-      outcome === "identified"
-        ? "identified"
-        : outcome === "missing"
-          ? "abstained"
-          : "error",
-    );
+    expect(report.results[0]).toMatchObject({
+      status: "identified",
+      owner: {
+        email: git(repository, "show", "-s", "--format=%ae", authorCommit),
+      },
+    });
     expect(JSON.stringify(result.findings)).toBe(before);
     expect(inference).not.toHaveBeenCalled();
   },

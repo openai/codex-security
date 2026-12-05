@@ -18,6 +18,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "imports": {
+    "#plugin-shared/*": "./dist/shared/*.js",
     "#classify-severity-records-logs": {
       "codex-security-records-logs-v1": "./dist/classify-severity-diagnostics.js"
     }
@@ -72,7 +73,7 @@
   "scripts": {
     "audit:prod": "pnpm audit --prod --audit-level high",
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
-    "build": "node --run clean && node scripts/generate-plugin-defaults.mjs && tsc -p tsconfig.build.json && node scripts/build-embedding-tokenizer.mjs && node scripts/generate-exploitability-schemas.mjs",
+    "build": "node --run clean && node scripts/generate-plugin-defaults.mjs && tsc -p tsconfig.plugin-shared.json && tsc -p tsconfig.build.json && node scripts/build-embedding-tokenizer.mjs && node scripts/generate-exploitability-schemas.mjs",
     "build:ci": "tsc -p tsconfig.ci.json",
     "build:evals": "node --run build && tsc -p ../../evals/tsconfig.json",
     "build:examples": "tsc -p tsconfig.examples.json",
