@@ -861,6 +861,21 @@ test("accepted replay of a draft with an omitted model keeps the earlier model a
   await replay.assertRetained();
 });
 
+test("a failed transport replay returns its error after two attempts and retains the accepted draft", async (t) => {
+  const f = await publicationFixture(t);
+  const failure = Object.assign(new Error("Connection reset during replay"), {
+    code: "ECONNRESET",
+  });
+  const replay = loseResponse(f, async () => {
+    t.mock.method(f, "runWorkbench", async () => {
+      throw failure;
+    });
+  });
+  await assert.rejects(f.publish(replay.run), (error) => error === failure);
+  replay.assertReplay();
+  await replay.assertRetained();
+});
+
 for (const [change, error] of [
   ["canonical result", /canonical scan results changed/],
   ["coordinator", /newer generation/],
