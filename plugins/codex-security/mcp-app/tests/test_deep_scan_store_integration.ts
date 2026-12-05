@@ -317,7 +317,17 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
   t: TestContext,
 ) {
   const { runWorkbench, beginAndClaim } = await createWorkbenchFixture(t);
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const registrations: string[][] = [];
+  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+    if (args[args.indexOf("--sdk-thread-id") + 1] === "first-attempt") {
+      registrations.push([...args]);
+      if (registrations.length === 1)
+        throw Object.assign(new Error("database is locked"), {
+          code: "SQLITE_BUSY",
+        });
+    }
+    return runWorkbench(args);
+  });
 
   const threadId = "retry-owner";
   const { run } = await beginAndClaim(store, { threadId });
@@ -328,6 +338,8 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     status: "running",
     threadId: "first-attempt",
   });
+  assert.equal(registrations.length, 2);
+  assert.deepEqual(registrations[1], registrations[0]);
   const retried = {
     ...worker,
     attempt: 2,
