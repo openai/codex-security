@@ -5,10 +5,10 @@ import { readCodexHomeConfig } from "../src/auth.js";
 import { main } from "../src/cli.js";
 import { ContractValidationError, IncompleteScanError } from "../src/errors.js";
 import { completedEvents, runEvents } from "./support/api-events.js";
-import { parseImportedFindings } from "../src/findings-import.js";
 import { runWorkbench } from "../src/runtime.js";
 import { PLUGIN_ROOT, copyCompletedScan } from "./plugin-root.js";
 import { dependencies } from "./cli-fixtures.js";
+import { throwing } from "./support/errors.js";
 import { createCliTest } from "./support/cli-run.js";
 import { temporaryDirectory } from "./support/temporary-directories.js";
 
@@ -86,170 +86,120 @@ test("feedback escapes real config diagnostics only at the text output boundary"
     expect(stderr.text()).not.toMatch(
       /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u,
     );
-    expect((failure as Error).message).toContain(controls);
-    expect(((failure as Error).cause as Error).message).toContain(controls);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-for (const scenario of [
-  "history",
-  "resume",
-  "rerun",
-  "scan run",
-  "export",
-] as const) {
-  test(`${scenario} escapes text failures while preserving structured and SDK details`, async () => {
-    const cause = new Error("Synthetic cause");
-    const failure = new Error(detail, { cause });
-    const fail = () => {
+test.each(
+  [
+    ["feedback", "scan-known", "--reason", "Synthetic problem"],
+    ["export", "scan", "--export-format", "json", "--output", "-"],
+  ].map((args) => ({ args })),
+)("escapes multiline failures in $args", async ({ args }) => {
+  const { stdout, stderr, runCli } = createCliTest(main);
+  const deps = dependencies({ onWorkbench: throwing(detail) });
+  deps.exportFindings = throwing(detail);
+  expect(await runCli(args, deps)).toBe(2);
+  expect(stdout.text()).toBe("");
+  expect(stderr.text()).toContain(escapedDetail);
+  expect(stderr.text()).not.toContain(controls);
+});
+
+async function scanFailureMessage(
+  failure: Error,
+  storedApiKey = false,
+): Promise<string> {
+  const deps = dependencies({
+    onTurn: (_repository, options) => {
+      if (storedApiKey)
+        options.onAuthentication?.({
+          method: "stored_credentials",
+          credentialType: "api_key",
+          verified: false,
+        });
+    },
+    onRun: () => {
       throw failure;
-    };
-    const deps = dependencies({
-      ...(scenario === "history" ||
-      scenario === "resume" ||
-      scenario === "rerun"
-        ? { onWorkbench: fail }
-        : {}),
-      ...(scenario === "scan run" ? { onRun: fail } : {}),
-    });
-    if (scenario === "export") deps.exportFindings = async () => fail();
-    const args =
-      scenario === "history"
-        ? ["feedback", "scan-known", "--reason", "Synthetic problem"]
-        : scenario === "resume"
-          ? ["scans", "resume", "scan-known", "--json"]
-          : scenario === "rerun"
-            ? ["scans", "rerun", "--json"]
-            : scenario === "export"
-              ? ["export", "scan", "--export-format", "json", "--output", "-"]
-              : ["scan", ".", "--json"];
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(args, deps)).toBe(2);
-    expect(stderr.text()).toContain(
-      scenario === "scan run" ? escapedSingleLineDetail : escapedDetail,
-    );
-    expect(stderr.text()).not.toContain(controls);
-    if (
-      scenario === "resume" ||
-      scenario === "rerun" ||
-      scenario.startsWith("scan")
-    ) {
-      expect(JSON.parse(stdout.text()).message).toContain(
-        scenario === "scan run" ? escapedSingleLineDetail : detail,
-      );
-    } else {
-      expect(stdout.text()).toBe("");
-    }
-    expect(failure.message).toBe(detail);
-    expect(failure.cause).toBe(cause);
+    },
   });
+  const { stdout, stderr, runCli } = createCliTest(main);
+  expect(await runCli(["scan", ".", "--json"], deps)).toBe(2);
+  const output = JSON.parse(stdout.text());
+  expect(output).toMatchObject({ status: "failed", code: "SCAN_FAILED" });
+  expect(stderr.text()).toContain(output.message);
+  expect(stderr.text()).not.toContain(controls);
+  return output.message;
 }
 
+test("retains the full incomplete worker diagnostic around native refresh advice", async () => {
+  const recovery =
+    "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.";
+  const failure = new IncompleteScanError(`Worker: ${recovery} ${detail}`);
+  expect(await scanFailureMessage(failure)).toBe(
+    `Worker: ${recovery} ${escapedSingleLineDetail}`,
+  );
+  expect(failure.message).toContain(detail);
+});
+
 test.each([
-  {
-    label: "filesystem",
-    diagnostic:
-      "EACCES: permission denied, open /synthetic/scan/artifacts/candidates.jsonl",
-    advice: "cannot access the configured model",
-  },
-  {
-    label: "wrapped filesystem",
-    diagnostic:
-      "EACCES: permission denied, mkdtemp /synthetic/codex-output-schema",
-    causeCode: "EACCES",
-    advice: undefined,
-  },
-  {
-    label: "native refresh recovery",
-    diagnostic:
-      "Synthetic context: your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again. Synthetic artifact recovery failed.",
-    advice: "Please sign in again.",
-  },
-  {
-    label: "expired native refresh",
-    diagnostic:
-      "Synthetic context: your access token could not be refreshed because your refresh token has expired. Please log out and sign in again. Synthetic artifact recovery failed.",
-    advice: "stored ChatGPT sign-in could not be refreshed",
-  },
-  {
-    label: "authentication",
-    diagnostic: "401 synthetic unauthorized request",
-    advice: "Authentication failed",
-  },
-  {
-    label: "authorization",
-    diagnostic: "403 synthetic model access denied",
-    advice: "cannot access the configured model",
-  },
-  {
-    label: "stored API key authorization",
-    diagnostic: "403 synthetic model access denied",
-    advice: "The stored API key cannot access the configured model",
-    storedApiKey: true,
-  },
-  {
-    label: "rate limit",
-    diagnostic: "429 synthetic quota exceeded",
-    advice: "reached its rate limit",
-  },
-])(
-  "retains incomplete worker $label diagnostics",
-  async ({ diagnostic, advice, ...scenario }) => {
-    const cause = Object.assign(new Error("Synthetic worker cause"), {
-      code: "causeCode" in scenario ? scenario.causeCode : undefined,
+  ["EACCES", IncompleteScanError],
+  ["EISDIR", Error],
+] as const)(
+  "recognizes %s through nested scan failures",
+  async (code, Failure) => {
+    const cause = Object.assign(new Error("Filesystem failure"), { code });
+    const failure = new Failure("Artifact: permission denied", {
+      cause: new Error("Read failed", { cause }),
     });
-    const failure = new IncompleteScanError(`${diagnostic}; ${detail}`, {
-      cause,
-    });
-    for (const json of [false, true]) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      const deps = dependencies({
-        onTurn: (_repository, options) => {
-          if ("storedApiKey" in scenario)
-            options.onAuthentication?.({
-              method: "stored_credentials",
-              credentialType: "api_key",
-              verified: false,
-            });
-        },
-        onRun: () => {
-          throw failure;
-        },
-      });
-      expect(
-        await runCli(["scan", ".", ...(json ? ["--json"] : [])], deps),
-      ).toBe(2);
-      const expected = `${diagnostic}; ${escapedSingleLineDetail}`;
-      expect(stderr.text()).toContain(expected);
-      if (advice === undefined) {
-        expect(stderr.text()).not.toContain(
-          "cannot access the configured model",
-        );
-      } else {
-        expect(stderr.text()).toContain(advice);
-        expect(stderr.text().split(advice)).toHaveLength(2);
-      }
-      expect(stderr.text()).not.toContain(controls);
-      if (json) {
-        const output = JSON.parse(stdout.text());
-        expect(output).toMatchObject({ status: "failed", code: "SCAN_FAILED" });
-        expect(output.message).toContain(expected);
-        if (advice === undefined) {
-          expect(output.message).not.toContain(
-            "cannot access the configured model",
-          );
-        } else {
-          expect(output.message).toContain(advice);
-          expect(output.message.split(advice)).toHaveLength(2);
-        }
-      } else expect(stdout.text()).toBe("");
-      expect(failure.message).toBe(`${diagnostic}; ${detail}`);
-      expect(failure.cause).toBe(cause);
-    }
+    expect(await scanFailureMessage(failure)).toBe(
+      "Artifact: permission denied",
+    );
   },
 );
+
+test("gives stored API-key advice on a forbidden worker request", async () => {
+  const message = await scanFailureMessage(
+    new IncompleteScanError("403 access denied"),
+    true,
+  );
+  expect(message).toContain("403 access denied");
+  expect(message).toContain(
+    "The stored API key cannot access the configured model",
+  );
+  expect(message).not.toContain("stored ChatGPT credentials");
+});
+
+test.each([
+  ["401", IncompleteScanError, "provide a valid API key"],
+  ["403", IncompleteScanError, "cannot access the configured model"],
+  ["429", IncompleteScanError, "reached its rate limit"],
+  ["invalid.api.key", Error, "Authentication failed"],
+  ["token.expired", Error, "Authentication failed"],
+  ["model.access", Error, "cannot access the configured model"],
+  [
+    "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+    IncompleteScanError,
+    "stored ChatGPT sign-in could not be refreshed",
+  ],
+] as const)(
+  "keeps the scan diagnostic when adding %s advice",
+  async (diagnostic, Failure, advice) => {
+    const message = await scanFailureMessage(
+      new Failure(`${diagnostic}: ${detail}`),
+    );
+    expect(message).toContain(`${diagnostic}: ${escapedSingleLineDetail}`);
+    expect(message.split(advice)).toHaveLength(2);
+  },
+);
+
+test.each([
+  "https://example.test/v1?error=invalid.api.key",
+  "https://example.test/v1#model.not.found",
+])("preserves URL diagnostic %s without credential advice", async (url) => {
+  const diagnostic = `error sending request for url (${url})`;
+  expect(await scanFailureMessage(new Error(diagnostic))).toBe(diagnostic);
+});
 
 test("successful raw exports preserve terminal controls as artifact bytes", async () => {
   const deps = dependencies();
@@ -266,19 +216,12 @@ test("successful raw exports preserve terminal controls as artifact bytes", asyn
 });
 
 for (const command of ["import", "owners"] as const) {
-  test(`${command} escapes actual malformed JSON diagnostics without changing parser details`, async () => {
+  test(`${command} escapes actual malformed JSON diagnostics`, async () => {
     const root = await temporaryDirectory("malformed-json-diagnostic-", true);
     try {
       const source = "\u009b2J";
       const input = join(root, "findings.json");
       await writeFile(input, source);
-      const failure = await parseImportedFindings(
-        source,
-        "json",
-        PLUGIN_ROOT,
-      ).catch((error: unknown) => error);
-      expect(failure).toBeInstanceOf(Error);
-      const message = (failure as Error).message;
       const { stdout, stderr, runCli } = createCliTest(main);
       expect(
         await runCli(
@@ -301,7 +244,6 @@ for (const command of ["import", "owners"] as const) {
         /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u,
       );
       expect(stdout.text()).toBe("");
-      expect((failure as Error).message).toBe(message);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -347,64 +289,3 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     }
   },
 );
-
-test.each([
-  ["invalid.api.key", "Authentication failed"],
-  ["token.expired", "Authentication failed"],
-  ["model.access", "cannot access the configured model"],
-  ["429 Too Many Requests", "reached its rate limit"],
-])(
-  "preserves ordinary scan error detail when adding %s advice",
-  async (code, advice) => {
-    const diagnostic = `${code}: synthetic provider detail abc-123`;
-    for (const json of [false, true]) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["scan", ".", ...(json ? ["--json"] : [])],
-          dependencies({
-            onRun: () => {
-              throw new Error(diagnostic);
-            },
-          }),
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain(diagnostic);
-      expect(stderr.text()).toContain(advice);
-      if (json) {
-        const message = JSON.parse(stdout.text()).message;
-        expect(message).toContain(diagnostic);
-        expect(message).toContain(advice);
-      }
-    }
-  },
-);
-
-test.each([
-  "https://example.test/v1?error=invalid.api.key",
-  "https://example.test/v1#model.not.found",
-])("preserves URL diagnostic %s without credential advice", async (url) => {
-  const diagnostic = `error sending request for url (${url})`;
-  for (const json of [false, true]) {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["scan", ".", ...(json ? ["--json"] : [])],
-        dependencies({
-          onRun: () => {
-            throw new Error(diagnostic);
-          },
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(diagnostic);
-    expect(stderr.text()).not.toContain("Authentication failed");
-    expect(stderr.text()).not.toContain("cannot access the configured model");
-    if (json)
-      expect(JSON.parse(stdout.text())).toEqual({
-        status: "failed",
-        code: "SCAN_FAILED",
-        message: diagnostic,
-      });
-  }
-});

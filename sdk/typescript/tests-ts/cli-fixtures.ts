@@ -1,9 +1,13 @@
-import { realpath } from "node:fs/promises";
+import type { FindingPatch } from "../src/remediation.js";
+import { join, resolve } from "node:path";
+import { writeJson } from "./support/json.js";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import type { main } from "../src/cli.js";
 import type {
   CodexSecurity,
   CodexSecurityConfig,
   CoverageDocument,
+  Finding,
   FindingsDocument,
   JsonObject,
   ScanActivity,
@@ -78,6 +82,19 @@ export const SYNTHETIC_CREDENTIALS = [
   "https://example.test/?access_token%3DSYNTHETIC_ENCODED_ACCESS_123&client_secret%3DSYNTHETIC_ENCODED_CLIENT_123&safe=1",
   "https://example.test/?redirect_uri=https%3A%2F%2Finner.test%2Fcb%3Frefresh_token%3DSYNTHETIC_NESTED_REFRESH_123%26password%3DSYNTHETIC_NESTED_PASSWORD_123%26safe%3D1",
 ].join(" ");
+
+export async function installStaleSkill(dataHome: string, name: string) {
+  const path = join(dataHome, "skills", name);
+  const manifest = join(dataHome, "incur");
+  await mkdir(manifest, { recursive: true });
+  await mkdir(path, { recursive: true });
+  await writeFile(join(path, "SKILL.md"), "Previously installed skill.");
+  await writeJson(join(manifest, "codex-security.json"), {
+    hash: "previous-command-hash",
+    skills: [name],
+    paths: [path],
+  });
+}
 
 export function capture(isTTY: boolean | null = false): {
   stream: Pick<NodeJS.WriteStream, "write"> &
@@ -366,3 +383,60 @@ export const warningResult =
     else options?.onWarning?.(message);
     return fakeResult();
   };
+
+export function resultWithFindings(severities: readonly SeverityLevel[]) {
+  const result = fakeResult(severities);
+  result.findings.findings.forEach((finding, index) => {
+    Object.assign(finding, {
+      findingId: `csf_${index + 1}`,
+      occurrenceId: `occ_${index + 1}`,
+      title: `Finding ${index + 1}`,
+      summary: `Summary ${index + 1}`,
+      locations: [
+        { path: `src/finding-${index + 1}.ts`, startLine: index + 1 },
+      ],
+    });
+  });
+  return result;
+}
+
+export function savedScan(
+  result: ScanResult,
+  scanId = "scan-1",
+  targetPath = resolve("/saved/repository"),
+): JsonObject {
+  return {
+    scan: {
+      scanId,
+      targetPath,
+      findings: result.findings.findings as unknown as JsonObject[],
+    },
+  };
+}
+
+/** Answer one saved-finding patch task and return the input the model actually received. */
+export function completePatch(
+  output: Parameters<OnCodex>[1],
+  patch: Partial<FindingPatch> = {},
+): Finding {
+  const findings: Finding[] = JSON.parse(
+    output!.appServer!.prompt.split("\n").at(-1)!,
+  );
+  if (findings.length !== 1)
+    throw new Error("Expected one finding in each patch task");
+  const finding = findings[0]!;
+  output!.stdout.write(
+    JSON.stringify({
+      patches: [
+        {
+          occurrenceId: finding.occurrenceId,
+          status: "verified",
+          files: [finding.locations[0]!.path],
+          verification: "Focused checks pass.",
+          ...patch,
+        },
+      ],
+    }),
+  );
+  return finding;
+}
