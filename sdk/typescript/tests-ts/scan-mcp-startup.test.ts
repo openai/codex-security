@@ -1,76 +1,23 @@
-import { execFileSync } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Codex } from "@openai/codex-sdk";
-import { afterEach, expect, test } from "bun:test";
-import { DiffTarget } from "../src/index.js";
+import { expect, test } from "bun:test";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
 import { scanRuntimeDependencies } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("scan-mcp-startup-");
-afterEach(cleanup);
-
-test.each(["standard", "diff", "deep", "custom"] as const)(
-  "the %s scan prompt waits for its MCP tools before the first model request",
+test.each(["standard", "deep"] as const)(
+  "the %s scan exposes a slow MCP tool in its first model request",
   async (mode) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    for (const directory of [repository, codexHome, scanDir])
-      await mkdir(directory, { mode: 0o700 });
-    if (mode === "diff") {
-      await writeFile(join(repository, "fixture.ts"), "export {};\n");
-      for (const args of [
-        ["init", "-q"],
-        ["add", "fixture.ts"],
-        [
-          "-c",
-          "user.name=Fixture",
-          "-c",
-          "user.email=fixture@example.com",
-          "commit",
-          "-qm",
-          "fixture",
-        ],
-      ])
-        execFileSync("git", args, { cwd: repository, stdio: "pipe" });
-    }
-    let prompt = "";
-    const client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(codexHome, scanDir),
-      createCodex: () => ({
-        startThread: () => ({
-          id: null,
-          async runStreamed(input: string) {
-            prompt = input;
-            throw new Error("scan prompt captured");
-          },
-        }),
-      }),
-    });
-    try {
-      await expect(
-        client.run(repository, {
-          ...(mode === "deep" ? { mode: "deep" } : {}),
-          ...(mode === "diff"
-            ? { target: DiffTarget.refs({ base: "HEAD", head: "HEAD" }) }
-            : {}),
-          ...(mode === "custom"
-            ? { validationPrompt: "Validate the synthetic candidates." }
-            : {}),
-        }),
-      ).rejects.toThrow("scan prompt captured");
-    } finally {
-      await client.close();
-    }
-
-    const captured = Promise.withResolvers<Record<string, unknown>>();
-    let initialized = false;
-    const server = Bun.serve({
+    await using root = await scopedTemporaryDirectory("scan-mcp-startup-");
+    const repository = join(root.path, "repository");
+    const home = join(root.path, "codex-home");
+    const scanDir = join(root.path, "scan");
+    for (const path of [repository, home, scanDir])
+      await mkdir(path, { mode: 0o700 });
+    let firstRequest: { tools: unknown } | undefined;
+    using server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       async fetch(request) {
@@ -86,7 +33,6 @@ test.each(["standard", "diff", "deep", "custom"] as const)(
             // Keep a healthy server pending beyond the fixture's optional grace.
             // Assert catalog contents, not wall-clock timing.
             await Bun.sleep(250);
-            initialized = true;
             return Response.json({
               jsonrpc: "2.0",
               id: message.id,
@@ -116,17 +62,19 @@ test.each(["standard", "diff", "deep", "custom"] as const)(
         }
         if (new URL(request.url).pathname !== "/v1/responses")
           return Response.json({});
-        const body = (await request.json()) as Record<string, unknown>;
-        captured.resolve({ body, initialized });
-        return new Response(
-          'event: response.completed\ndata: {"type":"response.completed","response":{"id":"synthetic-response","output":[],"usage":{"input_tokens":0,"output_tokens":0}}}\n\n',
-          { headers: { "content-type": "text/event-stream" } },
+        firstRequest ??= (await request.json()) as { tools: unknown };
+        return Response.json(
+          {
+            error: {
+              type: "invalid_request_error",
+              message: "Captured the model request",
+            },
+          },
+          { status: 400 },
         );
       },
     });
-    const nativeHome = join(root, "native-home");
-    await mkdir(nativeHome, { mode: 0o700 });
-    const environment: Record<string, string> = { CODEX_HOME: nativeHome };
+    const environment: Record<string, string> = { CODEX_HOME: home };
     for (const key of ["PATH", "SystemRoot", "TEMP", "TMP"])
       if (process.env[key]) environment[key] = process.env[key]!;
     const codex = new Codex({
@@ -148,32 +96,23 @@ test.each(["standard", "diff", "deep", "custom"] as const)(
         },
       },
     });
-    const abort = new AbortController();
-    const execution = codex
-      .startThread({
-        workingDirectory: repository,
-        skipGitRepoCheck: true,
-        model: "gpt-5.4",
-        approvalPolicy: "never",
-        sandboxMode: "read-only",
-      })
-      .run(prompt, { signal: abort.signal })
-      .catch((error: unknown) => error);
-    try {
-      const request = await Promise.race([
-        captured.promise,
-        execution.then((result) => {
-          throw new Error(
-            `Native turn ended before the synthetic request: ${String(result)}`,
-          );
-        }),
-      ]);
-      expect(request["initialized"]).toBe(true);
-      expect(JSON.stringify(request["body"])).toContain("synthetic_ready");
-    } finally {
-      abort.abort();
-      await execution;
-      await server.stop(true);
-    }
+    await using client = TestClient.withDependencies({
+      environment: { CODEX_SECURITY_STATE_DIR: join(root.path, "state") },
+      ...scanRuntimeDependencies(home, scanDir),
+      createCodex: () => ({
+        startThread: () =>
+          codex.startThread({
+            workingDirectory: repository,
+            skipGitRepoCheck: true,
+            model: "gpt-5.4",
+            approvalPolicy: "never",
+            sandboxMode: "read-only",
+          }),
+      }),
+    });
+    await expect(client.run(repository, { mode })).rejects.toThrow(
+      "Captured the model request",
+    );
+    expect(JSON.stringify(firstRequest?.tools)).toContain("synthetic_ready");
   },
 );

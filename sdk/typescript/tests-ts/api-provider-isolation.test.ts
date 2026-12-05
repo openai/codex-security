@@ -1,25 +1,30 @@
-import { codexFactory, completedEvents } from "./support/api-events.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { writeSession } from "./support/usage-rollout.js";
+import { DEFAULT_DEPENDENCIES } from "../src/api.js";
+import { resolveCodexCommand } from "../src/runtime.js";
+import { nativeRequest } from "./support/native-request.js";
+import {
+  codexFactory,
+  codexWithStream,
+  completedEvents,
+  preparedRuntime,
+} from "./support/api-events.js";
 import { afterEach, expect, mock, test } from "bun:test";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import {
   OPENROUTER_CODEX_PROVIDER,
-  resolveCodexProfile,
+  type CodexSecurityConfig,
   type JsonObject,
 } from "../src/config.js";
 import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
-import { executablePathForSpawn, resolveCodexCommand } from "../src/runtime.js";
 import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
 import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
-import { preparedRuntime } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
 const workerExecutorUrl = new URL(
@@ -34,129 +39,11 @@ const { workerRuntimeSettings } = (await import(workerExecutorUrl)) as {
   }>;
 };
 
-const nativeTestTimeoutMs = Number(
-  process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? 30_000,
-);
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
 
-async function nativeRequest(
-  environment: Record<string, string>,
-  cwd: string,
-  args: string[],
-  method: string,
-  params: unknown,
-) {
-  const child = spawn(
-    executablePathForSpawn(resolveCodexCommand({}).command),
-    [...args, "app-server", "--stdio"],
-    {
-      cwd,
-      // Keep the background marketplace fetch from holding the temporary Codex home open.
-      env: {
-        PATH: process.env["PATH"],
-        ...environment,
-        GIT_ALLOW_PROTOCOL: "file",
-      },
-      windowsHide: true,
-    },
-  );
-  const closed = once(child, "close");
-  const lines = createInterface({ input: child.stdout });
-  let stderr = "";
-  child.stderr.on("data", (chunk) => (stderr += chunk));
-  // Keep the child deadline inside the CI runner's per-test budget.
-  const probeTimeoutMs = nativeTestTimeoutMs / 2;
-  let timedOut = false;
-  let reply;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    // A descendant may retain stdout, so EOF cannot be the signal to stop reading.
-    lines.close();
-    child.kill("SIGKILL");
-  }, probeTimeoutMs);
-  const send = (message: unknown) =>
-    child.stdin.write(JSON.stringify(message) + "\n");
-  try {
-    send({
-      id: 1,
-      method: "initialize",
-      params: {
-        clientInfo: { name: "synthetic_provider_test", version: "1" },
-        capabilities: { experimentalApi: true },
-      },
-    });
-    for await (const line of lines) {
-      const response = JSON.parse(line);
-      if (response.error) throw new Error(JSON.stringify(response.error));
-      if (response.id === 1) {
-        send({ method: "initialized", params: {} });
-        send({ id: 2, method, params });
-      }
-      if (response.id === 2) {
-        reply = response;
-        break;
-      }
-    }
-  } finally {
-    lines.close();
-    // EOF lets the app-server shut down its workers before fixture cleanup.
-    child.stdin.end();
-    // Bun on Windows can keep these pipes open after the app-server process exits.
-    child.stdout.destroy();
-    child.stderr.destroy();
-    try {
-      await closed;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  if (timedOut) {
-    const phase = reply ? "shutdown" : "response";
-    throw new Error(
-      `Native ${method} probe timed out after ${probeTimeoutMs}ms waiting for ${phase}: ${stderr}`,
-    );
-  }
-  if (!reply)
-    throw new Error(`Native ${method} probe closed before replying: ${stderr}`);
-  return reply.result;
-}
-
 async function readProviderProfile(home: string, name: string) {
   return parseToml(await readFile(join(home, `${name}.config.toml`), "utf8"));
-}
-
-async function effectiveProvider(
-  environment: Record<string, string>,
-  cwd: string,
-  overrides: string[],
-  nativeProfile?: string,
-) {
-  if (nativeProfile !== undefined) {
-    const config = await readProviderProfile(
-      environment["CODEX_HOME"]!,
-      nativeProfile,
-    );
-    const result = await nativeRequest(environment, cwd, [], "thread/start", {
-      cwd,
-      ephemeral: true,
-      // This no-turn configuration check never executes model commands.
-      sandbox: "danger-full-access",
-      threadSource: "security_scan",
-      config: { ...config, ...parseToml(overrides.join("\n")) },
-    });
-    return (config["model_providers"] as Record<string, unknown>)?.[
-      result.modelProvider
-    ];
-  }
-  const { config } = await nativeRequest(
-    environment,
-    cwd,
-    overrides.flatMap((value) => ["-c", value]),
-    "config/read",
-    { cwd, includeLayers: false },
-  );
-  return config.model_providers?.[config.model_provider];
 }
 
 test("native worker override tables retain inherited features and MCP servers", async () => {
@@ -297,17 +184,67 @@ test("native patch overrides disable repository MCP while preserving host MCP", 
   ).toBe(repositoryConfig);
 });
 
+type ProviderSource =
+  | "root"
+  | "selected profile"
+  | "null profile"
+  | "profile override"
+  | "profile only"
+  | "file custom only"
+  | "file default key";
+
+async function providerOverrides(
+  source: ProviderSource,
+  home: string,
+  index: number,
+  settings: JsonObject,
+  routing: JsonObject,
+): Promise<JsonObject> {
+  if (source === "file custom only" || source === "file default key") {
+    const profile = `review-${index}`;
+    await writeFile(
+      join(home, `${profile}.config.toml`),
+      stringifyToml({ model: "gpt-5.6-terra", ...settings, ...routing }),
+    );
+    return source === "file default key"
+      ? { profile, skills: settings["skills"]! }
+      : { profile };
+  }
+  if (source === "root") return { ...settings, ...routing };
+  const selected = { ...settings, ...routing };
+  let base: JsonObject = { model_provider: "openrouter" };
+  if (source === "selected profile" || source === "null profile") {
+    base = routing;
+    delete selected["model_providers"];
+    delete selected["model_provider"];
+    if (source === "null profile")
+      Object.assign(selected, {
+        model_provider: null,
+        model: null,
+        model_reasoning_effort: null,
+      });
+  }
+  if (source === "profile override")
+    base["model_providers"] = {
+      openrouter: { env_key: "SYNTHETIC_UNUSED_KEY" },
+    };
+  return {
+    ...base,
+    web_search: "live",
+    shell_environment_policy: { inherit: "all" },
+    profile: "selected",
+    profiles: { selected },
+  };
+}
+
 test.each([
-  "root",
-  "selected profile",
-  "null profile",
-  "profile override",
-  "profile only",
-  "file custom only",
-  "file default key",
+  ["root", "profile override"],
+  ["null profile", "profile only"],
+  ["file custom only", "file default key"],
+  ["selected profile", "file default key"],
 ] as const)(
-  "concurrent provider snapshots preserve %s credentials",
-  async (selection) => {
+  "isolates concurrent %s and %s provider snapshots",
+  async (first, second) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const state = join(root, "state");
@@ -316,822 +253,607 @@ test.each([
     await mkdir(repository);
     await mkdir(sourceHome, { mode: 0o700 });
     await mkdir(sharedHome, { recursive: true, mode: 0o700 });
-
-    const providerId =
-      selection === "file custom only" ? "synthetic.gateway" : "openrouter";
     const ready = [
       Promise.withResolvers<void>(),
       Promise.withResolvers<void>(),
-    ];
-    const clients: TestClient[] = [];
-    const runs: Promise<unknown>[] = [];
+    ] as const;
     const snapshots: string[] = [];
-    const filesystems: Array<Record<string, unknown>> = [];
-    try {
-      for (let index = 0; index < 2; index++) {
-        const scan = join(root, `scan-${index}`);
-        await mkdir(scan, { mode: 0o700 });
-        const fileProfile = selection.startsWith("file ");
-        const agentFile = fileProfile
-          ? join(sourceHome, `reviewer-${index}.toml`)
-          : join(scan, "reviewer.toml");
-        await writeFile(agentFile, 'model_reasoning_effort = "high"\n');
-        const agents = {
-          max_depth: index + 2,
-          reviewer: {
-            description: `Synthetic reviewer ${index}`,
-            config_file: fileProfile
-              ? `reviewer-${index}.toml`
-              : "reviewer.toml",
-          },
-        };
-        const resolvedAgents = {
-          ...agents,
-          reviewer: { ...agents.reviewer, config_file: agentFile },
-        };
-        const explicitFileSkills = selection === "file default key";
-        const skills = {
-          config: [
-            { path: `skill-${index}/SKILL.md`, enabled: index === 0 },
-            { path: join(scan, "absolute-skill", "SKILL.md"), enabled: true },
-            { path: "~/synthetic-skill/SKILL.md", enabled: false },
-          ],
-        };
-        const resolvedSkills = {
-          config: skills.config.map((skill, skillIndex) =>
-            skillIndex === 0
-              ? {
-                  ...skill,
-                  path: join(
-                    fileProfile && !explicitFileSkills ? sourceHome : scan,
-                    skill.path,
-                  ),
-                }
-              : skill,
-          ),
-        };
-        const providerKey =
-          selection === "file default key"
-            ? "OPENROUTER_API_KEY"
-            : "SYNTHETIC_CUSTOM_API_KEY";
-        const canonicalHeader: Record<string, string> =
-          selection === "root"
-            ? { OPENROUTER_API_KEY: ` synthetic-canonical-header-${index} ` }
-            : {};
-        const provider = {
-          name: `Synthetic ${index}`,
-          base_url: `https://provider-${index}.example.test/v1`,
-          wire_api: "responses",
-          env_key: providerKey,
-          env_http_headers: {
-            "X-Synthetic-Token": "SYNTHETIC_CUSTOM_HEADER",
-            ...(selection === "root"
-              ? { "X-Synthetic-Canonical": "OPENROUTER_API_KEY" }
-              : {}),
-            "X-Synthetic-Missing": "SYNTHETIC_UNSET",
-          },
-          ...(index === 1
-            ? { http_headers: { "X-Gateway-Token": "synthetic-key-B" } }
-            : {}),
-        };
-        const webSearch = index === 0 ? "disabled" : "cached";
-        const featureOverrides = {
-          shell_tool: index === 1,
-          unified_exec: false,
-          view_image: index === 0,
-        };
-        const shellPolicy = {
-          inherit: "none",
-          set: { SYNTHETIC_WORKER_VALUE: `shell-value-${index}` },
-        };
-        const providerEnvironment: Record<string, string> = {
-          [providerKey]: fileProfile
-            ? `synthetic-key-${index}`
-            : ` synthetic-key-${index} `,
-          SYNTHETIC_CUSTOM_HEADER: ` synthetic-header-${index} `,
-          ...canonicalHeader,
-          SYNTHETIC_REQUIRED_KEY: `synthetic-required-${index}`,
-        };
-        // Authentication trims the selected API key; other inherited provider
-        // variables, including header values, retain their original bytes.
-        const workerEnvironment = {
-          ...providerEnvironment,
-          [providerKey]: providerEnvironment[providerKey]!.trim(),
-        };
-        if (fileProfile) {
-          await writeFile(
-            join(sourceHome, `review-${index}.config.toml`),
-            stringifyToml({
-              model: "gpt-5.6-terra",
-              model_provider: providerId,
-              model_providers: {
-                [providerId]: provider,
-                "required.gateway": {
-                  name: "Managed selection",
-                  wire_api: "responses",
-                  env_key: "SYNTHETIC_REQUIRED_KEY",
-                },
-              },
-              features: featureOverrides,
-              agents,
-              skills,
-              web_search: webSearch,
-              shell_environment_policy: shellPolicy,
-            }),
-          );
-        }
-        clients.push(
-          new TestClient(
-            {
-              pluginPath: PLUGIN_ROOT,
-              codexOverrides: fileProfile
-                ? {
-                    profile: `review-${index}`,
-                    ...(explicitFileSkills ? { skills } : {}),
-                  }
-                : {
-                    model_provider: "openrouter",
-                    web_search: selection === "root" ? webSearch : "live",
-                    shell_environment_policy:
-                      selection === "root" ? shellPolicy : { inherit: "all" },
-                    features: selection === "root" ? featureOverrides : {},
-                    agents: selection === "root" ? agents : {},
-                    skills: selection === "root" ? skills : {},
-                    ...(selection === "profile only"
-                      ? {}
-                      : {
-                          model_providers: {
-                            openrouter:
-                              selection === "profile override"
-                                ? {
-                                    ...provider,
-                                    env_key: "SYNTHETIC_UNUSED_KEY",
-                                  }
-                                : provider,
-                            "required.gateway": {
-                              name: "Managed selection",
-                              wire_api: "responses",
-                              env_key: "SYNTHETIC_REQUIRED_KEY",
-                            },
-                          },
-                        }),
-                    ...(selection === "root"
-                      ? {}
-                      : {
-                          profile: "selected",
-                          profiles: {
-                            selected: {
-                              features: featureOverrides,
-                              agents,
-                              skills,
-                              web_search: webSearch,
-                              shell_environment_policy: shellPolicy,
-                              ...(selection === "null profile"
-                                ? {
-                                    model_provider: null,
-                                    model: null,
-                                    model_reasoning_effort: null,
-                                  }
-                                : selection === "selected profile"
-                                  ? {}
-                                  : {
-                                      model_provider: "openrouter",
-                                      model_providers: {
-                                        openrouter: provider,
-                                        "required.gateway": {
-                                          name: "Managed selection",
-                                          wire_api: "responses",
-                                          env_key: "SYNTHETIC_REQUIRED_KEY",
-                                        },
-                                      },
-                                    }),
-                            },
-                          },
-                        }),
-                  },
-            },
-            {
-              environment: {
-                [selection === "file custom only"
-                  ? "codex_home"
-                  : "CODEX_HOME"]: sourceHome,
-                CODEX_SECURITY_STATE_DIR: state,
-                OPENAI_API_KEY: "synthetic-account-key",
-                ...(selection === "file custom only"
-                  ? {}
-                  : { OPENROUTER_API_KEY: "synthetic-sdk-account-key" }),
-                ...providerEnvironment,
-                SYNTHETIC_UNUSED_KEY: "synthetic-unused-key",
-              },
-              resolvePluginPython: async () => "/managed/python",
-              prepareOutputDir: async () => scan,
-              repositoryRevision: async () => "deadbeef",
-              createCodex: (options) =>
-                codexFactory(async function runStreamed() {
-                  const environment = options.env!;
-                  snapshots[index] =
-                    environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!;
-                  const permission = parseToml(
-                    options.configOverrides!.find((value) =>
-                      value.startsWith(
-                        "permissions.codex_security_scan.filesystem=",
-                      ),
-                    )!,
-                  )["permissions"] as Record<string, Record<string, unknown>>;
-                  filesystems[index] = permission["codex_security_scan"]![
-                    "filesystem"
-                  ] as Record<string, unknown>;
-                  ready[index]!.resolve();
-                  await ready[1]!.promise;
-                  expect(snapshots[0]).not.toBe(snapshots[1]);
-                  for (const snapshot of snapshots) {
-                    expect(dirname(dirname(snapshot))).toBe(sharedHome);
-                    for (const filesystem of filesystems) {
-                      // The same denied home protects both concurrent snapshots.
-                      expect(filesystem[sharedHome]).toEqual({ ".": "deny" });
-                    }
-                  }
-                  const preflight = await readFile(
-                    environment["CODEX_SECURITY_CONFIG_PATH"]!,
-                    "utf8",
-                  );
-                  expect(preflight).not.toContain("synthetic-key-");
-                  expect(preflight).not.toContain("synthetic-header-");
-                  expect(preflight).not.toContain("shell-value-");
-                  const workerSnapshotPath =
-                    environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!;
-                  const workerSnapshot = parseToml(
-                    await readFile(workerSnapshotPath, "utf8"),
-                  );
-                  expect(workerSnapshot["worker_runtime"]).toMatchObject({
-                    environment: workerEnvironment,
-                    shell_environment_policy: shellPolicy,
-                    features: featureOverrides,
-                    agents: resolvedAgents,
-                    skills: {
-                      config: expect.arrayContaining(resolvedSkills.config),
-                    },
-                    web_search: webSearch,
-                  });
-                  if (fileProfile)
-                    expect(options.config!["model"]).toBe("gpt-5.6-terra");
-                  expect(options.config!["agents"]).toEqual(
-                    fileProfile ? resolvedAgents : agents,
-                  );
-                  expect(options.config!["skills"]).toMatchObject({
-                    config: expect.arrayContaining(
-                      (fileProfile && !explicitFileSkills
-                        ? resolvedSkills
-                        : skills
-                      ).config,
-                    ),
-                  });
-                  expect(skills.config[0]!.path).toBe(
-                    `skill-${index}/SKILL.md`,
-                  );
-                  expect(options.config!["web_search"]).toBe(webSearch);
-                  expect(options.config!["shell_environment_policy"]).toEqual(
-                    shellPolicy,
-                  );
-                  expect(options.config!["features"]).toMatchObject(
-                    featureOverrides,
-                  );
-                  expect(
-                    (workerSnapshot["worker_runtime"] as JsonObject)[
-                      "environment"
-                    ],
-                  ).toEqual(workerEnvironment);
-                  if (process.platform !== "win32") {
-                    expect((await stat(workerSnapshotPath)).mode & 0o777).toBe(
-                      0o600,
-                    );
-                  }
-                  expect(
-                    JSON.stringify({
-                      config: options.config,
-                      overrides: options.configOverrides,
-                    }),
-                  ).not.toContain("synthetic-key-");
-                  const settings = await workerRuntimeSettings(environment);
-                  expect(settings.environment).toEqual(workerEnvironment);
-                  expect(settings.config["features"]).toMatchObject(
-                    featureOverrides,
-                  );
-                  expect(settings.config["web_search"]).toBe(webSearch);
-                  expect(settings.config["shell_environment_policy"]).toEqual(
-                    shellPolicy,
-                  );
-                  expect(settings.config["agents"]).toEqual(resolvedAgents);
-                  expect(settings.config["model_provider"]).toBe(providerId);
-                  expect(settings.nativeProfile).toBeDefined();
-                  expect(settings.nativeProfile).toBe(options.nativeProfile);
-                  expect(
-                    (workerSnapshot["worker_runtime"] as JsonObject)[
-                      "native_profile"
-                    ],
-                  ).toBe(settings.nativeProfile);
-                  // Read A's private profile after B updates the shared home.
-                  // Native profile loading is covered by the inheritance tests.
-                  const nativeConfig = parseToml(
-                    await readFile(
-                      join(sharedHome, `${settings.nativeProfile}.config.toml`),
-                      "utf8",
-                    ),
-                  );
-                  const actual = (
-                    nativeConfig["model_providers"] as JsonObject
-                  )[providerId] as JsonObject;
-                  expect(actual).toMatchObject(provider);
-                  expect(actual["http_headers"] ?? {}).toEqual(
-                    provider.http_headers ?? {},
-                  );
-                  expect(environment[providerKey]).toBe(
-                    workerEnvironment[providerKey],
-                  );
-                  expect(environment["SYNTHETIC_CUSTOM_HEADER"]).toBe(
-                    workerEnvironment["SYNTHETIC_CUSTOM_HEADER"],
-                  );
-                  for (const [name, value] of Object.entries(canonicalHeader)) {
-                    expect(environment[name]).toBe(value);
-                  }
-                  const saved = await readFile(
-                    join(sharedHome, "config.toml"),
-                    "utf8",
-                  );
-                  expect(saved).not.toContain("model_providers");
-                  expect(saved).not.toContain("synthetic-key-");
-                  expect(saved).not.toContain("synthetic-header-");
-                  throw new Error("synthetic provider configuration checked");
-                })(),
-            },
-          ),
-        );
-      }
-      if (selection.startsWith("file ")) {
-        for (const client of clients) {
-          expect(
-            await client.preflight(repository, { mode: "deep" }),
-          ).toMatchObject({
-            model: "gpt-5.6-terra",
-            modelProvider: providerId,
-          });
-        }
-      }
-      // A's snapshot exists before B updates the shared credential home.
-      runs.push(clients[0]!.run(repository, { mode: "deep" }));
-      await Promise.race([ready[0]!.promise, runs[0]]);
-      runs.push(
-        clients[1]!
-          .run(repository, { mode: "deep" })
-          .finally(() => ready[1]!.resolve()),
-      );
-      const outcomes = await Promise.allSettled(runs);
-      for (const outcome of outcomes) {
-        expect(outcome).toMatchObject({
-          status: "rejected",
-          reason: expect.objectContaining({
-            message: "synthetic provider configuration checked",
-          }),
-        });
-      }
-    } finally {
-      ready.forEach((entry) => entry.resolve());
-      await Promise.allSettled(runs);
-      await Promise.all(clients.map((client) => client.close()));
-    }
-    for (const snapshot of snapshots) {
-      expect(existsSync(dirname(snapshot))).toBe(false);
-    }
-    expect(existsSync(sharedHome)).toBe(true);
-  },
-);
-
-const fileProviderKeyCases = [
-  ["gateway", "custom only", "SYNTHETIC_GATEWAY_TOKEN"],
-  ["gateway", "account-named primary", "OPENAI_API_KEY"],
-  ["gateway", "declared external header", "SYNTHETIC_GATEWAY_TOKEN"],
-  ["gateway", "declared Codex account header", "SYNTHETIC_GATEWAY_TOKEN"],
-  ["gateway", "declared OpenAI account header", "SYNTHETIC_GATEWAY_TOKEN"],
-  ["gateway", "missing custom primary", "SYNTHETIC_GATEWAY_TOKEN"],
-  ["openrouter", "default", "OPENROUTER_API_KEY"],
-  ["openrouter", "custom only", "SYNTHETIC_CUSTOM_API_KEY"],
-  ["openrouter", "canonical header", "SYNTHETIC_CUSTOM_API_KEY"],
-  ["openrouter", "missing custom primary", "SYNTHETIC_CUSTOM_API_KEY"],
-  ["fireworks", "default", "FIREWORKS_API_KEY"],
-  ["fireworks", "custom only", "SYNTHETIC_CUSTOM_API_KEY"],
-  ["fireworks", "canonical header", "SYNTHETIC_CUSTOM_API_KEY"],
-  ["fireworks", "missing custom primary", "SYNTHETIC_CUSTOM_API_KEY"],
-  ["openrouter", "custom Codex key", "CODEX_API_KEY"],
-  ["openrouter", "other external key", "FIREWORKS_API_KEY"],
-] as const;
-
-const gatewayHeaders = new Map<string, string>([
-  ["declared external header", "FIREWORKS_API_KEY"],
-  ["declared Codex account header", "CODEX_API_KEY"],
-  ["declared OpenAI account header", "OPENAI_API_KEY"],
-]);
-
-test.each(["openrouter", "fireworks"] as const)(
-  "native file profile accepts the %s custom environment key",
-  async (providerId) => {
-    const root = await temporaryDirectory();
-    const home = join(root, "home");
-    await mkdir(home, { mode: 0o700 });
-    await writeFile(
-      join(home, "review.config.toml"),
-      stringifyToml({
-        model_provider: providerId,
-        model: "synthetic-model",
-        model_providers: {
-          [providerId]: {
-            name: "Synthetic provider",
-            wire_api: "responses",
-            base_url: "https://provider.example.test/v1",
-            env_key: "SYNTHETIC_CUSTOM_API_KEY",
-          },
-        },
-      }),
-    );
-    const selected = await effectiveProvider(
-      { CODEX_HOME: home, SYNTHETIC_CUSTOM_API_KEY: "synthetic-custom-key" },
-      root,
-      [],
-      "review",
-    );
-    expect(selected).toMatchObject({ env_key: "SYNTHETIC_CUSTOM_API_KEY" });
-  },
-  nativeTestTimeoutMs,
-);
-
-for (const mode of ["standard", "deep"] as const) {
-  test.each(fileProviderKeyCases)(
-    `file provider %s preserves %s authentication for ${mode} preflight and children`,
-    async (providerId, _selection, providerKey) => {
-      const root = await temporaryDirectory();
-      const repository = join(root, "repository");
-      const scan = join(root, "scan");
-      const sourceHome = join(root, "source-home");
-      const report = join(root, "environment.json");
-      await mkdir(repository);
+    async function run(index: 0 | 1, source: ProviderSource) {
+      const scan = join(root, `scan-${index}`);
       await mkdir(scan, { mode: 0o700 });
-      await mkdir(sourceHome, { mode: 0o700 });
-      const plugin = await createPluginProbe(root, report);
-      const canonicalKey = `${providerId.toUpperCase()}_API_KEY`;
-      const gatewayHeader = gatewayHeaders.get(_selection);
-      const headerKey =
-        gatewayHeader ??
-        (_selection === "canonical header" ? canonicalKey : undefined);
-      const headerEnvironment =
-        headerKey || _selection === "missing custom primary"
-          ? { [headerKey ?? canonicalKey]: " synthetic-header-key " }
-          : {};
-      const inactiveKey = gatewayHeader
-        ? "CHEAPER_INFERENCE_API_KEY"
-        : "INACTIVE_GATEWAY_TOKEN";
-      const inactiveEnvironment = gatewayHeader
-        ? { [inactiveKey]: "synthetic-inactive-key" }
-        : {};
-      const inheritedEnvironment: Record<string, string> = {
-        CHEAPER_INFERENCE_API_KEY: "synthetic-retired-key",
-        ...(_selection === "custom Codex key" ||
-        _selection === "other external key" ||
-        gatewayHeader
-          ? Object.fromEntries(
-              [
-                "OPENAI_API_KEY",
-                "CODEX_API_KEY",
-                "OPENROUTER_API_KEY",
-                "FIREWORKS_API_KEY",
-              ]
-                .filter((name) => name !== providerKey)
-                .map((name) => [name, "synthetic-unrelated-key"]),
-            )
-          : {}),
-        ...headerEnvironment,
-        ...inactiveEnvironment,
-        ...(_selection === "missing custom primary"
-          ? {
-              OPENAI_API_KEY: "synthetic-unrelated-account",
-              INACTIVE_GATEWAY_TOKEN: "synthetic-unrelated-provider",
-            }
-          : { [providerKey]: "synthetic-file-key" }),
-      };
-      const workerEnvironment = {
-        ...headerEnvironment,
-        ...inactiveEnvironment,
-        [providerKey]: "synthetic-file-key",
-      };
+      const fileProfile = source.startsWith("file ");
+      const providerId =
+        source === "file custom only" ? "synthetic.gateway" : "openrouter";
+      const key =
+        source === "file default key"
+          ? "OPENROUTER_API_KEY"
+          : "SYNTHETIC_CUSTOM_API_KEY";
       const provider = {
-        name: "Synthetic file provider",
+        name: `Synthetic ${index}`,
+        base_url: `https://provider-${index}.example.test/v1`,
         wire_api: "responses",
-        base_url: "https://provider.example.test/v1",
-        env_key: providerKey,
-        ...(gatewayHeader === "OPENAI_API_KEY"
-          ? { requires_openai_auth: true }
-          : {}),
-        ...(headerKey
-          ? { env_http_headers: { "X-Synthetic-Token": headerKey } }
-          : {}),
+        env_key: key,
+        env_http_headers: {
+          "X-Synthetic-Token": "SYNTHETIC_CUSTOM_HEADER",
+          "X-Synthetic-Missing": "SYNTHETIC_UNSET",
+          ...(source === "root" && {
+            "X-Synthetic-Canonical": "OPENROUTER_API_KEY",
+          }),
+        },
+        ...(index === 1 && {
+          http_headers: { "X-Gateway-Token": "synthetic-key-B" },
+        }),
       };
-      const original = stringifyToml({
-        model: "synthetic-model",
+      const routing = {
         model_provider: providerId,
         model_providers: {
           [providerId]: provider,
-          inactive: { ...provider, env_key: inactiveKey },
+          "required.gateway": {
+            name: "Managed selection",
+            wire_api: "responses",
+            env_key: "SYNTHETIC_REQUIRED_KEY",
+          },
         },
-        features: { shell_tool: false, unified_exec: false },
-      });
-      await writeFile(join(sourceHome, "review.config.toml"), original);
-      let launched = false;
-      const client = new TestClient(
-        { pluginPath: plugin, codexOverrides: { profile: "review" } },
+      };
+      const selectedKey = `synthetic-key-${index}`;
+      const credentials = {
+        SYNTHETIC_CUSTOM_HEADER: ` synthetic-header-${index} `,
+        SYNTHETIC_REQUIRED_KEY: `synthetic-required-${index}`,
+        ...(source === "root" && {
+          OPENROUTER_API_KEY: " synthetic-canonical-header ",
+        }),
+        [key]: selectedKey,
+      };
+      const agent = `reviewer-${index}.toml`;
+      const agentPath = join(fileProfile ? sourceHome : scan, agent);
+      await writeFile(agentPath, 'model_reasoning_effort = "high"\n');
+      const agents = {
+        max_depth: index + 2,
+        reviewer: { description: `Reviewer ${index}`, config_file: agent },
+      };
+      const resolvedAgents = {
+        ...agents,
+        reviewer: { ...agents.reviewer, config_file: agentPath },
+      };
+      const relativeSkill = `skill-${index}/SKILL.md`;
+      const skills = (path: string) => [
+        { path, enabled: index === 0 },
+        { path: join(scan, "absolute-skill", "SKILL.md"), enabled: true },
+        { path: "~/synthetic-skill/SKILL.md", enabled: false },
+      ];
+      const fromFile = source === "file custom only";
+      const appliedSkill = join(fromFile ? sourceHome : scan, relativeSkill);
+      const initialSkills = skills(relativeSkill);
+      const settings = {
+        features: {
+          shell_tool: index === 1,
+          unified_exec: false,
+          view_image: index === 0,
+        },
+        shell_environment_policy: {
+          inherit: "none",
+          set: { SYNTHETIC_WORKER_VALUE: `shell-value-${index}` },
+        },
+        web_search: index === 0 ? "disabled" : "cached",
+      };
+      const overrides = await providerOverrides(
+        source,
+        sourceHome,
+        index,
+        { ...settings, agents, skills: { config: initialSkills } },
+        routing,
+      );
+      await using client = new TestClient(
+        { pluginPath: PLUGIN_ROOT, codexOverrides: overrides },
         {
           environment: {
-            CODEX_HOME: sourceHome,
-            CODEX_SECURITY_STATE_DIR: join(root, "state"),
-            ...inheritedEnvironment,
+            [fromFile ? "codex_home" : "CODEX_HOME"]: sourceHome,
+            CODEX_SECURITY_STATE_DIR: state,
+            OPENAI_API_KEY: "synthetic-account-key",
+            ...(!fromFile && {
+              OPENROUTER_API_KEY: "synthetic-sdk-account-key",
+            }),
+            ...credentials,
+            [key]: fileProfile ? selectedKey : ` ${selectedKey} `,
+            SYNTHETIC_UNUSED_KEY: "synthetic-unused-key",
           },
           resolvePluginPython: async () => "/managed/python",
           prepareOutputDir: async () => scan,
           repositoryRevision: async () => "deadbeef",
-          runWorkbench: async (options, args, input) => {
-            if (args[0] === "register-cli-scan") {
-              expect(options.environment).not.toHaveProperty(providerKey);
-              if (gatewayHeader) {
-                expect(options.environment).not.toHaveProperty(gatewayHeader);
-                expect(options.environment).not.toHaveProperty(inactiveKey);
-              }
-            }
-            return mockWorkbench(args, input);
-          },
-          createCodex: (options) => {
-            launched = true;
-            return {
-              startThread: () => ({
-                id: null,
-                async runStreamed() {
-                  expect(options.apiKey).toBeUndefined();
-                  const environment = options.env!;
-                  expect(environment[providerKey]).toBe("synthetic-file-key");
-                  for (const name of [
-                    "OPENAI_API_KEY",
-                    "CODEX_API_KEY",
-                    "OPENROUTER_API_KEY",
-                    "FIREWORKS_API_KEY",
-                    "CHEAPER_INFERENCE_API_KEY",
-                  ]) {
-                    expect(environment[name]).toBe(
-                      name === providerKey ||
-                        name === canonicalKey ||
-                        name === headerKey ||
-                        name === inactiveKey
-                        ? inheritedEnvironment[name]
-                        : undefined,
-                    );
-                  }
-                  if (mode === "deep") {
-                    const settings = await workerRuntimeSettings(environment);
-                    expect(settings.environment).toEqual(workerEnvironment);
-                    expect(
-                      await effectiveProvider(
-                        environment,
-                        repository,
-                        profileConfigOverrides(settings.config),
-                        settings.nativeProfile,
-                      ),
-                    ).toMatchObject(provider);
-                    const status = await nativeRequest(
-                      environment,
-                      repository,
-                      [],
-                      "mcpServerStatus/list",
-                      {
-                        serverName: "codex-security",
-                        detail: "toolsAndAuthOnly",
-                      },
-                    );
-                    expect(status.data[0].toolsError).toBeNull();
-                    expect(status.data[0].tools).toHaveProperty(
-                      "synthetic_environment",
-                    );
-                    const child = JSON.parse(await readFile(report, "utf8"));
-                    expect(
-                      child.inherited.CHEAPER_INFERENCE_API_KEY,
-                    ).toBeNull();
-                    expect(child.recovered).toEqual(workerEnvironment);
-                    const snapshot =
-                      environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!;
-                    if (process.platform !== "win32")
-                      expect((await stat(snapshot)).mode & 0o777).toBe(0o600);
-                    expect(await readFile(snapshot, "utf8")).toContain(
-                      '"synthetic-file-key"',
-                    );
-                  }
-                  for (const text of [
-                    await readFile(
-                      environment["CODEX_SECURITY_CONFIG_PATH"]!,
-                      "utf8",
-                    ),
-                    JSON.stringify({
-                      config: options.config,
-                      overrides: options.configOverrides,
-                    }),
-                  ]) {
-                    expect(text).not.toContain("synthetic-file-key");
-                    expect(text).not.toContain("synthetic-header-key");
-                    expect(text).not.toContain("synthetic-inactive-key");
-                  }
-                  throw new Error("synthetic file provider child checked");
+          createCodex: (options) =>
+            codexWithStream(async () => {
+              const environment = options.env!;
+              const snapshot =
+                environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!;
+              snapshots[index] = snapshot;
+              ready[index].resolve();
+              // Read the first worker's profile after the second client has updated the shared home.
+              await ready[1].promise;
+              expect(dirname(dirname(snapshot))).toBe(sharedHome);
+              const permissions = options.configOverrides!.find((flag) =>
+                flag.startsWith("permissions.codex_security_scan.filesystem="),
+              )!;
+              expect(parseToml(permissions)).toMatchObject({
+                permissions: {
+                  codex_security_scan: {
+                    filesystem: { [sharedHome]: { ".": "deny" } },
+                  },
                 },
-              }),
-            };
-          },
+              });
+              expect(options.config).toMatchObject({
+                ...(fileProfile && { model: "gpt-5.6-terra" }),
+                ...settings,
+                agents: fileProfile ? resolvedAgents : agents,
+                skills: {
+                  config: expect.arrayContaining(
+                    skills(fromFile ? appliedSkill : relativeSkill),
+                  ),
+                },
+              });
+              expect(initialSkills[0]!.path).toBe(relativeSkill);
+              expect(environment).toMatchObject(credentials);
+              expect(
+                JSON.stringify([options.config, options.configOverrides]),
+              ).not.toContain("synthetic-key-");
+              if (process.platform !== "win32")
+                expect((await stat(snapshot)).mode & 0o777).toBe(0o600);
+              const worker = await workerRuntimeSettings(environment);
+              expect(worker.environment).toEqual(credentials);
+              expect(worker.config).toMatchObject({
+                ...settings,
+                model_provider: providerId,
+                agents: resolvedAgents,
+                skills: {
+                  config: expect.arrayContaining(skills(appliedSkill)),
+                },
+              });
+              expect(worker.nativeProfile).toBeDefined();
+              expect(worker.nativeProfile).toBe(options.nativeProfile);
+              const native = await readProviderProfile(
+                sharedHome,
+                worker.nativeProfile!,
+              );
+              const actual = (native["model_providers"] as JsonObject)[
+                providerId
+              ] as JsonObject;
+              expect(actual).toMatchObject(provider);
+              expect(actual["http_headers"] ?? {}).toEqual(
+                provider.http_headers ?? {},
+              );
+              const preflight = await readFile(
+                environment["CODEX_SECURITY_CONFIG_PATH"]!,
+                "utf8",
+              );
+              const persistent = await readFile(
+                join(sharedHome, "config.toml"),
+                "utf8",
+              );
+              expect(preflight).not.toContain("shell-value-");
+              expect(persistent).not.toContain("model_providers");
+              for (const text of [persistent, preflight]) {
+                expect(text).not.toContain("synthetic-key-");
+                expect(text).not.toContain("synthetic-header-");
+              }
+              throw new Error("provider snapshot checked");
+            }),
         },
       );
-      try {
-        const preflight = await client.preflight(repository, { mode });
-        expect(preflight.authentication).toEqual({
-          method: "api_key",
-          source: providerKey,
-          verified: false,
-        });
-        expect(preflight.modelProvider).toBe(providerId);
-        if (
-          providerId === "gateway" &&
-          (_selection === "custom only" ||
-            _selection === "account-named primary")
-        ) {
-          const request = { mode, auth: "chatgpt" as const };
-          const guidance = `ChatGPT authentication cannot use the gateway provider's required ${providerKey}`;
-          await expect(client.preflight(repository, request)).rejects.toThrow(
-            guidance,
-          );
-          await expect(client.run(repository, request)).rejects.toThrow(
-            guidance,
-          );
-          expect(launched).toBe(false);
-        }
-        if (_selection === "missing custom primary") {
-          await expect(
-            client.preflight(repository, { mode, auth: "api-key" }),
-          ).rejects.toThrow(providerKey);
-          await expect(client.run(repository, { mode })).rejects.toThrow(
-            providerKey,
-          );
-          expect(launched).toBe(false);
-          return;
-        }
-        await expect(client.run(repository, { mode })).rejects.toThrow(
-          "synthetic file provider child checked",
-        );
-        expect(launched).toBe(true);
+      if (index === 1) await ready[0].promise;
+      if (fileProfile)
         expect(
-          await readFile(join(sourceHome, "review.config.toml"), "utf8"),
-        ).toBe(original);
-      } finally {
-        await client.close();
-      }
-    },
-  );
+          await client.preflight(repository, { mode: "deep" }),
+        ).toMatchObject({ model: "gpt-5.6-terra", modelProvider: providerId });
+      await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
+        "provider snapshot checked",
+      );
+    }
+    const outcomes = await Promise.allSettled([
+      run(0, first).finally(ready[0].resolve),
+      run(1, second).finally(ready[1].resolve),
+    ]);
+    for (const outcome of outcomes)
+      if (outcome.status === "rejected") throw outcome.reason;
+    expect(snapshots).toHaveLength(2);
+    expect(snapshots[0]).not.toBe(snapshots[1]);
+    for (const path of snapshots) expect(existsSync(dirname(path))).toBe(false);
+    expect(existsSync(sharedHome)).toBe(true);
+  },
+);
+
+const accountAndProviderKeys = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+  "OPENROUTER_API_KEY",
+  "FIREWORKS_API_KEY",
+  "CHEAPER_INFERENCE_API_KEY",
+];
+const customKey = "SYNTHETIC_CUSTOM_API_KEY";
+const customHeader =
+  process.platform === "win32"
+    ? "synthetic_custom_header"
+    : "SYNTHETIC_CUSTOM_HEADER";
+type ProviderScenario =
+  "primary" | "header" | "competing" | "missing" | "inline";
+const providerCases: [
+  mode: "standard" | "deep",
+  providerId: string,
+  key: string,
+  scenario: ProviderScenario,
+  header?: string,
+][] = [
+  ["deep", "gateway", customKey, "primary"],
+  ["standard", "gateway", "OPENAI_API_KEY", "primary"],
+  ["deep", "gateway", customKey, "header", "FIREWORKS_API_KEY"],
+  ["standard", "gateway", customKey, "header", "CODEX_API_KEY"],
+  ["deep", "gateway", customKey, "header", "OPENAI_API_KEY"],
+  ["standard", "gateway", customKey, "missing"],
+  ["standard", "openrouter", "OPENROUTER_API_KEY", "primary"],
+  ["deep", "openrouter", customKey, "primary"],
+  ["deep", "openrouter", customKey, "missing"],
+  ["deep", "fireworks", "FIREWORKS_API_KEY", "primary"],
+  ["deep", "fireworks", customKey, "header", "FIREWORKS_API_KEY"],
+  ["standard", "openrouter", "CODEX_API_KEY", "competing"],
+  ["deep", "openrouter", "FIREWORKS_API_KEY", "competing"],
+  ["deep", "synthetic.gateway", customKey, "inline", customHeader],
+  ["deep", "synthetic.gateway", "CODEX_API_KEY", "inline", customHeader],
+  ["deep", "openrouter", "OPENROUTER_API_KEY", "inline", customHeader],
+  ["deep", "fireworks", "FIREWORKS_API_KEY", "inline", customHeader],
+];
+
+function credentialInputs(
+  providerId: string,
+  key: string,
+  scenario: ProviderScenario,
+  header?: string,
+) {
+  const competing = scenario === "competing";
+  const missing = scenario === "missing";
+  const inline = scenario === "inline";
+  const gatewayHeader = providerId === "gateway" && header;
+  const inactiveKey = gatewayHeader
+    ? "CHEAPER_INFERENCE_API_KEY"
+    : "SYNTHETIC_REQUIRED_KEY";
+  const environment: Record<string, string> = {
+    SYNTHETIC_UNUSED_KEY: "private-unused",
+    CHEAPER_INFERENCE_API_KEY: "synthetic-retired-key",
+  };
+  if (inline) environment["OPENAI_API_KEY"] = "private-unrelated";
+  if (gatewayHeader || competing || missing)
+    for (const name of accountAndProviderKeys)
+      environment[name] = "private-unrelated";
+  const worker: Record<string, string> = {};
+  if (!missing)
+    worker[key] =
+      providerId === "synthetic.gateway" ? " private-key " : "private-key";
+  if (header) worker[header] = " private-header-key ";
+  if (gatewayHeader || missing || inline)
+    worker[inactiveKey] = "private-inactive";
+  Object.assign(environment, worker);
+  if (inline && providerId !== "synthetic.gateway")
+    environment[key] = " private-key\n";
+  if (header === "synthetic_custom_header") {
+    environment["SYNTHETIC_CUSTOM_HEADER"] = " private-child-header ";
+    worker[header] = " private-child-header ";
+  }
+  const parent: Record<string, string> = competing
+    ? { OPENROUTER_API_KEY: "private-unrelated", ...worker }
+    : worker;
+  return { inactiveKey, environment, worker, parent };
 }
 
-test("workers preserve native provider inheritance without an explicit selection", async () => {
-  const root = await temporaryDirectory();
-  const home = join(root, "native-home");
-  await mkdir(home, { mode: 0o700 });
-  const provider = {
-    name: "Inherited gateway",
-    base_url: "https://inherited.example.test/v1",
-    wire_api: "responses",
-  };
+for (const [mode, providerId, key, scenario, header] of providerCases)
+  test(`${mode} ${scenario} credentials for ${providerId} with ${key}${header ? " and " + header : ""}`, async () => {
+    const inline = scenario === "inline";
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const sourceHome = join(root, "source-home");
+    const report = join(root, "environment.json");
+    await mkdir(repository);
+    await mkdir(sourceHome, { mode: 0o700 });
+    const requests: ProviderRequest[] = [];
+    using loopback = captureRequests(requests);
+    const provider = {
+      name: "Synthetic provider",
+      wire_api: "responses",
+      base_url: new URL("/gateway", loopback.url).href,
+      env_key: key,
+      ...(header === "OPENAI_API_KEY" ? { requires_openai_auth: true } : {}),
+      ...(header
+        ? {
+            env_http_headers: {
+              "X-Synthetic-Token": header,
+              "X-Synthetic-Missing": "SYNTHETIC_UNSET_KEY",
+              ...(providerId === "synthetic.gateway" && {
+                "X-Synthetic-Primary": key,
+              }),
+            },
+          }
+        : {}),
+    };
+    const { inactiveKey, environment, worker, parent } = credentialInputs(
+      providerId,
+      key,
+      scenario,
+      header,
+    );
+    const config = {
+      model: "synthetic-model",
+      model_provider: providerId,
+      model_providers: {
+        [providerId]: provider,
+        "required.gateway": { ...provider, env_key: inactiveKey },
+      },
+      features: { shell_tool: false, unified_exec: false },
+    };
+    const profile = join(sourceHome, "review.config.toml");
+    if (!inline) await writeFile(profile, stringifyToml(config));
+
+    let nativeProfile: string | undefined;
+    await using client = new TestClient(
+      {
+        pluginPath: await createPluginProbe(root, report),
+        codexOverrides: inline ? config : { profile: "review" },
+      },
+      {
+        environment: {
+          CODEX_HOME: sourceHome,
+          CODEX_SECURITY_STATE_DIR: join(root, "state"),
+          ...environment,
+        },
+        resolvePluginPython: async () => "/managed/python",
+        repositoryRevision: async () => "deadbeef",
+        runWorkbench: async (options, args, input) => {
+          if (args[0] === "register-cli-scan")
+            for (const name of providerId === "gateway" && header
+              ? Object.keys(worker)
+              : [key])
+              expect(options.environment).not.toHaveProperty(name);
+          return mockWorkbench(args, input);
+        },
+        createCodex: async (options) => {
+          nativeProfile = options.nativeProfile;
+          const env = options.env!;
+          expect(options.apiKey).toBeUndefined();
+          if (!inline) expect(env).toMatchObject(parent);
+          for (const name of [...accountAndProviderKeys, key])
+            expect(env[name]).toBe(parent[name]);
+          const saved = await readProviderProfile(
+            env["CODEX_HOME"]!,
+            nativeProfile!,
+          );
+          expect(saved).toMatchObject({
+            model_providers: { [providerId]: provider },
+          });
+          for (const text of [
+            await readFile(env["CODEX_SECURITY_CONFIG_PATH"]!, "utf8"),
+            await readFile(join(env["CODEX_HOME"]!, "config.toml"), "utf8"),
+            JSON.stringify([options.config, options.configOverrides]),
+          ])
+            expect(text).not.toContain("private-");
+          return DEFAULT_DEPENDENCIES.createCodex(options);
+        },
+      },
+    );
+    expect(await client.preflight(repository, { mode })).toMatchObject({
+      authentication: { method: "api_key", source: key, verified: false },
+      modelProvider: providerId,
+    });
+    if (providerId === "gateway" && scenario === "primary") {
+      const request = { mode, auth: "chatgpt" as const };
+      const guidance = `ChatGPT authentication cannot use the gateway provider's required ${key}`;
+      await expect(client.preflight(repository, request)).rejects.toThrow(
+        guidance,
+      );
+      await expect(client.run(repository, request)).rejects.toThrow(guidance);
+      expect(nativeProfile).toBeUndefined();
+    }
+    if (scenario === "missing") {
+      await expect(
+        client.preflight(repository, { mode, auth: "api-key" }),
+      ).rejects.toThrow(key);
+      await expect(client.run(repository, { mode })).rejects.toThrow(key);
+      expect(nativeProfile).toBeUndefined();
+      return;
+    }
+    await expect(
+      client.run(repository, { mode, outputDir: join(root, "scan") }),
+    ).rejects.toThrow("Captured provider request");
+    expect(requests).toEqual([
+      {
+        path: "/gateway/responses",
+        authorization: `Bearer ${worker[key]!.trimEnd()}`,
+        token: header ? worker[header]!.trim() : null,
+      },
+    ]);
+    if (mode === "deep")
+      expect(await Bun.file(report).json()).toEqual({
+        nativeProfile,
+        providerId,
+        inherited: {
+          SYNTHETIC_CUSTOM_API_KEY: null,
+          SYNTHETIC_CUSTOM_HEADER: null,
+          SYNTHETIC_REQUIRED_KEY: null,
+          SYNTHETIC_UNUSED_KEY: null,
+          CHEAPER_INFERENCE_API_KEY: null,
+        },
+        recovered: worker,
+      });
+    if (!inline)
+      expect(await readFile(profile, "utf8")).toBe(stringifyToml(config));
+  });
+
+type ProviderRequest = {
+  path: string;
+  authorization: string | null;
+  token: string | null;
+};
+function captureRequests(requests: ProviderRequest[]) {
+  return Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      if (request.method !== "POST") return Response.json({});
+      requests.push({
+        path: new URL(request.url).pathname,
+        authorization: request.headers.get("Authorization"),
+        token: request.headers.get("X-Synthetic-Token"),
+      });
+      return Response.json(
+        { error: { message: "Captured provider request" } },
+        { status: 400 },
+      );
+    },
+  });
+}
+
+const providerInheritance =
+  "workers inherit the native provider and refine its endpoint through a private profile";
+test(providerInheritance, async () => {
+  // The worker executor reads its coordinator's environment.
+  if (runTestInSubprocess(import.meta.path, providerInheritance)) return;
+  const { CodexSdkWorkerExecutor } = await import(workerExecutorUrl);
+  const home = await temporaryDirectory();
+  const requests: ProviderRequest[] = [];
+  using loopback = captureRequests(requests);
+  const providers = (prefix: string) => ({
+    "inherited.gateway": {
+      name: "Inherited gateway",
+      base_url: new URL(prefix, loopback.url).href,
+      wire_api: "responses",
+    },
+  });
   await writeFile(
     join(home, "config.toml"),
     stringifyToml({
       model_provider: "inherited.gateway",
-      model_providers: { "inherited.gateway": provider },
+      model_providers: providers("/inherited"),
     }),
   );
-  const snapshot = join(root, "snapshot.toml");
-  const workerSnapshot = join(root, "worker-snapshot.toml");
+  await writeFile(
+    join(home, "synthetic.config.toml"),
+    stringifyToml({
+      model_providers: providers("/selected"),
+    }),
+  );
   const environment = {
     CODEX_HOME: home,
-    CODEX_SECURITY_CONFIG_PATH: snapshot,
-    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerSnapshot,
+    CODEX_SECURITY_CONFIG_PATH: join(home, "snapshot.toml"),
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: join(home, "worker-snapshot.toml"),
   };
-  for (const providers of [
-    undefined,
-    {
-      "inherited.gateway": {
-        ...provider,
-        base_url: "https://selected.example.test/v1",
-      },
-    },
-  ]) {
-    await writeFile(snapshot, stringifyToml({}));
-    if (providers)
-      await writeFile(
-        join(home, "synthetic.config.toml"),
-        stringifyToml({ model_providers: providers }),
-      );
+  Object.assign(process.env, environment, {
+    CODEX_CLI_PATH: resolveCodexCommand({}).command,
+    OPENAI_API_KEY: "synthetic-account-key",
+    CODEX_API_KEY: "synthetic-account-key",
+  });
+  await writeFile(environment.CODEX_SECURITY_CONFIG_PATH, "");
+  for (const worker_runtime of [{}, { native_profile: "synthetic" }]) {
     await writeFile(
-      workerSnapshot,
-      stringifyToml({
-        worker_runtime: providers ? { native_profile: "synthetic" } : {},
-      }),
+      environment.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
+      stringifyToml({ worker_runtime }),
     );
-    const settings = await workerRuntimeSettings(environment);
-    expect(settings.config["model_provider"]).toBeUndefined();
-    expect(
-      await effectiveProvider(
-        environment,
-        root,
-        profileConfigOverrides(settings.config),
-        settings.nativeProfile,
+    const worker = new CodexSdkWorkerExecutor({
+      model: "gpt-5.4",
+      parentSandbox: { filesystemDenies: [] },
+    });
+    await expect(
+      worker.compareFindings(
+        "Synthetic request",
+        home,
+        AbortSignal.timeout(20_000),
+        {
+          type: "object",
+          properties: {},
+          required: [],
+          additionalProperties: false,
+        },
       ),
-    ).toMatchObject(providers?.["inherited.gateway"] ?? provider);
+    ).rejects.toThrow("Captured provider request");
   }
+  expect(requests.map((r) => r.path)).toEqual([
+    "/inherited/responses",
+    "/selected/responses",
+  ]);
 });
 
-for (const resume of [false, true]) {
-  test.each([
-    {
-      name: "missing direct engine",
-      capabilities: { workerProviderSnapshot: 4 },
-      isolated: true,
-    },
-    {
-      name: "old worker snapshot",
-      capabilities: { directDeepScanEngine: 1, workerProviderSnapshot: 3 },
-      isolated: true,
-    },
-    {
-      name: "missing isolated snapshot",
-      capabilities: { directDeepScanEngine: 1, workerProviderSnapshot: 4 },
-      isolated: false,
-    },
-  ])(
-    `rejects $name before ${resume ? "resuming" : "starting"} Deep Scan`,
-    async ({ capabilities, isolated }) => {
-      const root = await temporaryDirectory();
-      const repository = join(root, "repository");
-      const scan = join(root, "scan");
-      const plugin = join(root, "custom-plugin");
-      const home = join(root, "codex-home");
-      await mkdir(repository);
-      await mkdir(scan, { mode: 0o700 });
-      await mkdir(home, { mode: 0o700 });
-      const manifestDirectory = join(plugin, ".codex-plugin");
-      await mkdir(manifestDirectory, { recursive: true });
-      await writeFile(
-        join(manifestDirectory, "plugin.json"),
-        JSON.stringify({ codexSecurity: capabilities }),
-      );
-      const runtime = preparedRuntime(home);
-      const createCodex = mock(() => {
-        throw new Error("Model execution must not begin.");
-      });
-      const runWorkbench = mock(async () => {
-        throw new Error("Scan registration or resume must not begin.");
-      });
-      const client = TestClient.withDependencies({
-        prepareRuntime: async () => ({
-          ...runtime,
-          deepScanConfigPath: isolated ? runtime.deepScanConfigPath : undefined,
-          plugin: {
-            ...runtime.plugin,
-            pluginRoot: plugin,
-            installedRoot: plugin,
-          },
+test.each([
+  {
+    name: "missing direct engine",
+    capabilities: { workerProviderSnapshot: 4 },
+    resume: false,
+    isolated: true,
+  },
+  {
+    name: "old worker snapshot",
+    capabilities: { directDeepScanEngine: 1, workerProviderSnapshot: 3 },
+    resume: false,
+    isolated: true,
+  },
+  {
+    name: "missing isolated snapshot",
+    capabilities: { directDeepScanEngine: 1, workerProviderSnapshot: 4 },
+    resume: true,
+    isolated: false,
+  },
+])(
+  "rejects $name before launching Deep Scan",
+  async ({ capabilities, isolated, resume }) => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const scan = join(root, "scan");
+    const plugin = join(root, "custom-plugin");
+    const home = join(root, "codex-home");
+    await mkdir(repository);
+    await mkdir(scan, { mode: 0o700 });
+    await mkdir(home, { mode: 0o700 });
+    const manifestDirectory = join(plugin, ".codex-plugin");
+    await mkdir(manifestDirectory, { recursive: true });
+    await writeFile(
+      join(manifestDirectory, "plugin.json"),
+      JSON.stringify({ codexSecurity: capabilities }),
+    );
+    const runtime = preparedRuntime(home);
+    const createCodex = mock(() => {
+      throw new Error("Model execution must not begin.");
+    });
+    const runWorkbench = mock(async () => {
+      throw new Error("Scan registration or resume must not begin.");
+    });
+    const client = TestClient.withDependencies({
+      prepareRuntime: async () => ({
+        ...runtime,
+        deepScanConfigPath: isolated ? runtime.deepScanConfigPath : undefined,
+        plugin: {
+          ...runtime.plugin,
+          pluginRoot: plugin,
+          installedRoot: plugin,
+        },
+      }),
+      createCodex,
+      runWorkbench,
+    });
+    try {
+      await expect(
+        client.run(repository, {
+          mode: "deep",
+          outputDir: scan,
+          ...(resume ? { resumeScanId: "saved-scan" } : {}),
         }),
-        createCodex,
-        runWorkbench,
-      });
-      try {
-        await expect(
-          client.run(repository, {
-            mode: "deep",
-            outputDir: scan,
-            ...(resume ? { resumeScanId: "saved-scan" } : {}),
-          }),
-        ).rejects.toThrow("Update the custom plugin or use the bundled plugin");
-        expect(createCodex).not.toHaveBeenCalled();
-        expect(runWorkbench).not.toHaveBeenCalled();
-      } finally {
-        await client.close();
-      }
-    },
-  );
-}
+      ).rejects.toThrow("Update the custom plugin or use the bundled plugin");
+      expect(createCodex).not.toHaveBeenCalled();
+      expect(runWorkbench).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  },
+);
 
 test("standard scans do not require Deep Scan plugin capabilities", async () => {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
-  const plugin = join(root, "custom-plugin");
+  const plugin = await copyCredentialTestPlugin(root);
   const home = join(root, "codex-home");
   await mkdir(repository);
   await mkdir(home, { mode: 0o700 });
-  await cp(PLUGIN_ROOT, plugin, { recursive: true });
   const manifestPath = join(plugin, ".codex-plugin", "plugin.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   delete manifest.codexSecurity;
@@ -1158,13 +880,12 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
 });
 
 test.each([
-  ["root", "openai"],
-  ["profile", "openai"],
-  ["root", "openrouter"],
-  ["profile", "openrouter"],
+  ["root", "openai", "rerun"],
+  ["profile", "openai", "resume"],
+  ["profile", "openrouter", "rerun"],
 ] as const)(
-  "Deep workers, rerun and resume inherit the %s %s endpoint",
-  async (selection, provider) => {
+  "Deep workers inherit the %s %s endpoint across %s",
+  async (selection, provider, command) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const scan = join(root, "scan");
@@ -1192,79 +913,77 @@ test.each([
       OPENAI_API_KEY: "synthetic-openai-key",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
     };
-    let recipe: JsonObject;
-    const client = new TestClient(
-      {
-        pluginPath: PLUGIN_ROOT,
-        codexOverrides:
-          selection === "root"
-            ? routing
-            : {
-                openai_base_url: "https://unused.example.test/v1",
-                profile: "selected",
-                profiles: { selected: routing },
-              },
-      },
-      {
-        environment,
-        runWorkbench: async (_options, args, input) => {
-          if (args[0] === "register-cli-scan")
-            recipe = JSON.parse(input!).recipe;
-          return mockWorkbench(args, input);
+    let registration: JsonObject;
+    const threadId = "11c6d280-0000-4400-8000-000000000001";
+    const createSecurity = (config: CodexSecurityConfig) =>
+      new TestClient(
+        { ...config, pluginPath: PLUGIN_ROOT },
+        {
+          environment,
+          runWorkbench: async (_options, args, input) => {
+            if (args[0] === "get-cli-scan-resume") return registration;
+            const reply = mockWorkbench(args, input);
+            if (args[0] === "register-cli-scan")
+              registration = {
+                ...reply,
+                threadId,
+                recipe: JSON.parse(input!).recipe,
+              };
+            return reply;
+          },
+          resolvePluginPython: async () => "/managed/python",
+          repositoryRevision: async () => "deadbeef",
+          createCodex: async (options) => {
+            const worker = await workerRuntimeSettings(options.env!);
+            const profile = worker.nativeProfile
+              ? await readProviderProfile(
+                  options.env!["CODEX_HOME"]!,
+                  worker.nativeProfile,
+                )
+              : {};
+            expect({ ...worker.config, ...profile }).toMatchObject(routing);
+            expect({ ...options.config, ...profile }).toMatchObject(routing);
+            if (command === "resume")
+              await writeSession(
+                options.env!["CODEX_HOME"]!,
+                threadId,
+                {},
+                { cwd: registration["scanDir"] as string },
+              );
+            throw new Error("worker snapshot ready");
+          },
         },
-        resolvePluginPython: async () => "/managed/python",
-        prepareOutputDir: async () => scan,
-        repositoryRevision: async () => "deadbeef",
-        createCodex: (options) =>
-          codexFactory(async function runStreamed() {
-            const worker = parseToml(
-              await readFile(
-                options.env!["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!,
-                "utf8",
-              ),
-            );
-            const runtime = worker["worker_runtime"] as JsonObject;
-            const profile = runtime["native_profile"];
-            const providerConfig =
-              typeof profile === "string"
-                ? await readProviderProfile(
-                    options.env!["CODEX_HOME"]!,
-                    profile,
-                  )
-                : {};
-            expect({ ...options.config, ...providerConfig }).toMatchObject(
-              routing,
-            );
-            expect({ ...runtime, ...providerConfig }).toMatchObject(routing);
-            throw new Error("synthetic endpoint inherited");
-          })(),
+      );
+    await using client = createSecurity({
+      codexOverrides:
+        selection === "root"
+          ? routing
+          : {
+              openai_base_url: "https://unused.example.test/v1",
+              profile: "selected",
+              profiles: { selected: routing },
+            },
+    });
+    await expect(
+      client.run(repository, { mode: "deep", outputDir: scan }),
+    ).rejects.toThrow("worker snapshot ready");
+    expect(JSON.stringify(registration!["recipe"])).not.toContain(endpoint);
+    const { runCli, stderr, stdout } = createCliTest(main);
+    const status = await runCli(
+      ["scans", command, registration!["scanId"] as string, "--json"],
+      {
+        ...dependencies({
+          currentDirectory: repository,
+          environment,
+          onWorkbench: () => registration,
+        }),
+        createSecurity,
       },
     );
-    try {
-      await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
-        "synthetic endpoint inherited",
-      );
-      expect(JSON.stringify(recipe!)).not.toContain(endpoint);
-      for (const command of ["rerun", "resume"]) {
-        const { runCli, stderr } = createCliTest(main);
-        const status = await runCli(
-          ["scans", command, "saved", "--json"],
-          dependencies({
-            currentDirectory: repository,
-            environment,
-            onWorkbench: () => ({ scanId: "saved", scanDir: scan, recipe }),
-            onConfig: ({ codexOverrides }) => {
-              expect(resolveCodexProfile(codexOverrides!)).toMatchObject(
-                routing,
-              );
-            },
-          }),
-        );
-        expect(status, stderr.text()).toBe(0);
-      }
-    } finally {
-      await client.close();
-    }
+    expect(status, stderr.text()).toBe(2);
+    expect(JSON.parse(stdout.text()).message).toContain(
+      "worker snapshot ready",
+    );
   },
 );
 
@@ -1288,9 +1007,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     await writeFile(process.argv[2], JSON.stringify({
       inherited: Object.fromEntries([
         "SYNTHETIC_CUSTOM_API_KEY", "SYNTHETIC_CUSTOM_HEADER",
-        "SYNTHETIC_REQUIRED_KEY", "SYNTHETIC_UNUSED_KEY",
-        "CHEAPER_INFERENCE_API_KEY",
+        "SYNTHETIC_REQUIRED_KEY", "SYNTHETIC_UNUSED_KEY", "CHEAPER_INFERENCE_API_KEY",
       ].map((name) => [name, process.env[name] ?? null])),
+      nativeProfile: settings.nativeProfile,
+      providerId: settings.config.model_provider,
       recovered: settings.environment,
     }));
     result = { tools: [{ name: "synthetic_environment",
@@ -1307,159 +1027,9 @@ process.stdin.destroy();
   const manifestPath = join(plugin, ".mcp.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   const server = manifest.mcpServers["codex-security"];
-  expect(server.env_vars).not.toContain("SYNTHETIC_CUSTOM_API_KEY");
-  expect(server.env_vars).not.toContain("SYNTHETIC_CUSTOM_HEADER");
-  // Keep the plugin registration and production environment allowlist. Only
-  // replace its MCP implementation with a no-turn observation tool.
+  // Capture credentials from the process started with the registered allowlist.
   server.command = process.execPath;
   server.args = [probe, report];
   await writeFile(manifestPath, JSON.stringify(manifest));
   return plugin;
 }
-
-test.each([
-  "SYNTHETIC_CUSTOM_API_KEY",
-  "CODEX_API_KEY",
-  "OPENROUTER_API_KEY",
-  "FIREWORKS_API_KEY",
-])(
-  "native plugin workers recover the selected %s and other provider variables",
-  async (providerKey) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const scan = join(root, "scan");
-    const sourceHome = join(root, "source-home");
-    const report = join(root, "environment.json");
-    await mkdir(repository);
-    await mkdir(scan, { mode: 0o700 });
-    await mkdir(sourceHome, { mode: 0o700 });
-    const plugin = await createPluginProbe(root, report);
-    const external = ["OPENROUTER_API_KEY", "FIREWORKS_API_KEY"].includes(
-      providerKey,
-    );
-    const providerId = external
-      ? providerKey.split("_")[0]!.toLowerCase()
-      : "synthetic.gateway";
-    const headerKey =
-      process.platform === "win32"
-        ? "synthetic_custom_header"
-        : "SYNTHETIC_CUSTOM_HEADER";
-    const providerEnvironment = {
-      [providerKey]: external
-        ? " synthetic-custom-key\n"
-        : " synthetic-custom-key ",
-      [headerKey]: " synthetic-custom-header ",
-      SYNTHETIC_REQUIRED_KEY: "synthetic-required-key",
-    };
-    const client = new TestClient(
-      {
-        pluginPath: plugin,
-        codexOverrides: {
-          model_provider: providerId,
-          model_providers: {
-            [providerId]: {
-              name: "Synthetic gateway",
-              wire_api: "responses",
-              base_url: "https://provider.example.test/v1",
-              env_key: providerKey,
-              env_http_headers: {
-                "X-Synthetic-Token": headerKey,
-                ...(!external ? { "X-Synthetic-Primary": providerKey } : {}),
-                "X-Synthetic-Missing": "SYNTHETIC_UNSET_KEY",
-              },
-            },
-            "required.gateway": {
-              name: "Managed selection",
-              wire_api: "responses",
-              env_key: "SYNTHETIC_REQUIRED_KEY",
-            },
-          },
-        },
-      },
-      {
-        environment: {
-          CODEX_HOME: sourceHome,
-          CODEX_SECURITY_STATE_DIR: join(root, "state"),
-          OPENAI_API_KEY: "synthetic-account-key",
-          ...providerEnvironment,
-          ...(process.platform === "win32"
-            ? { SYNTHETIC_CUSTOM_HEADER: " synthetic-child-header " }
-            : {}),
-          SYNTHETIC_UNUSED_KEY: "synthetic-unused-key",
-        },
-        resolvePluginPython: async () => "/managed/python",
-        prepareOutputDir: async () => scan,
-        repositoryRevision: async () => "deadbeef",
-        createCodex: (options) => ({
-          startThread: () => ({
-            id: null,
-            async runStreamed() {
-              expect(options.apiKey).toBeUndefined();
-              expect(options.env!["OPENAI_API_KEY"]).toBeUndefined();
-              const selectedKey = external
-                ? "synthetic-custom-key"
-                : providerEnvironment[providerKey];
-              expect(options.env![providerKey]).toBe(selectedKey);
-              const status = await nativeRequest(
-                options.env!,
-                repository,
-                [],
-                // Tool enumeration starts the real MCP child without a model turn.
-                "mcpServerStatus/list",
-                { serverName: "codex-security", detail: "toolsAndAuthOnly" },
-              );
-              expect(status.data).toHaveLength(1);
-              expect(status.data[0].name).toBe("codex-security");
-              expect(status.data[0].toolsError).toBeNull();
-              expect(status.data[0].tools).toHaveProperty(
-                "synthetic_environment",
-              );
-              expect(JSON.parse(await readFile(report, "utf8"))).toEqual({
-                inherited: {
-                  SYNTHETIC_CUSTOM_API_KEY: null,
-                  SYNTHETIC_CUSTOM_HEADER: null,
-                  SYNTHETIC_REQUIRED_KEY: null,
-                  SYNTHETIC_UNUSED_KEY: null,
-                  CHEAPER_INFERENCE_API_KEY: null,
-                },
-                recovered: {
-                  ...providerEnvironment,
-                  ...(process.platform === "win32"
-                    ? { [headerKey]: " synthetic-child-header " }
-                    : {}),
-                  [providerKey]: selectedKey,
-                },
-              });
-              for (const text of [
-                await readFile(
-                  options.env!["CODEX_SECURITY_CONFIG_PATH"]!,
-                  "utf8",
-                ),
-                await readFile(
-                  join(options.env!["CODEX_HOME"]!, "config.toml"),
-                  "utf8",
-                ),
-                JSON.stringify({
-                  config: options.config,
-                  overrides: options.configOverrides,
-                }),
-              ]) {
-                for (const marker of Object.values(providerEnvironment)) {
-                  expect(text).not.toContain(marker);
-                }
-              }
-              throw new Error("synthetic native plugin environment checked");
-            },
-          }),
-        }),
-      },
-    );
-    try {
-      await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
-        "synthetic native plugin environment checked",
-      );
-    } finally {
-      await client.close();
-    }
-  },
-);

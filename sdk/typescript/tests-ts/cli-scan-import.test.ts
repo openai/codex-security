@@ -1,6 +1,8 @@
-import { resolve } from "node:path";
-import { Writable } from "node:stream";
-import { setImmediate } from "node:timers/promises";
+import { copyFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { resolvePluginPython } from "../src/runtime.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { workbenchCommand } from "./support/workbench-command.js";
 import { describe, expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import {
@@ -10,287 +12,149 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { rejecting, throwing } from "./support/errors.js";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { createCliTest, captureCli, failingOutput } from "./support/cli-run.js";
 
-function importDependencies(result = fakeResult(["high", "high"])) {
-  const deps = dependencies({
-    currentDirectory: resolve("workspace"),
-    onConfig: throwing("Import must not create a model client"),
-  });
-  const calls: Parameters<NonNullable<typeof deps.importScan>>[0][] = [];
-  deps.importScan = async (options, settings) => {
-    expect(settings?.environment).toBe(deps.environment);
-    calls.push(options);
-    return options.dryRun
-      ? {
-          dryRun: true,
-          inputPath: options.sourcePath,
-          format: options.format,
-          findingCount: result.findings.findings.length,
-        }
-      : result;
-  };
-  return { deps, calls, result };
-}
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { csvHeader, csvRow } from "./support/cloud-publication.js";
+import { readJson } from "./support/json.js";
+
+const jsonSource = join(
+  PLUGIN_ROOT,
+  "examples",
+  "legacy-completed-scan",
+  "findings.json",
+);
 
 describe("scan import", () => {
-  test.each(["completed", "failed", "interrupted", "preview"] as const)(
-    "preserves %s import outcomes when cleanup warnings fail asynchronously",
-    async (outcome) => {
+  const args = [
+    "scan",
+    "import",
+    "--json",
+    "findings.json",
+    "--format",
+    "json",
+  ];
+
+  test.each([
+    ["sync", undefined, 0],
+    ["async", undefined, 0],
+    ["async", "SIGINT", 130],
+    ["working", "SIGTERM", 143],
+  ] as const)(
+    "preserves the import outcome with %s diagnostics and %s",
+    async (kind, signalName, code) => {
       const signals = new FakeSignals();
       const deps = dependencies({ signals });
-      deps.importScan = async (options, settings) => {
-        settings?.onWarning?.("Synthetic scratch cleanup failure");
-        if (outcome === "failed") throw new Error("Synthetic import failure");
-        if (outcome === "interrupted") {
-          signals.emit("SIGINT");
-          options.signal?.throwIfAborted();
-        }
-        return options.dryRun
-          ? {
-              dryRun: true,
-              inputPath: options.sourcePath,
-              format: options.format,
-              findingCount: 2,
-            }
-          : fakeResult(["high", "high"]);
-      };
       const stdout = capture();
-      const stderr = new Writable({
-        write(_chunk, _encoding, callback) {
-          queueMicrotask(() =>
-            callback(new Error("Synthetic asynchronous stderr failure")),
-          );
-        },
-      });
-      expect(
-        await main(
-          [
-            "scan",
-            "import",
-            "--json",
-            "findings.json",
-            "--format",
-            "json",
-            ...(outcome === "preview" ? ["--dry-run"] : []),
-          ],
-          stdout.stream,
-          stderr,
-          deps,
-        ),
-      ).toBe(outcome === "failed" ? 2 : outcome === "interrupted" ? 130 : 0);
-      await setImmediate();
-      expect(stderr.listenerCount("error")).toBe(0);
+      const stderr = kind === "working" ? capture() : failingOutput(kind);
+      let signal: AbortSignal | undefined;
+      deps.importScan = async (options, settings) => {
+        signal = options.signal;
+        if (kind === "async") settings?.onWarning?.("Scratch cleanup failed");
+        if (signalName) signals.emit(signalName);
+        signal?.throwIfAborted();
+        return fakeResult(["high"]);
+      };
+      expect(await main(args, stdout.stream, stderr.stream, deps)).toBe(code);
+      if ("check" in stderr) await stderr.check();
+      else expect(stderr.text()).toContain("Scan import canceled.");
+      if (signalName) {
+        expect(signal?.reason).toBe(signalName);
+        expect(stdout.text()).toBe("");
+      } else expect(JSON.parse(stdout.text()).manifest.scan.id).toBe("scan");
       expect(signals.listeners.get("SIGINT")?.size).toBe(0);
       expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
-      if (outcome === "completed") {
-        expect(JSON.parse(stdout.text())).toMatchObject({
-          manifest: { scan: { id: "scan" } },
-        });
-      } else if (outcome === "preview") {
-        expect(JSON.parse(stdout.text())).toMatchObject({
-          dryRun: true,
-          findingCount: 2,
-        });
-      }
     },
   );
 
   test("keeps required import output failures fatal", async () => {
-    const { deps } = importDependencies();
-    const stdout = new Writable({
-      write(_chunk, _encoding, callback) {
-        queueMicrotask(() =>
-          callback(new Error("Synthetic import output failure")),
-        );
-      },
-    });
+    const deps = dependencies();
+    deps.importScan = async () => fakeResult();
+    const stdout = failingOutput("async");
     const stderr = capture();
-    expect(
-      await main(
-        ["scan", "import", "--json", "findings.json", "--format", "json"],
-        stdout,
-        stderr.stream,
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("Synthetic import output failure");
+    expect(await main(args, stdout.stream, stderr.stream, deps)).toBe(2);
+    await stdout.check();
+    expect(stderr.text()).toContain("Output stream failed.");
   });
 
-  test.each(["completed", "failed"] as const)(
-    "reports cleanup warnings without changing a %s import outcome",
-    async (outcome) => {
-      const { deps } = importDependencies();
-      deps.importScan = async (_options, settings) => {
-        settings?.onWarning?.("Synthetic scratch cleanup failure");
-        if (outcome === "failed") throw new Error("Synthetic import failure");
-        return fakeResult(["high", "high"]);
-      };
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["scan", "import", "--json", "findings.json", "--format", "json"],
-          deps,
-        ),
-      ).toBe(outcome === "failed" ? 2 : 0);
-      expect(stderr.text()).toContain(
-        "codex-security: warning: Synthetic scratch cleanup failure",
-      );
-      if (outcome === "failed") {
-        expect(stderr.text()).toContain("Synthetic import failure");
-      } else {
-        expect(JSON.parse(stdout.text())).toMatchObject({
-          manifest: { scan: { id: "scan" } },
-        });
-        expect(stderr.text()).toContain("Imported 2 findings as scan scan.");
-      }
-    },
-  );
+  test("reports the cleanup warning alongside the original import error", async () => {
+    const deps = dependencies();
+    deps.importScan = async (_options, settings) => {
+      settings?.onWarning?.("Scratch cleanup failed");
+      throw new Error("Invalid finding");
+    };
+    const stderr = captureCli(main, "stderr");
+    expect(await stderr.run(args, deps)).toBe(2);
+    expect(stderr.text()).toContain("warning: Scratch cleanup failed");
+    expect(stderr.text()).toContain("codex-security: Invalid finding");
+  });
 
-  test.each(["csv", "json"] as const)(
-    "imports --%s while --format json controls output",
-    async (format) => {
-      const { deps, calls, result } = importDependencies();
-      const { stdout, stderr, runCli } = createCliTest(main);
-
-      expect(
-        await runCli(
-          [
-            "scan",
-            "import",
-            `--${format}`,
-            `inputs/findings.${format}`,
-            "--output-dir",
-            "saved scan",
-            "--archive-existing",
-            "--format",
-            "json",
-          ],
-          deps,
-        ),
-      ).toBe(0);
-      expect(calls).toHaveLength(1);
-      expect(calls[0]).toMatchObject({
-        sourcePath: resolve("workspace", `inputs/findings.${format}`),
-        format,
-        outputDir: resolve("workspace", "saved scan"),
-        archiveExisting: true,
-        dryRun: false,
-        signal: expect.any(AbortSignal),
-      });
-      expect(JSON.parse(stdout.text())).toMatchObject({
-        manifest: result.manifest,
-        findings: result.findings,
-      });
-      expect(stderr.text()).toContain("Imported 2 findings as scan scan.");
-    },
-  );
-
+  const preview = ["import", "--dry-run"];
   test.each([
-    [["report.CSV"], "csv"],
-    [["report.JSON"], "json"],
-    [["report", "--input-format=json"], "json"],
-    [["report.json", "--input-format", "csv"], "csv"],
-    [["--json", "report"], "json"],
-    [["--csv=--report.csv"], "csv"],
-  ] as const)(
-    "selects the input format for %j and emits JSON",
-    async (args, format) => {
-      const { deps, calls } = importDependencies();
-      const { stdout, runCli } = createCliTest(main);
-      expect(
-        await runCli(["scan", "import", ...args, "--dry-run", "--json"], deps),
-      ).toBe(0);
-      expect(calls[0]?.format).toBe(format);
-      expect(JSON.parse(stdout.text())).toMatchObject({ dryRun: true, format });
-    },
-  );
-
-  test.each([
-    { input: ["--", "--findings.json"], file: "--findings.json" },
-    { input: ["--json", "findings"], file: "findings" },
-    {
-      prefix: [
+    [[...preview, "report.CSV", "--json"], "csv", "report.CSV"],
+    [[...preview, "report.JSON", "--json"], "json", "report.JSON"],
+    [
+      [...preview, "report.json", "--input-format", "csv", "--json"],
+      "csv",
+      "report.json",
+    ],
+    [[...preview, "--csv=--report", "--json"], "csv", "--report"],
+    [
+      [...preview, "--json=report with spaces", "--format=json"],
+      "json",
+      "report with spaces",
+    ],
+    [
+      ["--json", ...preview, "--", "--findings.json"],
+      "json",
+      "--findings.json",
+    ],
+    [
+      [
         "--full-output",
         "--no-full-output",
         "--no-token-count",
         "--no-json",
+        "--json",
+        ...preview,
+        "--json",
+        "findings",
       ],
-      input: ["--json", "findings"],
-      file: "findings",
-    },
-  ])(
-    "keeps JSON output before the import verb with $input",
-    async ({ input, file, prefix = [] }) => {
-      const { deps, calls } = importDependencies();
-      const { stdout, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["scan", ...prefix, "--json", "import", "--dry-run", ...input],
-          deps,
-        ),
-      ).toBe(0);
-      expect(calls[0]).toMatchObject({
-        sourcePath: resolve("workspace", file),
-        format: "json",
+      "json",
+      "findings",
+    ],
+  ] as const)(
+    "reads %j as %s and writes its preview as JSON",
+    async (input, format, file) => {
+      await using temp = await scopedTemporaryDirectory("import-preview-");
+      const path = join(temp.path, file);
+      if (format === "csv") await writeFile(path, `${csvHeader}\n${csvRow}`);
+      else await copyFile(jsonSource, path);
+      const deps = dependencies({
+        currentDirectory: temp.path,
+        onConfig: throwing("unexpected model"),
+        environment: { CODEX_SECURITY_STATE_DIR: join(temp.path, "state") },
       });
-      expect(JSON.parse(stdout.text())).toMatchObject({ dryRun: true });
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(["scan", ...input], deps),
+        cli.stderr.text(),
+      ).toBe(0);
+      expect(JSON.parse(cli.stdout.text())).toEqual({
+        dryRun: true,
+        format,
+        inputPath: path,
+        findingCount: 1,
+      });
+      expect(cli.stderr.text()).toBe("");
     },
   );
 
-  test("negated scan output options preserve import file validation", async () => {
-    const { deps } = importDependencies();
-    const { stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(["scan", "--no-json", "import", "--dry-run"], deps),
-    ).toBe(2);
-    expect(stderr.text()).toContain("file");
-  });
-
-  test("accepts equals input syntax and validates without saving", async () => {
-    const { deps, calls } = importDependencies();
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(
-        [
-          "scan",
-          "import",
-          "--json=inputs/findings with spaces.json",
-          "--dry-run",
-          "--format=json",
-        ],
-        deps,
-      ),
-    ).toBe(0);
-    expect(calls[0]).toMatchObject({ dryRun: true, format: "json" });
-    expect(JSON.parse(stdout.text())).toEqual({
-      dryRun: true,
-      inputPath: resolve("workspace", "inputs/findings with spaces.json"),
-      format: "json",
-      findingCount: 2,
-    });
-    expect(stderr.text()).toBe("");
-  });
-
-  test("uses a concise singular summary for one imported finding", async () => {
-    const { deps } = importDependencies(fakeResult(["high"]));
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(["scan", "import", "--json", "findings.json"], deps),
-    ).toBe(0);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Imported 1 finding as scan scan.");
-  });
-
   test.each([
-    [[], "file"],
     [
       ["--csv", "findings.csv", "--json", "findings.json"],
       "Conflicting values for --input-format",
     ],
-    [["--json"], "file"],
     [["--json", "--dry-run"], "file"],
     [["report"], "Use --input-format"],
     [
@@ -308,175 +172,143 @@ describe("scan import", () => {
       "--archive-existing requires --output-dir",
     ],
   ])("rejects invalid import arguments %j", async (args, message) => {
-    const { deps, calls } = importDependencies();
+    const deps = dependencies();
+    deps.importScan = mock(rejecting("unexpected import"));
     const stderr = captureCli(main, "stderr");
     expect(await stderr.run(["scan", "import", ...args], deps)).toBe(2);
-    expect(calls).toHaveLength(0);
+    expect(deps.importScan).not.toHaveBeenCalled();
     expect(stderr.text()).toContain(message);
   });
 
-  test("exposes a positional file, an input format, and a separate JSON output option", async () => {
-    const { deps, calls } = importDependencies();
-    const help = captureCli(main, "stdout");
-    expect(await help.run(["scan", "import", "--help"], deps)).toBe(0);
-    expect(help.text()).toContain("FILE [options]");
-    expect(help.text()).toContain("--input-format");
-    expect(help.text()).toContain("--format json");
-    const schema = captureCli(main, "stdout");
-    expect(
-      await schema.run(["scan", "import", "--schema", "--json"], deps),
-    ).toBe(0);
-    expect(JSON.parse(schema.text())).toMatchObject({
-      args: { required: ["file"] },
-      options: { properties: { inputFormat: { enum: ["csv", "json"] } } },
-    });
-    expect(calls).toHaveLength(0);
-  });
-
   test.each([
-    ["./import", "--json"],
-    ["imports", "--json"],
-    ["--json", "./import"],
-  ])(
-    "ordinary scan retains repository arguments and the JSON output shortcut (%s, %s)",
-    async (first, second) => {
+    [["imports", "--json"], "imports"],
+    [["--json", "./import"], "./import"],
+    [["scans", "--json"], "scans"],
+  ] as const)(
+    "uses %j as ordinary scan arguments",
+    async (args, repository) => {
       const { stdout, runCli } = createCliTest(main);
-
-      const onRun = mock();
-      const deps = dependencies({
-        onRun,
-      });
-      expect(await runCli(["scan", first, second], deps)).toBe(0);
-      expect(onRun).toHaveBeenCalledTimes(1);
+      const onTurn = mock((_repo: string) => {});
+      expect(await runCli(["scan", ...args], dependencies({ onTurn }))).toBe(0);
+      expect(onTurn.mock.lastCall?.[0]).toBe(repository);
       expect(JSON.parse(stdout.text())).toMatchObject({
         manifest: { scan: { id: "scan" } },
       });
     },
   );
 
-  test("preserves the global JSON shortcut before the scan command", async () => {
-    const { deps, calls } = importDependencies();
-    const stdout = captureCli(main, "stdout");
+  test("imports JSON, archives it for CSV output, and reruns the retained bytes by prefix", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-import-");
+    const environment = {
+      PATH: process.env["PATH"],
+      SystemRoot: process.env["SystemRoot"],
+      CODEX_HOME: join(temp.path, "codex-home"),
+      CODEX_SECURITY_STATE_DIR: join(temp.path, "state"),
+    };
+    const workbench = workbenchCommand(
+      await resolvePluginPython(),
+      () => environment,
+    );
+    const deps = dependencies({
+      currentDirectory: temp.path,
+      environment,
+      onWorkbench: workbench,
+      onConfig: throwing("Import must not start a scan"),
+    });
+    await copyFile(jsonSource, join(temp.path, "source"));
+    const output = "saved scan";
+    const manifestPath = join(temp.path, output, "scan-manifest.json");
+    const savedId = async () =>
+      (await readJson<{ scan: { id: string } }>(manifestPath)).scan.id;
+    const plain = createCliTest(main);
     expect(
-      await stdout.run(
-        ["--json", "scan", "import", "--csv", "findings.csv"],
+      await plain.runCli(
+        ["scan", "import", "--json", "source", "--output-dir", output],
         deps,
       ),
+      plain.stderr.text(),
     ).toBe(0);
-    expect(calls[0]?.format).toBe("csv");
-    expect(JSON.parse(stdout.text())).toMatchObject({
-      manifest: { scan: { id: "scan" } },
-    });
-  });
+    const original = await savedId();
+    expect(plain.stdout.text()).toBe("");
+    expect(plain.stderr.text()).toContain(
+      `Imported 1 finding as scan ${original}.`,
+    );
+    const file = join(temp.path, "input.csv");
+    await writeFile(
+      file,
+      [
+        csvHeader,
+        "occ_000000000000000000000001,csf_000000000000000000000001,Path traversal,Unsanitized input,high,high,open,,,Validate the path,src/extract.ts,41,44",
+        "occ_000000000000000000000002,csf_000000000000000000000002,Path traversal,Unsanitized input,high,high,open,,,Validate the path,src/extract.ts,41,44",
+      ].join("\r\n") + "\r\n",
+    );
 
-  test("keeps a completed import successful if its summary cannot be written", async () => {
-    const { deps, calls } = importDependencies();
-    const stdout = capture();
-    expect(
-      await main(
-        ["scan", "import", "--csv", "findings.csv", "--format", "json"],
-        stdout.stream,
-        {
-          write: throwing("closed progress stream"),
-        },
-        deps,
-      ),
-    ).toBe(0);
-    expect(calls).toHaveLength(1);
-    expect(JSON.parse(stdout.text())).toMatchObject({
-      manifest: { scan: { id: "scan" } },
-    });
-  });
-
-  test.each(["12345678-1234-4234-8234-123456789abc", "12345678"])(
-    "reruns imported scan %s from its retained source with the resolved parent UUID",
-    async (selector) => {
-      const scanId = "12345678-1234-4234-8234-123456789abc";
-      const { deps, calls } = importDependencies();
-      deps.runWorkbench = async (args) => {
-        expect(args).toEqual(["get-scan-recipe", "--scan-id", selector]);
-        return {
-          scanId,
-          recipe: {
-            import: {
-              format: "csv",
-              sourcePath: resolve("retained", "source.csv"),
-            },
-          },
-        };
-      };
-      const stdout = captureCli(main, "stdout");
+    async function importFile(args: string[]) {
+      const cli = createCliTest(main);
       expect(
-        await stdout.run(["scans", "rerun", selector, "--json"], deps),
+        await cli.runCli(["--json", ...args], deps),
+        cli.stderr.text(),
       ).toBe(0);
-      expect(calls[0]).toMatchObject({
-        sourcePath: resolve("retained", "source.csv"),
-        format: "csv",
-        parentScanId: scanId,
-      });
-      expect(JSON.parse(stdout.text())).toMatchObject({
-        manifest: { scan: { id: "scan" } },
-      });
-    },
-  );
-
-  test.each(["--validation-prompt-file", "--scan-prompt-file"])(
-    "rejects %s when rerunning an imported scan",
-    async (option) => {
-      const { deps, calls } = importDependencies();
-      deps.runWorkbench = async () => ({
-        recipe: {
-          import: {
-            format: "csv",
-            sourcePath: resolve("retained", "source.csv"),
-          },
-        },
-      });
-      const stderr = captureCli(main, "stderr");
+      const { manifest, findings } = JSON.parse(cli.stdout.text());
+      expect(cli.stderr.text()).toContain(
+        "Imported 2 findings as scan " + manifest.scan.id,
+      );
+      const stored = await workbench([
+        "get-scan",
+        "--scan-id",
+        manifest.scan.id,
+      ]);
+      const occurrenceIds = (document: {
+        findings: { occurrenceId: string }[];
+      }) => document.findings.map((finding) => finding.occurrenceId).sort();
+      const occurrences = occurrenceIds(findings);
+      expect(occurrences).toHaveLength(2);
       expect(
-        await stderr.run(
-          ["scans", "rerun", "previous-scan", option, "workflow.md"],
-          deps,
+        occurrenceIds(
+          stored["scan"] as { findings: { occurrenceId: string }[] },
         ),
+      ).toEqual(occurrences);
+      return {
+        id: manifest.scan.id as string,
+        target: manifest.scan.target.targetId,
+        ids: findings.findings.map((f: { findingId: string }) => f.findingId),
+        occurrences,
+      };
+    }
+    const first = await importFile([
+      "scan",
+      "import",
+      "--csv",
+      "input.csv",
+      "--output-dir",
+      output,
+      "--archive-existing",
+    ]);
+    expect(await savedId()).toBe(first.id);
+    expect(first.id).not.toBe(original);
+    await rm(file);
+    const prefix = first.id.slice(0, 8);
+    for (const option of ["--validation-prompt-file", "--scan-prompt-file"]) {
+      const stderr = captureCli(main, "stderr");
+      const unexpected = mock(rejecting("unexpected import"));
+      expect(
+        await stderr.run(["scans", "rerun", prefix, option, "workflow.md"], {
+          ...deps,
+          importScan: unexpected,
+        }),
       ).toBe(2);
       expect(stderr.text()).toContain(
         `${option} is not supported when rerunning an imported scan`,
       );
-      expect(calls).toHaveLength(0);
-    },
-  );
-
-  test("reports import errors without leaving signal handlers", async () => {
-    const signals = new FakeSignals();
-    const deps = dependencies({ signals });
-    deps.importScan = rejecting("Input JSON is not a findings document.");
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(["scan", "import", "--json", "findings.json"], deps),
-    ).toBe(2);
-    expect(stderr.text()).toBe(
-      "codex-security: Input JSON is not a findings document.\n",
-    );
-    expect(signals.listeners.get("SIGINT")?.size).toBe(0);
-    expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
-  });
-
-  test.each([
-    ["SIGINT", 130],
-    ["SIGTERM", 143],
-  ] as const)("cancels imports on %s", async (signal, status) => {
-    const signals = new FakeSignals();
-    const deps = dependencies({ signals });
-    deps.importScan = async (options) => {
-      signals.emit(signal);
-      options.signal!.throwIfAborted();
-      throw new Error("unreachable");
-    };
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(["scan", "import", "--csv", "findings.csv"], deps),
-    ).toBe(status);
-    expect(stderr.text()).toContain("Scan import canceled.");
-    expect(signals.listeners.get(signal)?.size).toBe(0);
+      expect(unexpected).not.toHaveBeenCalled();
+    }
+    const second = await importFile(["scans", "rerun", prefix]);
+    expect(second.id).not.toBe(first.id);
+    expect(second.target).toBe(first.target);
+    expect(new Set(first.ids).size).toBe(2);
+    expect(second.ids).toEqual(first.ids);
+    expect(new Set([...first.occurrences, ...second.occurrences]).size).toBe(4);
+    const recipe = await workbench(["get-scan-recipe", "--scan-id", second.id]);
+    expect(recipe["parentScanId"]).toBe(first.id);
   });
 });

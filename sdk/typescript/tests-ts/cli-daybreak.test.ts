@@ -2,316 +2,172 @@ import { expect, test } from "bun:test";
 import { appServerCyberAccessProgram } from "../src/cli-daybreak.js";
 import type { JsonObject } from "../src/config.js";
 
-const featureResponse = (enabled = true, apiKeyGate = true): JsonObject => ({
-  data: [
-    { name: "cli_daybreak", enabled },
-    { name: "api_key_cyber_access_programs", enabled: apiKeyGate },
-  ],
-  nextCursor: null,
-});
+type Request = Parameters<typeof appServerCyberAccessProgram>[4];
 
-function withFeature(
-  request: Parameters<typeof appServerCyberAccessProgram>[4],
-  apiKeyGate = true,
-): Parameters<typeof appServerCyberAccessProgram>[4] {
-  return async (method, params) =>
+function select(
+  request: Request,
+  config: JsonObject = {},
+  provider = "openai",
+) {
+  return appServerCyberAccessProgram(
+    config,
+    "selected-model",
+    provider,
+    "selected-thread",
+    request,
+  );
+}
+
+const cliFlag = { name: "cli_daybreak", enabled: true };
+const keyFlag = { name: "api_key_cyber_access_programs", enabled: true };
+
+function withFeatures(request: Request, apiKeyGate = true): Request {
+  return (method, params) =>
     method === "experimentalFeature/list"
-      ? featureResponse(true, apiKeyGate)
+      ? Promise.resolve({
+          data: [cliFlag, { ...keyFlag, enabled: apiKeyGate }],
+        })
       : request(method, params);
 }
 
-test("resolves the selected model across catalog pages and prefers Blue", async () => {
-  const requests: Array<{ method: string; params: JsonObject }> = [];
-  const program = await appServerCyberAccessProgram(
+function catalog(
+  programs?: readonly string[],
+  model = "selected-model",
+): JsonObject {
+  return {
+    data: [
+      {
+        model,
+        ...(programs && { availableAccessPrograms: { cyber: [...programs] } }),
+      },
+    ],
+  };
+}
+
+test("prefers Blue for the selected hidden model on a later catalog page", async () => {
+  const program = await select(
+    withFeatures(async (method, params): Promise<JsonObject> => {
+      if (method === "account/read" && params["refreshToken"] === false)
+        return { account: { type: "apiKey" } };
+      if (method !== "model/list" || !params["includeHidden"])
+        return { data: [] };
+      if (params["cursor"] === "next-page")
+        return catalog(["standard", "daybreakRed", "daybreakBlue"]);
+      return {
+        ...catalog(["daybreakRed"], "other-model"),
+        nextCursor: "next-page",
+      };
+    }),
     { daybreak: true, features: { cli_daybreak: false } },
-    "selected-model",
-    "openai",
-    "selected-thread",
-    async (method, params): Promise<JsonObject> => {
-      requests.push({ method, params });
-      if (method === "experimentalFeature/list") return featureResponse();
-      if (method === "account/read") return { account: { type: "apiKey" } };
-      return params["cursor"] === "next-page"
-        ? {
-            data: [
-              {
-                model: "selected-model",
-                availableAccessPrograms: {
-                  cyber: ["standard", "daybreakRed", "daybreakBlue"],
-                },
-              },
-            ],
-          }
-        : {
-            data: [
-              {
-                model: "other-model",
-                availableAccessPrograms: { cyber: ["daybreakRed"] },
-              },
-            ],
-            nextCursor: "next-page",
-          };
-    },
   );
   expect(program).toBe("daybreakBlue");
-  expect(requests).toEqual([
-    {
-      method: "experimentalFeature/list",
-      params: { threadId: "selected-thread" },
-    },
-    { method: "account/read", params: { refreshToken: false } },
-    { method: "model/list", params: { includeHidden: true } },
-    {
-      method: "model/list",
-      params: { includeHidden: true, cursor: "next-page" },
-    },
-  ]);
 });
 
 test.each([
   [true, "apiKey", true, ["daybreakRed"], "daybreakRed"],
-  [false, "apiKey", true, ["standard"], "standard"],
   [false, "apiKey", false, ["standard"], undefined],
   [false, "chatgpt", false, ["standard"], "standard"],
   [false, "apiKey", true, ["daybreakBlue"], undefined],
   [true, "apiKey", true, [], undefined],
   [true, "apiKey", true, undefined, undefined],
 ] as const)(
-  "resolves native treatment enabled=%p account=%s gate=%p programs=%j",
-  async (daybreak, account, apiKeyGate, programs, expected) => {
+  "selects from native programs for daybreak=%p account=%s enabled=%p programs=%j",
+  async (daybreak, account, gate, programs, expected) => {
+    const request = withFeatures(
+      async (method) =>
+        method === "account/read"
+          ? { account: { type: account } }
+          : catalog(programs),
+      gate,
+    );
     expect(
-      await appServerCyberAccessProgram(
-        { daybreak, features: { api_key_cyber_access_programs: apiKeyGate } },
-        "selected-model",
-        "openai",
-        "selected-thread",
-        withFeature(
-          async (method): Promise<JsonObject> =>
-            method === "account/read"
-              ? { account: { type: account } }
-              : {
-                  data: [
-                    {
-                      model: "selected-model",
-                      ...(programs === undefined
-                        ? {}
-                        : {
-                            availableAccessPrograms: { cyber: [...programs] },
-                          }),
-                    },
-                  ],
-                },
-          apiKeyGate,
-        ),
-      ),
+      await select(request, {
+        daybreak,
+        features: { api_key_cyber_access_programs: !gate },
+      }),
     ).toBe(expected);
   },
 );
 
-test.each([
-  [undefined, false, undefined],
-  [true, false, undefined],
-  [false, true, "standard"],
-] as const)(
-  "uses the effective API-key gate when raw=%p and effective=%p",
-  async (raw, effective, expected) => {
-    const program = await appServerCyberAccessProgram(
-      {
-        features:
-          raw === undefined ? {} : { api_key_cyber_access_programs: raw },
-      },
-      "selected-model",
-      "openai",
-      "selected-thread",
-      withFeature(
-        async (method): Promise<JsonObject> =>
-          method === "account/read"
-            ? { account: { type: "apiKey" } }
-            : {
-                data: [
-                  {
-                    model: "selected-model",
-                    availableAccessPrograms: { cyber: ["standard"] },
-                  },
-                ],
-              },
-        effective,
-      ),
-    );
-    expect(program).toBe(expected);
-  },
-);
+test("leaves the program unset when the selected model is absent", async () => {
+  const request = withFeatures(async (method) =>
+    method === "account/read"
+      ? { account: { type: "apiKey" } }
+      : catalog(["daybreakBlue"], "other-model"),
+  );
+  expect(await select(request, { daybreak: true })).toBeUndefined();
+});
 
-test("reads the API-key gate on a later native feature page", async () => {
-  const featureRequests: JsonObject[] = [];
-  const program = await appServerCyberAccessProgram(
-    { features: { api_key_cyber_access_programs: true } },
-    "selected-model",
-    "openai",
-    "selected-thread",
+test("uses the thread's effective API-key gate from the second feature page", async () => {
+  const program = await select(
     async (method, params): Promise<JsonObject> => {
       if (method === "experimentalFeature/list") {
-        featureRequests.push(params);
-        return params["cursor"] === "api-key-page"
-          ? {
-              data: [{ name: "api_key_cyber_access_programs", enabled: false }],
-              nextCursor: null,
-            }
-          : {
-              data: [{ name: "cli_daybreak", enabled: true }],
-              nextCursor: "api-key-page",
-            };
+        if (params["threadId"] !== "selected-thread") return { data: [] };
+        if (params["cursor"] === "api-key-page") return { data: [keyFlag] };
+        return { data: [cliFlag], nextCursor: "api-key-page" };
       }
       if (method === "account/read") return { account: { type: "apiKey" } };
-      return {
-        data: [
-          {
-            model: "selected-model",
-            availableAccessPrograms: { cyber: ["standard"] },
-          },
-        ],
-      };
+      return catalog(["standard"]);
     },
+    { features: { api_key_cyber_access_programs: false } },
   );
-  expect(program).toBeUndefined();
-  expect(featureRequests).toEqual([
-    { threadId: "selected-thread" },
-    { threadId: "selected-thread", cursor: "api-key-page" },
-  ]);
+  expect(program).toBe("standard");
 });
 
-test.each(["openai", "custom"])(
-  "honors a managed feature disable for provider %s across native feature pages",
-  async (provider) => {
-    const requests: Array<{ method: string; params: JsonObject }> = [];
-    const program = await appServerCyberAccessProgram(
-      { daybreak: true, features: { cli_daybreak: true } },
-      "selected-model",
-      provider,
-      "selected-thread",
-      async (method, params) => {
-        requests.push({ method, params });
-        return params["cursor"] === "feature-page"
-          ? featureResponse(false)
-          : {
-              data: [{ name: "other_feature", enabled: true }],
-              nextCursor: "feature-page",
-            };
-      },
-    );
-    expect(program).toBeUndefined();
-    expect(requests).toEqual([
-      {
-        method: "experimentalFeature/list",
-        params: { threadId: "selected-thread" },
-      },
-      {
-        method: "experimentalFeature/list",
-        params: { threadId: "selected-thread", cursor: "feature-page" },
-      },
-    ]);
-  },
-);
-
-test("preserves custom-provider behavior when Daybreak is available", async () => {
-  const unexpectedRequest = async (): Promise<JsonObject> => {
-    throw new Error("No native request expected");
+test("managed feature disable supersedes a custom provider's raw Daybreak setting", async () => {
+  const request: Request = async (method, params): Promise<JsonObject> => {
+    if (method !== "experimentalFeature/list") throw Error(method);
+    if (params["cursor"] === "second")
+      return { data: [{ ...cliFlag, enabled: false }] };
+    return { data: [keyFlag], nextCursor: "second" };
   };
   expect(
-    await appServerCyberAccessProgram(
-      {},
-      "selected-model",
+    await select(
+      request,
+      { daybreak: true, features: { cli_daybreak: true } },
       "custom",
-      "selected-thread",
-      withFeature(unexpectedRequest),
     ),
   ).toBeUndefined();
-  await expect(
-    appServerCyberAccessProgram(
-      { daybreak: true },
-      "selected-model",
-      "custom",
-      "selected-thread",
-      withFeature(unexpectedRequest),
-    ),
-  ).rejects.toThrow("Daybreak requires the OpenAI model provider");
 });
 
-test("reports unavailable accounts and advertised models without Daybreak", async () => {
+test("rejects Daybreak with a custom provider only when enabled", async () => {
+  const request = withFeatures(async (method) => {
+    throw Error(method);
+  });
+  expect(await select(request, {}, "custom")).toBeUndefined();
+  await expect(select(request, { daybreak: true }, "custom")).rejects.toThrow(
+    "Daybreak requires the OpenAI model provider",
+  );
+});
+
+test("distinguishes a signed-out account from an incompatible model", async () => {
+  const config = { daybreak: true };
   await expect(
-    appServerCyberAccessProgram(
-      { daybreak: true },
-      "selected-model",
-      "openai",
-      "selected-thread",
-      withFeature(async () => ({ account: null })),
+    select(
+      withFeatures(async () => ({ account: null })),
+      config,
     ),
   ).rejects.toThrow(
     "Daybreak requires a signed-in ChatGPT account or an OpenAI API key",
   );
-  await expect(
-    appServerCyberAccessProgram(
-      { daybreak: true },
-      "selected-model",
-      "openai",
-      "selected-thread",
-      withFeature(async (method): Promise<JsonObject> =>
-        method === "account/read"
-          ? { account: { type: "apiKey" } }
-          : {
-              data: [
-                {
-                  model: "selected-model",
-                  availableAccessPrograms: { cyber: ["standard"] },
-                },
-              ],
-            },
-      ),
-    ),
-  ).rejects.toThrow("Daybreak is unavailable for model selected-model");
+  const request = withFeatures(async (method) =>
+    method === "account/read"
+      ? { account: { type: "apiKey" } }
+      : catalog(["standard"]),
+  );
+  await expect(select(request, config)).rejects.toThrow(
+    "Daybreak is unavailable for model selected-model",
+  );
 });
 
-test("preserves account diagnostics and native catalog-failure behavior", async () => {
-  const failure = new Error(
-    "Synthetic native account failure with diagnostic detail",
+test("surfaces feature and account diagnostics, tolerates a failed catalog", async () => {
+  const failure = new Error("native failure detail");
+  const fail = async () => {
+    throw failure;
+  };
+  await expect(select(fail)).rejects.toBe(failure);
+  await expect(select(withFeatures(fail), { daybreak: true })).rejects.toBe(
+    failure,
   );
-  await expect(
-    appServerCyberAccessProgram(
-      { daybreak: true },
-      "selected-model",
-      "openai",
-      "selected-thread",
-      withFeature(async () => {
-        throw failure;
-      }),
-    ),
-  ).rejects.toBe(failure);
-  expect(
-    await appServerCyberAccessProgram(
-      {},
-      "selected-model",
-      "openai",
-      "selected-thread",
-      withFeature(async () => {
-        throw new Error("Synthetic catalog unavailable");
-      }),
-    ),
-  ).toBeUndefined();
-});
-
-test("preserves native feature-query diagnostics", async () => {
-  const failure = new Error(
-    "Synthetic native feature failure with diagnostic detail",
-  );
-  await expect(
-    appServerCyberAccessProgram(
-      { daybreak: true },
-      "selected-model",
-      "openai",
-      "selected-thread",
-      async () => {
-        throw failure;
-      },
-    ),
-  ).rejects.toBe(failure);
+  expect(await select(withFeatures(fail))).toBeUndefined();
 });

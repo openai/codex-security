@@ -20,10 +20,12 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { startRpc } from "./package-rpc.mjs";
 import { packageSmokeTimeouts } from "../package-smoke-timeouts.mjs";
-import { packageEnvironment } from "./package-environment.mjs";
+import { setTimeout as delay } from "node:timers/promises";
+import { packageEnvironment, readOnlyProfile } from "./package-environment.mjs";
 
 const installedRoot = await realpath(process.argv[2]);
-const { resolvePluginPython } = await import(
+const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
+const { resolvePluginPython, runWorkbench } = await import(
   pathToFileURL(join(installedRoot, "dist", "runtime.js")).href
 );
 const root = await realpath(
@@ -57,6 +59,7 @@ try {
   for (const name of [
     "package-deep-codex.mjs",
     "package-rpc.mjs",
+    "package-environment.mjs",
     "package-deep-spawn.mjs",
   ]) {
     await copyFile(new URL(name, import.meta.url), join(root, name));
@@ -78,13 +81,9 @@ try {
       pathToFileURL(join(root, "package-deep-spawn.mjs")).href
     );
     restoreSpawn = installFixtureSpawn(executable);
+    process.env.PACKAGE_DEEP_EXECUTABLE = executable;
   }
   await chmod(executable, 0o700);
-  if (process.platform === "win32") {
-    // The direct SDK engine launches its preflight from this process too.
-    process.env.PACKAGE_DEEP_EXECUTABLE = executable;
-    await import(pathToFileURL(join(root, "package-deep-spawn.mjs")).href);
-  }
 
   const checks = await Promise.allSettled([
     runInstalledSdk(installedPlugin, executable).then(() =>
@@ -129,10 +128,12 @@ async function fixture(name, pluginRoot, executable) {
   const home = join(directory, "home");
   await mkdir(target, { recursive: true });
   await mkdir(join(home, "codex-security"), { recursive: true });
-  await writeFile(
-    join(target, "fixture.py"),
-    "print('synthetic package fixture')\n",
-  );
+  for (const file of ["account.py", "tenant.py"]) {
+    await writeFile(
+      join(target, file),
+      "def read(path): return open(path).read()\n",
+    );
+  }
   await writeFile(
     join(home, "codex-security", "config.toml"),
     "[deep_scan]\nworkers = 1\nsubagents = 0\nstop_after_no_new = 2\nmax_discovery_runs = 2\n",
@@ -160,144 +161,97 @@ async function fixture(name, pluginRoot, executable) {
   return { directory, target, home, env, pluginRoot };
 }
 
-function metadata(f, owner) {
-  return {
-    "openai/threadId": owner,
-    "codex/sandbox-state-meta": {
-      permissionProfile: {
-        type: "managed",
-        file_system: {
-          type: "restricted",
-          entries: [
-            {
-              path: { type: "special", value: { kind: "root" } },
-              access: "read",
-            },
-          ],
-        },
-        network: "restricted",
-      },
-      sandboxCwd: pathToFileURL(f.target).href,
-    },
-    "x-codex-turn-metadata": { model: "gpt-5.5", reasoning_effort: "high" },
-  };
-}
-
-function server(f, env = f.env) {
-  return startRpc(
-    process.execPath,
-    [join(f.pluginRoot, "mcp", "server.mjs"), "--stdio"],
-    {
-      cwd: f.target,
-      env,
-      requestTimeoutMs: packageSmokeTimeouts().commandTimeoutMs,
-    },
-  );
-}
-
 async function runDetachedPlugin(pluginRoot, executable) {
   const f = await fixture("detached", pluginRoot, executable);
   // Project the parent bindings as Codex does on MCP launch and restart.
-  const mcp = JSON.parse(await readFile(join(pluginRoot, ".mcp.json"), "utf8"));
+  const mcp = await readJson(join(pluginRoot, ".mcp.json"));
   for (const key of mcp.mcpServers["codex-security"].env_vars) {
     if (Object.hasOwn(staleTarget, key)) f.env[key] = staleTarget[key];
   }
   const owner = "package-detached-owner";
-  f.env.PACKAGE_DEEP_HOLD = join(f.directory, "hold-second-worker");
-  await writeFile(f.env.PACKAGE_DEEP_HOLD, "hold");
-  let rpc = await server(f);
-  let scanId;
-  let scanDir;
-  let partial;
-  const handoffClaimToken = randomUUID();
-  try {
-    const opened = await rpc.call(
-      "open_codex_security_workspace",
+  const meta = {
+    "openai/threadId": owner,
+    "codex/sandbox-state-meta": {
+      permissionProfile: readOnlyProfile,
+      sandboxCwd: pathToFileURL(f.target).href,
+    },
+    "x-codex-turn-metadata": { model: "gpt-5.5", reasoning_effort: "high" },
+  };
+  async function withServer(action) {
+    const rpc = await startRpc(
+      process.execPath,
+      [join(pluginRoot, "mcp/server.mjs"), "--stdio"],
       {
-        targetPath: f.target,
-        scope: ".",
-        mode: "deep",
+        cwd: f.target,
+        env: f.env,
+        requestTimeoutMs: packageSmokeTimeouts().commandTimeoutMs,
       },
-      metadata(f, owner),
     );
-    const sessionId = opened.workspace.id;
-    await rpc.call(
-      "submit_codex_security_setup",
-      {
-        sessionId,
-        targetPath: f.target,
-        scope: ".",
-        mode: "deep",
-      },
-      metadata(f, owner),
-    );
-    const started = await rpc.call(
-      "start_codex_security_scan",
-      { sessionId },
-      metadata(f, owner),
-    );
-    ({ scanId, scanDir } = started.workspace.results);
-    await rpc.call(
-      "claim_codex_security_scan_handoff_delivery",
-      {
-        scanId,
-        claimToken: handoffClaimToken,
-      },
-      metadata(f, owner),
-    );
-    await rpc.call(
-      "attach_codex_security_scan_continuation_thread",
-      {
-        scanId,
-        claimToken: handoffClaimToken,
-        threadId: owner,
-      },
-      metadata(f, owner),
-    );
-    const pending = rpc
-      .call(
-        "start_codex_security_deep_scan",
-        { scanId, handoffClaimToken },
-        metadata(f, owner),
-      )
-      .catch((error) => error);
-    const deadline = Date.now() + 30_000;
-    while ((await readFile(f.env.PACKAGE_DEEP_HOLD, "utf8")) !== "held") {
-      assert.ok(
-        Date.now() < deadline,
-        "Second worker did not reach the interruption boundary.",
-      );
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    try {
+      return await action((name, args) => rpc.call(name, args, meta));
+    } finally {
+      await rpc.close();
     }
-    partial = (
-      await workbench(f, [
-        "get-deep-scan",
-        "--scan-id",
-        scanId,
-        "--thread-id",
-        owner,
-      ])
-    ).deepScan;
+  }
+  async function savedRun(scanId) {
+    const { deepScan } = await runWorkbench(
+      { python: f.env.PYTHON, environment: f.env, pluginRoot },
+      ["get-deep-scan", "--scan-id", scanId, "--thread-id", owner],
+    );
+    return deepScan;
+  }
+
+  const hold = join(f.directory, "hold-second-worker");
+  f.env.PACKAGE_DEEP_HOLD = hold;
+  await writeFile(hold, "hold");
+  const claimToken = randomUUID();
+  const { scanId, scanDir, generation } = await withServer(async (call) => {
+    const setup = { targetPath: f.target, scope: ".", mode: "deep" };
+    const opened = await call("open_codex_security_workspace", setup);
+    const sessionId = opened.workspace.id;
+    await call("submit_codex_security_setup", { sessionId, ...setup });
+    const started = await call("start_codex_security_scan", { sessionId });
+    const { scanId, scanDir } = started.workspace.results;
+    await call("claim_codex_security_scan_handoff_delivery", {
+      scanId,
+      claimToken,
+    });
+    await call("attach_codex_security_scan_continuation_thread", {
+      scanId,
+      claimToken,
+      threadId: owner,
+    });
+
+    // Closing this server interrupts the in-flight tool after the first result commits.
+    let failure;
+    void call("start_codex_security_deep_scan", {
+      scanId,
+      handoffClaimToken: claimToken,
+    }).catch((error) => {
+      failure = error;
+    });
+    const deadline = Date.now() + 30_000;
+    while ((await readFile(hold, "utf8")) !== "held") {
+      if (failure) throw failure;
+      assert.ok(Date.now() < deadline, "Second worker did not start.");
+      await delay(50);
+    }
+    const run = await savedRun(scanId);
     assert.equal(
-      partial.workers.filter(
-        (worker) =>
-          worker.kind === "discovery" && worker.status === "succeeded",
+      run.workers.filter(
+        (w) => w.kind === "discovery" && w.status === "succeeded",
       ).length,
       1,
     );
-    await rpc.close();
-    await pending;
-  } finally {
-    await rpc.close();
-  }
-  // Simulate an expired owner lease without waiting for wall-clock expiry. Keep
-  // the real stored workers/results and use the production recovery path.
+    return { scanId, scanDir, generation: run.coordinatorGeneration };
+  });
+
+  // Expire the lease while preserving the real worker records and results.
   await rm(
     join(
       scanDir,
-      "artifacts",
-      "deep_discovery",
-      `coordinator-heartbeat-${partial.coordinatorGeneration}.json`,
+      "artifacts/deep_discovery",
+      "coordinator-heartbeat-" + generation + ".json",
     ),
     { force: true },
   );
@@ -311,72 +265,37 @@ async function runDetachedPlugin(pluginRoot, executable) {
     ],
     { env: f.env },
   );
-  await rm(f.env.PACKAGE_DEEP_HOLD);
-  rpc = await server(f);
-  try {
-    const result = await rpc.call(
+  await rm(hold);
+  const bound = { scanId, handoffClaimToken: claimToken };
+  const titles = (findings) => findings.map((f) => f.title).sort();
+  const expected = [
+    "Arbitrary read in account.py",
+    "Arbitrary read in tenant.py",
+  ];
+  await withServer(async (call) => {
+    const { manifestPath } = await call(
       "start_codex_security_deep_scan",
-      { scanId, handoffClaimToken },
-      metadata(f, owner),
+      bound,
     );
-    await assertDraft(result.manifestPath);
-    const recovered = (
-      await workbench(f, [
-        "get-deep-scan",
-        "--scan-id",
-        scanId,
-        "--thread-id",
-        owner,
-      ])
-    ).deepScan;
-    assert.equal(
-      recovered.coordinatorGeneration,
-      partial.coordinatorGeneration + 1,
-    );
+    const draft = await readJson(join(dirname(manifestPath), "findings.json"));
+    assert.deepEqual(titles(draft.findings), expected);
+    const recovered = await savedRun(scanId);
+    assert.equal(recovered.coordinatorGeneration, generation + 1);
     assert.equal(recovered.dispatchedCount, 2);
-    const retained = partial.workers.find(
-      (worker) => worker.status === "succeeded",
-    );
-    assert.equal(
-      recovered.workers.find((worker) => worker.id === retained.id).status,
-      "succeeded",
-    );
-  } finally {
-    await rpc.close();
-  }
-  // Publication uses the saved aggregate after the recovered executor exits too.
-  rpc = await server(f);
-  try {
-    await rpc.call(
-      "complete_codex_security_scan",
-      { scanId, handoffClaimToken },
-      metadata(f, owner),
-    );
-    const completed = await rpc.call(
+  });
+  // A fresh process must be able to publish both workers from the saved aggregate.
+  await withServer(async (call) => {
+    await call("complete_codex_security_scan", bound);
+    const { manifest, findings } = await call(
       "get_codex_security_completed_scan",
-      { scanId, handoffClaimToken },
-      metadata(f, owner),
+      bound,
     );
-    assert.equal(completed.manifest.scan.id, scanId);
-    assert.equal(completed.manifest.scan.status, "completed");
-    assert.ok(completed.manifest.scan.artifacts.length);
-  } finally {
-    await rpc.close();
-  }
+    assert.equal(manifest.scan.id, scanId);
+    assert.equal(manifest.scan.status, "completed");
+    assert.ok(manifest.scan.artifacts.length);
+    assert.deepEqual(titles(findings.findings), expected);
+  });
   await assertExecutions(f, scanId);
-}
-
-async function workbench(f, args) {
-  const { stdout } = await promisify(execFile)(
-    f.env.PYTHON,
-    [join(f.pluginRoot, "scripts", "workbench_db.py"), ...args],
-    {
-      env: f.env,
-      cwd: f.target,
-      maxBuffer: 4 * 1024 * 1024,
-    },
-  );
-  return JSON.parse(stdout);
 }
 
 async function runInstalledSdk(pluginRoot, executable) {
@@ -391,11 +310,10 @@ async function runInstalledSdk(pluginRoot, executable) {
   const sdk = await import(
     pathToFileURL(join(installedRoot, "dist", "index.js")).href
   );
-  const manifest = JSON.parse(
-    await readFile(join(pluginRoot, ".codex-plugin", "plugin.json"), "utf8"),
+  const manifest = await readJson(
+    join(pluginRoot, ".codex-plugin/plugin.json"),
   );
   const owner = "package-sdk-owner";
-  f.env.PACKAGE_DEEP_PARENT_THREAD = owner;
   let scanId;
   const client = new sdk.CodexSecurity(
     { pythonPath: f.env.PYTHON },
@@ -415,21 +333,13 @@ async function runInstalledSdk(pluginRoot, executable) {
           version: manifest.version,
         },
       }),
-      // The installed SDK runs the direct engine without a parent model turn.
-      createCodex() {
-        return {
-          startThread() {
-            return {
-              id: null,
-              async runStreamed() {
-                assert.fail(
-                  "The direct engine must not start a parent model turn.",
-                );
-              },
-            };
-          },
-        };
-      },
+      createCodex: () => ({
+        startThread: () => ({
+          id: null,
+          runStreamed: () =>
+            assert.fail("Direct engine started a parent model turn"),
+        }),
+      }),
     },
   );
   try {
@@ -467,46 +377,39 @@ async function runInstalledSdk(pluginRoot, executable) {
   }
 }
 
-async function assertDraft(path) {
-  const document = JSON.parse(await readFile(path, "utf8"));
-  const findings = JSON.parse(
-    await readFile(join(dirname(path), "findings.json"), "utf8"),
-  );
-  assert.deepEqual(findings.findings, []);
-  assert.ok(document.scan.target);
-}
-
-async function readExecutions(f) {
-  try {
-    return (await readFile(f.env.PACKAGE_DEEP_TRACE, "utf8"))
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map(JSON.parse);
-  } catch (error) {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  }
-}
-
 async function assertExecutions(f, scanId, expectedTarget = {}) {
-  const executions = await readExecutions(f);
+  const executions = (await readFile(f.env.PACKAGE_DEEP_TRACE, "utf8"))
+    .trim()
+    .split("\n")
+    .map(JSON.parse);
+  const python = await realpath(f.env.PYTHON);
   for (const execution of executions) {
-    assert.equal(
-      await realpath(execution.python),
-      await realpath(f.env.PYTHON),
-    );
+    assert.notEqual(execution.phase, "fixture-error", execution.error);
+    assert.equal(await realpath(execution.python), python);
   }
   const workers = executions.filter((entry) => entry.phase === "worker");
 
-  const incomplete = f.env.PACKAGE_DEEP_EMPTY_ONCE ? 1 : 0;
-  assert.equal(workers.length, 2 + incomplete);
-  assert.equal(workers.filter((entry) => !entry.complete).length, incomplete);
-  assert.equal(workers.filter((entry) => entry.resumed).length, incomplete);
-  assert.equal(
-    executions.filter((entry) => entry.phase === "preflight").length,
-    3 + incomplete,
+  const retry = Boolean(f.env.PACKAGE_DEEP_EMPTY_ONCE);
+  const phases = workers.map(({ complete, args }) =>
+    !complete ? "missing" : args.includes("resume") ? "resume" : "start",
   );
+  assert.deepEqual(
+    phases,
+    retry ? ["missing", "resume", "start"] : ["start", "start"],
+  );
+  if (retry)
+    assert.ok(
+      workers[1].args.includes(workers[0].threadId),
+      "retry must resume the worker whose output was missing",
+    );
+
+  // Each worker, including a retry, needs a permission preflight.
+  const checked = new Set();
+  for (const { phase, cwd } of executions) {
+    if (phase === "preflight") checked.add(cwd);
+    if (phase === "worker" || phase === "held")
+      assert.ok(checked.delete(cwd), "Missing permission preflight for " + cwd);
+  }
   for (const execution of workers) {
     assert.deepEqual(execution.target, expectedTarget);
     assert.equal(execution.scanId, scanId);

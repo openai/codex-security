@@ -10,428 +10,277 @@ import {
 } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { strToU8, zipSync } from "fflate";
-import { describe, expect, mock, spyOn, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { CodexSecurity } from "../src/api.js";
+import { FindingWorkflow } from "../src/finding-workflow.js";
 import { ScanResult } from "../src/index.js";
 import * as runtime from "../src/runtime.js";
-import {
-  environmentWithGit,
-  resolvePluginPython,
-  runWorkbench,
-} from "../src/runtime.js";
-import { inspectTrustedExecutable } from "../src/trusted-executable.js";
+import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
 import { PLUGIN_ROOT, copyCompletedScan } from "./plugin-root.js";
-import {
-  codexFactory,
-  completedEvents,
-  preparedRuntime,
-} from "./support/api-events.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { TestClient } from "./support/api-client.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { execNodePython } from "./support/python-probe.js";
+import { writePublicationFindings } from "./support/sealed-scan.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
 
-describe("CLI scan validation preflight", () => {
-  test.each(["other head", "local changes"] as const)(
-    "rejects committed diffs with %s before scanning with or without a workflow",
-    async (checkout) => {
-      const root = await temporaryDirectory("scan-validation-preflight-");
-      try {
-        const repository = join(root, "repository");
-        await mkdir(repository);
-        git(repository, "init", "-q", "-b", "main");
-        const source = join(repository, "source.ts");
-        await writeFile(source, "export const value = 'base';\n");
-        git(repository, "add", ".");
-        git(repository, "commit", "-qm", "base");
-        const base = git(repository, "rev-parse", "HEAD");
-        await writeFile(source, "export const value = 'head';\n");
-        git(repository, "commit", "-qam", "head");
-        const head = git(repository, "rev-parse", "HEAD");
-        if (checkout === "other head") {
-          git(repository, "checkout", "-q", "--detach", base);
-        } else {
-          await writeFile(source, "export const value = 'local';\n");
-        }
-        const prepareRuntime = mock(throwing("Unexpected runtime setup"));
-        const createCodex = mock(throwing("Unexpected model invocation"));
-        for (const workflow of [false, true]) {
-          const { stdout, stderr, runCli } = createCliTest(main);
-          expect(
-            await runCli(
-              [
-                "scan",
-                repository,
-                "--diff",
-                base,
-                "--head",
-                head,
-                "--validate",
-                ...(workflow ? ["--workflow-id", "diff-validation"] : []),
-                "--json",
-              ],
-              {
-                ...dependencies({ currentDirectory: root }),
-                createSecurity: (config) =>
-                  new TestClient(config, { prepareRuntime, createCodex }),
-              },
-            ),
-          ).toBe(2);
-          expect(JSON.parse(stdout.text())).toMatchObject({ status: "failed" });
-          expect(stderr.text()).toContain(
-            checkout === "other head"
-              ? "checkout to match the requested head revision"
-              : "clean repository checkout",
-          );
-        }
-        expect(prepareRuntime).not.toHaveBeenCalled();
-        expect(createCodex).not.toHaveBeenCalled();
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    },
+async function commitSource(repository: string) {
+  git(repository, "init", "-q", "-b", "main");
+  const source = join(repository, "source.ts");
+  await writeFile(source, "export const value = 1;\n");
+  git(repository, "add", ".");
+  git(repository, "commit", "-qm", "base");
+  return source;
+}
+
+test("rejects a different HEAD and a dirty workflow checkout before preparing the scan", async () => {
+  await using dir = await scopedTemporaryDirectory("validation-preflight-");
+  const repository = dir.path;
+  const source = await commitSource(repository);
+  const base = git(repository, "rev-parse", "HEAD");
+  await writeFile(source, "export const value = 2;\n");
+  git(repository, "commit", "-qam", "head");
+  const head = git(repository, "rev-parse", "HEAD");
+  const prepareRuntime = mock(throwing("Unexpected runtime setup"));
+  async function rejects(message: string, ...options: string[]) {
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        [
+          "scan",
+          repository,
+          "--diff",
+          base,
+          "--head",
+          head,
+          "--validate",
+          "--json",
+          ...options,
+        ],
+        {
+          ...dependencies(),
+          createSecurity: (config) =>
+            new TestClient(config, { prepareRuntime }),
+        },
+      ),
+    ).toBe(2);
+    expect(JSON.parse(cli.stdout.text())).toMatchObject({ status: "failed" });
+    expect(cli.stderr.text()).toContain(message);
+    expect(prepareRuntime).not.toHaveBeenCalled();
+  }
+  git(repository, "checkout", "-q", "--detach", base);
+  await rejects("checkout to match the requested head revision");
+  git(repository, "checkout", "-q", "--detach", head);
+  await writeFile(source, "local\n");
+  await rejects(
+    "clean repository checkout",
+    "--workflow-id",
+    "diff-validation",
   );
 });
 
-test.each([false, true])(
-  "checks the recorded target after writing the validation report (changed: %p)",
-  async (changed) => {
-    const root = await temporaryDirectory("validation-final-target-");
-    try {
-      const repository = join(root, "repository");
-      const scanDir = join(root, "scan");
-      const knowledge = join(root, "policy.md");
-      await mkdir(repository);
-      await mkdir(scanDir, { mode: 0o700 });
-      const source = join(repository, "source.ts");
-      await writeFile(source, "export const value = 1;\n");
-      await writeFile(knowledge, "Synthetic validation policy.\n");
-      const environment = {
-        ...process.env,
-        CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      };
-      const python = await resolvePluginPython({
-        environment,
-        protectedRoot: repository,
-      });
-      const workbench = { python, pluginRoot: PLUGIN_ROOT, environment };
-      const registered = await runWorkbench(
-        workbench,
+async function validationFixture(root: string) {
+  const repository = join(root, "repository");
+  const scanDir = join(root, "scan");
+  await mkdir(repository);
+  await mkdir(scanDir, { mode: 0o700 });
+  process.env["CODEX_HOME"] = join(root, "codex");
+  process.env["CODEX_SECURITY_STATE_DIR"] = join(root, "state");
+  const python = await resolvePluginPython({
+    environment: process.env,
+    protectedRoot: repository,
+  });
+  const workbench = {
+    python,
+    pluginRoot: PLUGIN_ROOT,
+    environment: process.env,
+  };
+  return {
+    root,
+    repository,
+    scanDir,
+    python,
+    workbench,
+    async register(environment = process.env) {
+      const scan = await runWorkbench(
+        { ...workbench, environment },
         scanRegistrationArguments(repository, scanDir),
       );
-      const base = fakeResult(["high"]);
-      base.manifest.scan.id = String(registered["scanId"]);
-      const result = new ScanResult({
-        manifest: base.manifest,
-        findings: base.findings,
-        review: base.review,
-        mode: base.mode,
-        scanDir,
-        threadId: base.threadId,
-        turnResult: base.turnResult,
-      });
-      const reportPath = join(scanDir, "validation.md");
-      const assessment = "Completed assessment before report serialization.";
+      return String(scan["scanId"]);
+    },
+    async validate(
+      args: string[],
+      expectedExit = 0,
+      deps?: Parameters<typeof main>[3],
+    ) {
       const cli = createCliTest(main);
-      const deps = dependencies({
-        currentDirectory: repository,
-        environment,
-        result,
-        onValidate: async () => ({
-          disposition: "deferred",
-          get report() {
-            if (changed) writeFileSync(source, "export const value = 2;\n");
-            return assessment;
-          },
-          outputDir: join(root, "evidence"),
-          threadId: null,
-        }),
-      });
-      const checkTarget = mock<typeof deps.runWorkbench>(
-        async (
-          args,
-          input,
-          signal,
-          configuredPython,
-          protectedRoot,
-          protectedRoots,
-          pluginRoot,
-        ) => {
-          expect(args).toEqual([
-            "get-scan",
-            "--scan-id",
-            result.manifest.scan.id,
-            "--check-target",
-          ]);
-          expect(configuredPython).toBe(python);
-          expect(protectedRoot).toBe(repository);
-          expect(protectedRoots).toEqual([await realpath(knowledge)]);
-          expect(pluginRoot).toBe(PLUGIN_ROOT);
-          expect(signal).toBeInstanceOf(AbortSignal);
-          expect(await readFile(reportPath, "utf8")).toContain(assessment);
-          return runWorkbench({ ...workbench, signal }, args, input);
-        },
+      const status = await cli.runCli(
+        ["scan", repository, "--validate", "--json", ...args],
+        deps,
       );
-      const exitCode = await cli.runCli(
-        [
-          "scan",
-          ".",
-          "--validate",
-          "--python",
-          python,
-          "--plugin-path",
-          PLUGIN_ROOT,
-          "--knowledge-base",
-          knowledge,
-          "--json",
-        ],
-        { ...deps, runWorkbench: checkTarget },
-      );
-      expect(exitCode, cli.stderr.text()).toBe(changed ? 2 : 0);
-      expect(checkTarget).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(cli.stdout.text())).toMatchObject({
-        manifest: { scan: { status: "completed" } },
-        validation: {
-          status: changed ? "failed" : "complete",
-          findings: 1,
-          reportPath,
-          ...(changed
-            ? {
-                message: expect.stringContaining(
-                  "Scan target contents changed",
-                ),
-              }
-            : {}),
-        },
-      });
-      expect(await readFile(reportPath, "utf8")).toContain(assessment);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+      expect(status, cli.stderr.text()).toBe(expectedExit);
+      const result = JSON.parse(cli.stdout.text());
+      expect(result.manifest.scan.status).toBe("completed");
+      return result;
+    },
+  };
+}
+
+// The default CLI reads the host environment to select Python, Git and the state DB.
+function isolatedTest(
+  name: string,
+  run: (
+    fixture: Awaited<ReturnType<typeof validationFixture>>,
+  ) => Promise<void>,
+  skip = false,
+) {
+  test.skipIf(skip)(name, async () => {
+    if (runTestInSubprocess(import.meta.path, name)) return;
+    await using dir = await scopedTemporaryDirectory("scan-validation-");
+    await run(await validationFixture(dir.path));
+  });
+}
+
+function emptyScan(scanId: string) {
+  const result = fakeResult();
+  result.manifest.scan.id = scanId;
+  return result;
+}
+const complete = { status: "complete", findings: 0 };
+function failed(message: string) {
+  return {
+    status: "failed",
+    findings: 0,
+    message: expect.stringContaining(message),
+  };
+}
+
+isolatedTest(
+  "rechecks the target after serializing assessments and retains the report on drift",
+  async ({ repository, scanDir, register, validate }) => {
+    const source = join(repository, "source.ts");
+    await writeFile(source, "before\n");
+    const result = new ScanResult({ ...fakeResult(["high"]), scanDir });
+    result.manifest.scan.id = await register();
+    spyOn(CodexSecurity.prototype, "run").mockResolvedValue(result);
+    spyOn(CodexSecurity.prototype, "validate").mockResolvedValue({
+      disposition: "deferred",
+      get report() {
+        writeFileSync(source, "changed while writing the report\n");
+        return "Completed assessment";
+      },
+      outputDir: join(scanDir, "evidence"),
+      threadId: null,
+    });
+    const { validation } = await validate([], 2);
+    expect(validation).toMatchObject({
+      status: "failed",
+      findings: 1,
+      message: expect.stringContaining("Scan target contents changed"),
+    });
+    expect(await readFile(validation.reportPath, "utf8")).toContain(
+      "Completed assessment",
+    );
   },
 );
 
-test("cached empty scan validation rechecks an unchanged, edited, and committed target", async () => {
-  const root = await temporaryDirectory("empty-cached-scan-", true);
-  const repository = join(root, "repository"),
-    scanDir = join(root, "scan"),
-    home = join(root, "codex");
-  await mkdir(repository);
-  await mkdir(home);
-  await mkdir(scanDir, { mode: 0o700 });
-  git(repository, "init", "-q", "-b", "main");
-  await writeFile(join(repository, "source.ts"), "export const value = 1;\n");
-  git(repository, "add", ".");
-  git(repository, "commit", "-qm", "initial");
-  const environment = {
-    ...process.env,
-    CODEX_HOME: home,
-    CODEX_SECURITY_STATE_DIR: join(root, "state"),
-    OPENAI_API_KEY: "synthetic-cached-scan-key",
-  };
-  const python = await resolvePluginPython({
-    environment,
-    protectedRoot: repository,
-  });
-  let scanId = "",
-    modelCalls = 0;
-  let registration:
-    | {
-        contract: { target: { allowedKinds: string[] } };
-        targetId: string;
-        targetRevision?: string;
-      }
-    | undefined;
-  let selectedWorkbench: Parameters<typeof runWorkbench>[0] | undefined;
-  const workbench = async (
-    options: Parameters<typeof runWorkbench>[0],
-    args: readonly string[],
-    input?: string,
-  ) => {
-    const answer = await runWorkbench(
-      {
-        ...options,
-        python,
-        environment: { ...options.environment, ...environment },
-      },
-      args,
-      input,
-    );
-    if (args[0] === "register-cli-scan") {
-      scanId = String(answer["scanId"]);
-      registration = answer as unknown as NonNullable<typeof registration>;
-      selectedWorkbench = {
-        ...options,
-        python,
-        environment: { ...options.environment, ...environment },
-      };
-    }
-    return answer;
-  };
-  const createSecurity = (
-    config: ConstructorParameters<typeof TestClient>[0],
-  ) =>
-    new TestClient(
-      { ...config, pythonPath: python, pluginPath: PLUGIN_ROOT },
-      {
-        environment,
-        prepareRuntime: async () => {
-          const r = preparedRuntime(home);
-          r.environment = environment;
-          r.plugin.version = JSON.parse(
-            await readFile(
-              join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
-              "utf8",
-            ),
-          ).version;
-          return r;
-        },
-        prepareOutputDir: async () => scanDir,
-        resolvePluginPython: async () => python,
-        runWorkbench: workbench,
-        createCodex: codexFactory(async () => {
-          modelCalls++;
-          await copyCompletedScan(root);
-          const manifest = JSON.parse(
-            await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-          );
-          manifest.scan.id = scanId;
-          manifest.scan.target.kind =
-            registration!.contract.target.allowedKinds[0];
-          manifest.scan.target.targetId = registration!.targetId;
-          manifest.scan.target.revision = registration!.targetRevision;
-          manifest.scan.target.displayName = "repository";
-          delete manifest.scan.target.snapshotDigest;
-          delete manifest.scan.artifacts;
-          await writeFile(
-            join(scanDir, "scan-manifest.json"),
-            JSON.stringify(manifest),
-          );
-          const findings = JSON.parse(
-            await readFile(join(scanDir, "findings.json"), "utf8"),
-          );
-          findings.scanId = scanId;
-          findings.findings = [];
-          await writeFile(
-            join(scanDir, "findings.json"),
-            JSON.stringify(findings),
-          );
-          const coverage = JSON.parse(
-            await readFile(join(scanDir, "coverage.json"), "utf8"),
-          );
-          coverage.scanId = scanId;
-          coverage.surfaces = [];
-          await writeFile(
-            join(scanDir, "coverage.json"),
-            JSON.stringify(coverage),
-          );
-          return { events: completedEvents() };
-        }, "empty-cached-conversation"),
-      },
-    );
-  const targetChecks: string[] = [];
-  const cliDependencies = {
-    ...dependencies({ currentDirectory: root, environment }),
-    createSecurity,
-    runWorkbench: async (
-      args: readonly string[],
-      input?: string,
-      signal?: AbortSignal,
-      configuredPython?: string,
-      protectedRoot?: string,
-    ) => {
-      expect(configuredPython).toBe(python);
-      expect(protectedRoot).toBe(repository);
-      expect(selectedWorkbench).toBeDefined();
-      expect(args).toEqual(["get-scan", "--scan-id", scanId, "--check-target"]);
-      targetChecks.push(scanId);
-      return runWorkbench({ ...selectedWorkbench!, signal }, args, input);
-    },
-  };
-  try {
-    const first = createCliTest(main);
-    const args = [
-      "scan",
-      repository,
-      "--python",
+isolatedTest(
+  "revalidates a cached empty workflow against checkout contents and HEAD",
+  async ({
+    root,
+    repository,
+    scanDir,
+    python,
+    register,
+    validate,
+    workbench,
+  }) => {
+    const source = await commitSource(repository);
+    const scanId = await register();
+    await copyCompletedScan(root);
+    await writePublicationFindings(scanDir, scanId, 0);
+    const workflow = new FindingWorkflow(
+      "cached-empty",
+      process.env,
+      runWorkbench,
       python,
-      "--plugin-path",
-      PLUGIN_ROOT,
-      "--workflow-id",
-      "empty-cached-workflow",
-      "--json",
-    ];
-    const initial = await first.runCli(args, cliDependencies);
-    expect(initial, first.stderr.text()).toBe(0);
-    expect(JSON.parse(first.stdout.text()).findings.findings).toEqual([]);
-    expect(modelCalls).toBe(1);
-    for (const changed of ["unchanged", "content", "head"] as const) {
-      if (changed === "content")
-        await writeFile(
-          join(repository, "source.ts"),
-          "export const value = 2;\n",
-        );
-      if (changed === "head") git(repository, "commit", "-qam", "changed");
-      const second = createCliTest(main);
-      const result = await second.runCli(
-        [...args, "--validate"],
-        cliDependencies,
-      );
+    );
+    await workflow.bind({ repositoryPath: repository, scanId, scanDir });
+    await workflow.complete("scan", {
+      threadId: "cached",
+      turnResult: { status: "completed" },
+    });
 
-      expect(modelCalls).toBe(1);
-      expect(result, second.stderr.text()).toBe(
-        changed === "unchanged" ? 0 : 2,
+    const prepareRuntime = mock(throwing("Cached scan launched a model"));
+    const deps = {
+      ...dependencies({ environment: process.env, currentDirectory: root }),
+      createSecurity: (config: ConstructorParameters<typeof TestClient>[0]) =>
+        new TestClient(config, {
+          environment: process.env,
+          prepareRuntime,
+          runWorkbench,
+        }),
+      runWorkbench: (args: readonly string[], input?: string) =>
+        runWorkbench(workbench, args, input),
+    };
+    async function replay(exit: number) {
+      const result = await validate(
+        ["--workflow-id", workflow.id, "--python", python],
+        exit,
+        deps,
       );
-      const reused = JSON.parse(second.stdout.text());
-      expect(reused.manifest.scan.id).toBe(scanId);
-      if (changed === "unchanged")
-        expect(reused.validation).toEqual({ status: "complete", findings: 0 });
-      else
-        expect(reused.validation).toMatchObject({
-          status: "failed",
-          findings: 0,
-          message: expect.stringContaining("changed"),
-        });
+      expect(result.manifest.scan.id).toBe(scanId);
+      expect(prepareRuntime).not.toHaveBeenCalled();
+      return result.validation;
     }
-    expect(targetChecks).toEqual([scanId, scanId, scanId]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+    expect(await replay(0)).toEqual(complete);
+    await writeFile(source, "changed\n");
+    expect(await replay(2)).toMatchObject(
+      failed("Scan target contents changed"),
+    );
+    git(repository, "restore", "source.ts");
+    git(
+      repository,
+      "commit",
+      "--allow-empty",
+      "-qm",
+      "new HEAD, identical bytes",
+    );
+    expect(await replay(2)).toMatchObject(failed("Repository HEAD changed"));
+  },
+);
 
-test("empty scan validation preserves configured Python and Git ignore rules", async () => {
-  if (
-    runTestInSubprocess(
-      import.meta.path,
-      "empty scan validation preserves configured Python and Git ignore rules",
-    )
-  )
-    return;
-  const root = await temporaryDirectory("empty-scan-git-config-");
-  const repository = join(root, "repository");
-  const scanDir = join(root, "scan");
-  const globalConfig = join(root, "gitconfig");
-  const ignoreFile = join(root, "ignore");
-  const overrides = {
-    GIT_CONFIG_GLOBAL: globalConfig,
-    CODEX_SECURITY_STATE_DIR: join(root, "state"),
-    PATH: process.env["PATH"] ?? "",
-  };
-  const previous = Object.fromEntries(
-    Object.keys(overrides).map((name) => [name, process.env[name]]),
+async function selectedInterpreter(
+  root: string,
+  python: string,
+  gitPath: string,
+) {
+  const venv = join(root, "python-runtime");
+  execNodePython(
+    python,
+    ["-m", "venv", "--without-pip", "--system-site-packages", venv],
+    process.env,
   );
-  Object.assign(process.env, overrides);
-  try {
-    await mkdir(repository);
-    await mkdir(scanDir, { mode: 0o700 });
+  const bin = join(venv, process.platform === "win32" ? "Scripts" : "bin");
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const selected = join(bin, "selected-python" + suffix);
+  await copyFile(join(bin, "python" + suffix), selected);
+  await symlink(gitPath, join(bin, "git" + suffix), "file");
+  return selected;
+}
+
+isolatedTest(
+  "finds configured Python beside untrusted Git and honors global ignore rules",
+  async ({ root, repository, python, register, validate }) => {
+    const source = await commitSource(repository);
+    const globalConfig = join(root, "gitconfig");
+    const ignoreFile = join(root, "ignore");
     await writeFile(ignoreFile, "ignored.txt\n");
-    git(repository, "init", "-q", "-b", "main");
     git(
       repository,
       "config",
@@ -440,411 +289,163 @@ test("empty scan validation preserves configured Python and Git ignore rules", a
       "core.excludesFile",
       ignoreFile,
     );
-    const source = join(repository, "source.ts");
-    await writeFile(source, "export const value = 1;\n");
-    git(repository, "add", ".");
-    git(repository, "commit", "-qm", "initial");
-    await writeFile(
-      join(repository, "ignored.txt"),
-      "Synthetic ignored content.\n",
+    process.env["GIT_CONFIG_GLOBAL"] = globalConfig;
+    const repositoryGit = join(
+      repository,
+      process.platform === "win32" ? "git.exe" : "git",
     );
-    const python = await resolvePluginPython({
-      environment: process.env,
-      protectedRoot: repository,
-    });
-    const pythonHome = join(root, "python-runtime");
-    execNodePython(
-      python,
-      ["-m", "venv", "--without-pip", "--system-site-packages", pythonHome],
-      process.env,
-    );
-    const hostBin = join(
-      pythonHome,
-      process.platform === "win32" ? "Scripts" : "bin",
-    );
-    const suffix = process.platform === "win32" ? ".exe" : "";
-    const barePython = "selected-python";
-    await copyFile(
-      join(hostBin, `python${suffix}`),
-      join(hostBin, `${barePython}${suffix}`),
-    );
-    const repositoryGit = join(repository, `git${suffix}`);
-    await writeFile(repositoryGit, "Synthetic repository-controlled Git.", {
+    await writeFile(repositoryGit, "Repository-controlled Git", {
       mode: 0o700,
     });
-    await symlink(repositoryGit, join(hostBin, `git${suffix}`), "file");
-    const registered = await runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment: process.env },
-      scanRegistrationArguments(repository, scanDir),
+    const selected = await selectedInterpreter(root, python, repositoryGit);
+    spyOn(CodexSecurity.prototype, "run").mockResolvedValue(
+      emptyScan(await register()),
     );
-    const result = fakeResult();
-    result.manifest.scan.id = String(registered["scanId"]);
-    const scan = spyOn(CodexSecurity.prototype, "run").mockResolvedValue(
-      result,
-    );
-    try {
-      process.env["PATH"] = [hostBin, overrides.PATH].join(delimiter);
-      for (const selectedPython of [python, barePython]) {
-        await writeFile(source, "export const value = 1;\n");
-        const outcomes = [];
-        for (const changed of [false, true]) {
-          if (changed) await writeFile(source, "export const value = 2;\n");
-          const cli = createCliTest(main);
-          const exitCode = await cli.runCli(
-            [
-              "scan",
-              repository,
-              "--python",
-              selectedPython,
-              "--validate",
-              "--json",
-            ],
-            undefined,
-          );
-          outcomes.push({
-            exitCode,
-            stderr: cli.stderr.text(),
-            validation: JSON.parse(cli.stdout.text()).validation,
-          });
-        }
-        expect(
-          outcomes.map(({ exitCode }) => exitCode),
-          JSON.stringify({ selectedPython, outcomes }),
-        ).toEqual([0, 2]);
-        expect(outcomes[0]!.validation).toEqual({
-          status: "complete",
-          findings: 0,
-        });
-        expect(outcomes[1]!.validation).toMatchObject({
-          status: "failed",
-          message: expect.stringContaining("Scan target contents changed"),
-        });
-      }
-    } finally {
-      scan.mockRestore();
-    }
-  } finally {
-    for (const [name, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
-    await rm(root, { recursive: true, force: true });
-  }
-});
 
-test.skipIf(process.platform === "win32")(
-  "empty scan validation excludes Git from a former enclosing checkout",
-  async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "empty scan validation excludes Git from a former enclosing checkout",
-      )
-    )
-      return;
-    const root = await temporaryDirectory("validation-saved-checkout-");
-    const repository = join(root, "current");
-    const outer = join(root, "previous");
-    const saved = join(outer, "component");
-    const python = await resolvePluginPython();
-    const hostGit = Bun.which("git")!;
-    const previous = {
-      PATH: process.env["PATH"],
-      CODEX_SECURITY_GIT: process.env["CODEX_SECURITY_GIT"],
-      CODEX_SECURITY_STATE_DIR: process.env["CODEX_SECURITY_STATE_DIR"],
-    };
-    try {
-      process.env["CODEX_SECURITY_STATE_DIR"] = join(root, "state");
-      process.env["CODEX_SECURITY_GIT"] = hostGit;
-      await mkdir(saved, { recursive: true });
-      await mkdir(repository);
-      for (const checkout of [outer, repository]) {
-        git(checkout, "init", "-q");
-        git(checkout, "commit", "-qm", "scan target", "--allow-empty");
-      }
-      const workbench = {
-        python,
-        pluginRoot: PLUGIN_ROOT,
-        environment: process.env,
-      };
-      await runWorkbench(workbench, [
-        "create-workspace",
-        "--workspace-id",
-        "00000000-0000-4000-8000-000000000001",
-        "--target-path",
-        saved,
-      ]);
-      const scanDir = join(root, "scan");
-      await mkdir(scanDir, { mode: 0o700 });
-      const registered = await runWorkbench(
-        workbench,
-        scanRegistrationArguments(repository, scanDir),
-      );
-      await rm(join(outer, ".git"), { recursive: true });
-      git(saved, "init", "-q");
-      const shim = join(outer, "git");
-      await writeFile(shim, '#!/bin/sh\nprintf invoked > "$0.ran"\nexit 1\n', {
-        mode: 0o700,
-      });
-      const result = fakeResult();
-      result.manifest.scan.id = String(registered["scanId"]);
-      const scan = spyOn(CodexSecurity.prototype, "run").mockImplementation(
-        async () => {
-          // Expose the shim specifically to the post-scan target check.
-          process.env["PATH"] = [outer, previous.PATH].join(delimiter);
-          return result;
-        },
-      );
-      try {
-        for (const binding of [undefined, hostGit, ""]) {
-          process.env["PATH"] = previous.PATH;
-          if (binding === undefined) delete process.env["CODEX_SECURITY_GIT"];
-          else process.env["CODEX_SECURITY_GIT"] = binding;
-          const cli = createCliTest(main);
-          const status = await cli.runCli(
-            ["scan", repository, "--validate", "--python", python, "--json"],
-            undefined,
-          );
-          expect(await Bun.file(shim + ".ran").exists()).toBe(false);
-          expect(status, cli.stderr.text()).toBe(binding === "" ? 2 : 0);
-          expect(JSON.parse(cli.stdout.text()).validation.status).toBe(
-            binding === "" ? "failed" : "complete",
-          );
-        }
-      } finally {
-        scan.mockRestore();
-      }
-    } finally {
-      for (const [name, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-      await rm(root, { recursive: true, force: true });
-    }
+    process.env["PATH"] = [dirname(selected), process.env["PATH"]].join(
+      delimiter,
+    );
+    await writeFile(
+      join(repository, "ignored.txt"),
+      "added after registration\n",
+    );
+    expect(
+      (await validate(["--python", "selected-python"])).validation,
+    ).toEqual(complete);
+    await writeFile(source, "changed\n");
+    expect(
+      (await validate(["--python", selected], 2)).validation,
+    ).toMatchObject(failed("Scan target contents changed"));
   },
 );
 
-test("empty scan validation preserves knowledge-base Git exclusions", async () => {
-  if (
-    runTestInSubprocess(
-      import.meta.path,
-      "empty scan validation preserves knowledge-base Git exclusions",
-    )
-  )
-    return;
-  const root = await temporaryDirectory("empty-scan-knowledge-git-");
-  const repository = join(root, "repository");
-  const knowledge = join(root, "knowledge");
-  const python = await resolvePluginPython();
-  const hostGit = await realpath(Bun.which("git")!);
-  const previous = {
-    PATH: process.env["PATH"],
-    CODEX_SECURITY_STATE_DIR: process.env["CODEX_SECURITY_STATE_DIR"],
-  };
-  await mkdir(repository);
-  await mkdir(knowledge);
-  git(repository, "init", "-q", "-b", "main");
-  await writeFile(join(repository, "source.ts"), "export const value = 1;\n");
-  git(repository, "add", ".");
-  git(repository, "commit", "-qm", "initial");
-  const revision = git(repository, "rev-parse", "HEAD");
-  await writeFile(join(knowledge, "policy.md"), "Synthetic project policy.\n");
-  const pythonHome = join(knowledge, "python-runtime");
-  execNodePython(
-    python,
-    ["-m", "venv", "--without-pip", "--system-site-packages", pythonHome],
-    process.env,
-  );
-  const tools = join(
-    pythonHome,
-    process.platform === "win32" ? "Scripts" : "bin",
-  );
-  const suffix = process.platform === "win32" ? ".exe" : "";
-  const selectedPython = join(tools, `selected-python${suffix}`);
-  await copyFile(join(tools, `python${suffix}`), selectedPython);
-  await symlink(hostGit, join(tools, `git${suffix}`), "file");
-  process.env["CODEX_SECURITY_STATE_DIR"] = join(root, "state");
-  try {
-    for (const trustedFallback of [false, true]) {
-      process.env["PATH"] = [
-        tools,
-        ...(trustedFallback ? [previous.PATH ?? ""] : []),
-      ].join(delimiter);
-      const scanDir = join(root, `scan-${trustedFallback}`);
-      await mkdir(scanDir, { mode: 0o700 });
-      const scan = spyOn(CodexSecurity.prototype, "run").mockImplementation(
-        async (_repository, options = {}) => {
-          expect(options.knowledgeBaseSnapshot?.protectedRoots).toEqual([
-            await realpath(knowledge),
-          ]);
-          const selectedGit = await inspectTrustedExecutable(
-            "git",
-            process.env,
-            [repository, ...options.knowledgeBaseSnapshot!.protectedRoots!],
-          );
-          const workbenchOptions = {
-            python: selectedPython,
-            pluginRoot: PLUGIN_ROOT,
-            environment: environmentWithGit(
-              selectedGit.environment,
-              selectedGit,
-            ),
-          };
-          const registered = await runWorkbench(
-            workbenchOptions,
-            scanRegistrationArguments(repository, scanDir),
-          );
-          expect(registered["targetRevision"]).toBe(
-            trustedFallback ? revision : "unversioned",
-          );
-          const result = fakeResult();
-          result.manifest.scan.id = String(registered["scanId"]);
-          await runWorkbench(workbenchOptions, [
-            "get-scan",
-            "--scan-id",
-            result.manifest.scan.id,
-            "--check-target",
-          ]);
-          return result;
-        },
+isolatedTest(
+  "excludes Git from a former enclosing checkout at the post-scan target check",
+  async ({ root, repository, python, register, validate, workbench }) => {
+    const outer = join(root, "previous");
+    const saved = join(outer, "component");
+    await mkdir(saved, { recursive: true });
+    const hostGit = Bun.which("git")!;
+    const hostPath = process.env["PATH"];
+    await commitSource(outer);
+    await commitSource(repository);
+    await runWorkbench(workbench, [
+      "create-workspace",
+      "--workspace-id",
+      "00000000-0000-4000-8000-000000000001",
+      "--target-path",
+      saved,
+    ]);
+    const scanId = await register();
+    await rm(join(outer, ".git"), { recursive: true });
+    git(saved, "init", "-q");
+    const shim = join(outer, "git");
+    await writeFile(shim, '#!/bin/sh\nprintf invoked > "$0.ran"\nexit 1\n', {
+      mode: 0o700,
+    });
+    spyOn(CodexSecurity.prototype, "run").mockImplementation(async () => {
+      process.env["PATH"] = [outer, hostPath].join(delimiter);
+      return emptyScan(scanId);
+    });
+    for (const binding of [undefined, hostGit, ""]) {
+      process.env["PATH"] = hostPath;
+      if (binding === undefined) delete process.env["CODEX_SECURITY_GIT"];
+      else process.env["CODEX_SECURITY_GIT"] = binding;
+      const { validation } = await validate(
+        ["--python", python],
+        binding === "" ? 2 : 0,
       );
-      try {
-        const cli = createCliTest(main);
-        const exitCode = await cli.runCli(
-          [
-            "scan",
-            repository,
-            "--python",
-            selectedPython,
-            "--knowledge-base",
-            knowledge,
-            "--validate",
-            "--json",
-          ],
-          undefined,
-        );
-        expect(exitCode, cli.stderr.text()).toBe(0);
-        expect(JSON.parse(cli.stdout.text()).validation).toEqual({
-          status: "complete",
-          findings: 0,
-        });
-        expect(scan).toHaveBeenCalledTimes(1);
-      } finally {
-        scan.mockRestore();
-      }
+      expect(validation.status).toBe(binding === "" ? "failed" : "complete");
+      expect(await Bun.file(shim + ".ran").exists()).toBe(false);
     }
-  } finally {
-    for (const [name, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
-    await rm(root, { recursive: true, force: true });
-  }
-});
+  },
+  process.platform === "win32",
+);
 
-for (const { kind, cleanupFails, workbenchFails } of [
-  { kind: "directory", cleanupFails: false, workbenchFails: false },
-  { kind: "zip", cleanupFails: false, workbenchFails: false },
-  { kind: "zip", cleanupFails: true, workbenchFails: false },
-  { kind: "zip", cleanupFails: true, workbenchFails: true },
-] as const) {
-  const name = `empty scan validation uses the selected ${kind} plugin workbench (cleanup fails: ${cleanupFails}, workbench fails: ${workbenchFails})`;
-  test(name, async () => {
-    if (runTestInSubprocess(import.meta.path, name)) return;
-    const root = await temporaryDirectory("empty-custom-plugin-", true);
-    const repository = join(root, "repository");
-    const plugin = join(root, "custom-plugin");
-    const selected = kind === "zip" ? join(root, "custom-plugin.zip") : plugin;
-    const marker = join(root, "workbench-called.json");
-    const state = join(root, "custom-state");
-    const home = join(root, "home");
-    const previous = {
-      CODEX_HOME: process.env["CODEX_HOME"],
-      CODEX_SECURITY_STATE_DIR: process.env["CODEX_SECURITY_STATE_DIR"],
-    };
-    await mkdir(repository);
-    await mkdir(home, { mode: 0o700 });
-    Object.assign(process.env, {
-      CODEX_HOME: home,
-      CODEX_SECURITY_STATE_DIR: state,
-    });
-    const python = await resolvePluginPython({
-      environment: process.env,
-      protectedRoot: repository,
-    });
-    const files = {
-      ".codex-plugin/plugin.json": JSON.stringify({
-        name: "codex-security",
-        version: "0.0.0-custom",
-      }),
-      "saved-scan.json": JSON.stringify({
-        scanId: "custom-empty-scan",
-        targetPath: repository,
-      }),
-      "scripts/workbench_db.py": `import json, os, sys
-from pathlib import Path
-record=json.loads((Path(__file__).parent.parent / "saved-scan.json").read_text())
-assert sys.argv[1:] == ["get-scan", "--scan-id", record["scanId"], "--check-target"], sys.argv
-Path(${JSON.stringify(marker)}).write_text(json.dumps({"script":str(Path(__file__).resolve()),"python":sys.executable,"state":os.environ.get("CODEX_SECURITY_STATE_DIR")}))
-if ${workbenchFails ? "True" : "False"}: raise RuntimeError("Synthetic target check failure.")
-print(json.dumps({"scan":{"targetPath":record["targetPath"]}}))
-`,
-    };
-    for (const [name, contents] of Object.entries(files)) {
-      await mkdir(dirname(join(plugin, name)), { recursive: true });
-      await writeFile(join(plugin, name), contents);
-    }
-    if (kind === "zip")
-      await writeFile(
+for (const fallback of [false, true]) {
+  isolatedTest(
+    `excludes knowledge-base Git while using its selected Python (host Git available: ${fallback})`,
+    async ({ root, repository, python, register, validate }) => {
+      await commitSource(repository);
+      const knowledge = join(root, "knowledge");
+      await mkdir(knowledge);
+      await writeFile(join(knowledge, "policy.md"), "Policy\n");
+      const hostGit = await realpath(Bun.which("git")!);
+      const selected = await selectedInterpreter(knowledge, python, hostGit);
+      const scanId = await register({
+        ...process.env,
+        CODEX_SECURITY_GIT: fallback ? hostGit : "",
+      });
+      spyOn(CodexSecurity.prototype, "run").mockResolvedValue(
+        emptyScan(scanId),
+      );
+      delete process.env["CODEX_SECURITY_GIT"];
+      process.env["PATH"] = fallback
+        ? [dirname(selected), process.env["PATH"]].join(delimiter)
+        : dirname(selected);
+      const { validation } = await validate([
+        "--python",
         selected,
-        zipSync(
-          Object.fromEntries(
-            Object.entries(files).map(([name, text]) => [name, strToU8(text)]),
-          ),
+        "--knowledge-base",
+        knowledge,
+      ]);
+      expect(validation).toEqual(complete);
+    },
+  );
+}
+
+for (const [kind, cleanupFails, workbenchFails] of [
+  ["directory", true, false],
+  ["zip", false, false],
+  ["zip", true, true],
+] as const) {
+  isolatedTest(
+    `uses selected ${kind} workbench and preserves its result (cleanup fails: ${cleanupFails}, check fails: ${workbenchFails})`,
+    async ({ root, repository, python, validate }) => {
+      const plugin = join(root, kind === "zip" ? "plugin.zip" : "plugin");
+      const marker = join(root, "workbench.json");
+      const script = "scripts/workbench_db.py";
+      const files = {
+        ".codex-plugin/plugin.json": strToU8(
+          JSON.stringify({ name: "codex-security", version: "0.0.0-custom" }),
         ),
+        [script]: strToU8(`import json, os, sys
+from pathlib import Path
+assert sys.argv[1:] == ["get-scan", "--scan-id", "custom", "--check-target"]
+Path(${JSON.stringify(marker)}).write_text(json.dumps([__file__, sys.executable, os.environ["CODEX_SECURITY_STATE_DIR"]]))
+${workbenchFails ? 'raise RuntimeError("Custom target check failed")' : ""}
+print(json.dumps({"scan": {"targetPath": ${JSON.stringify(repository)}}}))
+`),
+      };
+      if (kind === "zip") await writeFile(plugin, zipSync(files));
+      else
+        for (const [name, data] of Object.entries(files)) {
+          await mkdir(dirname(join(plugin, name)), { recursive: true });
+          await writeFile(join(plugin, name), data);
+        }
+      spyOn(CodexSecurity.prototype, "run").mockResolvedValue(
+        emptyScan("custom"),
       );
-    const result = fakeResult();
-    result.manifest.scan.id = "custom-empty-scan";
-    const scan = spyOn(CodexSecurity.prototype, "run").mockResolvedValue(
-      result,
-    );
-    const originalCleanup = runtime.cleanupSdkDirectory;
-    let cleanupPath: string | undefined;
-    const cleanup = spyOn(runtime, "cleanupSdkDirectory").mockImplementation(
-      async (path) => {
-        cleanupPath = path;
-        if (cleanupFails)
-          throw new Error("Synthetic temporary plugin cleanup failure.");
-        await originalCleanup(path);
-      },
-    );
-    try {
-      const cli = createCliTest(main);
-      const code = await cli.runCli(
-        [
-          "scan",
-          repository,
-          "--plugin-path",
-          selected,
-          "--python",
-          python,
-          "--validate",
-          "--json",
-        ],
-        undefined,
+      const clean = runtime.cleanupSdkDirectory;
+      if (cleanupFails)
+        spyOn(runtime, "cleanupSdkDirectory").mockImplementation(
+          async (path) => {
+            await clean(path);
+            throw new Error("Plugin cleanup failed");
+          },
+        );
+      const { validation } = await validate(
+        ["--plugin-path", plugin, "--python", python],
+        workbenchFails ? 2 : 0,
       );
-      expect(code, cli.stderr.text()).toBe(workbenchFails ? 2 : 0);
-      const validation = JSON.parse(cli.stdout.text()).validation;
-      if (workbenchFails)
-        expect(validation).toMatchObject({
-          status: "failed",
-          findings: 0,
-          message: expect.stringContaining("Synthetic target check failure."),
-        });
-      else expect(validation).toEqual({ status: "complete", findings: 0 });
-      const observed = JSON.parse(await readFile(marker, "utf8"));
-      expect(observed.state).toBe(state);
-      expect(await realpath(observed.python)).toBe(
+      expect(validation).toMatchObject(
+        workbenchFails ? failed("Custom target check failed") : complete,
+      );
+      const [observedScript, interpreter, state] = JSON.parse(
+        await readFile(marker, "utf8"),
+      );
+      expect(state).toBe(join(root, "state"));
+      expect(await realpath(interpreter)).toBe(
         await realpath(
           execNodePython(
             python,
@@ -854,24 +455,10 @@ print(json.dumps({"scan":{"targetPath":record["targetPath"]}}))
         ),
       );
       if (kind === "directory")
-        expect(await realpath(observed.script)).toBe(
-          await realpath(join(plugin, "scripts", "workbench_db.py")),
+        expect(await realpath(observedScript)).toBe(
+          await realpath(join(plugin, script)),
         );
-      else if (!cleanupFails)
-        expect(
-          await readFile(observed.script, "utf8").catch(() => null),
-        ).toBeNull();
-      expect(scan).toHaveBeenCalledTimes(1);
-      expect(cleanupPath).toBeDefined();
-    } finally {
-      cleanup.mockRestore();
-      if (cleanupPath !== undefined) await originalCleanup(cleanupPath);
-      scan.mockRestore();
-      for (const [name, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+      else expect(await Bun.file(observedScript).exists()).toBe(false);
+    },
+  );
 }

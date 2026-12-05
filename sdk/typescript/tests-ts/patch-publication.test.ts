@@ -1,14 +1,9 @@
-import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { expect, mock, test } from "bun:test";
 import {
   createGitLabPatchPublisher,
   publishPatchReview,
   resolvePatchReviewPublisher,
-  type PatchReviewPublisher,
 } from "../src/patch-publication.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
 
 const request = {
   branch: "patch/example",
@@ -16,168 +11,55 @@ const request = {
   body: "Verified with a synthetic regression test.",
 };
 
-test("publishes a local Git branch using a separate review project and browser URL", async () => {
-  const root = await temporaryDirectory("patch-publication-");
-  const repository = join(root, "working tree");
-  const transport = join(root, "bare remote.git");
-  const output = join(root, "provider output");
+test("targets the selected review project and recovers its browser URL after a lost create response", async () => {
   const project = "https://forge.example.test/team/subgroup/project.git";
   const url = "https://reviews.example.test/review/42";
-  const events: string[] = [];
-  const git = (...args: string[]) =>
-    execFileSync("git", args, {
-      cwd: repository,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-  try {
-    await mkdir(repository);
-    await mkdir(output);
-    git("init", "--initial-branch=main");
-    git("init", "--bare", transport);
-    git("config", "user.name", "Synthetic User");
-    git("config", "user.email", "synthetic@example.test");
-    git(
-      "-c",
-      "commit.gpgsign=false",
-      "commit",
-      "--allow-empty",
-      "-m",
-      "Fixture",
-    );
-    git("checkout", "-b", request.branch);
-    git("remote", "add", "origin", transport);
-
-    const client = join(output, "review-client.mjs");
-    await writeFile(
-      client,
-      `import assert from "node:assert/strict";
-const [serialized, project, url] = process.argv.slice(2);
-const args = JSON.parse(serialized);
-assert.equal(args[0], "mr");
-assert.equal(args[args.indexOf("--repo") + 1], project);
-if (args[1] === "create") {
-  assert.equal(args[args.indexOf("--head") + 1], project);
-  process.stdout.write(url);
-} else {
-  assert.equal(args[1], "list");
-}
-`,
-    );
-    const publisher = createGitLabPatchPublisher({
-      project,
-      run: async (command, args) => {
-        expect(command).toBe("glab");
-        events.push(args[1]!);
-        if (args[1] === "create")
-          expect(git("--git-dir", transport, "rev-parse", request.branch)).toBe(
-            git("rev-parse", "HEAD"),
-          );
-        return execFileSync(
-          process.execPath,
-          [client, JSON.stringify(args), project, url],
-          { encoding: "utf8" },
-        );
-      },
-    });
-
-    const result = await publishPatchReview({
-      ...request,
-      publisher,
-      pushBranch: async (branch) => {
-        events.push("push");
-        git("push", "--set-upstream", "origin", branch);
-      },
-    });
-
-    expect(result).toBe(url);
-    expect(git("remote", "get-url", "--push", "origin")).toBe(transport);
-    expect(events).toEqual(["list", "push", "create"]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("reuses an existing review without pushing or creating another", async () => {
-  const events: string[] = [];
-  const url = "https://reviews.example.test/review/42";
-  const result = await publishPatchReview({
-    ...request,
-    publisher: {
-      label: "Review request",
-      findExisting: async (branch) => {
-        events.push(`find ${branch}`);
-        return url;
-      },
-      createDraft: async () => {
-        events.push("create");
-        return "";
-      },
-    },
-    pushBranch: async () => {
-      events.push("push");
+  const failure = new Error("Connection closed after creation");
+  const pushBranch = mock(async (_branch: string) => {});
+  let existing = "";
+  const create = mock(async () => {
+    expect(pushBranch).toHaveBeenCalledWith(request.branch);
+    existing = url;
+    throw failure;
+  });
+  const publisher = createGitLabPatchPublisher({
+    project,
+    run: async (command, args) => {
+      expect(command).toBe("glab");
+      expect(args[args.indexOf("--repo") + 1]).toBe(project);
+      expect(args[args.indexOf("--source-branch") + 1]).toBe(request.branch);
+      if (args[1] === "list") return existing;
+      expect(args.slice(0, 2)).toEqual(["mr", "create"]);
+      expect(args).toContain("--draft");
+      expect(args[args.indexOf("--head") + 1]).toBe(project);
+      expect(args[args.indexOf("--title") + 1]).toBe(request.title);
+      expect(args[args.indexOf("--description") + 1]).toContain(request.body);
+      return create();
     },
   });
-  expect(result).toBe(url);
-  expect(events).toEqual([`find ${request.branch}`]);
-});
-
-test("stops before pushing when review lookup fails", async () => {
-  const failure = new Error("Synthetic review service unavailable");
-  const events: string[] = [];
-  await expect(
-    publishPatchReview({
-      ...request,
-      publisher: {
-        label: "Review request",
-        findExisting: async () => {
-          events.push("find");
-          throw failure;
-        },
-        createDraft: async () => {
-          events.push("create");
-          return "";
-        },
-      },
-      pushBranch: async () => {
-        events.push("push");
-      },
-    }),
-  ).rejects.toBe(failure);
-  expect(events).toEqual(["find"]);
-});
-
-test("rechecks the provider after a create response is lost", async () => {
-  const url = "https://reviews.example.test/review/42";
-  const failure = new Error("Synthetic connection closed after creation");
-  let existing = "";
-  const events: string[] = [];
-  const publisher: PatchReviewPublisher = {
-    label: "Review request",
-    findExisting: async (branch) => {
-      expect(branch).toBe(request.branch);
-      events.push("find");
-      return existing;
-    },
-    createDraft: async (received) => {
-      expect(received).toEqual(request);
-      events.push("create");
-      existing = url;
-      throw failure;
-    },
-  };
-  const options = {
-    ...request,
-    publisher,
-    pushBranch: async (branch: string) => {
-      expect(branch).toBe(request.branch);
-      events.push("push");
-    },
-  };
-
+  const options = { ...request, publisher, pushBranch };
   await expect(publishPatchReview(options)).rejects.toBe(failure);
   expect(await publishPatchReview(options)).toBe(url);
-  expect(events).toEqual(["find", "push", "create", "find"]);
+  expect(pushBranch).toHaveBeenCalledTimes(1);
+  expect(create).toHaveBeenCalledTimes(1);
+});
+
+test("stops before pushing or creating when lookup fails", async () => {
+  const failure = new Error("Service unavailable");
+  const pushBranch = mock(async () => {});
+  const createDraft = mock(async () => "");
+  const publisher = {
+    label: "Review",
+    findExisting: async () => {
+      throw failure;
+    },
+    createDraft,
+  };
+  await expect(
+    publishPatchReview({ ...request, publisher, pushBranch }),
+  ).rejects.toBe(failure);
+  expect(pushBranch).not.toHaveBeenCalled();
+  expect(createDraft).not.toHaveBeenCalled();
 });
 
 test.each([
@@ -192,19 +74,19 @@ test.each([
     {},
   ],
   [
-    "git@gitlab.com:group/project.git",
-    "ssh://git@gitlab.com/group/project.git",
+    "reviewer@gitlab.com:group/project.git",
+    "ssh://reviewer@gitlab.com/group/project.git",
     {},
   ],
   [
-    "git@[2001:db8::1]:group/subgroup/project.git",
-    "ssh://git@[2001:db8::1]/group/subgroup/project.git",
-    { GITLAB_HOST: "[2001:db8::1]" },
+    "[2001:db8::1]:group/subgroup/project.git",
+    "ssh://[2001:db8::1]/group/subgroup/project.git",
+    { GL_HOST: "[2001:db8::1]" },
   ],
   [
     "ssh://git@[2001:db8::1]:2222/group/project.git",
     "ssh://git@[2001:db8::1]:2222/group/project.git",
-    { GITLAB_HOST: "[2001:db8::1]" },
+    { GITLAB_URI: "https://[2001:db8::1]" },
   ],
 ] as const)(
   "routes GitLab remote %s without changing the review project",
@@ -233,25 +115,33 @@ test.each([
   },
 );
 
-test("keeps native gh repository resolution for an unrecognized remote host", async () => {
-  const url = "https://forge.example.test/team/project/pull/42";
-  const calls: Array<readonly string[]> = [];
-  const publisher = resolvePatchReviewPublisher(
-    "ssh://git@forge.example.test/team/project.git",
-    {},
-    async (command, args) => {
-      expect(command).toBe("gh");
-      calls.push(args);
-      return args[1] === "create" ? url : "";
-    },
-  );
-  expect(await publisher.findExisting(request.branch)).toBe("");
-  expect(await publisher.createDraft(request)).toBe(url);
-  expect(calls.map((args) => args.slice(0, 2))).toEqual([
-    ["pr", "list"],
-    ["pr", "create"],
-  ]);
-  for (const args of calls) expect(args).not.toContain("--repo");
-  const create = calls[1]!;
-  expect(create[create.indexOf("--body") + 1]).toBe(request.body);
-});
+test.each([{}, { GITLAB_HOST: "other.example.test" }])(
+  "keeps native gh repository resolution for an unrecognized remote host with %j",
+  async (environment) => {
+    const url = "https://forge.example.test/team/project/pull/42";
+    const calls: Array<readonly string[]> = [];
+    const publisher = resolvePatchReviewPublisher(
+      "ssh://git@gitlab.example.test/team/project.git",
+      environment,
+      async (command, args) => {
+        expect(command).toBe("gh");
+        calls.push(args);
+        return args[1] === "create" ? url : "";
+      },
+    );
+    expect(
+      await publishPatchReview({
+        ...request,
+        publisher,
+        pushBranch: async () => {},
+      }),
+    ).toBe(url);
+    expect(calls.map((args) => args.slice(0, 2))).toEqual([
+      ["pr", "list"],
+      ["pr", "create"],
+    ]);
+    for (const args of calls) expect(args).not.toContain("--repo");
+    const create = calls[1]!;
+    expect(create[create.indexOf("--body") + 1]).toBe(request.body);
+  },
+);

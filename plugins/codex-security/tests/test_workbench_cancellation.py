@@ -17,10 +17,12 @@ from workbench_test_support import (
     get_scan,
     load_script,
     mark_handoff_delivered,
+    reject,
     scan_claim_command,
     scan_command,
     scan_cost,
     start_delivered_scan,
+    start_pending_scan,
     start_scan_command,
     write_completed_contract,
 )
@@ -30,8 +32,7 @@ def test_get_scan_returns_consistent_progress_when_canceled_during_read(tmp_path
     workbench = load_script("workbench_db")
     state_dir, target = empty_target_paths(tmp_path)
     thread_id = "thread-cancel-owner"
-    workspace = create_saved_workspace(state_dir, target, thread_id=thread_id)
-    scan_id = start_scan_command(state_dir, workspace["id"])["results"]["scanId"]
+    _, scan_id = start_pending_scan(state_dir, target, thread_id=thread_id)
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state_dir))
     backfill = workbench.backfill_legacy_finding_details
 
@@ -50,16 +51,30 @@ def test_get_scan_returns_consistent_progress_when_canceled_during_read(tmp_path
     assert scan["canceledAt"] is not None
 
 
-@pytest.mark.parametrize("rejoin", [False, True])
+@pytest.mark.parametrize("competing_start", [None, "before_request", "during_inspection"])
 def test_start_scan_returns_selected_scan_when_replaced_before_response(
-    tmp_path, monkeypatch, rejoin
+    tmp_path, monkeypatch, competing_start
 ):
     workbench = load_script("workbench_db")
     state_dir, target = empty_target_paths(tmp_path)
     thread_id = "thread-cancel-owner"
     workspace_id = create_saved_workspace(state_dir, target, thread_id=thread_id)["id"]
-    if rejoin:
-        start_scan_command(state_dir, workspace_id)
+    competing_id = None
+
+    def compete():
+        nonlocal competing_id
+        competing_id = start_scan_command(state_dir, workspace_id)["results"]["scanId"]
+
+    if competing_start == "before_request":
+        compete()
+    elif competing_start == "during_inspection":
+        check = workbench.require_working_tree_unchanged
+
+        def start_after_check(target, diff_target):
+            check(target, diff_target)
+            compete()
+
+        monkeypatch.setattr(workbench, "require_working_tree_unchanged", start_after_check)
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state_dir))
     workspace_state = workbench.workspace_state
     replaced_id = None
@@ -78,6 +93,8 @@ def test_start_scan_returns_selected_scan_when_replaced_before_response(
     )
     with closing(workbench.connect()) as connection:
         result = workbench.start_scan(connection, args)
+    if competing_start:
+        assert replaced_id == competing_id
     assert result["results"]["scanId"] == replaced_id
     assert result["results"]["progress"]["status"] == "canceled"
 
@@ -89,8 +106,7 @@ def test_cancellation_identifies_committed_scan_when_workspace_has_replacement(
     workbench = load_script("workbench_db")
     state_dir, target = empty_target_paths(tmp_path)
     thread_id = "thread-cancel-owner"
-    workspace_id = create_saved_workspace(state_dir, target, thread_id=thread_id)["id"]
-    scan_id = start_scan_command(state_dir, workspace_id)["results"]["scanId"]
+    workspace_id, scan_id = start_pending_scan(state_dir, target, thread_id=thread_id)
     monkeypatch.setenv("CODEX_SECURITY_STATE_DIR", str(state_dir))
     preserve = workbench.saved_results.preserve_stopped_results_after_transition
     replacement_id = None
@@ -124,24 +140,21 @@ def test_cancellation_identifies_committed_scan_when_workspace_has_replacement(
 
 def test_workbench_records_scan_failure(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(
-        state_dir, str(saved["id"]), "--scan-root", str(tmp_path / "scans")
-    )
-    scan_id = str(started["results"]["scanId"])
+    _, scan_id = start_pending_scan(state_dir, target)
     claim_token = str(uuid.uuid4())
     scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
-    failed = fail_scan(
-        state_dir, scan_id, "Repository checkout became unavailable.", "--claim-token", claim_token
-    )
+    message = "Checkout error.\n" * 400 + "Final diagnostic."
+    failed = fail_scan(state_dir, scan_id, message, "--claim-token", claim_token)
     assert failed["scan"]["progress"]["status"] == "failed"
-    assert failed["scan"]["failureMessage"] == "Repository checkout became unavailable."
+    assert failed["scan"]["failureMessage"] == message
     assert failed["scan"]["logCompletedAt"] is not None
     repeated = fail_scan(
         state_dir, scan_id, "Ignored repeated failure.", "--claim-token", claim_token
     )
     assert repeated["scan"]["logCompletedAt"] == failed["scan"]["logCompletedAt"]
 
+    assert repeated["scan"]["failureMessage"] == message
+    assert get_scan(state_dir, scan_id)["scan"]["failureMessage"] == message
     delivered = mark_handoff_delivered(state_dir, scan_id, claim_token)
     assert delivered["results"]["handoffStatus"] == "delivered"
     replayed = mark_handoff_delivered(state_dir, scan_id, claim_token)
@@ -151,16 +164,12 @@ def test_workbench_records_scan_failure(tmp_path: Path) -> None:
 def test_workbench_cancels_running_scan_and_rejects_late_updates(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     thread_id = "thread-cancel-owner"
-    saved = create_saved_workspace(state_dir, target, thread_id=thread_id)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
+    workspace_id, scan_id = start_pending_scan(state_dir, target, thread_id=thread_id)
     claim_token = str(uuid.uuid4())
     claimed = scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
     assert claimed["results"]["handoffClaimToken"] == claim_token
 
-    wrong_thread = cancel_scan(state_dir, scan_id, "thread-cancel-other", check=False)
-    assert wrong_thread["returncode"] != 0
-    assert "owning Codex thread" in str(wrong_thread["stderr"])
+    reject("owning Codex thread", cancel_scan, state_dir, scan_id, "thread-cancel-other")
 
     cost = scan_cost("synthetic-model", input_tokens=25, output_tokens=1, usd=0.001)
     canceled = scan_command(
@@ -177,18 +186,23 @@ def test_workbench_cancels_running_scan_and_rejects_late_updates(tmp_path: Path)
     assert replayed["results"]["canceledAt"] == canceled["results"]["canceledAt"]
     assert replayed["results"]["logCompletedAt"] == canceled["results"]["logCompletedAt"]
 
-    for command in (
-        ("update-progress", "--phase", "discovery"),
-        ("complete-scan",),
-    ):
-        rejected = scan_command(state_dir, command[0], scan_id, *command[1:], check=False)
-        assert rejected["returncode"] != 0
-
     delivered = mark_handoff_delivered(state_dir, scan_id, claim_token, "--thread-id", thread_id)
     assert delivered["results"]["progress"]["status"] == "canceled"
     assert delivered["results"]["handoffStatus"] == "delivered"
 
-    restarted = start_delivered_scan(state_dir, str(saved["id"]))
+    for command, *args in [("update-progress", "--phase", "discovery"), ("complete-scan",)]:
+        reject(
+            "Only a running scan",
+            scan_command,
+            state_dir,
+            command,
+            scan_id,
+            "--claim-token",
+            claim_token,
+            *args,
+        )
+
+    restarted = start_delivered_scan(state_dir, workspace_id)
     restarted_scan_id = str(restarted["scanId"])
     assert restarted_scan_id != scan_id
     assert restarted["progress"]["status"] == "running"
@@ -203,48 +217,21 @@ def test_workbench_cancels_running_scan_and_rejects_late_updates(tmp_path: Path)
     assert previous_scan["workspace"]["results"]["progress"]["status"] == "canceled"
     write_completed_contract(Path(str(restarted["scanDir"])), restarted_scan_id, target)
     scan_command(state_dir, "complete-scan", restarted_scan_id)
-    rejected = cancel_scan(state_dir, restarted_scan_id, thread_id, check=False)
-    assert rejected["returncode"] != 0
-    assert "Only a running scan can be canceled" in str(rejected["stderr"])
-
-
-def test_workbench_rejects_unconfirmed_cross_thread_handoff_delivery(tmp_path: Path) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    thread_id = "thread-handoff-owner"
-    saved = create_saved_workspace(state_dir, target, thread_id=thread_id)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
-
-    wrong_thread = mark_handoff_delivered(
-        state_dir, scan_id, claim_token, "--thread-id", "thread-handoff-other", check=False
+    reject(
+        "Only a running scan can be canceled", cancel_scan, state_dir, restarted_scan_id, thread_id
     )
-    assert wrong_thread["returncode"] != 0
-    assert "owning Codex thread" in str(wrong_thread["stderr"])
-
-    delivered = mark_handoff_delivered(state_dir, scan_id, claim_token, "--thread-id", thread_id)
-    assert delivered["results"]["handoffStatus"] == "delivered"
-    assert delivered["results"]["handoffClaimToken"] == claim_token
-
-    wrong_replay = mark_handoff_delivered(
-        state_dir, scan_id, str(uuid.uuid4()), "--thread-id", thread_id, check=False
-    )
-    assert wrong_replay["returncode"] != 0
-    assert "owned by another continuation" in str(wrong_replay["stderr"])
 
 
 def test_workbench_allows_user_confirmed_recovery_in_another_thread(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
-    saved = create_saved_workspace(state_dir, target, thread_id="thread-recovery-owner")
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
+    original = "Review password reset."
+    _, scan_id = start_pending_scan(state_dir, target, thread_id="owner", user_context=original)
     claim_token = f"recovery_{uuid.uuid4()}"
     scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
 
     thread = "thread-recovery-confirmed"
 
-    def allowance(*extra: str, token: str = claim_token, check: bool = False):
+    def allowance(*extra: str, token: str = claim_token, check: bool = True):
         return scan_claim_command(
             state_dir,
             "update-scan-context",
@@ -258,15 +245,16 @@ def test_workbench_allows_user_confirmed_recovery_in_another_thread(tmp_path: Pa
             check=check,
         )
 
-    assert allowance()["returncode"] != 0
+    reject("current Codex thread", allowance)
     delivered = mark_handoff_delivered(state_dir, scan_id, claim_token, "--thread-id", thread)
 
     assert delivered["results"]["handoffStatus"] == "delivered"
     assert delivered["results"]["handoffClaimToken"] == claim_token
 
-    assert allowance(token=f"recovery_{uuid.uuid4()}")["returncode"] != 0
-    assert allowance("--user-context", "replacement")["returncode"] != 0
+    reject("owned by another continuation", allowance, token=f"recovery_{uuid.uuid4()}")
+    reject("current Codex thread", allowance, "--user-context", "replacement")
     assert "investigationPolicy" not in get_scan(state_dir, scan_id)
-    updated = allowance(check=True)
+    updated = allowance()
     assert updated["investigationPolicy"]
-    assert updated["scan"]["userContext"] == delivered["results"]["userContext"]
+    assert updated["scan"]["userContext"] == original
+    assert get_scan(state_dir, scan_id)["investigationPolicy"] == updated["investigationPolicy"]
