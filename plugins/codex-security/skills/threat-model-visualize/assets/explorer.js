@@ -40,13 +40,7 @@ function captionSvg(p, color, region = null) {
 const state = {scenario:null, route:null, source:null, step:-1, node:null, control:null, proposal:null, tab:'path', context:false, zoom:1, x:0, y:0};
 const hypothesis = () => M.scenarios.find(s => s.id === state.scenario);
 const evidence = id => M.evidence.find(e => e.id === id);
-const controlContext = () => ({routeId:state.route, sourceId:sourceState().selected?.id});
-const applicableControls = () => ControlEffects.applicable(hypothesis(), controlContext());
-const selectedControl = () => applicableControls().find(c => c.id === state.control);
 const refs = ids => `<div class="evidence">${(ids || []).map(id => `<button data-evidence="${esc(id)}">${esc(evidence(id).label)} ↗</button>`).join('')}</div>`;
-const effectState = () => ControlEffects.resolve(hypothesis(), state.proposal, controlContext());
-const routeState = () => RoutePaths.resolve(M, hypothesis(), state.route, effectState().stop, effectState().blocker?.effect.arrival === true);
-const sourceState = () => SourceRoles.resolve(M, hypothesis(), state.route, state.source);
 const controlColor = c => c?.kind === 'proposed' ? '#78549a' : '#167765';
 const pointsText = points => esc(points.map(p => p.join(',')).join(' '));
 
@@ -91,10 +85,14 @@ function restoreFocus(selector) {
   if (!target) target = document.querySelector('#rail button.active');
   target?.focus({preventScroll:true});
 }
-function limitStep() {
-  const {stop} = effectState();
-  if (stop >= 0 && state.step > stop) state.step = stop;
-  if (!hypothesis()?.steps.length) state.step = -1;
+function currentView() {
+  const s = hypothesis();
+  const roles = SourceRoles.resolve(M, s, state.route, state.source);
+  const {route} = roles;
+  const effects = ControlEffects.resolve(s, {
+    route:route?.id, source:roles.selected?.id, control:state.control, proposal:state.proposal,
+  });
+  return {scenario:s, route, roles, ...effects};
 }
 function effectCard(c, compact = false) {
   if (!c) return '';
@@ -103,16 +101,15 @@ function effectCard(c, compact = false) {
   const duplicate = c.description === e.reason;
   return `<div class="effect-card ${esc(c.kind)}" data-effect-outcome="${esc(e.outcome)}"><div class="eyebrow">${esc(ControlEffects.basis(c))}</div><h3>${esc(e.label)}</h3>${compact ? '' : `<p><strong>${esc(c.title)}:</strong> ${esc(c.description)}</p>`}${compact || !duplicate ? `<p>${esc(e.reason)}</p>` : ''}<p class="disposition">${esc(ControlEffects.caption(c))}</p><p><strong>Applies when:</strong> ${esc(e.conditions)}</p><p><strong>What remains:</strong> ${esc(e.residual)}</p>${compact ? `<button class="inspect-control" data-control-inspect="${esc(c.id)}">Description & evidence ↗</button>` : refs(c.evidence)}</div>`;
 }
-function renderControls(s) {
-  const {blocker} = effectState(), selected = selectedControl() || blocker;
-  const group = kind => applicableControls().filter(c => c.kind === kind).map(c => {
+function renderControls({blocker, applicable, inspected}) {
+  const selected = inspected || blocker;
+  const group = kind => applicable.filter(c => c.kind === kind).map(c => {
     const chosen = c.kind === 'proposed' ? state.proposal === c.id : selected?.id === c.id;
     return `<button data-control="${esc(c.id)}" class="${kind} ${chosen ? 'active' : ''}" aria-pressed="${chosen}"><b>${esc(c.title)}</b><span>${esc(c.effect ? ControlEffects.caption(c) : 'Effect not mapped')}</span></button>`;
   }).join('');
-  return `<div class="controls"><h3>Controls on this path</h3>${applicableControls().some(c => c.kind === 'existing') ? `<p class="group-label">EXISTING · AS DESCRIBED IN THE ASSESSMENT</p>${group('existing')}` : ''}${applicableControls().some(c => c.kind === 'proposed') ? `<p class="group-label">Proposed controls</p>${group('proposed')}<p class="control-hint">Select a proposed control to preview its effect; select it again to restore the assessed path.</p>` : ''}</div>${selected ? effectCard(selected) : '<p>Select a control to see where and why it acts.</p>'}${selectedControl()?.nodes?.length ? '<p>C marks the selected control locus; it does not establish enforcement.</p>' : ''}${blocker && selected && blocker.id !== selected.id ? `<p class="earlier-block"><strong>First barrier:</strong> ${esc(blocker.title)} ${blocker.kind === 'proposed' ? 'would stop' : 'stops'} this path at step ${esc(blocker.effect.step)}, under its stated conditions.${selected.effect?.traffic === 'continues' ? ' It may stop the flow before the selected effect occurs.' : ''}</p>` : ''}`;
+  return `<div class="controls"><h3>Controls on this path</h3>${applicable.some(c => c.kind === 'existing') ? `<p class="group-label">EXISTING · AS DESCRIBED IN THE ASSESSMENT</p>${group('existing')}` : ''}${applicable.some(c => c.kind === 'proposed') ? `<p class="group-label">Proposed controls</p>${group('proposed')}<p class="control-hint">Select a proposed control to preview its effect; select it again to restore the assessed path.</p>` : ''}</div>${selected ? effectCard(selected) : '<p>Select a control to see where and why it acts.</p>'}${inspected?.nodes?.length ? '<p>C marks the selected control locus; it does not establish enforcement.</p>' : ''}${blocker && selected && blocker.id !== selected.id ? `<p class="earlier-block"><strong>First barrier:</strong> ${esc(blocker.title)} ${blocker.kind === 'proposed' ? 'would stop' : 'stops'} this path at step ${esc(blocker.effect.step)}, under its stated conditions.${selected.effect?.traffic === 'continues' ? ' It may stop the flow before the selected effect occurs.' : ''}</p>` : ''}`;
 }
-function sourceContext(s) {
-  const {sources, allSources, selected, jointRequirement} = sourceState();
+function sourceContext(s, {sources, allSources, selected, jointRequirement}) {
   if (!sources.length) return s.sourceNote || s.sources?.length ? `<p class="source-gap">${esc(s.sourceNote || 'No supplied starting position is mapped to this documented flow.')}</p>` : '';
   const selector = selected && allSources.length > 1 ? `<label class="source-choice-label" for="source-select">Alternative starting positions · choose one</label><select id="source-select">${allSources.map(source => `<option value="${esc(source.id)}" ${source.id === selected.id ? 'selected' : ''}>${esc(source.label)}</option>`).join('')}</select><p class="source-gap">These are alternative starting positions. ${selected.relatedEdges ? 'Highlighted relationships are supplied for this source.' : 'Relationship highlights retain the scenario set unless a documented flow is selected.'}</p>` : '';
   return `<section class="source-context" aria-label="Threat sources">${selector}${jointRequirement ? `<p class="source-gap">${esc(jointRequirement)}</p>` : ''}${sources.map(source => {
@@ -134,14 +131,12 @@ function branchEvidence(routing, scenario) {
     return `<section data-route-branch="${index}" data-path-state="${active ? 'active' : reached ? 'partial' : 'unreached'}"><h3>${esc(path)}</h3><p>${reach} ${esc(timing)}</p>${refs(branch.evidence)}</section>`;
   }).join('')}</details>`;
 }
-function renderTrace(s) {
+function renderTrace(view, resolvedRoute) {
+  const {scenario:s, route, roles, applicable, blocker, stop, continuing, hasContinuingBlock} = view;
   if (!s) return `<h2 class="trace-title">${esc(M.overviewTitle)}</h2><p>${esc(M.overview)}</p><h3 style="margin-top:18px">Evidence boundary</h3><p>${esc(M.evidenceBoundary)}</p><p>Select a scenario to keep its map, steps and controls in this workspace.</p>`;
-  const {blocker, stop} = effectState();
-  const continuing = effectState().controls.filter(c => c.effect.outcome === 'blocks' && c.effect.traffic === 'continues');
-  const resolvedRoute = routeState(), route = resolvedRoute?.route;
   const routing = route ? `<div class="route-picker">${s.routes.length > 1 ? `<label for="route-select">Documented flow · choose an alternative</label><select id="route-select">${s.routes.map(r => `<option value="${esc(r.id)}" ${r.id === route.id ? 'selected' : ''}>${esc(r.label)}</option>`).join('')}</select>` : `<p class="group-label">${esc(route.label)}</p>`}<p class="route-key">Filled components carry this route. Normal outlines indicate transit; orange outlines mark the scenario focus, subject to its stated confidence.</p>${refs(route.evidence)}${branchEvidence(resolvedRoute, s)}</div>` : '';
   const context = `<details><summary>Conditions, impact & source evidence</summary><h3>Required conditions</h3><p>${esc(s.prerequisites)}</p><h3>Potential impact</h3><p>${esc(s.impact)}</p><h3>Severity & confidence</h3><p>${esc(s.calibration)}</p>${s.pathNote ? `<p><strong>Path scope:</strong> ${esc(s.pathNote)}</p>` : ''}${refs(s.evidence)}</details>`;
-  const tabs = `<div class="panel-tabs" role="tablist" aria-label="Inspector view"><button role="tab" data-panel="path" aria-selected="${state.tab === 'path'}">Path trace</button><button role="tab" data-panel="controls" aria-selected="${state.tab === 'controls'}">Controls · ${applicableControls().length}</button></div>`;
+  const tabs = `<div class="panel-tabs" role="tablist" aria-label="Inspector view"><button role="tab" data-panel="path" aria-selected="${state.tab === 'path'}">Path trace</button><button role="tab" data-panel="controls" aria-selected="${state.tab === 'controls'}">Controls · ${applicable.length}</button></div>`;
   const steps = `<div class="steps" aria-label="Ordered path">${s.steps.map((t, i) => {
     const stopped = i === stop, unreached = stop >= 0 && i > stop;
     return `<button data-step="${i}" class="${state.step === i ? 'current ' : ''}${stopped ? 'stop ' + esc(blocker.kind) : ''}${unreached ? 'unreached' : ''}" aria-pressed="${state.step === i}" ${unreached ? 'disabled' : ''}><span>${stopped ? blocker.kind === 'proposed' ? 'Proposed control · would stop at ' : 'CONTROL · STOP AT ' : unreached ? 'NOT REACHED · ' : ''}${String(i + 1).padStart(2, '0')}</span>${esc(stopped ? blocker.effect.label : t.title)}</button>`;
@@ -149,18 +144,22 @@ function renderTrace(s) {
   const stepText = state.step >= 0 ? `<div class="step-description">${state.step === stop ? esc(blocker.effect.reason) : esc(s.steps[state.step].description)}</div>` : '';
   const rating = (s.priority ? ' · ' + esc(s.priority) + ' review priority' : '') +
     (s.severity ? ' · ' + esc(s.severity) + ' severity' : '');
-  return `<span class="badge">${esc(s.status)}${rating}</span><h2 class="trace-title">${esc(s.title)}</h2>${tabs}${state.tab === 'controls' ? renderControls(s) : `${sourceContext(s)}${routing}<p>${applicableControls().some(c => c.effect?.outcome === 'blocks' && c.effect.traffic === 'continues') ? '<strong>Assessment context:</strong> ' : ''}${esc(s.summary)}</p>${blocker ? effectCard(blocker, true) : ''}${blocker && continuing.length ? '<p>A separate barrier may stop the flow before another effect occurs.</p>' : ''}${continuing.map(c => effectCard(c, true)).join('')}${steps}${stepText}${!s.steps.length ? `<p>${esc(s.pathNote || 'Affected components only; an ordered path is not established.')}</p>` : ''}`}${context}`;
+  return `<span class="badge">${esc(s.status)}${rating}</span><h2 class="trace-title">${esc(s.title)}</h2>${tabs}${state.tab === 'controls' ? renderControls(view) : `${sourceContext(s, roles)}${routing}<p>${hasContinuingBlock ? '<strong>Assessment context:</strong> ' : ''}${esc(s.summary)}</p>${blocker ? effectCard(blocker, true) : ''}${blocker && continuing.length ? '<p>A separate barrier may stop the flow before another effect occurs.</p>' : ''}${continuing.map(c => effectCard(c, true)).join('')}${steps}${stepText}${!s.steps.length ? `<p>${esc(s.pathNote || 'Affected components only; an ordered path is not established.')}</p>` : ''}`}${context}`;
 }
 function render() {
-  const focus = focusTarget(), s = hypothesis(), panel = document.querySelector('.detail-panel'), scroll = panel.scrollTop;
-  state.route = hypothesis()?.routes?.find(r => r.id === state.route)?.id || hypothesis()?.routes?.[0]?.id || null;
-  state.source = sourceState().selected?.id || null;
-  Object.assign(state, ControlEffects.selection(s, state, controlContext()));
-  limitStep();
-  const {stop} = effectState();
+  const focus = focusTarget(), panel = document.querySelector('.detail-panel'), scroll = panel.scrollTop;
+  const view = currentView();
+  const {scenario:s, route, roles, inspected, proposal, blocker, stop} = view;
+  state.route = route?.id || null;
+  state.source = roles.selected?.id || null;
+  state.control = inspected?.id ?? null;
+  state.proposal = proposal;
+  if (stop >= 0 && state.step > stop) state.step = stop;
+  if (!s?.steps.length) state.step = -1;
+  const routing = RoutePaths.resolve(M, s, route?.id, stop, blocker?.effect.arrival === true);
   $('rail').innerHTML = `<h2>${esc(M.scenarioLabel || 'Threat scenarios')} · ${M.scenarios.length}</h2><button data-scenario="" class="${!s ? 'active' : ''}">⊞ System overview</button>` + M.scenarios.map(h => `<button data-scenario="${esc(h.id)}" class="${s === h ? 'active' : ''}" aria-pressed="${s === h}"><b><span class="id">${esc(h.id)}</span>${esc(h.title)}</b><small>${esc(h.status)}</small></button>`).join('') + '<p class="help">Select a scenario to inspect its relationships and controls. Step through an ordered path when supplied.</p>';
   $('map-title').textContent = s ? s.title : M.mapTitle;
-  $('map-description').textContent = s ? `${s.id} · ${s.status}${routeState() ? ' · ' + routeState().route.label : ''}` : M.mapDescription;
+  $('map-description').textContent = s ? `${s.id} · ${s.status}${route ? ' · ' + route.label : ''}` : M.mapDescription;
   if (Array.isArray(M.overviewEdges) && !state.context)
     $('map-description').textContent += s ? ' · Architecture context retained' : ' · Primary relationships';
   $('edge-context').textContent = state.context ? 'Fewer connections' : 'More connections';
@@ -169,14 +168,14 @@ function render() {
   $('trace-navigation').hidden = !s?.steps.length;
   const last = stop >= 0 ? stop : (s?.steps.length || 0) - 1;
   $('trace-navigation').innerHTML = `<button id="previous" aria-label="Previous path step" ${state.step <= 0 ? 'disabled' : ''}>← Previous</button><button id="next" aria-label="Next path step" ${!s?.steps.length || state.step >= last ? 'disabled' : ''}>Next →</button><button id="full" title="Clear the step highlight; keep the selected route and architecture visible" ${state.step < 0 ? 'disabled' : ''}>Clear step</button>`;
-  $('trace').innerHTML = renderTrace(s);
-  renderMap(); renderInspector(); hash(); panel.scrollTop = scroll; restoreFocus(focus);
+  $('trace').innerHTML = renderTrace(view, routing);
+  renderMap(view, routing); renderInspector(view); hash(); panel.scrollTop = scroll; restoreFocus(focus);
 }
-function renderInspector() {
-  const n = M.nodes.find(n => n.id === state.node), s = hypothesis();
+function renderInspector({scenario:s, roles}) {
+  const n = M.nodes.find(n => n.id === state.node);
   $('inspector').classList.toggle('hidden', !n);
   if (!n) return;
-  const role = sourceState().nodes.get(n.id);
+  const role = roles.nodes.get(n.id);
   $('inspector').innerHTML = `<button class="close" id="close-inspector">Close</button><div class="eyebrow">COMPONENT</div><h2>${esc(n.title)}</h2>${role ? `<p class="source-inspect" style="--source-fill:${role.fill};--source-ink:${role.ink}"><strong>${esc(role.label)}</strong>${role.items.map(item => `<br>${esc(item.label)}${item.authority ? `: ${esc(item.authority)}` : ''}`).join('')}</p>${refs([...new Set(role.items.flatMap(item => item.evidence))])}` : ''}<p>${esc(n.description)}</p>${s ? `<p><strong>${esc(s.id)} remains selected.</strong> ${esc(s.prerequisites)}</p>` : ''}${refs(n.evidence)}`;
 }
 function markerSvg(c, isBarrier, placement) {
@@ -188,12 +187,9 @@ function markerSvg(c, isBarrier, placement) {
   const center = [Math.max(x + 12, Math.min(px, x + w - 12)), Math.max(y, Math.min(py, y + h))];
   return `<g data-control-inspect="${esc(c.id)}" data-barrier="${isBarrier}" data-arrival="${isBarrier && e.arrival === true}" tabindex="0" role="button" aria-label="Inspect ${esc(c.title)}: ${esc(ControlEffects.caption(c))}" style="cursor:pointer"><title>${esc(ControlEffects.caption(c))}. ${esc(e.reason)} ${esc(e.conditions)}</title><path d="M${esc(px)} ${esc(py)} L${esc(center[0])} ${esc(center[1])}" stroke="${color}" stroke-width="1.2" stroke-dasharray="4 4" fill="none"/>${isBarrier && !e.arrival ? `<path d="M${esc(px - nx * 14)} ${esc(py - ny * 14)} L${esc(px + nx * 14)} ${esc(py + ny * 14)}" stroke="${color}" stroke-width="5"/><circle cx="${esc(px)}" cy="${esc(py)}" r="9" fill="${color}" stroke="white" stroke-width="2"/><path d="M${esc(px - 4)} ${esc(py)} h8" stroke="white" stroke-width="2"/>` : `<circle cx="${esc(px)}" cy="${esc(py)}" r="7" fill="white" stroke="${color}" stroke-width="2"/>`}<rect data-caption="${esc(placement.id)}" data-caption-kind="control" data-layout-unresolved="${placement.conflicts>0}" x="${esc(x)}" y="${esc(y)}" width="${esc(w)}" height="${esc(h)}" rx="7" fill="${c.kind === 'proposed' ? '#f7efff' : '#eaf6ef'}" stroke="${color}" stroke-width="1.5" ${c.kind === 'proposed' ? 'stroke-dasharray="5 3"' : ''}/><text x="${esc(x + 12)}" y="${esc(y + 18)}" fill="${color}" font-size="10" font-weight="700">${esc(ControlEffects.basis(c))}</text>${label.map((t, i) => `<text x="${esc(x + 12)}" y="${esc(y + 40 + i * placement.lineHeight)}" fill="${color}" font-size="16" font-weight="600">${esc(t)}</text>`).join('')}</g>`;
 }
-function renderMap() {
-  const focus = focusTarget(), s = hypothesis(), {blocker, stop} = effectState();
-  const inspected = selectedControl();
-  const selected = inspected || (!blocker ? applicableControls().find(c => c.kind === 'existing' && c.effect?.marker) : null);
-  const routing = routeState();
-  const roles = sourceState();
+function renderMap({scenario:s, roles, applicable, inspected, blocker, stop}, routing) {
+  const focus = focusTarget();
+  const selected = inspected || (!blocker ? applicable.find(c => c.kind === 'existing' && c.effect?.marker) : null);
   const path = s?.steps || [], edgesOnPath = new Map(path.map((t, i) => [t.edge, i]));
   const arrived = blocker?.effect.arrival === true;
   const visibleSteps = s ? state.step < 0 ? path.filter((t, i) => stop < 0 || i <= stop) : [path[state.step]] : [];
@@ -301,7 +297,7 @@ document.addEventListener('click', event => {
   else if (t.hasAttribute('data-panel')) { state.tab = t.dataset.panel; render(); }
   else if (t.hasAttribute('data-control-inspect')) { state.control = t.dataset.controlInspect; state.tab = 'controls'; document.querySelector('.detail-panel').scrollTop = 0; render(); }
   else if (t.hasAttribute('data-control')) {
-    const c = applicableControls().find(c => c.id === t.dataset.control);
+    const c = currentView().applicable.find(c => c.id === t.dataset.control);
     if (!c) return;
     if (c.kind === 'proposed') {
       const turnOff = state.proposal === c.id;
@@ -341,20 +337,23 @@ $('map').onpointermove = e => { if (!drag) return; const r = $('map').getBoundin
 $('map').onpointerup = $('map').onpointercancel = () => drag = null;
 function download(data, type, name) { const a = document.createElement('a'), url = URL.createObjectURL(new Blob([data], {type})); a.href = url; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
 function exportMapSvg() {
-  const clone = $('map').cloneNode(true), s = hypothesis(), {blocker, controls} = effectState(), c = selectedControl() || blocker || controls.find(item => item.effect.outcome === 'blocks' && item.effect.traffic === 'continues');
+  const clone = $('map').cloneNode(true);
+  const {scenario:s, route, roles, inspected, blocker, controls, continuing, hasContinuingBlock} = currentView();
+  const c = inspected || blocker || continuing[0];
+  const kinds = [...new Set([...roles.nodes.values()].map(role => role.kind))];
   clone.querySelector('#viewport').removeAttribute('transform');
   const qualifiedCaption = control => `${ControlEffects.basis(control)} · ${ControlEffects.caption(control)}`;
   const foot = [s ? `${s.id}: ${s.title} · ${s.status}` : M.title,
     Array.isArray(M.overviewEdges) && !state.context ? 'Primary architecture connections remain visible; additional connections are available in the HTML.' : '',
-    s && !routeState() && !s.steps.length ? 'Amber fill: related components; order unestablished · orange outline: scenario focus · teal: existing control · purple: proposed control' : 'Amber fill: on selected route · normal outline: transit · orange outline: scenario focus · teal: existing control · purple: proposed control',
-    [...new Set([...sourceState().nodes.values()].map(role => role.kind))].length ? 'Role fills: ' + [...new Set([...sourceState().nodes.values()].map(role => role.kind))].map(kind => `${SourceRoles.palette[kind].colorName}: ${SourceRoles.palette[kind].label}`).join(' · ') : '',
-    sourceState().jointRequirement,
-    ...sourceState().sources.map(source => `Threat source: ${source.label} (${SourceRoles.palette[source.kind].label}; ${SourceRoles.basis[source.basis]}${source.node === null ? '; not mapped on diagram' : ''}). Starting authority: ${source.authority}`),
-    routeState() ? `Documented flow: ${routeState().route.label}` : s && !s.steps.length ? (sourceState().selected?.relatedNodes ? 'Related components: supplied for selected starting position; order unestablished.' : 'Related components: shared scenario set; order unestablished.') : '',
-    s && applicableControls().some(item => item.effect?.outcome === 'blocks' && item.effect.traffic === 'continues') ? `Assessment context: ${s.summary}` : '',
-    selectedControl()?.nodes?.length ? `C badge: selected control locus for ${selectedControl().title}; not proof of enforcement.` : '',
+    s && !route && !s.steps.length ? 'Amber fill: related components; order unestablished · orange outline: scenario focus · teal: existing control · purple: proposed control' : 'Amber fill: on selected route · normal outline: transit · orange outline: scenario focus · teal: existing control · purple: proposed control',
+    kinds.length ? 'Role fills: ' + kinds.map(kind => `${SourceRoles.palette[kind].colorName}: ${SourceRoles.palette[kind].label}`).join(' · ') : '',
+    roles.jointRequirement,
+    ...roles.sources.map(source => `Threat source: ${source.label} (${SourceRoles.palette[source.kind].label}; ${SourceRoles.basis[source.basis]}${source.node === null ? '; not mapped on diagram' : ''}). Starting authority: ${source.authority}`),
+    route ? `Documented flow: ${route.label}` : s && !s.steps.length ? (roles.selected?.relatedNodes ? 'Related components: supplied for selected starting position; order unestablished.' : 'Related components: shared scenario set; order unestablished.') : '',
+    hasContinuingBlock ? `Assessment context: ${s.summary}` : '',
+    inspected?.nodes?.length ? `C badge: selected control locus for ${inspected.title}; not proof of enforcement.` : '',
     blocker ? `${qualifiedCaption(blocker)}: ${blocker.effect.label}. ${blocker.effect.conditions} ${blocker.effect.residual}` : '',
-    ...controls.filter(item => item.effect.outcome === 'blocks' && item.effect.traffic === 'continues').map(item => `${qualifiedCaption(item)}: ${item.effect.label}. ${item.effect.conditions} ${item.effect.residual}${blocker ? ' A separate barrier may stop the flow before this effect occurs.' : ''}`),
+    ...continuing.map(item => `${qualifiedCaption(item)}: ${item.effect.label}. ${item.effect.conditions} ${item.effect.residual}${blocker ? ' A separate barrier may stop the flow before this effect occurs.' : ''}`),
     c && c.id !== blocker?.id && !controls.some(item => item.id === c.id && item.effect.traffic === 'continues') ? `${qualifiedCaption(c)}: ${c.title}${c.effect ? `. ${c.effect.conditions} ${c.effect.residual}` : ''}` : '',
     !blocker && !c ? M.exportNote || 'Assessment evidence; no runtime validation implied.' : ''];
   const lines = foot.filter(Boolean).flatMap(line => SvgLayout.lines(line, M.canvas.width - 40, 14, 400, measureSvgText));
