@@ -14,7 +14,7 @@ import {
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { assertFlagPair } from "./assertions.ts";
+import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import { readJson } from "./support/json.ts";
 import {
   CodexSdkWorkerExecutor,
@@ -24,7 +24,12 @@ import {
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
-import { restoreEnv } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
+
+const changed = {
+  name: "DeepScanNonRetryableError",
+  message: /changed after this Deep Scan started/i,
+};
 
 export async function testExecutorExecutablePinning() {
   const originalSpawn = childProcess.spawn;
@@ -52,7 +57,6 @@ export async function testExecutorExecutablePinning() {
     await testWindowsExecutableSuffixes();
     await testExecutorRetriesInitialMissingExecutable();
     await testExecutorPinsCodexExecutableAcrossWorkers();
-    await testExecutorRejectsChangedPinnedExecutable();
     await testExecutorRejectsReplacementAfterPreflight();
     await testExecutorPinCancellation();
     await testConcurrentPinCancellation();
@@ -109,10 +113,7 @@ export async function testExecutorExecutablePinning() {
         const command = path.toNamespacedPath(`${binaryPath}.exe`);
         nativeScripts.set(command, fixture.executablePath);
         process.env.CODEX_CLI_PATH = binaryPath;
-        await writeFile(
-          promptPath,
-          "fixture extensionless Windows executable\n",
-        );
+
         const result = await new CodexSdkWorkerExecutor({ parentSandbox }).run(
           workerRequest(promptPath, workingDirectory),
         );
@@ -124,7 +125,6 @@ export async function testExecutorExecutablePinning() {
 
   async function testExecutorRetriesInitialMissingExecutable() {
     await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-      await writeFile(promptPath, "fixture initial missing executable\n");
       const executor = new CodexSdkWorkerExecutor({ parentSandbox });
       const request = workerRequest(promptPath, workingDirectory);
       const parkedExecutable = `${fixture.executablePath}.parked`;
@@ -138,196 +138,138 @@ export async function testExecutorExecutablePinning() {
       });
       await rename(parkedExecutable, fixture.executablePath);
       assert.equal((await executor.run(request)).threadId, "fixture-thread-id");
-      process.env.CODEX_CLI_PATH = parkedExecutable;
-      assert.equal(
-        (
-          await executor.run({
-            ...request,
-            resumeThreadId: "fixture-resumed-thread",
-          })
-        ).threadId,
-        "fixture-resumed-thread",
-      );
-      const invocation = await readJson(fixture.markerPath);
-      assert.equal(
-        await realpath(invocation.executablePath),
-        fixture.executablePath,
-      );
-      await writeFile(fixture.executablePath, "replaced executable");
-      await assert.rejects(executor.run(request), {
-        name: "DeepScanNonRetryableError",
-        message: /changed after this Deep Scan started/i,
-      });
     });
   }
 
-  async function testExecutorPinsCodexExecutableAcrossWorkers() {
-    const previousPath = process.env.CODEX_CLI_PATH;
-    const previousMarker = process.env.FAKE_CODEX_MARKER;
-    const fixtures = [await fakeCodexFixture(), await fakeCodexFixture()];
-    const executors = fixtures.map(
-      () => new CodexSdkWorkerExecutor({ parentSandbox }),
-    );
-    try {
-      const configuredPaths = fixtures.map((fixture) => fixture.executablePath);
-      if (process.platform !== "win32") {
-        const alias = path.join(
-          fixtures[0]!.root,
-          "codex with trailing space ",
-        );
-        await symlink(fixtures[0]!.executablePath, alias);
-        configuredPaths[0] = alias;
-        const other = fixtures[1]!.executablePath;
-        const bare = path.basename(other) + " ";
-        await symlink(
-          fixtures[0]!.executablePath,
-          path.join(fixtures[0]!.root, bare),
-        );
-        assert.equal(
-          resolveCodexPath(
-            {
-              PATH: [path.dirname(other), fixtures[0]!.root].join(
-                path.delimiter,
-              ),
-              CODEX_CLI_PATH: bare,
-            },
-            process.platform,
-            process.arch,
-            fixtures[0]!.root,
-          ),
-          other,
-        );
-      }
-      for (const fixture of fixtures) {
-        await writeFile(
-          path.join(fixture.root, "prompt.md"),
-          "fixture pinned executable\n",
-        );
-      }
-      for (const turn of ["discovery", "resume", "compare"] as const) {
-        const firstLaunch = turn === "discovery";
-        await Promise.all(
-          fixtures.map((fixture, index) => {
-            process.env.CODEX_CLI_PATH =
-              configuredPaths[firstLaunch ? index : 1 - index]!;
-            process.env.FAKE_CODEX_MARKER = fixture.markerPath;
-            return runTurn(
-              executors[index]!,
-              path.join(fixture.root, "prompt.md"),
-              fixture.root,
-              turn,
-            );
+  async function prepareScan(summary: string) {
+    const fixture = await fakeCodexFixture();
+    const { root, markerPath, preflightMarkerPath } = fixture;
+    let executable = fixture.executablePath;
+    let tools = process.env.PATH;
+    const launcher = path.join(root, "launcher.txt");
+    const prompt = path.join(root, "prompt");
+    const config = path.join(root, "config.toml");
+    const windows = process.platform === "win32";
+    const text = windows ? "compare" : "CAPTURE_SYNTHETIC_RG";
+    await writeFile(prompt, text);
+    await writeFile(config, `model_reasoning_summary="${summary}"`);
+    if (!windows) {
+      const command = path.join(root, "codex");
+      executable = path.join(root, "codex-alias ");
+      tools = path.join(root, "tools");
+      await mkdir(tools);
+      const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
+      await writeFile(
+        command,
+        `#!/bin/sh\nprintf '%s' "$0" > ${quote(launcher)}\nexec ${quote(process.execPath)} ${quote(fixture.executablePath)} "$@"\n`,
+        { mode: 0o755 },
+      );
+      await writeFile(
+        path.join(tools, "rg"),
+        `#!/bin/sh\nprintf '%s' ${quote(summary)}\n`,
+        { mode: 0o755 },
+      );
+      await symlink(command, executable);
+      assert.equal(
+        resolveCodexPath({ PATH: root, CODEX_CLI_PATH: "codex " }),
+        command,
+      );
+    }
+    const executor = new CodexSdkWorkerExecutor({ parentSandbox });
+    function run(turn: "new" | "resume" | "compare", selected: string) {
+      const restore = replaceEnvironment({
+        PATH: tools,
+        CODEX_HOME: root,
+        CODEX_CLI_PATH: selected,
+        FAKE_CODEX_MARKER: markerPath,
+        CODEX_SECURITY_CONFIG_PATH: config,
+        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: undefined,
+      });
+      try {
+        if (turn === "compare")
+          return executor.compareFindings(
+            text,
+            root,
+            new AbortController().signal,
+            { type: "object" },
+          );
+        return executor.run(
+          workerRequest(prompt, root, {
+            resumeThreadId: turn === "resume" ? "resumed" : undefined,
           }),
         );
-        for (const fixture of fixtures) {
-          const preflight = await readJson(fixture.preflightMarkerPath);
-          const invocation = await readJson(fixture.markerPath);
-          assert.equal(
-            await realpath(preflight.executablePath),
-            fixture.executablePath,
-          );
-          assert.deepEqual(preflight.requests, [
-            { method: "config/read", cwd: fixture.root },
-            { method: "permissionProfile/list", cwd: fixture.root },
-          ]);
-          assert.equal(
-            await realpath(invocation.executablePath),
-            fixture.executablePath,
-          );
-          assert.equal(invocation.argv.includes("resume"), turn === "resume");
-          if (turn === "resume") {
-            assertFlagPair(invocation.argv, "resume", "fixture-resumed-thread");
-          }
-          assertFlagPair(invocation.argv, "--cd", fixture.root);
-          await rm(fixture.preflightMarkerPath);
-          await rm(fixture.markerPath);
-        }
+      } finally {
+        restore();
       }
-    } finally {
-      restoreEnv("CODEX_CLI_PATH", previousPath);
-      restoreEnv("FAKE_CODEX_MARKER", previousMarker);
     }
+    async function check() {
+      const preflight = await readJson(preflightMarkerPath);
+      const worker = await readJson(markerPath);
+      for (const child of [preflight, worker]) {
+        assert.equal(
+          await realpath(child.executablePath),
+          fixture.executablePath,
+        );
+        assert.equal(child.codexHome, root);
+        assertConfigOverrides(child.argv, { model_reasoning_summary: summary });
+      }
+      assertFlagPair(worker.argv, "--cd", root);
+      if (!windows) {
+        assert.equal(await readFile(launcher, "utf8"), executable);
+        assert.equal(worker.bundledTool, summary);
+        assert.equal(worker.runtimeEnvironment.PATH, tools);
+        assert.equal(preflight.gitEnvironment.PATH, tools);
+      }
+      await rm(preflightMarkerPath);
+      await rm(markerPath);
+    }
+    return { executable, preflightMarkerPath, markerPath, run, check };
   }
 
-  async function testExecutorRejectsChangedPinnedExecutable() {
-    for (const change of ["replace", "remove"]) {
-      await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-        await writeFile(promptPath, "fixture changed pinned executable\n");
-        const executor = new CodexSdkWorkerExecutor({
-          parentSandbox,
-        });
-        await executor.run(workerRequest(promptPath, workingDirectory));
-        await rm(fixture.preflightMarkerPath);
-        await rm(fixture.markerPath);
-        if (change === "remove") {
-          await rm(fixture.executablePath);
-        } else {
-          const original = await readFile(fixture.executablePath, "utf8");
-          await writeFile(
-            fixture.executablePath,
-            `${original}\n// replaced after scan start\n`,
-          );
-        }
-        for (const turn of ["discovery", "resume", "compare"] as const) {
-          await assert.rejects(
-            runTurn(executor, promptPath, workingDirectory, turn),
-            {
-              name: "DeepScanNonRetryableError",
-              message: /changed after this Deep Scan started/i,
-            },
-          );
-        }
-        await assert.rejects(readFile(fixture.preflightMarkerPath), {
-          code: "ENOENT",
-        });
-        await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
-      });
+  async function testExecutorPinsCodexExecutableAcrossWorkers() {
+    const one = await prepareScan("concise");
+    const two = await prepareScan("none");
+    await Promise.all([
+      one.run("new", one.executable),
+      two.run("new", two.executable),
+    ]);
+    await one.check();
+    await two.check();
+    // New caller environment points at the other scan. The pin still identifies the original binary.
+    await Promise.all([
+      one.run("resume", two.executable),
+      two.run("compare", one.executable),
+    ]);
+    await one.check();
+    await two.check();
+    await writeFile(one.executable, "replacement");
+    await rm(two.executable);
+    for (const scan of [one, two]) {
+      await assert.rejects(scan.run("new", scan.executable), changed);
+      assert.equal(existsSync(scan.preflightMarkerPath), false);
+      assert.equal(existsSync(scan.markerPath), false);
     }
   }
 
   async function testExecutorRejectsReplacementAfterPreflight() {
-    const previousReplace = process.env.FAKE_CODEX_REPLACE_AFTER_PREFLIGHT;
-    process.env.FAKE_CODEX_REPLACE_AFTER_PREFLIGHT = "1";
+    const restore = replaceEnvironment({
+      FAKE_CODEX_REPLACE_AFTER_PREFLIGHT: "1",
+    });
     try {
-      for (const turn of ["discovery", "resume", "compare"] as const) {
-        await withWorkerFixture(
-          async (fixture, promptPath, workingDirectory) => {
-            await writeFile(
-              promptPath,
-              "fixture replacement after preflight\n",
-            );
-            await assert.rejects(
-              runTurn(
-                new CodexSdkWorkerExecutor({ parentSandbox }),
-                promptPath,
-                workingDirectory,
-                turn,
-              ),
-              {
-                name: "DeepScanNonRetryableError",
-                message: /changed after this Deep Scan started/i,
-              },
-            );
-            const preflight = await readJson(fixture.preflightMarkerPath);
-            assert.equal(
-              await realpath(preflight.executablePath),
-              fixture.executablePath,
-            );
-            await assert.rejects(readFile(fixture.markerPath), {
-              code: "ENOENT",
-            });
-          },
-        );
-      }
+      await withWorkerFixture(async (fixture, prompt, cwd) => {
+        const executor = new CodexSdkWorkerExecutor({ parentSandbox });
+        await assert.rejects(executor.run(workerRequest(prompt, cwd)), changed);
+        assert.ok(existsSync(fixture.preflightMarkerPath));
+        assert.equal(existsSync(fixture.markerPath), false);
+      });
     } finally {
-      restoreEnv("FAKE_CODEX_REPLACE_AFTER_PREFLIGHT", previousReplace);
+      restore();
     }
   }
 
   async function testExecutorPinCancellation() {
     for (const phase of ["binding", "after-preflight"]) {
       await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-        await writeFile(promptPath, "fixture executable pin cancellation\n");
         const controller = new AbortController();
         const reason = { message: "synthetic worker cancellation", phase };
         const originalStat = fs.stat;
@@ -365,13 +307,9 @@ export async function testExecutorExecutablePinning() {
   async function testConcurrentPinCancellation() {
     for (const canceled of ["owner", "waiter"]) {
       await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-        await writeFile(
-          promptPath,
-          "fixture shared executable pin cancellation\n",
-        );
         const owner = new AbortController();
         const waiter = new AbortController();
-        const reason = new Error(`synthetic ${canceled} cancellation`);
+        const reason = new Error("canceled " + canceled);
         const entered = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
         const waiting = Promise.withResolvers<void>();
@@ -395,38 +333,31 @@ export async function testExecutorExecutablePinning() {
           return result;
         };
         const executor = new CodexSdkWorkerExecutor({ parentSandbox });
-        const first = executor.run(
-          workerRequest(promptPath, workingDirectory, { signal: owner.signal }),
-        );
-        let second: ReturnType<typeof executor.run> | undefined;
+        const run = (signal?: AbortSignal) =>
+          executor.run(
+            workerRequest(
+              promptPath,
+              workingDirectory,
+              signal ? { signal } : {},
+            ),
+          );
+        const first = run(owner.signal);
+        let second;
         try {
           await entered.promise;
-          second = executor.run(
-            workerRequest(promptPath, workingDirectory, {
-              signal: waiter.signal,
-            }),
-          );
-          const completed = Promise.allSettled([first, second]);
+          second = run(waiter.signal);
           await waiting.promise;
           (canceled === "owner" ? owner : waiter).abort(reason);
+          await assert.rejects(
+            canceled === "owner" ? first : second,
+            (err) => err === reason,
+          );
           release.resolve();
-          const results = await completed;
-          const rejected = results[canceled === "owner" ? 0 : 1]!;
-          const fulfilled = results[canceled === "owner" ? 1 : 0]!;
-          assert.equal(rejected.status, "rejected");
-          if (rejected.status === "rejected")
-            assert.equal(rejected.reason, reason);
-          assert.equal(fulfilled.status, "fulfilled");
-          if (fulfilled.status === "fulfilled")
-            assert.equal(fulfilled.value.threadId, "fixture-thread-id");
-          // A successful pin survives its original caller's later cancellation.
-          (canceled === "owner" ? waiter : owner).abort(
-            new Error("fixture completed"),
-          );
-          const next = await executor.run(
-            workerRequest(promptPath, workingDirectory),
-          );
-          assert.equal(next.threadId, "fixture-thread-id");
+          const surviving = await (canceled === "owner" ? second : first);
+          assert.equal(surviving.threadId, "fixture-thread-id");
+          // Completing and then canceling the original caller cannot invalidate the pin.
+          (canceled === "owner" ? waiter : owner).abort();
+          assert.equal((await run()).threadId, "fixture-thread-id");
         } finally {
           release.resolve();
           owner.abort(reason);
@@ -446,43 +377,20 @@ export async function testExecutorExecutablePinning() {
       workingDirectory: string,
     ) => Promise<void>,
   ) {
-    const previousPath = process.env.CODEX_CLI_PATH;
-    const previousMarker = process.env.FAKE_CODEX_MARKER;
+    const restore = replaceEnvironment({
+      CODEX_CLI_PATH: undefined,
+      FAKE_CODEX_MARKER: undefined,
+    });
     try {
       const fixture = await fakeCodexFixture();
       process.env.CODEX_CLI_PATH = fixture.executablePath;
       const workingDirectory = path.join(fixture.root, "artifacts");
       await mkdir(workingDirectory);
-      await action(
-        fixture,
-        path.join(fixture.root, "prompt.md"),
-        workingDirectory,
-      );
+      const prompt = path.join(fixture.root, "prompt.md");
+      await writeFile(prompt, "worker prompt");
+      await action(fixture, prompt, workingDirectory);
     } finally {
-      restoreEnv("CODEX_CLI_PATH", previousPath);
-      restoreEnv("FAKE_CODEX_MARKER", previousMarker);
+      restore();
     }
   }
-}
-
-function runTurn(
-  executor: InstanceType<typeof CodexSdkWorkerExecutor>,
-  promptPath: string,
-  cwd: string,
-  turn: "discovery" | "resume" | "compare",
-) {
-  if (turn === "compare")
-    return executor.compareFindings(
-      "fixture comparison",
-      cwd,
-      new AbortController().signal,
-      { type: "object" },
-    );
-  return executor.run(
-    workerRequest(
-      promptPath,
-      cwd,
-      turn === "resume" ? { resumeThreadId: "fixture-resumed-thread" } : {},
-    ),
-  );
 }

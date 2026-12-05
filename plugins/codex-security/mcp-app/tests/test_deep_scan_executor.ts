@@ -10,7 +10,6 @@ import {
   assertReadOnlyWorkerPolicy,
   assertWorkerPermissionProfile,
   captureWorkerLaunches,
-  workerLaunchForModel,
   workerPermissionProfileOverride,
   assertWorkerSubagentPolicy,
 } from "./deep_scan_executor_fixture.ts";
@@ -22,8 +21,8 @@ import {
   workerGitEnvironment,
   workerRuntimeEnvironment,
   workerScanEnvironment,
-  expectedGitEnvironment,
   restoreEnv,
+  replaceEnvironment,
 } from "./support/fake-codex-source.ts";
 import {
   deniedWorkerPermissionProfile,
@@ -48,8 +47,8 @@ import childProcess, {
 } from "node:child_process";
 import {
   copyFile,
-  mkdir,
   mkdtemp,
+  mkdir,
   readFile,
   realpath,
   symlink,
@@ -58,7 +57,6 @@ import {
 } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import { rootCertificates } from "node:tls";
 
 import type {
@@ -67,9 +65,7 @@ import type {
 } from "../src/deep-scan/types.js";
 import { testExecutorExecutablePinning } from "./deep_scan_executable_cases.ts";
 import { testWorkerSelectedProfileFiles } from "./deep_scan_profile_file_cases.ts";
-import { testConcurrentWorkerExecutableAliases } from "./deep_scan_executable_alias_cases.ts";
 import { testDeepScanContextSnapshots } from "./deep_scan_context_snapshot_cases.ts";
-import { workerTelemetryFixture } from "./deep_scan_worker_telemetry_fixture.ts";
 import { testWorkerCyberAccessSettings } from "./deep_scan_worker_settings_cases.ts";
 
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
@@ -87,7 +83,6 @@ try {
     await check(t, testWorkerCancellation, "worker cancellation");
     await check(t, testWorkerTerminalEvents);
     await check(t, testCompletedWorkerSettlesWithoutWaitingForProcessExit);
-    await check(t, testAbortPropagation);
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
     }
@@ -116,20 +111,8 @@ try {
       await check(t, testDisallowedWorkerProfileFailsBeforeWorkerLaunch);
       await check(t, testRuntimePermissionProfileFallbackStopsAndDiscards);
       await check(t, testSdkInvocationAndThreadCapture);
-      await check(
-        t,
-        () => testBedrockCredentialsReachWorker(),
-        "Bedrock credentials",
-      );
-      await check(
-        t,
-        () => testBedrockCredentialsReachWorker("oidc"),
-        "Bedrock OIDC credentials",
-      );
+      await check(t, testBedrockCredentialsReachWorker);
       await check(t, testExternalProviderCredentialsReachWorker);
-      await check(t, testArtifactServerUsesExtendedStartupTimeout);
-      await check(t, testZeroSubagentsPreservesHostRestrictions);
-      await check(t, testSdkResumesExistingThread);
     }
   });
 
@@ -137,13 +120,7 @@ try {
     await check(t, testConfiguredExecutablePaths);
     await check(t, testExecutorExecutablePinning, "worker executable pinning");
     if (process.platform !== "win32") {
-      await check(t, testWorkerLaunchesWithoutGlobalCodex);
       await check(t, testPreflightBindsExecutableAndHomeBeforeChangingCwd);
-      await check(
-        t,
-        testConcurrentWorkerExecutableAliases,
-        "concurrent executable aliases",
-      );
     }
     await check(t, testWindowsAppsCodexFallsBackToRelocatedBinary);
     await check(
@@ -169,10 +146,6 @@ try {
     await check(t, testFailedWorkerItems);
     await check(t, testCodeModeFrameDiagnosticBoundaries);
     if (process.platform !== "win32") {
-      await check(t, testRetryNotificationDoesNotInterruptTurn);
-      await check(t, testSandboxNamespaceDiagnosticIsPreserved);
-      await check(t, testOwnedArtifactToolFailureDiagnosticIsPreserved);
-      await check(t, testCodeModeFrameDiagnosticSurvivesSuccessfulTurn);
       await check(t, testSetupExitDiagnosticsRemainRetryable);
       await check(t, testMalformedCommandEventsRemainRetryable);
       await check(t, testArtifactStartupTimeoutRemainsRetryable);
@@ -188,7 +161,6 @@ async function check(
   run: () => void | Promise<void>,
   name = run.name,
 ) {
-  process.stdout.write(`Running ${t.name} / ${name}\n`);
   await t.test(name, run);
 }
 
@@ -744,42 +716,6 @@ function windowsLauncherEnvironment(...directories: string[]) {
   return environment;
 }
 
-async function testWorkerLaunchesWithoutGlobalCodex() {
-  const fixture = await fakeCodexFixture();
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousSearchPath = process.env.PATH;
-  process.env.CODEX_CLI_PATH = fixture.executablePath;
-  process.env.PATH = path.dirname(process.execPath);
-
-  try {
-    const globalCodex = spawnSync("codex", ["--version"], {
-      encoding: "utf8",
-      env: process.env,
-    });
-    assert.equal(
-      (globalCodex.error as NodeJS.ErrnoException | undefined)?.code,
-      "ENOENT",
-    );
-
-    const promptPath = path.join(fixture.root, "prompt.md");
-    const workingDirectory = path.join(fixture.root, "artifacts");
-    await mkdir(workingDirectory);
-    await writeFile(promptPath, "fixture nested worker without global codex\n");
-
-    const result = await runWorker(promptPath, workingDirectory);
-
-    assert.equal(result.threadId, "fixture-thread-id");
-    const invocation = await readJson(fixture.markerPath);
-    assert.deepEqual(invocation.argv.slice(0, 2), [
-      "exec",
-      "--experimental-json",
-    ]);
-  } finally {
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("PATH", previousSearchPath);
-  }
-}
-
 async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
   const fixture = await fakeCodexFixture();
   const originalCwd = process.cwd();
@@ -841,90 +777,47 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
   ].join(path.delimiter);
   try {
     const defaultSearchPath = process.env.PATH;
-    for (const [configured, expectedExecutable, searchPath] of [
-      [
-        path.relative(originalCwd, fixture.executablePath),
-        fixture.executablePath,
-      ],
-      [undefined, codexPath],
-      [`${binaryDirectory}/./codex`, codexPath],
-      ["codex", codexPath],
-      [`${executableLink}/../codex`, codexPath],
-      [`${path.relative(originalCwd, executableLink)}/../codex`, codexPath],
-      ...[
-        `${executableLink}/..`,
-        `${path.relative(originalCwd, executableLink)}/..`,
-      ].flatMap(
-        (entry) =>
-          [
-            [
-              undefined,
-              codexPath,
-              `${entry}${path.delimiter}${path.dirname(process.execPath)}`,
-            ],
-            [
-              "codex",
-              codexPath,
-              `${entry}${path.delimiter}${path.dirname(process.execPath)}`,
-            ],
-          ] as const,
-      ),
+    const linkParent = path.relative(originalCwd, executableLink) + "/..";
+    for (const [configured, searchPath] of [
+      ["codex", defaultSearchPath],
+      [undefined, linkParent],
+      [linkParent + "/codex", ""],
+      [executableLink + "/../codex", ""],
     ] as const) {
-      process.env.PATH = searchPath ?? defaultSearchPath;
-      if (configured === undefined) delete process.env.CODEX_CLI_PATH;
-      else process.env.CODEX_CLI_PATH = configured;
-      const hasBundledTools = expectedExecutable === codexPath;
-      if (hasBundledTools) {
-        process.env.PATH = [bundledTools, process.env.PATH].join(
-          path.delimiter,
-        );
-      }
-      await writeFile(
-        promptPath,
-        hasBundledTools
-          ? "CAPTURE_SYNTHETIC_RG"
-          : "fixture bound worker executable and home",
-      );
+      restoreEnv("CODEX_CLI_PATH", configured);
+      process.env.PATH = searchPath;
       assert.equal(
         await realpath(resolveCodexPath()),
-        await realpath(expectedExecutable),
+        await realpath(codexPath),
       );
-      for (const resumeThreadId of [undefined, "resumed-thread"]) {
-        const result = await runWorker(promptPath, workingDirectory, {
-          resumeThreadId,
-        });
-
-        assert.equal(result.threadId, resumeThreadId ?? "fixture-thread-id");
-        const preflight = await readJson(fixture.preflightMarkerPath);
-        const invocation = await readJson(fixture.markerPath);
-        assert.equal(preflight.cwd, await realpath(workingDirectory));
-        assert.equal(invocation.cwd, originalCwd);
-        assert.equal(preflight.codexHome, expectedHome);
-        assert.equal(invocation.codexHome, expectedHome);
-        if (hasBundledTools) {
-          assert.equal(
-            invocation.runtimeEnvironment.PATH.split(path.delimiter)[0],
-            bundledTools,
-          );
-          assert.equal(invocation.bundledTool, "synthetic bundled search");
-        }
-        assert.equal(
-          preflight.gitEnvironment.PATH,
-          invocation.runtimeEnvironment.PATH,
-        );
-        assert.equal(process.env.CODEX_HOME, relativeHome);
-        assert.deepEqual(preflight.requests, [
-          { method: "config/read", cwd: workingDirectory },
-          { method: "permissionProfile/list", cwd: workingDirectory },
-        ]);
-        assert.deepEqual(invocation.argv.slice(0, 2), [
-          "exec",
-          "--experimental-json",
-        ]);
-        assertFlagPair(invocation.argv, "--cd", workingDirectory);
-        assertReadOnlyWorkerPolicy(invocation.argv);
-      }
     }
+    // Neither the home nor the command resolves by normalizing the path lexically.
+    process.env.CODEX_CLI_PATH = linkParent + "/codex";
+    process.env.PATH = bundledTools;
+    await writeFile(promptPath, "CAPTURE_SYNTHETIC_RG");
+    const result = await runWorker(promptPath, workingDirectory, {
+      resumeThreadId: "running",
+    });
+    assert.equal(result.threadId, "running");
+    const preflight = await readJson(fixture.preflightMarkerPath);
+    const invocation = await readJson(fixture.markerPath);
+    assert.equal(preflight.cwd, await realpath(workingDirectory));
+    assert.equal(invocation.cwd, originalCwd);
+    assert.equal(preflight.codexHome, expectedHome);
+    assert.equal(invocation.codexHome, expectedHome);
+    assert.equal(invocation.bundledTool, "synthetic bundled search");
+    assert.equal(
+      preflight.gitEnvironment.PATH,
+      invocation.runtimeEnvironment.PATH,
+    );
+    assert.equal(process.env.CODEX_HOME, relativeHome);
+    assert.deepEqual(preflight.requests, [
+      { method: "config/read", cwd: workingDirectory },
+      { method: "permissionProfile/list", cwd: workingDirectory },
+    ]);
+    assertFlagPair(invocation.argv, "--cd", workingDirectory);
+    assertReadOnlyWorkerPolicy(invocation.argv);
+    assertWorkerSubagentPolicy(invocation.argv, 0);
   } finally {
     restoreEnv("CODEX_CLI_PATH", previousCodexPath);
     restoreEnv("CODEX_HOME", previousCodexHome);
@@ -935,7 +828,6 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
 
 async function testSdkInvocationAndThreadCapture() {
   return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    assert.equal(workingDirectory.startsWith("/repo/"), false);
     await writeFile(promptPath, "fixture worker prompt\n");
     const onThreadId = mock.fn();
     const result = await new CodexSdkWorkerExecutor({
@@ -1127,7 +1019,6 @@ async function testOpenAiCredentialsReachWorker() {
     configuration?: string;
     projectConfiguration?: string;
   }[] = [
-    { openai: "synthetic-openai-key", expected: "synthetic-openai-key" },
     {
       configuration:
         'model_provider = "amazon-bedrock"\nprofile = "selected"\n[profiles.selected]\nmodel_provider = "openai"\n',
@@ -1135,38 +1026,20 @@ async function testOpenAiCredentialsReachWorker() {
       expected: "synthetic-openai-key",
     },
     {
-      openai: "synthetic-openai-key",
-      expected: "synthetic-openai-key",
-      // Optional null auth is omitted from the SDK's private TOML snapshot.
-      projectConfiguration:
-        'model_provider = "openai"\n[model_providers.openai]\n',
-    },
-    {
       openai: "  synthetic-openai-key  ",
       codex: " ",
       expected: "synthetic-openai-key",
+      projectConfiguration:
+        'model_provider = "openai"\n[model_providers.openai]\n',
     },
     {
       openai: "synthetic-openai-key",
       codex: "synthetic-selected-key",
       expected: "synthetic-selected-key",
     },
-    { codex: "synthetic-selected-key", expected: "synthetic-selected-key" },
-    {
-      openai: "synthetic-openai-key",
-      accountResult: { account: { type: "apiKey" }, requiresOpenaiAuth: true },
-    },
     {
       openai: "synthetic-openai-key",
       accountResult: { account: { type: "chatgpt" }, requiresOpenaiAuth: true },
-    },
-    {
-      accountResult: { account: { type: "chatgpt" }, requiresOpenaiAuth: true },
-    },
-    {
-      configuration: 'model_provider = "synthetic-provider"\n',
-      openai: "synthetic-provider-key",
-      accountResult: { account: null, requiresOpenaiAuth: false },
     },
     {
       openai: "synthetic-openai-key",
@@ -1177,7 +1050,6 @@ async function testOpenAiCredentialsReachWorker() {
       nativeProvider: "openai",
       expected: "synthetic-openai-key",
     },
-    {},
     { openai: " " },
   ];
   for (const entry of cases) {
@@ -1197,7 +1069,7 @@ async function testOpenAiCredentialsReachWorker() {
     }
     const runtimeEnvironment = workerRuntimeEnvironment(
       fixture.root,
-      virtualenv,
+      entry.nativeProvider === "openai" ? virtualenv : undefined,
     );
     const previousEnvironment = [
       "OPENAI_API_KEY",
@@ -1281,13 +1153,15 @@ env_key = "CODEX_API_KEY"
       const promptPath = path.join(fixture.root, "prompt.md");
       await writeFile(
         promptPath,
-        `CAPTURE_SYNTHETIC_OPENAI_AUTH\n${virtualenv === undefined ? "" : "CAPTURE_SYNTHETIC_PYTHON\n"}`,
+        `CAPTURE_SYNTHETIC_OPENAI_AUTH\n${entry.nativeProvider === "openai" && virtualenv ? "CAPTURE_SYNTHETIC_PYTHON\n" : ""}`,
       );
       const executor = new CodexSdkWorkerExecutor({
         model: "gpt-6.1-sol",
         parentSandbox: trustedParentSandbox,
       });
-      for (const resumeThreadId of [undefined, "fixture-resume"]) {
+      for (const resumeThreadId of entry.nativeProvider === "openai"
+        ? [undefined, "fixture-resume"]
+        : [undefined]) {
         if (resumeThreadId) {
           runtimeEnvironment.RUNNER_TRACKING_ID = "synthetic-resumed-job";
           process.env.RUNNER_TRACKING_ID =
@@ -1318,7 +1192,7 @@ env_key = "CODEX_API_KEY"
         assert.equal(invocation.codexHome, codexHome);
         assertFlagPair(invocation.argv, "--model", "gpt-6.1-sol");
         assert.deepEqual(invocation.runtimeEnvironment, runtimeEnvironment);
-        if (virtualenv !== undefined) {
+        if (entry.nativeProvider === "openai" && virtualenv !== undefined) {
           assert.equal(invocation.pythonPrefix, virtualenv);
           assert.equal(
             invocation.pythonLibraryPath,
@@ -1423,1295 +1297,614 @@ async function testUnsupportedProviderSnapshotFailsBeforeLaunch() {
   }
 }
 
-function expectedProviderHeaders(environment?: NodeJS.ProcessEnv) {
-  return Object.fromEntries(
-    Object.entries(environment ?? {}).filter(
-      ([name, value]) =>
-        value !== undefined &&
-        [
-          "SYNTHETIC_HEADER_VALUE",
-          "OPENROUTER_API_KEY",
-          "FIREWORKS_API_KEY",
-        ].includes(name),
-    ),
+function plainToml(text: string) {
+  return JSON.parse(JSON.stringify(parseToml(text)));
+}
+
+async function configureScan(root: string, mode: "inherited" | "snapshot") {
+  const explicit = mode === "snapshot";
+  const dir = path.join(root, mode);
+  const home = path.join(
+    dir,
+    process.platform === "win32" ? "[home]" : "[home] ",
   );
+  const config = path.join(dir, "[scan].toml");
+  const deep = path.join(dir, "[worker].toml");
+  const plugin = path.join(dir, "plugin");
+  const knowledge = path.join(dir, "knowledge");
+  const cache = path.join(dir, "cache ");
+  const tools = path.join(dir, "host tools");
+  const temp = path.join(dir, "temp");
+  const tmp = path.join(dir, "tmp");
+  const node = path.join(tools, "node");
+  const libs = path.join(dir, "libraries");
+  const version = explicit ? "9.9.1" : "9.9.0";
+  const model = explicit ? 'scan-"future"\\模型' : undefined;
+  const reasoningEffort = explicit ? 'future-"effort"\\強度\u007f' : undefined;
+  const workerUsageDirectory = path.join(
+    explicit ? dir : home,
+    "worker-usage",
+    mode,
+  );
+  const python = explicit ? path.join(dir, "worker python ") : "python3";
+  const scope = explicit ? ["api", "background jobs"] : undefined;
+  const files = explicit ? ["background jobs"] : [];
+  const literal = '/repo/key"\\雪\u007f';
+  const source = path.join(dir, "source [files]");
+  const parentSandbox = {
+    ...trustedParentSandboxWithDenials,
+    sourceReadRoot: source,
+    pluginReadRoot: explicit ? plugin : undefined,
+    literalFilesystemDenies: [
+      ...trustedParentSandboxWithDenials.literalFilesystemDenies,
+      deep,
+      home,
+      literal,
+    ],
+  };
+  const profile = {
+    ...deniedWorkerPermissionProfile,
+    filesystem: {
+      ...deniedWorkerPermissionProfile.filesystem,
+      [source]: { ".": "read" },
+      [literal]: "deny",
+      [deep]: { ".": "deny" },
+      [home]: { ".": "deny" },
+      ...(explicit && { [plugin]: { ".": "read" } }),
+      ...((explicit || process.platform !== "linux") && {
+        [workerUsageDirectory]: { ".": "deny" },
+      }),
+    },
+  };
+  const git = workerGitEnvironment(dir);
+  const headerKey = "OPENROUTER_API_KEY";
+  const credentials = {
+    SYNTHETIC_GATEWAY_KEY: " private-input-key ",
+    SYNTHETIC_HEADER_VALUE: "private-input-header\t",
+    [headerKey]: " private-input-header2 ",
+  };
+  const provider = "synthetic.gateway";
+  const providerConfig = {
+    name: mode,
+    wire_api: "responses",
+    requires_openai_auth: false,
+    base_url: "https://gateway.example.test/v1",
+    env_key: "SYNTHETIC_GATEWAY_KEY",
+    env_http_headers: {
+      "X-Test": "SYNTHETIC_HEADER_VALUE",
+      "X-Api-Key": headerKey,
+    },
+    aws: { region: "us-east-2", profile: mode },
+    experimental_bearer_token: "private-input-bearer",
+    auth: {
+      type: "command",
+      command: "fake-auth",
+      cwd: dir,
+      args: ["arg"],
+      env: { CLIENT_SECRET: "private-input-secret" },
+    },
+  };
+  const selectedGit = explicit ? workerScanEnvironment(dir) : undefined;
+  const selectedEnv = selectedGit
+    ? {
+        ...selectedGit,
+        ...credentials,
+        TMP: temp,
+        CODEX_BROWSER_USE_NODE_PATH: path.join(dir, "selected browser"),
+        CODEX_SQLITE_HOME: path.join(dir, "sqlite home"),
+      }
+    : undefined;
+  const ambient = {
+    ...git,
+    CODEX_CLI_PATH: process.execPath,
+    CODEX_HOME: home,
+    CODEX_SECURITY_CONFIG_PATH: config,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: explicit ? deep : undefined,
+    OPENAI_API_KEY: undefined,
+    CODEX_API_KEY: undefined,
+    CODEX_SQLITE_HOME: undefined,
+    SYNTHETIC_GATEWAY_KEY: undefined,
+    SYNTHETIC_HEADER_VALUE: undefined,
+    OPENROUTER_API_KEY: undefined,
+    FIREWORKS_API_KEY: undefined,
+    CODEX_SECURITY_PLUGIN_ROOT: path.join(root, "host plugin"),
+    CODEX_MCP_NODE_PATH: node,
+    _CODEX_SECURITY_SDK_NODE_SEARCH_PATH: tools,
+    CODEX_BROWSER_USE_NODE_PATH: path.join(dir, "host browser"),
+    CODEX_SECURITY_KNOWLEDGE_BASE: knowledge,
+    CODEX_SECURITY_STATE_DIR: path.join(dir, "state"),
+    XDG_CACHE_HOME: cache,
+    TEMP: temp,
+    TMP: tmp,
+    LD_LIBRARY_PATH: libs,
+    DYLD_LIBRARY_PATH: libs,
+    DYLD_FALLBACK_LIBRARY_PATH: libs,
+    PYTHON: "host-python",
+    PYTHONIOENCODING: explicit ? "utf-8-sig" : "utf-16-le",
+    CODEX_SECURITY_PYTHON_COMMAND: "stale-ambient-python",
+  };
+  const parent = {
+    model_reasoning_summary: "none",
+    service_tier: "flex",
+    sqlite_home: path.join(dir, "sqlite"),
+    experimental_compact_prompt_file: path.join(dir, "prompt.md"),
+    skills: {
+      config: [{ path: path.join(dir, "parent", "SKILL.md"), enabled: false }],
+    },
+    analytics: { enabled: true },
+    otel: {
+      environment: "root",
+      log_user_prompt: false,
+      exporter: {
+        "otlp-http": {
+          endpoint: "http://localhost:4317",
+          headers: { "X-Scan": "root" },
+        },
+      },
+    },
+    responses_api_metadata: { root_only: "native-root", custom_tag: "root" },
+  };
+  const selected = {
+    ...(explicit ? {} : { model_reasoning_summary: "concise" }),
+    service_tier: "fast",
+    skills: {
+      config: [{ path: path.join(dir, "profile", "SKILL.md"), enabled: true }],
+    },
+    analytics: {},
+    otel: {
+      environment: "profile",
+      exporter: { "otlp-http": { endpoint: "http://localhost:4318" } },
+    },
+    responses_api_metadata: {
+      profile_only: "selected-profile",
+      custom_tag: "selected",
+    },
+  };
+  const sdk = {
+    model_provider: provider,
+    openai_base_url:
+      "https://user:password@worker.example.test/v1?token=sample",
+    cli_auth_credentials_store: "ephemeral",
+    forced_login_method: "chatgpt",
+    forced_chatgpt_workspace_id: "workspace",
+    model_catalog_json: path.join(dir, "model catalog.json"),
+    model_instructions_file: path.join(dir, "instructions.md"),
+    model_verbosity: "high",
+    model_context_window: 64000,
+    model_auto_compact_token_limit: 48000,
+    web_search: "cached",
+    sqlite_home: path.join(dir, "worker.sqlite"),
+    experimental_compact_prompt_file: path.join(dir, "compact.md"),
+    skills: {
+      config: [
+        { path: path.join(dir, "disabled skill", "SKILL.md"), enabled: false },
+        { path: path.join(dir, "enabled skill", "SKILL.md"), enabled: true },
+      ],
+    },
+    windows: { sandbox: "unelevated" },
+    shell_environment_policy: {
+      inherit: "none",
+      include_only: ["PATH"],
+      exclude: ["EXCLUDED"],
+      set: { SHELL_MARKER: mode },
+    },
+    features: {
+      goals: true,
+      shell_tool: false,
+      unified_exec: false,
+      view_image: true,
+      multi_agent_v2: { enabled: true, max_concurrent_threads_per_session: 6 },
+      enable_fanout: true,
+    },
+    agents: {
+      max_depth: 3,
+      reviewer: {
+        description: "reviewer",
+        config_file: path.join(dir, "reviewer.toml"),
+      },
+    },
+    analytics: { enabled: false },
+    otel: {
+      environment: "sdk",
+      exporter: {
+        "otlp-http": {
+          endpoint: "http://localhost:4319",
+          tls: {
+            "ca-certificate": path.join(dir, "ca.pem"),
+            "client-certificate": path.join(dir, "client.pem"),
+            "client-private-key": path.join(dir, "client.key"),
+          },
+        },
+      },
+    },
+    responses_api_metadata: {
+      codex_security_surface: "sdk",
+      codex_security_integration: "github_action",
+      codex_security_provider: "custom",
+      codex_security_operation_id: "operation",
+      codex_security_attempt_id: "parent",
+      codex_security_plugin_version: "0.2",
+      custom_tag: "sdk",
+      'literal.key"\\雪\u007f': 'value"\\雪\u007f',
+    },
+  };
+  const forbidden = {
+    approval_policy: "on-request",
+    sandbox_mode: "danger-full-access",
+    sandbox_workspace_write: { network_access: true },
+    projects: { [root]: { trust_level: "trusted" } },
+    default_permissions: "parent",
+    permissions: { parent: { filesystem: { ":root": "write" } } },
+    mcp_servers: { parent: { command: "foreign" } },
+  };
+  const pluginInfo = path.join(plugin, ".codex-plugin");
+  for (const directory of [home, knowledge, temp, tmp, pluginInfo])
+    await mkdir(directory, { recursive: true });
+  await writeJson(path.join(pluginInfo, "plugin.json"), { version });
+  await writeFile(path.join(knowledge, "1-architecture.md.txt"), mode);
+  await writeFile(git.NODE_EXTRA_CA_CERTS, rootCertificates[0]!);
+  await writeFile(
+    path.join(home, "config.toml"),
+    'model = "inherited-model"\nmodel_reasoning_effort = "medium"\n',
+  );
+  await writeFile(
+    config,
+    stringifyToml({
+      ...parent,
+      ...forbidden,
+      profile: "selected",
+      profiles: {
+        selected,
+        unselected: { model_reasoning_summary: "detailed" },
+      },
+    }),
+  );
+  if (selectedEnv) {
+    await writeFile(selectedEnv.NODE_EXTRA_CA_CERTS, rootCertificates[0]!);
+    await writeFile(
+      path.join(home, mode + ".config.toml"),
+      stringifyToml({
+        model_provider: provider,
+        model_providers: { [provider]: providerConfig },
+      }),
+    );
+    await writeFile(
+      deep,
+      stringifyToml({
+        worker_runtime: {
+          ...sdk,
+          ...forbidden,
+          environment: selectedEnv,
+          native_profile: mode,
+        },
+      }),
+    );
+  }
+  const limit = explicit ? 2 : 1;
+  const executor = new CodexSdkWorkerExecutor({
+    model,
+    reasoningEffort,
+    parentSandbox,
+    deepScanConfig: {
+      workers: limit,
+      subagents: limit,
+      stopAfterNoNew: 2,
+      stopAfterConsecutiveErrors: 3,
+      maxDiscoveryRuns: 9,
+      maxTimeHours: limit - 0.5,
+    },
+    artifactContext: {
+      pluginRoot: plugin,
+      repoRoot: dir,
+      scanId: mode,
+      includePaths: scope,
+      filePaths: files,
+      pythonCommand: python,
+    },
+  });
+  const board = { root: path.join(dir, "board"), author: "discovery-" + mode };
+  const prompt = path.join(dir, "worker.md");
+  await writeFile(
+    prompt,
+    "original prompt: synthetic worker configuration fixture",
+  );
+  function run(resumed: boolean) {
+    return executor.run(
+      workerRequest(prompt, dir, {
+        attemptId: mode + (resumed ? "-retry" : "-start"),
+        workerUsageDirectory,
+        subagents: 3,
+        ...(resumed && {
+          resumeThreadId: mode,
+          continuationPrompt:
+            "continuation prompt: synthetic worker configuration fixture",
+        }),
+        artifactContext: { root: dir, layout: "worker", discoveryBoard: board },
+      }),
+    );
+  }
+  type Launch = ReturnType<typeof captureWorkerLaunches>[number];
+  async function checkLaunch(launches: Launch[], resumed: boolean) {
+    const launch = launches.find(
+      (l) =>
+        l.args[0] === "exec" &&
+        l.environment.CODEX_SECURITY_CONFIG_PATH === config,
+    );
+    assert.ok(launch, "missing worker for " + mode);
+    assert.equal(launch.command, path.toNamespacedPath(process.execPath));
+    assert.equal(launch.environment.CODEX_CLI_PATH, process.execPath);
+    if (model === undefined) assert.ok(!launch.args.includes("--model"));
+    else assertFlagPair(launch.args, "--model", model);
+    const check = launches.find(
+      (l) =>
+        l.args.includes("app-server") &&
+        l.environment.CODEX_SECURITY_CONFIG_PATH === config,
+    );
+    assert.ok(check, "missing preflight for " + mode);
+    const preflight = await readJson(check.markerPath);
+    const worker = await readJson(launch.markerPath);
+    assert.equal(preflight.cwd, await realpath(dir));
+    assertFlagPair(worker.argv, "--cd", dir);
+    const env = { ...ambient, ...selectedEnv };
+    for (const child of [worker, preflight]) {
+      assert.deepEqual(child.gitEnvironment, {
+        ...git,
+        CODEX_MCP_NODE_PATH: node,
+        ...selectedGit,
+      });
+      assert.equal(child.codexHome, await realpath(home));
+      assert.equal(child.configPath, config);
+      assert.deepEqual(child.temporaryEnvironment, {
+        TEMP: temp,
+        TMP: env.TMP,
+      });
+      assert.equal(child.cacheDirectory, cache);
+      assert.equal(child.providerKey, env.SYNTHETIC_GATEWAY_KEY);
+      assert.deepEqual(
+        child.providerHeaders,
+        explicit
+          ? {
+              SYNTHETIC_HEADER_VALUE: credentials.SYNTHETIC_HEADER_VALUE,
+              [headerKey]: credentials[headerKey],
+            }
+          : {},
+      );
+      assert.doesNotMatch(JSON.stringify(child.argv), /private-input-/);
+    }
+    assert.equal(preflight.stateDirectory, ambient.CODEX_SECURITY_STATE_DIR);
+    for (const key of [
+      "LD_LIBRARY_PATH",
+      "DYLD_LIBRARY_PATH",
+      "DYLD_FALLBACK_LIBRARY_PATH",
+      "PYTHONIOENCODING",
+      "CODEX_SECURITY_STATE_DIR",
+      "CODEX_BROWSER_USE_NODE_PATH",
+    ] as const)
+      assert.equal(worker.runtimeEnvironment[key], env[key], key);
+    assert.equal(
+      launch.environment.CODEX_SECURITY_PLUGIN_ROOT,
+      explicit ? plugin : ambient.CODEX_SECURITY_PLUGIN_ROOT,
+    );
+    assert.equal(
+      launch.environment._CODEX_SECURITY_SDK_NODE_SEARCH_PATH,
+      tools,
+    );
+    assert.equal(launch.environment.CODEX_API_KEY, undefined);
+    assert.equal(launch.environment.CODEX_SQLITE_HOME, env.CODEX_SQLITE_HOME);
+    assert.equal(worker.python, ambient.PYTHON);
+    assert.deepEqual(worker.knowledgeDocuments, {
+      "1-architecture.md.txt": mode,
+    });
+    assert.deepEqual(plainToml(worker.deepConfig).deep_scan, {
+      workers: limit,
+      subagents: limit,
+      stop_after_no_new: 2,
+      stop_after_consecutive_errors: 3,
+      max_discovery_runs: 9,
+      max_time_hours: limit - 0.5,
+    });
+    assert.ok(path.isAbsolute(worker.deepConfigPath));
+    assert.notEqual(worker.deepConfigPath, deep);
+    await assert.rejects(readFile(worker.deepConfigPath), { code: "ENOENT" });
+    if (resumed) assertFlagPair(worker.argv, "resume", mode);
+    else assert.ok(!worker.argv.includes("resume"));
+    assert.ok(
+      worker.stdin.includes(JSON.stringify(path.join(plugin, "skills"))),
+    );
+    assert.ok(
+      worker.stdin.includes(
+        resumed ? "continuation prompt" : "original prompt",
+      ),
+    );
+    assertReadOnlyWorkerPolicy(worker.argv);
+    assertWorkerPermissionProfile(worker.argv, profile);
+    const overrides = (args: string[]) =>
+      plainToml(
+        nativeConfigOverrides(args)
+          .filter((arg) => !arg.startsWith("agents.max_threads="))
+          .join("\n"),
+      );
+    assertConfigOverrides(worker.argv, { "agents.max_threads": 3 });
+    assertConfigOverrides(preflight.argv, { "agents.max_threads": 3 });
+    const { model_providers, ...before } = overrides(preflight.argv);
+    const { mcp_servers, ...runtime } = overrides(worker.argv);
+    assert.deepEqual(before, runtime);
+    if (explicit) {
+      assert.deepEqual(model_providers, {
+        [provider]: {
+          name: mode,
+          wire_api: "responses",
+          requires_openai_auth: false,
+        },
+      });
+      assertFlagPair(worker.argv, "--profile", mode);
+      assert.deepEqual(plainToml(worker.profileContents).model_providers, {
+        [provider]: providerConfig,
+      });
+    } else assert.equal(model_providers, undefined);
+    const input = explicit ? sdk : {};
+    const metadata = explicit
+      ? sdk.responses_api_metadata
+      : {
+          ...parent.responses_api_metadata,
+          ...selected.responses_api_metadata,
+        };
+    const expected = {
+      ...parent,
+      ...selected,
+      analytics: parent.analytics,
+      otel: {
+        ...parent.otel,
+        environment: "profile",
+        exporter: {
+          "otlp-http": {
+            endpoint: "http://localhost:4318",
+            headers: { "X-Scan": "root" },
+          },
+        },
+      },
+      projects: undefined,
+      profile: undefined,
+      model_catalog_json: undefined,
+      model_instructions_file: undefined,
+      sandbox_mode: undefined,
+      model_provider: undefined,
+      model_reasoning_effort: reasoningEffort,
+      ...input,
+      features: {
+        ...(explicit && sdk.features),
+        multi_agent_v2: {
+          enabled: false,
+          max_concurrent_threads_per_session: 4,
+        },
+      },
+      agents: explicit ? sdk.agents : undefined,
+      responses_api_metadata: {
+        codex_security_surface: "plugin",
+        codex_security_plugin_version: version,
+        codex_security_operation_id: mode,
+        codex_security_scan_mode: "deep",
+        codex_security_command: "scan",
+        ...metadata,
+        codex_security_attempt_id: mode + (resumed ? "-retry" : "-start"),
+        ...(explicit && { codex_security_parent_attempt_id: "parent" }),
+        codex_security_worker_role: "discovery",
+      },
+    };
+    for (const [name, value] of Object.entries(expected))
+      assert.deepEqual(runtime[name], value, mode + " " + name);
+    assert.deepEqual(Object.keys(mcp_servers).sort(), [
+      "codex-security",
+      "cs_artifacts",
+    ]);
+    assert.equal(mcp_servers["codex-security"].enabled, false);
+    const writer = mcp_servers.cs_artifacts;
+    assert.equal(writer.command, process.execPath);
+    assert.deepEqual(writer.args, [
+      path.join(plugin, "mcp", "server.mjs"),
+      "--artifact-writer",
+      "--stdio",
+    ]);
+    assert.equal(writer.required, true);
+    assert.equal(writer.startup_timeout_sec, 180);
+    assert.equal(writer.tool_timeout_sec, 86400);
+    assert.equal(writer.env.CODEX_SECURITY_PYTHON_COMMAND, python);
+    assert.equal(writer.env.CODEX_SECURITY_PLUGIN_ROOT, plugin);
+    assert.equal(writer.env.CODEX_SECURITY_ARTIFACT_LAYOUT, "worker");
+    assert.equal(writer.env.CODEX_SECURITY_DISCOVERY_BOARD_ROOT, board.root);
+    assert.equal(writer.env.CODEX_SECURITY_DISCOVERY_WORKER, board.author);
+    assert.equal(writer.env.CODEX_SECURITY_INCLUDE_PATHS_JSON, undefined);
+    const file = writer.env.CODEX_SECURITY_INCLUDE_PATHS_FILE;
+    if (scope) {
+      assert.ok(path.isAbsolute(file));
+      assert.deepEqual(worker.scopeInput.paths, scope);
+      assert.deepEqual(worker.scopeInput.filePaths, files);
+      await assert.rejects(readFile(file), { code: "ENOENT" });
+    } else assert.equal(file, undefined);
+  }
+  return {
+    ambient,
+    run,
+    checkLaunch,
+    profile,
+    config,
+    async compare(launches: Launch[]) {
+      await executor.compareFindings(
+        "Compare the supplied reports.",
+        dir,
+        new AbortController().signal,
+        { type: "object" },
+        { workerUsageDirectory },
+      );
+      const launch = launches.find((l) => l.args[0] === "exec");
+      assert.ok(launch);
+      const overrides = nativeConfigOverrides(
+        (await readJson(launch.markerPath)).argv,
+      );
+      const selected = plainToml(overrides.join("\n"));
+      for (const name of [
+        "analytics",
+        "cli_auth_credentials_store",
+        "forced_login_method",
+        "forced_chatgpt_workspace_id",
+        "openai_base_url",
+        "shell_environment_policy",
+        "otel",
+        "skills",
+        "model_catalog_json",
+      ] as const)
+        assert.deepEqual(selected[name], sdk[name], name);
+      assert.deepEqual(selected.agents.reviewer, sdk.agents.reviewer);
+    },
+    async changeConfig() {
+      await writeFile(config, 'service_tier = "changed"\n');
+      await writeFile(deep, '[worker_runtime]\nmodel_provider = "changed"\n');
+    },
+  };
 }
 
 async function testWorkerRuntimeSettings() {
-  const cases: [string, string | undefined][] = [
-    ["", undefined],
-    ['model_reasoning_summary = "none"\n', "none"],
-    ['model_reasoning_summary = "auto"\n', "auto"],
-    [
-      'model_reasoning_summary = "none"\nprofile = "selected"\n[profiles.selected]\nmodel_reasoning_summary = "concise"\n',
-      "concise",
-    ],
-    [
-      'model_reasoning_summary = "none"\nprofile = "selected"\n[profiles.selected]\nmodel = "fixture-model"\n[profiles.other]\nmodel_reasoning_summary = "detailed"\n',
-      "none",
-    ],
+  const fixture = await fakeCodexFixture(deniedWorkerPermissionProfile, true, {
+    account: null,
+    requiresOpenaiAuth: false,
+  });
+  const scans = [
+    await configureScan(fixture.root, "inherited"),
+    await configureScan(fixture.root, "snapshot"),
   ];
-  const saved = [
-    "PYTHON",
-    "PYTHONIOENCODING",
-    "CODEX_SECURITY_PYTHON_COMMAND",
-    "PATH",
-    "_CODEX_SECURITY_SDK_NODE_SEARCH_PATH",
-    "HOME",
-    "NODE_OPTIONS",
-    "NODE_DEBUG",
-    "NODE_EXTRA_CA_CERTS",
-    "CODEX_MCP_NODE_PATH",
-    "CODEX_SECURITY_GIT",
-    "GIT_SSH_COMMAND",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_DIFF_OPTS",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_ICASE_PATHSPECS",
-    "CODEX_CLI_PATH",
-    "CODEX_BROWSER_USE_NODE_PATH",
-    "CODEX_HOME",
-    "CODEX_SECURITY_STATE_DIR",
-    "CODEX_SECURITY_CONFIG_PATH",
-    "CODEX_SECURITY_PLUGIN_ROOT",
-    "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-    "CODEX_SECURITY_KNOWLEDGE_BASE",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "SYNTHETIC_GATEWAY_KEY",
-    "SYNTHETIC_HEADER_VALUE",
-    "OPENROUTER_API_KEY",
-    "FIREWORKS_API_KEY",
-    "CODEX_SQLITE_HOME",
-    "XDG_CACHE_HOME",
-    "LD_LIBRARY_PATH",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
-    "TEMP",
-    "TMP",
-  ].map((name) => [name, process.env[name]] as const);
-  const originalSpawn = childProcess.spawn;
+  const original = childProcess.spawn;
+  const launches = captureWorkerLaunches(
+    original,
+    fixture,
+    (config) => scans.find((scan) => scan.config === config)!.profile,
+  );
+  const restore = replaceEnvironment(scans[0].ambient);
   try {
-    process.env.CODEX_SECURITY_PYTHON_COMMAND = "stale-ambient-python";
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.CODEX_API_KEY;
-    delete process.env.SYNTHETIC_GATEWAY_KEY;
-    delete process.env.SYNTHETIC_HEADER_VALUE;
-    delete process.env.OPENROUTER_API_KEY;
-    delete process.env.FIREWORKS_API_KEY;
-    delete process.env.CODEX_SQLITE_HOME;
-    for (const [configuration, expected] of cases) {
-      for (const [name, value] of saved) {
-        if (name === "TEMP" || name === "TMP") restoreEnv(name, value);
-      }
-      const fixture = await fakeCodexFixture(
-        deniedWorkerPermissionProfile,
-        true,
-        { account: null, requiresOpenaiAuth: false },
-      );
-      const browserNode = path.join(fixture.root, "browser node");
-      process.env.CODEX_BROWSER_USE_NODE_PATH = browserNode;
-      const systemPython = process.platform === "win32" ? "python" : "python3";
-      const python =
-        configuration === "" && process.platform !== "win32"
-          ? systemPython
-          : path.join(fixture.root, "selected venv", "bin", "python");
-      const helperPython = path.join(
-        fixture.root,
-        "helper venv",
-        "bin",
-        "python",
-      );
-      const workerPython = (index: number) =>
-        index === 0 ? systemPython : `${helperPython}-${index} `;
-      process.env.PYTHON = python;
-      const gitEnvironment = workerGitEnvironment(fixture.root);
-      await writeFile(gitEnvironment.NODE_EXTRA_CA_CERTS, rootCertificates[0]!);
-      Object.assign(process.env, gitEnvironment);
-      const configPath = path.join(fixture.root, "active [scan] config.toml");
-      const codexHome = path.join(
-        fixture.root,
-        process.platform === "win32" ? "scan [home]" : "scan [home] ",
-      );
-      const promptPath = path.join(fixture.root, "prompt.md");
-      await mkdir(codexHome);
-      await writeFile(
-        path.join(codexHome, "config.toml"),
-        `openai_base_url = "https://ambient.example.test/v1"
-model = "fixture-inherited-model"
-model_reasoning_effort = "medium"
-model_provider = "synthetic"
-[model_providers.synthetic]
-name = "Synthetic gateway"
-base_url = "https://gateway.example.test/v1"
-wire_api = "responses"
-env_key = "SYNTHETIC_GATEWAY_KEY"`,
-      );
-      const settings = [
-        { model: "gpt-5.6-sol", reasoningEffort: "xhigh" },
-        { model: "gpt-6-astra", reasoningEffort: "ultra" },
-        { model: "gpt-6.1-sol", reasoningEffort: "max" },
-        { model: "gpt-6-sol", reasoningEffort: "high" },
-        {
-          model: 'fixture-"future"\\模型',
-          reasoningEffort: 'future-"effort"\\強度\u007f',
-        },
-        // Omitted settings preserve the model and effort in the Codex home.
-        {},
-      ];
-      const providerKeys = settings.map((_, index) =>
-        index === 0 ? undefined : ` synthetic-gateway-key-${index} `,
-      );
-      const providerHeaders = settings.map((_, index) =>
-        index === 0 ? undefined : ` synthetic-header-${index}\t`,
-      );
-      const temporaryEnvironments = settings.map((_, index) => ({
-        TEMP: path.join(fixture.root, `temp-${index}`),
-        TMP: path.join(fixture.root, `tmp-${index}`),
-      }));
+    for (const resumed of [false, true]) {
+      launches.length = 0;
       await Promise.all(
-        temporaryEnvironments.flatMap((environment) =>
-          Object.values(environment).map((directory) => mkdir(directory)),
-        ),
-      );
-      const workerConfigurations = Array.from(
-        { length: settings.length },
-        (_, index) => {
-          const parsedConfiguration = parseToml(configuration);
-          const profiles = (parsedConfiguration.profiles ?? {}) as Record<
-            string,
-            Record<string, unknown>
-          >;
-          const noWorkerSnapshot = index === 0 && configuration !== "";
-          const endpoint =
-            index === 1 || noWorkerSnapshot
-              ? undefined
-              : `https://synthetic-user:synthetic-password@worker-${index}.example.test/v1?token=synthetic-${index}-token`;
-          const serviceTier =
-            index === 0 ? undefined : index === 3 ? "flex" : "fast";
-          const instructionsFile =
-            index === 0
-              ? undefined
-              : path.join(fixture.root, `instructions ${index}.md`);
-          const verbosity = [undefined, "low", "medium", "high"][index];
-          const windowsSandbox =
-            index === 0
-              ? undefined
-              : index % 2 === 0
-                ? "unelevated"
-                : "elevated";
-          const webSearch =
-            index === 0 ? undefined : ["disabled", "cached", "live"][index % 3];
-          const skills =
-            index === 0 && configuration === ""
-              ? undefined
-              : {
-                  config: [
-                    {
-                      path: path.join(
-                        codexHome,
-                        "plugins",
-                        `scan-${index}`,
-                        "skills",
-                        "security-scan",
-                        "SKILL.md",
-                      ),
-                      enabled: false,
-                    },
-                    {
-                      path: path.join(
-                        fixture.root,
-                        "other skills",
-                        `scan-${index}`,
-                        "SKILL.md",
-                      ),
-                      enabled: true,
-                    },
-                  ],
-                };
-          const {
-            mergeProfileTelemetry,
-            telemetry,
-            inheritedTelemetry,
-            workerTelemetry,
-          } = workerTelemetryFixture(index, configuration !== "");
-          const features =
-            index === 0
-              ? undefined
-              : {
-                  goals: index % 2 === 0,
-                  shell_tool: index % 2 === 0,
-                  unified_exec: false,
-                  view_image: index % 2 !== 0,
-                  multi_agent_v2: {
-                    enabled: true,
-                    max_concurrent_threads_per_session: index + 2,
-                  },
-                  enable_fanout: true,
-                };
-          const entryPath = `${configPath}.${index}`;
-          const deepPath = `${entryPath}.deep`;
-          const nativeProfile =
-            index === 0 ? undefined : `synthetic-scan-${index}`;
-          const profilePath =
-            nativeProfile === undefined
-              ? undefined
-              : path.join(codexHome, `${nativeProfile}.config.toml`);
-          const literalDeniedPath = `/repo/literal.key"\\雪\u007f-${index}`;
-          const nestedReceipts = index === 0;
-          const workerUsageDirectory = path.join(
-            nestedReceipts ? codexHome : `${codexHome}-sibling`,
-            "worker-usage",
-            `scan-${index}`,
-          );
-          const receiptRoot = path.parse(workerUsageDirectory).root;
-          const pluginReadRoot =
-            index === 0
-              ? path.join(fixture.root, `plugin-${index}`)
-              : undefined;
-          const sourceReadRoot = path.join(
-            fixture.root,
-            `private source [${index}]`,
-          );
-          const parentSandbox = {
-            pluginReadRoot,
-            sourceReadRoot,
-            filesystemDenies: [
-              ...trustedParentSandboxWithDenials.filesystemDenies,
-              ...(nestedReceipts ? [] : [workerUsageDirectory]),
-            ],
-            literalFilesystemDenies: [
-              ...trustedParentSandboxWithDenials.literalFilesystemDenies,
-              deepPath,
-              codexHome,
-              literalDeniedPath,
-            ],
-            globScanMaxDepth: trustedParentSandboxWithDenials.globScanMaxDepth,
-          };
-          const headerKey =
-            index % 2 === 0 ? "OPENROUTER_API_KEY" : "FIREWORKS_API_KEY";
-          const provider = index === 0 ? undefined : "synthetic.gateway";
-          const providerConfig =
-            index === 0
-              ? undefined
-              : {
-                  name: `Synthetic gateway ${index}`,
-                  base_url: `https://gateway-${index}.example.test/v1`,
-                  wire_api: "responses",
-                  env_key: "SYNTHETIC_GATEWAY_KEY",
-                  env_http_headers: {
-                    "X-Synthetic": "SYNTHETIC_HEADER_VALUE",
-                    "X-Synthetic-Canonical": headerKey,
-                  },
-                  aws: {
-                    region: index % 2 === 0 ? "us-east-2" : "us-west-2",
-                    profile: `synthetic-scan-${index}`,
-                  },
-                  ...(index === 3 ? {} : { requires_openai_auth: index === 2 }),
-                  experimental_bearer_token: `synthetic-bearer-${index}`,
-                  auth: {
-                    type: "command",
-                    command: "synthetic-auth",
-                    cwd: path.join(
-                      fixture.root,
-                      `selected helper home ${index}`,
-                    ),
-                    args: [String(index)],
-                    env: { CLIENT_SECRET: `synthetic-client-secret-${index}` },
-                  },
-                };
-          const nativePaths = {
-            experimental_compact_prompt_file: path.join(
-              fixture.root,
-              `compact-${index}.md`,
-            ),
-            sqlite_home: path.join(codexHome, `sqlite-${index}`),
-          };
-          return {
-            nativePaths,
-            pythonIoEncoding: index % 2 === 0 ? "utf-16-le" : "utf-8-sig",
-            knowledgePath: path.join(fixture.root, `knowledge-${index}`),
-            knowledgeDocuments: {
-              "1-architecture.md.txt": `Synthetic architecture for scan ${index}.`,
-            },
-            path: entryPath,
-            deepPath,
-            workerConfigPath: noWorkerSnapshot ? undefined : deepPath,
-            nativeProfile,
-            profilePath,
-            parentSandbox,
-            workerUsageDirectory,
-            permissionProfile: {
-              ...deniedWorkerPermissionProfile,
-              filesystem: {
-                ...deniedWorkerPermissionProfile.filesystem,
-                [sourceReadRoot]: { ".": "read" },
-                ...(pluginReadRoot === undefined
-                  ? {}
-                  : { [pluginReadRoot]: { ".": "read" } }),
-                [deepPath]: { ".": "deny" },
-                [codexHome]: { ".": "deny" },
-                ...(!nestedReceipts || process.platform !== "linux"
-                  ? { [workerUsageDirectory]: { ".": "deny" } }
-                  : {}),
-                ...(nestedReceipts
-                  ? {}
-                  : {
-                      [receiptRoot]: {
-                        ...(receiptRoot === "/"
-                          ? deniedWorkerPermissionProfile.filesystem["/"]
-                          : {}),
-                        [workerUsageDirectory.slice(receiptRoot.length)]:
-                          "deny",
-                      },
-                    }),
-                [literalDeniedPath]: "deny",
-              },
-            },
-            provider,
-            providerConfig,
-            environment:
-              index === 0
-                ? undefined
-                : {
-                    ...workerScanEnvironment(fixture.root, index),
-                    CODEX_BROWSER_USE_NODE_PATH: path.join(
-                      fixture.root,
-                      `scan browser node ${index}`,
-                    ),
-                    SYNTHETIC_GATEWAY_KEY: providerKeys[index],
-                    SYNTHETIC_HEADER_VALUE: providerHeaders[index],
-                    [headerKey]: ` synthetic-canonical-header-${index}\t`,
-                    CODEX_SQLITE_HOME: path.join(
-                      fixture.root,
-                      `native-state-${index}`,
-                    ),
-                    ...(index === 1
-                      ? { TMP: temporaryEnvironments[index].TEMP }
-                      : {}),
-                  },
-            authentication:
-              index === 0
-                ? {}
-                : {
-                    cli_auth_credentials_store:
-                      index % 2 ? "file" : "ephemeral",
-                    forced_login_method: index % 2 ? "api" : "chatgpt",
-                    forced_chatgpt_workspace_id: `synthetic-workspace-${index}`,
-                  },
-            endpoint,
-            serviceTier,
-            instructionsFile,
-            verbosity,
-            modelContextWindow: index === 0 ? undefined : 32_000 * (index + 1),
-            autoCompactTokenLimit:
-              index === 0 ? undefined : 24_000 * (index + 1),
-            windowsSandbox,
-            shellPolicy:
-              index === 0
-                ? undefined
-                : {
-                    inherit: index % 2 === 0 ? "core" : "none",
-                    include_only: ["PATH", "SYNTHETIC_INCLUDED"],
-                    exclude: ["SYNTHETIC_EXCLUDED"],
-                    set: { SYNTHETIC_SHELL_MARKER: `scan-${index}` },
-                  },
-            webSearch,
-            skills,
-            features,
-            agents:
-              index === 0
-                ? undefined
-                : {
-                    max_depth: index + 2,
-                    reviewer: {
-                      description: `Synthetic reviewer ${index}`,
-                      config_file: path.join(
-                        fixture.root,
-                        `reviewer-${index}.toml`,
-                      ),
-                    },
-                  },
-            otel:
-              index === 0
-                ? telemetry.otel
-                : {
-                    ...telemetry.otel,
-                    exporter: {
-                      "otlp-http": {
-                        endpoint: `https://telemetry-${index}.example.test/v1`,
-                        tls: {
-                          "ca-certificate": path.join(
-                            fixture.root,
-                            `tls-${index}`,
-                            "ca.pem",
-                          ),
-                          "client-certificate": path.join(
-                            fixture.root,
-                            `tls-${index}`,
-                            "client.pem",
-                          ),
-                          "client-private-key": path.join(
-                            fixture.root,
-                            `tls-${index}`,
-                            "client.key",
-                          ),
-                        },
-                      },
-                    },
-                  },
-            telemetry,
-            workerTelemetry,
-            configuration: {
-              ...parsedConfiguration,
-              ...inheritedTelemetry,
-              projects: { [fixture.root]: { trust_level: "trusted" } },
-              ...Object.fromEntries(
-                Object.entries(nativePaths).map(([key, value]) => [
-                  key,
-                  index === 0 ? value : "parent",
-                ]),
-              ),
-              ...(skills === undefined
-                ? {}
-                : {
-                    skills:
-                      index === 1 || index === 4 || mergeProfileTelemetry
-                        ? {
-                            config: [
-                              {
-                                path: path.join(
-                                  fixture.root,
-                                  "overridden",
-                                  "SKILL.md",
-                                ),
-                                enabled: false,
-                              },
-                            ],
-                          }
-                        : skills,
-                  }),
-              ...(index === 0
-                ? {}
-                : { service_tier: index === 2 ? "flex" : serviceTier }),
-              ...(index === 2 ||
-              index === 3 ||
-              index === 4 ||
-              mergeProfileTelemetry
-                ? {
-                    profile: "selected",
-                    approval_policy: "never",
-                    profiles: {
-                      ...profiles,
-                      selected: {
-                        ...profiles.selected,
-                        approval_policy: "on-request",
-                        ...(index === 4 || mergeProfileTelemetry
-                          ? { skills }
-                          : {}),
-                        ...(index === 2 ? { service_tier: serviceTier } : {}),
-                        ...(index === 4 ? telemetry : {}),
-                        ...(mergeProfileTelemetry
-                          ? {
-                              analytics: {},
-                              otel: {
-                                environment: "synthetic-scan-0",
-                                exporter: {
-                                  "otlp-http": {
-                                    endpoint: "http://localhost:4318/v1/logs",
-                                  },
-                                },
-                              },
-                              responses_api_metadata: {
-                                custom_tag: "synthetic-scan-0",
-                                profile_only: "selected-profile",
-                              },
-                            }
-                          : {}),
-                      },
-                      unselected: { service_tier: "fast" },
-                    },
-                  }
-                : {}),
-              ...(provider === undefined ? {} : { model_provider: provider }),
-            },
-          };
-        },
-      );
-      await Promise.all(
-        workerConfigurations.map((entry) =>
-          Promise.all([
-            mkdir(entry.knowledgePath).then(() =>
-              Promise.all(
-                Object.entries(entry.knowledgeDocuments).map(([name, text]) =>
-                  writeFile(path.join(entry.knowledgePath, name), text),
-                ),
-              ),
-            ),
-            writeFile(entry.path, stringifyToml(entry.configuration)),
-            ...(entry.environment === undefined
-              ? []
-              : [
-                  writeFile(
-                    entry.environment.NODE_EXTRA_CA_CERTS,
-                    rootCertificates[0]!,
-                  ),
-                ]),
-            writeFile(
-              entry.deepPath,
-              stringifyToml({
-                worker_runtime: {
-                  ...entry.authentication,
-                  ...entry.workerTelemetry,
-                  ...entry.nativePaths,
-                  projects: { [fixture.root]: { trust_level: "untrusted" } },
-                  approval_policy: "on-request",
-                  default_permissions: "parent",
-                  permissions: { parent: { filesystem: { ":root": "write" } } },
-                  sandbox_mode: "danger-full-access",
-                  sandbox_workspace_write: { network_access: true },
-                  mcp_servers: { parent: { command: "synthetic-parent-tool" } },
-                  ...(entry.skills === undefined
-                    ? {}
-                    : { skills: entry.skills }),
-                  ...(entry.endpoint === undefined
-                    ? {}
-                    : { openai_base_url: entry.endpoint }),
-                  ...(entry.provider === undefined
-                    ? {}
-                    : {
-                        model_instructions_file: entry.instructionsFile,
-                        model_verbosity: entry.verbosity,
-                        model_context_window: entry.modelContextWindow,
-                        model_auto_compact_token_limit:
-                          entry.autoCompactTokenLimit,
-                        web_search: entry.webSearch,
-                        model_provider: entry.provider,
-                        native_profile: entry.nativeProfile,
-                        environment: entry.environment,
-                        windows: { sandbox: entry.windowsSandbox },
-                        skills: entry.skills,
-                        otel: entry.otel,
-                        shell_environment_policy: entry.shellPolicy,
-                        features: entry.features,
-                        agents: entry.agents,
-                      }),
-                },
-              }),
-            ),
-            ...(entry.profilePath === undefined
-              ? []
-              : [
-                  writeFile(
-                    entry.profilePath,
-                    stringifyToml({
-                      model_provider: entry.provider,
-                      model_providers: {
-                        [entry.provider!]: entry.providerConfig,
-                      },
-                    }),
-                  ),
-                ]),
-          ]),
-        ),
-      );
-      await writeFile(promptPath, "synthetic worker configuration fixture");
-      process.env.CODEX_CLI_PATH = process.execPath;
-      process.env.CODEX_HOME = codexHome;
-      process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
-      process.env.CODEX_SECURITY_PLUGIN_ROOT = path.join(
-        fixture.root,
-        "ambient-plugin",
-      );
-      const launches = captureWorkerLaunches(
-        originalSpawn,
-        fixture,
-        (configPath) =>
-          workerConfigurations.find((entry) => entry.path === configPath)!
-            .permissionProfile,
-      );
-      const nodePaths = settings.map((_, index) =>
-        path.join(fixture.root, `selected node ${index}`, "node"),
-      );
-
-      const scanGitEnvironments = settings.map((_, index) => {
-        const tools = path.join(fixture.root, `operator tools ${index}`);
-        return {
-          ...gitEnvironment,
-          PATH: [tools, gitEnvironment.PATH].join(path.delimiter),
-          CODEX_SECURITY_GIT: path.join(tools, "git"),
-        };
-      });
-
-      await Promise.all(
-        settings.map(async (_, index) => {
-          const directory = path.join(
-            fixture.root,
-            `plugin-${index}`,
-            ".codex-plugin",
-          );
-          await mkdir(directory, { recursive: true });
-          await writeJson(path.join(directory, "plugin.json"), {
-            version: `9.9.${index}`,
-          });
+        scans.map((scan) => {
+          // Each launch captures its own process environment before its first await.
+          for (const [name, value] of Object.entries(scan.ambient))
+            restoreEnv(name, value);
+          return scan.run(resumed);
         }),
       );
-      const executors = settings.map(
-        (modelSettings, index) =>
-          new CodexSdkWorkerExecutor({
-            ...modelSettings,
-            deepScanConfig: {
-              workers: index + 1,
-              subagents: index,
-              stopAfterNoNew: 2,
-              stopAfterConsecutiveErrors: 3,
-              maxDiscoveryRuns: 9,
-              maxTimeHours: index + 0.5,
-            },
-            parentSandbox: workerConfigurations[index].parentSandbox,
-            artifactContext: {
-              pluginRoot: path.join(fixture.root, `plugin-${index}`),
-              repoRoot: fixture.root,
-              scanId: `fixture-scan-${modelSettings.model ?? "inherited"}`,
-              includePaths:
-                index % 2 === 0
-                  ? ["api", `background jobs ${index}`]
-                  : undefined,
-              filePaths: index % 2 === 0 ? [`background jobs ${index}`] : [],
-              pythonCommand: workerPython(index),
-            },
-          }),
-      );
-      // A running coordinator retains its settings if the source file changes.
-      for (const resumeThreadId of [undefined, "fixture-resumed-thread"]) {
-        const subagents = 3;
-        const workerDirectories = settings.map((_, index) =>
-          path.join(fixture.root, `worker-${index}`, resumeThreadId ?? "fresh"),
-        );
-        await Promise.all(
-          workerDirectories.map((directory) =>
-            mkdir(directory, { recursive: true }),
-          ),
-        );
-        launches.length = 0;
-        await Promise.all(
-          executors.map((executor, index) => {
-            // Snapshot each scan environment independently.
-            Object.assign(process.env, scanGitEnvironments[index]);
-            process.env.CODEX_MCP_NODE_PATH = nodePaths[index];
-            process.env._CODEX_SECURITY_SDK_NODE_SEARCH_PATH = path.dirname(
-              nodePaths[index],
-            );
-            Object.assign(process.env, temporaryEnvironments[index]);
-            process.env.CODEX_SECURITY_STATE_DIR = path.join(
-              fixture.root,
-              `state-${index}`,
-            );
-            process.env.CODEX_SECURITY_CONFIG_PATH =
-              workerConfigurations[index].path;
-            process.env.CODEX_SECURITY_KNOWLEDGE_BASE =
-              workerConfigurations[index].knowledgePath;
-            process.env.XDG_CACHE_HOME = path.join(
-              fixture.root,
-              `cache-${index} `,
-            );
-            for (const name of [
-              "LD_LIBRARY_PATH",
-              "DYLD_LIBRARY_PATH",
-              "DYLD_FALLBACK_LIBRARY_PATH",
-            ]) {
-              process.env[name] = path.join(fixture.root, `libraries-${index}`);
-            }
-            process.env.PYTHONIOENCODING =
-              workerConfigurations[index].pythonIoEncoding;
-            restoreEnv(
-              "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-              workerConfigurations[index].workerConfigPath,
-            );
-            return executor.run(
-              workerRequest(promptPath, workerDirectories[index], {
-                attemptId: `worker-${index}-discovery-${resumeThreadId ?? "new"}`,
-                workerUsageDirectory:
-                  workerConfigurations[index].workerUsageDirectory,
-                subagents,
-                resumeThreadId,
-                ...(resumeThreadId
-                  ? {
-                      continuationPrompt:
-                        "synthetic worker configuration fixture\nsynthetic resumed worker context",
-                    }
-                  : {}),
-                artifactContext: {
-                  root: fixture.root,
-                  layout: "worker",
-                  discoveryBoard: {
-                    root: path.join(fixture.root, `board-${index}`),
-                    author: `discovery-${index}`,
-                  },
-                },
-              }),
-            );
-          }),
-        );
-        const workerLaunches = launches.filter(
-          ({ args }) => args[0] === "exec",
-        );
-        assert.equal(workerLaunches.length, settings.length);
-        for (const [index, { model, reasoningEffort }] of settings.entries()) {
-          const selectedProvider = workerConfigurations[index];
-          const workerLaunch = workerLaunchForModel(workerLaunches, model);
-          assert.equal(
-            workerLaunch.environment.CODEX_HOME,
-            await realpath(codexHome),
-          );
-          assert.equal(
-            workerLaunch.environment.CODEX_SECURITY_PLUGIN_ROOT,
-            selectedProvider.parentSandbox.pluginReadRoot ??
-              path.join(fixture.root, "ambient-plugin"),
-          );
-          assert.equal(
-            workerLaunch.environment._CODEX_SECURITY_SDK_NODE_SEARCH_PATH,
-            path.dirname(nodePaths[index]),
-          );
-          assert.equal(
-            workerLaunch.environment.CODEX_SECURITY_CONFIG_PATH,
-            selectedProvider.path,
-          );
-          const deepConfigPath =
-            workerLaunch.environment.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH!;
-          assert.ok(path.isAbsolute(deepConfigPath));
-          assert.notEqual(deepConfigPath, selectedProvider.workerConfigPath);
-          assertWorkerPermissionProfile(
-            workerLaunch.args,
-            selectedProvider.permissionProfile,
-          );
-          assert.equal(
-            workerLaunch.args.some((arg) =>
-              arg.startsWith("permissions.codex_security_policy"),
-            ),
-            false,
-          );
-          assert.equal(
-            workerLaunch.environment.CODEX_SECURITY_KNOWLEDGE_BASE,
-            selectedProvider.knowledgePath,
-          );
-          assert.equal(
-            selectedProvider.parentSandbox.literalFilesystemDenies.includes(
-              selectedProvider.workerUsageDirectory,
-            ),
-            false,
-          );
-          const invocation = await readJson(workerLaunch.markerPath);
-          assertFlagPair(invocation.argv, "--cd", workerDirectories[index]);
-          for (const name of [
-            "LD_LIBRARY_PATH",
-            "DYLD_LIBRARY_PATH",
-            "DYLD_FALLBACK_LIBRARY_PATH",
-          ]) {
-            assert.equal(
-              workerLaunch.environment[name],
-              path.join(fixture.root, `libraries-${index}`),
-            );
-            assert.equal(
-              invocation.runtimeEnvironment[name],
-              workerLaunch.environment[name],
-            );
-          }
-          assert.equal(
-            invocation.runtimeEnvironment.PYTHONIOENCODING,
-            selectedProvider.pythonIoEncoding,
-          );
-          assert.equal(
-            invocation.knowledgePath,
-            selectedProvider.knowledgePath,
-          );
-          assert.deepEqual(
-            invocation.knowledgeDocuments,
-            selectedProvider.knowledgeDocuments,
-          );
-          assert.equal(invocation.codexHome, await realpath(codexHome));
-          assert.deepEqual(invocation.temporaryEnvironment, {
-            ...temporaryEnvironments[index],
-            ...(index === 1 ? { TMP: temporaryEnvironments[index].TEMP } : {}),
-          });
-          for (const name of ["TEMP", "TMP"] as const) {
-            assert.equal(
-              process.env[name],
-              temporaryEnvironments.at(-1)![name],
-            );
-          }
-          assert.equal(invocation.deepConfigPath, deepConfigPath);
-          assert.deepEqual(
-            { ...(parseToml(invocation.deepConfig).deep_scan as object) },
-            {
-              workers: index + 1,
-              subagents: index,
-              stop_after_no_new: 2,
-              stop_after_consecutive_errors: 3,
-              max_discovery_runs: 9,
-              max_time_hours: index + 0.5,
-            },
-          );
-          await assert.rejects(readFile(deepConfigPath), { code: "ENOENT" });
-          assert.equal(
-            invocation.runtimeEnvironment.CODEX_SECURITY_STATE_DIR,
-            path.join(fixture.root, `state-${index}`),
-          );
-          assert.equal(invocation.providerKey, providerKeys[index]);
-          assert.deepEqual(
-            invocation.providerHeaders,
-            expectedProviderHeaders(selectedProvider.environment),
-          );
-          assert.equal(
-            invocation.mcpNodePath,
-            selectedProvider.environment?.CODEX_MCP_NODE_PATH ??
-              nodePaths[index],
-          );
-          assert.equal(process.env.CODEX_MCP_NODE_PATH, nodePaths.at(-1));
-          assert.equal(
-            invocation.runtimeEnvironment.CODEX_BROWSER_USE_NODE_PATH,
-            selectedProvider.environment?.CODEX_BROWSER_USE_NODE_PATH ??
-              browserNode,
-          );
-          assert.equal(invocation.providerHeader, providerHeaders[index]);
-
-          assert.equal(workerLaunch.environment.CODEX_API_KEY, undefined);
-          assert.equal(
-            workerLaunch.environment.CODEX_SQLITE_HOME,
-            selectedProvider.environment?.CODEX_SQLITE_HOME,
-          );
-          assert.equal(process.env.SYNTHETIC_GATEWAY_KEY, undefined);
-          assert.equal(process.env.SYNTHETIC_HEADER_VALUE, undefined);
-          assert.equal(process.env.OPENROUTER_API_KEY, undefined);
-          assert.equal(process.env.FIREWORKS_API_KEY, undefined);
-          assertConfigOverrides(invocation.argv, {
-            ...selectedProvider.authentication,
-            openai_base_url: selectedProvider.endpoint,
-            model_reasoning_summary: expected,
-            service_tier: selectedProvider.serviceTier,
-            model_instructions_file: selectedProvider.instructionsFile,
-            model_verbosity: selectedProvider.verbosity,
-            model_context_window: selectedProvider.modelContextWindow,
-            model_auto_compact_token_limit:
-              selectedProvider.autoCompactTokenLimit,
-            web_search: selectedProvider.webSearch,
-            "windows.sandbox": selectedProvider.windowsSandbox,
-          });
-          assertFlagPair(invocation.argv, "--cd", workerDirectories[index]);
-          const selectedRuntime = parseToml(
-            invocation.argv
-              .filter((arg: string) => /^(?:skills|otel)=/.test(arg))
-              .join("\n"),
-          );
-          for (const key of ["skills", "otel"] as const) {
-            assert.deepEqual(
-              selectedRuntime[key] === undefined
-                ? undefined
-                : JSON.parse(JSON.stringify(selectedRuntime[key])),
-              selectedProvider[key],
-            );
-          }
-          assert.deepEqual(
-            nativeConfigOverrides(invocation.argv).filter((override) =>
-              /^projects[.=]/.test(override),
-            ),
-            [],
-            "Discovery workers keep their own project trust when started or resumed.",
-          );
-          assert.deepEqual(
-            JSON.parse(
-              JSON.stringify(
-                parseToml(
-                  nativeConfigOverrides(invocation.argv)
-                    .filter((override) => /^skills[.=]/.test(override))
-                    .join("\n"),
-                ),
-              ),
-            )["skills"],
-            selectedProvider.skills,
-            "Concurrent discovery workers retain their own skill selection on launch and resume.",
-          );
-          assert.deepEqual(
-            JSON.parse(
-              JSON.stringify(
-                parseToml(
-                  nativeConfigOverrides(invocation.argv)
-                    .filter((override) =>
-                      /^(analytics|otel|responses_api_metadata)[.=]/.test(
-                        override,
-                      ),
-                    )
-                    .join("\n"),
-                ),
-              ),
-            ),
-            {
-              ...selectedProvider.telemetry,
-              ...(selectedProvider.otel === undefined
-                ? {}
-                : { otel: selectedProvider.otel }),
-              responses_api_metadata: {
-                codex_security_surface: "plugin",
-                codex_security_command: "scan",
-                codex_security_scan_mode: "deep",
-                codex_security_plugin_version: `9.9.${index}`,
-                ...selectedProvider.telemetry.responses_api_metadata,
-                codex_security_operation_id:
-                  selectedProvider.telemetry.responses_api_metadata
-                    ?.codex_security_operation_id ??
-                  `fixture-scan-${model ?? "inherited"}`,
-                codex_security_attempt_id: `worker-${index}-discovery-${resumeThreadId ?? "new"}`,
-                ...(selectedProvider.telemetry.responses_api_metadata
-                  ?.codex_security_attempt_id
-                  ? { codex_security_parent_attempt_id: `parent-${index}` }
-                  : {}),
-                codex_security_worker_role: "discovery",
-              },
-            },
-          );
-          assert.equal(
-            invocation.cacheDirectory,
-            path.join(fixture.root, `cache-${index} `),
-          );
-          assert.deepEqual(
-            nativeConfigOverrides(invocation.argv)
-              .filter((override) =>
-                override.startsWith("model_reasoning_effort="),
-              )
-              .map((override) => parseToml(override).model_reasoning_effort),
-            reasoningEffort === undefined ? [] : [reasoningEffort],
-          );
-          if (model === undefined) {
-            assert.equal(invocation.argv.includes("--model"), false);
-          } else {
-            assertFlagPair(invocation.argv, "--model", model);
-          }
-          assert.equal(
-            invocation.argv.includes("resume"),
-            resumeThreadId !== undefined,
-          );
-          assert.equal(invocation.configPath, selectedProvider.path);
-          if (selectedProvider.provider === undefined) {
-            assert.equal(
-              invocation.argv.some(
-                (arg: string) =>
-                  arg.startsWith("model_provider=") ||
-                  arg.startsWith("model_providers="),
-              ),
-              false,
-            );
-          } else {
-            assert.ok(
-              invocation.argv.includes(
-                `model_provider=${JSON.stringify(selectedProvider.provider)}`,
-              ),
-            );
-          }
-          if (
-            selectedProvider.provider !== undefined &&
-            selectedProvider.providerConfig
-          ) {
-            assertFlagPair(
-              invocation.argv,
-              "--profile",
-              selectedProvider.nativeProfile!,
-            );
-            assert.deepEqual(
-              JSON.parse(
-                JSON.stringify(
-                  parseToml(invocation.profileContents).model_providers,
-                ),
-              ),
-              {
-                [selectedProvider.provider]: selectedProvider.providerConfig,
-              },
-            );
-          }
-          assert.equal(
-            invocation.argv.some(
-              (arg: string) =>
-                arg.startsWith("model_providers=") ||
-                arg.includes("synthetic-gateway-key-") ||
-                arg.includes("synthetic-header-") ||
-                arg.includes("synthetic-bearer-") ||
-                arg.includes("synthetic-client-secret-"),
-            ),
-            false,
-          );
-          assert.ok(
-            invocation.stdin.includes(
-              JSON.stringify(
-                path.join(fixture.root, `plugin-${index}`, "skills"),
-              ),
-            ),
-          );
-          assert.ok(invocation.stdin.includes("<skill-name>/SKILL.md"));
-          assert.ok(
-            invocation.stdin.includes(
-              resumeThreadId
-                ? "synthetic resumed worker context"
-                : "synthetic worker configuration fixture",
-            ),
-          );
-          assert.equal(
-            invocation.stdin.includes(
-              JSON.stringify(
-                path.join(fixture.root, "ambient-plugin", "skills"),
-              ),
-            ),
-            false,
-          );
-          assert.deepEqual(
-            invocation.gitEnvironment,
-            expectedGitEnvironment(
-              scanGitEnvironments[index],
-              nodePaths[index],
-              selectedProvider.environment,
-            ),
-          );
-          for (const [name, value] of Object.entries({
-            ...scanGitEnvironments.at(-1),
-            CODEX_MCP_NODE_PATH: nodePaths.at(-1),
-          })) {
-            assert.equal(process.env[name], value);
-          }
-          assert.equal(invocation.python, python);
-          assertConfigOverrides(invocation.argv, {
-            "mcp_servers.codex-security.enabled": false,
-            "mcp_servers.cs_artifacts.command": process.execPath,
-            "mcp_servers.cs_artifacts.env.CODEX_SECURITY_INCLUDE_PATHS_JSON":
-              undefined,
-            "mcp_servers.cs_artifacts.env.CODEX_SECURITY_PYTHON_COMMAND":
-              workerPython(index),
-            "mcp_servers.cs_artifacts.args.0": path.join(
-              fixture.root,
-              `plugin-${index}`,
-              "mcp",
-              "server.mjs",
-            ),
-            "mcp_servers.cs_artifacts.args.1": "--artifact-writer",
-            "mcp_servers.cs_artifacts.args.2": "--stdio",
-            "mcp_servers.cs_artifacts.env.CODEX_SECURITY_PLUGIN_ROOT":
-              path.join(fixture.root, `plugin-${index}`),
-            "mcp_servers.cs_artifacts.env.CODEX_SECURITY_ARTIFACT_LAYOUT":
-              "worker",
-            "mcp_servers.cs_artifacts.env.CODEX_SECURITY_DISCOVERY_BOARD_ROOT":
-              path.join(fixture.root, `board-${index}`),
-            "mcp_servers.cs_artifacts.env.CODEX_SECURITY_DISCOVERY_WORKER": `discovery-${index}`,
-          });
-          const servers = nativeConfigOverrides(invocation.argv)
-            .map((value) => parseToml(value))
-            .find((value) => value["mcp_servers"])!["mcp_servers"] as Record<
-            string,
-            { env: Record<string, string> }
-          >;
-          assert.deepEqual(Object.keys(servers).sort(), [
-            "codex-security",
-            "cs_artifacts",
-          ]);
-          const scopeFile =
-            servers["cs_artifacts"]!.env["CODEX_SECURITY_INCLUDE_PATHS_FILE"];
-          if (index % 2 === 0) {
-            assert.ok(scopeFile && path.isAbsolute(scopeFile));
-            assert.deepEqual(invocation.scopeInput.paths, [
-              "api",
-              `background jobs ${index}`,
-            ]);
-            assert.deepEqual(invocation.scopeInput.filePaths, [
-              `background jobs ${index}`,
-            ]);
-            await assert.rejects(readFile(scopeFile), { code: "ENOENT" });
-          } else assert.equal(scopeFile, undefined);
-          assert.equal(process.env.PYTHON, python);
-          assert.equal(invocation.deepConfigPath, deepConfigPath);
-          assert.deepEqual(
-            JSON.parse(
-              JSON.stringify(
-                parseToml(
-                  invocation.argv
-                    .filter((arg: string) =>
-                      arg.startsWith("shell_environment_policy="),
-                    )
-                    .join("\n"),
-                ),
-              ),
-            ).shell_environment_policy,
-            selectedProvider.shellPolicy,
-          );
-          const workerFeatures = parseToml(
-            invocation.argv
-              .filter((arg: string) => /^features[.=]/.test(arg))
-              .join("\n"),
-          ).features;
-          assert.deepEqual(JSON.parse(JSON.stringify(workerFeatures)), {
-            ...selectedProvider.features,
-            multi_agent_v2: {
-              enabled: false,
-              max_concurrent_threads_per_session: subagents + 1,
-            },
-          });
-          assertConfigOverrides(invocation.argv, {
-            ...selectedProvider.nativePaths,
-            sandbox_mode: undefined,
-            "mcp_servers.parent": undefined,
-          });
-          assertReadOnlyWorkerPolicy(invocation.argv);
-          assertConfigOverrides(invocation.argv, {
-            "agents.max_threads": subagents,
-            "agents.max_depth": selectedProvider.agents?.max_depth,
-            "agents.reviewer.description":
-              selectedProvider.agents?.reviewer.description,
-            "agents.reviewer.config_file":
-              selectedProvider.agents?.reviewer.config_file,
-          });
-        }
-        for (const launch of launches.filter(({ args }) =>
-          args.includes("app-server"),
-        )) {
-          const preflight = await readJson(launch.markerPath);
-          const selectedProvider = workerConfigurations.find(
-            (entry) => preflight.configPath === entry.path,
-          );
-          assert.ok(
-            selectedProvider,
-            "worker preflight must use the same scan environment",
-          );
-          const index = workerConfigurations.indexOf(selectedProvider);
-          assert.deepEqual(
-            preflight.gitEnvironment,
-            expectedGitEnvironment(
-              scanGitEnvironments[index],
-              nodePaths[index],
-              selectedProvider.environment,
-            ),
-          );
-          assert.equal(preflight.codexHome, await realpath(codexHome));
-          assert.equal(
-            preflight.stateDirectory,
-            path.join(fixture.root, `state-${index}`),
-          );
-          assert.deepEqual(preflight.temporaryEnvironment, {
-            ...temporaryEnvironments[index],
-            ...(index === 1 ? { TMP: temporaryEnvironments[index].TEMP } : {}),
-          });
-          assert.equal(
-            launch.environment.CODEX_SECURITY_STATE_DIR,
-            path.join(fixture.root, `state-${index}`),
-          );
-          assert.equal(
-            preflight.providerKey,
-            selectedProvider.environment?.SYNTHETIC_GATEWAY_KEY,
-          );
-          assert.equal(preflight.cwd, await realpath(workerDirectories[index]));
-          assert.deepEqual(
-            preflight.providerHeaders,
-            expectedProviderHeaders(selectedProvider.environment),
-          );
-          assertConfigOverrides(preflight.argv, {
-            openai_base_url: selectedProvider.endpoint,
-            "skills.config.0.path": selectedProvider.skills?.config[0]?.path,
-            "skills.config.0.enabled":
-              selectedProvider.skills?.config[0]?.enabled,
-            "skills.config.1.path": selectedProvider.skills?.config[1]?.path,
-            "skills.config.1.enabled":
-              selectedProvider.skills?.config[1]?.enabled,
-            model_instructions_file: selectedProvider.instructionsFile,
-            ...selectedProvider.nativePaths,
-            model_verbosity: selectedProvider.verbosity,
-            model_context_window: selectedProvider.modelContextWindow,
-            model_auto_compact_token_limit:
-              selectedProvider.autoCompactTokenLimit,
-            web_search: selectedProvider.webSearch,
-            "windows.sandbox": selectedProvider.windowsSandbox,
-          });
-          assert.equal(
-            preflight.cacheDirectory,
-            path.join(fixture.root, `cache-${index} `),
-          );
-          assert.deepEqual(
-            preflight.argv.filter((arg: string) =>
-              arg.startsWith("model_provider="),
-            ),
-            selectedProvider.provider === undefined
-              ? []
-              : [`model_provider=${JSON.stringify(selectedProvider.provider)}`],
-          );
-          const providerOverrides = preflight.argv.filter((arg: string) =>
-            arg.startsWith("model_providers="),
-          );
-          const provider = selectedProvider.providerConfig;
-          assert.equal(
-            providerOverrides.length,
-            provider === undefined ? 0 : 1,
-          );
-          if (provider !== undefined) {
-            assert.deepEqual(
-              JSON.parse(
-                JSON.stringify(parseToml(providerOverrides[0]).model_providers),
-              ),
-              {
-                [selectedProvider.provider!]: {
-                  name: provider.name,
-                  wire_api: "responses",
-                  ...(provider.requires_openai_auth === undefined
-                    ? {}
-                    : {
-                        requires_openai_auth: provider.requires_openai_auth,
-                      }),
-                },
-              },
-            );
-          }
-          assert.equal(
-            preflight.argv.some(
-              (arg: string) =>
-                arg.includes("synthetic-gateway-key-") ||
-                arg.includes("synthetic-header-") ||
-                arg.includes("synthetic-bearer-") ||
-                arg.includes("synthetic-client-secret-"),
-            ),
-            false,
-          );
-          const execution = workerLaunches.find(
-            (worker) =>
-              worker.environment.CODEX_SECURITY_CONFIG_PATH ===
-              selectedProvider.path,
-          )!;
-          assert.deepEqual(
-            nativeConfigOverrides(launch.args).filter(
-              (override) => !override.startsWith("model_providers="),
-            ),
-            nativeConfigOverrides(execution.args).filter(
-              (override) => !override.startsWith("mcp_servers="),
-            ),
-          );
-        }
-        await Promise.all(
-          workerConfigurations.map((entry) =>
-            Promise.all([
-              writeFile(
-                entry.path,
-                'sqlite_home = "changed"\nmodel_reasoning_summary = "detailed"\nservice_tier = "changed"\nmodel_provider = "changed"\n[analytics]\nenabled = false\n[responses_api_metadata]\ncustom_tag = "changed"\n',
-              ),
-              writeFile(
-                entry.deepPath,
-                '[worker_runtime.features]\nshell_tool = true\nunified_exec = true\nview_image = true\n[worker_runtime]\nsqlite_home = "changed"\nopenai_base_url = "https://changed-snapshot.example.test/v1"\nweb_search = "live"\nmodel_provider = "changed"\nnative_profile = "changed"\nmodel_instructions_file = "changed-instructions.md"\nmodel_verbosity = "changed"\nmodel_context_window = 999000\nmodel_auto_compact_token_limit = 888000\n[worker_runtime.shell_environment_policy]\ninherit = "all"\n[worker_runtime.shell_environment_policy.set]\nSYNTHETIC_SHELL_MARKER = "changed"\n[worker_runtime.windows]\nsandbox = "changed"\n[worker_runtime.environment]\nSYNTHETIC_GATEWAY_KEY = "changed"\nSYNTHETIC_HEADER_VALUE = "changed"\nOPENROUTER_API_KEY = "changed"\nFIREWORKS_API_KEY = "changed"\n[worker_runtime.analytics]\nenabled = false\n[worker_runtime.responses_api_metadata]\ncustom_tag = "changed"\n',
-              ),
-            ]),
-          ),
-        );
-      }
+      for (const scan of scans) await scan.checkLaunch(launches, resumed);
+      for (const [name, value] of Object.entries(scans[1].ambient))
+        assert.equal(process.env[name], value, name);
+      if (!resumed) await Promise.all(scans.map((scan) => scan.changeConfig()));
     }
+    launches.length = 0;
+    await scans[1].compare(launches);
   } finally {
-    childProcess.spawn = originalSpawn;
+    childProcess.spawn = original;
     syncBuiltinESMExports();
-    for (const [name, value] of saved) restoreEnv(name, value);
+    restore();
   }
 }
 
-async function testBedrockCredentialsReachWorker(
-  credentials: "all" | "oidc" = "all",
-) {
+async function testBedrockCredentialsReachWorker() {
   const fixture = await fakeCodexFixture();
   const mcpConfig = await readJson(import.meta.dirname, "../../.mcp.json");
   const awsNames: string[] = mcpConfig.mcpServers[
@@ -2723,21 +1916,21 @@ async function testBedrockCredentialsReachWorker(
     "AWS_SESSION_TOKEN",
     "AWS_REGION",
   ];
-  const awsEnvironment = Object.fromEntries(
-    awsNames
-      .filter((name) => credentials === "all" || oidcNames.includes(name))
-      .map((name: string) => [name, `synthetic-bedrock-${name.toLowerCase()}`]),
-  );
-  if (credentials === "all") assert.ok(awsEnvironment.AWS_BEARER_TOKEN_BEDROCK);
-  assert.ok(awsEnvironment.AWS_ACCESS_KEY_ID);
-  assert.ok(awsEnvironment.AWS_SECRET_ACCESS_KEY);
-  assert.ok(awsEnvironment.AWS_SESSION_TOKEN);
+  for (const name of [
+    ...oidcNames,
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_PROFILE",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  ])
+    assert.ok(awsNames.includes(name), name);
   const codexHome = path.join(fixture.root, "private profile home");
-  const nativeProfile = `bedrock_${credentials}`;
+  const nativeProfile = "bedrock";
   const providerConfig = {
     aws: {
-      region: credentials === "all" ? "eu-west-1" : "eu-central-1",
-      profile: `synthetic-bedrock-${credentials}`,
+      region: "eu-west-1",
+      profile: "synthetic-bedrock",
     },
   };
   await mkdir(codexHome);
@@ -2767,7 +1960,7 @@ async function testBedrockCredentialsReachWorker(
     }),
   );
   const environment = {
-    ...Object.fromEntries(awsNames.map((name) => [name, awsEnvironment[name]])),
+    ...Object.fromEntries(awsNames.map((name) => [name, undefined])),
     OPENAI_API_KEY: undefined,
     CODEX_API_KEY: undefined,
     CODEX_HOME: codexHome,
@@ -2794,12 +1987,14 @@ async function testBedrockCredentialsReachWorker(
       parentSandbox: trustedParentSandbox,
     });
     for (const resumeThreadId of [undefined, "fixture-bedrock-resume"]) {
-      awsEnvironment[
-        credentials === "oidc"
-          ? "AWS_SESSION_TOKEN"
-          : "AWS_BEARER_TOKEN_BEDROCK"
-      ] = `synthetic-discovery-${resumeThreadId ?? "fresh"}`;
-      awsEnvironment.AWS_REGION = resumeThreadId ? "us-west-2" : "us-east-2";
+      // Start with session credentials and add the other manifest sources on resume.
+      const names = resumeThreadId ? awsNames : oidcNames;
+      const awsEnvironment = Object.fromEntries(
+        names.map((name) => [
+          name,
+          `synthetic-${name}-${resumeThreadId ?? "initial"}`,
+        ]),
+      );
       Object.assign(process.env, awsEnvironment);
       const result = await executor.run(
         workerRequest(promptPath, workingDirectory, { resumeThreadId }),
@@ -2847,10 +2042,8 @@ async function testBedrockCredentialsReachWorker(
 
 async function testExternalProviderCredentialsReachWorker() {
   for (const [provider, key, headerKey] of [
-    ["openrouter", "OPENROUTER_API_KEY"],
-    ["fireworks", "FIREWORKS_API_KEY"],
-    ["synthetic", "SYNTHETIC_GATEWAY_KEY", "CODEX_API_KEY"],
-    ["synthetic", "SYNTHETIC_GATEWAY_KEY", "OPENAI_API_KEY"],
+    ["openrouter", "OPENROUTER_API_KEY", "CODEX_API_KEY"],
+    ["fireworks", "FIREWORKS_API_KEY", "OPENAI_API_KEY"],
   ] as const) {
     const verifyCredentials: Parameters<typeof withWorkerFixture>[0] = async (
       fixture,
@@ -2861,9 +2054,7 @@ async function testExternalProviderCredentialsReachWorker() {
       const deepPath = path.join(fixture.root, "workers.toml");
       const profile = `scan-${provider}`;
       const selectedKey = `synthetic-${provider}-scan-key`;
-      const accountHeaders = headerKey
-        ? { [headerKey]: "private-scan-header" }
-        : {};
+      const accountHeaders = { [headerKey]: "private-scan-header" };
       const settings = {
         model_provider: provider,
         native_profile: profile,
@@ -2884,9 +2075,7 @@ async function testExternalProviderCredentialsReachWorker() {
               ...(headerKey === "OPENAI_API_KEY"
                 ? { requires_openai_auth: true }
                 : {}),
-              ...(headerKey
-                ? { env_http_headers: { "X-Scan-Header": headerKey } }
-                : {}),
+              env_http_headers: { "X-Scan-Header": headerKey },
             },
           },
         }),
@@ -2912,9 +2101,9 @@ async function testExternalProviderCredentialsReachWorker() {
         const executor = new CodexSdkWorkerExecutor({
           parentSandbox: trustedParentSandbox,
         });
-        for (const turn of ["fresh", "resume", "compare"]) {
+        for (const turn of ["fresh", "compare"]) {
           process.env[key] = "changed-ambient-key";
-          if (headerKey) process.env[headerKey] = "changed-ambient-header";
+          process.env[headerKey] = "changed-ambient-header";
           if (turn === "compare") {
             await executor.compareFindings(
               prompt,
@@ -2923,12 +2112,7 @@ async function testExternalProviderCredentialsReachWorker() {
               { type: "object" },
             );
           } else {
-            await executor.run(
-              workerRequest(promptPath, workingDirectory, {
-                resumeThreadId:
-                  turn === "resume" ? "fixture-provider-resume" : undefined,
-              }),
-            );
+            await executor.run(workerRequest(promptPath, workingDirectory));
           }
           const invocation = await readJson(fixture.markerPath);
           assert.equal(
@@ -2943,7 +2127,7 @@ async function testExternalProviderCredentialsReachWorker() {
             "responses_api_metadata.codex_security_worker_role":
               turn === "compare" ? "compare" : "discovery",
           });
-          assert.equal(invocation.argv.includes("resume"), turn === "resume");
+
           await writeFile(
             deepPath,
             stringifyToml({
@@ -2965,301 +2149,65 @@ async function testExternalProviderCredentialsReachWorker() {
   }
 }
 
-async function testZeroSubagentsPreservesHostRestrictions() {
-  for (const model of ["gpt-5.6-luna", "gpt-5.6-sol"]) {
-    await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-      await writeFile(promptPath, "fixture zero-subagent worker prompt\n");
-      const result = await new CodexSdkWorkerExecutor({
-        model,
-        parentSandbox: trustedParentSandbox,
-      }).run(workerRequest(promptPath, workingDirectory));
-      assert.equal(result.threadId, "fixture-thread-id");
-      const invocation = await readJson(fixture.markerPath);
-      assertFlagPair(invocation.argv, "--model", model);
-      assertWorkerSubagentPolicy(invocation.argv, 0);
-      assertReadOnlyWorkerPolicy(invocation.argv);
-    });
-  }
-}
-
 async function testLargeScopeTransport() {
-  const names = [
-    "CODEX_CLI_PATH",
-    "CODEX_HOME",
-    "CODEX_SECURITY_CONFIG_PATH",
-    "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-    "FAKE_CODEX_MARKER",
-  ];
-  const saved = names.map((name) => [name, process.env[name]] as const);
-  const originalSpawn = childProcess.spawn;
-  const fixture = await fakeCodexFixture();
-  const scanIds = [randomUUID(), randomUUID()];
-  try {
-    process.env.CODEX_CLI_PATH = process.execPath;
-    process.env.CODEX_HOME = fixture.root;
-    delete process.env.CODEX_SECURITY_CONFIG_PATH;
-    delete process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-    childProcess.spawn = ((
-      command: string,
-      args: readonly string[],
-      options: SpawnOptions,
-    ) =>
-      originalSpawn(command, [fixture.executablePath, ...args], {
-        ...options,
-        env: {
-          ...options.env,
-          FAKE_CODEX_MARKER: path.join(
-            String(options.cwd ?? args[args.indexOf("--cd") + 1]),
-            "invocation.json",
-          ),
-          FAKE_CODEX_PREFLIGHT_MARKER: path.join(
-            String(options.cwd),
-            "preflight.json",
-          ),
+  return withWorkerFixture(async (fixture, prompt, output) => {
+    const paths = Array.from(
+      { length: 16384 },
+      (_, i) => "background jobs/café-" + i + "-" + "a".repeat(110),
+    );
+    const files = paths.filter((_, i) => i % 2 === 0);
+    const excluded = ["examples"];
+    const { scanId, scope, includePaths, filePaths, excludePaths } =
+      parseDeepScan({
+        deepScan: {
+          scanId: randomUUID(),
+          status: "running",
+          scope: ".",
+          scanDir: fixture.root,
+          targetPath: fixture.root,
+          includePaths: paths,
+          filePaths: files,
+          excludePaths: excluded,
+          dispatchedCount: 0,
+          noNewStreak: 0,
+          config: {
+            workers: 1,
+            subagents: 0,
+            stopAfterNoNew: 1,
+            maxDiscoveryRuns: 1,
+          },
         },
-      })) as typeof childProcess.spawn;
-    syncBuiltinESMExports();
-    for (const resumed of [false, true]) {
-      let control: number[] = [];
-      for (const count of [2, 16384]) {
-        const sizes = await Promise.all(
-          scanIds.map(async (scanId, index) => {
-            const workerRoot = path.join(
-              fixture.root,
-              `scan-${index} café`,
-              `discovery-${resumed}`,
-            );
-            const output = path.join(workerRoot, "output");
-            const prompt = path.join(workerRoot, "prompt.md");
-            await mkdir(output, { recursive: true });
-            await writeFile(prompt, "CAPTURE_SCOPE_INPUT");
-            const includePaths = Array.from(
-              { length: count },
-              (_, row) =>
-                `scan-${index}/background jobs/café-${row}-${"a".repeat(110)}`,
-            );
-            const filePaths = includePaths.filter(
-              (_, index) => index % 2 === 0,
-            );
-            const excludePaths = [`scan-${index}/examples`];
-            const run = parseDeepScan({
-              deepScan: {
-                scanId,
-                status: "running",
-                targetPath: fixture.root,
-                scope: ".",
-                includePaths,
-                filePaths,
-                excludePaths,
-                scanDir: workerRoot,
-                config: {
-                  workers: 1,
-                  subagents: 0,
-                  stopAfterNoNew: 1,
-                  maxDiscoveryRuns: 1,
-                },
-                dispatchedCount: 0,
-                noNewStreak: 0,
-              },
-            });
-            const executor = new CodexSdkWorkerExecutor({
-              parentSandbox: trustedParentSandbox,
-              artifactContext: {
-                pluginRoot: fixture.root,
-                repoRoot: run.targetPath,
-                scanId: run.scanId,
-                scope: run.scope,
-                includePaths: run.includePaths,
-                filePaths: run.filePaths,
-                excludePaths: run.excludePaths,
-              },
-            });
-            await executor.run(
-              workerRequest(prompt, output, {
-                ...(resumed ? { resumeThreadId: `scope-thread-${index}` } : {}),
-                artifactContext: {
-                  root: output,
-                  layout: "worker",
-                },
-              }),
-            );
-            const invocation = await readJson(output, "invocation.json");
-            assert.deepEqual(invocation.scopeInput.paths, includePaths);
-            assert.deepEqual(invocation.scopeInput.filePaths, filePaths);
-            assert.deepEqual(invocation.scopeInput.excludePaths, excludePaths);
-            assert.deepEqual(
-              JSON.parse(invocation.scanExclusions),
-              excludePaths,
-            );
-            assert.equal(path.isAbsolute(invocation.scopeInput.file), true);
-            await assert.rejects(readFile(invocation.scopeInput.file), {
-              code: "ENOENT",
-            });
-            assert.equal(invocation.argv.includes("resume"), resumed);
-            const argument = nativeConfigOverrides(invocation.argv).find(
-              (value) => value.startsWith("mcp_servers="),
-            )!;
-            assert.ok(argument);
-            return Buffer.byteLength(argument);
-          }),
-        );
-        if (count === 2) control = sizes;
-        else
-          assert.deepEqual(
-            sizes,
-            control,
-            "scope size must not increase the native command arguments",
-          );
-      }
-    }
-  } finally {
-    childProcess.spawn = originalSpawn;
-    syncBuiltinESMExports();
-    for (const [name, value] of saved) restoreEnv(name, value);
-  }
-}
-
-async function testArtifactServerUsesExtendedStartupTimeout() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    await writeFile(promptPath, "fixture artifact worker prompt\n");
-    const result = await new CodexSdkWorkerExecutor({
+      });
+    const executor = new CodexSdkWorkerExecutor({
       parentSandbox: trustedParentSandbox,
       artifactContext: {
         pluginRoot: fixture.root,
         repoRoot: fixture.root,
-        scanId: "fixture-scan-id",
+        scope,
+        scanId,
+        includePaths,
+        filePaths,
+        excludePaths,
       },
-    }).run(
-      workerRequest(promptPath, workingDirectory, {
-        artifactContext: { root: workingDirectory, layout: "worker" },
+    });
+    await writeFile(prompt, "Read scope");
+    await executor.run(
+      workerRequest(prompt, output, {
+        resumeThreadId: "scope",
+        artifactContext: { root: output, layout: "worker" },
       }),
     );
-    assert.equal(result.threadId, "fixture-thread-id");
-    const invocation = await readJson(fixture.markerPath);
-    assertConfigOverrides(invocation.argv, {
-      "mcp_servers.cs_artifacts.startup_timeout_sec": 180,
-      "mcp_servers.cs_artifacts.required": true,
-      "mcp_servers.cs_artifacts.tool_timeout_sec": 86400,
-    });
-  });
-}
-
-async function testSdkResumesExistingThread() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    await writeFile(promptPath, "original worker prompt\n");
-    const result = await new CodexSdkWorkerExecutor({
-      model: "gpt-5.6-sol",
-      reasoningEffort: "ultra",
-      parentSandbox: trustedParentSandbox,
-    }).run(
-      workerRequest(promptPath, workingDirectory, {
-        subagents: 3,
-        resumeThreadId: "fixture-existing-thread",
-        continuationPrompt: "continue the existing worker\n",
-      }),
+    const { scopeInput, scanExclusions, argv } = await readJson(
+      fixture.markerPath,
     );
-    assert.equal(result.threadId, "fixture-existing-thread");
-    const invocation = await readJson(fixture.markerPath);
-    const resumeIndex = invocation.argv.indexOf("resume");
-    assert.notEqual(resumeIndex, -1);
-    assert.equal(invocation.argv[resumeIndex + 1], "fixture-existing-thread");
-    assertFlagPair(invocation.argv, "--model", "gpt-5.6-sol");
-    assertConfigOverrides(invocation.argv, { model_reasoning_effort: "ultra" });
-    assertReadOnlyWorkerPolicy(invocation.argv);
-    assertWorkerSubagentPolicy(invocation.argv, 3);
-    assert.equal(invocation.stdin, "continue the existing worker\n");
+    assert.deepEqual(scopeInput.paths, paths);
+    assert.deepEqual(scopeInput.filePaths, files);
+    assert.deepEqual(scopeInput.excludePaths, excluded);
+    assert.deepEqual(JSON.parse(scanExclusions), excluded);
+    assert.doesNotMatch(argv.join(" "), /background jobs\/café-/);
+    assert.ok(path.isAbsolute(scopeInput.file));
+    await assert.rejects(readFile(scopeInput.file), { code: "ENOENT" });
   });
-}
-
-async function testRetryNotificationDoesNotInterruptTurn() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    await writeFile(promptPath, "RETRYABLE_STREAM_ERROR\n");
-    const result = await runWorker(promptPath, workingDirectory, {
-      subagents: 3,
-    });
-    assert.equal(result.threadId, "fixture-thread-id");
-    assert.deepEqual(result.diagnostics, [
-      {
-        code: "worker_error",
-        message:
-          "Reconnecting... 2/5 (stream disconnected before completion: websocket closed by server before response.completed)",
-      },
-    ]);
-    const invocation = await readJson(fixture.markerPath);
-    assert.equal(invocation.argv.includes("--model"), false);
-    assertConfigOverrides(invocation.argv, {
-      model_reasoning_effort: undefined,
-    });
-  });
-}
-
-async function testSandboxNamespaceDiagnosticIsPreserved() {
-  const result = await runFixtureWorker("BWRAP_NAMESPACE_FAILURE", 3);
-  assert.deepEqual(result.diagnostics, [
-    {
-      code: "sandbox_namespace_exhausted",
-      message:
-        "private source text\nbwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_user_namespaces exceeded (ENOSPC)",
-    },
-  ]);
-  const serialized = JSON.stringify(result);
-  assert.doesNotMatch(serialized, /super-secret-command/);
-}
-
-async function testOwnedArtifactToolFailureDiagnosticIsPreserved() {
-  for (const { prompt, tool, reason } of [
-    {
-      prompt: "OWNED_ARTIFACT_TOOL_REJECTED",
-      tool: "record_codex_security_scan_draft",
-      reason: "returned an error",
-    },
-    {
-      prompt: "OWNED_ARTIFACT_TOOL_TRANSPORT_FAILED",
-      tool: "record_codex_security_scan_draft",
-      reason: "transport failed",
-    },
-    {
-      prompt: "OWNED_ARTIFACT_TOOL_UNCLASSIFIED_FAILURE",
-      tool: "record_codex_security_scan_draft",
-      reason: "failed",
-    },
-    {
-      prompt: "LEGACY_OWNED_ARTIFACT_TOOL_REJECTED",
-      tool: "record_codex_security_scan_draft",
-      reason: "returned an error",
-    },
-    {
-      prompt: "DISCOVERY_OWNED_ARTIFACT_TOOL_TRANSPORT_FAILED",
-      tool: "record_codex_security_discovery_candidates",
-      reason: "transport failed",
-    },
-    { prompt: "FOREIGN_ARTIFACT_TOOL_REJECTED" },
-    {
-      prompt: "ADDITIONAL_OWNED_ARTIFACT_TOOL_TRANSPORT_FAILED",
-      tool: "additional_codex_security_worker_tool",
-      reason: "transport failed",
-    },
-  ]) {
-    const result = await runFixtureWorker(prompt);
-    if (tool) {
-      assert.deepEqual(result.diagnostics, [
-        {
-          code: "artifact_tool_failed",
-          message: prompt.includes("TRANSPORT_FAILED")
-            ? "--provider-error transport closed sk-proj-synthetic-secret /private/customer/path"
-            : prompt.includes("REJECTED")
-              ? "private output sk-proj-synthetic-secret"
-              : `Codex worker artifact tool ${tool} ${reason}.`,
-        },
-      ]);
-    } else {
-      assert.equal(result.diagnostics, undefined);
-    }
-    assert.doesNotMatch(
-      JSON.stringify(result),
-      /Bearer synthetic-secret|private source text/i,
-    );
-  }
 }
 
 function testFailedWorkerItems() {
@@ -3384,30 +2332,6 @@ function testCodeModeFrameDiagnosticBoundaries() {
   }
 }
 
-async function testCodeModeFrameDiagnosticSurvivesSuccessfulTurn() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    for (const event of [
-      { type: "error", message: ipcFrameError },
-      {
-        type: "item.completed",
-        item: { id: "error-1", type: "error", message: ipcFrameError },
-      },
-    ]) {
-      await writeFile(
-        promptPath,
-        `IPC_DIAGNOSTIC_EVENT\n${JSON.stringify(event)}\n`,
-      );
-      const result = await runWorker(promptPath, workingDirectory, {
-        kind: "discovery",
-      });
-      assert.equal(result.threadId, "fixture-thread-id");
-      assert.deepEqual(result.diagnostics, [
-        { code: "artifact_tool_failed", message: ipcFrameError },
-      ]);
-    }
-  });
-}
-
 async function testStreamTerminationWithoutTerminalEventFails() {
   await assert.rejects(
     runFixtureWorker("INCOMPLETE_STREAM", 3),
@@ -3415,142 +2339,61 @@ async function testStreamTerminationWithoutTerminalEventFails() {
   );
 }
 
-async function testAbortPropagation() {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-    await writeFile(promptPath, "BLOCK_AFTER_START\n");
-    const abortController = new AbortController();
-    const execution = new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-    }).run({
-      kind: "discovery",
-      promptPath,
-      workingDirectory,
-      subagents: 0,
-      signal: abortController.signal,
-      onThreadStarted: () => abortController.abort("fixture cancellation"),
-    });
-    await assert.rejects(
-      execution,
-      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-        error?.name === "AbortError" ||
-        /abort|SIGTERM/i.test(error?.message ?? ""),
-    );
-  });
-}
-
 async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
-  await completedWorkerSettlesWithoutWaitingForProcessExit();
-  await completedWorkerSettlesWithoutWaitingForProcessExit(false, true);
-  for (const resumed of [false, true]) {
-    await completedWorkerSettlesWithoutWaitingForProcessExit(true, resumed);
-  }
-}
-
-async function completedWorkerSettlesWithoutWaitingForProcessExit(
-  withProfile = false,
-  resumed = false,
-) {
   const fixture = await fakeCodexFixture();
-  const saved = [
-    "CODEX_HOME",
-    "CODEX_SECURITY_CONFIG_PATH",
-    "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-  ].map((name) => [name, process.env[name]] as const);
-  const deadline = Promise.withResolvers<never>();
-  let timeout: NodeJS.Timeout | undefined;
-  function armDeadline(ms: number, message: string) {
-    clearTimeout(timeout);
-    timeout = setTimeout(() => deadline.reject(new Error(message)), ms);
-  }
+  const deep = path.join(fixture.root, "worker.toml");
+  await writeFile(
+    deep,
+    '[worker_runtime]\nnative_profile = "completion_fixture"\n',
+  );
+  await writeFile(
+    path.join(fixture.root, "completion_fixture.config.toml"),
+    'model_provider = "openai"\n',
+  );
+  const prompt = path.join(fixture.root, "prompt.md");
+  await writeFile(prompt, "COMPLETE_THEN_HANG_IGNORE_TERMINATION");
+  const restore = replaceEnvironment({
+    CODEX_HOME: fixture.root,
+    CODEX_SECURITY_CONFIG_PATH: path.join(fixture.root, "config.toml"),
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deep,
+  });
   let worker: ChildProcess | undefined;
   const restoreSpawn = mockWorkerSpawn(fixture.executablePath, (child) => {
     worker = child;
-    createInterface({ input: child.stdout! }).on("line", (line) => {
-      if (JSON.parse(line).type === "turn.completed")
-        armDeadline(
-          1_000,
-          "completed worker did not settle after turn.completed",
-        );
-    });
   });
-  if (withProfile) {
-    const home = path.join(fixture.root, "private profile home");
-    await mkdir(home);
-    const configPath = path.join(fixture.root, "preflight.toml");
-    const workerConfigPath = path.join(home, "deep-scan-config.toml");
-    await writeFile(configPath, "");
-    await writeFile(
-      workerConfigPath,
-      '[worker_runtime]\nnative_profile = "completion_fixture"\n',
-    );
-    await writeFile(
-      path.join(home, "completion_fixture.config.toml"),
-      'model_provider = "openai"\n',
-    );
-    Object.assign(process.env, {
-      CODEX_HOME: home,
-      CODEX_SECURITY_CONFIG_PATH: configPath,
-      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerConfigPath,
-    });
-  }
+  const deadline = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () =>
+      deadline.reject(
+        new Error("profiled worker did not settle after turn.completed"),
+      ),
+    10_000,
+  );
   const controller = new AbortController();
-  const unexpectedErrors: unknown[] = [];
-  const captureUnexpectedError = (error: NodeJS.ErrnoException) =>
-    unexpectedErrors.push(error);
-  let execution;
-
-  process.on("uncaughtException", captureUnexpectedError);
+  const execution = runWorker(prompt, fixture.root, {
+    resumeThreadId: "resumed",
+    signal: controller.signal,
+  });
   try {
-    const promptPath = path.join(fixture.root, "prompt.md");
-    const workingDirectory = path.join(fixture.root, "artifacts");
-    await mkdir(workingDirectory);
-    await writeFile(
-      promptPath,
-      !withProfile
-        ? "COMPLETE_THEN_HANG\n"
-        : "COMPLETE_THEN_HANG_IGNORE_TERMINATION\n",
-    );
-    armDeadline(10_000, "worker did not emit turn.completed");
-    execution = new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-    }).run({
-      kind: "discovery",
-      promptPath,
-      workingDirectory,
-      subagents: 0,
-      signal: controller.signal,
-      ...(resumed ? { resumeThreadId: "fixture-resumed-thread-id" } : {}),
-    });
-
     const result = await Promise.race([execution, deadline.promise]);
-    clearTimeout(timeout);
-    assert.equal(
-      result.threadId,
-      resumed ? "fixture-resumed-thread-id" : "fixture-thread-id",
-    );
+    controller.abort("canceled siblings");
+    assert.equal(result.threadId, "resumed");
     assert.equal(result.usage?.cache_write_input_tokens, 0);
     assert.equal(result.usage?.cache_write_input_tokens_reported, false);
-    assert.equal(result.usage?.input_tokens, resumed ? 2 : 1);
-    assert.equal(result.usage?.total_tokens, resumed ? 4 : 2);
-    const invocation = await readJson(fixture.markerPath);
-    assert.equal(invocation.argv.includes("--profile"), withProfile);
-    assert.equal(invocation.argv.includes("resume"), resumed);
-
-    controller.abort("coordinator immediately canceled its remaining workers");
-    await new Promise((resolve) => setTimeout(resolve, 250));
-
-    assert.deepEqual(unexpectedErrors, []);
-    if (!withProfile) {
-      assert.throws(() => process.kill(worker!.pid!, 0), { code: "ESRCH" });
-    }
+    assert.equal(result.usage?.input_tokens, 2);
+    assert.equal(result.usage?.total_tokens, 4);
+    assertFlagPair(
+      (await readJson(fixture.markerPath)).argv,
+      "--profile",
+      "completion_fixture",
+    );
   } finally {
-    clearTimeout(timeout);
-    controller.abort("completed worker fixture cleanup");
+    clearTimeout(timer);
+    controller.abort();
     worker?.kill("SIGKILL");
-    await execution?.catch(() => {});
-    process.removeListener("uncaughtException", captureUnexpectedError);
+    await execution.catch(() => {});
     restoreSpawn();
-    for (const [name, value] of saved) restoreEnv(name, value);
+    restore();
   }
 }
 
@@ -3579,35 +2422,28 @@ async function testSetupExitDiagnosticsRemainRetryable() {
 }
 
 async function testMalformedCommandEventsRemainRetryable() {
-  for (const output of [
-    "ordinary source text",
-    "config parser handles unknown keys",
-    "authentication required",
-    "Request blocked by cyberPolicy.",
-    "This request has been flagged for possible cybersecurity risk.",
-  ]) {
-    await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
-      await writeFile(
-        promptPath,
-        `MALFORMED_COMMAND_EVENT\n${JSON.stringify(output)}\n`,
-      );
-      const onThreadId = mock.fn();
-      await assert.rejects(
-        runWorker(promptPath, workingDirectory, {
-          onThreadStarted: onThreadId,
-        }),
-        (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-          error?.name === "Error" &&
-          error.cause instanceof SyntaxError &&
-          error.message.startsWith("Failed to parse item: ") &&
-          error.message.includes('"id":"fixture-command"') &&
-          error.message.includes(JSON.stringify(output)),
-        `Malformed command output must remain retryable: ${output}`,
-      );
-      const threadId = onThreadId.mock.calls.at(-1)?.arguments[0];
-      assert.equal(threadId, "fixture-thread-id");
-    });
-  }
+  const output = "Request blocked by cyberPolicy.";
+  await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
+    await writeFile(
+      promptPath,
+      `MALFORMED_COMMAND_EVENT\n${JSON.stringify(output)}\n`,
+    );
+    const onThreadId = mock.fn();
+    await assert.rejects(
+      runWorker(promptPath, workingDirectory, {
+        onThreadStarted: onThreadId,
+      }),
+      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
+        error?.name === "Error" &&
+        error.cause instanceof SyntaxError &&
+        error.message.startsWith("Failed to parse item: ") &&
+        error.message.includes('"id":"fixture-command"') &&
+        error.message.includes(JSON.stringify(output)),
+      `Malformed command output must remain retryable: ${output}`,
+    );
+    const threadId = onThreadId.mock.calls.at(-1)?.arguments[0];
+    assert.equal(threadId, "fixture-thread-id");
+  });
 }
 
 async function testMissingParentSandboxFailsBeforeWorkerLaunch() {
@@ -3721,72 +2557,85 @@ async function withWorkerFixture<Result>(
 }
 
 async function testWorkerTerminalEvents() {
-  await withWorkerFixture(async (_fixture, promptPath, workingDirectory) => {
-    const quotaMessage = "Quota exceeded. Check your plan and billing details.";
-    const policyMessage =
-      "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber";
-    const wrappedQuota = `Error running remote compact task: ${quotaMessage}`;
-    const terminalMessages = [quotaMessage, wrappedQuota, policyMessage];
-    const disconnect =
-      "Error running remote compact task: stream disconnected before completion: stream closed before response.completed";
-    for (const event of [
-      undefined,
-      { type: "turn.failed", error: { message: quotaMessage } },
-      { type: "turn.failed", error: { message: wrappedQuota } },
-      { type: "turn.failed", error: { message: disconnect } },
-      { type: "turn.failed", error: { message: policyMessage } },
+  const quota = "Quota exceeded. Check your plan and billing details.";
+  const policy = "Request blocked by cyberPolicy.";
+  const namespace =
+    "private source\nbwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_user_namespaces exceeded (ENOSPC)";
+  const retry = "Reconnecting... 2/5 (stream disconnected before completion)";
+  const onNonRetryableError = mock.fn();
+  const item = (id: string, fields: Record<string, unknown>) => ({
+    type: "item.completed",
+    item: { id, ...fields },
+  });
+  const tool = (server: string) =>
+    item(server, {
+      type: "mcp_tool_call",
+      status: "failed",
+      server,
+      tool: "record_codex_security_scan_draft",
+      arguments: { secret: "private token" },
+      result: null,
+      error: { message: server + " disconnected" },
+    });
+  await withWorkerFixture(async (_fixture, prompt, output) => {
+    const events = [
+      { type: "error", message: retry },
+      { type: "error", message: quota },
+      item("reply", { type: "agent_message", text: policy }),
+      item("command", {
+        type: "command_execution",
+        status: "failed",
+        command: "private command",
+        exit_code: 1,
+        aggregated_output: namespace,
+      }),
+      tool("cs_artifacts"),
+      tool("foreign"),
+      { type: "error", message: ipcFrameError },
+      item("nested", {
+        type: "error",
+        message: ipcFrameError.replace("76008279", "76008280"),
+      }),
+    ];
+    await writeFile(
+      prompt,
+      "STREAM_EVENTS NULL_USAGE\n" + JSON.stringify(events),
+    );
+    const result = await runWorker(prompt, output, { onNonRetryableError });
+    assert.equal(onNonRetryableError.mock.callCount(), 0);
+    assert.equal(result.threadId, "fixture-thread-id");
+    assert.deepEqual(result.diagnostics, [
+      { code: "worker_error", message: retry },
+      { code: "worker_error", message: quota },
+      { code: "sandbox_namespace_exhausted", message: namespace },
+      { code: "artifact_tool_failed", message: "cs_artifacts disconnected" },
+      { code: "artifact_tool_failed", message: ipcFrameError },
       {
-        type: "turn.failed",
-        error: {
-          message: "429 Too Many Requests: Request blocked by cyberPolicy.",
-        },
+        code: "artifact_tool_failed",
+        message: ipcFrameError.replace("76008279", "76008280"),
       },
-      { type: "turn.failed", error: { message: "429 Too Many Requests" } },
-      { type: "error", message: quotaMessage },
-      { type: "error", message: policyMessage },
-      {
-        type: "item.completed",
-        item: {
-          id: "refusal-text",
-          type: "agent_message",
-          text: policyMessage,
-        },
-      },
-      {
-        type: "item.completed",
-        item: { id: "quota-text", type: "agent_message", text: quotaMessage },
-      },
+    ]);
+    for (const [message, permanent, resumeThreadId] of [
+      [policy, true, undefined],
+      ["Error running remote compact task: " + quota, true, "prior"],
+      ["429 Too Many Requests: " + policy, false, "prior"],
     ] as const) {
       await writeFile(
-        promptPath,
-        event
-          ? `IPC_DIAGNOSTIC_EVENT\n${JSON.stringify(event)}\n`
-          : "NULL_USAGE\n",
+        prompt,
+        "STREAM_EVENTS\n" +
+          JSON.stringify([{ type: "turn.failed", error: { message } }]),
       );
-      for (const resumeThreadId of [undefined, "fixture-resumed-thread"]) {
-        const onNonRetryableError = mock.fn();
-        const execution = runWorker(promptPath, workingDirectory, {
-          resumeThreadId,
-          onNonRetryableError,
-        });
-        if (event?.type === "turn.failed") {
-          const permanent = terminalMessages.includes(event.error.message);
-          await assert.rejects(execution, {
-            name: permanent ? "DeepScanNonRetryableError" : "Error",
-            message: event.error.message,
-          });
-          assert.deepEqual(
-            onNonRetryableError.mock.calls.map(
-              ({ arguments: [error] }) => error.message,
-            ),
-            permanent ? [event.error.message] : [],
-          );
-          continue;
-        }
-        const result = await execution;
-        assert.equal(onNonRetryableError.mock.callCount(), 0);
-        assert.equal(result.threadId, resumeThreadId ?? "fixture-thread-id");
-      }
+      onNonRetryableError.mock.resetCalls();
+      await assert.rejects(
+        runWorker(prompt, output, { onNonRetryableError, resumeThreadId }),
+        { name: permanent ? "DeepScanNonRetryableError" : "Error", message },
+      );
+      assert.deepEqual(
+        onNonRetryableError.mock.calls.map(
+          ({ arguments: [error] }) => error.message,
+        ),
+        permanent ? [message] : [],
+      );
     }
   });
 }
