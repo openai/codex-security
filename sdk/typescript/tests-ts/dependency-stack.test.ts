@@ -1,3 +1,4 @@
+import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -16,7 +17,7 @@ import {
 } from "../src/exploitability/analyzers/stacks/packet.js";
 import { resolveSink } from "../src/exploitability/analyzers/stacks/sinks.js";
 import { capture, dependencies } from "./cli-fixtures.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import {
   synthesisAnswer,
@@ -28,25 +29,12 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
 const condition = "Caller controls the decoder input.";
-async function sample(
-  root: string,
-  bindSource: boolean,
-  callerSource = "export function request(bytes) {\n  return decode(bytes);\n}\n",
-) {
+async function sample(root: string, bindSource: boolean) {
   const repo = join(root, "target");
   await mkdir(repo);
-  git(repo, "init", "--quiet");
-  await writeFile(join(repo, "app.js"), callerSource);
-  git(repo, "add", "app.js");
-  git(
-    repo,
-    "-c",
-    "commit.gpgSign=false",
-    "commit",
-    "--quiet",
-    "-m",
-    "Add sample caller",
-  );
+  initGitFixture(repo, {
+    "app.js": "export function request(bytes) {\n  return decode(bytes);\n}\n",
+  });
   const sha = git(repo, "rev-parse", "HEAD");
   const source = {
     id: "input",
@@ -448,39 +436,18 @@ for (const mode of [
           return 0;
         }
         if (!out?.stackTarget && mode === "combined") {
-          const payload = JSON.parse(message.split("\n\n").at(-1)!);
+          const { claims } = JSON.parse(message.split("\n\n").at(-1)!);
           await submitDependencyAnswer(
             out,
-            JSON.stringify(
-              payload.claims
-                ? {
-                    decisions: payload.claims.map(
-                      ({
-                        id,
-                        revision,
-                        hash,
-                      }: {
-                        id: string;
-                        revision: number;
-                        hash: string;
-                      }) => ({
-                        id,
-                        revision,
-                        hash,
-                        approved: true,
-                        evidenceKeys: [],
-                        reason: "Checked coverage.",
-                      }),
-                    ),
-                  }
-                : {
-                    uses: [],
-                    limitations: ["No additional source callers."],
-                    outOfScope: [
-                      { scope: "1.1", reason: "No additional callers." },
-                    ],
-                  },
-            ),
+            claims
+              ? approvedReview(claims)
+              : JSON.stringify({
+                  uses: [],
+                  limitations: ["No additional source callers."],
+                  outOfScope: [
+                    { scope: "1.1", reason: "No additional callers." },
+                  ],
+                }),
           );
           return 0;
         }
