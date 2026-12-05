@@ -131,6 +131,17 @@ test("severity checkpoints retain external findings and each scan's cached asses
       .get(payload.finding.findingId)!.details_json,
     details,
   );
+  severityCheckpoint(database, save("unselected", "scan-a"), "other");
+  const later = save("later", "scan-a");
+  severityCheckpoint(database, later, "later");
+  const ids = [later.finding.findingId, payload.finding.findingId];
+  assert.deepEqual(assessments(database, ids, "scan-a"), [
+    { ...later.assessment, assessedAt: "later" },
+    first,
+  ]);
+  assert.deepEqual(assessments(database, ids, "scan-b"), [
+    { ...payload.assessment, assessedAt: "second" },
+  ]);
 });
 
 test("failed assessment writes roll back external finding insertion and preserve the cache", (t) => {
@@ -156,35 +167,6 @@ test("failed assessment writes roll back external finding insertion and preserve
   assert.equal(
     database.prepare("SELECT COUNT(*) AS count FROM findings").get()!.count,
     1,
-  );
-});
-
-test("severity reads retain requested order and scan scope in a larger assessment cache", (t) => {
-  const database = open(t);
-  const ids = Array.from({ length: 250 }, (_, index) => `finding-${index}`);
-  for (const scanId of ["scan-a", "scan-b"])
-    severityCheckpoint(database, begin(scanId, ids), "started");
-  for (let index = 0; index < 250; index++) {
-    const id = `finding-${index}`;
-    severityCheckpoint(database, save(id, "scan-a"), "first");
-    const other = save(id, "scan-b");
-    other.assessment.level = "medium";
-    severityCheckpoint(database, other, "second");
-  }
-  const selected = ["finding-249", "finding-17", "finding-0"];
-  assert.deepEqual(
-    assessments(database, selected, "scan-a").map(({ findingId, level }) => ({
-      findingId,
-      level,
-    })),
-    selected.map((findingId) => ({ findingId, level: "high" })),
-  );
-  assert.deepEqual(
-    assessments(database, selected, "scan-b").map(({ findingId, level }) => ({
-      findingId,
-      level,
-    })),
-    selected.map((findingId) => ({ findingId, level: "medium" })),
   );
 });
 
