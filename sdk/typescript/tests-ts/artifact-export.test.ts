@@ -83,12 +83,12 @@ describe("offline artifact export", () => {
   const protectedPython =
     "excludes Python in the caller and source checkout during export and saved-scan lookup";
   test.skipIf(process.platform === "win32")(protectedPython, async () => {
-    if (runTestInSubprocess(import.meta.path, protectedPython)) return;
     const root = await fixtures.temporaryDirectory();
-    const caller = join(root, "caller");
+    if (runTestInSubprocess(import.meta.path, protectedPython, {}, root))
+      return;
+    const caller = process.cwd();
     const repository = join(root, "repository");
     const nested = join(repository, "nested");
-    await mkdir(caller);
     await mkdir(nested, { recursive: true });
     await symlink(nested, join(caller, "jump"));
     const sourceRoot = `${caller}/jump/..`;
@@ -110,46 +110,40 @@ describe("offline artifact export", () => {
     const options = { sourceRoot, format: "sarif", output: "-" } as const;
     const scanDir = join(PLUGIN_ROOT, "examples", "completed-scan");
     const failure = "interpreter is unavailable or unusable";
-    const previous = process.cwd();
-    process.chdir(caller);
-    try {
-      const sarif = JSON.parse(
-        (await runArtifactExport({ ...options, scanDir }))!,
-      );
-      expect(sarif.version).toBe("2.1.0");
-      expect(sarif.runs[0].invocations).toBeUndefined();
+    const sarif = JSON.parse(
+      (await runArtifactExport({ ...options, scanDir }))!,
+    );
+    expect(sarif.version).toBe("2.1.0");
+    expect(sarif.runs[0].invocations).toBeUndefined();
 
-      process.env["PYTHON"] = callerPython;
-      await expect(
-        runArtifactExport({ ...options, scanDir, sourceRoot: nested }),
-      ).rejects.toThrow(failure);
-      delete process.env["PYTHON"];
-      await expect(
-        exportArtifact({ ...options, pythonPath, source: { scanId: "saved" } }),
-      ).rejects.toThrow(failure);
-      const { main } = await import("../src/cli.js");
-      for (const selection of [["--scan", "saved"], []]) {
-        const cli = createCliTest(main);
-        const code = await cli.runCli(
-          [
-            "export",
-            ...selection,
-            "--source-root",
-            sourceRoot,
-            "--output",
-            "-",
-            "--python",
-            pythonPath,
-          ],
-          undefined,
-        );
-        expect(code).toBe(2);
-        expect(cli.stderr.text()).toContain(failure);
-      }
-    } finally {
-      process.chdir(previous);
-      expect(await stat(marker).catch(() => null)).toBeNull();
+    process.env["PYTHON"] = callerPython;
+    await expect(
+      runArtifactExport({ ...options, scanDir, sourceRoot: nested }),
+    ).rejects.toThrow(failure);
+    delete process.env["PYTHON"];
+    await expect(
+      exportArtifact({ ...options, pythonPath, source: { scanId: "saved" } }),
+    ).rejects.toThrow(failure);
+    const { main } = await import("../src/cli.js");
+    for (const selection of [["--scan", "saved"], []]) {
+      const cli = createCliTest(main);
+      const code = await cli.runCli(
+        [
+          "export",
+          ...selection,
+          "--source-root",
+          sourceRoot,
+          "--output",
+          "-",
+          "--python",
+          pythonPath,
+        ],
+        undefined,
+      );
+      expect(code).toBe(2);
+      expect(cli.stderr.text()).toContain(failure);
     }
+    expect(await stat(marker).catch(() => null)).toBeNull();
   });
 
   test.skipIf(process.platform === "win32")(

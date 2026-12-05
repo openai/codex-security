@@ -2,6 +2,11 @@ import { errorMonitor } from "node:events";
 import { requestMetadata } from "./support/request-metadata.js";
 import { writeSource } from "./support/shell.js";
 import { emptyPage } from "./support/linear-pagination.js";
+import {
+  copyPublicationScan,
+  publicationHistory,
+  seedPublicationScan,
+} from "./support/publication-history.js";
 
 import { parse as parseToml } from "smol-toml";
 import { afterEach, describe, expect, test, mock, spyOn } from "bun:test";
@@ -1837,6 +1842,43 @@ describe("scan and patch workflow", () => {
       expect(outcome.stderr).not.toContain("\u001b");
     },
   );
+
+  test("patching an occurrence ID finds its owning scan and uses that checkout", async () => {
+    const root = await temporaryDirectory();
+    const repository = join(root, "repository");
+    const scanId = crypto.randomUUID();
+    const { findings, workbench, databasePath } = await publicationHistory(
+      root,
+      scanId,
+    );
+    // Another checkout has a newer occurrence that sorts first in global history.
+    const newer = join(root, "other", "scan");
+    await copyPublicationScan(newer, crypto.randomUUID(), 1);
+    await seedPublicationScan(databasePath, newer, "2026-08-02T00:00:00Z");
+    const { occurrenceId, findingId } = findings[1]!;
+    const outcome = await runWorkflow(["patch", occurrenceId, "--json"], {
+      currentDirectory: root,
+      onWorkbench: workbench,
+      readSavedFindings: async (id) => {
+        expect(id).toBe(scanId);
+        return findings;
+      },
+      onCodex: (_args, output) => {
+        expect(output!.appServer!.directory).toBe(repository);
+        expect(completePatch(output)).toMatchObject({
+          occurrenceId,
+          findingId,
+        });
+        return 0;
+      },
+    });
+    expect(outcome.exitCode, outcome.stderr + outcome.stdout).toBe(0);
+    expect(JSON.parse(outcome.stdout)).toMatchObject({
+      scanId,
+      repository,
+      patches: [{ occurrenceId, status: "verified" }],
+    });
+  });
 
   test("patches high findings from every page of the latest completed scan in this checkout", async () => {
     const result = resultWithFindings(["high", "medium", "critical"]);
