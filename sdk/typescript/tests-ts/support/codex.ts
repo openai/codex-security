@@ -4,7 +4,6 @@ import type {
   ThreadOptions,
   TurnOptions,
 } from "@openai/codex-sdk";
-import { modelResponseText } from "./model-response-text.js";
 
 export function codexWithRun<Run>(run: Run) {
   return { startThread: () => ({ run }) };
@@ -44,6 +43,10 @@ export function captureCodexTurn(
       };
     },
   };
+}
+
+export function modelResponseText(response: unknown) {
+  return typeof response === "string" ? response : JSON.stringify(response);
 }
 
 export function recordingCodex(response: unknown) {
