@@ -122,6 +122,7 @@ EXPECTED_MIGRATIONS = [
     (70, "retain checkout roots for Git discovery"),
     (71, "retain rejected workspace checkout boundaries"),
     (72, "retain external finding import selections and provenance"),
+    (78, "retain explicitly reviewed Standard scan files"),
     (81, "retain native investigation time allowances"),
     (82, "retain completed scan history evidence"),
 ]

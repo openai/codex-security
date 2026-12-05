@@ -440,7 +440,12 @@ describe("scan history renderer", () => {
       sourceFileCountEstimated: true,
       progress: {
         status: "complete",
-        coverage: { closedRows: 12, worklistRows: 15, filesTotal: 9 },
+        coverage: {
+          closedRows: 12,
+          worklistRows: 15,
+          filesTotal: 9,
+          filesReviewed: 3,
+        },
       },
       coverage: {
         mode: "repository",
@@ -498,6 +503,7 @@ describe("scan history renderer", () => {
       'trusted_paths=["src","packages/core"]',
       "SOURCE FILES  9 in scope (estimated)",
       "SOURCE REVIEW TASKS  12 of 15 closed",
+      "FILES REVIEWED  3",
       "DEFERRED REVIEW",
       "Review incomplete",
       "src/extract.py",
@@ -512,7 +518,7 @@ describe("scan history renderer", () => {
       renderScanHistory(
         {
           ...scan,
-          progress: { status: "failed" },
+          progress: { status: "failed", coverage: { filesReviewed: 0 } },
           failureMessage: "Repository checkout became unavailable.",
           findings: [],
         },
@@ -520,6 +526,7 @@ describe("scan history renderer", () => {
       ),
     );
     expect(failed).toContain("ERROR  Repository checkout became unavailable.");
+    expect(failed).not.toContain("FILES REVIEWED");
   });
 
   test("shows saved completion warnings without marking a scan failed", () => {
