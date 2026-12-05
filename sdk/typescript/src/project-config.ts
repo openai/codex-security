@@ -268,11 +268,7 @@ function requireProjectConfig(
   }
 }
 
-function outputPath(
-  value: string | undefined,
-  directory: string,
-): AbsolutePath | undefined {
-  if (value === undefined) return;
+function outputPath(value: string, directory: string): AbsolutePath {
   const requested = resolveInputPath(value, directory);
   const parts = requested.split(sep);
   const parent = parts.lastIndexOf("..");
@@ -302,6 +298,7 @@ export function resolveScanSettings(
   scopeSources: Partial<Record<ScopeProvenanceKey, ConfigurationSource>> = {},
 ): ResolvedProjectConfig {
   const file = project?.input;
+  const scan = file?.scan;
   const sources: Partial<Record<ProvenanceKey, ConfigurationSource>> = {};
   const choose = <T>(
     key: ProvenanceKey,
@@ -312,39 +309,41 @@ export function resolveScanSettings(
       sources[key] = "cli";
       return explicit;
     }
-    if (configured !== undefined) {
-      sources[key] = "project";
-      return configured;
-    }
-    return undefined;
+    if (configured !== undefined) sources[key] = "project";
+    return configured;
   };
   const projectDirectory = project?.directory ?? directory;
-  const filePath = (value: string | undefined): AbsolutePath | undefined =>
-    value === undefined ? undefined : resolveInputPath(value, projectDirectory);
-  const cliPath = (value: string | undefined): AbsolutePath | undefined =>
-    value === undefined ? undefined : resolveInputPath(value, directory);
-
-  const mode =
-    choose("scan.mode", file?.scan?.mode, overrides.mode) ?? DEFAULT_SCAN_MODE;
+  const pathSetting = <Key extends keyof typeof PROJECT_SETTING_KEYS, Value>(
+    key: Key,
+    configured: ScanSettings[Key],
+    map: (value: NonNullable<ScanSettings[Key]>, directory: string) => Value,
+  ) => {
+    const explicit = overrides[key];
+    return choose(
+      PROJECT_SETTING_KEYS[key],
+      configured === undefined ? undefined : map(configured, projectDirectory),
+      explicit === undefined ? undefined : map(explicit, directory),
+    );
+  };
+  const setting = <Key extends keyof typeof PROJECT_SETTING_KEYS>(
+    key: Key,
+    configured: ScanSettings[Key],
+  ) => choose(PROJECT_SETTING_KEYS[key], configured, overrides[key]);
+  const mode = setting("mode", scan?.mode) ?? DEFAULT_SCAN_MODE;
   const explicitDeep = deepScanOptions({
     ...overrides,
     maxTimeMinutes: undefined,
     mode,
   });
   const target =
-    choose(
-      "scan.scope",
-      projectScopeTarget(file?.scan?.scope),
-      overrides.target,
-    ) ?? "repository";
-  const configuredDeep = file?.scan?.deep;
+    setting("target", projectScopeTarget(scan?.scope)) ?? "repository";
+  const configuredDeep = scan?.deep;
   const explicitTime =
     overrides.maxTimeMinutes !== undefined ||
     overrides.maxTimeHours !== undefined;
-  const maxTimeMinutes = choose(
-    "scan.max_time_minutes",
-    explicitTime ? undefined : file?.scan?.max_time_minutes,
-    overrides.maxTimeMinutes,
+  const maxTimeMinutes = setting(
+    "maxTimeMinutes",
+    explicitTime ? undefined : scan?.max_time_minutes,
   );
   const deep: DeepScanOptions = {};
   if (mode === "deep") {
@@ -403,68 +402,40 @@ export function resolveScanSettings(
     recordNativeSources(nativeSources, source);
   }
   const knowledgeBasePaths =
-    choose(
-      "scan.knowledge_base",
-      file?.scan?.knowledge_base?.map((value) =>
-        resolveInputPath(value, projectDirectory),
-      ),
-      overrides.knowledgeBasePaths?.map((value) =>
-        resolveInputPath(value, directory),
-      ),
+    pathSetting("knowledgeBasePaths", scan?.knowledge_base, (paths, base) =>
+      paths?.map((path) => resolveInputPath(path, base)),
     ) ?? [];
   const settings: ResolvedScanSettings = {
     ...pickScanSettings(overrides),
-    auth: choose("auth", file?.auth, overrides.auth) ?? DEFAULT_SCAN_AUTH,
-    cyberAccessProgram: choose(
-      "scan.cyber_access_program",
-      file?.scan?.cyber_access_program,
-      overrides.cyberAccessProgram,
+    auth: setting("auth", file?.auth) ?? DEFAULT_SCAN_AUTH,
+    cyberAccessProgram: setting(
+      "cyberAccessProgram",
+      scan?.cyber_access_program,
     ),
     mode,
     maxTimeMinutes,
     target,
-    excludePaths: choose(
-      "scan.exclude_paths",
-      file?.scan?.exclude_paths,
-      overrides.excludePaths,
-    ),
-    ownerSuggestions: choose(
-      "scan.owner_suggestions",
-      file?.scan?.owner_suggestions,
-      overrides.ownerSuggestions,
-    ),
+    excludePaths: setting("excludePaths", scan?.exclude_paths),
+    ownerSuggestions: setting("ownerSuggestions", scan?.owner_suggestions),
     knowledgeBasePaths,
-    scanPromptFile: choose(
-      "scan.instructions_file",
-      filePath(file?.scan?.instructions_file),
-      cliPath(overrides.scanPromptFile),
+    scanPromptFile: pathSetting(
+      "scanPromptFile",
+      scan?.instructions_file,
+      resolveInputPath,
     ),
-    validationPromptFile: choose(
-      "scan.validation_file",
-      filePath(file?.scan?.validation_file),
-      cliPath(overrides.validationPromptFile),
+    validationPromptFile: pathSetting(
+      "validationPromptFile",
+      scan?.validation_file,
+      resolveInputPath,
     ),
-    validationProvider: choose(
-      "scan.validation.provider",
-      file?.scan?.validation,
-      overrides.validationProvider,
-    ),
-    postScanPromptFile: cliPath(overrides.postScanPromptFile),
-    outputDir: choose(
-      "output.directory",
-      outputPath(file?.output?.directory, projectDirectory),
-      outputPath(overrides.outputDir, directory),
-    ),
-    failureSeverity: choose(
-      "policy.fail_on_severity",
-      file?.policy?.fail_on_severity,
-      overrides.failureSeverity,
-    ),
-    maxCostUsd: choose(
-      "limits.max_cost_usd_per_scan",
-      file?.limits?.max_cost_usd_per_scan,
-      overrides.maxCostUsd,
-    ),
+    validationProvider: setting("validationProvider", scan?.validation),
+    postScanPromptFile:
+      overrides.postScanPromptFile === undefined
+        ? undefined
+        : resolveInputPath(overrides.postScanPromptFile, directory),
+    outputDir: pathSetting("outputDir", file?.output?.directory, outputPath),
+    failureSeverity: setting("failureSeverity", file?.policy?.fail_on_severity),
+    maxCostUsd: setting("maxCostUsd", file?.limits?.max_cost_usd_per_scan),
     ...deep,
   };
   const resolvedSources = configurationSources({ ...sources, ...scopeSources });

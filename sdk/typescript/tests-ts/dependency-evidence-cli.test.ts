@@ -47,6 +47,22 @@ async function commitFixture(path: string) {
   git(path, "commit", "-qm", "fixture");
 }
 
+test("names missing options using the nested dependency command", async () => {
+  const { stdout, runCli } = createCliTest(main);
+  const args = ["exploitability", "run", "finalize", "--json", "--full-output"];
+  const deps = dependencies({
+    environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
+  });
+  expect(await runCli(args, deps)).toBe(2);
+  expect(JSON.parse(stdout.text())).toMatchObject({
+    error: {
+      code: "VALIDATION_ERROR",
+      message: "Missing required option --state.",
+    },
+    meta: { command: "exploitability run finalize" },
+  });
+});
+
 test("check rejects invalid analyzer options before launching an investigation", async () => {
   await using repo = await scopedTemporaryDirectory(
     "dependency-analyzer-options-",
