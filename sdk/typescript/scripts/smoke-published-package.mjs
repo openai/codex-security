@@ -21,12 +21,21 @@ function run(command, args, options) {
   });
 }
 
+// The nested worker has an empty PATH and may not inherit ComSpec.
+function commandInterpreter(environment) {
+  return (
+    environment.ComSpec ??
+    process.env.ComSpec ??
+    join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe")
+  );
+}
+
 export function installedCli(consumer, environment, name, argument) {
   const options = { cwd: consumer, env: environment };
   const bin = join(consumer, "node_modules", ".bin", name);
   if (process.platform === "win32")
     return run(
-      environment.ComSpec ?? "cmd.exe",
+      commandInterpreter(environment),
       ["/d", "/s", "/c", `""${bin}.cmd" ${argument}"`],
       { ...options, windowsVerbatimArguments: true },
     );
@@ -108,7 +117,7 @@ export async function verifyInstalledPlugin(pluginRoot, environment) {
   const windowsLauncher =
     process.platform === "win32" && server.command !== "node";
   const initialized = run(
-    windowsLauncher ? (environment.ComSpec ?? "cmd.exe") : launcher,
+    windowsLauncher ? commandInterpreter(environment) : launcher,
     windowsLauncher
       ? ["/d", "/s", "/c", "call", `${launcher}.cmd`, ...server.args]
       : server.args,
