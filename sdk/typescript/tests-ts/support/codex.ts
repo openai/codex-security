@@ -44,27 +44,3 @@ export function captureCodexTurn(
     },
   };
 }
-
-export function modelResponseText(response: unknown) {
-  return typeof response === "string" ? response : JSON.stringify(response);
-}
-
-export function recordingCodex(response: unknown) {
-  const calls: { prompt: string; thread: ThreadOptions; turn: TurnOptions }[] =
-    [];
-  const codex = {
-    startThread(thread: ThreadOptions) {
-      return {
-        async run(prompt: string, turn: TurnOptions) {
-          calls.push({ prompt, thread, turn });
-          const value =
-            typeof response === "function"
-              ? response(calls.length, prompt)
-              : response;
-          return { finalResponse: modelResponseText(value) };
-        },
-      };
-    },
-  };
-  return { codex, calls };
-}

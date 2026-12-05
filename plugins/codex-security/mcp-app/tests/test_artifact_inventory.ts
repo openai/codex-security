@@ -153,7 +153,13 @@ test("literal inventory includes ignored tracked files and preserves them on an 
   setEnvironment(t, "GIT_GLOB_PATHSPECS", "1");
   setEnvironment(t, "GIT_ICASE_PATHSPECS", "1");
   const scoped = { ...scan, scope: "-generated" };
-  await checkInventory(scoped, paths);
+  assert.deepEqual(await prepare(scoped), { reviewItemsTotal: paths.length });
+  const first = await list(scoped, { limit: 1 });
+  assert.deepEqual(first.items, [{ path: paths[0] }]);
+  assert.ok(first.nextCursor);
+  assert.deepEqual(await list(scoped, { limit: 1, cursor: first.nextCursor }), {
+    items: [{ path: paths[1] }],
+  });
   await assert.rejects(list(scoped, { cursor: "3" }), /cursor/i);
   const previous = await readFile(scanInventory);
   await writeRepositoryFile(".git/index", "invalid");
