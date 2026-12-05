@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -636,14 +637,82 @@ test("CSV and its normalized rows bind to the same explicit Cloud port", async (
   ).toBe(1);
 });
 
-test("CSV retries retain the same request when columns with equivalent Unicode collation are reordered", async () => {
+test("Node resumes the same CSV request across locales and reordered Unicode columns", async () => {
   const f = await cloudFixture({});
-  const row = { ...csvRow, é: "precomposed", "e\u0301": "combining" };
+  const row = {
+    ...csvRow,
+    z: "last",
+    ä: "umlaut",
+    é: "precomposed",
+    "e\u0301": "combining",
+  };
   const rows = [row, { ...row, ID: "csv-occurrence-2" }];
-  await writeFile(f.file, csvReport(rows));
-  await f.loseResponse(await f.prepareFile());
-  await writeFile(f.file, csvReport(rows, Object.keys(row).reverse()));
-  await f.verifyReplay(await f.prepareFile(), 2);
+  const bundle = await mkdtemp(
+    join(import.meta.dir, "..", ".wiz-publication-"),
+  );
+  try {
+    const modulePath = await buildNodeModule(
+      join(import.meta.dir, "../src/external-findings-publish.ts"),
+      bundle,
+    );
+    const publish = async (locale: string) => {
+      const { stdout } = await promisify(execFile)(
+        Bun.which("node")!,
+        [
+          "--input-type=module",
+          "-e",
+          `
+          const [module, file] = process.argv.slice(1);
+          // Windows ICU reads the user locale independently of LC_ALL.
+          if (process.platform === "win32") {
+            const compare = String.prototype.localeCompare;
+            String.prototype.localeCompare = function (other, locales = process.env.LANG, options) {
+              return compare.call(this, other, locales, options);
+            };
+          }
+          const { prepareExternalPublication } = await import(module);
+          const prepared = await prepareExternalPublication(file, ${JSON.stringify(options)});
+          const result = await prepared.publish().catch(error => {
+            if (error.result?.savedSubmission) return error.result;
+            throw error;
+          });
+          console.log(JSON.stringify({
+            order: Math.sign("z".localeCompare("ä")), resumed: prepared.preview.resumed, ...result,
+          }));
+        `,
+          pathToFileURL(modulePath).href,
+          f.file,
+        ],
+        {
+          env: {
+            ...f.environment,
+            LANG: locale,
+            LC_ALL: locale,
+            CODEX_SECURITY_CLOUD_BASE_URL: `http://127.0.0.1:${f.port}`,
+          },
+        },
+      );
+      return JSON.parse(stdout);
+    };
+    await writeFile(f.file, csvReport(rows));
+    f.state.loseResponse = true;
+    const first = await publish("en-US");
+    const savedSubmission = await f.pendingPath();
+    expect(first).toMatchObject({ order: 1, resumed: false, savedSubmission });
+    expect(f.posts).toHaveLength(1);
+    await writeFile(f.file, csvReport(rows, Object.keys(row).reverse()));
+    const retry = await publish("sv-SE");
+    expect(retry).toMatchObject({
+      order: -1,
+      resumed: true,
+      status: "complete",
+      verified: 2,
+    });
+    expect(f.posts).toEqual([f.posts[0]!, f.posts[0]!]);
+    expect(await Bun.file(savedSubmission).exists()).toBe(false);
+  } finally {
+    await rm(bundle, { recursive: true, force: true });
+  }
   expect([...f.reports.keys()]).toEqual([
     "csv-occurrence-1",
     "csv-occurrence-2",

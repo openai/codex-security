@@ -24,6 +24,7 @@ test("Tenzai accepts a complete items page and rejects inconsistent pagination",
   expect((await read(page)).findings[0]?.source_finding_id).toBe(finding.id);
   for (const change of [{ page: 2 }, { pages: 2 }, { total: 2 }])
     await expect(read({ ...page, ...change })).rejects.toThrow("--paginate");
+  await expect(read({ items: [finding] })).rejects.toThrow("--paginate");
   await expect(read({ error: "HTTP 403" })).rejects.toThrow(
     "Expected Tenzai Test findings",
   );
