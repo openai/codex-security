@@ -36,7 +36,11 @@ test("reads and replacement refresh the recency of a complete scope", () => {
   assert.equal(cache.read("c"), undefined);
   assert.deepEqual(cache.read("a"), changed);
   assert.deepEqual(cache.read("d"), large);
+  const other = createTraceCache();
+  assert.equal(other.read("a"), undefined);
+  other.store("a", large);
   cache.clear();
+  assert.deepEqual(other.read("a"), large);
   assert.equal(cache.read("d"), undefined);
   cache.store("1", large);
   cache.store("2", large);

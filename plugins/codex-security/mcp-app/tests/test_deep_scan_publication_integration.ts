@@ -209,7 +209,7 @@ test("public partial drafts retain checkpoints after coordinator adoption", asyn
 });
 
 test("recovery selects the exact numeric reducer despite misleading names, UUIDs and timestamps, then replays a lost publication response", async (t) => {
-  const f = await createFixture(t, { cap: 3, streak: 3 });
+  const f = await createFixture(t, { cap: 4, streak: 4 });
   const { run, store, runWorkbench } = f;
   // Older runs use the other supported workflow identifier.
   await f.sql(
@@ -220,11 +220,18 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   await store.claimCoordinator({ scanId: run.scanId, threadId: owner });
   const large = "dedup-9007199254740993";
   const reducers = await commitReducers(f, [
-    ["dedup-9007199254740994-legacy", 2],
-    ["dedup-9007199254740992", 1],
-    [large, 1],
+    ["dedup-9007199254740994-legacy", 2, 9],
+    ["dedup-9007199254740992", 1, 7],
+    [large, 1, 8],
+    ["dedup-99", 2, 6],
   ]);
   const persisted = await store.get(run.scanId, owner);
+  assert.deepEqual(
+    persisted
+      .persistedWorkers!.filter((worker) => worker.kind === "dedup")
+      .map((worker) => worker.resultManifestPath),
+    [reducers[1], reducers[2], reducers[3], reducers[0]],
+  );
   const publication = { coordinatorGeneration: 2, resultPath: reducers[2] };
   const writeDraft = await openDraftWriter(run.scanId, runWorkbench);
   const prior = await snapshot(run);
@@ -257,7 +264,7 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
       assert.deepEqual(selected, publication);
       assert.deepEqual(
         draft.reviewState.reviews,
-        [0, 1, 2].map((index) => ({
+        [0, 1, 2, 3].map((index) => ({
           workerId: discoveryId(index),
           attempt: 1,
         })),
@@ -309,7 +316,7 @@ for (const [claimed, outputFailure] of [
       assert.equal(claim.acquired, true);
       assert.equal(claim.run.coordinatorGeneration, 2);
     }
-    await commitReducers(fixture, [["dedup-0001", 1]]);
+    await commitReducers(fixture, [["dedup-0001", 1, 9]]);
     const discovery = path.join(run.scanDir, "artifacts", "02_discovery");
     await mkdir(discovery, { recursive: true });
     await writeFile(path.join(discovery, "in_scope_files.txt"), "fixture.py\n");
@@ -637,12 +644,12 @@ const discoveryId = (index: number) =>
   `10000000-0000-4000-8000-00000000000${index}`;
 async function commitReducers(
   f: PublicationFixture,
-  labels: [string, number][],
+  labels: [label: string, offset: number, idSuffix: number][],
 ) {
   const { run, store } = f;
   const draft = { scanId: run.scanId, findings: [], reviewState };
   const results = [];
-  for (const [batch, [label, offset]] of labels.entries()) {
+  for (const [batch, [label, offset, idSuffix]] of labels.entries()) {
     const worker = await workerArtifact(
       run,
       "workers",
@@ -678,7 +685,7 @@ async function commitReducers(
     );
     f.setTime(offset);
     await store.recordIteration({
-      id: `20000000-0000-4000-8000-00000000000${9 - batch}`,
+      id: `20000000-0000-4000-8000-00000000000${idSuffix}`,
       scanId: run.scanId,
       workerIds: [id],
       resultPath,
