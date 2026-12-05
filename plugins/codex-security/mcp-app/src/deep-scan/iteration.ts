@@ -17,6 +17,19 @@ export type CompareReports = (
   schema: Record<string, unknown>,
 ) => Promise<string>;
 
+// Codex counts Unicode code points per user message. The standalone plugin
+// builds without the SDK's codex-prompt module.
+const MAX_CODEX_INPUT_CHARACTERS = 1 << 20;
+
+function exceedsInputLimit(prompt: string) {
+  if (prompt.length <= MAX_CODEX_INPUT_CHARACTERS) return false;
+  let count = 0;
+  for (const _ of prompt) {
+    if (++count > MAX_CODEX_INPUT_CHARACTERS) return true;
+  }
+  return false;
+}
+
 const duplicateResponseSchema = {
   type: "object",
   additionalProperties: false,
@@ -150,8 +163,8 @@ async function compareRecords(
   );
 }
 
-// A repair must cite a file in both reports. After the model rejects the full
-// batch, compare new reports only with earlier reports that can share a repair.
+// A repair must cite a file in both reports. When the full batch cannot fit,
+// compare new reports only with earlier reports that can share a repair.
 async function compareWithinContext(
   records: ComparisonReport[],
   exact: string[],
@@ -514,9 +527,21 @@ export async function mergeBatch(
   aggregate: ScanUnion,
   workers: AcceptedDiscovery[],
   scanDir: string,
-  compare: CompareReports,
+  request: CompareReports,
   onError: (error: unknown) => void,
 ): Promise<number[]> {
+  // Check the final message for every pass, including split requests and
+  // disputed repairs, before starting a comparison worker.
+  const compare: CompareReports = (prompt, schema) => {
+    if (exceedsInputLimit(prompt))
+      throw Object.assign(
+        new Error(
+          `Deep Scan comparison exceeds the Codex input limit of ${MAX_CODEX_INPUT_CHARACTERS} characters.`,
+        ),
+        { code: "context_length_exceeded" },
+      );
+    return request(prompt, schema);
+  };
   const retained = restoreRepairGroups(aggregate.findings).map((group, id) => ({
     ...group,
     id,

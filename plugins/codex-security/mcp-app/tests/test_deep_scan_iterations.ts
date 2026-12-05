@@ -1117,6 +1117,34 @@ test("a merged report cannot lend its extra citation to a later comparison", asy
   );
 });
 
+test("a native input limit still lets a duplicate end the scan", async () => {
+  const other = {
+    ...base,
+    title: "Another defect",
+    locations: [{ path: "other.py", startLine: 1 }],
+  };
+  const alias = { ...base, title: "Second description" };
+  const { draft, terminal } = await scanLoop([[base, other], [alias]], {
+    workers: 1,
+    comparisons: [
+      [[0], [1]],
+      () => {
+        throw new Error(
+          "Codex Exec exited with code 1: Input exceeds the maximum length of 1048576 characters.",
+        );
+      },
+      [[0, 1]],
+    ],
+  });
+  assert.equal(terminal.terminalReason, "saturated");
+  assert.deepEqual(
+    draft.findings.map((f) =>
+      f.provenance.sourceFindings?.map((s) => s.finding.title),
+    ),
+    [[base.title, alias.title], [other.title]],
+  );
+});
+
 test("a context-sized report does not prevent comparison of later observations", async () => {
   const tooLarge = () => {
     throw new Error(

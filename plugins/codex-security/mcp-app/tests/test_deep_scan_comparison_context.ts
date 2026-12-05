@@ -37,6 +37,65 @@ function grade(rows: Row[], defect: (row: Row) => string) {
   });
 }
 
+test("comparison counts Unicode characters in the complete prompt before dispatch", async () => {
+  const limit = 1 << 20;
+  async function run(padding: number) {
+    const result: ScanUnion = { scanId: "fixture", findings: [] };
+    const batch = worker("first", ["A", "B"]);
+    batch.result.findings[0]!.remediation = "🌍" + "x".repeat(padding);
+    const sizes: number[] = [];
+    await mergeBatch(
+      result,
+      [batch],
+      "/tmp",
+      async (prompt: string) => {
+        sizes.push([...prompt].length);
+        return grade(JSON.parse(prompt.split("\n").at(-1)!), () => "common");
+      },
+      () => {},
+    );
+    return { sizes, result };
+  }
+
+  // Measure the rendered instructions and JSON so wording changes don't move the boundary.
+  const [overhead] = (await run(0)).sizes;
+  const padding = limit - overhead!;
+  assert.deepEqual((await run(padding - 1)).sizes, [limit - 1]);
+  assert.deepEqual((await run(padding)).sizes, [limit]);
+  const above = await run(padding + 1);
+  assert.deepEqual(above.sizes, []);
+  assert.equal(above.result.findings.length, 2);
+  assert.match(above.result.scope?.limitations?.join(" ") ?? "", /1048576/);
+});
+
+test("an oversized retained report leaves smaller comparisons and original evidence intact", async () => {
+  const result: ScanUnion = { scanId: "fixture", findings: [] };
+  const prior = worker("first", ["Large"]);
+  prior.result.findings[0]!.summary = "x".repeat(1 << 20);
+  const sent: string[][] = [];
+  const compare = async (prompt: string) => {
+    const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
+    sent.push(rows.map(({ title }) => title));
+    return grade(rows, () => "common");
+  };
+  await mergeBatch(result, [prior], "/tmp", compare, assert.fail);
+  const next = worker("next", ["A", "Alias", "Alias"]);
+  const counts = await mergeBatch(result, [next], "/tmp", compare, () => {});
+
+  assert.deepEqual(sent, [["Alias", "A"]]);
+  assert.deepEqual(counts, [1]);
+  assert.deepEqual(
+    result.findings.map((f) => f.title),
+    ["Large", "A"],
+  );
+  const { sourceFindingIds, sourceFindings } = result.findings[1]!.provenance;
+  assert.deepEqual(sourceFindingIds, ["next:0", "next:1", "next:2"]);
+  assert.deepEqual(
+    sourceFindings?.map((s) => s.finding),
+    next.result.findings,
+  );
+});
+
 test("pairwise grades must agree on every member before forming a repair group", async () => {
   const result: ScanUnion = { scanId: "fixture", findings: [] };
   await mergeBatch(
