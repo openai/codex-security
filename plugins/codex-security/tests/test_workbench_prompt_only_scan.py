@@ -315,9 +315,17 @@ def test_prompt_scan_revalidates_target_after_database_lock_wait(registration, a
     assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 1375
 
 
-@pytest.mark.parametrize("headless", [False, True])
-def test_concurrent_prompt_scan_starts_join_the_winner(registration, monkeypatch, headless):
-    _, _, db, start, api = registration
+def setup_args(workspace, scan_root):
+    return argparse.Namespace(
+        workspace_id=workspace["id"], model=None, reasoning_effort=None, scan_root=str(scan_root)
+    )
+
+
+@pytest.mark.parametrize("entry", ["setup", "prompt", "headless"])
+def test_concurrent_scan_starts_join_the_winner(registration, tmp_path, monkeypatch, entry):
+    state, source, db, start, api = registration
+    if entry == "setup":
+        args = setup_args(create_saved_workspace(state, source.parent), tmp_path / "scans")
     inspect = api["scan_target_identity"]
     ready = Barrier(2)
     caller = local()
@@ -333,16 +341,21 @@ def test_concurrent_prompt_scan_starts_join_the_winner(registration, monkeypatch
 
     def launch():
         with closing(api["connect"]()) as connection:
-            return start(connection, headless)
+            if entry == "setup":
+                return api["start_scan"](connection, args)
+            return start(connection, entry == "headless")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = [pool.submit(launch) for _ in range(2)]
         a, b = first.result(timeout=20), second.result(timeout=20)
-    assert {a["startDisposition"], b["startDisposition"]} == {"created", "joined"}
-    assert a["scan"]["scanId"] == b["scan"]["scanId"]
-    if headless:
+    if entry != "setup":
+        assert {a["startDisposition"], b["startDisposition"]} == {"created", "joined"}
+    if entry == "headless":
         assert a["scan"]["handoffClaimToken"] == b["scan"]["handoffClaimToken"]
-    assert db.execute("SELECT count(*) FROM scans").fetchone()[0] == 1
+    key = "results" if entry == "setup" else "scan"
+    [row] = db.execute("SELECT id, status FROM scans")
+    assert row["status"] == "running"
+    assert a[key]["scanId"] == b[key]["scanId"] == row["id"]
 
 
 def test_setup_scan_records_the_original_directory_identity(registration, tmp_path, monkeypatch):
@@ -365,12 +378,7 @@ def test_setup_scan_records_the_original_directory_identity(registration, tmp_pa
             original.rename(target)
 
     monkeypatch.setitem(api, "scan_target_identity", inspect_replacement)
-    args = argparse.Namespace(
-        workspace_id=saved["id"],
-        model=None,
-        reasoning_effort=None,
-        scan_root=str(tmp_path / "scans"),
-    )
+    args = setup_args(saved, tmp_path / "scans")
     scan = api["start_scan"](db, args)["results"]
     row = api["require_scan"](db, scan["scanId"])
     assert api["require_scan_target_identity"](row) == target
