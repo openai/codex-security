@@ -10,6 +10,7 @@ import {
   agentAnswer,
 } from "./support/dependency-cli-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const bytes = "private fixture frame\n".repeat(10_000);
 const uri = "fixture://frames";
@@ -114,7 +115,13 @@ function modelReply(index: number, body: string) {
   ];
 }
 
-test("a reviewed CLI check saves the native linked resource without sending its bytes to the model", async () => {
+const nativeResource =
+  "a reviewed CLI check saves the native linked resource without sending its bytes to the model";
+test(nativeResource, checkNativeResource, 30_000);
+
+async function checkNativeResource() {
+  // PDF.js in other suites replaces the navigator Bun uses for availableParallelism().
+  if (runTestInSubprocess(import.meta.path, nativeResource)) return;
   await using home = await scopedTemporaryDirectory("native-evidence-");
   await using repo = await scopedTemporaryDirectory("native-subject-");
   preparePackage(repo.path);
@@ -296,4 +303,4 @@ test("a reviewed CLI check saves the native linked resource without sending its 
     result: { contents: [{ uri, text: bytes }] },
   });
   expect(requests[1]).toContain(uri);
-}, 30_000);
+}
