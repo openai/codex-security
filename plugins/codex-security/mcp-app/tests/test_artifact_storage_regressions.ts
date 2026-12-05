@@ -1,19 +1,5 @@
 import { reviewSurface } from "./scan-draft-fixture.ts";
 import { fixturePython as python } from "./support/python.ts";
-interface ArtifactToolResults {
-  save_codex_security_artifact: {
-    directory: string;
-    path: string;
-    relativePath: string;
-  };
-  read_codex_security_artifact: { content: string; directory: string };
-  start_codex_security_standard_scan: {
-    scanId: string;
-    scanDir: string;
-    handoffClaimToken: string;
-  };
-  record_codex_security_scan_draft: unknown;
-}
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
@@ -22,36 +8,12 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { promisify } from "node:util";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { importModule } from "./import-module.ts";
-import { applicationRoot, buildServer } from "./build-server.ts";
+import { applicationRoot } from "./build-server.ts";
+import { storageFixture } from "./artifact-storage-fixture.ts";
 
 const pluginRoot = path.dirname(applicationRoot);
 const exec = promisify(execFile);
-const fixture = await fs.realpath(
-  await fs.mkdtemp(path.join(tmpdir(), "codex-security-storage-regressions-")),
-);
-const repository = path.join(fixture, "repository");
-const bundle = path.join(fixture, "server.cjs");
-const environment: Record<string, string | undefined> = {
-  ...process.env,
-  CODEX_SECURITY_STATE_DIR: path.join(fixture, "state"),
-  CODEX_HOME: path.join(fixture, "home"),
-};
-delete environment.CODEX_SECURITY_SCAN_ROOT;
-delete environment.PYTHONSAFEPATH;
-const clients: Client[] = [];
-const temporaryDirectories: string[] = [];
-
-await fs.mkdir(repository);
-await fs.writeFile(path.join(repository, "example.py"), "value = 1\n");
-await buildServer(bundle, {
-  define: {
-    __dirname: JSON.stringify(applicationRoot),
-    "import.meta.url": "__filename",
-  },
-});
 const {
   readCodexSecurityArtifact,
   saveCodexSecurityArtifact,
@@ -68,10 +30,24 @@ const {
   },
 });
 
-async function workbench(args: string[], input?: string, launcher?: string) {
-  const command = launcher
-    ? [launcher, path.join(pluginRoot, "scripts/workbench_db.py"), ...args]
-    : [path.join(pluginRoot, "scripts/workbench_db.py"), ...args];
+const { fixture, repository, environment, track, connect, call, cleanup } =
+  await storageFixture({
+    prefix: "codex-security-storage-regressions-",
+    clientName: "artifact-regression-test",
+    owner: "artifact-regression-owner",
+  });
+delete environment.PYTHONSAFEPATH;
+
+async function workbench(
+  args: string[],
+  input?: string,
+  prefix: string[] = [],
+) {
+  const command = [
+    ...prefix,
+    path.join(pluginRoot, "scripts/workbench_db.py"),
+    ...args,
+  ];
   const execution = exec(python, command, {
     cwd: pluginRoot,
     env: environment,
@@ -82,35 +58,62 @@ async function workbench(args: string[], input?: string, launcher?: string) {
   return JSON.parse((await execution).stdout);
 }
 
-async function connect(overrides: Record<string, string | undefined> = {}) {
-  const client = new Client({
-    name: "artifact-regression-test",
-    version: "1.0.0",
-  });
-  clients.push(client);
-  const env = { ...environment, ...overrides };
-  for (const key of Object.keys(env))
-    if (env[key] === undefined) delete env[key];
-  await client.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [bundle, "--stdio"],
-      cwd: repository,
-      env: env as Record<string, string>,
-    }),
+function standaloneContext(label: string, storage = "persistent") {
+  return standaloneArtifactContext(
+    repository,
+    workbench,
+    true,
+    path.join(fixture, label),
+    storage,
   );
-  return async <Name extends keyof ArtifactToolResults>(
-    name: Name,
-    args: Record<string, unknown>,
-    threadId = "artifact-regression-owner",
-  ): Promise<ArtifactToolResults[Name]> => {
-    const result = await client.callTool({
-      name,
-      arguments: args,
-      _meta: { "openai/threadId": threadId },
-    });
-    assert.notEqual(result.isError, true, JSON.stringify(result));
-    return result.structuredContent as ArtifactToolResults[Name];
+}
+
+// Replace the pathname after Python opens the directory, using real I/O.
+async function replaceAfterOpen(
+  proof: string,
+  label: string,
+  operation: "read-parent" | "read-file" | "write-parent",
+  outsideContents: string,
+) {
+  const outside = path.join(fixture, `outside-${label}`);
+  const outsideProof = path.join(outside, "proof.bin");
+  await fs.mkdir(outside);
+  await fs.writeFile(outsideProof, outsideContents);
+  const parent = path.dirname(proof);
+  const moved = path.join(path.dirname(parent), "original");
+  const target = operation === "read-file" ? proof : parent;
+  const replacement = operation === "read-file" ? outsideProof : outside;
+  const script = `
+import os, runpy, sys
+
+operation, target, replacement, moved = sys.argv[1:5]
+sys.argv = sys.argv[5:]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+import finalize_scan_contract as finalizer
+
+original_open = finalizer._open_scan_local_directory
+
+def open_then_replace(root_fd, parts, *, create, **options):
+    descriptor = original_open(root_fd, parts, create=create, **options)
+    if parts == ("artifacts", "nested") and (operation == "write-parent" or not create):
+        if operation == "read-file":
+            os.unlink(target)
+        else:
+            os.rename(target, moved)
+        os.symlink(replacement, target)
+    return descriptor
+
+finalizer._open_scan_local_directory = open_then_replace
+runpy.run_path(sys.argv[0], run_name="__main__")
+`;
+  const prefix = ["-c", script, operation, target, replacement, moved];
+  return {
+    moved,
+    run: (args: string[], input?: string) => workbench(args, input, prefix),
+    async assertReplacement() {
+      assert.equal(await fs.readlink(target), replacement);
+      assert.equal(await fs.readFile(outsideProof, "utf8"), outsideContents);
+    },
   };
 }
 
@@ -154,7 +157,7 @@ try {
       { storage: "temporary", path: "notes.md", content: "temporary evidence" },
       workbench,
     );
-    temporaryDirectories.push(saved.directory);
+    track(saved.directory);
     const read = await readCodexSecurityArtifact(
       context,
       { storage: "temporary", path: "notes.md", encoding: "utf8" },
@@ -165,7 +168,7 @@ try {
   });
 
   await test("archived and replacement scans keep their own temporary evidence", async () => {
-    const call = await connect();
+    await connect();
     const output = path.join(fixture, "reused-output");
     await fs.mkdir(output);
     const recipe = {
@@ -201,7 +204,7 @@ try {
       { ...first, content: "first scan" },
       "first-owner",
     );
-    temporaryDirectories.push(evidence.directory);
+    track(evidence.directory);
     await workbench([
       "fail-scan",
       "--scan-id",
@@ -215,7 +218,7 @@ try {
       { ...next, content: "next scan" },
       "next-owner",
     );
-    temporaryDirectories.push(replacement.directory);
+    track(replacement.directory);
     assert.equal(await fs.readFile(evidence.path, "utf8"), "first scan");
     assert.equal(
       (await call("read_codex_security_artifact", first, "first-owner"))
@@ -229,20 +232,14 @@ try {
   });
 
   await test("option-shaped temporary artifact names survive save, read and import", async () => {
-    const context = await standaloneArtifactContext(
-      repository,
-      workbench,
-      true,
-      path.join(fixture, "literal-name-scans"),
-      "persistent",
-    );
+    const context = await standaloneContext("literal-name-scans");
     for (const name of ["--help", "-evidence=λ.txt"]) {
       const saved = await saveCodexSecurityArtifact(
         context,
         { storage: "temporary", path: name, content: "literal evidence\n" },
         workbench,
       );
-      temporaryDirectories.push(saved.directory);
+      track(saved.directory);
       const read = await readCodexSecurityArtifact(
         context,
         { storage: "temporary", path: name, encoding: "utf8" },
@@ -300,19 +297,13 @@ try {
     "temporary artifact operations reject a collection owned by another user",
     { skip: typeof process.geteuid !== "function" },
     async (t) => {
-      const context = await standaloneArtifactContext(
-        repository,
-        workbench,
-        true,
-        path.join(fixture, "temporary-owner"),
-        "persistent",
-      );
+      const context = await standaloneContext("temporary-owner");
       const saved = await saveCodexSecurityArtifact(
         context,
         { storage: "temporary", path: "proof.txt", content: "owned evidence" },
         workbench,
       );
-      temporaryDirectories.push(saved.directory);
+      track(saved.directory);
       const lstat = fs.lstat;
       t.mock.method(
         fs,
@@ -417,13 +408,7 @@ try {
         typeof process.geteuid !== "function",
     },
     async (t) => {
-      const context = await standaloneArtifactContext(
-        repository,
-        workbench,
-        true,
-        path.join(fixture, "effective-owner"),
-        "persistent",
-      );
+      const context = await standaloneContext("effective-owner");
       const effectiveUid = process.geteuid!();
       t.mock.method(
         process as typeof process & { getuid: () => number },
@@ -440,7 +425,7 @@ try {
           },
           workbench,
         );
-        temporaryDirectories.push(saved.directory);
+        track(saved.directory);
         assert.equal((await fs.lstat(saved.directory)).uid, effectiveUid);
         const read = await readCodexSecurityArtifact(
           context,
@@ -458,19 +443,13 @@ try {
     "temporary collections check ownership of the selected path",
     { skip: typeof process.geteuid !== "function" },
     async (t) => {
-      const context = await standaloneArtifactContext(
-        repository,
-        workbench,
-        true,
-        path.join(fixture, "selected-owner"),
-        "persistent",
-      );
+      const context = await standaloneContext("selected-owner");
       const saved = await saveCodexSecurityArtifact(
         context,
         { storage: "temporary" },
         workbench,
       );
-      temporaryDirectories.push(saved.directory);
+      track(saved.directory);
       const resolved = path.join(fixture, "resolved-owner");
       await fs.mkdir(resolved, { mode: 0o700 });
       const realpath = fs.realpath;
@@ -510,13 +489,13 @@ try {
   );
 
   await test("binary imports and readback preserve files larger than the workbench JSON buffer", async () => {
-    const call = await connect();
+    await connect();
     const location = { targetPath: repository };
     const scratch = await call("save_codex_security_artifact", {
       ...location,
       storage: "temporary",
     });
-    temporaryDirectories.push(scratch.directory);
+    track(scratch.directory);
     const binary = Buffer.alloc(3 * 1024 * 1024 + 1, 0xa5);
     const sourcePath = path.join(scratch.directory, "large.bin");
     await fs.writeFile(sourcePath, binary);
@@ -542,12 +521,8 @@ try {
         `${reader} reads stay bound when the ${replacement} is replaced`,
         { skip: process.platform === "win32" },
         async () => {
-          const context = await standaloneArtifactContext(
-            repository,
-            workbench,
-            true,
-            path.join(fixture, `read-${reader}-${replacement}`),
-            "persistent",
+          const context = await standaloneContext(
+            `read-${reader}-${replacement}`,
           );
           const storage = reader === "import" ? "temporary" : reader;
           const artifact = "artifacts/nested/proof.bin";
@@ -556,53 +531,13 @@ try {
             { storage, path: artifact, content: "original evidence" },
             workbench,
           );
-          if (storage === "temporary")
-            temporaryDirectories.push(source.directory);
-          const parent = path.dirname(source.path);
-          const moved = path.join(path.dirname(parent), "original");
-          const outside = path.join(
-            fixture,
-            `outside-read-${reader}-${replacement}`,
-          );
-          const marker = path.join(
-            fixture,
-            `read-swapped-${reader}-${replacement}`,
-          );
-          await fs.mkdir(outside);
-          await fs.writeFile(
-            path.join(outside, "proof.bin"),
+          if (storage === "temporary") track(source.directory);
+          const { run, assertReplacement } = await replaceAfterOpen(
+            source.path,
+            `read-${reader}-${replacement}`,
+            replacement === "parent" ? "read-parent" : "read-file",
             "unrelated outside bytes",
           );
-          const launcher = path.join(
-            fixture,
-            `read-${reader}-${replacement}.py`,
-          );
-          await fs.writeFile(
-            launcher,
-            `
-import os, runpy, sys
-from pathlib import Path
-sys.path.insert(0, str(Path(sys.argv[1]).parent))
-import finalize_scan_contract as finalizer
-original_open = finalizer._open_scan_local_directory
-def open_then_replace(root_fd, parts, *, create, **options):
-    descriptor = original_open(root_fd, parts, create=create, **options)
-    if not create and parts == ("artifacts", "nested"):
-        if ${JSON.stringify(replacement)} == "parent":
-            os.rename(${JSON.stringify(parent)}, ${JSON.stringify(moved)})
-            os.symlink(${JSON.stringify(outside)}, ${JSON.stringify(parent)})
-        else:
-            os.unlink(${JSON.stringify(source.path)})
-            os.symlink(${JSON.stringify(path.join(outside, "proof.bin"))}, ${JSON.stringify(source.path)})
-        Path(${JSON.stringify(marker)}).write_text("python")
-    return descriptor
-finalizer._open_scan_local_directory = open_then_replace
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-`,
-          );
-          const run = (args: string[], input?: string) =>
-            workbench(args, input, launcher);
           const read = async () => {
             if (reader === "import") {
               const saved = await saveCodexSecurityArtifact(
@@ -627,11 +562,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
           if (replacement === "file")
             await assert.rejects(read, /expected a (?:regular|file inside)/);
           else assert.equal(await read(), "original evidence");
-          assert.equal(await fs.readFile(marker, "utf8"), "python");
-          assert.equal(
-            await fs.readFile(path.join(outside, "proof.bin"), "utf8"),
-            "unrelated outside bytes",
-          );
+          await assertReplacement();
         },
       );
     }
@@ -682,7 +613,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
   for (const writer of ["mcp", "workbench"]) {
     await test(`${writer} rejects reserved artifact names and their descendants`, async () => {
-      const call = await connect();
+      await connect();
       const { scanId, handoffClaimToken } = await call(
         "start_codex_security_standard_scan",
         { targetPath: repository },
@@ -769,13 +700,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         if (kind === "read-only") await fs.chmod(parent, 0o500);
         try {
           const overrides = { CODEX_SECURITY_SCAN_ROOT: scanRoot };
-          let call = await connect(overrides);
+          await connect(overrides);
           const location = { targetPath: repository, storage: "temporary" };
           const { directory } = await call(
             "save_codex_security_artifact",
             location,
           );
-          temporaryDirectories.push(directory);
+          track(directory);
           assert.equal(path.dirname(directory), await fs.realpath(tmpdir()));
           const saved = await call("save_codex_security_artifact", {
             ...location,
@@ -787,8 +718,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             await fs.readFile(saved.path, "utf8"),
             "temporary evidence\n",
           );
-          await clients.at(-1)!.close();
-          call = await connect(overrides);
+          await connect(overrides);
           assert.equal(
             (
               await call("read_codex_security_artifact", {
@@ -835,7 +765,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
   }
 
   await test("a save captured before sealing cannot create directories after sealing", async () => {
-    const call = await connect();
+    await connect();
     const { scanId, scanDir, handoffClaimToken } = await call(
       "start_codex_security_standard_scan",
       { targetPath: repository },
@@ -851,7 +781,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
       { ...identity, storage: "temporary" },
       workbench,
     );
-    temporaryDirectories.push(scratch.directory);
+    track(scratch.directory);
     await call("record_codex_security_scan_draft", {
       ...identity,
       findings: [],
@@ -893,52 +823,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")
       `${storage} publication stays bound to its opened parent during replacement`,
       { skip: process.platform === "win32" },
       async () => {
-        const context = await standaloneArtifactContext(
-          repository,
-          workbench,
-          true,
-          path.join(fixture, `swap-${storage}`),
-          storage,
-        );
+        const context = await standaloneContext(`swap-${storage}`, storage);
         const location = { targetPath: repository, storage };
         const { directory } = await saveCodexSecurityArtifact(
           context,
           location,
           workbench,
         );
-        if (storage === "temporary") temporaryDirectories.push(directory);
+        if (storage === "temporary") track(directory);
         const parent = path.join(directory, "artifacts", "nested");
-        const moved = path.join(directory, "artifacts", "original");
-        const outside = path.join(fixture, `outside-${storage}`);
-        const marker = path.join(fixture, `swapped-${storage}`);
         await fs.mkdir(parent, { recursive: true });
-        await fs.mkdir(outside);
-        await fs.writeFile(
-          path.join(outside, "proof.bin"),
+        const { run, moved, assertReplacement } = await replaceAfterOpen(
+          path.join(parent, "proof.bin"),
+          storage,
+          "write-parent",
           "outside remains unchanged",
-        );
-        // Replace the pathname after Python opens the parent, using real I/O
-        // without relying on race timing.
-        const launcher = path.join(fixture, `swap-${storage}.py`);
-        await fs.writeFile(
-          launcher,
-          `
-import os, runpy, sys
-from pathlib import Path
-sys.path.insert(0, str(Path(sys.argv[1]).parent))
-import finalize_scan_contract as finalizer
-original_open = finalizer._open_scan_local_directory
-def open_then_replace(root_fd, parts, **options):
-    descriptor = original_open(root_fd, parts, **options)
-    if parts == ("artifacts", "nested"):
-        os.rename(${JSON.stringify(parent)}, ${JSON.stringify(moved)})
-        os.symlink(${JSON.stringify(outside)}, ${JSON.stringify(parent)})
-        Path(${JSON.stringify(marker)}).write_text("python")
-    return descriptor
-finalizer._open_scan_local_directory = open_then_replace
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-`,
         );
         await saveCodexSecurityArtifact(
           context,
@@ -947,13 +846,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             path: "artifacts/nested/proof.bin",
             content: "new artifact",
           },
-          (args: string[], input?: string) => workbench(args, input, launcher),
+          run,
         );
-        assert.equal(await fs.readFile(marker, "utf8"), "python");
-        assert.equal(
-          await fs.readFile(path.join(outside, "proof.bin"), "utf8"),
-          "outside remains unchanged",
-        );
+        await assertReplacement();
         assert.equal(
           await fs.readFile(path.join(moved, "proof.bin"), "utf8"),
           "new artifact",
@@ -967,6 +862,54 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     "CODEX_SECURITY_STATE_DIR",
     "CODEX_HOME",
   ]) {
+    async function checkRoot(
+      configured: string,
+      destination: string,
+      fallbackState: string,
+      content: string,
+    ) {
+      track(path.resolve(pluginRoot, configured));
+      const state =
+        variable === "CODEX_HOME"
+          ? path.join(destination, "state", "plugins", "codex-security")
+          : variable === "CODEX_SECURITY_STATE_DIR"
+            ? destination
+            : fallbackState;
+      const expected =
+        variable === "CODEX_SECURITY_SCAN_ROOT"
+          ? destination
+          : path.join(state, "scans");
+      await connect({
+        CODEX_SECURITY_STATE_DIR: variable === "CODEX_HOME" ? undefined : state,
+        [variable]: configured,
+      });
+      const { scanDir } = await call("start_codex_security_standard_scan", {
+        targetPath: repository,
+      });
+      assert.ok(
+        scanDir.startsWith(path.join(expected, "repository") + path.sep),
+        scanDir,
+      );
+      assert.ok(
+        (await fs.stat(path.join(state, "workbench.sqlite3"))).isFile(),
+      );
+      const location = {
+        targetPath: repository,
+        storage: "persistent",
+        path: "threatmodel.md",
+      };
+      const saved = await call("save_codex_security_artifact", {
+        ...location,
+        content,
+      });
+      assert.ok(
+        saved.directory.startsWith(expected + path.sep),
+        saved.directory,
+      );
+      assert.equal(await fs.readFile(saved.path, "utf8"), content);
+      return location;
+    }
+
     await test(
       `${variable} expands named-user paths for scans and standalone artifacts`,
       { skip: process.platform === "win32" },
@@ -974,106 +917,30 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         const account = userInfo();
         const destination = path.join(fixture, `named-${variable}`);
         const configured = `~${account.username}/${path.relative(account.homedir, destination)}`;
-        temporaryDirectories.push(path.resolve(pluginRoot, configured));
-        const state =
-          variable === "CODEX_HOME"
-            ? path.join(destination, "state", "plugins", "codex-security")
-            : variable === "CODEX_SECURITY_STATE_DIR"
-              ? destination
-              : path.join(fixture, `named-state-${variable}`);
-        const expected =
-          variable === "CODEX_SECURITY_SCAN_ROOT"
-            ? destination
-            : path.join(state, "scans");
-        const call = await connect({
-          CODEX_SECURITY_STATE_DIR:
-            variable === "CODEX_HOME" ? undefined : state,
-          [variable]: configured,
-        });
-        const { scanDir } = await call("start_codex_security_standard_scan", {
-          targetPath: repository,
-        });
-        assert.ok(
-          scanDir.startsWith(path.join(expected, "repository") + path.sep),
-          scanDir,
-        );
-        assert.ok(
-          (await fs.stat(path.join(state, "workbench.sqlite3"))).isFile(),
-        );
-        const location = {
-          targetPath: repository,
-          storage: "persistent",
-          path: "threatmodel.md",
-        };
-        const saved = await call("save_codex_security_artifact", {
-          ...location,
-          content: "named-user root\n",
-        });
-        assert.ok(
-          saved.directory.startsWith(expected + path.sep),
-          saved.directory,
-        );
-        assert.equal(
-          await fs.readFile(saved.path, "utf8"),
-          "named-user root\n",
+        const content = "named-user root\n";
+        const location = await checkRoot(
+          configured,
+          destination,
+          path.join(fixture, `named-state-${variable}`),
+          content,
         );
         assert.equal(
           (await call("read_codex_security_artifact", location)).content,
-          "named-user root\n",
+          content,
         );
       },
     );
 
     await test(`${variable} keeps the workbench base when MCP starts in another directory`, async () => {
       const relative = `.${path.basename(fixture)}-${variable}`;
-      const destination = path.join(pluginRoot, relative);
-      temporaryDirectories.push(destination);
-      const call = await connect({
-        CODEX_SECURITY_STATE_DIR:
-          variable === "CODEX_HOME"
-            ? undefined
-            : path.join(fixture, `state-${variable}`),
-        [variable]: relative,
-      });
-      const { scanDir } = await call("start_codex_security_standard_scan", {
-        targetPath: repository,
-      });
-      const expected =
-        variable === "CODEX_SECURITY_SCAN_ROOT"
-          ? destination
-          : variable === "CODEX_SECURITY_STATE_DIR"
-            ? path.join(destination, "scans")
-            : path.join(
-                destination,
-                "state",
-                "plugins",
-                "codex-security",
-                "scans",
-              );
-      assert.ok(
-        scanDir.startsWith(path.join(expected, "repository") + path.sep),
-        scanDir,
+      await checkRoot(
+        relative,
+        path.join(pluginRoot, relative),
+        path.join(fixture, `state-${variable}`),
+        "relative root",
       );
-      if (variable === "CODEX_SECURITY_STATE_DIR")
-        assert.ok(
-          (await fs.stat(path.join(destination, "workbench.sqlite3"))).isFile(),
-        );
-      const saved = await call("save_codex_security_artifact", {
-        targetPath: repository,
-        storage: "persistent",
-        path: "threatmodel.md",
-        content: "relative root",
-      });
-      assert.ok(
-        saved.directory.startsWith(expected + path.sep),
-        saved.directory,
-      );
-      assert.equal(await fs.readFile(saved.path, "utf8"), "relative root");
     });
   }
 } finally {
-  for (const client of clients) await client.close();
-  for (const directory of temporaryDirectories)
-    await fs.rm(directory, { recursive: true, force: true });
-  await fs.rm(fixture, { recursive: true, force: true });
+  await cleanup();
 }

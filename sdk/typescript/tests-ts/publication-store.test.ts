@@ -24,7 +24,7 @@ import {
   type PreparedScanPublication,
 } from "../src/publication.js";
 import type { FindingsDocument, ScanManifest } from "../src/models.js";
-import { writePublicationFindings } from "./support/sealed-scan.js";
+import { reseal, writePublicationFindings } from "./support/sealed-scan.js";
 import type { PublishedScanIssue } from "../src/publish.js";
 import { runWorkbench } from "../src/runtime.js";
 import * as runtime from "../src/runtime.js";
@@ -270,12 +270,7 @@ describe("read-only publication history", () => {
     findings.findings[0]!.summary = "Updated synthetic finding summary.";
     await writeFile(findingsPath, `${JSON.stringify(findings, null, 2)}\n`);
     const manifest = JSON.parse(originalManifest.toString()) as ScanManifest;
-    for (const artifact of manifest.scan.artifacts) {
-      artifact.sha256 = createHash("sha256")
-        .update(await readFile(join(scanDirectory, artifact.path)))
-        .digest("hex");
-    }
-    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    await reseal(scanDirectory, manifest);
     const changed = await prepareScanPublication(scanDirectory, options);
     expect(changed.issues[0]!.description).toContain(
       "Updated synthetic finding summary.",

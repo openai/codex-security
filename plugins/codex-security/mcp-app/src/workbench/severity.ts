@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
 import { sqliteFilename } from "../windows-path";
 import { requireSqliteText } from "./database";
-import type { Finding } from "./findings";
+import { findingTable, type Finding } from "./findings";
 import { transaction } from "./transaction";
 
 const fields = {
@@ -154,23 +154,12 @@ export function severityCheckpoint(
         .prepare("SELECT 1 FROM findings WHERE id = ?")
         .get(finding.findingId)
     ) {
-      requireSqliteText([
-        finding.fingerprints.primary,
-        finding.ruleId,
-        finding.identity.anchor,
-        finding.identity.instance,
-      ]);
+      requireSqliteText(findingTable.identity(finding));
       database
-        .prepare(
-          `INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, identity_instance,
-          details_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
+        .prepare(findingTable.insert)
         .run(
           finding.findingId,
-          finding.fingerprints.primary,
-          finding.ruleId,
-          finding.identity.anchor,
-          finding.identity.instance ?? null,
+          ...findingTable.identity(finding),
           stringifyJson(finding, 0),
           timestamp,
           timestamp,

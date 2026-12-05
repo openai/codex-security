@@ -1,6 +1,5 @@
 import { reviewSurface } from "./scan-draft-fixture.ts";
 import { fixturePython } from "./support/python.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -17,33 +16,24 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { applicationRoot } from "./build-server.ts";
+import { storageFixture } from "./artifact-storage-fixture.ts";
 
-import { applicationRoot, buildServer } from "./build-server.ts";
-
-const fixture = await temporaryDirectory("codex-security-storage-test-", true);
-const stateRoot = path.join(fixture, "state");
-const repository = path.join(fixture, "repository");
-const bundle = path.join(fixture, "server.cjs");
-const temporaryDirectories = new Set<string>();
-let client: Client | undefined;
+const { fixture, repository, stateRoot, track, connect, call, cleanup } =
+  await storageFixture({
+    prefix: "codex-security-storage-test-",
+    clientName: "artifact-storage-test",
+    owner: "storage-test-owner",
+    cwd: applicationRoot,
+  });
 
 try {
-  await mkdir(repository);
-  await writeFile(path.join(repository, "example.py"), "value = 1\n");
-  await buildServer(bundle, {
-    define: {
-      __dirname: JSON.stringify(applicationRoot),
-      "import.meta.url": "__filename",
-    },
-  });
-  client = await connect();
-  const started = await call<{
-    scanId: string;
-    scanDir: string;
-    handoffClaimToken: string;
-  }>("start_codex_security_standard_scan", {
+  await connect();
+  const save = (input: Record<string, unknown>) =>
+    call("save_codex_security_artifact", input);
+  const read = (input: Record<string, unknown>) =>
+    call("read_codex_security_artifact", input);
+  const started = await call("start_codex_security_standard_scan", {
     targetPath: repository,
   });
   const { scanId, scanDir, handoffClaimToken } = started;
@@ -53,7 +43,7 @@ try {
   );
   const identity = { scanId, handoffClaimToken };
   const scratch = await save({ ...identity, storage: "temporary" });
-  temporaryDirectories.add(scratch.directory);
+  track(scratch.directory);
   assert.ok(
     scratch.directory.startsWith((await realpath(tmpdir())) + path.sep),
   );
@@ -174,8 +164,7 @@ try {
   assert.equal(await readFile(saved.path, "utf8"), content);
   assert.equal(await readFile(outside, "utf8"), "outside\n");
 
-  await client.close();
-  client = await connect();
+  await connect();
   assert.equal(
     (await read({ ...identity, storage: "persistent", path: relativePath }))
       .content,
@@ -245,13 +234,12 @@ try {
     stateAlias,
     process.platform === "win32" ? "junction" : "dir",
   );
-  await client.close();
-  client = await connect({ CODEX_SECURITY_STATE_DIR: stateAlias });
+  await connect({ CODEX_SECURITY_STATE_DIR: stateAlias });
   const standaloneScratch = await save({
     targetPath: repository,
     storage: "temporary",
   });
-  temporaryDirectories.add(standaloneScratch.directory);
+  track(standaloneScratch.directory);
   const standaloneInput = path.join(standaloneScratch.directory, "input.bin");
   await writeFile(standaloneInput, binary);
   const standaloneImport = await save({
@@ -280,9 +268,7 @@ try {
     path: "threatmodel.md",
   });
   assert.equal(provisionalModel.content.slice(0, content.length), content);
-  const exportedModel = await call<{
-    export: { format: string; path: string };
-  }>("export_codex_security_findings", {
+  const exportedModel = await call("export_codex_security_findings", {
     scanId,
     artifact: "threat-model",
   });
@@ -374,8 +360,7 @@ try {
       path.join(stateRoot, "padded", "scans"),
     ],
   ]) {
-    await client.close();
-    client = await connect({ CODEX_SECURITY_SCAN_ROOT: configured });
+    await connect({ CODEX_SECURITY_SCAN_ROOT: configured });
     const relocated = await save({
       targetPath: repository,
       storage: "persistent",
@@ -404,8 +389,7 @@ try {
     path.basename(standalone.directory),
   );
   for (const scanRoot of [fixture, linkedScanRoot]) {
-    await client.close();
-    client = await connect({ CODEX_SECURITY_SCAN_ROOT: scanRoot });
+    await connect({ CODEX_SECURITY_SCAN_ROOT: scanRoot });
     const location = { targetPath: repository, storage: "persistent" };
     const repositoryEntries = await readdir(repository);
     await assert.rejects(
@@ -420,7 +404,7 @@ try {
 
     const temporary = { ...location, storage: "temporary", path: "notes.md" };
     const scratch = await save({ ...temporary, content });
-    temporaryDirectories.add(scratch.directory);
+    track(scratch.directory);
     assert.ok(
       scratch.directory.startsWith((await realpath(tmpdir())) + path.sep),
     );
@@ -444,8 +428,7 @@ try {
     repositoryAlias,
     process.platform === "win32" ? "junction" : "dir",
   );
-  await client.close();
-  client = await connect({
+  await connect({
     CODEX_SECURITY_SCAN_ROOT: path.join(repositoryAlias, "missing-scans"),
   });
   await assert.rejects(
@@ -468,8 +451,7 @@ try {
     await chmod(defaultState, 0o500);
     try {
       const repositoryEntries = await readdir(repository);
-      await client.close();
-      client = await connect({
+      await connect({
         CODEX_HOME: codexHome,
         CODEX_SECURITY_STATE_DIR: undefined,
         TMPDIR: repositoryAlias,
@@ -499,55 +481,5 @@ try {
     "Persistent roots, temporary routing, exact file import, restart readback and artifact boundaries passed",
   );
 } finally {
-  await client?.close();
-  for (const directory of temporaryDirectories)
-    await rm(directory, { recursive: true, force: true });
-  await rm(fixture, { recursive: true, force: true });
-}
-
-async function connect(overrides: NodeJS.ProcessEnv = {}) {
-  const result = new Client({
-    name: "artifact-storage-test",
-    version: "1.0.0",
-  });
-  const env: Record<string, string> = {
-    ...process.env,
-    CODEX_SECURITY_STATE_DIR: stateRoot,
-    CODEX_HOME: path.join(fixture, "home"),
-    ...overrides,
-  };
-  if (overrides.CODEX_SECURITY_SCAN_ROOT === undefined)
-    delete env.CODEX_SECURITY_SCAN_ROOT;
-  await result.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [bundle, "--stdio"],
-      cwd: applicationRoot,
-      env,
-    }),
-  );
-  return result;
-}
-
-async function call<Result = unknown>(
-  name: string,
-  arguments_: Record<string, unknown>,
-): Promise<Result> {
-  const result = await client!.callTool({
-    name,
-    arguments: arguments_,
-    _meta: { "openai/threadId": "storage-test-owner" },
-  });
-  if (result.isError) throw new Error(JSON.stringify(result));
-  return result.structuredContent as Result;
-}
-
-function save(input: Record<string, unknown>) {
-  return call<{ directory: string; path: string; relativePath: string }>(
-    "save_codex_security_artifact",
-    input,
-  );
-}
-function read(input: Record<string, unknown>) {
-  return call<{ content: string }>("read_codex_security_artifact", input);
+  await cleanup();
 }

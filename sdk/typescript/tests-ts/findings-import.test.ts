@@ -1,13 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
   bindImportedFindings,
   parseImportedFindings,
 } from "../src/findings-import.js";
-import type { Finding, FindingsDocument } from "../src/models.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import type { Finding } from "../src/models.js";
+import {
+  PLUGIN_ROOT,
+  readLegacyFindings as sourceDocument,
+} from "./plugin-root.js";
 import { PYTHON } from "./support/security-policy.js";
 
 const BYTE_ORDER_MARK = "\uFEFF";
@@ -17,15 +19,6 @@ const CSV_SOURCE =
   "occ_000000000000000000000001,csf_000000000000000000000001," +
   "Reported CSV import issue,Reported summary,high,high,open,,," +
   "Validate archive entry destinations.,src/extract.ts,41,44\r\n";
-
-async function sourceDocument(): Promise<FindingsDocument> {
-  return JSON.parse(
-    await readFile(
-      join(PLUGIN_ROOT, "examples", "legacy-completed-scan", "findings.json"),
-      "utf8",
-    ),
-  );
-}
 
 function occurrenceId(index: number): string {
   return "occ_" + index.toString(16).padStart(24, "0");

@@ -1,3 +1,4 @@
+import { reseal } from "./support/sealed-scan.js";
 import { afterEach, expect, test } from "bun:test";
 import { cp, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -14,7 +15,6 @@ import type {
   ScanManifest,
 } from "../src/models.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
-import { sha256 } from "./support/finding-identity.js";
 import { readJson, writeJson } from "./support/json.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -53,10 +53,7 @@ async function saveAndSeal(documents: Documents, findingsText?: string) {
     findingsText ?? JSON.stringify(findings),
   );
   await writeJson(join(scanDir, "coverage.json"), coverage);
-  for (const artifact of manifest.scan.artifacts) {
-    artifact.sha256 = sha256(await readFile(join(scanDir, artifact.path)));
-  }
-  await writeJson(join(scanDir, "scan-manifest.json"), manifest);
+  await reseal(scanDir, manifest);
 }
 
 async function addArtifact(documents: Documents, path: string) {

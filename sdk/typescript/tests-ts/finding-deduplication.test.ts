@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { expect, test, mock } from "bun:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import type { Finding, FindingsDocument, ScanManifest } from "../src/models.js";
+import type { Finding, ScanManifest } from "../src/models.js";
 import { deriveFindingIdentity } from "../src/contract.js";
 import type {
   FindingNeighborhood,
@@ -35,13 +35,11 @@ import {
   deduplicateScanDirectoryInternal,
   deduplicateScanInternal,
 } from "../src/deduplication/scan.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { readLegacyFindings } from "./plugin-root.js";
 import type { JsonObject } from "../src/config.js";
 import { fail } from "./support/errors.js";
 
-const document = await readJson<FindingsDocument>(
-  join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-);
+const document = await readLegacyFindings();
 function entry(index: number): Finding {
   return {
     ...structuredClone(document.findings[0]!),

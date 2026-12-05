@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { ValidateFunction } from "ajv";
 import Ajv2020 from "ajv/dist/2020.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { PLUGIN_ROOT, readLegacyFindings } from "./plugin-root.js";
 import { readJson as readJsonFile } from "./support/json.js";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 
@@ -170,9 +170,7 @@ describe("bundled plugin finding detail contracts", () => {
   test("rejects malformed known fields in canonical findings", async () => {
     const [schema, example] = await Promise.all([
       readJson(join(PLUGIN_ROOT, "schemas", "findings.schema.json")),
-      readJson(
-        join(PLUGIN_ROOT, "examples", "legacy-completed-scan", "findings.json"),
-      ),
+      readLegacyFindings(),
     ]);
     const validate = new Ajv2020({ strict: false }).compile(schema);
     expect(validate(example), JSON.stringify(validate.errors)).toBe(true);

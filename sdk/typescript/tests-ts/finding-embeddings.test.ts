@@ -1,25 +1,19 @@
-import { readJson } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
-import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, test, mock } from "bun:test";
 import { Tiktoken } from "js-tiktoken/lite";
 import cl100kBase from "js-tiktoken/ranks/cl100k_base";
-import type { Finding, FindingsDocument } from "../src/models.js";
+import type { Finding } from "../src/models.js";
 import {
   EMBEDDING_DIMENSIONS,
   EMBEDDING_MODEL,
   OpenAiFindingEmbedder,
   type EmbeddingUsageObservation,
 } from "../src/server/embeddings.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { readLegacyFindings } from "./plugin-root.js";
 import { VERSION } from "../src/version.js";
 
-const example = (
-  await readJson<FindingsDocument>(
-    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-  )
-).findings[0]!;
+const example = (await readLegacyFindings()).findings[0]!;
 const encoding = new Tiktoken(cl100kBase);
 
 function vector(axis = 0): number[] {

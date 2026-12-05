@@ -1,11 +1,11 @@
 import { fixturePython } from "./support/python.ts";
 import { execFile } from "node:child_process";
-import { readdir, utimes } from "node:fs/promises";
+import { mkdir, readdir, utimes } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { TestContext } from "node:test";
-import { fixture, type draftFixture } from "./scan-draft-recovery-fixture.ts";
+import { fixture, draftFixture } from "./scan-draft-recovery-fixture.ts";
 
 const execFileAsync = promisify(execFile);
 export type FixtureFinding = Record<string, unknown> & {
@@ -46,33 +46,67 @@ type RecoveryOptions = {
   source?: "saved" | "published";
 };
 
+export const detailedReplay = { details: true, replay: true };
+export const replayWithProvenance = {
+  ...detailedReplay,
+  provenanceDetails: true,
+};
+
+type WorkerStatus = "canceled" | "succeeded";
+
+async function createWorker(parent: DraftFixture, id: string) {
+  const root = path.join(parent.root, id);
+  await mkdir(root);
+  return draftFixture(root, "worker");
+}
+
 export async function recoveryPair(
   t: TestContext,
   layout: Parameters<typeof fixture>[1],
 ) {
   const normal = await fixture(t, layout);
   const recovered = await fixture(t, layout);
+  // Python recovery needs a record for each worker under the recovered root.
+  const workers: Record<string, unknown>[] = [];
+
+  async function addWorker(
+    id = "reviewer",
+    status: WorkerStatus = "canceled",
+    attempt = 1,
+  ) {
+    const worker = await createWorker(recovered, id);
+    workers.push({
+      id,
+      kind: "discovery",
+      status,
+      artifact_dir: worker.root,
+      result_manifest_path: status === "succeeded" ? worker.findingsPath : null,
+      attempt,
+    });
+    return worker;
+  }
+
+  function addWorkerPair(id = "reviewer", status?: WorkerStatus) {
+    return Promise.all([createWorker(normal, id), addWorker(id, status)]);
+  }
+
+  async function addResumedWorker(status?: WorkerStatus) {
+    const current = await addWorker("reviewer", status, 2);
+    const archive = path.join(current.root, "attempts", "attempt-1");
+    await mkdir(archive, { recursive: true });
+    return { current, archived: draftFixture(archive, "worker") };
+  }
+
   return {
     normal,
     recovered,
+    addWorker,
+    addResumedWorker,
+    addWorkerPair,
     recover: (options?: RecoveryOptions) =>
-      recoverAndFinalize(normal, recovered, options),
+      recoverAndFinalize(normal, recovered, { workers, ...options }),
   };
 }
-
-export const savedWorker = (
-  root: string,
-  id = "reviewer",
-  status: "canceled" | "succeeded" = "canceled",
-) => ({
-  id,
-  kind: "discovery",
-  status,
-  artifact_dir: root,
-  result_manifest_path:
-    status === "succeeded" ? path.join(root, "result.json") : null,
-  attempt: 1,
-});
 
 export async function recoverAndFinalize(
   normal: DraftFixture,

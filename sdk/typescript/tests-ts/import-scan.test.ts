@@ -23,7 +23,7 @@ import type { FindingsDocument } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
 import { runWorkbench } from "../src/runtime.js";
 import { VERSION } from "../src/version.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { PLUGIN_ROOT, readLegacyFindings } from "./plugin-root.js";
 import { useTestPython } from "./support/python.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -100,12 +100,7 @@ async function fixture(format: "csv" | "json" = "csv") {
   };
   let source = csvSource();
   if (format === "json") {
-    const example = JSON.parse(
-      await readFile(
-        join(PLUGIN_ROOT, "examples", "legacy-completed-scan", "findings.json"),
-        "utf8",
-      ),
-    ) as FindingsDocument;
+    const example = await readLegacyFindings();
     const finding = example.findings[0]!;
     source = JSON.stringify({
       ...example,

@@ -9,6 +9,12 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import {
+  applyMigrations,
+  migrations,
+  migrationsThrough,
+  openRaw,
+} from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
@@ -20,9 +26,6 @@ const { openWorkbenchDatabase, databaseInfo } = (await importSource(
     define: bundledMcpDefine("server"),
   },
 )) as typeof Database;
-const { applyMigrations, migrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 // Frozen from 7fa0980411d89d7d1f2aafd5b2cbae941f539724, before severity migration 43.
 const historicalRepositoryMigrations: readonly Migrations.Migration[] =
   JSON.parse(
@@ -38,14 +41,9 @@ const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
 
 function memory(t: TestContext, version?: number) {
-  const database = new DatabaseSync(":memory:");
-  t.after(() => database.close());
-  database.exec("PRAGMA foreign_keys = ON");
+  const database = openRaw(t);
   if (version !== undefined)
-    applyMigrations(
-      database,
-      migrations.filter((item) => item.version <= version),
-    );
+    applyMigrations(database, migrationsThrough(version));
   return database;
 }
 
@@ -603,7 +601,7 @@ test(
 );
 
 for (const previewVersion of [34, 40, 41, 42, 43, 44, 48]) {
-  test(`database-info upgrades source-scope preview ${previewVersion} without losing scan data`, async () => {
+  test(`database-info upgrades source-scope preview ${previewVersion} without losing scan data`, async (t) => {
     const directory = await temporary.create("workbench-source-preview-");
     const databasePath = join(directory, "workbench.sqlite3");
     const old = new DatabaseSync(databasePath);
@@ -626,60 +624,50 @@ for (const previewVersion of [34, 40, 41, 42, 43, 44, 48]) {
     old.close();
 
     assert.equal((await databaseInfo(directory)).databasePath, databasePath);
-    const upgraded = new DatabaseSync(databasePath);
-    try {
-      assertMigrationNames(
-        upgraded,
-        34,
-        40,
-        41,
-        42,
-        43,
-        44,
-        45,
-        46,
-        47,
-        48,
-        49,
-        50,
-      );
-      assert.equal(
-        upgraded
-          .prepare(
-            "SELECT applied_at FROM schema_migrations WHERE version = 50",
-          )
-          .get()?.applied_at,
-        "original",
-      );
-      assert.equal(
-        upgraded
-          .prepare("SELECT source_scopes_json FROM scans WHERE id = 'scan'")
-          .get()?.source_scopes_json,
-        scopes,
-      );
-      assert.equal(
-        upgraded.prepare("SELECT name FROM scans WHERE id = 'scan'").get()
-          ?.name,
-        null,
-      );
-      assert.deepEqual(upgraded.prepare("PRAGMA foreign_key_check").all(), []);
-      const history = migrationHistory(upgraded);
-      await databaseInfo(directory);
-      assert.deepEqual(migrationHistory(upgraded), history);
-    } finally {
-      upgraded.close();
-    }
+    const upgraded = openRaw(t, databasePath);
+    assertMigrationNames(
+      upgraded,
+      34,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+    );
+    assert.equal(
+      upgraded
+        .prepare("SELECT applied_at FROM schema_migrations WHERE version = 50")
+        .get()?.applied_at,
+      "original",
+    );
+    assert.equal(
+      upgraded
+        .prepare("SELECT source_scopes_json FROM scans WHERE id = 'scan'")
+        .get()?.source_scopes_json,
+      scopes,
+    );
+    assert.equal(
+      upgraded.prepare("SELECT name FROM scans WHERE id = 'scan'").get()?.name,
+      null,
+    );
+    assert.deepEqual(upgraded.prepare("PRAGMA foreign_key_check").all(), []);
+    const history = migrationHistory(upgraded);
+    await databaseInfo(directory);
+    assert.deepEqual(migrationHistory(upgraded), history);
   });
 }
 
-test("database-info retains scan names from installed migration 42", async () => {
+test("database-info retains scan names from installed migration 42", async (t) => {
   const directory = await temporary.create("workbench-released-names-");
   const databasePath = join(directory, "workbench.sqlite3");
   const old = new DatabaseSync(databasePath);
-  applyMigrations(
-    old,
-    migrations.filter((item) => item.version <= 42),
-  );
+  applyMigrations(old, migrationsThrough(42));
   insertScan(old);
   old.exec("UPDATE scans SET name = 'Original scan'");
   const originalAppliedAt = old
@@ -687,23 +675,19 @@ test("database-info retains scan names from installed migration 42", async () =>
     .get()?.applied_at;
   old.close();
   await databaseInfo(directory);
-  const upgraded = new DatabaseSync(databasePath);
-  try {
-    assertMigrationNames(upgraded, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52);
-    assert.equal(storedValue(upgraded, "scans", "name"), "Original scan");
-    assert.equal(storedValue(upgraded, "scans", "source_scopes_json"), null);
-    assert.equal(
-      upgraded
-        .prepare("SELECT applied_at FROM schema_migrations WHERE version = 42")
-        .get()?.applied_at,
-      originalAppliedAt,
-    );
-  } finally {
-    upgraded.close();
-  }
+  const upgraded = openRaw(t, databasePath);
+  assertMigrationNames(upgraded, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52);
+  assert.equal(storedValue(upgraded, "scans", "name"), "Original scan");
+  assert.equal(storedValue(upgraded, "scans", "source_scopes_json"), null);
+  assert.equal(
+    upgraded
+      .prepare("SELECT applied_at FROM schema_migrations WHERE version = 42")
+      .get()?.applied_at,
+    originalAppliedAt,
+  );
 });
 
-test("database-info repairs recorded scan-name and source-scope columns", async () => {
+test("database-info repairs recorded scan-name and source-scope columns", async (t) => {
   const directory = await temporary.create("workbench-source-repair-");
   const databasePath = join(directory, "workbench.sqlite3");
   const old = new DatabaseSync(databasePath);
@@ -715,26 +699,20 @@ test("database-info repairs recorded scan-name and source-scope columns", async 
   );
   old.close();
   await databaseInfo(directory);
-  const repaired = new DatabaseSync(databasePath);
-  try {
-    assert.deepEqual(
-      {
-        ...repaired
-          .prepare(
-            "SELECT name, source_scopes_json, target_revision FROM scans",
-          )
-          .get(),
-      },
-      { name: null, source_scopes_json: null, target_revision: "revision" },
-    );
-    assert.deepEqual(migrationHistory(repaired), history);
-  } finally {
-    repaired.close();
-  }
+  const repaired = openRaw(t, databasePath);
+  assert.deepEqual(
+    {
+      ...repaired
+        .prepare("SELECT name, source_scopes_json, target_revision FROM scans")
+        .get(),
+    },
+    { name: null, source_scopes_json: null, target_revision: "revision" },
+  );
+  assert.deepEqual(migrationHistory(repaired), history);
 });
 
 for (const version of [43, 50]) {
-  test(`database-info rejects unsupported source-scope history ${version} without changing it`, async () => {
+  test(`database-info rejects unsupported source-scope history ${version} without changing it`, async (t) => {
     const directory = await temporary.create("workbench-source-unknown-");
     const databasePath = join(directory, "workbench.sqlite3");
     const old = new DatabaseSync(databasePath);
@@ -751,20 +729,16 @@ for (const version of [43, 50]) {
       databaseInfo(directory),
       /unsupported source-scope migration history/u,
     );
-    const unchanged = new DatabaseSync(databasePath);
-    try {
-      assert.deepEqual(schema(unchanged), originalSchema);
-      assert.deepEqual(migrationHistory(unchanged), history);
-    } finally {
-      unchanged.close();
-    }
+    const unchanged = openRaw(t, databasePath);
+    assert.deepEqual(schema(unchanged), originalSchema);
+    assert.deepEqual(migrationHistory(unchanged), history);
   });
 }
 
 test("preview index history does not skip findings, embedding or checkpoint migrations", (t) => {
   const database = memory(t);
   applyMigrations(database, [
-    ...migrations.filter((item) => item.version <= 32),
+    ...migrationsThrough(32),
     { ...migrations.find((item) => item.version === 40)!, version: 33 },
   ]);
   database.exec(
@@ -896,10 +870,7 @@ test("repairs pre-release numbering and shadowed migrations without repeating da
   database.exec(
     "INSERT INTO schema_migrations VALUES (5, 'scan target snapshot digests', 'original')",
   );
-  applyMigrations(
-    database,
-    migrations.filter((item) => item.version <= 22),
-  );
+  applyMigrations(database, migrationsThrough(22));
   insertScan(database);
   database.exec(`UPDATE scans SET handoff_status = 'delivered', handoff_claimed_at = 'old', handoff_claim_token = 'old';
     UPDATE schema_migrations SET name = 'scan target summaries' WHERE version = 18;
@@ -1398,14 +1369,11 @@ test("Node initialization leaves repository migration semantics to the Python co
     identityVersion,
     currentVersion,
   ] of fixtures) {
-    await t.test(fixture, async () => {
+    await t.test(fixture, async (t) => {
       const directory = await temporary.create("workbench-repository-upgrade-");
       const databasePath = join(directory, "workbench.sqlite3");
       const database = new DatabaseSync(databasePath);
-      applyMigrations(
-        database,
-        migrations.filter((item) => item.version <= publishedVersion),
-      );
+      applyMigrations(database, migrationsThrough(publishedVersion));
       insertScan(database);
       database.exec(`INSERT INTO security_targets (id,current_path,display_name,created_at,updated_at)
         VALUES ('target','/synthetic/repository','Synthetic repository','created','updated');
@@ -1510,37 +1478,32 @@ test("Node initialization leaves repository migration semantics to the Python co
       assert.deepEqual(storedRows(repeated), beforeRepeat);
       repeated.close();
       pythonMigrations(databasePath);
-      const actual = new DatabaseSync(databasePath);
-      const expected = new DatabaseSync(controlPath);
-      try {
-        assert.deepEqual(storedRows(actual), storedRows(expected));
-        assert.deepEqual(
-          actual.prepare("SELECT * FROM external_source_reports").all(),
-          originalReports,
-        );
-        for (const row of originalHistory)
-          assert.equal(
-            actual
-              .prepare("SELECT applied_at FROM schema_migrations WHERE name=?")
-              .get(row.name!)?.applied_at,
-            row.applied_at,
-          );
+      const actual = openRaw(t, databasePath);
+      const expected = openRaw(t, controlPath);
+      assert.deepEqual(storedRows(actual), storedRows(expected));
+      assert.deepEqual(
+        actual.prepare("SELECT * FROM external_source_reports").all(),
+        originalReports,
+      );
+      for (const row of originalHistory)
         assert.equal(
           actual
-            .prepare("SELECT MAX(version) AS version FROM schema_migrations")
-            .get()?.version,
-          workbenchMigrations.at(-1)!.version,
+            .prepare("SELECT applied_at FROM schema_migrations WHERE name=?")
+            .get(row.name!)?.applied_at,
+          row.applied_at,
         );
-        assert.equal(
-          actual.prepare("SELECT completion_sequence FROM scans").get()
-            ?.completion_sequence,
-          currentVersion !== undefined ? 77 : 1,
-        );
-        assert.deepEqual(actual.prepare("PRAGMA foreign_key_check").all(), []);
-      } finally {
-        actual.close();
-        expected.close();
-      }
+      assert.equal(
+        actual
+          .prepare("SELECT MAX(version) AS version FROM schema_migrations")
+          .get()?.version,
+        workbenchMigrations.at(-1)!.version,
+      );
+      assert.equal(
+        actual.prepare("SELECT completion_sequence FROM scans").get()
+          ?.completion_sequence,
+        currentVersion !== undefined ? 77 : 1,
+      );
+      assert.deepEqual(actual.prepare("PRAGMA foreign_key_check").all(), []);
     });
   }
 });
@@ -1560,7 +1523,7 @@ test("Node repository migration-label collisions roll back without changing stor
       "UPDATE schema_migrations SET name='persist repository identities' WHERE version IN (31,43); UPDATE schema_migrations SET name='stabilize Linux repository generations' WHERE version=44",
     ],
   ] as const)
-    await t.test(name, async () => {
+    await t.test(name, async (t) => {
       const directory = await temporary.create(
         "workbench-repository-collision-",
       );
@@ -1578,19 +1541,13 @@ test("Node repository migration-label collisions roll back without changing stor
         databaseInfo(directory),
         /UNIQUE constraint failed/u,
       );
-      const after = new DatabaseSync(databasePath);
-      try {
-        assert.deepEqual(schema(after), beforeSchema);
-        assert.deepEqual(storedRows(after), beforeRows);
-        assert.deepEqual(
-          after
-            .prepare("SELECT * FROM schema_migrations ORDER BY version")
-            .all(),
-          beforeHistory,
-        );
-      } finally {
-        after.close();
-      }
+      const after = openRaw(t, databasePath);
+      assert.deepEqual(schema(after), beforeSchema);
+      assert.deepEqual(storedRows(after), beforeRows);
+      assert.deepEqual(
+        after.prepare("SELECT * FROM schema_migrations ORDER BY version").all(),
+        beforeHistory,
+      );
     });
 });
 
@@ -1600,10 +1557,7 @@ test("Node database-info preserves a linked repository's stored43 history for Py
   const repository = join(directory, "repository");
   const linked = join(directory, "linked");
   const database = new DatabaseSync(databasePath);
-  applyMigrations(
-    database,
-    migrations.filter((item) => item.version <= 42),
-  );
+  applyMigrations(database, migrationsThrough(42));
   insertScan(database, repository);
   database.exec(
     "INSERT INTO scan_progress (scan_id,updated_at) VALUES ('scan','updated')",
