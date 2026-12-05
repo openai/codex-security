@@ -5,6 +5,11 @@ import {
   parseExpected,
 } from "./output.mts";
 
+export const binaryLabelVerdicts: ReadonlyMap<string, string> = new Map([
+  ["positive", "confirmed"],
+  ["negative", "not_actionable"],
+]);
+
 export default (output: unknown, context: AssertionContext) => {
   const result = extractTriageResult(
     output,
@@ -16,9 +21,8 @@ export default (output: unknown, context: AssertionContext) => {
   const failures = [];
 
   const binaryLabel = String(context.vars.expected_binary_label || "");
-  if (binaryLabel === "positive" || binaryLabel === "negative") {
-    const expectedVerdict =
-      binaryLabel === "positive" ? "confirmed" : "not_actionable";
+  const expectedVerdict = binaryLabelVerdicts.get(binaryLabel);
+  if (expectedVerdict) {
     if (
       expectedVerdicts.length === 1 &&
       expectedVerdicts[0] !== expectedVerdict
