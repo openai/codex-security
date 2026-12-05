@@ -206,6 +206,31 @@ test("the primary key and custom endpoint survive a copied Windows environment",
   });
 });
 
+test("directory dedupe reports usage for the first embedding and reuses it on retry", async () => {
+  const f = await fixture();
+  const request = mockEmbeddingApi();
+  const onEmbeddingUsage = mock();
+  const run = () =>
+    f.dedupe(
+      { embedding: undefined, onEmbeddingUsage },
+      {
+        environment: { ...f.environment, OPENAI_API_KEY: "synthetic-key" },
+        reviewer: emptyNeighborhoodReviewer(),
+      },
+    );
+  expect((await run()).deduplicationStatus).toBe("completed");
+  expect(onEmbeddingUsage).toHaveBeenCalledWith({
+    model: EMBEDDING_MODEL,
+    inputCount: 1,
+    inputTokens: 41,
+    outcome: "completed",
+    durationMs: expect.any(Number),
+  });
+  expect((await run()).deduplicationStatus).toBe("completed");
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(onEmbeddingUsage).toHaveBeenCalledTimes(1);
+});
+
 test("replaying a lost group acknowledgement ignores native SQLite activity and reuses local work", async () => {
   const f = await fixture();
   const neighbor = neighborOf(f.anchor);
