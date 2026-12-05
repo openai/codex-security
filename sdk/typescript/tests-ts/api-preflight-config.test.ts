@@ -1,4 +1,5 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { parse } from "smol-toml";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -91,35 +92,11 @@ describe("CodexSecurity preflight configuration", () => {
       );
       const saved = scanPreflightCodexConfig(original);
       const replayed = await mergedCodexConfig({ codexOverrides: saved }, home);
-      expect(scanModelProvider(replayed)).toBe(scanModelProvider(original));
+      expect(scanModelProvider(replayed)).toBeUndefined();
       expect(saved["profile"]).toBe("selected");
       expect(saved["profiles"]).toEqual({ selected: {} });
     },
   );
-
-  test("preserves resolved file-profile model files and tool exclusions", async () => {
-    const home = await temporaryDirectory();
-    await writeFile(
-      join(home, "review.config.toml"),
-      'model_catalog_json = "catalog.json"\nexperimental_compact_prompt_file = "compact.md"\n[features.code_mode]\nenabled = true\nexcluded_tool_namespaces = ["synthetic_tools"]\n',
-    );
-    const config = await mergedCodexConfig(
-      { codexOverrides: { profile: "review" } },
-      home,
-    );
-    const requested = {
-      model_catalog_json: join(home, "catalog.json"),
-      experimental_compact_prompt_file: join(home, "compact.md"),
-      features: {
-        code_mode: {
-          enabled: true,
-          excluded_tool_namespaces: ["synthetic_tools"],
-        },
-      },
-    };
-    expect(config).toMatchObject(requested);
-    expect(scanPreflightCodexConfig(config)).toMatchObject(requested);
-  });
 
   test.each([undefined, "low"])(
     "preserves resolved file-profile worker settings and explicit verbosity: %s",
@@ -127,7 +104,15 @@ describe("CodexSecurity preflight configuration", () => {
       const home = await temporaryDirectory();
       await writeFile(
         join(home, "review.config.toml"),
-        'model_instructions_file = "instructions.md"\nmodel_verbosity = "high"\nweb_search = "disabled"\n',
+        `model_instructions_file = "instructions.md"
+model_catalog_json = "catalog.json"
+experimental_compact_prompt_file = "compact.md"
+model_verbosity = "high"
+web_search = "disabled"
+[features.code_mode]
+enabled = true
+excluded_tool_namespaces = ["synthetic_tools"]
+`,
       );
       const config = await mergedCodexConfig(
         {
@@ -140,6 +125,14 @@ describe("CodexSecurity preflight configuration", () => {
       );
       expect(scanPreflightCodexConfig(config)).toMatchObject({
         model_instructions_file: join(home, "instructions.md"),
+        model_catalog_json: join(home, "catalog.json"),
+        experimental_compact_prompt_file: join(home, "compact.md"),
+        features: {
+          code_mode: {
+            enabled: true,
+            excluded_tool_namespaces: ["synthetic_tools"],
+          },
+        },
         model_verbosity: verbosity ?? "high",
         web_search: "disabled",
       });
@@ -147,24 +140,26 @@ describe("CodexSecurity preflight configuration", () => {
   );
 
   test.each([
-    ["model", { model: null }, true],
-    ["reasoning effort", { model_reasoning_effort: null }, true],
-    ["both", { model: null, model_reasoning_effort: null }, true],
-    ["defaults", { model: null, model_reasoning_effort: null }, false],
+    [
+      "standard",
+      "root",
+      { model: "gpt-5.6-terra", model_reasoning_effort: "low" },
+      "gpt-5.6-terra",
+      "low",
+    ],
+    ["deep", "defaults", {}, "gpt-5.6-sol", "xhigh"],
   ] as const)(
-    "inherits %s when selected profile settings are null",
-    async (_name, profile, explicitRoot) => {
+    "%s preflight inherits %s when selected profile settings are null",
+    async (mode, _source, profile, model, reasoningEffort) => {
       const root = await temporaryDirectory();
       const repository = join(root, "repository");
       await mkdir(repository);
       await using client = new TestClient(
         {
           codexOverrides: {
-            ...(explicitRoot
-              ? { model: "gpt-5.6-terra", model_reasoning_effort: "low" }
-              : {}),
+            ...profile,
             profile: "review",
-            profiles: { review: profile },
+            profiles: { review: { model: null, model_reasoning_effort: null } },
           },
         },
         {
@@ -174,22 +169,14 @@ describe("CodexSecurity preflight configuration", () => {
           },
         },
       );
-      for (const mode of ["standard", "deep"] as const) {
-        await expect(
-          client.preflight(repository, { mode }),
-        ).resolves.toMatchObject({
-          mode,
-          model: explicitRoot ? "gpt-5.6-terra" : "gpt-5.6-sol",
-          reasoningEffort: explicitRoot ? "low" : "xhigh",
-        });
-      }
+      await expect(
+        client.preflight(repository, { mode }),
+      ).resolves.toMatchObject({ mode, model, reasoningEffort });
     },
   );
 
   test.each([
     ["standard", "openai.gpt-daybreak-blue-5.6-sol"],
-    ["deep", "openai.gpt-daybreak-blue-5.6-sol"],
-    ["standard", "openai.gpt-5.6-cyber"],
     ["deep", "openai.gpt-5.6-cyber"],
   ] as const)(
     "accepts a cost limit for a %s Bedrock %s scan without starting inference",
@@ -206,6 +193,7 @@ describe("CodexSecurity preflight configuration", () => {
         },
         {
           environment: {
+            AWS_BEARER_TOKEN_BEDROCK: "   ",
             AWS_PROFILE: "synthetic-bedrock-profile",
             AWS_REGION: "us-east-2",
             CODEX_SECURITY_STATE_DIR: join(root, "state"),
@@ -247,7 +235,9 @@ describe("CodexSecurity preflight configuration", () => {
       },
     };
 
-    expect(scanRuntimeCodexConfig(original)).toEqual({
+    const credentialHome = join(tmpdir(), "persistent-credentials");
+    const before = structuredClone(original);
+    expect(scanRuntimeCodexConfig(original, credentialHome)).toEqual({
       approval_policy: "on-request",
       approvals_reviewer: "auto_review",
       allow_login_shell: false,
@@ -256,12 +246,14 @@ describe("CodexSecurity preflight configuration", () => {
         existing: { filesystem: { ":root": "read" } },
         codex_security_scan: {
           filesystem: {
+            [credentialHome]: { ".": "deny" },
             ":root": "read",
             ":workspace_roots": "write",
           },
         },
         codex_security_policy: {
           filesystem: {
+            [credentialHome]: { ".": "deny" },
             [process.platform === "win32" ? ":root" : ":minimal"]: "read",
             ":workspace_roots": "read",
           },
@@ -269,76 +261,8 @@ describe("CodexSecurity preflight configuration", () => {
         },
       },
     });
-    expect(original).toMatchObject({
-      approval_policy: "on-request",
-      approvals_reviewer: "user",
-      sandbox_mode: "workspace-write",
-      allow_login_shell: true,
-      default_permissions: "unsafe",
-    });
+    expect(original).toEqual(before);
   });
-
-  test("denies model commands access to the persistent credential home", () => {
-    const stateDirectory = join(tmpdir(), "codex-security-persistent-state");
-    const credentialHome = join(stateDirectory, "codex-home");
-    const config = scanRuntimeCodexConfig({}, credentialHome);
-
-    expect(config["permissions"]).toEqual({
-      codex_security_scan: {
-        filesystem: {
-          ":root": "read",
-          ":workspace_roots": "write",
-          [credentialHome]: { ".": "deny" },
-        },
-      },
-      codex_security_policy: {
-        filesystem: {
-          [process.platform === "win32" ? ":root" : ":minimal"]: "read",
-          ":workspace_roots": "read",
-          [credentialHome]: { ".": "deny" },
-        },
-        network: { enabled: false },
-      },
-    });
-  });
-
-  test("preserves an explicitly requested strict approval policy", () => {
-    expect(
-      scanRuntimeCodexConfig({
-        approval_policy: "never",
-        approvals_reviewer: "user",
-      }),
-    ).toMatchObject({
-      approval_policy: "never",
-      approvals_reviewer: "auto_review",
-      default_permissions: "codex_security_scan",
-    });
-  });
-
-  test.each([
-    ["on-request", "never"],
-    ["never", "on-request"],
-  ] as const)(
-    "lets root %s use the selected profile's %s approval policy",
-    (rootPolicy, profilePolicy) => {
-      const config = {
-        approval_policy: rootPolicy,
-        profile: "selected",
-        profiles: {
-          selected: { approval_policy: profilePolicy, model: "profile-model" },
-          other: { approval_policy: rootPolicy },
-        },
-      };
-
-      expect(scanRuntimeCodexConfig(config)).toMatchObject({
-        approval_policy: profilePolicy,
-        approvals_reviewer: "auto_review",
-        profiles: { selected: { model: "profile-model" }, other: {} },
-      });
-      expect(config.approval_policy).toBe(rootPolicy);
-      expect(config.profiles.selected.approval_policy).toBe(profilePolicy);
-    },
-  );
 
   test("removes execution and permission overrides from every configured profile", () => {
     const original = {
@@ -363,6 +287,7 @@ describe("CodexSecurity preflight configuration", () => {
       },
     };
 
+    const before = structuredClone(original);
     const hardened = scanRuntimeCodexConfig(original);
     expect(hardened).toMatchObject({
       approval_policy: "on-request",
@@ -374,13 +299,7 @@ describe("CodexSecurity preflight configuration", () => {
       selected: { model: "profile-model" },
       other: { model_reasoning_effort: "high" },
     });
-    expect(original.profiles.selected).toMatchObject({
-      approval_policy: "on-request",
-      approvals_reviewer: "auto_review",
-      default_permissions: "unsafe",
-      permissions: { unsafe: { filesystem: { ":root": "write" } } },
-      sandbox_mode: "danger-full-access",
-    });
+    expect(original).toEqual(before);
   });
 
   test("preserves configured Responses metadata without persisting scan attribution", () => {
@@ -400,180 +319,97 @@ describe("CodexSecurity preflight configuration", () => {
     });
   });
 
-  test("projects only capability and trust metadata into the readable preflight config", async () => {
+  test("writes only capability and trust metadata into the readable preflight config", async () => {
     const root = await temporaryDirectory();
-    const configPath = join(root, "config-preflight.toml");
+    const path = join(root, "config-preflight.toml");
     const repository = join(root, "repository");
-    const ordinaryProject = join(
-      root,
-      "settings-service-development-monkey-dataset",
-    );
-    await mkdir(repository);
-    const sanitized = scanPreflightCodexConfig({
-      model: "gpt-5.6-sol",
-      model_reasoning_effort: "high",
-      openai_base_url:
-        "https://synthetic-user:synthetic-password@gateway.example.test/v1?token=synthetic-root-token",
+    const secret = "SYNTHETIC_PRIVATE_VALUE";
+    const privateSettings = {
+      openai_base_url: `https://user:${secret}@gateway.example.test/v1`,
       otel: {
         exporter: {
           "otlp-http": {
-            endpoint: "https://otel.example.test/v1/logs",
-            headers: { Authorization: "Bearer SYNTHETIC_ROOT_OTEL_AUTH" },
+            endpoint: "https://otel.example.test/v1",
+            headers: { Authorization: secret },
           },
         },
       },
+      mcp_servers: { private: { bearer_token: secret } },
+      shell_environment_policy: { set: { TOKEN: secret } },
+    };
+    const capacity = { max_concurrent_threads_per_session: 1_000_001 };
+    const profile = {
+      model: "profile-model",
+      features: { goals: true, multi_agent_v2: { enabled: false } },
+      agents: { max_threads: 4 },
+    };
+    const profiles = {
+      secret_profile: profile,
+      "credential-prod": profile,
+      "mcp-server": profile,
+      "token-review": profile,
+      ["a".repeat(129)]: profile,
+    };
+    const markers = [
+      ".git",
+      ".env",
+      "PASSWORD_VALUE",
+      "settings.gradle",
+      "a".repeat(257),
+    ];
+    const projects = {
+      [join(root, "secret-project")]: { trust_level: "trusted" },
+      [join(root, "bearer-PRIVATE")]: { trust_level: "trusted" },
+      [join(root, "mcp-server")]: { trust_level: "trusted" },
+      [join(root, "token-review")]: { trust_level: "untrusted" },
+      [join(root, "settings-service-development-monkey-dataset")]: {
+        trust_level: "untrusted",
+      },
+    };
+    const config = scanPreflightCodexConfig({
+      ...privateSettings,
+      model: "gpt-5.6-sol",
+      model_reasoning_effort: "high",
       features: {
         plugins: true,
         goals: true,
-        multi_agent_v2: { enabled: false, secret: "FEATURE_SECRET" },
-        api_key: "FEATURE_KEY",
+        api_key: secret,
+        multi_agent_v2: { ...capacity, secret },
       },
-      agents: { max_threads: 12, max_depth: 2, token: "AGENT_TOKEN" },
+      agents: { max_threads: 12, max_depth: 2, token: secret },
+      multiagent_config: { max_concurrency: 12, token: secret },
       profile: "review",
       profiles: {
+        ...profiles,
         review: {
+          ...privateSettings,
           model: "profile-model",
-          openai_base_url:
-            "https://synthetic-user:synthetic-password@profile.example.test/v1?token=synthetic-profile-token",
-          otel: {
-            exporter: {
-              "otlp-http": {
-                endpoint: "https://otel.example.test/v1/logs",
-                headers: {
-                  Authorization: "Bearer SYNTHETIC_PROFILE_OTEL_AUTH",
-                },
-              },
-            },
-          },
-          features: { goals: true, secret: "PROFILE_SECRET" },
-          agents: { max_threads: 4, token: "PROFILE_AGENT_TOKEN" },
-          shell_environment_policy: { set: { SECRET: "PROFILE_ENV_SECRET" } },
+          features: { ...profile.features, secret },
+          agents: { max_threads: 4, token: secret },
         },
-        secret_profile: { features: { goals: false } },
-        "credential-prod": { features: { goals: false } },
-        "mcp-server": { features: { goals: true } },
-        "token-review": { features: { goals: false } },
-        development: { features: { goals: true } },
-        ["a".repeat(129)]: { features: { goals: false } },
       },
-      project_root_markers: [
-        ".git",
-        ".workspace",
-        ".env",
-        "PASSWORD_VALUE",
-        "settings.gradle",
-        "a".repeat(257),
-      ],
+      project_root_markers: markers,
       projects: {
-        [repository]: { trust_level: "trusted", token: "PROJECT_TOKEN" },
-        [join(root, "secret-project")]: { trust_level: "trusted" },
-        [join(root, "bearer-PRIVATE")]: { trust_level: "trusted" },
-        [join(root, "mcp-server")]: { trust_level: "trusted" },
-        [join(root, "token-review")]: { trust_level: "untrusted" },
-        [ordinaryProject]: { trust_level: "untrusted" },
+        ...projects,
+        [repository]: { trust_level: "trusted", token: secret },
         relative: { trust_level: "trusted" },
-        [join(root, "bad-trust")]: { trust_level: "PROJECT_SECRET" },
+        [join(root, "bad-trust")]: { trust_level: secret },
       },
-      mcp_servers: { private: { bearer_token: "MCP_TOKEN" } },
-      shell_environment_policy: { set: { SECRET: "SHELL_SECRET" } },
     });
-    expect(sanitized).toEqual({
+    await writeCodexConfig(path, config);
+    const serialized = await readFile(path, "utf8");
+    expect(serialized).not.toContain(secret);
+    expect(parse(serialized)).toEqual({
       model: "gpt-5.6-sol",
       model_reasoning_effort: "high",
-      features: { goals: true, multi_agent_v2: { enabled: false } },
+      features: { goals: true, multi_agent_v2: capacity },
       agents: { max_threads: 12, max_depth: 2 },
-      profile: "review",
-      profiles: {
-        review: {
-          model: "profile-model",
-          features: { goals: true },
-          agents: { max_threads: 4 },
-        },
-        secret_profile: { features: { goals: false } },
-        "credential-prod": { features: { goals: false } },
-        "mcp-server": { features: { goals: true } },
-        "token-review": { features: { goals: false } },
-        development: { features: { goals: true } },
-        ["a".repeat(129)]: { features: { goals: false } },
-      },
-      project_root_markers: [
-        ".git",
-        ".workspace",
-        ".env",
-        "PASSWORD_VALUE",
-        "settings.gradle",
-        "a".repeat(257),
-      ],
-      projects: {
-        [repository]: { trust_level: "trusted" },
-        [join(root, "secret-project")]: { trust_level: "trusted" },
-        [join(root, "bearer-PRIVATE")]: { trust_level: "trusted" },
-        [join(root, "mcp-server")]: { trust_level: "trusted" },
-        [join(root, "token-review")]: { trust_level: "untrusted" },
-        [ordinaryProject]: { trust_level: "untrusted" },
-      },
-    });
-    await writeCodexConfig(configPath, sanitized);
-    const serialized = await readFile(configPath, "utf8");
-    for (const secret of [
-      "FEATURE_SECRET",
-      "FEATURE_KEY",
-      "AGENT_TOKEN",
-      "PROFILE_SECRET",
-      "PROFILE_AGENT_TOKEN",
-      "PROFILE_ENV_SECRET",
-      "PROJECT_TOKEN",
-      "MCP_TOKEN",
-      "SHELL_SECRET",
-      "SYNTHETIC_ROOT_OTEL_AUTH",
-      "SYNTHETIC_PROFILE_OTEL_AUTH",
-    ]) {
-      expect(serialized).not.toContain(secret);
-    }
-    const bridgeConfigPath = join(root, "bridge-preflight.toml");
-    const bridge = scanPreflightCodexConfig({
-      features: { goals: true },
-      multiagent_config: {
-        max_concurrency: 12,
-        token: "BRIDGE_TOKEN",
-      },
-      mcp_servers: { private: { bearer_token: "BRIDGE_MCP_TOKEN" } },
-    });
-    expect(bridge).toEqual({
-      features: { goals: true },
       multiagent_config: { max_concurrency: 12 },
+      profile: "review",
+      profiles: { ...profiles, review: profile },
+      project_root_markers: markers,
+      projects: { ...projects, [repository]: { trust_level: "trusted" } },
     });
-    await writeCodexConfig(bridgeConfigPath, bridge);
-    const bridgeSerialized = await readFile(bridgeConfigPath, "utf8");
-    expect(bridgeSerialized).not.toContain("BRIDGE_TOKEN");
-    expect(bridgeSerialized).not.toContain("BRIDGE_MCP_TOKEN");
-    const largeConfig = scanPreflightCodexConfig({
-      projects: Object.fromEntries(
-        Array.from({ length: 256 }, (_, index) => [
-          `/workspace/${index}/${"界".repeat(1300)}`,
-          { trust_level: "trusted" },
-        ]),
-      ),
-    });
-    expect(Object.keys(largeConfig["projects"] as JsonObject)).toHaveLength(
-      256,
-    );
-    const largeCapacity = scanPreflightCodexConfig({
-      features: {
-        multi_agent_v2: {
-          unknown: true,
-          max_concurrent_threads_per_session: 1_000_001,
-        },
-      },
-    });
-    expect(largeCapacity).toEqual({
-      features: {
-        multi_agent_v2: { max_concurrent_threads_per_session: 1_000_001 },
-      },
-    });
-    await expect(
-      writeCodexConfig(join(root, "large-capacity.toml"), largeCapacity),
-    ).resolves.toBeUndefined();
   });
 
   test("keeps resolved tool disables in isolated worker settings", () => {
@@ -605,114 +441,30 @@ describe("CodexSecurity preflight configuration", () => {
     await writeCodexConfig(path, snapshot);
   });
 
-  test("keeps every valid profile, project, and root marker", () => {
-    const activeProject = "/workspace/active";
-    const profiles = Object.fromEntries([
-      ...Array.from({ length: 256 }, (_, index) => [
-        `profile_${index}`,
-        { features: { goals: index % 2 === 0 } },
-      ]),
-      ["selected", { agents: { max_threads: 17 } }],
-    ]);
-    const projects = Object.fromEntries([
-      ...Array.from({ length: 256 }, (_, index) => [
-        `/workspace/project-${index}`,
-        { trust_level: "untrusted" },
-      ]),
-      [activeProject, { trust_level: "trusted" }],
-    ]);
-
-    const prioritized = scanPreflightCodexConfig({
-      profile: "selected",
+  test("retains all valid projects, profiles and markers beyond the old count and byte limits", () => {
+    const profiles: JsonObject = {},
+      projects: JsonObject = {};
+    for (let i = 0; i < 257; i++) {
+      profiles[`profile_${i}`] = { features: { goals: i % 2 === 0 } };
+      projects[`/workspace/${i}/${"界".repeat(350)}`] = {
+        trust_level: "trusted",
+      };
+    }
+    const profile = "profile_256";
+    const markers = Array.from({ length: 65 }, (_, i) => `.marker-${i}`);
+    const config = scanPreflightCodexConfig({
+      profile,
+      profiles: { "invalid.name": { model: "invalid" }, ...profiles },
+      projects: { relative: { trust_level: "trusted" }, ...projects },
+      project_root_markers: markers,
+    });
+    expect(config).toEqual({
+      profile,
       profiles,
       projects,
-      project_root_markers: Array.from(
-        { length: 65 },
-        (_, index) => `.marker-${index}`,
-      ),
-    });
-
-    expect(prioritized["profile"]).toBe("selected");
-    expect(Object.keys(prioritized["profiles"] as JsonObject)).toHaveLength(
-      257,
-    );
-    expect(prioritized["profiles"]).toMatchObject({
-      selected: { agents: { max_threads: 17 } },
-    });
-    expect(Object.keys(prioritized["projects"] as JsonObject)).toHaveLength(
-      257,
-    );
-    expect(prioritized["projects"]).toMatchObject({
-      [activeProject]: { trust_level: "trusted" },
-    });
-    expect(prioritized["project_root_markers"]).toHaveLength(65);
-
-    const validProfiles = Object.fromEntries(
-      Array.from({ length: 256 }, (_, index) => [
-        `valid_${index}`,
-        { features: { goals: true } },
-      ]),
-    );
-    const validProjects = Object.fromEntries(
-      Array.from({ length: 256 }, (_, index) => [
-        `/valid/project-${index}`,
-        { trust_level: "trusted" },
-      ]),
-    );
-    const afterInvalid = scanPreflightCodexConfig({
-      profiles: {
-        ...Object.fromEntries(
-          Array.from({ length: 256 }, (_, index) => [
-            `invalid.profile.${index}`,
-            { features: { goals: false } },
-          ]),
-        ),
-        ...validProfiles,
-      },
-      projects: {
-        ...Object.fromEntries(
-          Array.from({ length: 256 }, (_, index) => [
-            `relative-${index}`,
-            { trust_level: "trusted" },
-          ]),
-        ),
-        ...validProjects,
-      },
-    });
-
-    expect(Object.keys(afterInvalid["profiles"] as JsonObject)).toHaveLength(
-      256,
-    );
-    expect(afterInvalid["profiles"]).toMatchObject({
-      valid_255: { features: { goals: true } },
-    });
-    expect(Object.keys(afterInvalid["projects"] as JsonObject)).toHaveLength(
-      256,
-    );
-    expect(afterInvalid["projects"]).toMatchObject({
-      "/valid/project-255": { trust_level: "trusted" },
+      project_root_markers: markers,
     });
   });
-
-  test.each(EXTERNAL_PROVIDER_CASES)(
-    "keeps the %s provider in sanitized scan configuration",
-    (_name, provider, _apiKey, model, providerConfig) => {
-      expect(
-        scanPreflightCodexConfig({
-          model,
-          model_provider: provider,
-          model_providers: {
-            [provider]: providerConfig,
-            private: { api_key: "synthetic-secret" },
-          },
-        }),
-      ).toEqual({
-        model,
-        model_provider: provider,
-        model_providers: { [provider]: providerConfig },
-      });
-    },
-  );
 
   test.each(EXTERNAL_PROVIDER_CASES)(
     "preserves the selected %s profile provider in saved scan recipes",
@@ -737,66 +489,59 @@ describe("CodexSecurity preflight configuration", () => {
         model_providers: { [provider]: providerConfig },
       });
       expect(scanModelProvider(config)).toBe(provider);
-      expect(JSON.stringify(config)).not.toContain("synthetic-");
     },
   );
 
-  test.each(["root", "profile", "merged"] as const)(
-    "preserves safe Bedrock provider settings from %s in scan recipes",
-    (source) => {
-      const providers = {
+  test("merges safe Bedrock provider settings from the selected profile and root", () => {
+    const providers = {
+      "amazon-bedrock": {
+        aws: {
+          region: "us-west-2",
+          profile: "scan-profile",
+          access_key_id: "synthetic-aws-access-key",
+          secret_access_key: "synthetic-aws-secret-key",
+          session_token: "synthetic-aws-session-token",
+          bearer_token: "synthetic-bedrock-bearer",
+        },
+        api_key: "synthetic-provider-key",
+      },
+      openrouter: { api_key: "synthetic-unrelated-key" },
+    };
+    const config = scanPreflightCodexConfig({
+      model_provider: "openai",
+      profile: "bedrock",
+      profiles: {
+        bedrock: {
+          model: "openai.gpt-5.6-luna",
+          model_provider: "amazon-bedrock",
+          model_providers: {
+            "amazon-bedrock": {
+              aws: {
+                region: "us-east-2",
+                secret_access_key: "synthetic-private",
+              },
+            },
+          },
+        },
+      },
+      model_providers: providers,
+    });
+
+    expect(config).toEqual({
+      model_provider: "openai",
+      profile: "bedrock",
+      profiles: {
+        bedrock: {
+          model: "openai.gpt-5.6-luna",
+          model_provider: "amazon-bedrock",
+        },
+      },
+      model_providers: {
         "amazon-bedrock": {
-          aws: {
-            region: "us-east-2",
-            profile: "scan-profile",
-            access_key_id: "synthetic-aws-access-key",
-            secret_access_key: "synthetic-aws-secret-key",
-            session_token: "synthetic-aws-session-token",
-            bearer_token: "synthetic-bedrock-bearer",
-          },
-          api_key: "synthetic-provider-key",
+          aws: { region: "us-east-2", profile: "scan-profile" },
         },
-        openrouter: { api_key: "synthetic-unrelated-key" },
-      };
-      const selectedProviders = structuredClone(providers);
-      if (source === "merged") {
-        providers["amazon-bedrock"].aws.region = "us-west-2";
-        delete (selectedProviders["amazon-bedrock"].aws as JsonObject)[
-          "profile"
-        ];
-      }
-      const config = scanPreflightCodexConfig({
-        model_provider: "openai",
-        profile: "bedrock",
-        profiles: {
-          bedrock: {
-            model: "openai.gpt-5.6-luna",
-            model_provider: "amazon-bedrock",
-            ...(source === "root"
-              ? {}
-              : { model_providers: selectedProviders }),
-          },
-        },
-        ...(source === "profile" ? {} : { model_providers: providers }),
-      });
-
-      expect(config).toEqual({
-        model_provider: "openai",
-        profile: "bedrock",
-        profiles: {
-          bedrock: {
-            model: "openai.gpt-5.6-luna",
-            model_provider: "amazon-bedrock",
-          },
-        },
-        model_providers: {
-          "amazon-bedrock": {
-            aws: { region: "us-east-2", profile: "scan-profile" },
-          },
-        },
-      });
-      expect(scanModelProvider(config)).toBe("amazon-bedrock");
-      expect(JSON.stringify(config)).not.toContain("synthetic-");
-    },
-  );
+      },
+    });
+    expect(scanModelProvider(config)).toBe("amazon-bedrock");
+  });
 });

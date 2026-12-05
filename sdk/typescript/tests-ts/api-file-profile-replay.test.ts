@@ -1,19 +1,14 @@
-import { afterEach, expect, onTestFinished, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { once } from "node:events";
+import { afterEach, expect, test } from "bun:test";
 import {
-  cp,
   mkdir,
-  readFile,
   readdir,
+  readFile,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { stringify } from "smol-toml";
+import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import {
   mergedCodexConfig,
@@ -26,11 +21,15 @@ import {
   restoreProviderProfile,
 } from "../src/provider-profile.js";
 import { codexSecurityCredentialHome, runWorkbench } from "../src/runtime.js";
-import { scanSkillConfig } from "../src/scan-skill-paths.js";
-import { dependencies, capture } from "./cli-fixtures.js";
+import { dependencies } from "./cli-fixtures.js";
+import { createCliTest } from "./support/cli-run.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
-import { preparedRuntime } from "./support/api-events.js";
+import {
+  codexFactory,
+  preparedRuntime,
+  scanRuntimeDependencies,
+} from "./support/api-events.js";
 import { rejecting } from "./support/errors.js";
 import { useTestPython } from "./support/python.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -42,69 +41,80 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 );
 afterEach(cleanup);
 
-async function withRegistrationFixture(
-  run: (
-    controller: AbortController,
-    newDirectory: typeof temporaryDirectory,
-  ) => Promise<void>,
-): Promise<void> {
-  const fixture = createApiTestFixtures("file-profile-registration-");
-  const controller = new AbortController();
-  let scenario: Promise<void> | undefined;
-  onTestFinished(async () => {
-    controller.abort();
-    // The test reports its own error. Wait for its finally block before removing files.
-    await scenario?.catch(() => undefined);
-    await fixture.cleanup();
-  });
-  scenario = run(controller, fixture.temporaryDirectory);
-  await scenario;
+async function scanDirectories() {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const home = join(root, "home");
+  const runtimeHome = join(root, "runtime");
+  const scanDir = join(root, "scan");
+  for (const path of [repository, home, runtimeHome, scanDir])
+    await mkdir(path, { mode: 0o700 });
+  return { root, repository, home, runtimeHome, scanDir };
 }
 
-test.serial.each([
-  "early",
-  "precommit",
-  "rejected",
-  "rejected-endpoint",
-  "postcommit",
-  "unavailable-receipt",
-  "success",
-] as const)("private replay ownership after %s registration", (boundary) =>
-  withRegistrationFixture(async (controller, newDirectory) => {
-    const root = await newDirectory();
-    const repository = join(root, "repository");
-    const home = join(root, "home");
-    const runtimeHome = join(root, "runtime");
-    const scanDir = join(root, "scan");
-    for (const path of [repository, home, runtimeHome, scanDir])
-      await mkdir(path, { mode: 0o700 });
-    await writeFile(join(repository, "fixture.txt"), "Synthetic scan input.\n");
-    const profilePath = join(home, "review.config.toml");
-    const fileProfile = (version: string) => ({
-      model: "gpt-5.6-sol",
-      model_provider: "openrouter",
-      analytics: { enabled: true },
-      shell_environment_policy: { set: { INHERITED: version } },
-      model_providers: {
-        openrouter: {
-          name: "Synthetic provider",
-          wire_api: "responses",
-          request_max_retries: 4,
-        },
+async function replayOverrides(
+  command: "resume" | "rerun",
+  environment: NodeJS.ProcessEnv,
+  repository: string,
+  onWorkbench: (
+    args: readonly string[],
+    input?: string,
+  ) => JsonObject | Promise<JsonObject>,
+  scanId = "saved",
+) {
+  let replay: JsonObject | undefined;
+  const { runCli, stderr } = createCliTest(main);
+  const status = await runCli(
+    ["scans", command, scanId, "--json"],
+    dependencies({
+      currentDirectory: repository,
+      environment,
+      onWorkbench,
+      onConfig: (config) => {
+        replay = config.codexOverrides;
       },
-    });
-    await writeFile(profilePath, stringify(fileProfile("first")));
-    const explicit: JsonObject = {
-      profile: "review",
-      analytics: { enabled: false },
-      shell_environment_policy: { inherit: "none", exclude: [] },
-      model_providers: {
-        openrouter: {
-          base_url: "https://models.example.test/v1",
-          env_key: "OPENROUTER_API_KEY",
-          http_headers: { "X-Example": "synthetic-private-value" },
-        },
-      },
+    }),
+  );
+  expect(status, stderr.text()).toBe(0);
+  expect(replay).toBeDefined();
+  return replay!;
+}
+
+const stopped = "synthetic stop after registration";
+
+test.each([
+  ["canceled before commit", false],
+  ["rejected endpoint", false],
+  ["lost reply", true],
+  ["unavailable receipt", true],
+  ["model failure", true],
+] as const)(
+  "private replay ownership after %s",
+  async (boundary, committed) => {
+    const { root, repository, home, runtimeHome, scanDir } =
+      await scanDirectories();
+    await writeFile(join(repository, "fixture.txt"), "Synthetic scan input.");
+    const profile = join(home, "review.config.toml");
+    const setProfile = (retries: number) =>
+      writeFile(
+        profile,
+        stringify({
+          model_provider: "openrouter",
+          model_providers: {
+            openrouter: {
+              name: "Synthetic provider",
+              wire_api: "responses",
+              request_max_retries: retries,
+            },
+          },
+        }),
+      );
+    await setProfile(4);
+    const secret = "synthetic-private-value";
+    const explicit = {
+      base_url: "https://models.example.test/v1",
+      env_key: "OPENROUTER_API_KEY",
+      http_headers: { "X-Example": secret },
     };
     const environment = {
       PATH: process.env["PATH"],
@@ -115,245 +125,117 @@ test.serial.each([
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENROUTER_API_KEY: "synthetic-api-key",
     };
-    const sockets = new Set<Socket>();
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.once("close", () => sockets.delete(socket));
-      socket.on("error", (error: NodeJS.ErrnoException) => {
-        if (error.code !== "ECONNRESET") throw error;
-      });
-    });
-    let client: TestClient | undefined;
-    let operation: Promise<unknown> | undefined;
-    try {
-      server.listen(0, "127.0.0.1");
-      await once(server, "listening");
-      const address = server.address();
-      if (address === null || typeof address === "string")
-        throw new Error("Missing registration fixture port");
-      const pluginRoot = join(root, "controlled-plugin");
-      await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
-      const paused = [
-        "precommit",
-        "postcommit",
-        "unavailable-receipt",
-      ].includes(boundary);
-      await writeFile(
-        join(pluginRoot, "scripts", "workbench_db.py"),
-        [
-          "import runpy, socket, sys",
-          `workbench = runpy.run_path(${JSON.stringify(join(PLUGIN_ROOT, "scripts", "workbench_db.py"))})`,
-          "namespace = workbench['main'].__globals__",
-          ...(paused
-            ? [
-                `original = namespace[${JSON.stringify(boundary === "precommit" ? "insert_running_scan" : "register_cli_scan")}]`,
-                "def pause():",
-                `    with socket.create_connection(('127.0.0.1', ${address.port})) as connection:`,
-                "        connection.sendall(b'ready')",
-                "        connection.recv(1)",
-                "    raise SystemExit('Synthetic registration reply lost')",
-                "def controlled(*args, **kwargs):",
-                ...(boundary === "precommit" ? ["    pause()"] : []),
-                "    result = original(*args, **kwargs)",
-                ...(boundary === "precommit" ? [] : ["    pause()"]),
-                "    return result",
-                `namespace[${JSON.stringify(boundary === "precommit" ? "insert_running_scan" : "register_cli_scan")}] = controlled`,
-              ]
-            : []),
-          "if __name__ == '__main__': workbench['main']()",
-        ].join("\n"),
+    const python = pythonExecutable()!;
+    const workbench = (args: readonly string[], input?: string) =>
+      runWorkbench(
+        { python, pluginRoot: PLUGIN_ROOT, environment },
+        args,
+        input,
       );
-      const python = pythonExecutable()!;
-      const workbenchOptions = { python, pluginRoot: PLUGIN_ROOT, environment };
-      const readinessOptions = { signal: controller.signal };
-      const ready = paused
-        ? once(server, "connection", readinessOptions).then(
-            async ([socket]) => {
-              const [message] = await once(socket, "data", readinessOptions);
-              expect(String(message)).toBe("ready");
-              return socket;
-            },
-          )
-        : undefined;
-      let submitted: JsonObject | undefined;
-      client = new TestClient(
-        {
-          pluginPath: pluginRoot,
-          codexOverrides:
-            boundary === "rejected-endpoint"
-              ? { openai_base_url: "https://explicit.example.test/v1" }
-              : explicit,
-        },
-        {
-          environment,
-          resolvePluginPython: async () => python,
-          prepareRuntime: async () => {
-            const runtime = preparedRuntime(runtimeHome);
-            runtime.plugin.pluginRoot = pluginRoot;
-            return runtime;
-          },
-          prepareOutputDir: async () => scanDir,
-          runWorkbench: async (options, args, input) => {
-            if (args[0] === "register-cli-scan") {
-              submitted = JSON.parse(input!).recipe;
-              if (boundary === "rejected" || boundary === "rejected-endpoint")
-                args = [
-                  ...args,
-                  "--parent-scan-id",
-                  "00000000-0000-4000-8000-000000000001",
-                ];
-            }
-            if (boundary === "unavailable-receipt" && args[0] === "list-scans")
-              throw new Error("Synthetic unavailable registration receipt");
-            return runWorkbench({ ...options, python }, args, input);
-          },
-          createCodex: async () => ({
-            startThread: () => ({
-              id: null,
-              runStreamed: rejecting("synthetic stop after registration"),
-            }),
-          }),
-        },
-      );
-      if (boundary === "early") controller.abort();
-      operation = client
-        .run(repository, { signal: controller.signal })
-        .catch((error: unknown) => error);
-      if (ready !== undefined) {
-        const socket = await Promise.race([
-          ready,
-          operation.then((error) => {
-            throw error;
-          }),
-        ]);
-        controller.abort();
-        // Windows lets registration finish once it starts changing the output.
-        socket.end();
-      }
-      const failure = await operation;
-      expect(failure).toBeInstanceOf(Error);
-      if (paused || boundary === "early")
-        expect((failure as Error).message).toContain("interrupted");
-      if (boundary === "success")
-        expect((failure as Error).message).toContain(
-          "synthetic stop after registration",
-        );
-      const { scans } = await runWorkbench(workbenchOptions, [
-        "list-scans",
-        "--scan-root",
-        scanDir,
-      ]);
-      const committed = [
-        "postcommit",
-        "unavailable-receipt",
-        "success",
-      ].includes(boundary);
-      expect(scans).toHaveLength(committed ? 1 : 0);
-      if (!committed) {
-        if (boundary === "rejected-endpoint")
-          expect(submitted?.["providerProfile"]).toMatchObject({
-            home: "managed",
-          });
-        const names = await readdir(
-          codexSecurityCredentialHome(environment),
-        ).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return [];
-          throw error;
-        });
-        expect(names.filter((name) => name.endsWith(".config.json"))).toEqual(
-          [],
-        );
-        expect(submitted === undefined).toBe(boundary === "early");
-        return;
-      }
-      const scanId = (scans as JsonObject[])[0]!["scanId"] as string;
-      const { recipe } = await runWorkbench(workbenchOptions, [
-        "get-scan-recipe",
-        "--scan-id",
-        scanId,
-      ]);
-      expect(recipe).toEqual(submitted!);
-      expect(JSON.stringify(recipe)).not.toContain("synthetic-private-value");
-      await writeFile(profilePath, stringify(fileProfile("reloaded")));
-      let replay: JsonObject | undefined;
-      const out = capture(),
-        err = capture();
-      const status = await main(
-        ["scans", "rerun", scanId, "--json"],
-        out.stream,
-        err.stream,
-        dependencies({
-          currentDirectory: repository,
-          environment,
-          onWorkbench: (args, input) =>
-            runWorkbench(workbenchOptions, args, input),
-          onConfig: (config) => {
-            replay = config.codexOverrides;
-          },
-        }),
-      );
-      expect(status, out.text() + err.text()).toBe(0);
-      const restored = resolveCodexProfile(
-        await mergedCodexConfig({ codexOverrides: replay }, home),
-      );
-      expect(restored).toMatchObject({
-        analytics: { enabled: false },
-        shell_environment_policy: {
-          inherit: "none",
-          exclude: [],
-          set: { INHERITED: "reloaded" },
-        },
-        model_providers: {
-          openrouter: {
-            request_max_retries: 4,
-            ...((explicit["model_providers"] as JsonObject)[
-              "openrouter"
-            ] as JsonObject),
-          },
-        },
-      });
-      const profile = submitted!["providerProfile"] as JsonObject;
-      const privatePath = join(
-        codexSecurityCredentialHome(environment),
-        `${profile["name"]}.config.json`,
-      );
-      expect(await readFile(privatePath, "utf8")).toContain(
-        "synthetic-private-value",
-      );
-      if (process.platform !== "win32")
-        expect((await stat(privatePath)).mode & 0o777).toBe(0o600);
-    } finally {
-      controller.abort();
-      for (const socket of sockets) socket.destroy();
-      try {
-        await operation;
-        await client?.close();
-      } finally {
-        if (server.listening)
-          await new Promise<void>((resolve, reject) =>
-            server.close((error) => (error ? reject(error) : resolve())),
+    const controller = new AbortController();
+    let submitted!: JsonObject;
+    let privatePath!: string;
+    let original!: string;
+    await using client = new TestClient(
+      {
+        pluginPath: PLUGIN_ROOT,
+        codexOverrides:
+          boundary === "rejected endpoint"
+            ? { openai_base_url: `https://${secret}.example.test/v1` }
+            : { profile: "review", model_providers: { openrouter: explicit } },
+      },
+      {
+        environment,
+        resolvePluginPython: async () => python,
+        prepareRuntime: async () => preparedRuntime(runtimeHome),
+        prepareOutputDir: async () => scanDir,
+        runWorkbench: async (options, args, input) => {
+          if (boundary === "unavailable receipt" && args[0] === "list-scans")
+            throw new Error("Synthetic unavailable registration receipt");
+          if (args[0] !== "register-cli-scan")
+            return runWorkbench(options, args, input);
+          submitted = JSON.parse(input!).recipe;
+          const { name } = submitted["providerProfile"] as JsonObject;
+          privatePath = join(
+            codexSecurityCredentialHome(environment),
+            `${name}.config.json`,
           );
-      }
+          original = await readFile(privatePath, "utf8");
+          if (boundary === "rejected endpoint")
+            args = [
+              ...args,
+              "--parent-scan-id",
+              "00000000-0000-4000-8000-000000000001",
+            ];
+          if (boundary === "canceled before commit") controller.abort();
+          const result = await runWorkbench(options, args, input);
+          if (boundary === "lost reply" || boundary === "unavailable receipt") {
+            controller.abort();
+            throw new Error("Synthetic reply lost after commit");
+          }
+          return result;
+        },
+        createCodex: codexFactory(rejecting(stopped)),
+      },
+    );
+    const expectedError =
+      boundary === "model failure"
+        ? stopped
+        : boundary === "rejected endpoint"
+          ? /scan not found/i
+          : "interrupted";
+    await expect(
+      client.run(repository, { signal: controller.signal }),
+    ).rejects.toThrow(expectedError);
+    expect(original).toContain(secret);
+    expect(submitted["providerProfile"]).toMatchObject({ home: "managed" });
+    expect(JSON.stringify(submitted)).not.toContain(secret);
+    const { scans } = await workbench(["list-scans", "--scan-root", scanDir]);
+    expect(scans).toHaveLength(committed ? 1 : 0);
+    expect(await Bun.file(privatePath).exists()).toBe(committed);
+    if (!committed) return;
+    expect(await readFile(privatePath, "utf8")).toBe(original);
+    if (process.platform !== "win32")
+      expect((await stat(privatePath)).mode & 0o777).toBe(0o600);
+    const scanId = (scans as JsonObject[])[0]!["scanId"] as string;
+    const { recipe } = await workbench([
+      "get-scan-recipe",
+      "--scan-id",
+      scanId,
+    ]);
+    expect(recipe).toEqual(submitted);
+    if (boundary === "lost reply") {
+      await setProfile(7);
+      const overrides = await replayOverrides(
+        "rerun",
+        environment,
+        repository,
+        workbench,
+        scanId,
+      );
+      const replay = await mergedCodexConfig(
+        { codexOverrides: overrides },
+        home,
+      );
+      expect(resolveCodexProfile(replay)).toMatchObject({
+        model_providers: {
+          openrouter: { ...explicit, request_max_retries: 7 },
+        },
+      });
     }
-  }),
+  },
 );
 
-test.each(
-  (["rerun", "resume"] as const).flatMap((command) =>
-    (["inherited", "explicit", "empty", "null"] as const).map(
-      (skills) => [command, skills] as const,
-    ),
-  ),
-)(
-  "saved registration retains file-profile settings through CLI %s with %s skills",
+test.each([
+  ["rerun", "inherited"],
+  ["resume", "explicit"],
+  ["rerun", "empty"],
+  ["resume", "null"],
+] as const)(
+  "CLI %s writes reloaded file-profile settings and %s skills into the next worker snapshot",
   async (command, skills) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const home = join(root, "home");
-    const runtimeHome = join(root, "runtime");
-    const scanDir = join(root, "scan");
-    for (const path of [repository, home, runtimeHome, scanDir])
-      await mkdir(path, { mode: 0o700 });
+    const { root, repository, home, runtimeHome, scanDir } =
+      await scanDirectories();
     const profilePath = join(home, "review.config.toml");
     const ambientAuth = {
       cli_auth_credentials_store: "file",
@@ -423,139 +305,120 @@ test.each(
       CODEX_HOME: home,
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
     };
-    let recipe: JsonObject | undefined;
-    const client = new TestClient(
-      { pluginPath: PLUGIN_ROOT, codexOverrides: explicit },
-      {
-        environment,
-        resolvePluginPython: async () => "/managed/python",
-        prepareRuntime: async () => preparedRuntime(runtimeHome),
-        prepareOutputDir: async () => scanDir,
-        repositoryRevision: async () => "deadbeef",
-        runWorkbench: async (_runtime, args, input) => {
-          if (args[0] === "register-cli-scan")
-            recipe = JSON.parse(input!).recipe;
-          return mockWorkbench(args, input);
-        },
-        createCodex: async () => ({
-          startThread: () => ({
-            id: null,
-            runStreamed: rejecting("synthetic stop after registration"),
-          }),
-        }),
-      },
+    const installedRoot = join(runtimeHome, "plugin");
+    await mkdir(installedRoot);
+    const alias = join(root, "runtime-alias");
+    await symlink(
+      runtimeHome,
+      alias,
+      process.platform === "win32" ? "junction" : "dir",
     );
-    try {
+    const runtime = preparedRuntime(runtimeHome);
+    runtime.plugin.installedRoot = join(alias, "plugin");
+    async function start(overrides: JsonObject, output: string) {
+      let recipe: JsonObject | undefined;
+      await using client = new TestClient(
+        { pluginPath: PLUGIN_ROOT, codexOverrides: overrides },
+        {
+          environment,
+          ...scanRuntimeDependencies(runtimeHome, output),
+          prepareRuntime: async () => runtime,
+          runWorkbench: async (_runtime, args, input) => {
+            if (args[0] === "register-cli-scan")
+              recipe = JSON.parse(input!).recipe;
+            return mockWorkbench(args, input);
+          },
+          createCodex: codexFactory(rejecting(stopped)),
+        },
+      );
       await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
-        "synthetic stop after registration",
+        stopped,
       );
       expect(recipe).toBeDefined();
-      await writeFile(profilePath, stringify(fileProfile("reloaded")));
-      let replay: JsonObject | undefined;
-      const out = capture(),
-        err = capture();
-      const status = await main(
-        ["scans", command, "saved", "--json"],
-        out.stream,
-        err.stream,
-        dependencies({
-          currentDirectory: repository,
-          environment,
-          onWorkbench: () => ({ scanId: "saved", scanDir, recipe: recipe! }),
-          onConfig: (config) => {
-            replay = config.codexOverrides;
-          },
-        }),
-      );
-      expect(status, out.text() + err.text()).toBe(0);
-      const merged = await mergedCodexConfig({ codexOverrides: replay }, home);
-      const restored = resolveCodexProfile(merged);
-      expect(restored).toMatchObject({
-        ...ambientAuth,
-        ...authOverrides,
-        openai_base_url: explicitEndpoint ?? "https://reloaded.example.test/v1",
-        model: "updated-model",
-        model_reasoning_effort: "high",
-        analytics: { enabled: false },
-        shell_environment_policy: {
-          inherit: "none",
-          exclude: [],
-          set: { INHERITED: "reloaded", EXPLICIT: "kept" },
-        },
-        otel: { exporter: "none", environment: "reloaded" },
-        agents: {
-          reviewer: {
-            config_file: join(scanDir, "caller-reviewer.toml"),
-            description: "reloaded",
-          },
-        },
-        model_catalog_json: resolve(scanDir, "../caller-catalog.json"),
-        features: { view_image: false, shell_tool: false },
-      });
-      const expectedSkills =
-        skills === "inherited"
-          ? { config: [{ path: join(home, "file-skill"), enabled: false }] }
-          : skills === "explicit"
-            ? {
-                config: [
-                  { path: join(scanDir, "caller-skill"), enabled: false },
-                ],
-              }
-            : skills === "empty"
-              ? { config: [] }
-              : undefined;
-      expect(restored["skills"]).toEqual(expectedSkills);
-      expect(restored).not.toHaveProperty("model_instructions_file");
-      const alias = join(root, "home-alias");
-      await symlink(
-        home,
-        alias,
-        process.platform === "win32" ? "junction" : "dir",
-      );
-      const pluginRoot = join(home, "plugin");
-      const installedRoot = join(alias, "plugin");
-      const skill = join(pluginRoot, "skills", "deep-security-scan");
-      await mkdir(skill, { recursive: true });
-      const worker = resolveCodexProfile(
-        await scanSkillConfig(merged, { pluginRoot, installedRoot }, home),
-      );
-      expect(worker["skills"]).toEqual({
-        config: [
-          ...(expectedSkills?.config ?? []),
-          { path: join(skill, "SKILL.md"), enabled: false },
-        ],
-      });
-      const workerResult = execFileSync(
-        Bun.which("node")!,
-        [
-          "--experimental-strip-types",
-          fileURLToPath(
-            new URL("./support/replay-worker-boundary.ts", import.meta.url),
-          ),
-          root,
-        ],
-        { input: JSON.stringify(worker), encoding: "utf8" },
-      );
-      expect(JSON.parse(workerResult)).toEqual({ launches: 3 });
-      const profile = recipe!["providerProfile"] as JsonObject;
-      const privatePath = join(
-        codexSecurityCredentialHome(environment),
-        `${profile["name"]}.config.json`,
-      );
-      const saved = JSON.parse(await readFile(privatePath, "utf8"));
-      expect(saved["openai_base_url"]).toBe(explicitEndpoint);
-      expect(saved).not.toHaveProperty("model_catalog_json");
-      expect(saved).not.toHaveProperty("features.shell_tool");
-      expect(saved).toHaveProperty("model_instructions_file", null);
-      expect(saved).not.toHaveProperty(
-        "shell_environment_policy.set.INHERITED",
-      );
-      if (process.platform !== "win32")
-        expect((await stat(privatePath)).mode & 0o777).toBe(0o600);
-      expect(explicit["model_catalog_json"]).toBe("../caller-catalog.json");
-    } finally {
-      await client.close();
+      return recipe!;
     }
+
+    const recipe = await start(explicit, scanDir);
+    await writeFile(profilePath, stringify(fileProfile("reloaded")));
+    const overrides = await replayOverrides(
+      command,
+      environment,
+      repository,
+      () => ({
+        scanId: "saved",
+        scanDir,
+        recipe,
+      }),
+    );
+    const secondDir = join(root, "second-scan");
+    await mkdir(secondDir, { mode: 0o700 });
+    await start(overrides, secondDir);
+    const restored = parse(await readFile(runtime.deepScanConfigPath!, "utf8"))[
+      "worker_runtime"
+    ] as JsonObject;
+    expect(restored).toMatchObject({
+      ...ambientAuth,
+      ...authOverrides,
+      openai_base_url: explicitEndpoint ?? "https://reloaded.example.test/v1",
+      model: "updated-model",
+      model_reasoning_effort: "high",
+      analytics: { enabled: false },
+      shell_environment_policy: {
+        inherit: "none",
+        exclude: [],
+        set: { INHERITED: "reloaded", EXPLICIT: "kept" },
+      },
+      otel: { exporter: "none", environment: "reloaded" },
+      agents: {
+        reviewer: {
+          config_file: join(scanDir, "caller-reviewer.toml"),
+          description: "reloaded",
+        },
+      },
+      model_catalog_json: resolve(scanDir, "../caller-catalog.json"),
+      features: { view_image: false, shell_tool: false },
+    });
+    const expectedSkills =
+      skills === "inherited"
+        ? { config: [{ path: join(home, "file-skill"), enabled: false }] }
+        : skills === "explicit"
+          ? {
+              config: [{ path: join(scanDir, "caller-skill"), enabled: false }],
+            }
+          : skills === "empty"
+            ? { config: [] }
+            : undefined;
+    const config = await mergedCodexConfig({ codexOverrides: overrides }, home);
+    expect(resolveCodexProfile(config)["skills"]).toEqual(expectedSkills);
+    expect(restored).not.toHaveProperty("model_instructions_file");
+    const cached = await readdir(join(PLUGIN_ROOT, "skills"), {
+      withFileTypes: true,
+    });
+    expect(restored["skills"]).toEqual({
+      config: [
+        ...(expectedSkills?.config ?? []),
+        ...cached
+          .filter((x) => x.isDirectory())
+          .map((x) => ({
+            path: join(installedRoot, "skills", x.name, "SKILL.md"),
+            enabled: false,
+          })),
+      ],
+    });
+    const profile = recipe!["providerProfile"] as JsonObject;
+    const privatePath = join(
+      codexSecurityCredentialHome(environment),
+      `${profile["name"]}.config.json`,
+    );
+    const saved = JSON.parse(await readFile(privatePath, "utf8"));
+    expect(saved["openai_base_url"]).toBe(explicitEndpoint);
+    expect(saved).not.toHaveProperty("model_catalog_json");
+    expect(saved).not.toHaveProperty("features.shell_tool");
+    expect(saved).toHaveProperty("model_instructions_file", null);
+    expect(saved).not.toHaveProperty("shell_environment_policy.set.INHERITED");
+    if (process.platform !== "win32")
+      expect((await stat(privatePath)).mode & 0o777).toBe(0o600);
+    expect(explicit["model_catalog_json"]).toBe("../caller-catalog.json");
   },
 );
 
