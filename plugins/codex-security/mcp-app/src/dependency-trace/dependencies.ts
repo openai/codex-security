@@ -97,7 +97,10 @@ function installsPackage(command: string[], packageName: string) {
   if (operands[0] === (apt ? "-y" : "--no-cache")) operands.shift();
   return (
     operands.includes(packageName) &&
-    operands.every((name) => /^[a-z0-9]+(?:[.+_-][a-z0-9]+)*$/u.test(name))
+    // Debian and Alpine names can repeat or end with "+", as in g++.
+    operands.every((name) =>
+      /^[a-z0-9](?:[a-z0-9.+_-]*[a-z0-9+])?$/u.test(name),
+    )
   );
 }
 
