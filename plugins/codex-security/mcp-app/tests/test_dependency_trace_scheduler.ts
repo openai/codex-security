@@ -99,6 +99,24 @@ test("zero hops returns unresolved candidate scopes and deadline retains complet
   assert.equal(result.scopes[1].complete, false);
 });
 
+test("a cycle at the hop boundary leaves no unexplored scopes", async () => {
+  const result = await processTrace(
+    { ...request, paths: ["."], max_hops: 1 },
+    async (scope) =>
+      scope.kind === "search"
+        ? finished(file("child"))
+        : finished({ kind: "search", package: "sample", path: "." }),
+    1,
+  );
+  assert.deepEqual(
+    result.scopes.map(({ scope }) => scope.path),
+    [".", "child"],
+  );
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.frontier, []);
+  assert.deepEqual(result.limits, []);
+});
+
 test("only unchanged file evidence is reused, and only within a single check", async () => {
   let revision = "original";
   let reads = 0;
