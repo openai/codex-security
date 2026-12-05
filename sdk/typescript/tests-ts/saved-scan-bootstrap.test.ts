@@ -285,8 +285,8 @@ async function workspace(versioned = false) {
     environment.CODEX_SECURITY_STATE_DIR,
     "workbench.sqlite3",
   );
-  function open() {
-    return new Database(databasePath, { readwrite: true, create: false });
+  function open(filename = databasePath) {
+    return new Database(filename, { readwrite: true, create: false });
   }
   function workbench(
     request: string | { workflowId: string },
@@ -1061,9 +1061,7 @@ test("latest reads and upgrades pre-registry history with and without progress",
         CODEX_SECURITY_STATE_DIR: state,
       }),
     ).toBe(f.second);
-    using db = new Database(join(state, "workbench.sqlite3"), {
-      readonly: true,
-    });
+    using db = f.open(join(state, "workbench.sqlite3"));
     expect(db.query("SELECT current_path FROM security_targets").all()).toEqual(
       [{ current_path: f.repository }],
     );
