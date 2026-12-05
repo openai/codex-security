@@ -19,11 +19,14 @@ function checkout() {
 
 const read = fileReader(readTenzaiFindings, source);
 
-test("Tenzai accepts a complete items page and rejects inconsistent pagination", async () => {
+test("Tenzai accepts a complete items page and rejects missing or inconsistent pagination", async () => {
   const page = { items: [finding], page: 1, pages: 1, total: 1, size: 50 };
   expect((await read(page)).findings[0]?.source_finding_id).toBe(finding.id);
-  for (const change of [{ page: 2 }, { pages: 2 }, { total: 2 }])
-    await expect(read({ ...page, ...change })).rejects.toThrow("--paginate");
+  for (const field of ["page", "pages", "total"] as const) {
+    const { [field]: _, ...incomplete } = page;
+    await expect(read(incomplete)).rejects.toThrow("--paginate");
+    await expect(read({ ...page, [field]: 2 })).rejects.toThrow("--paginate");
+  }
   await expect(read({ items: [finding] })).rejects.toThrow("--paginate");
   await expect(read({ error: "HTTP 403" })).rejects.toThrow(
     "Expected Tenzai Test findings",
