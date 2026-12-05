@@ -654,8 +654,12 @@ requested work separately from optional `coverage.openQuestions` follow-up.
 Human-readable output quotes ambiguous paths, while JSON retains their original strings.
 
 A dry run reports `stateDirectory`, the root for saved scan state. It checks the
-storage location without creating a scan directory. Pass boolean scan options
-as bare flags or use lowercase `=true` or `=false`.
+storage location without creating a scan directory. In Deep Scan mode, the
+completion message on stderr reminds you that the dry run does not test the
+[worker sandbox](../../../docs/project-configuration.md#deep-scan-sandbox-qualification)
+because no workers start.
+
+Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 When a cost limit is configured, `scan --dry-run` shows the resolved
 `maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
