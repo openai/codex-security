@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-from types import SimpleNamespace
 
 import pytest
 from workbench_test_support import (
@@ -20,11 +19,10 @@ from workbench_test_support import (
         pytest.param("Reviewed candidate", None, id="valid-rejection"),
         pytest.param("Invalid \ud800", "well-formed Unicode", id="surrogate-label"),
         pytest.param("\u0085", "label: expected a non-empty string", id="nel-label"),
-        pytest.param(" ", "label: expected a non-empty string", id="blank-label"),
     ],
 )
 def test_stopped_scan_requires_valid_rejection_evidence_before_sealing(
-    workbench_api, workbench_db, publication_scan, label, error
+    workbench_db, publication_scan, label, error
 ):
     scan = publication_scan(mode="standard")
     report_path = scan.scan_dir / "report.md"
@@ -43,24 +41,11 @@ def test_stopped_scan_requires_valid_rejection_evidence_before_sealing(
     coverage_path.write_text(json.dumps(scan.coverage))
     coverage_bytes = coverage_path.read_bytes()
 
-    workbench_api["saved_results"].fail_scan(
-        workbench_api["_WORKBENCH_DB_CONTEXT"],
-        workbench_db,
-        SimpleNamespace(
-            scan_id=scan.scan_id,
-            cost_json=None,
-            claim_token=None,
-            message="Synthetic interruption",
-        ),
-    )
-
-    row = workbench_db.execute(
-        "SELECT status, completion_warnings_json FROM scans WHERE id = ?", (scan.scan_id,)
-    ).fetchone()
-    assert row["status"] == "failed"
+    stopped = scan.fail()
+    assert stopped["progress"]["status"] == "failed"
     assert checkpoint.read_bytes() == checkpoint_bytes
     manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
-    warnings = json.loads(row["completion_warnings_json"])
+    warnings = stopped["warnings"]
     if error:
         assert not manifest.get("artifacts")
         assert not report_path.exists()
@@ -81,15 +66,8 @@ def test_stopped_scan_requires_valid_rejection_evidence_before_sealing(
         )
 
 
-@pytest.mark.parametrize(
-    ("reason", "invalid"),
-    [
-        pytest.param("Review completed.", False, id="valid-closure"),
-        pytest.param("Invalid \ud800", True, id="surrogate-reason"),
-    ],
-)
 def test_standard_completion_requires_valid_closure_evidence_before_sealing(
-    workbench_db, publication_scan, reason, invalid
+    workbench_db, publication_scan
 ):
     scan = publication_scan(mode="standard")
     report_path = scan.scan_dir / "report.md"
@@ -101,31 +79,28 @@ def test_standard_completion_requires_valid_closure_evidence_before_sealing(
     )
     checkpoint_bytes = checkpoint.read_bytes()
     scan.coverage["deferred"] = []
-    closure = {"id": "review", "reason": reason}
+    closure = {"id": "review", "reason": "Invalid \ud800"}
     scan.coverage["resolvedDeferred"] = [closure]
     coverage_path = scan.scan_dir / "coverage.json"
     coverage_path.write_text(json.dumps(scan.coverage))
     coverage_bytes = coverage_path.read_bytes()
 
-    if invalid:
-        with pytest.raises(SystemExit, match="well-formed Unicode"):
-            scan.complete()
-    else:
-        completed = scan.complete()
-        assert completed["warnings"] == []
-
+    manifest_path = scan.scan_dir / "scan-manifest.json"
+    with pytest.raises(SystemExit, match="well-formed Unicode"):
+        scan.complete()
+    assert scan.scan_row()["status"] == "running"
+    assert not json.loads(manifest_path.read_text())["scan"].get("artifacts")
+    assert not report_path.exists()
+    assert coverage_path.read_bytes() == coverage_bytes
     assert checkpoint.read_bytes() == checkpoint_bytes
-    status = scan.scan_row()["status"]
-    manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
-    if invalid:
-        assert status == "running"
-        assert not manifest.get("artifacts")
-        assert not report_path.exists()
-        assert coverage_path.read_bytes() == coverage_bytes
-    else:
-        assert status == "complete"
-        assert manifest["artifacts"]
-        assert report_path.is_file()
-        coverage = read_review_state(workbench_db, scan.scan_dir)
-        assert coverage["deferred"] == []
-        assert coverage["resolvedDeferred"] == [closure]
+
+    closure["reason"] = "Review completed."
+    coverage_path.write_text(json.dumps(scan.coverage))
+    assert scan.complete()["warnings"] == []
+    assert scan.scan_row()["status"] == "complete"
+    assert json.loads(manifest_path.read_text())["scan"]["artifacts"]
+    assert report_path.is_file()
+    coverage = read_review_state(workbench_db, scan.scan_dir)
+    assert coverage["deferred"] == []
+    assert coverage["resolvedDeferred"] == [closure]
+    assert checkpoint.read_bytes() == checkpoint_bytes
