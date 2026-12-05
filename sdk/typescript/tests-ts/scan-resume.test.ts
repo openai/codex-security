@@ -408,7 +408,18 @@ test.each([
     }
     if (scenario === "wrong-owner")
       await f.scanCommand("set-scan-thread", "--thread-id", randomUUID());
-    const before = await f.scanCommand("get-scan");
+    const before =
+      scenario === "replaced" ? undefined : await f.scanCommand("get-scan");
+    const savedState = () => {
+      const result = runPython(f.python, [
+        "-c",
+        'from pathlib import Path; import sqlite3, sys; connection = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True); print("\\n".join(connection.iterdump())); connection.close()',
+        join(f.root, "state", "workbench.sqlite3"),
+      ]);
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      return result.stdout.toString();
+    };
+    const stateBefore = savedState();
     expect(
       await f.scanCommand("get-cli-scan-resume", "--allow-unavailable"),
     ).toMatchObject({ unavailable: expect.any(String) });
@@ -421,7 +432,14 @@ test.each([
             ? "original owning CLI session"
             : "running scan; completed, failed, and canceled",
     );
-    expect(await f.scanCommand("get-scan")).toEqual(before);
+    expect(savedState()).toBe(stateBefore);
+    if (before === undefined) {
+      await expect(f.scanCommand("get-scan")).rejects.toThrow(
+        "unavailable for the current checkout owner",
+      );
+    } else {
+      expect(await f.scanCommand("get-scan")).toEqual(before);
+    }
     expect(await readFile(f.checkpoint, "utf8")).toBe(
       '{"completed":"setup"}\n',
     );
@@ -1773,7 +1791,13 @@ test.each([
     expect(prompts, stderr.text()).toHaveLength(2);
     expect(prompts[1]).toBe(settings.postScanPrompt);
     expect(f.environment.OPENAI_API_KEY).toBe("synthetic-resume-key");
-    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    const readState = workbenchCommand(
+      f.python,
+      f.environment.CODEX_SECURITY_STATE_DIR,
+    );
+    expect(
+      (await readState(["get-scan", "--scan-id", f.scanId]))["scan"],
+    ).toMatchObject({
       progress: { status: "complete" },
       continuationThreadId: f.threadId,
     });

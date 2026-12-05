@@ -976,6 +976,8 @@ describe("CLI", () => {
       "verify-fix [findings...]",
       "patch [issues...]",
       "findings false-positive <occurrenceId>",
+      "findings list",
+      "findings show <occurrenceId>",
       "scans list [repository]",
       "scans show [scanId]",
       "scans rerun [scanId]",
@@ -1028,8 +1030,9 @@ describe("CLI", () => {
       ["scans", "rerun"],
       ["scans", "match"],
       ["scans", "compare"],
-      ["findings", "false-positive"],
       ["findings", "list"],
+      ["findings", "show"],
+      ["findings", "false-positive"],
     ] as const;
 
     for (const command of commands) {
@@ -2174,7 +2177,7 @@ describe("CLI", () => {
     const findings: JsonObject[] = [
       {
         findingId: "internal-finding-id",
-        occurrenceId: "internal-occurrence-id",
+        occurrenceId: "occ_saved_finding",
         severity: { level: "critical" },
         title: "Login SQL injection bypasses authentication",
         locations: [{ path: "routes/login.ts", startLine: 34 }],
@@ -2241,7 +2244,7 @@ describe("CLI", () => {
       expect(text).toContain("New basket authorization bypass");
       expect(text).toContain("/demo/threat-models");
       expect(text).not.toContain("internal-finding-id");
-      expect(text).not.toContain("internal-occurrence-id");
+      expect(text).toContain("ID occ_saved_finding");
       if (showLinkedFindings) {
         expect(text).toContain("LINKED FINDINGS");
         expect(text).toContain("MATCHED SCAN");
