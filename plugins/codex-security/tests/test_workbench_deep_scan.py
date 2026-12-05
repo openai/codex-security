@@ -142,6 +142,7 @@ def restore_v53_schema(state_dir: Path) -> None:
         connection.execute("ALTER TABLE scans DROP COLUMN completed_scope_file_count")
         connection.execute("ALTER TABLE scans DROP COLUMN finalized_review_json")
         connection.execute("ALTER TABLE scans DROP COLUMN investigation_policy")
+        connection.execute("ALTER TABLE scan_progress DROP COLUMN last_observed_phase_json")
         connection.execute("DROP TRIGGER retain_unverified_deep_scan_worker_attempt")
         connection.execute("ALTER TABLE deep_scan_runs DROP COLUMN worker_usage_gap")
         connection.execute("DROP TRIGGER classify_legacy_scan_recipe")

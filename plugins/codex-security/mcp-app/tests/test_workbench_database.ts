@@ -71,7 +71,7 @@ function assertMigrationNames(database: DatabaseSync, ...versions: number[]) {
       database
         .prepare("SELECT name FROM schema_migrations WHERE version = ?")
         .get(version)?.name,
-      workbenchMigrations[version - 1].name,
+      workbenchMigrations.find((item) => item.version === version)!.name,
     );
 }
 
@@ -476,6 +476,36 @@ test("the allowance preview keeps its data and receives canonical usage accounti
     storedValue(database, "scans", "investigation_policy"),
     "saved policy",
   );
+});
+
+test("stopped phase migration preserves its preview receipt and the allowance repair", (t) => {
+  const database = memory(t, 72);
+  database.exec(`
+    ALTER TABLE scan_progress ADD COLUMN last_observed_phase_json TEXT;
+    INSERT INTO schema_migrations (version, name, applied_at) VALUES
+      (73, 'retain native investigation time allowances', 'allowance preview'),
+      (74, 'retain the last observed phase of stopped Standard scans', 'phase preview');
+  `);
+
+  applyMigrations(database);
+  assertMigrationNames(database, 79);
+  assert.equal(
+    database
+      .prepare("SELECT applied_at FROM schema_migrations WHERE version = 79")
+      .get()?.applied_at,
+    "phase preview",
+  );
+  assert.deepEqual(
+    database
+      .prepare(
+        "SELECT version FROM schema_migrations WHERE version IN (73, 74, 81, 82)",
+      )
+      .all(),
+    [],
+  );
+  const history = migrationHistory(database);
+  applyMigrations(database);
+  assert.deepEqual(migrationHistory(database), history);
 });
 
 test("worker thread history survives retry, replay, and worker retirement", (t) => {
@@ -1702,6 +1732,11 @@ with sqlite3.connect(sys.argv[2]) as connection:
               assert.equal(row[column], null);
               delete row[column];
             }
+          }
+        if (name === "scan_progress")
+          for (const row of rows as Record<string, unknown>[]) {
+            assert.equal(row.last_observed_phase_json, null);
+            delete row.last_observed_phase_json;
           }
         if (name === "workspaces")
           for (const row of rows as Record<string, unknown>[]) {
