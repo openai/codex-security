@@ -134,14 +134,18 @@ test.each([
   },
 );
 
-async function registeredFailure(args: string[], missingFindings = false) {
+async function registeredFailure(
+  args: string[],
+  invalid?: "missing findings" | "different scan",
+) {
   await using temp = await scopedTemporaryDirectory("cli-retained-failure-");
   const scanDir = await copyCompletedScan(temp.path);
   const manifestPath = join(scanDir, "scan-manifest.json");
   const originalManifest = await readFile(manifestPath);
   const contract = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
   const scan = { scanDir, scanId: contract.manifest.scan.id };
-  if (missingFindings) await rm(join(scanDir, "findings.json"));
+  if (invalid === "missing findings") await rm(join(scanDir, "findings.json"));
+  if (invalid === "different scan") scan.scanId = crypto.randomUUID();
   const deps = dependencies({
     currentDirectory: temp.path,
     onWorkbench: () => ({ ...savedRecipe(), ...scan }),
@@ -152,7 +156,10 @@ async function registeredFailure(args: string[], missingFindings = false) {
   expect(await runCli(args, deps)).toBe(2);
   expect(stderr.text()).toContain(message);
   expect(stderr.text()).toContain(scan.scanId);
-  if (missingFindings) expect(stderr.text()).not.toContain("findings.json");
+  if (invalid === "missing findings")
+    expect(stderr.text()).not.toContain("findings.json");
+  if (invalid === "different scan")
+    expect(stderr.text()).not.toContain(contract.manifest.scan.id);
   expect(await readFile(manifestPath)).toEqual(originalManifest);
   return {
     text: stdout.text(),
@@ -185,24 +192,52 @@ test.each([
   },
 );
 
-test("recovers registered findings as TOON when full output has no explicit format", async () => {
-  const { text, data } = await registeredFailure(["scan", "--full-output"]);
-  expect(text).toStartWith("ok: false\n");
-  expect(text).toContain(message);
-  expect(text).toContain(data.findings.findings[0]!.occurrenceId);
-});
+test.each([
+  { args: ["scan"], command: "scan" },
+  {
+    args: ["scans", "rerun", "saved", "--format=toon"],
+    command: "scans rerun",
+  },
+])(
+  "recovers registered findings in full TOON output from $args",
+  async ({ args, command }) => {
+    const { text, data } = await registeredFailure([...args, "--full-output"]);
+    expect(text).toStartWith("ok: false\n");
+    expect(text).toContain("code: SCAN_FAILED");
+    expect(text).toContain(message);
+    expect(text).toContain(`findings[${data.findings.findings.length}]:`);
+    expect(text).toContain(data.findings.findings[0]!.occurrenceId);
+    expect(text).toContain(`command: ${command}\n`);
+  },
+);
 
-test("keeps registered failure data off stdout without full output", async () => {
-  const { text } = await registeredFailure(["scan", "--format=yaml"]);
-  expect(text).toBe("");
-});
+test.each(["yaml", "toon"])(
+  "keeps registered failure data off %s stdout without full output",
+  async (format) => {
+    const { text } = await registeredFailure(["scan", `--format=${format}`]);
+    expect(text).toBe("");
+  },
+);
 
-test("preserves the execution error if registered findings disappeared", async () => {
+test.each(["yaml", "toon"])(
+  "preserves the execution error if registered findings disappeared in full %s output",
+  async (format) => {
+    const { text } = await registeredFailure(
+      ["scans", "resume", "saved", `--format=${format}`, "--full-output"],
+      "missing findings",
+    );
+    expect(text).toBe("");
+  },
+);
+
+test("keeps the execution error without attaching artifacts from a different scan", async () => {
   const { text } = await registeredFailure(
-    ["scans", "resume", "saved", "--format=yaml", "--full-output"],
-    true,
+    ["scan", "--json", "--full-output"],
+    "different scan",
   );
-  expect(text).toBe("");
+  const result = JSON.parse(text);
+  expect(result).toMatchObject({ ok: false, error: scanError });
+  expect(result).not.toHaveProperty("data");
 });
 
 test("keeps execution failures on stderr by default", async () => {

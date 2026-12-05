@@ -231,6 +231,45 @@ describe("CLI workbench", () => {
     batches: [{ afterScanId: "after", beforeScans: [{ scanId: "before" }] }],
   };
 
+  test.each([
+    { args: [], count: "2", beforeId: "previous" },
+    { args: ["baseline"], count: "1", beforeId: "baseline" },
+  ])(
+    "selects the latest completed scans in this repository for compare $args",
+    async ({ args, count, beforeId }) => {
+      const repository = resolve("/sample/repository");
+      const onWorkbench = mock((_args: readonly string[]): JsonObject => ({
+        matchingCached: true,
+        summary: {},
+      })).mockReturnValueOnce({
+        scans: [{ scanId: "latest" }, { scanId: "previous" }],
+      });
+      await readHistory(["scans", "compare", ...args], {
+        currentDirectory: repository,
+        onWorkbench,
+      });
+      expect(onWorkbench.mock.calls.map(([command]) => command)).toEqual([
+        [
+          "list-scans",
+          "--repository",
+          repository,
+          "--status",
+          "complete",
+          "--limit",
+          count,
+        ],
+        [
+          "compare-scans",
+          "--before-scan-id",
+          beforeId,
+          "--after-scan-id",
+          "latest",
+          "--include-matching-inputs",
+        ],
+      ]);
+    },
+  );
+
   test("reports automatic matching failures without saving a comparison", async () => {
     const onWorkbench = mock(() => pair);
     expect(

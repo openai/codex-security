@@ -19,6 +19,14 @@ const cliTestTimeoutMs = Number(
 );
 setDefaultTimeout(cliTestTimeoutMs);
 
+function runFrom(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]) {
+  return runCommand(
+    process.execPath,
+    [join(import.meta.dir, "../src/cli.ts"), ...args],
+    { env, cwd, timeout: cliTestTimeoutMs },
+  );
+}
+
 async function isolatedCli(root: string, environment: NodeJS.ProcessEnv = {}) {
   const home = join(root, "home");
   const project = join(root, "project");
@@ -36,17 +44,11 @@ async function isolatedCli(root: string, environment: NodeJS.ProcessEnv = {}) {
     CI: "1",
     ...environment,
   };
-  const runFrom = (cwd: string, ...args: string[]) =>
-    runCommand(
-      process.execPath,
-      [join(import.meta.dir, "../src/cli.ts"), ...args],
-      { env, cwd, timeout: cliTestTimeoutMs },
-    );
   return {
     home,
     project,
     env,
-    run: (...args: string[]) => runFrom(project, ...args),
+    run: (...args: string[]) => runFrom(project, env, ...args),
   };
 }
 
@@ -387,16 +389,18 @@ describe("integration command dispatch", () => {
     ]);
     const human = await run("skills", "list", "--depth", "0");
     expect(human).toContain("1 skill (1 installed)");
-    const other = join(temp.path, "other-project");
-    await mkdir(other);
-    process.chdir(other);
-    try {
-      expect(
-        JSON.parse(await run("skills", "list", "--depth=0", "--json")),
-      ).toMatchObject([{ installed: false, locations: [] }]);
-    } finally {
-      process.chdir(project);
-    }
+    const elsewhere = await runFrom(
+      isolated.project,
+      process.env,
+      "skills",
+      "list",
+      "--depth=0",
+      "--json",
+    );
+    expect(elsewhere.status, elsewhere.stderr).toBe(0);
+    expect(JSON.parse(elsewhere.stdout)).toMatchObject([
+      { installed: false, locations: [] },
+    ]);
     await run("skills", "add", "--scope=user", "--depth=0", "--json");
     const combined = await run("skills", "list", "--depth=0", "--json");
     expect(JSON.parse(combined)[0].locations).toEqual([
