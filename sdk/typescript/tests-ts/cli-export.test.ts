@@ -1,3 +1,5 @@
+import { rmSync } from "node:fs";
+import { bounded, waitForProcessExit } from "./support/test-subprocess.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
 import { resolving } from "./support/promises.js";
 import { createHash } from "node:crypto";
@@ -17,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
-import { describe, expect, test, mock } from "bun:test";
+import { describe, expect, test, mock, spyOn } from "bun:test";
 import { runArtifactExport } from "../src/artifact-export.js";
 import { exportEnvironment, main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
@@ -613,29 +615,85 @@ describe("CLI", () => {
     }
   });
 
+  async function streamExporter(root: string, bytes?: number) {
+    const python = join(root, "fake-python");
+    if (bytes !== undefined) {
+      await writeFile(`${python}.output`, Buffer.alloc(bytes, "a"));
+    }
+    await writeFile(
+      python,
+      String.raw`#!/bin/sh
+if test "$1" = "-I" && test "$2" = "-c"; then
+  printf "codex-security-python-ok\n"
+  exit 0
+fi
+echo "$$" > "$0.pid"
+wait_for_release() {
+  while test -f "$1"; do
+    kill -0 ${process.pid} 2>/dev/null || exit 1
+    sleep 0.01
+  done
+}
+if test -f "$0.gate"; then
+  printf a
+  wait_for_release "$0.gate"
+  exec tail -c +2 "$0.output"
+fi
+if test -f "$0.output"; then exec cat "$0.output"; fi
+# Keep stderr open after the exporter is killed, until the test cleans up.
+wait_for_release "$0" &
+printf "small export\n"
+wait
+`,
+      { mode: 0o700 },
+    );
+    const args = [
+      "export",
+      "scan",
+      "--export-format",
+      "json",
+      "--output",
+      "-",
+      "--python",
+      python,
+    ];
+    async function waitForExit() {
+      const pid = Number(await readFile(`${python}.pid`, "utf8"));
+      await waitForProcessExit(pid);
+    }
+    return { args, waitForExit };
+  }
+
   test.skipIf(process.platform === "win32")(
     "streams a large stdout export through a slow destination without buffering or status noise",
     async () => {
-      const root = await temporaryDirectory("codex-security-export-stream-");
-      const fakePython = join(root, "fake-python");
-      const expectedBytes = 2 * 1024 * 1024;
-      await writeFile(
-        fakePython,
-        [
-          "#!/bin/sh",
-          'if test "$1" = "-I" && test "$2" = "-c"; then printf "codex-security-python-ok\\n"; exit 0; fi',
-          `exec ${JSON.stringify(process.execPath)} -e 'const chunk=Buffer.alloc(64*1024,97);let left=${expectedBytes};const write=()=>{while(left>0){const size=Math.min(left,chunk.length);left-=size;if(!process.stdout.write(chunk.subarray(0,size))){process.stdout.once("drain",write);return;}}};write();'`,
-          "",
-        ].join("\n"),
-        { mode: 0o700 },
+      await using temp = await scopedTemporaryDirectory(
+        "codex-security-export-stream-",
       );
+      const expectedBytes = 2 * 1024 * 1024;
+      const { args, waitForExit } = await streamExporter(
+        temp.path,
+        expectedBytes,
+      );
+      const gate = join(temp.path, "fake-python.gate");
+      await writeFile(gate, "");
+      const release = () => rmSync(gate, { force: true });
+      let stalled = false;
+      using deadline = setTimeout(() => {
+        stalled = true;
+        release();
+      }, 20_000);
       let bytes = 0;
       let writes = 0;
       const drains = mock(() => {});
       let emptyWrites = 0;
       const stdout = new Writable({
-        highWaterMark: 32 * 1024,
+        highWaterMark: 1,
         write(chunk, _encoding, callback) {
+          if (writes === 0) {
+            clearTimeout(deadline);
+            release();
+          }
           if (chunk.length === 0) emptyWrites += 1;
           bytes += chunk.length;
           writes += 1;
@@ -646,178 +704,95 @@ describe("CLI", () => {
       const stderr = capture();
 
       try {
-        expect(
-          await main(
-            [
-              "export",
-              "scan",
-              "--export-format",
-              "json",
-              "--output",
-              "-",
-              "--python",
-              fakePython,
-            ],
-            stdout,
-            stderr.stream,
-          ),
-        ).toBe(0);
+        expect(await main(args, stdout, stderr.stream)).toBe(0);
+        expect(stalled, "exporter did not stream its first byte").toBe(false);
         expect(bytes).toBe(expectedBytes);
         expect(writes).toBeGreaterThan(1);
         expect(drains.mock.calls.length).toBeGreaterThan(0);
         expect(emptyWrites).toBe(0);
         expect(stderr.text()).toBe("");
+        await waitForExit();
 
         const lightweight = capture();
-        expect(
-          await main(
-            [
-              "export",
-              "scan",
-              "--export-format",
-              "json",
-              "--output",
-              "-",
-              "--python",
-              fakePython,
-            ],
-            lightweight.stream,
-            capture().stream,
-          ),
-        ).toBe(0);
+        expect(await main(args, lightweight.stream, capture().stream)).toBe(0);
         expect(lightweight.text()).toHaveLength(expectedBytes);
+        await waitForExit();
       } finally {
         stdout.destroy();
-        await rm(root, { recursive: true, force: true });
       }
     },
     30_000,
   );
 
-  for (const [failure, diagnostic] of [
-    ["an asynchronous write fails", "SYNTHETIC_ASYNC_EPIPE"],
-    [
-      "the destination cannot report backpressure",
-      "cannot report backpressure safely",
-    ],
-  ] as const) {
+  for (const {
+    failure,
+    diagnostic,
+    bytes,
+    highWaterMark,
+    delay,
+    writeResult,
+  } of [
+    {
+      failure: "an asynchronous write fails",
+      diagnostic: "SYNTHETIC_ASYNC_EPIPE",
+      writeResult: true,
+      highWaterMark: 1024 * 1024,
+      delay: 30,
+    },
+    {
+      failure: "the destination cannot report backpressure",
+      diagnostic: "cannot report backpressure safely",
+      writeResult: false,
+    },
+    {
+      failure: "the destination fails under backpressure",
+      diagnostic: "SYNTHETIC_STDOUT_WRITE_FAILED",
+      writeResult: false,
+      highWaterMark: 32 * 1024,
+      bytes: 4 * 1024 * 1024,
+    },
+  ]) {
     test.skipIf(process.platform === "win32")(
       `terminates a stdout exporter promptly when ${failure}`,
       async () => {
-        const root = await temporaryDirectory("codex-security-export-fail-");
-        const fakePython = join(root, "fake-python");
-        await writeFile(
-          fakePython,
-          [
-            "#!/bin/sh",
-            'if test "$1" = "-I" && test "$2" = "-c"; then printf "codex-security-python-ok\\n"; exit 0; fi',
-            'printf "small export\\n"; sleep 8',
-            "",
-          ].join("\n"),
-          { mode: 0o700 },
+        await using temp = await scopedTemporaryDirectory(
+          "codex-security-export-fail-",
         );
-        let writes = 0;
+        const { args, waitForExit } = await streamExporter(temp.path, bytes);
         const stdout =
-          failure === "an asynchronous write fails"
-            ? new Writable({
-                highWaterMark: 1024 * 1024,
+          highWaterMark === undefined
+            ? { write: () => false }
+            : new Writable({
+                highWaterMark,
                 write(_chunk, _encoding, callback) {
-                  writes += 1;
-                  setTimeout(() => callback(new Error(diagnostic)), 30);
+                  if (delay)
+                    setTimeout(() => callback(new Error(diagnostic)), delay);
+                  else callback(new Error(diagnostic));
                 },
-              })
-            : { write: () => false };
+              });
+        using write = spyOn(stdout, "write");
         const stderr = capture();
-
-        try {
-          const result = await Promise.race([
-            main(
-              [
-                "export",
-                "scan",
-                "--export-format",
-                "json",
-                "--output",
-                "-",
-                "--python",
-                fakePython,
-              ],
-              stdout,
-              stderr.stream,
-            ),
-            new Promise<"timeout">((resolve) =>
-              setTimeout(() => resolve("timeout"), 3_000),
-            ),
-          ]);
-          expect(result).toBe(2);
-          if (stdout instanceof Writable) expect(writes).toBe(1);
+        async function checkFailure() {
+          expect(await main(args, stdout, stderr.stream)).toBe(2);
+          expect(write).toHaveBeenCalledTimes(1);
+          expect(write.mock.results[0]?.value).toBe(writeResult);
           expect(stderr.text()).toContain(diagnostic);
           expect(stderr.text()).not.toContain("JSON: -");
+          await waitForExit();
+        }
+        try {
+          await bounded(
+            checkFailure(),
+            3_000,
+            "Exporter did not exit after a failed write.",
+          );
         } finally {
           if (stdout instanceof Writable) stdout.destroy();
-          await rm(root, { recursive: true, force: true });
         }
       },
       30_000,
     );
   }
-
-  test.skipIf(process.platform === "win32")(
-    "terminates a stdout exporter promptly when the destination fails under backpressure",
-    async () => {
-      const root = await temporaryDirectory("codex-security-export-fail-");
-      const fakePython = join(root, "fake-python");
-      await writeFile(
-        fakePython,
-        [
-          "#!/bin/sh",
-          'if test "$1" = "-I" && test "$2" = "-c"; then printf "codex-security-python-ok\\n"; exit 0; fi',
-          `exec ${JSON.stringify(process.execPath)} -e 'const chunk=Buffer.alloc(64*1024,97);let left=4*1024*1024;const write=()=>{while(left>0){left-=chunk.length;if(!process.stdout.write(chunk)){process.stdout.once("drain",write);return;}}};write();'`,
-          "",
-        ].join("\n"),
-        { mode: 0o700 },
-      );
-      let writes = 0;
-      const stdout = new Writable({
-        highWaterMark: 32 * 1024,
-        write(_chunk, _encoding, callback) {
-          writes += 1;
-          callback(new Error("SYNTHETIC_STDOUT_WRITE_FAILED"));
-        },
-      });
-      const stderr = capture();
-
-      try {
-        const result = await Promise.race([
-          main(
-            [
-              "export",
-              "scan",
-              "--export-format",
-              "json",
-              "--output",
-              "-",
-              "--python",
-              fakePython,
-            ],
-            stdout,
-            stderr.stream,
-          ),
-          new Promise<"timeout">((resolve) =>
-            setTimeout(() => resolve("timeout"), 3_000),
-          ),
-        ]);
-        expect(result).toBe(2);
-        expect(writes).toBe(1);
-        expect(stderr.text()).toContain("SYNTHETIC_STDOUT_WRITE_FAILED");
-        expect(stderr.text()).not.toContain("JSON: -");
-      } finally {
-        stdout.destroy();
-        await rm(root, { recursive: true, force: true });
-      }
-    },
-    30_000,
-  );
 
   test.each([
     [undefined, true],

@@ -1,3 +1,4 @@
+import { waitForProcessExit } from "./support/test-subprocess.js";
 import { jsonCodex } from "./support/codex.js";
 import {
   createCliTest,
@@ -196,28 +197,6 @@ async function artifactDigests(
       ]),
     ),
   );
-}
-
-async function waitForProcessExit(pid: number): Promise<void> {
-  if (!Number.isSafeInteger(pid) || pid < 1) {
-    throw new Error(`Invalid test process ID: ${pid}`);
-  }
-  for (let attempt = 0; attempt < 250; attempt += 1) {
-    try {
-      process.kill(pid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
-      throw error;
-    }
-    if (process.platform === "linux") {
-      const state = await readFile(`/proc/${pid}/stat`, "utf8").catch(
-        () => undefined,
-      );
-      if (state === undefined || /\) Z /u.test(state)) return;
-    }
-    await Bun.sleep(20);
-  }
-  throw new Error(`Test process ${pid} did not exit.`);
 }
 
 async function readProcessId(path: string): Promise<number> {

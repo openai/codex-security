@@ -160,63 +160,76 @@ function publicationResult(
   };
 }
 
-describe("optional publication diagnostics", () => {
-  const failingOutput = () => ({
-    isTTY: false,
-    write: mock(() => {
-      throw new Error("Output stream failed.");
-    }),
-  });
-  const failingAsyncOutput = () =>
-    new Writable({
-      write(_chunk, _encoding, callback) {
-        queueMicrotask(() => callback(new Error("Output stream failed.")));
-      },
-    });
-
-  test.each([
-    ["scan", undefined],
-    ["scan", "SIGINT"],
-    ["scan", "SIGTERM"],
-    ["check", undefined],
-    ["check", "SIGINT"],
-    ["check", "SIGTERM"],
-  ] as const)(
-    "preserves %s failure status when diagnostics throw: %p",
-    async (command, signal) => {
-      const signals = new FakeSignals();
-      const deps = dependencies({ signals });
-      const failure = async () => {
-        if (signal !== undefined) signals.emit(signal);
-        throw new Error("Publication failed.");
-      };
-      deps.publishScan = failure;
-      deps.checkScanPublication = failure;
-      const stdout = capture();
-      const stderr = failingOutput();
-      expect(
-        await main(
-          [
-            "publish",
-            command,
-            "completed-scan",
-            ...DESTINATION_OPTIONS,
-            "--json",
-          ],
-          stdout.stream,
-          stderr,
-          deps,
-        ),
-      ).toBe(signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 2);
-      expect(stderr.write).toHaveBeenCalledTimes(1);
-      expect(stdout.text()).toBe("");
+describe.each(["sync", "async"])("publication output (%s failure)", (mode) => {
+  function publicationFixture(failing: "stderr" | "stdout" = "stderr") {
+    const signals = new FakeSignals();
+    const deps = dependencies({ signals });
+    async function expectExit(expectedStatus: number, args: string[]) {
+      const failure = mock(() => new Error("Output stream failed."));
+      const stream =
+        mode === "sync"
+          ? {
+              isTTY: false,
+              write() {
+                throw failure();
+              },
+            }
+          : new Writable({
+              write(_chunk, _encoding, callback) {
+                queueMicrotask(() => callback(failure()));
+              },
+            });
+      const other = capture();
+      const status = await main(
+        args,
+        failing === "stdout" ? stream : other.stream,
+        failing === "stderr" ? stream : other.stream,
+        deps,
+      );
+      expect(status).toBe(expectedStatus);
+      if (stream instanceof Writable) {
+        await setImmediate();
+        expect(stream.listenerCount("error")).toBe(0);
+      }
+      expect(failure).toHaveBeenCalledTimes(1);
       expect(signals.listeners.get("SIGINT")?.size).toBe(0);
       expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
+      return other.text();
+    }
+    return { deps, signals, expectExit };
+  }
+
+  test.each([
+    ["scan", undefined, 2],
+    ["scan", "SIGINT", 130],
+    ["scan", "SIGTERM", 143],
+    ["check", undefined, 2],
+    ["check", "SIGINT", 130],
+    ["check", "SIGTERM", 143],
+  ] as const)(
+    "preserves %s failure status when diagnostics fail: %p",
+    async (command, signal, expectedStatus) => {
+      const { deps, signals, expectExit } = publicationFixture();
+      const failPublication = mock(async () => {
+        if (signal !== undefined) signals.emit(signal);
+        throw new Error("Publication failed.");
+      });
+      deps[command === "scan" ? "publishScan" : "checkScanPublication"] =
+        failPublication;
+      const stdout = await expectExit(expectedStatus, [
+        "publish",
+        command,
+        "completed-scan",
+        ...DESTINATION_OPTIONS,
+        "--json",
+      ]);
+      expect(failPublication).toHaveBeenCalledTimes(1);
+      expect(stdout).toBe("");
     },
   );
 
   test.each([false, true])(
-    "retains publication receipts when warning output throws (partial: %p)",
+    "retains publication receipts when warning output fails (partial: %p)",
     async (partial) => {
       const receipt = {
         ...publicationResult(
@@ -226,20 +239,18 @@ describe("optional publication diagnostics", () => {
         ),
         warnings: ["Receipt storage failed."],
       };
-      const deps = dependencies();
+      const { deps, expectExit } = publicationFixture();
       deps.publishScan = async () => receipt;
-      const stdout = capture();
-      const stderr = failingOutput();
-      expect(
-        await main(linearPublishArgs("--json"), stdout.stream, stderr, deps),
-      ).toBe(partial ? 2 : 0);
-      expect(JSON.parse(stdout.text())).toEqual(receipt);
-      expect(stderr.write).toHaveBeenCalledTimes(1);
+      const stdout = await expectExit(
+        partial ? 2 : 0,
+        linearPublishArgs("--json"),
+      );
+      expect(JSON.parse(stdout)).toEqual(receipt);
     },
   );
 
-  test("continues a Cloud batch after its failure diagnostic throws", async () => {
-    const deps = dependencies();
+  test("continues a Cloud batch after its failure diagnostic is lost", async () => {
+    const { deps, expectExit } = publicationFixture();
     const directories = ["scan-one", "scan-two", "scan-three"].map((path) =>
       resolve(deps.currentDirectory(), path),
     );
@@ -248,27 +259,19 @@ describe("optional publication diagnostics", () => {
     deps.publishScanToCloud = async (directory) => {
       attempts.push(directory);
       if (directory === directories[1]) throw new Error("Upload failed.");
+      if (mode === "async") await setImmediate();
       return receipt;
     };
-    const stdout = capture();
-    const stderr = failingOutput();
-    expect(
-      await main(
-        [
-          "publish",
-          "scan",
-          "--to",
-          "cloud",
-          "--json",
-          ...directories.flatMap((directory) => ["--scan-dir", directory]),
-        ],
-        stdout.stream,
-        stderr,
-        deps,
-      ),
-    ).toBe(2);
+    const stdout = await expectExit(2, [
+      "publish",
+      "scan",
+      "--to",
+      "cloud",
+      "--json",
+      ...directories.flatMap((directory) => ["--scan-dir", directory]),
+    ]);
     expect(attempts).toEqual(directories);
-    expect(JSON.parse(stdout.text())).toEqual({
+    expect(JSON.parse(stdout)).toEqual({
       results: [directories[0], directories[2]].map((scanDir) => ({
         scanDir,
         ...receipt,
@@ -276,12 +279,10 @@ describe("optional publication diagnostics", () => {
       failed: [{ scanDir: directories[1], error: "Upload failed." }],
       notAttempted: [],
     });
-    expect(stderr.write).toHaveBeenCalledTimes(1);
   });
 
-  test("preserves cancellation when a custom result arrives before its diagnostic throws", async () => {
-    const signals = new FakeSignals();
-    const deps = dependencies({ signals });
+  test("preserves cancellation when a custom result arrives before its diagnostic fails", async () => {
+    const { deps, signals, expectExit } = publicationFixture();
     deps.publishScanToCustom = async () => {
       signals.emit("SIGINT");
       return {
@@ -291,152 +292,24 @@ describe("optional publication diagnostics", () => {
         findingCount: 0,
       };
     };
-    const stdout = capture();
-    const stderr = failingOutput();
-    expect(
-      await main(
-        [
-          "publish",
-          "scan",
-          "completed-scan",
-          "--to",
-          "custom",
-          "--findings-url",
-          "http://localhost:3000",
-          "--json",
-        ],
-        stdout.stream,
-        stderr,
-        deps,
-      ),
-    ).toBe(130);
-    expect(stdout.text()).toBe("");
-    expect(stderr.write).toHaveBeenCalledTimes(1);
+    const stdout = await expectExit(130, [
+      "publish",
+      "scan",
+      "completed-scan",
+      "--to",
+      "custom",
+      "--findings-url",
+      "http://localhost:3000",
+      "--json",
+    ]);
+    expect(stdout).toBe("");
   });
 
-  test("still fails when required publication output throws", async () => {
-    const deps = dependencies();
+  test("reports the failure when required publication output is lost", async () => {
+    const { deps, expectExit } = publicationFixture("stdout");
     deps.publishScan = async () => publicationResult();
-    const stdout = failingOutput();
-    const stderr = capture();
-    expect(
-      await main(linearPublishArgs("--json"), stdout, stderr.stream, deps),
-    ).toBe(2);
-    expect(stdout.write).toHaveBeenCalledTimes(1);
-    expect(stderr.text()).toContain("Output stream failed.");
-  });
-
-  test.each([false, true])(
-    "retains publication receipts when warning output fails asynchronously (partial: %p)",
-    async (partial) => {
-      const receipt = {
-        ...publicationResult(
-          partial
-            ? [{ findingId: "finding-2", error: "Issue creation failed." }]
-            : [],
-        ),
-        warnings: ["Receipt storage failed."],
-      };
-      const deps = dependencies();
-      deps.publishScan = async () => receipt;
-      const stdout = capture();
-      const stderr = failingAsyncOutput();
-      expect(
-        await main(linearPublishArgs("--json"), stdout.stream, stderr, deps),
-      ).toBe(partial ? 2 : 0);
-      await setImmediate();
-      expect(JSON.parse(stdout.text())).toEqual(receipt);
-      expect(stderr.listenerCount("error")).toBe(0);
-    },
-  );
-
-  test.each(["SIGINT", "SIGTERM"] as const)(
-    "preserves canceled checks when diagnostics fail asynchronously: %s",
-    async (signal) => {
-      const signals = new FakeSignals();
-      const deps = dependencies({ signals });
-      deps.checkScanPublication = async () => {
-        signals.emit(signal);
-        throw new Error("Publication failed.");
-      };
-      const stdout = capture();
-      const stderr = failingAsyncOutput();
-      expect(
-        await main(
-          [
-            "publish",
-            "check",
-            "completed-scan",
-            ...DESTINATION_OPTIONS,
-            "--json",
-          ],
-          stdout.stream,
-          stderr,
-          deps,
-        ),
-      ).toBe(signal === "SIGINT" ? 130 : 143);
-      await setImmediate();
-      expect(stdout.text()).toBe("");
-      expect(stderr.listenerCount("error")).toBe(0);
-      expect(signals.listeners.get("SIGINT")?.size).toBe(0);
-      expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
-    },
-  );
-
-  test("retains the Cloud batch receipt when diagnostics fail asynchronously", async () => {
-    const deps = dependencies();
-    const directories = ["scan-one", "scan-two", "scan-three"].map((path) =>
-      resolve(deps.currentDirectory(), path),
-    );
-    const receipt = { scanId: "scan-1", findingIds: [], findingCount: 0 };
-    const attempts: string[] = [];
-    deps.publishScanToCloud = async (directory) => {
-      attempts.push(directory);
-      if (directory === directories[1]) throw new Error("Upload failed.");
-      await setImmediate();
-      return receipt;
-    };
-    const stdout = capture();
-    const stderr = failingAsyncOutput();
-    expect(
-      await main(
-        [
-          "publish",
-          "scan",
-          "--to",
-          "cloud",
-          "--json",
-          ...directories.flatMap((directory) => ["--scan-dir", directory]),
-        ],
-        stdout.stream,
-        stderr,
-        deps,
-      ),
-    ).toBe(2);
-    await setImmediate();
-    expect(attempts).toEqual(directories);
-    expect(JSON.parse(stdout.text())).toEqual({
-      results: [directories[0], directories[2]].map((scanDir) => ({
-        scanDir,
-        ...receipt,
-      })),
-      failed: [{ scanDir: directories[1], error: "Upload failed." }],
-      notAttempted: [],
-    });
-    expect(stderr.listenerCount("error")).toBe(0);
-  });
-
-  test("still fails when required publication output fails asynchronously", async () => {
-    const deps = dependencies();
-    deps.publishScan = async () => publicationResult();
-    const stdout = failingAsyncOutput();
-    const stderr = capture();
-    expect(
-      await main(linearPublishArgs("--json"), stdout, stderr.stream, deps),
-    ).toBe(2);
-    await setImmediate();
-    expect(stderr.text()).toContain("Output stream failed.");
-    expect(stdout.listenerCount("error")).toBe(0);
+    const stderr = await expectExit(2, linearPublishArgs("--json"));
+    expect(stderr).toContain("Output stream failed.");
   });
 });
 

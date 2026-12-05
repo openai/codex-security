@@ -1,9 +1,9 @@
+import { requestNativeResult } from "./support/native-request.js";
 import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { modelResponseText } from "./support/model-response-text.js";
 import { once } from "node:events";
 import * as childProcess from "node:child_process";
 import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
 import {
   copyFile,
@@ -834,62 +834,28 @@ describe("semantic scan comparison", () => {
             windowsHide: true,
           },
         );
-        const closed = once(child, "close");
-        const lines = createInterface({ input: child.stdout });
-        let stderr = "";
-        child.stderr.on("data", (chunk) => {
-          stderr += chunk;
+        const { config } = await requestNativeResult(
+          child,
+          "synthetic_permission_test",
+          "config/read",
+          { cwd: work, includeLayers: false },
+          "terminate",
+        );
+        expect(
+          config.permissions[config.default_permissions].filesystem,
+        ).not.toHaveProperty(work);
+        expect(config.default_permissions).toBe(
+          "codex_security_deep_scan_worker",
+        );
+        expect(
+          config.permissions.codex_security_deep_scan_worker.filesystem,
+        ).toMatchObject({
+          ":root": "read",
+          [home]: { ".": "deny" },
         });
-        try {
-          child.stdin.write(
-            JSON.stringify({
-              id: 1,
-              method: "initialize",
-              params: {
-                clientInfo: { name: "synthetic_permission_test", version: "1" },
-                capabilities: { experimentalApi: true },
-              },
-            }) + "\n",
-          );
-          let inspected = false;
-          for await (const line of lines) {
-            const message = JSON.parse(line);
-            if (message.error) throw new Error(JSON.stringify(message.error));
-            if (message.id === 1)
-              child.stdin.write(
-                JSON.stringify({
-                  id: 2,
-                  method: "config/read",
-                  params: { cwd: work, includeLayers: false },
-                }) + "\n",
-              );
-            if (message.id === 2) {
-              const config = message.result.config;
-              expect(
-                config.permissions[config.default_permissions].filesystem,
-              ).not.toHaveProperty(work);
-              expect(config.default_permissions).toBe(
-                "codex_security_deep_scan_worker",
-              );
-              expect(
-                config.permissions.codex_security_deep_scan_worker.filesystem,
-              ).toMatchObject({
-                ":root": "read",
-                [home]: { ".": "deny" },
-              });
-              expect(
-                config.permissions.codex_security_policy.filesystem[work],
-              ).toBe("write");
-              inspected = true;
-              break;
-            }
-          }
-          expect(inspected, stderr).toBe(true);
-        } finally {
-          lines.close();
-          child.kill();
-          await closed;
-        }
+        expect(config.permissions.codex_security_policy.filesystem[work]).toBe(
+          "write",
+        );
       } finally {
         profileClient.spy.mockRestore();
         startThread.mockRestore();

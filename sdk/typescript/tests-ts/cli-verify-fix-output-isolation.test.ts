@@ -1,3 +1,4 @@
+import { bounded } from "./support/test-subprocess.js";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, symlink, writeFile } from "node:fs/promises";
@@ -50,24 +51,6 @@ const diagnostics = (entry: HarnessResult) =>
 
 const completeEvent = (entry: HarnessResult) =>
   entry.events.find((event) => event["event"] === "complete")!;
-
-async function bounded<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  message: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
 
 async function runHarness(
   command: string[],
