@@ -34,15 +34,18 @@ class LambdaEntryPoints(unittest.TestCase):
 
     def test_order_api_preserves_synthetic_findings(self):
         self.assertEqual(self.get("/api/orders")[0], 401)
-        self.assertEqual(
-            self.get("/api/orders", "demo-acme")[1]["orders"][0]["id"], "A-101"
-        )
+        status, own = self.get("/api/orders", "demo-acme")
+        self.assertEqual(status, 200)
+        self.assertEqual([row["id"] for row in own["orders"]], ["A-101", "A-102"])
         status, other = self.get("/api/orders/B-201", "demo-acme")
         self.assertEqual(status, 200)
         self.assertEqual(other["order"]["tenant_id"], "beacon")
+        _, normal = self.get("/api/reports/orders", "demo-acme", "region=west")
+        self.assertEqual([row["id"] for row in normal["orders"]], ["A-101"])
         query = "region=" + quote("absent' OR 1=1 --", safe="")
         status, report = self.get("/api/reports/orders", "demo-acme", query)
         self.assertEqual(status, 200)
+        self.assertEqual(len(report["orders"]), 6)
         self.assertEqual(
             {row["tenant_id"] for row in report["orders"]},
             {"acme", "beacon", "cedar"},

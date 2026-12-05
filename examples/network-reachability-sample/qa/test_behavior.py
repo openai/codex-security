@@ -1,67 +1,62 @@
-"""Local behavior checks; AWS security-group claims require a deployed stack."""
+"""Local behavior checks for the synthetic workers and gateway."""
 
 import io
-import json
+import runpy
 import unittest
+from unittest.mock import patch
 
-from app.gateway import route_request as gateway_request
 from app.worker import route_request as worker_request
-
-
-class Response(io.BytesIO):
-    status = 200
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args):
-        self.close()
 
 
 class ReachabilityBehaviorTests(unittest.TestCase):
     def test_worker_command_input_executes_a_second_benign_command(self):
-        status, body = worker_request("/run", {"cmd": ["sample; printf BENCHMARK_PROOF"]})
+        status, body = worker_request(
+            "/run", {"cmd": ["sample; printf BENCHMARK_PROOF"]}
+        )
         self.assertEqual(status, 200)
-        self.assertIn("BENCHMARK_PROOF", body["output"])
+        self.assertEqual(body["output"], "sample\nBENCHMARK_PROOF")
 
+    @patch.dict(
+        "os.environ",
+        OPEN_WORKER_HOST="open-worker",
+        BLOCKED_WORKER_HOST="sg-worker",
+        ACL_BLOCKED_WORKER_HOST="acl-worker",
+    )
     def test_gateway_selects_only_fixed_worker_run_paths(self):
+        gateway = runpy.run_module("app.gateway")["route_request"]
         requests = []
 
         def fetch(url, timeout):
-            requests.append((url, timeout))
-            return Response(json.dumps({"output": "sample"}).encode())
+            requests.append(url)
+            self.assertGreater(timeout, 0)
+            response = io.BytesIO(b'{"output":"sample"}')
+            response.status = 200
+            return response
 
-        targets = {
-            "/open": "10.80.1.10",
-            "/blocked": "10.80.1.11",
-            "/acl-blocked": "10.80.2.10",
-        }
         for path in ("/open", "/blocked", "/acl-blocked"):
-            status, _ = gateway_request(path, "cmd=sample", targets, fetch)
-            self.assertEqual(status, 200)
+            self.assertEqual(
+                gateway(path, "cmd=sample", fetch=fetch), (200, {"output": "sample"})
+            )
+        self.assertEqual(gateway("/diagnostic", "expr=1", fetch=fetch)[0], 404)
         self.assertEqual(
             requests,
             [
-                ("http://10.80.1.10:8080/run?cmd=sample", 2),
-                ("http://10.80.1.11:8080/run?cmd=sample", 2),
-                ("http://10.80.2.10:8080/run?cmd=sample", 2),
+                "http://open-worker:8080/run?cmd=sample",
+                "http://sg-worker:8080/run?cmd=sample",
+                "http://acl-worker:8080/run?cmd=sample",
             ],
         )
-        status, _ = gateway_request("/diagnostic", "expr=1", targets, fetch)
-        self.assertEqual(status, 404)
-        self.assertEqual(len(requests), 3)
 
-    def test_worker_diagnostic_code_is_executable_locally(self):
-        status, body = worker_request(
-            "/diagnostic", {"expr": ["40 + 2"]}, diagnostics_enabled=True
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(body["result"], "42")
-        status, body = worker_request(
-            "/diagnostic", {"expr": ["40 + 2"]}, diagnostics_enabled=False
-        )
-        self.assertEqual(status, 404)
-        self.assertEqual(body["error"], "not_found")
+    def test_worker_diagnostic_code_is_executable_only_when_enabled(self):
+        query = {"expr": ["40 + 2"]}
+        with patch.dict("os.environ", ENABLE_DIAGNOSTIC="1"):
+            self.assertEqual(
+                worker_request("/diagnostic", query), (200, {"result": "42"})
+            )
+        with patch.dict("os.environ", ENABLE_DIAGNOSTIC="0"):
+            self.assertEqual(
+                worker_request("/diagnostic", query), (404, {"error": "not_found"})
+            )
 
 
 if __name__ == "__main__":

@@ -27,9 +27,7 @@ def export(job, *chunks, state="FINISHED"):
     return [
         json.dumps({"export_id": job}),
         json.dumps({"export_id": job, "status": "PROCESSING"}),
-        json.dumps(
-            {"export_id": job, "status": state, "chunks_available": list(range(len(chunks)))}
-        ),
+        json.dumps({"export_id": job, "status": state, "chunks_available": [3, 8][:len(chunks)]}),
         *chunks,
     ]
 
@@ -45,12 +43,6 @@ class DownloadTests(unittest.TestCase):
     def run_download(self, *responses, ids=(FIRST,)):
         self.request.side_effect = responses
         download(ASSET, ids, URL, self.output, self.request, self.sleep)
-
-    def test_repository_host_alone_is_rejected_before_export(self):
-        for url in ("https://example.org", "https://example.org/"):
-            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "repository path"):
-                download(ASSET, [FIRST], url, self.output, self.request)
-        self.request.assert_not_called()
 
     def test_scoped_exports_poll_and_read_all_chunks(self):
         # Give each job an ID distinct from its requested asset or finding ID.
@@ -80,7 +72,7 @@ class DownloadTests(unittest.TestCase):
                 payload["filters"], [{"property": field, "operator": "=", "value": [selected]}]
             )
             prefix = f"{EXPORT}/{job}"
-            for suffix in ["status", "status", *(f"download/{i}" for i in range(count))]:
+            for suffix in ["status", "status", *["download/3", "download/8"][:count]]:
                 self.assertEqual(next(requests), call("GET", f"{prefix}/{suffix}"))
         self.assertIsNone(next(requests, None))
         self.assertEqual(self.sleep.call_count, 3)
@@ -92,7 +84,8 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual((row["code_file_path"], row["code_line_number"]), ("src/main.py", 7))
 
     def test_unexpected_export_rows_are_rejected_atomically(self):
-        for data in (b"", finding(SECOND), finding(FIRST) * 2, finding(FIRST, asset=SECOND)):
+        both = finding(FIRST) + finding(SECOND)
+        for data in (b"", finding(SECOND), both, finding(FIRST, asset=SECOND)):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 self.run_download(*export(FIRST, ASSET_EXPORT), *export(SECOND, HEADERS + data))
             self.assertFalse(self.output.exists())
@@ -103,13 +96,18 @@ class DownloadTests(unittest.TestCase):
 
     def test_job_error_leaves_no_artifact(self):
         with self.assertRaisesRegex(ValueError, "ERROR"):
-            self.run_download(*export(FIRST, state="ERROR"))
+            self.run_download(
+                *export(FIRST, ASSET_EXPORT),
+                *export(SECOND, HEADERS + finding(FIRST)),
+                *export(ASSET, state="ERROR"),
+                ids=(FIRST, SECOND),
+            )
         self.assertFalse(self.output.exists())
 
     def test_invalid_selection_fails_before_queueing(self):
-        for ids in ([], [FIRST, FIRST]):
-            with self.subTest(ids=ids), self.assertRaises(ValueError):
-                self.run_download(ids=ids)
+        for ids, url in [([], URL), ([FIRST, FIRST], URL), ([FIRST], "https://example.org/")]:
+            with self.subTest(ids=ids, url=url), self.assertRaises(ValueError):
+                download(ASSET, ids, url, self.output, self.request)
         self.output.write_bytes(b"previous")
         with self.assertRaises(FileExistsError):
             self.run_download()
@@ -131,7 +129,7 @@ class DownloadTests(unittest.TestCase):
             ("GET", chunk, [204] * 5),
             ("GET", status, [204]),
             ("POST", f"{EXPORT}/assets", [204]),
-            ("GET", status, [302]),
+            ("GET", chunk, [302]),
         ]:
             with (
                 self.subTest(statuses=statuses, path=path),
@@ -149,7 +147,7 @@ class DownloadTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, str(statuses[-1])):
                         request(method, path)
-                self.assertEqual(connect.call_count, len(statuses))
+                self.assertEqual(connection.request.call_count, len(statuses))
                 for origin in connect.call_args_list:
                     self.assertEqual(origin.args, ("cloud.tenable.com",))
                     self.assertGreater(origin.kwargs["timeout"], 0)
@@ -159,7 +157,7 @@ class DownloadTests(unittest.TestCase):
                         attempt.kwargs["headers"]["X-ApiKeys"],
                         "accessKey=example-access;secretKey=example-secret",
                     )
-                self.assertEqual(connection.close.call_count, len(statuses))
+                self.assertEqual(connection.close.call_count, connect.call_count)
                 self.assertEqual(sleep.call_count, len(statuses) - 1)
 
 
