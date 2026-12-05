@@ -12,7 +12,10 @@ import { expect, test } from "bun:test";
 import { bunTestTimeout } from "../scripts/bun-test-timeout.mts";
 import { partitionTests, type TestTimings } from "../scripts/test-shards.mts";
 import { readSubprocess } from "./support/shell.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import {
+  temporaryDirectory,
+  scopedTemporaryDirectory,
+} from "./support/temporary-directories.js";
 
 async function copyRunner(root: string, timings: TestTimings = {}) {
   for (const name of [
@@ -93,168 +96,43 @@ test("runs every discovered file once across two real shards, excluding machine 
   const count = 2;
   const node = Bun.which("node");
   expect(node).not.toBeNull();
-  const root = await temporaryDirectory("codex-security-native-shards-");
-  try {
-    await mkdir(join(root, "scripts"));
-    await mkdir(join(root, "tests-ts"));
-    await copyRunner(root, {
-      "probe-0.test.ts": { linux: 100, darwin: 100, win32: 100 },
-      "probe-1.test.ts": { linux: 80, darwin: 80, win32: 80 },
-      "deleted.test.ts": { linux: 1_000, darwin: 1_000, win32: 1_000 },
-    });
-    const files = ["probe-0.test.ts", "probe-1.test.ts", "newly-added.test.ts"];
-    const executionLog = join(root, "executed.txt");
-    for (const file of files) {
-      await writeFile(
-        join(root, "tests-ts", file),
-        `import { appendFileSync } from "node:fs";
+  await using temp = await scopedTemporaryDirectory(
+    "codex-security-native-shards-",
+  );
+  const root = temp.path;
+
+  await mkdir(join(root, "scripts"));
+  await mkdir(join(root, "tests-ts"));
+  await copyRunner(root, {
+    "probe-0.test.ts": { linux: 100, darwin: 100, win32: 100 },
+    "probe-1.test.ts": { linux: 80, darwin: 80, win32: 80 },
+    "deleted.test.ts": { linux: 1_000, darwin: 1_000, win32: 1_000 },
+  });
+  const files = ["probe-0.test.ts", "probe-1.test.ts", "newly-added.test.ts"];
+  const executionLog = join(root, "executed.txt");
+  for (const file of files) {
+    await writeFile(
+      join(root, "tests-ts", file),
+      `import { appendFileSync } from "node:fs";
 import { test } from "bun:test";
 test(${JSON.stringify(file)}, () => {
   appendFileSync(${JSON.stringify(executionLog)}, ${JSON.stringify(`${file}\n`)});
 });\n`,
-      );
-    }
-    await writeFile(
-      join(root, "tests-ts", "windows-machine-policy.test.ts"),
-      'throw new Error("Machine policy test must run separately");\n',
     );
-    const executed: string[] = [];
-    for (let shard = 1; shard <= count; shard++) {
-      await writeFile(executionLog, "");
-      const child = Bun.spawn({
-        cmd: [
-          node!,
-          "--experimental-strip-types",
-          join(root, "scripts", "run-ci-tests.mts"),
-          `${shard}/${count}`,
-        ],
-        env: {
-          ...process.env,
-          PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
-        },
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: 30_000,
-        windowsHide: true,
-      });
-      const { status, stdout, stderr } = await readSubprocess(child);
-      expect(status, stderr).toBe(0);
-      const shardFiles = (await readFile(executionLog, "utf8"))
-        .trim()
-        .split("\n");
-      expect(stdout).toContain(
-        `Test shard ${shard}/${count}: ${shardFiles.sort().join(" ")}`,
-      );
-      executed.push(...shardFiles);
-    }
-    expect(executed.sort()).toEqual(files.sort());
-  } finally {
-    await rm(root, { recursive: true, force: true });
   }
-});
-
-test("rejects an empty shard while allowing a nonempty shard with the same count", async () => {
-  const node = Bun.which("node");
-  expect(node).not.toBeNull();
-  const fixture = await temporaryDirectory("codex-security-empty-shard-");
-  const root = join(fixture, "sdk", "typescript");
-  try {
-    await mkdir(join(root, "scripts"), { recursive: true });
-    await mkdir(join(root, "tests-ts"));
-    await copyRunner(root);
-    const worker = "deep-scan-worker-shutdown.test.ts";
-    await copyFile(
-      new URL(worker, import.meta.url),
-      join(root, "tests-ts", worker),
-    );
-    const mcpApp = join(fixture, "plugins", "codex-security", "mcp-app");
-    const executor = join(mcpApp, "tests", "test_deep_scan_executor.ts");
-    const executed = join(root, "worker-ran");
-    await mkdir(dirname(executor), { recursive: true });
-    await writeFile(join(mcpApp, "package.json"), '{"type":"module"}\n');
-    await writeFile(
-      executor,
-      `import { writeFileSync } from "node:fs";
-import { test } from "node:test";
-test("Deep worker lifecycle", () => writeFileSync(${JSON.stringify(executed)}, "ran"));\n`,
-    );
-    await writeFile(
-      join(root, "tests-ts", "windows-machine-policy.test.ts"),
-      'throw new Error("Machine policy test must run separately");\n',
-    );
-    for (const [shard, separateMcp, runsWorker] of [
-      [1, false, true],
-      [2, false, false],
-      [1, true, process.platform !== "linux"],
-    ] as const) {
-      await rm(executed, { force: true });
-      const child = Bun.spawn({
-        cmd: [
-          node!,
-          "--experimental-strip-types",
-          join(root, "scripts", "run-ci-tests.mts"),
-          `${shard}/2`,
-          "-t",
-          "Deep worker lifecycle",
-        ],
-        env: {
-          ...process.env,
-          CODEX_SECURITY_TEST_MCP_WORKERS_SEPARATE: String(separateMcp),
-          PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
-        },
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: 30_000,
-        windowsHide: true,
-      });
-      const { status, stdout, stderr } = await readSubprocess(child);
-      expect(status, stderr).toBe(shard === 1 ? 0 : 1);
-      expect(await Bun.file(executed).exists()).toBe(runsWorker);
-      if (shard === 1) {
-        expect(stdout).toContain(`Test shard 1/2: ${worker}`);
-      } else {
-        expect(stderr).toContain(`Test shard ${shard}/2 is empty.`);
-      }
-    }
-  } finally {
-    await rm(fixture, { recursive: true, force: true });
-  }
-});
-
-test("propagates a subprocess exit after successful test assertions", async () => {
-  const node = Bun.which("node");
-  expect(node).not.toBeNull();
-  const root = await temporaryDirectory("codex-security-shard-exit-");
-  const completed = join(root, "assertion-completed");
-  try {
-    await mkdir(join(root, "scripts"));
-    await mkdir(join(root, "tests-ts"));
-    await copyRunner(root);
-    // Exercise the two-digit selector used by Windows CI without extra processes.
-    await Promise.all(
-      Array.from({ length: 13 }, (_, index) =>
-        writeFile(join(root, "tests-ts", `earlier-${index}.test.ts`), ""),
-      ),
-    );
-    await writeFile(
-      join(root, "tests-ts", "probe.test.ts"),
-      `import { writeFileSync } from "node:fs";
-import { afterAll, expect, test } from "bun:test";
-test("completed shard assertion", () => {
-  expect(1).toBe(1);
-  writeFileSync(${JSON.stringify(completed)}, "completed");
-});
-afterAll(() => { process.exit(7); });
-`,
-    );
+  await writeFile(
+    join(root, "tests-ts", "windows-machine-policy.test.ts"),
+    'throw new Error("Machine policy test must run separately");\n',
+  );
+  const executed: string[] = [];
+  for (let shard = 1; shard <= count; shard++) {
+    await writeFile(executionLog, "");
     const child = Bun.spawn({
       cmd: [
         node!,
         "--experimental-strip-types",
         join(root, "scripts", "run-ci-tests.mts"),
-        "14/14",
+        `${shard}/${count}`,
       ],
       env: {
         ...process.env,
@@ -266,12 +144,136 @@ afterAll(() => { process.exit(7); });
       timeout: 30_000,
       windowsHide: true,
     });
-    const { status, stderr } = await readSubprocess(child);
-    expect(await readFile(completed, "utf8")).toBe("completed");
-    expect(status, stderr).toBe(7);
-  } finally {
-    await rm(root, { recursive: true, force: true });
+    const { status, stdout, stderr } = await readSubprocess(child);
+    expect(status, stderr).toBe(0);
+    const shardFiles = (await readFile(executionLog, "utf8"))
+      .trim()
+      .split("\n");
+    expect(stdout).toContain(
+      `Test shard ${shard}/${count}: ${shardFiles.sort().join(" ")}`,
+    );
+    executed.push(...shardFiles);
   }
+  expect(executed.sort()).toEqual(files.sort());
+});
+
+test("rejects an empty shard while allowing a nonempty shard with the same count", async () => {
+  const node = Bun.which("node");
+  expect(node).not.toBeNull();
+  await using temp = await scopedTemporaryDirectory(
+    "codex-security-empty-shard-",
+  );
+  const root = join(temp.path, "sdk", "typescript");
+
+  await mkdir(join(root, "scripts"), { recursive: true });
+  await mkdir(join(root, "tests-ts"));
+  await copyRunner(root);
+  const worker = "deep-scan-worker-shutdown.test.ts";
+  await copyFile(
+    new URL(worker, import.meta.url),
+    join(root, "tests-ts", worker),
+  );
+  const mcpApp = join(temp.path, "plugins", "codex-security", "mcp-app");
+  const executor = join(mcpApp, "tests", "test_deep_scan_executor.ts");
+  const executed = join(root, "worker-ran");
+  await mkdir(dirname(executor), { recursive: true });
+  await writeFile(join(mcpApp, "package.json"), '{"type":"module"}\n');
+  await writeFile(
+    executor,
+    `import { writeFileSync } from "node:fs";
+import { test } from "node:test";
+test("Deep worker lifecycle", () => writeFileSync(${JSON.stringify(executed)}, "ran"));\n`,
+  );
+  await writeFile(
+    join(root, "tests-ts", "windows-machine-policy.test.ts"),
+    'throw new Error("Machine policy test must run separately");\n',
+  );
+  for (const [shard, separateMcp, runsWorker] of [
+    [1, false, true],
+    [2, false, false],
+    [1, true, process.platform !== "linux"],
+  ] as const) {
+    await rm(executed, { force: true });
+    const child = Bun.spawn({
+      cmd: [
+        node!,
+        "--experimental-strip-types",
+        join(root, "scripts", "run-ci-tests.mts"),
+        `${shard}/2`,
+        "-t",
+        "Deep worker lifecycle",
+      ],
+      env: {
+        ...process.env,
+        CODEX_SECURITY_TEST_MCP_WORKERS_SEPARATE: String(separateMcp),
+        PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    const { status, stdout, stderr } = await readSubprocess(child);
+    expect(status, stderr).toBe(shard === 1 ? 0 : 1);
+    expect(await Bun.file(executed).exists()).toBe(runsWorker);
+    if (shard === 1) {
+      expect(stdout).toContain(`Test shard 1/2: ${worker}`);
+    } else {
+      expect(stderr).toContain(`Test shard ${shard}/2 is empty.`);
+    }
+  }
+});
+
+test("propagates a subprocess exit after successful test assertions", async () => {
+  const node = Bun.which("node");
+  expect(node).not.toBeNull();
+  await using temp = await scopedTemporaryDirectory(
+    "codex-security-shard-exit-",
+  );
+  const root = temp.path;
+  const completed = join(root, "assertion-completed");
+
+  await mkdir(join(root, "scripts"));
+  await mkdir(join(root, "tests-ts"));
+  await copyRunner(root);
+  // Exercise the two-digit selector used by Windows CI without extra processes.
+  await Promise.all(
+    Array.from({ length: 13 }, (_, index) =>
+      writeFile(join(root, "tests-ts", `earlier-${index}.test.ts`), ""),
+    ),
+  );
+  await writeFile(
+    join(root, "tests-ts", "probe.test.ts"),
+    `import { writeFileSync } from "node:fs";
+import { afterAll, expect, test } from "bun:test";
+test("completed shard assertion", () => {
+  expect(1).toBe(1);
+  writeFileSync(${JSON.stringify(completed)}, "completed");
+});
+afterAll(() => { process.exit(7); });
+`,
+  );
+  const child = Bun.spawn({
+    cmd: [
+      node!,
+      "--experimental-strip-types",
+      join(root, "scripts", "run-ci-tests.mts"),
+      "14/14",
+    ],
+    env: {
+      ...process.env,
+      PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  const { status, stderr } = await readSubprocess(child);
+  expect(await readFile(completed, "utf8")).toBe("completed");
+  expect(status, stderr).toBe(7);
 });
 
 const defaultTimeoutMs = process.platform === "win32" ? "120000" : "30000";
@@ -373,8 +375,10 @@ test("synthetic report probe --timeout=5000", () => {
 );
 
 test("preserves the configured timeout in isolated test subprocesses", async () => {
-  const directory = await temporaryDirectory("codex-security-test-timeout-");
-  const fixture = join(directory, "isolated.test.ts");
+  await using temp = await scopedTemporaryDirectory(
+    "codex-security-test-timeout-",
+  );
+  const fixture = join(temp.path, "isolated.test.ts");
   const helper = new URL("./support/test-subprocess.ts", import.meta.url).href;
   await writeFile(
     fixture,
@@ -387,22 +391,18 @@ test("isolated timeout", async () => {
 `,
   );
 
-  try {
-    const child = Bun.spawn({
-      cmd: [process.execPath, "test", "--timeout", "30000", fixture],
-      env: { ...process.env, CODEX_SECURITY_TEST_TIMEOUT_MS: "100" },
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "pipe",
-      timeout: 30_000,
-      windowsHide: true,
-    });
-    const { status, stderr } = await readSubprocess(child);
-    expect(status, stderr).toBe(1);
-    expect(stderr).toContain("this test timed out after 100ms");
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  const child = Bun.spawn({
+    cmd: [process.execPath, "test", "--timeout", "30000", fixture],
+    env: { ...process.env, CODEX_SECURITY_TEST_TIMEOUT_MS: "100" },
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "pipe",
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  const { status, stderr } = await readSubprocess(child);
+  expect(status, stderr).toBe(1);
+  expect(stderr).toContain("this test timed out after 100ms");
 });
 
 function runMcpShard(root: string, shard: number, count: number) {
@@ -423,41 +423,39 @@ function runMcpShard(root: string, shard: number, count: number) {
 }
 
 test("MCP shards run each literal test filename once and propagate failures", async () => {
-  const root = await temporaryDirectory("mcp-shard-");
+  await using temp = await scopedTemporaryDirectory("mcp-shard-");
+  const root = temp.path;
   const tests = join(root, "tests");
   await mkdir(tests);
   const files = ["test_route_[ab].ts", "test_route_a.ts", "test_route_b.ts"];
-  try {
-    for (const file of files) {
-      await writeFile(
-        join(tests, file),
-        [
-          'import { appendFileSync } from "node:fs";',
-          'import { test } from "node:test";',
-          `test(${JSON.stringify(file)}, () => {`,
-          `  appendFileSync("executed.txt", ${JSON.stringify(file + "\n")});`,
-          file === files[0]
-            ? '  throw new Error("intentional test failure");'
-            : "",
-          "});",
-        ].join("\n"),
-      );
-    }
-    const statuses = [];
-    for (const shard of [1, 2]) {
-      const { status } = await runMcpShard(root, shard, 2);
-      statuses.push(status);
-    }
-    expect(statuses.sort()).toEqual([0, 1]);
-    expect(
-      (await readFile(join(root, "executed.txt"), "utf8"))
-        .trim()
-        .split("\n")
-        .sort(),
-    ).toEqual(files.sort());
-  } finally {
-    await rm(root, { recursive: true, force: true });
+
+  for (const file of files) {
+    await writeFile(
+      join(tests, file),
+      [
+        'import { appendFileSync } from "node:fs";',
+        'import { test } from "node:test";',
+        `test(${JSON.stringify(file)}, () => {`,
+        `  appendFileSync("executed.txt", ${JSON.stringify(file + "\n")});`,
+        file === files[0]
+          ? '  throw new Error("intentional test failure");'
+          : "",
+        "});",
+      ].join("\n"),
+    );
   }
+  const statuses = [];
+  for (const shard of [1, 2]) {
+    const { status } = await runMcpShard(root, shard, 2);
+    statuses.push(status);
+  }
+  expect(statuses.sort()).toEqual([0, 1]);
+  expect(
+    (await readFile(join(root, "executed.txt"), "utf8"))
+      .trim()
+      .split("\n")
+      .sort(),
+  ).toEqual(files.sort());
 });
 
 test.skipIf(process.platform !== "linux")(

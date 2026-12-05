@@ -121,40 +121,36 @@ test.each([undefined, "", " \t", "synthetic-primary"])(
   async (primary) => {
     const f = await fixture();
     const finding = f.document.findings[0]!;
-    const request = spyOn(globalThis, "fetch").mockResolvedValue(
+    using request = spyOn(globalThis, "fetch").mockResolvedValue(
       Response.json({
         model: EMBEDDING_MODEL,
         data: [{ index: 0, embedding: vector }],
       }),
     );
-    try {
-      const local = new LocalDeduplication(
-        {
-          ...f.environment,
-          OPENAI_API_KEY: primary,
-          CODEX_API_KEY: "synthetic-secondary",
-        },
-        { repositoryId: f.targetId },
-        f.repository,
-        undefined,
-        async (_options, _args, input) =>
-          JSON.parse(input!).action === "prepare"
-            ? JSON.parse(
-                JSON.stringify({
-                  cacheKeys: { [finding.findingId]: "synthetic-cache-key" },
-                  findingsToEmbed: [finding],
-                }),
-              )
-            : {},
-      );
-      await local.prepare([finding], f.targetId);
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(request.mock.calls[0]![1]?.headers).toMatchObject({
-        Authorization: `Bearer ${primary?.trim() ? primary : "synthetic-secondary"}`,
-      });
-    } finally {
-      request.mockRestore();
-    }
+    const local = new LocalDeduplication(
+      {
+        ...f.environment,
+        OPENAI_API_KEY: primary,
+        CODEX_API_KEY: "synthetic-secondary",
+      },
+      { repositoryId: f.targetId },
+      f.repository,
+      undefined,
+      async (_options, _args, input) =>
+        JSON.parse(input!).action === "prepare"
+          ? JSON.parse(
+              JSON.stringify({
+                cacheKeys: { [finding.findingId]: "synthetic-cache-key" },
+                findingsToEmbed: [finding],
+              }),
+            )
+          : {},
+    );
+    await local.prepare([finding], f.targetId);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![1]?.headers).toMatchObject({
+      Authorization: `Bearer ${primary?.trim() ? primary : "synthetic-secondary"}`,
+    });
   },
 );
 
@@ -267,7 +263,7 @@ test("local dedupe indexes a sealed directory, reuses vectors and never calls th
 test("saved-scan dedupe observes built-in embedding batches and skips cached embeddings", async () => {
   const f = await fixture();
   const observations: EmbeddingUsageObservation[] = [];
-  const request = spyOn(globalThis, "fetch").mockResolvedValue(
+  using request = spyOn(globalThis, "fetch").mockResolvedValue(
     Response.json({
       model: EMBEDDING_MODEL,
       data: f.document.findings.map((_, index) => ({
@@ -287,28 +283,24 @@ test("saved-scan dedupe observes built-in embedding batches and skips cached emb
     reviewer: emptyNeighborhoodReviewer(),
     fetch: rejecting("Unexpected findings HTTP call"),
   };
-  try {
-    const first = await deduplicateScanDirectoryInternal(
-      f.scanDir,
-      options,
-      dependencies,
-    );
-    expect(first.deduplicationStatus).toBe("completed");
-    expect(observations).toEqual([
-      {
-        model: EMBEDDING_MODEL,
-        inputCount: f.document.findings.length,
-        inputTokens: 41,
-        outcome: "completed",
-        durationMs: expect.any(Number),
-      },
-    ]);
-    await deduplicateScanDirectoryInternal(f.scanDir, options, dependencies);
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(observations).toHaveLength(1);
-  } finally {
-    request.mockRestore();
-  }
+  const first = await deduplicateScanDirectoryInternal(
+    f.scanDir,
+    options,
+    dependencies,
+  );
+  expect(first.deduplicationStatus).toBe("completed");
+  expect(observations).toEqual([
+    {
+      model: EMBEDDING_MODEL,
+      inputCount: f.document.findings.length,
+      inputTokens: 41,
+      outcome: "completed",
+      durationMs: expect.any(Number),
+    },
+  ]);
+  await deduplicateScanDirectoryInternal(f.scanDir, options, dependencies);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(observations).toHaveLength(1);
 });
 
 test("saved-scan local review persists a group with an existing repository finding", async () => {
@@ -987,36 +979,32 @@ test("cancellation at embedding admission does not start the adapter", async () 
   const addEventListener = controller.signal.addEventListener.bind(
     controller.signal,
   );
-  const listener = spyOn(
+  using _listener = spyOn(
     controller.signal,
     "addEventListener",
   ).mockImplementation((...args: Parameters<typeof addEventListener>) => {
     addEventListener(...args);
     if (prepared && args[0] === "abort") controller.abort(reason);
   });
-  try {
-    const local = new LocalDeduplication(
-      f.environment,
-      { repositoryId: f.targetId },
-      f.repository,
-      controller.signal,
-      async () => {
-        prepared = true;
-        return JSON.parse(
-          JSON.stringify({
-            cacheKeys: { [finding.findingId]: "synthetic-cache-key" },
-            findingsToEmbed: [finding],
-          }),
-        );
-      },
-      f.embedding,
-    );
-    await expect(local.prepare([finding], f.targetId)).rejects.toBe(reason);
-    await nextTurn();
-    expect(f.embed).not.toHaveBeenCalled();
-  } finally {
-    listener.mockRestore();
-  }
+  const local = new LocalDeduplication(
+    f.environment,
+    { repositoryId: f.targetId },
+    f.repository,
+    controller.signal,
+    async () => {
+      prepared = true;
+      return JSON.parse(
+        JSON.stringify({
+          cacheKeys: { [finding.findingId]: "synthetic-cache-key" },
+          findingsToEmbed: [finding],
+        }),
+      );
+    },
+    f.embedding,
+  );
+  await expect(local.prepare([finding], f.targetId)).rejects.toBe(reason);
+  await nextTurn();
+  expect(f.embed).not.toHaveBeenCalled();
 });
 
 test.each(["resolve", "reject"])(
@@ -1230,47 +1218,43 @@ test("local embeddings preserve an endpoint from a copied Windows environment", 
   const f = await fixture();
   const finding = f.document.findings[0]!;
   const endpoint = "https://synthetic.invalid/embeddings";
-  const request = spyOn(globalThis, "fetch").mockResolvedValue(
+  using request = spyOn(globalThis, "fetch").mockResolvedValue(
     Response.json({
       model: EMBEDDING_MODEL,
       data: [{ index: 0, embedding: vector }],
     }),
   );
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  let local: LocalDeduplication;
   try {
-    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-    let local: LocalDeduplication;
-    try {
-      // Only construction reads the copied environment; restore before async work.
-      Object.defineProperty(process, "platform", { value: "win32" });
-      local = new LocalDeduplication(
-        {
-          ...f.environment,
-          codex_security_embeddings_url: endpoint,
-          openai_api_key: "synthetic-key",
-        },
-        { repositoryId: f.targetId },
-        f.repository,
-        undefined,
-        async (_options, _args, input) =>
-          JSON.parse(input!).action === "prepare"
-            ? JSON.parse(
-                JSON.stringify({
-                  cacheKeys: { [finding.findingId]: "synthetic-key" },
-                  findingsToEmbed: [finding],
-                }),
-              )
-            : {},
-      );
-    } finally {
-      Object.defineProperty(process, "platform", platform);
-    }
-    await local.prepare([finding], f.targetId);
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[0]![0]).toBe(endpoint);
-    expect(request.mock.calls[0]![1]?.headers).toMatchObject({
-      Authorization: "Bearer synthetic-key",
-    });
+    // Only construction reads the copied environment; restore before async work.
+    Object.defineProperty(process, "platform", { value: "win32" });
+    local = new LocalDeduplication(
+      {
+        ...f.environment,
+        codex_security_embeddings_url: endpoint,
+        openai_api_key: "synthetic-key",
+      },
+      { repositoryId: f.targetId },
+      f.repository,
+      undefined,
+      async (_options, _args, input) =>
+        JSON.parse(input!).action === "prepare"
+          ? JSON.parse(
+              JSON.stringify({
+                cacheKeys: { [finding.findingId]: "synthetic-key" },
+                findingsToEmbed: [finding],
+              }),
+            )
+          : {},
+    );
   } finally {
-    request.mockRestore();
+    Object.defineProperty(process, "platform", platform);
   }
+  await local.prepare([finding], f.targetId);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls[0]![0]).toBe(endpoint);
+  expect(request.mock.calls[0]![1]?.headers).toMatchObject({
+    Authorization: "Bearer synthetic-key",
+  });
 });

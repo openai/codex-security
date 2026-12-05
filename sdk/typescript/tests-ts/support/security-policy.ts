@@ -11,10 +11,7 @@ import {
   type SecurityPolicyStageResult,
 } from "../../src/security-policy.js";
 import { PLUGIN_ROOT } from "../plugin-root.js";
-import {
-  createTemporaryDirectories,
-  temporaryDirectory,
-} from "./temporary-directories.js";
+import { createTemporaryDirectories } from "./temporary-directories.js";
 
 export const POLICY =
   "# Security Policy\n\n## Security Invariants\n\nRequests must be authorized before reading another account's records.\n";
@@ -86,15 +83,14 @@ export function stageResult(
 }
 
 export function createPolicyTestFixtures() {
-  const directories = createTemporaryDirectories();
+  const directories = createTemporaryDirectories(true);
   return {
     async fixture() {
-      const root = await temporaryDirectory("codex-security-policy-", true);
+      const root = await directories.create("codex-security-policy-");
       const repository = join(root, "repository");
       const outputDir = join(root, "policy");
       await mkdir(repository);
       await mkdir(outputDir, { mode: 0o700 });
-      directories.track(root);
       return {
         root,
         repository,

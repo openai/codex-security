@@ -766,21 +766,19 @@ describe("plugin runtime preparation", () => {
     ).rejects.toBeInstanceOf(LocalPluginBootstrapError);
 
     const cause = new Error("Synthetic manifest read failure.");
-    const manifestRead = spyOn(fsPromises, "readFile").mockRejectedValue(cause);
-    try {
-      for (const operation of [
-        () => pluginMetadata(source),
-        () => resolvePluginPath(source, workspace),
-      ]) {
-        const result = operation();
-        await expect(result).rejects.toBeInstanceOf(LocalPluginBootstrapError);
-        await expect(result).rejects.toMatchObject({
-          message: `Invalid Codex plugin directory: ${source}`,
-          cause,
-        });
-      }
-    } finally {
-      manifestRead.mockRestore();
+    using _manifestRead = spyOn(fsPromises, "readFile").mockRejectedValue(
+      cause,
+    );
+    for (const operation of [
+      () => pluginMetadata(source),
+      () => resolvePluginPath(source, workspace),
+    ]) {
+      const result = operation();
+      await expect(result).rejects.toBeInstanceOf(LocalPluginBootstrapError);
+      await expect(result).rejects.toMatchObject({
+        message: `Invalid Codex plugin directory: ${source}`,
+        cause,
+      });
     }
   });
 
@@ -1463,7 +1461,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
     const cause = new Error("Synthetic manifest read failure.");
     const originalReadFile = fsPromises.readFile;
-    const manifestRead = spyOn(fsPromises, "readFile").mockImplementation(((
+    using _manifestRead = spyOn(fsPromises, "readFile").mockImplementation(((
       ...args: Parameters<typeof originalReadFile>
     ) => {
       if (
@@ -1474,20 +1472,16 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       return Reflect.apply(originalReadFile, fsPromises, args);
     }) as typeof originalReadFile);
-    try {
-      for (const operation of [
-        () => extractPluginZip(archive, join(root, "failed-extract")),
-        () => resolvePluginPath(archive, join(root, "bootstrap")),
-      ]) {
-        const result = operation();
-        await expect(result).rejects.toBeInstanceOf(LocalPluginBootstrapError);
-        await expect(result).rejects.toMatchObject({
-          message: expect.stringContaining("Invalid Codex plugin directory:"),
-          cause,
-        });
-      }
-    } finally {
-      manifestRead.mockRestore();
+    for (const operation of [
+      () => extractPluginZip(archive, join(root, "failed-extract")),
+      () => resolvePluginPath(archive, join(root, "bootstrap")),
+    ]) {
+      const result = operation();
+      await expect(result).rejects.toBeInstanceOf(LocalPluginBootstrapError);
+      await expect(result).rejects.toMatchObject({
+        message: expect.stringContaining("Invalid Codex plugin directory:"),
+        cause,
+      });
     }
   });
 
@@ -2496,7 +2490,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     );
     const originalStat = fsPromises.stat;
     const firstExactIdentity = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
-    const inspectMarketplaces = spyOn(fsPromises, "stat").mockImplementation(
+    using _inspectMarketplaces = spyOn(fsPromises, "stat").mockImplementation(
       async (path, options = undefined) => {
         const stats = await originalStat(path, options as never);
         const value = String(path);
@@ -2519,13 +2513,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     );
     const config = { model: "comparison-model" };
 
-    try {
-      expect(await preserveCodexSecurityPluginRegistration(home, config)).toBe(
-        config,
-      );
-    } finally {
-      inspectMarketplaces.mockRestore();
-    }
+    expect(await preserveCodexSecurityPluginRegistration(home, config)).toBe(
+      config,
+    );
   });
 
   test("refreshes the prior bundle before using new runtime helpers", async () => {
@@ -3249,25 +3239,21 @@ describe("runtime directories and plugin Python boundary", () => {
         new Error(`${code}: ${detail}, mkdir '${home}'`),
         { code },
       );
-      const createDirectory = spyOn(fsPromises, "mkdir").mockRejectedValue(
+      using _createDirectory = spyOn(fsPromises, "mkdir").mockRejectedValue(
         cause,
       );
-      try {
-        const failure = await prepareCodexSecurityCredentialHome(
-          environment,
-        ).then(
-          () => null,
-          (error: Error) => error,
-        );
-        expect(failure?.name).toBe("OutputDirectoryError");
-        expect(failure?.message).toContain(cause.message);
-        expect(failure?.cause).toBe(cause);
-        expect(failure?.message.includes("CODEX_SECURITY_STATE_DIR")).toBe(
-          permissionFailure,
-        );
-      } finally {
-        createDirectory.mockRestore();
-      }
+      const failure = await prepareCodexSecurityCredentialHome(
+        environment,
+      ).then(
+        () => null,
+        (error: Error) => error,
+      );
+      expect(failure?.name).toBe("OutputDirectoryError");
+      expect(failure?.message).toContain(cause.message);
+      expect(failure?.cause).toBe(cause);
+      expect(failure?.message.includes("CODEX_SECURITY_STATE_DIR")).toBe(
+        permissionFailure,
+      );
     },
   );
 
@@ -3716,7 +3702,7 @@ describe("runtime directories and plugin Python boundary", () => {
     const stale = new Date(Date.now() - 10 * 60_000);
     const lock = await plantCredentialHomeLock(home, process.pid, stale);
     const controller = new AbortController();
-    const inspectOwner = spyOn(process, "kill").mockImplementation((() => {
+    using inspectOwner = spyOn(process, "kill").mockImplementation((() => {
       controller.abort();
       const error = new Error(
         "operation not permitted",
@@ -3725,15 +3711,11 @@ describe("runtime directories and plugin Python boundary", () => {
       throw error;
     }) as typeof process.kill);
 
-    try {
-      await expect(
-        acquireCodexSecurityCredentialHomeLock(home, controller.signal),
-      ).rejects.toMatchObject({ name: "AbortError" });
-      expect(inspectOwner).toHaveBeenCalledWith(process.pid, 0);
-      expect(existsSync(lock)).toBe(true);
-    } finally {
-      inspectOwner.mockRestore();
-    }
+    await expect(
+      acquireCodexSecurityCredentialHomeLock(home, controller.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(inspectOwner).toHaveBeenCalledWith(process.pid, 0);
+    expect(existsSync(lock)).toBe(true);
   });
 
   testPosix(
@@ -4265,38 +4247,30 @@ describe("runtime directories and plugin Python boundary", () => {
           "print(json.dumps({'git': completed.args[0], 'path': os.environ.get('PATH'), 'binding': os.environ.get('CODEX_SECURITY_GIT')}))",
         ].join("\n"),
       );
-      const currentDirectory = spyOn(process, "cwd").mockReturnValue(
+      using _currentDirectory = spyOn(process, "cwd").mockReturnValue(
         launchHome,
       );
-      try {
-        const environment = {
-          PATH: [untrustedBin, hostBin].join(delimiter),
-          GIT_SSH_COMMAND: "synthetic-ssh",
-        };
-        const result = await runWorkbench(
-          {
-            python,
-            pluginRoot,
-            environment: bound
-              ? environmentWithGit(
-                  environment,
-                  await inspectTrustedExecutable(
-                    "git",
-                    environment,
-                    repository,
-                  ),
-                )
-              : environment,
-          },
-          [repository],
-        );
-        expect(result["git"]).toBe(trustedGit);
-        expect(result["binding"]).toBe(bound ? trustedGit : null);
-        if (bound) expect(result["path"]).toBe(hostBin);
-        expect(existsSync(marker)).toBe(false);
-      } finally {
-        currentDirectory.mockRestore();
-      }
+      const environment = {
+        PATH: [untrustedBin, hostBin].join(delimiter),
+        GIT_SSH_COMMAND: "synthetic-ssh",
+      };
+      const result = await runWorkbench(
+        {
+          python,
+          pluginRoot,
+          environment: bound
+            ? environmentWithGit(
+                environment,
+                await inspectTrustedExecutable("git", environment, repository),
+              )
+            : environment,
+        },
+        [repository],
+      );
+      expect(result["git"]).toBe(trustedGit);
+      expect(result["binding"]).toBe(bound ? trustedGit : null);
+      if (bound) expect(result["path"]).toBe(hostBin);
+      expect(existsSync(marker)).toBe(false);
     },
   );
 
@@ -4879,8 +4853,8 @@ describe("runtime directories and plugin Python boundary", () => {
         const failure = new Error("Synthetic output chmod failure");
         const originalChmod = fsPromises.chmod;
         let allocated: string | undefined;
-        const umask = spyOn(process, "umask").mockReturnValue(0o777);
-        const chmodFailure = spyOn(fsPromises, "chmod").mockImplementation(
+        using _umask = spyOn(process, "umask").mockReturnValue(0o777);
+        using _chmodFailure = spyOn(fsPromises, "chmod").mockImplementation(
           async (path, mode) => {
             if (typeof path === "string" && dirname(path) === root) {
               allocated = path;
@@ -4892,22 +4866,17 @@ describe("runtime directories and plugin Python boundary", () => {
             return originalChmod(path, mode);
           },
         );
-        try {
-          await expect(prepare(undefined, "repo", root)).rejects.toBe(failure);
-          expect(allocated).toBeDefined();
-          if (allocated === undefined)
-            throw new Error("Output was not allocated");
-          expect(await readdir(root)).toEqual(
-            nonempty ? [basename(allocated)] : [],
+        await expect(prepare(undefined, "repo", root)).rejects.toBe(failure);
+        expect(allocated).toBeDefined();
+        if (allocated === undefined)
+          throw new Error("Output was not allocated");
+        expect(await readdir(root)).toEqual(
+          nonempty ? [basename(allocated)] : [],
+        );
+        if (nonempty) {
+          expect(await readFile(join(allocated, "keep.txt"), "utf8")).toBe(
+            "keep me\n",
           );
-          if (nonempty) {
-            expect(await readFile(join(allocated, "keep.txt"), "utf8")).toBe(
-              "keep me\n",
-            );
-          }
-        } finally {
-          chmodFailure.mockRestore();
-          umask.mockRestore();
         }
       }
     },

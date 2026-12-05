@@ -9,6 +9,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { deepScanTestDependencies } from "./support/api-client.js";
 import { InternalSecurity } from "./support/internal-security.js";
 import { VERSION } from "../src/version.js";
 import { requestMetadata } from "./support/request-metadata.js";
@@ -141,6 +142,7 @@ describe("delegated scan attribution", () => {
               },
             },
             {
+              ...deepScanTestDependencies,
               environment: {
                 PATH: gitDirectory,
                 GIT_SSH_COMMAND: `synthetic-${surface}-ssh`,

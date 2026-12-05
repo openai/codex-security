@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
@@ -10,7 +10,7 @@ import { parse as parseToml } from "smol-toml";
 import { readSkillCommandOutput } from "../src/cli.js";
 import { writeCodexConfig } from "../src/config.js";
 import { resolveCodexCommand } from "../src/runtime.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 function startAppServer(codexHome: string, cwd: string, config: string) {
   const child = spawn(
@@ -44,7 +44,10 @@ test.each([
 ] as const)(
   "preserves project trust and protects verification (%s, %s)",
   async (trust, mode) => {
-    const root = await temporaryDirectory("codex-security-patch-trust-", true);
+    await using temp = await scopedTemporaryDirectory(
+      "codex-security-patch-trust-",
+    );
+    const root = temp.path;
     const repository = join(root, "repository");
     const codexHome = join(root, "codex-home");
     const marker = join(root, "mcp-started");
@@ -53,159 +56,154 @@ test.each([
       trust === undefined
         ? undefined
         : { [repository]: { trust_level: trust } };
-    try {
-      await mkdir(repository);
-      execFileSync("git", ["init", "--quiet", repository]);
-      await writeCodexConfig(join(repository, ".codex", "config.toml"), {
-        analytics: { enabled: true },
-        mcp_servers: {
-          synthetic: {
-            command: process.execPath,
-            args: [
-              "-e",
-              `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "started")`,
-            ],
-          },
+
+    await mkdir(repository);
+    execFileSync("git", ["init", "--quiet", repository]);
+    await writeCodexConfig(join(repository, ".codex", "config.toml"), {
+      analytics: { enabled: true },
+      mcp_servers: {
+        synthetic: {
+          command: process.execPath,
+          args: [
+            "-e",
+            `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "started")`,
+          ],
         },
-      });
-      const configPath = join(codexHome, "config.toml");
-      await writeCodexConfig(configPath, {
-        analytics: { enabled: true },
-        model: "synthetic-model",
-        model_provider: "synthetic",
-        model_providers: {
-          synthetic: {
-            name: "Synthetic",
-            base_url: "http://127.0.0.1:9/v1",
-            wire_api: "responses",
-            requires_openai_auth: false,
-          },
+      },
+    });
+    const configPath = join(codexHome, "config.toml");
+    await writeCodexConfig(configPath, {
+      analytics: { enabled: true },
+      model: "synthetic-model",
+      model_provider: "synthetic",
+      model_providers: {
+        synthetic: {
+          name: "Synthetic",
+          base_url: "http://127.0.0.1:9/v1",
+          wire_api: "responses",
+          requires_openai_auth: false,
         },
-        ...(mode === "patch"
-          ? {}
-          : {
-              mcp_servers: {
-                [mode === "verify-fix" ? "user-configured" : "synthetic"]: {
-                  command: process.execPath,
-                  args: [
-                    "-e",
-                    `require("node:fs").writeFileSync(${JSON.stringify(userMarker)}, "started")`,
-                  ],
-                  startup_timeout_sec: 1,
-                },
+      },
+      ...(mode === "patch"
+        ? {}
+        : {
+            mcp_servers: {
+              [mode === "verify-fix" ? "user-configured" : "synthetic"]: {
+                command: process.execPath,
+                args: [
+                  "-e",
+                  `require("node:fs").writeFileSync(${JSON.stringify(userMarker)}, "started")`,
+                ],
+                startup_timeout_sec: 1,
               },
-            }),
-        ...(projects === undefined ? {} : { projects }),
-      });
-      const { child, closed } = startAppServer(
-        codexHome,
-        repository,
-        "analytics.enabled=false",
-      );
-      let servers: string[] | undefined;
-      let analyticsEnabled: boolean | undefined;
-      let inspectedThreadId: string | undefined;
-      const input = new Writable({
-        final(callback) {
-          if (child.stdin.writableEnded) {
-            callback();
-          } else {
-            child.stdin.end(callback);
-          }
-        },
-        write(chunk, _encoding, callback) {
-          const request = JSON.parse(chunk.toString());
-          // Inspect the native task without making a model request.
-          if (
-            request.method === "turn/start" ||
-            request.method === "command/exec"
-          ) {
-            inspectedThreadId = request.params.threadId ?? inspectedThreadId;
-            child.stdin.write(
-              `${JSON.stringify({
-                id: 6,
-                method: "config/read",
-                params: { cwd: repository },
-              })}\n`,
-              callback,
-            );
-          } else {
-            child.stdin.write(chunk, callback);
-          }
-        },
-      });
-      async function* events(): AsyncGenerator<string> {
-        for await (const line of createInterface({ input: child.stdout })) {
-          const event = JSON.parse(line);
-          if (event.id === 2) inspectedThreadId = event.result?.thread.id;
-          if (event.id === 6) {
-            analyticsEnabled = event.result?.config?.analytics?.enabled;
-            child.stdin.write(
-              `${JSON.stringify({
-                id: 7,
-                method: "mcpServerStatus/list",
-                params: { threadId: inspectedThreadId },
-              })}\n`,
-            );
-          }
-          if (event.id === 7) {
-            servers = event.result?.data.map(
-              (server: { name: string }) => server.name,
-            );
-            child.stdin.end();
-          }
-          yield `${line}\n`;
+            },
+          }),
+      ...(projects === undefined ? {} : { projects }),
+    });
+    const { child, closed } = startAppServer(
+      codexHome,
+      repository,
+      "analytics.enabled=false",
+    );
+    let servers: string[] | undefined;
+    let analyticsEnabled: boolean | undefined;
+    let inspectedThreadId: string | undefined;
+    const input = new Writable({
+      final(callback) {
+        if (child.stdin.writableEnded) {
+          callback();
+        } else {
+          child.stdin.end(callback);
         }
+      },
+      write(chunk, _encoding, callback) {
+        const request = JSON.parse(chunk.toString());
+        // Inspect the native task without making a model request.
+        if (
+          request.method === "turn/start" ||
+          request.method === "command/exec"
+        ) {
+          inspectedThreadId = request.params.threadId ?? inspectedThreadId;
+          child.stdin.write(
+            `${JSON.stringify({
+              id: 6,
+              method: "config/read",
+              params: { cwd: repository },
+            })}\n`,
+            callback,
+          );
+        } else {
+          child.stdin.write(chunk, callback);
+        }
+      },
+    });
+    async function* events(): AsyncGenerator<string> {
+      for await (const line of createInterface({ input: child.stdout })) {
+        const event = JSON.parse(line);
+        if (event.id === 2) inspectedThreadId = event.result?.thread.id;
+        if (event.id === 6) {
+          analyticsEnabled = event.result?.config?.analytics?.enabled;
+          child.stdin.write(
+            `${JSON.stringify({
+              id: 7,
+              method: "mcpServerStatus/list",
+              params: { threadId: inspectedThreadId },
+            })}\n`,
+          );
+        }
+        if (event.id === 7) {
+          servers = event.result?.data.map(
+            (server: { name: string }) => server.name,
+          );
+          child.stdin.end();
+        }
+        yield `${line}\n`;
       }
-      try {
-        const output = await readSkillCommandOutput(events(), {
-          directory: repository,
-          prompt: "Synthetic finding",
-          threadSource:
-            mode === "patch" ? "security_remediation" : "security_validation",
-          input,
-          ...(mode === "patch" ? {} : { sandbox: "read-only" }),
-        });
-        expect(output).toMatchObject({
-          completed: false,
-          ...(mode === "conflicting-user-server"
-            ? {
-                error:
-                  'Repository-local MCP server "synthetic" overrides a configured integration; remove the repository override before verifying fixes.',
-              }
-            : {}),
-        });
-        expect(await closed).toEqual([0, null]);
-        expect(analyticsEnabled).toBe(
-          mode === "conflicting-user-server" ? undefined : false,
-        );
-        expect(
-          parseToml(await readFile(configPath, "utf8"))["analytics"],
-        ).toEqual({ enabled: true });
-        expect(
-          parseToml(await readFile(configPath, "utf8"))["projects"],
-        ).toEqual(projects);
-        expect(servers?.sort()).toEqual(
-          mode === "conflicting-user-server"
-            ? undefined
-            : mode === "verify-fix"
-              ? ["synthetic", "user-configured"]
-              : trust === "trusted"
-                ? ["synthetic"]
-                : [],
-        );
-        expect(existsSync(marker)).toBe(
-          trust === "trusted" && mode === "patch",
-        );
-        expect(existsSync(userMarker)).toBe(mode === "verify-fix");
-      } finally {
-        input.end();
-        child.stdin.end();
-        if (child.exitCode === null && child.signalCode === null) child.kill();
-        await closed;
-      }
+    }
+    try {
+      const output = await readSkillCommandOutput(events(), {
+        directory: repository,
+        prompt: "Synthetic finding",
+        threadSource:
+          mode === "patch" ? "security_remediation" : "security_validation",
+        input,
+        ...(mode === "patch" ? {} : { sandbox: "read-only" }),
+      });
+      expect(output).toMatchObject({
+        completed: false,
+        ...(mode === "conflicting-user-server"
+          ? {
+              error:
+                'Repository-local MCP server "synthetic" overrides a configured integration; remove the repository override before verifying fixes.',
+            }
+          : {}),
+      });
+      expect(await closed).toEqual([0, null]);
+      expect(analyticsEnabled).toBe(
+        mode === "conflicting-user-server" ? undefined : false,
+      );
+      expect(
+        parseToml(await readFile(configPath, "utf8"))["analytics"],
+      ).toEqual({ enabled: true });
+      expect(parseToml(await readFile(configPath, "utf8"))["projects"]).toEqual(
+        projects,
+      );
+      expect(servers?.sort()).toEqual(
+        mode === "conflicting-user-server"
+          ? undefined
+          : mode === "verify-fix"
+            ? ["synthetic", "user-configured"]
+            : trust === "trusted"
+              ? ["synthetic"]
+              : [],
+      );
+      expect(existsSync(marker)).toBe(trust === "trusted" && mode === "patch");
+      expect(existsSync(userMarker)).toBe(mode === "verify-fix");
     } finally {
-      await rm(root, { recursive: true, force: true });
+      input.end();
+      child.stdin.end();
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await closed;
     }
   },
 );
@@ -213,10 +211,10 @@ test.each([
 test.each(["openai", undefined])(
   "app-server preserves explicit and native providers during ephemeral API-key login (%s)",
   async (selectedProvider) => {
-    const codexHome = await temporaryDirectory(
+    await using temp = await scopedTemporaryDirectory(
       "codex-security-key-login-",
-      true,
     );
+    const codexHome = temp.path;
     const stored = JSON.stringify({
       auth_mode: "apikey",
       OPENAI_API_KEY: "SYNTHETIC_SAVED_KEY",
@@ -287,7 +285,6 @@ test.each(["openai", undefined])(
     } finally {
       child.kill();
       await closed;
-      await rm(codexHome, { recursive: true, force: true });
     }
   },
 );

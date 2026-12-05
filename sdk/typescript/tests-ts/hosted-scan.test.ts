@@ -101,38 +101,34 @@ test.each([false, true])(
   "owner failure preserves the completed hosted scan (cancel=%p)",
   async (cancel) => {
     const controller = new AbortController();
-    const suggestion = spyOn(
+    using _suggestion = spyOn(
       ownerSuggestions,
       "suggestOwnersInternal",
     ).mockImplementation(async () => {
       if (cancel) controller.abort();
       throw new Error("Synthetic owner-stage failure");
     });
-    try {
-      const input = await fixture();
-      const executor = draftExecutor();
-      const result = await runHostedScan(
-        { ...input, ownerSuggestions: true },
-        {
-          executor,
-          signal: controller.signal,
-        },
-      );
-      expect(result.status).toBe("completed");
-      expect(result).toHaveProperty(
-        "ownerSuggestionsError",
-        "Synthetic owner-stage failure",
-      );
-      expect(executor.run).toHaveBeenCalledTimes(1);
-      expect(
-        result.artifacts.some(({ path }) => path === "owner-suggestions.json"),
-      ).toBe(false);
-      expect(
-        await readJson(join(input.outputDirectory, "scan-manifest.json")),
-      ).toHaveProperty("scan.status", "completed");
-    } finally {
-      suggestion.mockRestore();
-    }
+    const input = await fixture();
+    const executor = draftExecutor();
+    const result = await runHostedScan(
+      { ...input, ownerSuggestions: true },
+      {
+        executor,
+        signal: controller.signal,
+      },
+    );
+    expect(result.status).toBe("completed");
+    expect(result).toHaveProperty(
+      "ownerSuggestionsError",
+      "Synthetic owner-stage failure",
+    );
+    expect(executor.run).toHaveBeenCalledTimes(1);
+    expect(
+      result.artifacts.some(({ path }) => path === "owner-suggestions.json"),
+    ).toBe(false);
+    expect(
+      await readJson(join(input.outputDirectory, "scan-manifest.json")),
+    ).toHaveProperty("scan.status", "completed");
   },
 );
 

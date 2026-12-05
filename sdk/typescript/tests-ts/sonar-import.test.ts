@@ -213,7 +213,7 @@ test.skipIf(process.platform !== "linux")(
     const original = files.readlink;
     const target = await files.realpath(options.capture);
     let changeFile: (() => Promise<void>) | undefined;
-    const lookup = spyOn(files, "readlink").mockImplementation((async (
+    using _lookup = spyOn(files, "readlink").mockImplementation((async (
       ...args: Parameters<typeof original>
     ) => {
       if (!String(args[0]).startsWith("/proc/self/fd/"))
@@ -225,22 +225,18 @@ test.skipIf(process.platform !== "linux")(
         code: "EACCES",
       });
     }) as typeof original);
-    try {
-      expect((await prepareSonarImport(selection, deps)).local.read).toBe(1);
-      changeFile = async () => {
-        await files.rename(target, `${target}.original`);
-        await copyFile(`${target}.original`, target);
-      };
-      await expect(prepareSonarImport(selection, deps)).rejects.toThrow(
-        "changed while being opened",
-      );
-      changeFile = () => rm(target);
-      await expect(prepareSonarImport(selection, deps)).rejects.toThrow(
-        "Could not verify the unlinked Sonar capture",
-      );
-    } finally {
-      lookup.mockRestore();
-    }
+    expect((await prepareSonarImport(selection, deps)).local.read).toBe(1);
+    changeFile = async () => {
+      await files.rename(target, `${target}.original`);
+      await copyFile(`${target}.original`, target);
+    };
+    await expect(prepareSonarImport(selection, deps)).rejects.toThrow(
+      "changed while being opened",
+    );
+    changeFile = () => rm(target);
+    await expect(prepareSonarImport(selection, deps)).rejects.toThrow(
+      "Could not verify the unlinked Sonar capture",
+    );
   },
 );
 

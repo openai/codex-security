@@ -425,19 +425,15 @@ test("local reports and findings need only fit in separate JSON strings", () => 
   };
   const stringify = JSON.stringify;
   // Exercise the string boundary in CI without allocating hundreds of MiB.
-  const bounded = spyOn(JSON, "stringify").mockImplementation((...args) => {
+  using _bounded = spyOn(JSON, "stringify").mockImplementation((...args) => {
     const json: string = Reflect.apply(stringify, JSON, args);
     if (json?.length > 4_000) throw new RangeError("Invalid string length");
     return json;
   });
-  try {
-    const snapshot = snapshotNormalizedFindings(input);
-    expect(snapshot.report).toEqual({ padding });
-    expect(snapshot.findings[0]!.evidence.source_data).toEqual({ padding });
-    expect(observations).toEqual(["report", "findings"]);
-  } finally {
-    bounded.mockRestore();
-  }
+  const snapshot = snapshotNormalizedFindings(input);
+  expect(snapshot.report).toEqual({ padding });
+  expect(snapshot.findings[0]!.evidence.source_data).toEqual({ padding });
+  expect(observations).toEqual(["report", "findings"]);
 });
 
 test("local numeric evidence and GitHub batches fit in a 64 MiB Node heap", () => {

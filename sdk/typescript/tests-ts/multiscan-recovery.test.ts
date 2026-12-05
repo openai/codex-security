@@ -304,7 +304,7 @@ describe("multiscan", () => {
       const ledger = join(paths.output, "results.jsonl");
       const originalOpen = filesystem.open;
       let opens = 0;
-      const openSpy = spyOn(filesystem, "open").mockImplementation(
+      using _openSpy = spyOn(filesystem, "open").mockImplementation(
         async (...args: Parameters<typeof originalOpen>) => {
           const ordinal = String(args[0]) === ledger ? ++opens : 0;
           if (ordinal === 1 && failure === "open") await rejectAppend();
@@ -337,18 +337,14 @@ describe("multiscan", () => {
           cost: second ? receiptCost(secondSerialized.resolve) : null,
         });
       }, close);
-      try {
-        await expect(
-          runMultiscan(options(paths, security, { workers: 2 })),
-        ).rejects.toBe(injected);
-        expect(opens).toBe(1);
-        expect(close).toHaveBeenCalledTimes(2);
-        await expect(lstat(join(paths.output, ".lock"))).rejects.toMatchObject({
-          code: "ENOENT",
-        });
-      } finally {
-        openSpy.mockRestore();
-      }
+      await expect(
+        runMultiscan(options(paths, security, { workers: 2 })),
+      ).rejects.toBe(injected);
+      expect(opens).toBe(1);
+      expect(close).toHaveBeenCalledTimes(2);
+      await expect(lstat(join(paths.output, ".lock"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
     },
   );
 
@@ -1862,18 +1858,14 @@ describe("multiscan", () => {
     const configured = options(paths, client(run), {
       config: { pluginPath: join(paths.root, "unused-plugin.zip") },
     });
-    const resolveSpy = spyOn(runtime, "resolvePluginPath");
-    try {
-      expect(await runMultiscan(configured)).toMatchObject({
-        completed: 1,
-        failed: 0,
-        skipped: 0,
-      });
-      expect(resolveSpy).not.toHaveBeenCalled();
-      expect(run).toHaveBeenCalledTimes(1);
-    } finally {
-      resolveSpy.mockRestore();
-    }
+    using resolveSpy = spyOn(runtime, "resolvePluginPath");
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 1,
+      failed: 0,
+      skipped: 0,
+    });
+    expect(resolveSpy).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(1);
   });
 
   test.each([

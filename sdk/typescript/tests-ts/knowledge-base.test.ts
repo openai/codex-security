@@ -21,6 +21,7 @@ import {
 } from "../src/knowledge-base.js";
 import { expandHome } from "../src/runtime.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { preserveEnvironment } from "./support/environment.js";
 
 const { temporaryDirectory, cleanup, temporaryDirectories } =
   createApiTestFixtures("codex-security-knowledge-test-");
@@ -235,27 +236,23 @@ describe("scan knowledge bases", () => {
         "Documented application behavior.",
       );
       const originalStat = filesystem.stat;
-      const aliasSpy = spyOn(filesystem, "stat").mockImplementation(
+      using _aliasSpy = spyOn(filesystem, "stat").mockImplementation(
         async (path, options?) =>
           Reflect.apply(originalStat, filesystem, [
             path === join(root, ".git") ? preservedGit : path,
             options,
           ]),
       );
-      try {
-        const directory = await prepareKnowledgeBase([root]);
-        temporaryDirectories.track(directory.path);
-        expect(await extractedDocuments(directory.path)).toEqual([
-          "Documented application behavior.",
-        ]);
-        const explicit = await prepareKnowledgeBase([metadata]);
-        temporaryDirectories.track(explicit.path);
-        expect(await extractedDocuments(explicit.path)).toEqual([
-          await readFile(metadata, "utf8"),
-        ]);
-      } finally {
-        aliasSpy.mockRestore();
-      }
+      const directory = await prepareKnowledgeBase([root]);
+      temporaryDirectories.track(directory.path);
+      expect(await extractedDocuments(directory.path)).toEqual([
+        "Documented application behavior.",
+      ]);
+      const explicit = await prepareKnowledgeBase([metadata]);
+      temporaryDirectories.track(explicit.path);
+      expect(await extractedDocuments(explicit.path)).toEqual([
+        await readFile(metadata, "utf8"),
+      ]);
     },
   );
 
@@ -430,7 +427,7 @@ describe("scan knowledge bases", () => {
     const reason = new Error("Knowledge-base preparation canceled.");
     const originalWriteFile = filesystem.writeFile;
     let staged = false;
-    const writeSpy = spyOn(filesystem, "writeFile").mockImplementation(
+    using _writeSpy = spyOn(filesystem, "writeFile").mockImplementation(
       async (...args) => {
         await Reflect.apply(originalWriteFile, filesystem, args);
         staged = true;
@@ -438,15 +435,11 @@ describe("scan knowledge bases", () => {
       },
     );
 
-    try {
-      await expect(
-        prepareKnowledgeBase([first, second], controller.signal, staging),
-      ).rejects.toBe(reason);
-      expect(staged).toBe(true);
-      expect(await readdir(staging)).toEqual([]);
-    } finally {
-      writeSpy.mockRestore();
-    }
+    await expect(
+      prepareKnowledgeBase([first, second], controller.signal, staging),
+    ).rejects.toBe(reason);
+    expect(staged).toBe(true);
+    expect(await readdir(staging)).toEqual([]);
   });
 
   test("expands ~ in requested paths and leaves absolute and ~user paths alone", async () => {
@@ -454,30 +447,23 @@ describe("scan knowledge bases", () => {
     const documents = join(home, "docs");
     await mkdir(documents, { recursive: true });
     await writeFile(join(documents, "scope.md"), "Review the payment service.");
-    const previousHome = process.env["HOME"];
-    const previousUserProfile = process.env["USERPROFILE"];
+    using _environment = preserveEnvironment("HOME", "USERPROFILE");
     process.env["HOME"] = home;
     process.env["USERPROFILE"] = home;
-    try {
-      const expanded = await prepareKnowledgeBase(["~/docs"]);
-      temporaryDirectories.track(expanded.path);
-      expect(expanded.sources).toEqual([documents]);
 
-      const bare = await prepareKnowledgeBase(["~"]);
-      temporaryDirectories.track(bare.path);
-      expect(bare.sources).toEqual([home]);
+    const expanded = await prepareKnowledgeBase(["~/docs"]);
+    temporaryDirectories.track(expanded.path);
+    expect(expanded.sources).toEqual([documents]);
 
-      const absolute = await prepareKnowledgeBase([documents]);
-      temporaryDirectories.track(absolute.path);
-      expect(absolute.sources).toEqual([documents]);
+    const bare = await prepareKnowledgeBase(["~"]);
+    temporaryDirectories.track(bare.path);
+    expect(bare.sources).toEqual([home]);
 
-      expect(expandHome("~other/docs")).toBe("~other/docs");
-    } finally {
-      if (previousHome === undefined) delete process.env["HOME"];
-      else process.env["HOME"] = previousHome;
-      if (previousUserProfile === undefined) delete process.env["USERPROFILE"];
-      else process.env["USERPROFILE"] = previousUserProfile;
-    }
+    const absolute = await prepareKnowledgeBase([documents]);
+    temporaryDirectories.track(absolute.path);
+    expect(absolute.sources).toEqual([documents]);
+
+    expect(expandHome("~other/docs")).toBe("~other/docs");
   });
 
   test("extracts searchable text from PDFs and DOCX documents", async () => {
@@ -761,20 +747,16 @@ describe("scan knowledge bases", () => {
       await writeFile(source, pdf("Network design"));
       const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
       const cause = new Error("Synthetic parser failure.");
-      const parser = spyOn(pdfjs, "getDocument").mockImplementation(() => {
+      using _parser = spyOn(pdfjs, "getDocument").mockImplementation(() => {
         throw cause;
       });
 
-      try {
-        const prepared = prepare([source]);
-        await expect(prepared).rejects.toBeInstanceOf(ConfigurationError);
-        await expect(prepared).rejects.toMatchObject({
-          message: `Cannot extract text from knowledge base PDF: ${source}`,
-          cause: { cause },
-        });
-      } finally {
-        parser.mockRestore();
-      }
+      const prepared = prepare([source]);
+      await expect(prepared).rejects.toBeInstanceOf(ConfigurationError);
+      await expect(prepared).rejects.toMatchObject({
+        message: `Cannot extract text from knowledge base PDF: ${source}`,
+        cause: { cause },
+      });
     },
   );
 
@@ -787,7 +769,7 @@ describe("scan knowledge bases", () => {
     const reason = new Error("Synthetic cancellation.");
     let pagesRead = 0;
     const destroy = mock(async () => {});
-    const parser = spyOn(pdfjs, "getDocument").mockImplementation(
+    using _parser = spyOn(pdfjs, "getDocument").mockImplementation(
       () =>
         ({
           promise: Promise.resolve({
@@ -806,14 +788,10 @@ describe("scan knowledge bases", () => {
         }) as never,
     );
 
-    try {
-      const prepared = prepareKnowledgeBase([source], controller.signal);
-      await expect(prepared).rejects.toBe(reason);
-      expect(pagesRead).toBe(1);
-      expect(destroy).toHaveBeenCalledTimes(1);
-    } finally {
-      parser.mockRestore();
-    }
+    const prepared = prepareKnowledgeBase([source], controller.signal);
+    await expect(prepared).rejects.toBe(reason);
+    expect(pagesRead).toBe(1);
+    expect(destroy).toHaveBeenCalledTimes(1);
   });
 
   test("preserves the local origin and cause when snapshot staging fails", async () => {

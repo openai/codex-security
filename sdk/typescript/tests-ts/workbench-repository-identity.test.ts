@@ -1,25 +1,15 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import {
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 
-const temporaryRoots: string[] = [];
+const temporaryRoots = createTemporaryDirectoriesSync(true);
 const remote =
   "https://fixture-user:SYNTHETIC_PASSWORD@example.test/acme/project.git";
 
-afterEach(() => {
-  for (const root of temporaryRoots.splice(0)) {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+afterEach(temporaryRoots.cleanup);
 
 function git(repository: string, ...args: string[]): string {
   return execFileSync(
@@ -41,10 +31,7 @@ function fixture(): {
   worktree: string;
   clone: string;
 } {
-  const root = realpathSync(
-    mkdtempSync(join(tmpdir(), "codex-security-repository-identity-")),
-  );
-  temporaryRoots.push(root);
+  const root = temporaryRoots.create("codex-security-repository-identity-");
   const repository = join(root, "repository");
   const worktree = join(root, "linked-worktree");
   const clone = join(root, "same-origin-clone");

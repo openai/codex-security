@@ -858,22 +858,18 @@ test.each(["checkout", "metadata"])(
       await copyFile(process.execPath, join(bin, "git.exe"));
     else
       await writeFile(join(bin, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    const current = spyOn(process, "cwd").mockReturnValue(caller);
-    try {
-      const session = sonarSession({ pages: [page("A")] });
-      const capture = await collectSonarIssues(
-        {
-          cwd,
-          environment: {
-            ...environment,
-            PATH: [bin, process.env["PATH"]].join(delimiter),
-          },
+    using _current = spyOn(process, "cwd").mockReturnValue(caller);
+    const session = sonarSession({ pages: [page("A")] });
+    const capture = await collectSonarIssues(
+      {
+        cwd,
+        environment: {
+          ...environment,
+          PATH: [bin, process.env["PATH"]].join(delimiter),
         },
-        session.run,
-      );
-      expect(capture.repositoryUrl).toBe(repositoryUrl);
-    } finally {
-      current.mockRestore();
-    }
+      },
+      session.run,
+    );
+    expect(capture.repositoryUrl).toBe(repositoryUrl);
   },
 );

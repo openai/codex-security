@@ -299,14 +299,10 @@ describe("read-only publication history", () => {
 
   test("inspects history without temporary-directory access", async () => {
     const fixture = await publicationFixture();
-    const temporary = spyOn(os, "tmpdir").mockImplementation(() => {
+    using _temporary = spyOn(os, "tmpdir").mockImplementation(() => {
       throw new Error("No temporary directory is available.");
     });
-    try {
-      await expect(fixture.inspect()).resolves.toEqual([]);
-    } finally {
-      temporary.mockRestore();
-    }
+    await expect(fixture.inspect()).resolves.toEqual([]);
   });
 
   test("forwards inspection cancellation through Python discovery and the shared workbench", async () => {
@@ -382,27 +378,23 @@ describe("read-only publication history", () => {
       findingCount: 1,
       receipts: [receipt],
     };
-    const workbench = spyOn(runtime, "runWorkbench");
-    try {
-      for (const invalidResponse of [
-        {
-          ...response,
-          destination: { ...response.destination, teamId: "another-team" },
-        },
-        {
-          ...response,
-          receipts: [
-            { ...receipt, occurrenceId: "occ_000000000000000000000000" },
-          ],
-        },
-      ]) {
-        workbench.mockResolvedValue(invalidResponse);
-        await expect(fixture.inspect()).rejects.toThrow(
-          /invalid persisted Linear publication records/u,
-        );
-      }
-    } finally {
-      workbench.mockRestore();
+    using workbench = spyOn(runtime, "runWorkbench");
+    for (const invalidResponse of [
+      {
+        ...response,
+        destination: { ...response.destination, teamId: "another-team" },
+      },
+      {
+        ...response,
+        receipts: [
+          { ...receipt, occurrenceId: "occ_000000000000000000000000" },
+        ],
+      },
+    ]) {
+      workbench.mockResolvedValue(invalidResponse);
+      await expect(fixture.inspect()).rejects.toThrow(
+        /invalid persisted Linear publication records/u,
+      );
     }
   });
 
@@ -413,19 +405,15 @@ describe("read-only publication history", () => {
       "resolveWorkbenchRuntime",
     ).mockResolvedValue(["unused", PLUGIN_ROOT]);
     const issue = publishedIssue(fixture.publication, 0, "EXAMPLE-101");
-    const workbench = spyOn(runtime, "runWorkbench").mockResolvedValue({
+    using _workbench = spyOn(runtime, "runWorkbench").mockResolvedValue({
       scanId: SCAN_ID,
       destination: { ...fixture.publication.destination },
       findingCount: 1,
       receipts: [{ ...issue, scanId: SCAN_ID, issueIdentifier: "EXAMPLE-102" }],
     });
-    try {
-      await expect(fixture.record([issue])).rejects.toThrow(
-        /invalid persisted Linear publication records/u,
-      );
-    } finally {
-      workbench.mockRestore();
-    }
+    await expect(fixture.record([issue])).rejects.toThrow(
+      /invalid persisted Linear publication records/u,
+    );
   });
 
   test("does not create a missing database or migrate old history", async () => {

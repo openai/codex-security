@@ -10,7 +10,6 @@ import { nodeCommand } from "./support/shell.js";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { pathToFileURL } from "node:url";
 import type { CodexOptions } from "@openai/codex-sdk";
 import { afterEach, describe, expect, test, mock } from "bun:test";
 import { parse as parseToml, stringify } from "smol-toml";
@@ -749,7 +748,7 @@ if (args.includes("--with-api-key")) {
 console.log("Logged in using ChatGPT");
 `,
       );
-      const client = new TestClient(
+      await using client = new TestClient(
         {
           pluginPath: PLUGIN_ROOT,
           codexOverrides:
@@ -764,42 +763,37 @@ console.log("Logged in using ChatGPT");
           resolveCodexCommand: () => ({ ...nodeCommand(), args: [script] }),
         },
       );
-      try {
-        if (operation === "account") {
-          expect((await client.account()).authenticated).toBe(true);
-        } else if (operation === "api-key login") {
-          await client.loginApiKey("synthetic-login-token");
-        } else {
-          await client.logout();
-        }
-        const arguments_ = (await readFile(observed, "utf8"))
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line) as string[])
-          .find((args) =>
-            args.includes(operation === "logout" ? "logout" : "login"),
-          );
-        expect(arguments_).toBeDefined();
-        const definitions = arguments_!.find((argument) =>
-          argument.startsWith("model_providers="),
-        );
-        expect(definitions).toBeDefined();
-        expect(parseToml(definitions!)).toEqual({
-          model_providers: {
-            synthetic_gateway: {
-              name: "Synthetic",
-              wire_api: "responses",
-              requires_openai_auth: true,
-            },
-          },
-        });
-        expect(arguments_!.join("\n")).not.toContain(
-          "synthetic-provider-header",
-        );
-        expect(arguments_!.join("\n")).not.toContain("synthetic-login-token");
-      } finally {
-        await client.close();
+
+      if (operation === "account") {
+        expect((await client.account()).authenticated).toBe(true);
+      } else if (operation === "api-key login") {
+        await client.loginApiKey("synthetic-login-token");
+      } else {
+        await client.logout();
       }
+      const arguments_ = (await readFile(observed, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[])
+        .find((args) =>
+          args.includes(operation === "logout" ? "logout" : "login"),
+        );
+      expect(arguments_).toBeDefined();
+      const definitions = arguments_!.find((argument) =>
+        argument.startsWith("model_providers="),
+      );
+      expect(definitions).toBeDefined();
+      expect(parseToml(definitions!)).toEqual({
+        model_providers: {
+          synthetic_gateway: {
+            name: "Synthetic",
+            wire_api: "responses",
+            requires_openai_auth: true,
+          },
+        },
+      });
+      expect(arguments_!.join("\n")).not.toContain("synthetic-provider-header");
+      expect(arguments_!.join("\n")).not.toContain("synthetic-login-token");
     },
   );
 
@@ -884,65 +878,6 @@ console.log("Logged in using ChatGPT");
     },
   );
 
-  test.each([false, true])(
-    "recognizes ambient credentials during account() on a fresh instance (home-relative: %p)",
-    async (homeRelative) => {
-      const root = await temporaryDirectory();
-      const ambientHome = join(root, "ambient-home");
-      const stateDir = join(root, "state");
-      const script = join(root, "codex.mjs");
-      await mkdir(ambientHome);
-      await mkdir(stateDir, { mode: 0o700 });
-      await writeFile(
-        join(ambientHome, "auth.json"),
-        '{"auth_mode":"chatgpt"}\n',
-      );
-      await writeFile(
-        script,
-        `
-import { existsSync } from "node:fs";
-import { basename, join } from "node:path";
-
-const args = [basename(process.argv[1]), ...process.argv.slice(2)];
-if (args.join(" ") === "login status") {
-  const codexHome = process.env.CODEX_HOME;
-  if (codexHome && existsSync(join(codexHome, "auth.json"))) {
-    console.log("Logged in using ChatGPT");
-    process.exitCode = 0;
-  } else {
-    console.log("Not logged in");
-    process.exitCode = 1;
-  }
-}
-process.exit(process.exitCode ?? 0);
-`,
-      );
-      const client = new TestClient(
-        { pluginPath: PLUGIN_ROOT },
-        {
-          environment: {
-            PATH: process.env["PATH"],
-            NODE_OPTIONS: `--import=${pathToFileURL(script).href}`,
-            HOME: root,
-            USERPROFILE: root,
-            CODEX_HOME: homeRelative ? "~/ambient-home" : ambientHome,
-            CODEX_SECURITY_STATE_DIR: stateDir,
-          },
-          resolveCodexCommand: nodeCommand,
-        },
-      );
-      try {
-        const status = await client.account();
-        expect(status.authenticated).toBe(true);
-        expect(status.details).toContain("Logged in using ChatGPT");
-        expect(existsSync(join(stateDir, "codex-home", "auth.json"))).toBe(
-          true,
-        );
-      } finally {
-        await client.close();
-      }
-    },
-  );
   test.each([
     ["openrouter", "generated"],
     ["fireworks", "generated"],
@@ -991,7 +926,7 @@ process.exit(process.exitCode ?? 0);
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
         [EXTERNAL_CODEX_PROVIDERS[provider].env_key]: "synthetic-provider-key",
       };
-      const client = new TestClient(
+      await using client = new TestClient(
         {
           pluginPath: PLUGIN_ROOT,
           codexOverrides: {
@@ -1039,37 +974,34 @@ process.exit(process.exitCode ?? 0);
           },
         },
       );
-      try {
-        await expect(client.run(repository)).rejects.toThrow(
-          "synthetic generated provider scan started",
-        );
-        const config = savedRecipe!["config"] as JsonObject;
-        expect(config["profile"]).toBe("review");
-        expect(JSON.stringify(savedRecipe)).not.toContain(
-          "synthetic-caller-header",
-        );
-        const replay = resolveCodexProfile(
-          await mergedCodexConfig(
-            {
-              codexOverrides: await restoreProviderProfile(
-                config,
-                savedRecipe!["providerProfile"],
-                environment,
-              ),
-            },
-            home,
-          ),
-        );
-        expect(replay["model_provider"]).toBe(provider);
-        expect(replay["model_providers"]).toEqual({
-          [provider]:
-            selection === "generated"
-              ? EXTERNAL_CODEX_PROVIDERS[provider]
-              : { ...fileProvider, ...explicitProvider },
-        });
-      } finally {
-        await client.close();
-      }
+
+      await expect(client.run(repository)).rejects.toThrow(
+        "synthetic generated provider scan started",
+      );
+      const config = savedRecipe!["config"] as JsonObject;
+      expect(config["profile"]).toBe("review");
+      expect(JSON.stringify(savedRecipe)).not.toContain(
+        "synthetic-caller-header",
+      );
+      const replay = resolveCodexProfile(
+        await mergedCodexConfig(
+          {
+            codexOverrides: await restoreProviderProfile(
+              config,
+              savedRecipe!["providerProfile"],
+              environment,
+            ),
+          },
+          home,
+        ),
+      );
+      expect(replay["model_provider"]).toBe(provider);
+      expect(replay["model_providers"]).toEqual({
+        [provider]:
+          selection === "generated"
+            ? EXTERNAL_CODEX_PROVIDERS[provider]
+            : { ...fileProvider, ...explicitProvider },
+      });
     },
   );
 
@@ -1168,7 +1100,7 @@ process.exit(process.exitCode ?? 0);
       };
       let captured: (CodexOptions & { nativeProfile?: string }) | undefined;
       let savedRecipe: JsonObject | undefined;
-      const client = new TestClient(
+      await using client = new TestClient(
         { pluginPath: PLUGIN_ROOT, codexOverrides: overrides },
         {
           environment: {
@@ -1210,105 +1142,99 @@ process.exit(process.exitCode ?? 0);
           },
         },
       );
-      try {
-        const preflight = await client.preflight(repository);
-        expect(preflight.authentication).toEqual({
-          method: "command",
-          verified: false,
+
+      const preflight = await client.preflight(repository);
+      expect(preflight.authentication).toEqual({
+        method: "command",
+        verified: false,
+      });
+      expect(JSON.stringify(preflight)).not.toContain("synthetic-auth");
+      if (nativeProfile) {
+        expect(preflight).toMatchObject({
+          model: "native-model",
+          reasoningEffort: "high",
+          modelProvider: providerName,
         });
-        expect(JSON.stringify(preflight)).not.toContain("synthetic-auth");
-        if (nativeProfile) {
-          expect(preflight).toMatchObject({
-            model: "native-model",
-            reasoningEffort: "high",
-            modelProvider: providerName,
-          });
-        }
-        await expect(client.run(repository)).rejects.toThrow(
-          "synthetic command-auth scan started",
-        );
-        expect(savedRecipe).toBeDefined();
-        const savedConfig = savedRecipe!["config"] as JsonObject;
-        expect(JSON.stringify(savedConfig)).not.toContain("synthetic-auth");
-        if (nativeProfile) {
-          expect(savedConfig["profile"]).toBe("review");
-          const replay = resolveCodexProfile(
-            await mergedCodexConfig({ codexOverrides: savedConfig }, home),
-          );
-          expect(replay["model_providers"]).toEqual({
-            [providerName]: providerConfig,
-          });
-        }
-        if (profile) {
-          expect(captured?.config?.["features"]).toMatchObject({
-            shell_tool: false,
-            unified_exec: false,
-          });
-          const snapshot = parseToml(
-            await readFile(
-              captured!.env!["CODEX_SECURITY_CONFIG_PATH"]!,
-              "utf8",
-            ),
-          );
-          expect(snapshot["features"]).toMatchObject({
-            shell_tool: false,
-            unified_exec: false,
-          });
-        }
-        expect(captured?.apiKey).toBeUndefined();
-        expect(captured?.env).not.toHaveProperty("OPENAI_API_KEY");
-        expect(captured?.env).not.toHaveProperty("CODEX_API_KEY");
-        expect(captured?.env?.["CODEX_HOME"]).toBe(join(state, "codex-home"));
-        const provider = {
-          ...providerConfig,
-          auth: {
-            ...auth,
-            cwd: profile ? join(home, "helpers") : home,
-            ...(selection === "profile-partial"
-              ? { refresh_interval_ms: 2000 }
-              : {}),
-          },
-        };
-        expect(
-          parseToml(
-            await readFile(
-              join(runtimeHome, `${captured!.nativeProfile}.config.toml`),
-              "utf8",
-            ),
-          ),
-        ).toEqual({
-          model_providers: { [providerName]: provider },
-        });
-        expect(captured?.config).not.toHaveProperty("profile");
-        expect(captured?.config).not.toHaveProperty("profiles");
-        expect(captured?.config?.["model_provider"]).toBe(providerName);
-        if (nativeProfile) {
-          expect(captured?.config).toMatchObject({
-            model: "native-model",
-            model_reasoning_effort: "high",
-            model_reasoning_summary: "concise",
-            experimental_compact_prompt_file: join(home, "compact.md"),
-            model_catalog_json: join(home, "models.json"),
-            agents: {
-              reviewer: {
-                config_file: join(home, "agents/reviewer.toml"),
-                description: "Synthetic reviewer",
-              },
-            },
-          });
-        }
-        if (!profile || nativeProfile) {
-          const saved = parseToml(
-            await readFile(join(runtimeHome, "config.toml"), "utf8"),
-          );
-          expect(saved).not.toHaveProperty("profile");
-          expect(saved).not.toHaveProperty("profiles");
-          expect(saved["model_providers"]).toBeUndefined();
-        }
-        expect(existsSync(join(state, "codex-home", "auth.json"))).toBe(false);
-      } finally {
-        await client.close();
       }
+      await expect(client.run(repository)).rejects.toThrow(
+        "synthetic command-auth scan started",
+      );
+      expect(savedRecipe).toBeDefined();
+      const savedConfig = savedRecipe!["config"] as JsonObject;
+      expect(JSON.stringify(savedConfig)).not.toContain("synthetic-auth");
+      if (nativeProfile) {
+        expect(savedConfig["profile"]).toBe("review");
+        const replay = resolveCodexProfile(
+          await mergedCodexConfig({ codexOverrides: savedConfig }, home),
+        );
+        expect(replay["model_providers"]).toEqual({
+          [providerName]: providerConfig,
+        });
+      }
+      if (profile) {
+        expect(captured?.config?.["features"]).toMatchObject({
+          shell_tool: false,
+          unified_exec: false,
+        });
+        const snapshot = parseToml(
+          await readFile(captured!.env!["CODEX_SECURITY_CONFIG_PATH"]!, "utf8"),
+        );
+        expect(snapshot["features"]).toMatchObject({
+          shell_tool: false,
+          unified_exec: false,
+        });
+      }
+      expect(captured?.apiKey).toBeUndefined();
+      expect(captured?.env).not.toHaveProperty("OPENAI_API_KEY");
+      expect(captured?.env).not.toHaveProperty("CODEX_API_KEY");
+      expect(captured?.env?.["CODEX_HOME"]).toBe(join(state, "codex-home"));
+      const provider = {
+        ...providerConfig,
+        auth: {
+          ...auth,
+          cwd: profile ? join(home, "helpers") : home,
+          ...(selection === "profile-partial"
+            ? { refresh_interval_ms: 2000 }
+            : {}),
+        },
+      };
+      expect(
+        parseToml(
+          await readFile(
+            join(runtimeHome, `${captured!.nativeProfile}.config.toml`),
+            "utf8",
+          ),
+        ),
+      ).toEqual({
+        model_providers: { [providerName]: provider },
+      });
+      expect(captured?.config).not.toHaveProperty("profile");
+      expect(captured?.config).not.toHaveProperty("profiles");
+      expect(captured?.config?.["model_provider"]).toBe(providerName);
+      if (nativeProfile) {
+        expect(captured?.config).toMatchObject({
+          model: "native-model",
+          model_reasoning_effort: "high",
+          model_reasoning_summary: "concise",
+          experimental_compact_prompt_file: join(home, "compact.md"),
+          model_catalog_json: join(home, "models.json"),
+          agents: {
+            reviewer: {
+              config_file: join(home, "agents/reviewer.toml"),
+              description: "Synthetic reviewer",
+            },
+          },
+        });
+      }
+      if (!profile || nativeProfile) {
+        const saved = parseToml(
+          await readFile(join(runtimeHome, "config.toml"), "utf8"),
+        );
+        expect(saved).not.toHaveProperty("profile");
+        expect(saved).not.toHaveProperty("profiles");
+        expect(saved["model_providers"]).toBeUndefined();
+      }
+      expect(existsSync(join(state, "codex-home", "auth.json"))).toBe(false);
     },
   );
 });

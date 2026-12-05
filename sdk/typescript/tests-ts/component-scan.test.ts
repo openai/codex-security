@@ -58,6 +58,7 @@ import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { rejecting, throwing } from "./support/errors.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
+import { preserveEnvironment } from "./support/environment.js";
 
 const { temporaryDirectory, cleanup } =
   createApiTestFixtures("component-scan-");
@@ -2471,19 +2472,15 @@ test("explains the component selector requirement when neither is set", async ()
       `#!/bin/sh\nprintf called > '${marker.replaceAll("'", `'"'"'`)}'\nexec '${actualGit.replaceAll("'", `'"'"'`)}' "$@"\n`,
       { mode: 0o700 },
     );
-    const previous = process.env["PATH"];
-    process.env["PATH"] = bin + delimiter + previous;
-    try {
-      const plan = await planComponents(join(paths.repository, "apps", "api"), {
-        codex: fakeCodex(() => ({
-          components: [{ name: "Source", paths: ["."] }],
-        })),
-      });
-      expect(plan.components).toHaveLength(1);
-      expect(await stat(marker).catch(() => null)).toBeNull();
-    } finally {
-      if (previous === undefined) delete process.env["PATH"];
-      else process.env["PATH"] = previous;
-    }
+    using previous = preserveEnvironment("PATH");
+    process.env["PATH"] = bin + delimiter + previous.get("PATH");
+
+    const plan = await planComponents(join(paths.repository, "apps", "api"), {
+      codex: fakeCodex(() => ({
+        components: [{ name: "Source", paths: ["."] }],
+      })),
+    });
+    expect(plan.components).toHaveLength(1);
+    expect(await stat(marker).catch(() => null)).toBeNull();
   },
 );

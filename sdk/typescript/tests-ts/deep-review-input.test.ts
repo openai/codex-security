@@ -157,43 +157,39 @@ describe("deep-review worklists", () => {
       )
         return;
       const files = await import("node:fs");
-      const opening = spyOn(files, "openSync");
+      using opening = spyOn(files, "openSync");
       const helperSource = new URL(
         "../../../plugins/codex-security/mcp-app/src/helpers/helper-files.ts",
         import.meta.url,
       );
       const { readUtf8Lines } = await import(helperSource.href);
       const f = fixture();
-      try {
-        for (const mode of ["complete", "return", "decode", "consumer"]) {
-          writeFileSync(
-            f.input,
-            mode === "decode" ? Buffer.from([0x61, 10, 0xc3]) : "a\nb\n",
-          );
-          opening.mockClear();
-          const iterator = readUtf8Lines(f.input)[Symbol.iterator]();
-          try {
-            expect(iterator.next().value).toBe("a");
-            const descriptor = opening.mock.results[0]!.value as number;
-            expect(files.fstatSync(descriptor).isFile()).toBe(true);
-            const remaining = { [Symbol.iterator]: () => iterator };
-            if (mode === "return") iterator.return!();
-            else if (mode === "decode")
-              expect(() => iterator.next()).toThrow("encoded data");
-            else if (mode === "consumer")
-              expect(() =>
-                Array.from(remaining, () => {
-                  throw new Error("consumer failed");
-                }),
-              ).toThrow("consumer failed");
-            else expect(Array.from(remaining)).toEqual(["b"]);
-            expect(() => files.fstatSync(descriptor)).toThrow("EBADF");
-          } finally {
-            iterator.return!();
-          }
+      for (const mode of ["complete", "return", "decode", "consumer"]) {
+        writeFileSync(
+          f.input,
+          mode === "decode" ? Buffer.from([0x61, 10, 0xc3]) : "a\nb\n",
+        );
+        opening.mockClear();
+        const iterator = readUtf8Lines(f.input)[Symbol.iterator]();
+        try {
+          expect(iterator.next().value).toBe("a");
+          const descriptor = opening.mock.results[0]!.value as number;
+          expect(files.fstatSync(descriptor).isFile()).toBe(true);
+          const remaining = { [Symbol.iterator]: () => iterator };
+          if (mode === "return") iterator.return!();
+          else if (mode === "decode")
+            expect(() => iterator.next()).toThrow("encoded data");
+          else if (mode === "consumer")
+            expect(() =>
+              Array.from(remaining, () => {
+                throw new Error("consumer failed");
+              }),
+            ).toThrow("consumer failed");
+          else expect(Array.from(remaining)).toEqual(["b"]);
+          expect(() => files.fstatSync(descriptor)).toThrow("EBADF");
+        } finally {
+          iterator.return!();
         }
-      } finally {
-        opening.mockRestore();
       }
     },
   );

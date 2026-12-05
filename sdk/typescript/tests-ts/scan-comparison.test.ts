@@ -45,28 +45,18 @@ import {
   type ScanComparisonOptions,
   type ScanComparisonResult,
 } from "../src/scan-comparison.js";
-import {
-  temporaryDirectory as createTemporaryDirectory,
-  removeTemporaryDirectory,
-} from "./support/temporary-directories.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
 import { planComponents } from "../src/component-plan.js";
 import { VERSION } from "../src/version.js";
 import { nodeCommand } from "./support/shell.js";
 
-const temporaryDirectories: string[] = [];
+const { temporaryDirectory, cleanup } = createApiTestFixtures(
+  "codex-security-comparison-",
+  false,
+);
 
-afterEach(async () => {
-  await Promise.all(
-    temporaryDirectories.splice(0).map(removeTemporaryDirectory),
-  );
-});
-
-async function temporaryDirectory(prefix = "codex-security-comparison-") {
-  const path = await createTemporaryDirectory(prefix, false);
-  temporaryDirectories.push(path);
-  return path;
-}
+afterEach(cleanup);
 
 function finding(occurrenceId: string): ScanComparisonInput["before"][number] {
   return { occurrenceId };
@@ -1652,36 +1642,32 @@ describe("semantic scan comparison", () => {
           }),
         );
         await writeFile(join(home, "caller.config.toml"), stringify(config));
-        const nativeCommand = spyOn(runtimeCommands, "runCodexCommand");
-        try {
-          for (const [selected, codexOverrides] of [
-            ["synthetic", { profile: "caller", profiles: { caller: config } }],
-            [
-              "openai",
-              {
-                profile: "caller",
-                profiles: { caller: { model_provider: "openai" } },
-              },
-            ],
-            ["synthetic", { profile: "caller" }],
-            ["synthetic", config],
-          ] as [string, JsonObject][]) {
-            nativeCommand.mockClear();
-            await expect(
-              matchScanFindings(
-                { before: [finding("before")], after: [finding("after")] },
-                { ...options, config: { codexOverrides } },
-              ),
-            ).rejects.toThrow("Could not read MCP configuration");
-            // Native Codex rejects the legacy home selector after caller selection.
-            expect(nativeCommand).toHaveBeenCalledTimes(1);
-            expect(nativeCommand.mock.calls[0]![0].args).toContain(
-              `model_provider="${selected}"`,
-            );
-            expect(startThread).not.toHaveBeenCalled();
-          }
-        } finally {
-          nativeCommand.mockRestore();
+        using nativeCommand = spyOn(runtimeCommands, "runCodexCommand");
+        for (const [selected, codexOverrides] of [
+          ["synthetic", { profile: "caller", profiles: { caller: config } }],
+          [
+            "openai",
+            {
+              profile: "caller",
+              profiles: { caller: { model_provider: "openai" } },
+            },
+          ],
+          ["synthetic", { profile: "caller" }],
+          ["synthetic", config],
+        ] as [string, JsonObject][]) {
+          nativeCommand.mockClear();
+          await expect(
+            matchScanFindings(
+              { before: [finding("before")], after: [finding("after")] },
+              { ...options, config: { codexOverrides } },
+            ),
+          ).rejects.toThrow("Could not read MCP configuration");
+          // Native Codex rejects the legacy home selector after caller selection.
+          expect(nativeCommand).toHaveBeenCalledTimes(1);
+          expect(nativeCommand.mock.calls[0]![0].args).toContain(
+            `model_provider="${selected}"`,
+          );
+          expect(startThread).not.toHaveBeenCalled();
         }
       } finally {
         profileClient.spy.mockRestore();
