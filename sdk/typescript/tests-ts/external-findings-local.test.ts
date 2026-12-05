@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { delimiter, join, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import type { ImportProbes } from "./fixtures/local-import-probe.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import type {
   ExternalFindings,
@@ -25,7 +25,10 @@ import {
   type LocalExternalImportDependencies,
   type NormalizedLocalImportOptions,
 } from "../src/external-findings-local.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import {
+  expectPendingImportCancellation,
+  localFindingsFixture,
+} from "./external-findings-local-helpers.js";
 
 const fixtures: Awaited<ReturnType<typeof localFindingsFixture>>[] = [];
 async function fixture(
@@ -94,6 +97,83 @@ function input(): ExternalFindings {
 }
 
 const source = { provider: "snyk" as const, sourceKey: "example-project/main" };
+
+const probeFile = join(import.meta.dir, "fixtures", "local-import-probe.ts");
+
+async function runProbe<Name extends keyof ImportProbes>(
+  name: Name,
+  args: Parameters<ImportProbes[Name]>[0],
+  environment: NodeJS.ProcessEnv,
+  cwd?: string,
+  command = [process.execPath, probeFile],
+) {
+  const payload = JSON.stringify({ input: input(), source, args });
+  const child = Bun.spawn([...command, name, payload], {
+    cwd,
+    env: environment,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const { status, stdout, stderr } = await readSubprocess(child);
+  expect(status, stderr).toBe(0);
+  expect(stdout.trim()).toBe(name);
+  return stderr;
+}
+
+async function runNodeProbe<Name extends "posixPointers" | "windowsPointers">(
+  name: Name,
+  args: Parameters<ImportProbes[Name]>[0],
+  environment: NodeJS.ProcessEnv,
+  cwd?: string,
+) {
+  // Exercise supported Node filesystem semantics, independent of Bun's realpath.
+  // Keep the bundle beneath the SDK so Node resolves external packages.
+  const bundle = await mkdtemp(
+    join(import.meta.dir, "..", ".import-metadata-"),
+  );
+  try {
+    const entrypoint = await buildNodeModule(probeFile, bundle);
+    const stderr = await runProbe(name, args, environment, cwd, [
+      Bun.which("node")!,
+      entrypoint,
+    ]);
+    expect(stderr).toBe("");
+  } finally {
+    await rm(bundle, { recursive: true, force: true });
+  }
+}
+
+async function withUntrustedTools(
+  environment: NodeJS.ProcessEnv,
+  bins: string[],
+  markers: { git?: string; node?: string },
+) {
+  const entries = Object.entries(environment);
+  const inheritedPath = entries.find(
+    ([name]) => name.toUpperCase() === "PATH",
+  )?.[1];
+  const result: NodeJS.ProcessEnv = {
+    ...Object.fromEntries(
+      entries.filter(([name]) => name.toUpperCase() !== "PATH"),
+    ),
+    PATH: [...bins, inheritedPath ?? ""].join(delimiter),
+  };
+  for (const bin of bins) {
+    await mkdir(bin, { recursive: true });
+    for (const [tool, marker] of Object.entries(markers)) {
+      const key = `TEST_LOCAL_IMPORT_${tool.toUpperCase()}_MARKER`;
+      await writeFile(
+        join(bin, process.platform === "win32" ? `${tool}.exe` : tool),
+        process.platform === "win32"
+          ? "untrusted executable fixture\n"
+          : `#!/bin/sh\nprintf executed > "$${key}"\nexit 1\n`,
+        { mode: 0o700 },
+      );
+      result[key] = marker;
+    }
+  }
+  return result;
+}
 
 describe("local normalized scanner findings", () => {
   test("reports empty and excluded selections without storage and preserves failed scanner diagnostics", async () => {
@@ -315,63 +395,20 @@ describe("local normalized scanner findings", () => {
     const nextDirectory = join(nextCaller.repository, "src");
     const unsafeState = join(nextCaller.repository, "state");
     const marker = join(root, "caller-node-executed");
-    await Promise.all([
-      mkdir(originalBin),
-      mkdir(nextBin),
-      mkdir(nextDirectory),
-    ]);
-    await Promise.all(
-      [originalBin, nextBin].map((bin) =>
-        writeFile(
-          join(bin, process.platform === "win32" ? "node.exe" : "node"),
-          process.platform === "win32"
-            ? "untrusted executable fixture\n"
-            : '#!/bin/sh\nprintf executed > "$TEST_LOCAL_IMPORT_NODE_MARKER"\nexit 1\n',
-          { mode: 0o700 },
-        ),
-      ),
-    );
-    const inheritedPath = Object.entries(environment).find(
-      ([name]) => name.toUpperCase() === "PATH",
-    )?.[1];
-    const module = new URL("../src/external-findings-local.ts", import.meta.url)
-      .href;
-    const script = `
-      import { deepEqual, equal, rejects } from "node:assert/strict";
-      const { prepareNormalizedLocalImport } = await import(${JSON.stringify(module)});
-      const input = ${JSON.stringify(input())};
-      const options = ${JSON.stringify({ repository, ...source })};
-      const prepared = await prepareNormalizedLocalImport(input, options);
-      const unsafeEnvironment = {
-        ...process.env,
-        CODEX_SECURITY_STATE_DIR: ${JSON.stringify(unsafeState)},
-      };
-      const unsafe = await prepareNormalizedLocalImport(input, options, {
-        environment: unsafeEnvironment,
-      });
-      unsafeEnvironment.CODEX_SECURITY_STATE_DIR = ${JSON.stringify(stateDirectory)};
-      process.chdir(${JSON.stringify(nextDirectory)});
-      await rejects(unsafe.import(), /outside/);
-      const result = await prepared.import();
-      equal(result.repository, options.repository);
-      deepEqual(result.counts, { created: 2, updated: 0, unchanged: 0 });
-      console.log("IMPORTED");
-    `;
-    const result = spawnSync(process.execPath, ["-e", script], {
-      cwd: originalCaller.repository,
-      encoding: "utf8",
-      env: {
-        ...Object.fromEntries(
-          Object.entries(environment).filter(
-            ([name]) => name.toUpperCase() !== "PATH",
-          ),
-        ),
-        PATH: [nextBin, originalBin, inheritedPath ?? ""].join(delimiter),
-        TEST_LOCAL_IMPORT_NODE_MARKER: marker,
+    await mkdir(nextDirectory);
+    await runProbe(
+      "changeCaller",
+      {
+        repository,
+        nextDirectory,
+        unsafeState,
+        stateDirectory,
       },
-    });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim()).toBe("IMPORTED");
+      await withUntrustedTools(environment, [nextBin, originalBin], {
+        node: marker,
+      }),
+      originalCaller.repository,
+    );
     expect(existsSync(marker)).toBe(false);
     expect(existsSync(unsafeState)).toBe(false);
     expect(existsSync(join(stateDirectory, "workbench.sqlite3"))).toBe(true);
@@ -452,88 +489,22 @@ describe("local normalized scanner findings", () => {
       const gitMarker = join(root, "metadata-git-executed");
       const nodeMarker = join(root, "metadata-node-executed");
       const bins = metadataRoots.map((directory) => join(directory, "tools"));
-      for (const bin of bins) {
-        await mkdir(bin);
-        for (const executable of ["git", "node"]) {
-          await writeFile(
-            join(
-              bin,
-              process.platform === "win32" ? `${executable}.exe` : executable,
-            ),
-            process.platform === "win32"
-              ? "untrusted executable fixture\n"
-              : `#!/bin/sh\nprintf executed > "$TEST_METADATA_${executable.toUpperCase()}_MARKER"\nexit 1\n`,
-            { mode: 0o700 },
-          );
-        }
-      }
-      const inheritedPath = Object.entries(environment).find(
-        ([name]) => name.toUpperCase() === "PATH",
-      )?.[1];
-      const module = new URL(
-        "../src/external-findings-local.ts",
-        import.meta.url,
-      ).href;
-      const script = `
-        import { deepEqual, equal, rejects } from "node:assert/strict";
-        import { existsSync, readFileSync } from "node:fs";
-        import { join } from "node:path";
-        const { prepareNormalizedLocalImport, listLocalExternalFindings } =
-          await import(${JSON.stringify(module)});
-        const input = ${JSON.stringify(input())};
-        const options = ${JSON.stringify({ repository, ...source })};
-        const pointerPaths = ${JSON.stringify(pointerPaths)};
-        const pointerContents = pointerPaths.map((path) => readFileSync(path, "utf8"));
-        for (const metadataRoot of ${JSON.stringify(metadataRoots)}) {
-          const state = join(metadataRoot, "security-state");
-          const environment = { ...process.env, CODEX_SECURITY_STATE_DIR: state };
-          process.chdir(${JSON.stringify(originalCaller.repository)});
-          const prepared = await prepareNormalizedLocalImport(input, options, {
-            environment,
-          });
-          equal(existsSync(state), false);
-          process.chdir(${JSON.stringify(callerDirectory)});
-          await rejects(
-            prepareNormalizedLocalImport(input, options, { environment }),
-            /outside/,
-          );
-          await rejects(
-            listLocalExternalFindings({ repository: options.repository }, { environment }),
-            /outside/,
-          );
-          await rejects(prepared.import(), /outside/);
-          equal(existsSync(state), false);
-        }
-        // The metadata shims must be excluded for both Git discovery and Node launch.
-        const prepared = await prepareNormalizedLocalImport(input, options, {
-          sourceRepositories: [{ url: "https://github.com/example/project" }],
-        });
-        const result = await prepared.import();
-        deepEqual(result.counts, { created: 2, updated: 0, unchanged: 0 });
-        equal(existsSync(${JSON.stringify(gitMarker)}), false);
-        equal(existsSync(${JSON.stringify(nodeMarker)}), false);
-        deepEqual(
-          pointerPaths.map((path) => readFileSync(path, "utf8")),
-          pointerContents,
-        );
-        console.log("PROTECTED");
-      `;
-      const result = spawnSync(process.execPath, ["-e", script], {
-        cwd: originalCaller.repository,
-        encoding: "utf8",
-        env: {
-          ...Object.fromEntries(
-            Object.entries(environment).filter(
-              ([name]) => name.toUpperCase() !== "PATH",
-            ),
-          ),
-          PATH: [...bins, inheritedPath ?? ""].join(delimiter),
-          TEST_METADATA_GIT_MARKER: gitMarker,
-          TEST_METADATA_NODE_MARKER: nodeMarker,
+      await runProbe(
+        "callerMetadata",
+        {
+          repository,
+          callerDirectory,
+          metadataRoots,
+          pointerPaths,
+          gitMarker,
+          nodeMarker,
         },
-      });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout.trim()).toBe("PROTECTED");
+        await withUntrustedTools(environment, bins, {
+          git: gitMarker,
+          node: nodeMarker,
+        }),
+        originalCaller.repository,
+      );
       expect(existsSync(gitMarker)).toBe(false);
       expect(existsSync(nodeMarker)).toBe(false);
       for (const metadataRoot of metadataRoots)
@@ -548,97 +519,27 @@ describe("local normalized scanner findings", () => {
     "read-state",
     "prepare-metadata",
     "prepare-snyk-remotes",
-  ];
+  ] as const;
   test.each(pendingPaths)(
     "cancels %s resolution while its filesystem lookup is pending",
-    async (operation) => {
-      const { repository, stateDirectory, environment } = await fixture({
-        isolatedGit: operation === "prepare-snyk-remotes",
+    async (site) => {
+      const target = await fixture({
+        isolatedGit: site === "prepare-snyk-remotes",
       });
-      if (operation === "prepare-metadata")
-        await rm(join(repository, ".git"), { recursive: true });
-      const module = new URL(
-        "../src/external-findings-local.ts",
-        import.meta.url,
-      ).href;
-      const mocks = new URL("./support/module-mocks.ts", import.meta.url).href;
-      const script = `
-      import { strictEqual } from "node:assert/strict";
-      import * as fs from "node:fs/promises";
-      import { setImmediate } from "node:timers/promises";
-      import { mockFs } from ${JSON.stringify(mocks)};
-      const repository = ${JSON.stringify(repository)};
-      const operation = ${JSON.stringify(operation)};
-      const heldPath = operation === "repository" ? repository
-        : operation === "prepare-metadata" ? ${JSON.stringify(join(repository, "HEAD"))}
-        : operation === "prepare-snyk-remotes" ? ${JSON.stringify(join(repository, ".git", "remotes"))}
-        : ${JSON.stringify(stateDirectory)};
-      const holdLstat = operation === "prepare-metadata" || operation === "prepare-snyk-remotes";
-      const originalRealpath = fs.realpath;
-      const originalLstat = fs.lstat;
-      let enteredLookup, releaseLookup;
-      const entered = new Promise((resolve) => { enteredLookup = resolve; });
-      const lookup = new Promise((_, reject) => { releaseLookup = reject; });
-      mockFs(() => ({
-        realpath: (path, ...args) => {
-          if (holdLstat || path !== heldPath)
-            return originalRealpath(path, ...args);
-          enteredLookup();
-          return lookup;
-        },
-        lstat: (path, ...args) => {
-          if (!holdLstat || path !== heldPath)
-            return originalLstat(path, ...args);
-          enteredLookup();
-          return lookup;
-        },
-      }));
-      const { listLocalExternalFindings, prepareNormalizedLocalImport } =
-        await import(${JSON.stringify(module)});
-      const controller = new AbortController();
-      const reason = new Error("Synthetic path resolution cancellation");
-      let outcome;
-      const pending = operation.startsWith("prepare-")
-        ? prepareNormalizedLocalImport(
-            ${JSON.stringify(
-              operation === "prepare-snyk-remotes"
-                ? normalizeSnykIssues(
-                    snykRestFixture("open-source", {
-                      sourceRepositoryUrl: "https://github.com/example/project",
-                    }),
-                  )
-                : { read: 0, findings: [], excluded: [] },
-            )},
-            { repository, provider: "snyk", sourceKey: "synthetic-project" },
-            { signal: controller.signal,
-              sourceRepositories: [{ url: "https://github.com/example/project" }] },
-          )
-        : listLocalExternalFindings(
-            { repository }, { signal: controller.signal },
-          );
-      const reading = pending.then(
-        () => { outcome = "fulfilled"; },
-        (error) => { outcome = error; },
-      );
-      await entered;
-      controller.abort(reason);
-      await setImmediate();
-      try {
-        strictEqual(outcome, reason);
-      } finally {
-        releaseLookup(new Error("Synthetic filesystem failure"));
-        await reading;
-      }
-      strictEqual(outcome, reason);
-      console.log("CANCELLED");
-    `;
-      const result = spawnSync(process.execPath, ["-e", script], {
-        encoding: "utf8",
-        env: environment,
+      if (site === "prepare-metadata")
+        await rm(join(target.repository, ".git"), { recursive: true });
+      expectPendingImportCancellation(target, {
+        resolution: site,
+        input:
+          site === "prepare-snyk-remotes"
+            ? normalizeSnykIssues(
+                snykRestFixture("open-source", {
+                  sourceRepositoryUrl: "https://github.com/example/project",
+                }),
+              )
+            : { read: 0, findings: [], excluded: [] },
       });
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout.trim()).toBe("CANCELLED");
-      expect(existsSync(stateDirectory)).toBe(false);
+      expect(existsSync(target.stateDirectory)).toBe(false);
     },
   );
 
@@ -653,132 +554,21 @@ describe("local normalized scanner findings", () => {
     ["git-executable", "prepare"],
     ["workbench-path", "read"],
     ["workbench-path", "import"],
-  ])("cancels pending %s lookup during %s", async (site, operation) => {
-    const { repository, stateDirectory, environment } = await fixture({
-      remote: "https://github.com/example/project",
-    });
-    const caller = await fixture();
-    const module = new URL("../src/external-findings-local.ts", import.meta.url)
-      .href;
-    const mocks = new URL("./support/module-mocks.ts", import.meta.url).href;
-    const trusted = new URL("../src/trusted-executable.ts", import.meta.url)
-      .href;
-    const plugin = new URL("../_bundled_plugin", import.meta.url).href;
-    const script = `
-      import { strictEqual } from "node:assert/strict";
-      import * as fs from "node:fs/promises";
-      import { dirname, join } from "node:path";
-      import { fileURLToPath } from "node:url";
-      import { setImmediate } from "node:timers/promises";
-      import { mockFs } from ${JSON.stringify(mocks)};
-      const site = ${JSON.stringify(site)};
-      const operation = ${JSON.stringify(operation)};
-      const repository = ${JSON.stringify(repository)};
-      const original = { lstat: fs.lstat, realpath: fs.realpath, stat: fs.stat };
-      const held = new Map();
-      function lookup(method, path, args) {
-        // Repository normalization checks a byte path before the protected-root lookups.
-        const gate = typeof path === "string" && held.get(method + ":" + path);
-        if (gate) { gate.entered(); return gate.wait; }
-        return original[method](path, ...args);
-      }
-      mockFs(() => ({
-        lstat: (path, ...args) => lookup("lstat", path, args),
-        realpath: (path, ...args) => lookup("realpath", path, args),
-        stat: (path, ...args) => lookup("stat", path, args),
-      }));
-      const { prepareNormalizedLocalImport, listLocalExternalFindings } =
-        await import(${JSON.stringify(module)});
-      const { resolveTrustedExecutable } = await import(${JSON.stringify(trusted)});
-      const nodeDirectory = site === "workbench-path"
-        ? dirname((await resolveTrustedExecutable("node", process.env, [repository])).executable)
-        : undefined;
-      const controller = new AbortController();
-      const reason = new Error("Synthetic setup cancellation");
-      let helperCalls = 0;
-      const dependencies = {
-        signal: controller.signal,
-        sourceRepositories: site === "git-executable"
-          ? [{ url: "https://github.com/example/project" }] : [],
-        ...(site === "workbench-path" ? {
-          environment: {
-            ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "PATH")),
-            PATH: nodeDirectory,
-          },
-        } : {
-          runWorkbench: async () => {
-            helperCalls++;
-            return { findings: [], counts: { created: 0, updated: 0, unchanged: 0 } };
-          },
-        }),
-      };
-      const input = ${JSON.stringify(input())};
-      const options = { repository, provider: "snyk", sourceKey: "synthetic-project" };
-      const prepared = operation === "import"
-        ? await prepareNormalizedLocalImport(input, options, dependencies)
-        : undefined;
-      let paths;
-      if (site.endsWith("-roots")) {
-        const directory = site === "selected-roots" ? repository
-          : await original.realpath(process.cwd());
-        paths = [["lstat", directory], ["lstat", join(directory, ".git")]];
-      } else if (site.startsWith("plugin-")) {
-        const plugin = fileURLToPath(${JSON.stringify(plugin)});
-        paths = site === "plugin-manifest"
-          ? [["lstat", join(plugin, ".codex-plugin", "plugin.json")]]
-          : [["realpath", plugin]];
-      } else if (site === "workbench-path") {
-        paths = [["realpath", nodeDirectory]];
-      } else {
-        const git = await resolveTrustedExecutable("git", process.env, [repository]);
-        paths = [["stat", await original.realpath(git.executable)]];
-      }
-      const gates = [];
-      for (const [method, path] of paths) {
-        const value = await original[method](path);
-        let entered, release;
-        const reached = new Promise((resolve) => { entered = resolve; });
-        const wait = new Promise((resolve, reject) => {
-          release = site === "workbench-path"
-            ? () => reject(Object.assign(new Error("Synthetic PATH lookup failure"), { code: "EIO" }))
-            : resolve;
-        });
-        const gate = { key: method + ":" + path, entered, release, reached, wait, value };
-        held.set(gate.key, gate);
-        gates.push(gate);
-      }
-      let outcome;
-      const pending = (operation === "import" ? prepared.import()
-        : operation === "prepare" ? prepareNormalizedLocalImport(input, options, dependencies)
-        : listLocalExternalFindings({ repository }, dependencies)).then(
-          () => { outcome = "fulfilled"; }, (error) => { outcome = error; },
-        );
-      await Promise.all(gates.map((gate) => gate.reached));
-      controller.abort(reason);
-      await setImmediate();
-      try {
-        strictEqual(outcome, reason);
-      } finally {
-        for (const gate of gates) {
-          held.delete(gate.key);
-          gate.release(gate.value);
-        }
-        await pending;
-      }
-      await setImmediate();
-      strictEqual(outcome, reason);
-      strictEqual(helperCalls, 0);
-      console.log("CANCELLED");
-    `;
-    const result = spawnSync(process.execPath, ["-e", script], {
-      cwd: caller.repository,
-      encoding: "utf8",
-      env: environment,
-    });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim()).toBe("CANCELLED");
-    expect(existsSync(stateDirectory)).toBe(false);
-  });
+  ] as const)(
+    "cancels pending %s lookup during %s",
+    async (site, operation) => {
+      const target = await fixture({
+        remote: "https://github.com/example/project",
+      });
+      const caller = await fixture();
+      expectPendingImportCancellation(
+        target,
+        { setup: site, operation, input: input() },
+        caller.repository,
+      );
+      expect(existsSync(target.stateDirectory)).toBe(false);
+    },
+  );
 
   test("rejects duplicate occurrence identities before creating local state", async () => {
     const { stateDirectory, prepare } = await fixture();
@@ -1084,30 +874,14 @@ describe("local normalized scanner findings", () => {
     expect(git("-C", repository, "remote").trim()).toBe("origin");
     const bin = join(common, "tools");
     const marker = join(root, "pointer-git-executed");
-    await mkdir(bin);
-    await writeFile(
-      join(bin, process.platform === "win32" ? "git.exe" : "git"),
-      process.platform === "win32"
-        ? "untrusted executable fixture\n"
-        : '#!/bin/sh\nprintf executed > "$TEST_POINTER_GIT_MARKER"\nexit 61\n',
-      { mode: 0o700 },
-    );
-    const inheritedPath = Object.entries(environment).find(
-      ([name]) => name.toUpperCase() === "PATH",
-    )?.[1];
+
     await prepareNormalizedLocalImport(
       input(),
       { repository, ...source },
       {
-        environment: {
-          ...Object.fromEntries(
-            Object.entries(environment).filter(
-              ([name]) => name.toUpperCase() !== "PATH",
-            ),
-          ),
-          PATH: [bin, inheritedPath ?? ""].join(delimiter),
-          TEST_POINTER_GIT_MARKER: marker,
-        },
+        environment: await withUntrustedTools(environment, [bin], {
+          git: marker,
+        }),
         sourceRepositories: [{ url: "https://github.com/example/project" }],
       },
     );
@@ -1146,61 +920,7 @@ describe("local normalized scanner findings", () => {
           cases.push({ repository, state: join(common, "runtime-state") });
         }
       }
-      // Exercise supported Node filesystem semantics, independent of Bun's realpath.
-      // Keep the bundle beneath the SDK so Node resolves external packages.
-      const bundle = await mkdtemp(
-        join(import.meta.dir, "..", ".import-metadata-"),
-      );
-      try {
-        const modulePath = await buildNodeModule(
-          join(import.meta.dir, "..", "src", "external-findings-local.ts"),
-          bundle,
-        );
-        const invocation = join(bundle, "invoke.mjs");
-        await writeFile(
-          invocation,
-          `
-          import assert from "node:assert/strict";
-          import { existsSync } from "node:fs";
-          import { listLocalExternalFindings, prepareNormalizedLocalImport } from ${JSON.stringify(pathToFileURL(modulePath).href)};
-          for (const { repository, state } of ${JSON.stringify(cases)}) {
-            let helperCalls = 0;
-            const dependencies = {
-              environment: { ...process.env, CODEX_SECURITY_STATE_DIR: state },
-              runWorkbench: async () => {
-                helperCalls++;
-                return { findings: [], counts: { created: 0, updated: 0, unchanged: 0 } };
-              },
-            };
-            await assert.rejects(async () => {
-              const prepared = await prepareNormalizedLocalImport(
-                ${JSON.stringify(input())},
-                { repository, ...${JSON.stringify(source)} },
-                dependencies,
-              );
-              await prepared.import();
-            }, /must be outside the protected scan root/);
-            await assert.rejects(
-              listLocalExternalFindings({ repository }, dependencies),
-              /must be outside the protected scan root/,
-            );
-            assert.equal(helperCalls, 0, repository);
-            assert.equal(existsSync(state), false, state);
-          }
-          console.log("metadata-pointer-cases:4");
-        `,
-        );
-        const child = Bun.spawn([Bun.which("node")!, invocation], {
-          env: environment,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const { status: code, stdout, stderr } = await readSubprocess(child);
-        expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
-        expect(stdout.trim()).toBe("metadata-pointer-cases:4");
-      } finally {
-        await rm(bundle, { recursive: true, force: true });
-      }
+      await runNodeProbe("posixPointers", cases, environment);
     },
   );
 
@@ -1210,113 +930,7 @@ describe("local normalized scanner findings", () => {
       const { root, environment } = await fixture();
       const caller = join(root, "caller");
       await mkdir(caller);
-      const bundle = await mkdtemp(
-        join(import.meta.dir, "..", ".import-metadata-"),
-      );
-      try {
-        const modulePath = await buildNodeModule(
-          join(import.meta.dir, "..", "src", "external-findings-local.ts"),
-          bundle,
-        );
-        const invocation = join(bundle, "invoke.mjs");
-        await writeFile(
-          invocation,
-          String.raw`
-          import assert from "node:assert/strict";
-          import { execFileSync } from "node:child_process";
-          import { existsSync } from "node:fs";
-          import { mkdir, realpath, writeFile } from "node:fs/promises";
-          import { join, parse } from "node:path";
-          import { listLocalExternalFindings, prepareNormalizedLocalImport } from ${JSON.stringify(pathToFileURL(modulePath).href)};
-          const root = ${JSON.stringify(root)};
-          const drive = parse(root).root.slice(0, 2);
-          const git = (args) => execFileSync("git", args, {
-            encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-          }).trim();
-          const createStore = (path) => {
-            git(["init", "--quiet", "--bare", path]);
-            // These stores back worktrees, so Git changes to the discovered checkout.
-            git(["config", "--file", join(path, "config"), "core.bare", "false"]);
-          };
-          const cases = [];
-          {
-            const checkout = join(root, "drive-relative-checkout");
-            const selected = join(checkout, "src");
-            const common = join(root, "drive-relative-common.git");
-            await mkdir(selected, { recursive: true });
-            createStore(common);
-            await writeFile(join(checkout, ".git"),
-              "gitdir: " + drive + "..\\..\\drive-relative-common.git\n");
-            cases.push({ selected, common, protectedRoots: [common] });
-          }
-          {
-            const checkout = join(root, "commondir-checkout");
-            const selected = join(checkout, "src");
-            const metadata = join(root, "linked-metadata");
-            const discoveryCommon = join(checkout, "common.git");
-            const configuredCommon = join(root, "common.git");
-            await mkdir(selected, { recursive: true });
-            await mkdir(metadata);
-            createStore(discoveryCommon);
-            createStore(configuredCommon);
-            await writeFile(join(checkout, ".git"), "gitdir: " + metadata + "\n");
-            await writeFile(join(metadata, "HEAD"), "ref: refs/heads/main\n");
-            await writeFile(join(metadata, "commondir"), drive + "..\\common.git\n");
-            cases.push({
-              selected,
-              common: configuredCommon,
-              protectedRoots: [discoveryCommon, configuredCommon],
-            });
-          }
-          let protectedRootCount = 0;
-          for (const { selected, common, protectedRoots } of cases) {
-            assert.notEqual(await realpath(process.cwd()), await realpath(selected));
-            // Check Git's final metadata resolution before relying on the fixture.
-            const actual = git(["-C", selected, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
-            assert.equal(await realpath(actual), await realpath(common));
-            for (const protectedRoot of protectedRoots) {
-              const state = join(protectedRoot, "runtime-state");
-              let helperCalls = 0;
-              const dependencies = {
-                environment: { ...process.env, CODEX_SECURITY_STATE_DIR: state },
-                runWorkbench: async () => {
-                  helperCalls++;
-                  return { findings: [], counts: { created: 0, updated: 0, unchanged: 0 } };
-                },
-              };
-              await assert.rejects(async () => {
-                const prepared = await prepareNormalizedLocalImport(
-                  ${JSON.stringify(input())},
-                  { repository: selected, ...${JSON.stringify(source)} },
-                  dependencies,
-                );
-                await prepared.import();
-              }, /must be outside the protected scan root/);
-              await assert.rejects(
-                listLocalExternalFindings({ repository: selected }, dependencies),
-                /must be outside the protected scan root/,
-              );
-              assert.equal(helperCalls, 0, protectedRoot);
-              assert.equal(existsSync(state), false, state);
-              protectedRootCount++;
-            }
-          }
-          assert.equal(protectedRootCount, 3);
-          console.log("windows-metadata-roots:3");
-        `,
-        );
-        const child = Bun.spawn([Bun.which("node")!, invocation], {
-          cwd: caller,
-          env: environment,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const { status: code, stdout, stderr } = await readSubprocess(child);
-        expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
-        expect(stdout.trim()).toBe("windows-metadata-roots:3");
-      } finally {
-        await rm(bundle, { recursive: true, force: true });
-      }
+      await runNodeProbe("windowsPointers", root, environment, caller);
     },
   );
 
@@ -1415,26 +1029,9 @@ describe("local normalized scanner findings", () => {
 
     const bin = join(outer.repository, "tools");
     const marker = join(root, "linked-checkout-git-executed");
-    await mkdir(bin);
-    await writeFile(
-      join(bin, process.platform === "win32" ? "git.exe" : "git"),
-      process.platform === "win32"
-        ? "untrusted executable fixture\n"
-        : '#!/bin/sh\nprintf executed > "$TEST_LOCAL_IMPORT_GIT_MARKER"\nexit 1\n',
-      { mode: 0o700 },
-    );
-    const inheritedPath = Object.entries(environment).find(
-      ([name]) => name.toUpperCase() === "PATH",
-    )?.[1];
-    const selectedEnvironment = {
-      ...Object.fromEntries(
-        Object.entries(environment).filter(
-          ([name]) => name.toUpperCase() !== "PATH",
-        ),
-      ),
-      PATH: [bin, inheritedPath ?? ""].join(delimiter),
-      TEST_LOCAL_IMPORT_GIT_MARKER: marker,
-    };
+    const selectedEnvironment = await withUntrustedTools(environment, [bin], {
+      git: marker,
+    });
     const prepared = await prepareNormalizedLocalImport(
       input(),
       { repository: link, ...source },
@@ -1797,32 +1394,14 @@ describe("local normalized scanner findings", () => {
           env: gitEnvironment,
         });
       }
-      const module = new URL(
-        "../src/external-findings-local.ts",
-        import.meta.url,
-      ).href;
-      const script = `
-        import { rejects } from "node:assert/strict";
-        const { prepareNormalizedLocalImport } = await import(${JSON.stringify(module)});
-        const input = { read: 0, findings: [], excluded: [] };
-        const options = ${JSON.stringify({ repository, ...source })};
-        for (const name of ["project", "secondary", "library"]) {
-          await prepareNormalizedLocalImport(input, options, {
-            sourceRepositories: [{ url: "https://github.com/example/" + name }],
-          });
-        }
-        await rejects(
-          prepareNormalizedLocalImport(input, options, {
-            sourceRepositories: [{ url: "https://github.com/example/other" }],
-          }),
-          /does not match a configured remote/,
-        );
-      `;
-      const result = spawnSync(process.execPath, ["-e", script], {
-        encoding: "utf8",
-        env: gitEnvironment,
-      });
-      expect(result.status, result.stderr).toBe(0);
+      await runProbe(
+        "matchRemotes",
+        {
+          repository,
+          names: ["project", "secondary", "library"],
+        },
+        gitEnvironment,
+      );
       expect(existsSync(stateDirectory)).toBe(false);
     },
   );
@@ -2042,67 +1621,27 @@ describe("local normalized scanner findings", () => {
           ? join(caller, "tools")
           : join(callerDirectory, "node_modules", ".bin");
       const marker = join(root, "caller-git-executed");
-      await Promise.all([
-        mkdir(callerDirectory, { recursive: true }),
-        mkdir(callerBin, { recursive: true }),
-      ]);
+      await mkdir(callerDirectory, { recursive: true });
       if (kind === "checkout") await mkdir(join(caller, ".git"));
       if (kind === "plain-with-head-directory")
         for (const name of ["HEAD", "objects", "refs"])
           await mkdir(join(callerDirectory, name));
-      await writeFile(
-        join(callerBin, process.platform === "win32" ? "git.exe" : "git"),
-        process.platform === "win32"
-          ? "untrusted executable fixture\n"
-          : '#!/bin/sh\nprintf executed > "$TEST_LOCAL_IMPORT_GIT_MARKER"\nexit 1\n',
-        { mode: 0o700 },
-      );
-      const inheritedPath = Object.entries(environment).find(
-        ([name]) => name.toUpperCase() === "PATH",
-      )?.[1];
-      const module = new URL(
-        "../src/external-findings-local.ts",
-        import.meta.url,
-      ).href;
-      const script = `
-      import { rejects } from "node:assert/strict";
-      const { prepareNormalizedLocalImport } = await import(${JSON.stringify(module)});
-      const input = { read: 0, findings: [], excluded: [] };
-      const options = ${JSON.stringify({ repository, ...source })};
-      await prepareNormalizedLocalImport(input, options, {
-        sourceRepositories: [{ url: "https://github.com/example/project" }],
+      const env = await withUntrustedTools(environment, [callerBin], {
+        git: marker,
       });
-      await rejects(
-        prepareNormalizedLocalImport(input, options, {
-          sourceRepositories: [{ url: "https://github.com/example/other" }],
-        }),
-        /does not match a configured remote/,
+      if (kind !== "checkout") {
+        for (const key of Object.keys(env))
+          if (key.toUpperCase() === "CODEX_SECURITY_STATE_DIR") delete env[key];
+        env["HOME"] = callerDirectory;
+        env["USERPROFILE"] = callerDirectory;
+        env["CODEX_HOME"] = join(callerDirectory, ".codex");
+      }
+      await runProbe(
+        "matchRemotes",
+        { repository, names: ["project"] },
+        env,
+        callerDirectory,
       );
-    `;
-      const result = spawnSync(process.execPath, ["-e", script], {
-        cwd: callerDirectory,
-        encoding: "utf8",
-        env: {
-          ...Object.fromEntries(
-            Object.entries(environment).filter(
-              ([name]) =>
-                name.toUpperCase() !== "PATH" &&
-                (kind === "checkout" ||
-                  name.toUpperCase() !== "CODEX_SECURITY_STATE_DIR"),
-            ),
-          ),
-          ...(kind !== "checkout"
-            ? {
-                HOME: callerDirectory,
-                USERPROFILE: callerDirectory,
-                CODEX_HOME: join(callerDirectory, ".codex"),
-              }
-            : {}),
-          PATH: [callerBin, inheritedPath ?? ""].join(delimiter),
-          TEST_LOCAL_IMPORT_GIT_MARKER: marker,
-        },
-      });
-      expect(result.status, result.stderr).toBe(0);
       expect(existsSync(marker)).toBe(false);
       expect(existsSync(stateDirectory)).toBe(false);
       expect(existsSync(join(callerDirectory, ".codex", "state"))).toBe(false);

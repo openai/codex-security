@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+import type { PendingImport } from "./fixtures/local-import-cancellation.js";
 import { expect } from "bun:test";
 import type { ExternalFindings } from "../src/external-findings.js";
 import { EXTERNAL_FINDINGS_PROVIDERS } from "../src/external-findings-read.js";
@@ -10,7 +12,7 @@ import {
   prepareNormalizedLocalImport,
   type StoredExternalFinding,
 } from "../src/external-findings-local.js";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,6 +60,23 @@ export async function localFindingsFixture(options: Checkout = {}) {
     dispose,
     [Symbol.asyncDispose]: dispose,
   };
+}
+
+export function expectPendingImportCancellation(
+  fixture: Awaited<ReturnType<typeof localFindingsFixture>>,
+  probe: PendingImport,
+  cwd?: string,
+) {
+  const script = fileURLToPath(
+    new URL("./fixtures/local-import-cancellation.ts", import.meta.url),
+  );
+  const result = spawnSync(
+    process.execPath,
+    [script, fixture.repository, fixture.stateDirectory, JSON.stringify(probe)],
+    { cwd, env: fixture.environment, encoding: "utf8" },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).toBe("CANCELLED");
 }
 
 export async function localReportFixture(
