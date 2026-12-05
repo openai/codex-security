@@ -31,6 +31,7 @@ from workbench_test_support import (
     write_checkpoint,
     write_draft_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 
@@ -833,10 +834,7 @@ def test_split_deferred_rows_keep_distinct_ids_in_frozen_recovery(
             closures=[{"id": first_id, "reason": "First path reviewed."}],
             complete=True,
         )
-        terminal_checkpoint = write_checkpoint(
-            result_path.parent / "checkpoints", terminal, mtime_ns=300
-        )
-        select_checkpoint(result_path.parent, terminal_checkpoint, mtime_ns=300)
+        write_selected_checkpoint(result_path.parent, terminal, mtime_ns=300, head_mtime_ns=300)
         if explicit_ids:
             expected_ids.remove(first_id)
     first_coverage, replay = cancel_and_preserve(

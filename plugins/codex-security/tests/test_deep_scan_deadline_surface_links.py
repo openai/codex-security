@@ -18,6 +18,7 @@ from workbench_test_support import (
     select_checkpoint,
     write_checkpoint,
     write_draft_checkpoint,
+    write_selected_checkpoint,
 )
 
 
@@ -206,8 +207,9 @@ def test_deadline_retains_equal_task_origins_from_selected_worker_result(
     archived_draft = saved_draft(
         scan.scan_id, surfaces=[surface("download")], deferred=[previous_task]
     )
-    checkpoint = write_checkpoint(archived / "checkpoints", archived_draft, mtime_ns=100)
-    select_checkpoint(archived, checkpoint, mtime_ns=110)
+    checkpoint = write_selected_checkpoint(
+        archived, archived_draft, mtime_ns=100, head_mtime_ns=110
+    )
     archived_result = archived / "result.json"
     archived_result.write_bytes(checkpoint.read_bytes())
     os.utime(archived_result, ns=(120, 120))
@@ -227,8 +229,7 @@ def test_deadline_retains_equal_task_origins_from_selected_worker_result(
     merged = saved_draft(
         scan.scan_id, surfaces=[surface("upload")], deferred=[current_task, retained_task]
     )
-    selected = write_checkpoint(output / "checkpoints", merged, mtime_ns=210)
-    select_checkpoint(output, selected, mtime_ns=220)
+    selected = write_selected_checkpoint(output, merged, mtime_ns=210, head_mtime_ns=220)
     result = output / "result.json"
     result.write_bytes(selected.read_bytes())
     os.utime(result, ns=(230, 230))

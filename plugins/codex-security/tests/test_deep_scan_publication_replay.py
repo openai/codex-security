@@ -6,7 +6,6 @@ import json
 import sqlite3
 import subprocess
 import sys
-from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -128,9 +127,7 @@ def test_publication_crash_replays_selected_input_without_stale_overwrite(
             workbench_api["saved_results"].write_scan_draft(
                 workbench_api["_WORKBENCH_DB_CONTEXT"], connection, current
             )
-        completed = workbench_api["complete_scan"](
-            connection, Namespace(scan_id=scan.scan_id, claim_token=None, cost_json=None)
-        )["scan"]
+        completed = scan.complete(connection)
         assert completed["progress"]["status"] == "complete"
         assert completed["findingCount"] == 1
         assert dict(connection.execute("SELECT * FROM deep_scan_runs").fetchone()) == {
@@ -146,9 +143,7 @@ def test_publication_crash_replays_selected_input_without_stale_overwrite(
             for path in scan.scan_dir.rglob("*")
             if path.is_file() and "drafts" not in path.parts
         }
-        workbench_api["complete_scan"](
-            connection, Namespace(scan_id=scan.scan_id, claim_token=None, cost_json=None)
-        )
+        scan.complete(connection)
         assert all(path.read_bytes() == contents for path, contents in published.items())
         if boundary.startswith("sqlite-"):
             assert published == interrupted

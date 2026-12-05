@@ -20,6 +20,10 @@ from workbench_test_support import (
 )
 
 
+def worker_review(worker_id, completeness, *, attempt=1):
+    return {"workerId": worker_id, "attempt": attempt, "completeness": completeness}
+
+
 @pytest.fixture
 def stop_scan(workbench_api, monkeypatch):
     saved = workbench_api["saved_results"]
@@ -114,8 +118,7 @@ def test_missing_deferred_projection_links_first_duplicate_surface(
     workbench_db, publication_scan, parent_surfaces, merge_state, tagged_surface
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     with workbench_db:
         workbench_db.execute(
             "UPDATE deep_scan_workers SET merge_state = ? WHERE id = ?",
@@ -155,32 +158,26 @@ def test_missing_deferred_projection_links_first_duplicate_surface(
         projected[0]["id"] = "canonical-first-surface"
     if parent_surfaces == "edited":
         projected[0]["label"] = "Parent requested a different review."
-    (scan.scan_dir / "coverage.json").write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "completeness": "partial",
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}],
-                "deferred": [
-                    pending_review(
-                        f"{worker_id}-attempt-1-deferred-1",
-                        "Parent requested different proof.",
-                        projected[0]["id"],
-                    )
-                ]
-                if parent_surfaces == "edited"
-                else [],
-                "surfaces": []
-                if parent_surfaces == "missing"
-                else projected[1:]
-                if parent_surfaces == "second-only"
-                else projected,
-            }
-        )
+    scan.write_parent_coverage(
+        completeness="partial",
+        reviews=[worker_review(worker_id, "partial")],
+        deferred=[
+            pending_review(
+                f"{worker_id}-attempt-1-deferred-1",
+                "Parent requested different proof.",
+                projected[0]["id"],
+            )
+        ]
+        if parent_surfaces == "edited"
+        else [],
+        surfaces=[]
+        if parent_surfaces == "missing"
+        else projected[1:]
+        if parent_surfaces == "second-only"
+        else projected,
     )
     if parent_surfaces == "no-parent":
-        for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-            (scan.scan_dir / name).unlink()
+        scan.remove_parent_draft()
     if tagged_surface:
         earlier = copy.deepcopy(json.loads(result.read_text()))
         earlier["coverage"]["surfaces"][0]["disposition"] = "no_issue_found"
@@ -247,8 +244,7 @@ def test_missing_accepted_result_does_not_project_an_archived_attempt(
     workbench_db, publication_scan, parent_review
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     result = scan.scan_dir / "artifacts" / worker_id / "output" / "result.json"
     result.parent.mkdir(parents=True)
     with workbench_db:
@@ -280,17 +276,9 @@ def test_missing_accepted_result_does_not_project_an_archived_attempt(
     )
     original = checkpoint.read_bytes()
     if parent_review:
-        (scan.scan_dir / "coverage.json").write_text(
-            json.dumps(
-                {
-                    **scan.coverage,
-                    "reviews": [{"workerId": worker_id, "attempt": 2, "completeness": "complete"}],
-                }
-            )
-        )
+        scan.write_parent_coverage(reviews=[worker_review(worker_id, "complete", attempt=2)])
     else:
-        for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-            (scan.scan_dir / name).unlink()
+        scan.remove_parent_draft()
     scan.fail()
     scan.recover()
     coverage = read_review_state(workbench_db, scan.scan_dir)
@@ -322,7 +310,7 @@ def test_failed_worker_reviews_do_not_replace_accepted_reviews(
             "UPDATE deep_scan_workers SET status = 'failed', merge_state = 'none' WHERE id = ?",
             (failed.parent.name,),
         )
-    review = {"workerId": accepted.parent.name, "attempt": 1, "completeness": "partial"}
+    review = worker_review(accepted.parent.name, "partial")
     originals = {}
     drafts = {}
     for label, result in (("accepted", accepted), ("failed", failed)):
@@ -354,8 +342,7 @@ def test_failed_worker_reviews_do_not_replace_accepted_reviews(
         checkpoint = write_checkpoint(result.parent / "checkpoints", draft)
         originals.update({path: path.read_bytes() for path in (result, checkpoint)})
         drafts[label] = draft
-    for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-        (scan.scan_dir / name).unlink()
+    scan.remove_parent_draft()
     scan.fail()
     coverage = read_review_state(workbench_db, scan.scan_dir)
     assert coverage["reviews"] == [review]
@@ -419,9 +406,8 @@ def test_missing_projection_keeps_surface_links_and_independent_reviews(
     ) + [surface]
     reviews, surfaces, deferred_records, originals = [], [], [], {}
     for _ in range(worker_count):
-        result = scan.add_worker()
-        worker_id = result.parent.name
-        reviews.append({"workerId": worker_id, "attempt": 1, "completeness": "partial"})
+        worker_id, result = scan.add_worker_with_id()
+        reviews.append(worker_review(worker_id, "partial"))
         if idless_surface:
             surfaces.append(
                 {
@@ -459,16 +445,11 @@ def test_missing_projection_keeps_surface_links_and_independent_reviews(
             )
         )
         originals[result] = result.read_bytes()
-    (scan.scan_dir / "coverage.json").write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "completeness": "partial",
-                "surfaces": None if missing_parent_surfaces else surfaces,
-                "deferred": deferred_records if retained_deferred else [],
-                "reviews": reviews,
-            }
-        )
+    scan.write_parent_coverage(
+        completeness="partial",
+        surfaces=None if missing_parent_surfaces else surfaces,
+        deferred=deferred_records if retained_deferred else [],
+        reviews=reviews,
     )
     scan.fail()
     recovered = scan.recover()
@@ -557,8 +538,7 @@ def test_recovery_compares_open_questions_using_canonical_normalization(
     workbench_db, publication_scan, selected_checkpoint
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     questions = [
         "  Which deployment controls apply?  ",
         {"question": "  Which runtime settings apply?  ", "followUpPrompt": " \t"},
@@ -574,14 +554,8 @@ def test_recovery_compares_open_questions_using_canonical_normalization(
         {"question": question, "provenance": {"workerId": worker_id, "attempt": 1}}
         for question in ("Which deployment controls apply?", "Which runtime settings apply?")
     ]
-    (scan.scan_dir / "coverage.json").write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "complete"}],
-                "openQuestions": projected,
-            }
-        )
+    scan.write_parent_coverage(
+        reviews=[worker_review(worker_id, "complete")], openQuestions=projected
     )
     scan.fail()
     recovered = scan.recover()
@@ -597,8 +571,7 @@ def test_rejected_retry_preserves_original_finding_history(
     workbench_db, publication_scan, stop_scan, parent_projection, retry_publication
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     candidate_id = "candidate-1"
     finding = copy.deepcopy(scan.findings[0])
     finding["provenance"]["candidateId"] = candidate_id
@@ -637,27 +610,17 @@ def test_rejected_retry_preserves_original_finding_history(
         for owner, attempt in ((worker_id, 2), (worker_id, 1), (other_result.parent.name, 1))
     ]
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    (scan.scan_dir / "coverage.json").write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "surfaces": projected_surfaces if parent_projection == "projected" else [surface],
-                "reviews": [
-                    {"workerId": owner, "attempt": attempt, "completeness": "complete"}
-                    for owner, attempt in (
-                        (worker_id, 2),
-                        (worker_id, 1),
-                        (other_result.parent.name, 1),
-                    )
-                ]
-                if parent_projection == "projected"
-                else [],
-            }
-        )
+    scan.write_parent_coverage(
+        surfaces=projected_surfaces if parent_projection == "projected" else [surface],
+        reviews=[
+            worker_review(owner, "complete", attempt=attempt)
+            for owner, attempt in ((worker_id, 2), (worker_id, 1), (other_result.parent.name, 1))
+        ]
+        if parent_projection == "projected"
+        else [],
     )
     if parent_projection == "missing":
-        for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-            (scan.scan_dir / name).unlink()
+        scan.remove_parent_draft()
     originals = {path: path.read_bytes() for path in (previous, result, other_result)}
     stop_scan(scan, retry_publication)
     recovered = scan.recover()
@@ -687,8 +650,7 @@ def test_stopped_recovery_keeps_current_parent_projection(
 ):
     retry_publication = recovery not in {None, "fallback-late"}
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     deferred = {"candidateId": "candidate-1", "reason": "The current review remains unresolved."}
     result.write_text(json.dumps(scan.worker_draft(completeness="partial", deferred=[deferred])))
     reducer = scan.add_worker()
@@ -701,7 +663,7 @@ def test_stopped_recovery_keeps_current_parent_projection(
             "UPDATE deep_scan_workers SET kind = 'dedup', merge_state = 'none' WHERE id = ?",
             (reducer.parent.name,),
         )
-    reviews = [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}]
+    reviews = [worker_review(worker_id, "partial")]
     obsolete = write_checkpoint(
         scan.scan_dir / "checkpoints",
         {
@@ -734,16 +696,7 @@ def test_stopped_recovery_keeps_current_parent_projection(
         "question": "Which deployment control remains unverified?",
         "provenance": {"workerId": worker_id, "attempt": 1},
     }
-    (scan.scan_dir / "coverage.json").write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "completeness": "partial",
-                "reviews": reviews,
-                "openQuestions": [question],
-            }
-        )
-    )
+    scan.write_parent_coverage(completeness="partial", reviews=reviews, openQuestions=[question])
     if recovery == "incomplete":
         manifest_path = scan.scan_dir / "scan-manifest.json"
         manifest = json.loads(manifest_path.read_text())
@@ -753,8 +706,7 @@ def test_stopped_recovery_keeps_current_parent_projection(
         path: path.read_bytes() for path in (result, reducer, reducer_checkpoint, obsolete)
     }
     if recovery == "fallback-late":
-        for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-            (scan.scan_dir / name).unlink()
+        scan.remove_parent_draft()
         obsolete.unlink()
         del original_sources[obsolete]
     stop_scan(scan, retry_publication)
@@ -762,12 +714,9 @@ def test_stopped_recovery_keeps_current_parent_projection(
         path: path.read_bytes() for path in (scan.scan_dir / "checkpoints").glob("*.json")
     }
     if recovery == "missing":
-        for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-            (scan.scan_dir / name).unlink()
+        scan.remove_parent_draft()
     elif recovery == "changed":
-        (scan.scan_dir / "coverage.json").write_text(
-            json.dumps({**scan.coverage, "openQuestions": ["Late parent content must be ignored."]})
-        )
+        scan.write_parent_coverage(openQuestions=["Late parent content must be ignored."])
     elif recovery in {"late", "fallback-late"}:
         late = write_checkpoint(
             scan.scan_dir / "checkpoints",
@@ -814,23 +763,7 @@ def test_matching_accepted_checkpoint_preserves_receipt_path(
     workbench_db, publication_scan, select_head
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
-    result = (
-        scan.scan_dir
-        / "artifacts"
-        / "deep_discovery"
-        / "workers"
-        / worker_id
-        / "output"
-        / "result.json"
-    )
-    result.parent.mkdir(parents=True)
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_workers SET artifact_dir = ?, result_manifest_path = ? WHERE id = ?",
-            (str(result.parent), str(result), worker_id),
-        )
+    worker_id, result = scan.add_worker_with_id(nested_under=scan.discovery_workers)
     receipt = result.parent / "artifacts" / "evidence.txt"
     receipt.parent.mkdir(parents=True, exist_ok=True)
     receipt.write_text("Synthetic source-review evidence.")
@@ -852,8 +785,7 @@ def test_matching_accepted_checkpoint_preserves_receipt_path(
     os.utime(checkpoint, ns=(150, 150))
     if select_head:
         select_checkpoint(result.parent, checkpoint, mtime_ns=200)
-    for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-        (scan.scan_dir / name).unlink()
+    scan.remove_parent_draft()
     scan.fail()
     coverage = read_review_state(workbench_db, scan.scan_dir)
     matching = [row for row in coverage["surfaces"] if row.get("label") == "Accepted source review"]
@@ -871,8 +803,7 @@ def test_accepted_worker_missing_completeness_keeps_valid_findings(
     workbench_db, publication_scan, stop_scan, retry_publication
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     finding = copy.deepcopy(scan.findings[0])
     finding["summary"] = "Synthetic accepted worker evidence."
     finding["identity"] = {"anchor": "accepted-worker-report"}
@@ -905,8 +836,7 @@ def test_idless_accepted_surface_matches_projection_after_checkpoint_id_inferenc
     workbench_db, publication_scan, stop_scan, retry_publication
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     surface = {
         "label": "Accepted source review",
         "disposition": "no_issue_found",
@@ -929,15 +859,7 @@ def test_idless_accepted_surface_matches_projection_after_checkpoint_id_inferenc
         "id": f"{worker_id}-attempt-1-surface-1",
         "provenance": {"workerId": worker_id, "attempt": 1},
     }
-    (scan.scan_dir / "coverage.json").write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "surfaces": [projected],
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "complete"}],
-            }
-        )
-    )
+    scan.write_parent_coverage(surfaces=[projected], reviews=[worker_review(worker_id, "complete")])
     originals = {path: path.read_bytes() for path in (result, checkpoint)}
     stop_scan(scan, retry_publication)
     recovered = scan.recover()
@@ -961,8 +883,7 @@ def test_parent_candidate_provenance_cannot_override_accepted_worker_evidence(
     selected_checkpoint,
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     finding = copy.deepcopy(scan.findings[0])
     finding["provenance"]["candidateId"] = "source-candidate"
     finding["summary"] = "Accepted independent source evidence."
@@ -998,14 +919,7 @@ def test_parent_candidate_provenance_cannot_override_accepted_worker_evidence(
             "candidateId": "source-candidate",
         }
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    (scan.scan_dir / "coverage.json").write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "surfaces": [rejection],
-            }
-        )
-    )
+    scan.write_parent_coverage(surfaces=[rejection])
     os.utime(scan.scan_dir / "coverage.json", ns=(400, 400))
     stop_scan(scan, retry_publication)
     recovered = scan.recover()
@@ -1021,8 +935,7 @@ def test_projected_generic_closure_updates_parent_copy_in_its_worker_namespace(
     workbench_db, publication_scan, stop_scan, other_worker, retry_publication
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     surface = review_surface("source-surface", "Source follow-up")
     task = pending_review("source-task", "Complete source follow-up.", surface["id"])
     draft = scan.worker_draft(completeness="partial", surfaces=[surface], deferred=[task])
@@ -1039,17 +952,11 @@ def test_projected_generic_closure_updates_parent_copy_in_its_worker_namespace(
         "provenance": {"workerId": worker_id, "attempt": 1, "sourceId": task["id"]},
     }
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    parent_coverage = scan.scan_dir / "coverage.json"
-    parent_coverage.write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "completeness": "partial",
-                "surfaces": [projected_surface],
-                "deferred": [projected_task],
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}],
-            }
-        )
+    parent_coverage = scan.write_parent_coverage(
+        completeness="partial",
+        surfaces=[projected_surface],
+        deferred=[projected_task],
+        reviews=[worker_review(worker_id, "partial")],
     )
     closure_result = scan.add_worker() if other_worker else result
     if other_worker:
@@ -1101,8 +1008,7 @@ def test_selected_candidate_outcome_removes_its_projected_parent_pending_rows(
     parent_review,
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     candidate = "source-candidate"
     surface = review_surface("source-surface", "Candidate follow-up", candidate_id=candidate)
     task = {
@@ -1135,16 +1041,8 @@ def test_selected_candidate_outcome_removes_its_projected_parent_pending_rows(
         projected["surfaces"][0]["label"] = "Parent requested additional review."
         projected["deferred"][0]["reason"] = "Parent requested additional proof."
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    coverage_path = scan.scan_dir / "coverage.json"
-    coverage_path.write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "completeness": "partial",
-                **projected,
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}],
-            }
-        )
+    coverage_path = scan.write_parent_coverage(
+        completeness="partial", **projected, reviews=[worker_review(worker_id, "partial")]
     )
     finding = copy.deepcopy(scan.findings[0])
     finding["provenance"]["candidateId"] = candidate
@@ -1206,8 +1104,10 @@ def test_selected_worker_projection_keeps_links_and_pending_authority(
     workbench_db, publication_scan, stop_scan, change, retry_publication
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    mixed_receipts = change in {"mixed receipts", "reopened mixed receipts"}
+    worker_id, result = scan.add_worker_with_id(
+        nested_under=scan.discovery_workers if mixed_receipts else None
+    )
     prefix = f"{worker_id}-attempt-1"
     candidate = "source-candidate"
     surface = review_surface("source-surface", "Source follow-up")
@@ -1221,22 +1121,7 @@ def test_selected_worker_projection_keeps_links_and_pending_authority(
     elif change in {"new linked surface", "reopened accepted surface", "reopened mixed receipts"}:
         surface["disposition"] = "no_issue_found"
         deferred = []
-    if change in {"mixed receipts", "reopened mixed receipts"}:
-        result = (
-            scan.scan_dir
-            / "artifacts"
-            / "deep_discovery"
-            / "workers"
-            / worker_id
-            / "output"
-            / "result.json"
-        )
-        result.parent.mkdir(parents=True)
-        with workbench_db:
-            workbench_db.execute(
-                "UPDATE deep_scan_workers SET artifact_dir = ?, result_manifest_path = ? WHERE id = ?",
-                (str(result.parent), str(result), worker_id),
-            )
+    if mixed_receipts:
         surface["receiptRefs"] = ["artifacts/old.txt"]
         for name in ("old", "new"):
             receipt = result.parent / "artifacts" / f"{name}.txt"
@@ -1271,17 +1156,9 @@ def test_selected_worker_projection_keeps_links_and_pending_authority(
             else:
                 row["surfaceIds"] = [f"{prefix}-surface-1"]
             projected[field].append(row)
-    coverage_path = scan.scan_dir / "coverage.json"
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    coverage_path.write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "completeness": "partial",
-                **projected,
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}],
-            }
-        )
+    coverage_path = scan.write_parent_coverage(
+        completeness="partial", **projected, reviews=[worker_review(worker_id, "partial")]
     )
     checkpoint = None
     if change != "unchanged":
@@ -1447,16 +1324,8 @@ def test_linked_archived_receipts_preserve_accepted_surface_links(
     workbench_api, workbench_db, publication_scan, stop_scan, spelling, parent, retry
 ):
     scan = publication_scan()
-    initial = scan.add_worker()
-    worker_id = initial.parent.name
-    output = scan.scan_dir / "artifacts" / worker_id / "output"
-    output.mkdir(parents=True)
-    result = output / "result.json"
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_workers SET artifact_dir = ?, result_manifest_path = ? WHERE id = ?",
-            (str(output), str(result), worker_id),
-        )
+    worker_id, result = scan.add_worker_with_id(nested_under="artifacts")
+    output = result.parent
     receipt = output / "artifacts" / "review.txt"
     receipt.parent.mkdir()
     receipt.write_text("Synthetic completed review.\n")
@@ -1469,17 +1338,9 @@ def test_linked_archived_receipts_preserve_accepted_surface_links(
         "receiptRefs": [receipt.relative_to(scan.scan_dir).as_posix()],
         "provenance": {"workerId": worker_id, "attempt": 1, "sourceId": surface["id"]},
     }
-    coverage_path = scan.scan_dir / "coverage.json"
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    coverage_path.write_text(
-        json.dumps(
-            {
-                **scan.coverage,
-                "surfaces": [projected],
-                "deferred": [],
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "partial"}],
-            }
-        )
+    coverage_path = scan.write_parent_coverage(
+        surfaces=[projected], deferred=[], reviews=[worker_review(worker_id, "partial")]
     )
     selected = copy.deepcopy(draft)
     selected["complete"] = False
@@ -1499,8 +1360,7 @@ def test_linked_archived_receipts_preserve_accepted_surface_links(
     for path, stamp in ((result, 100), (coverage_path, 200), (checkpoint, 300), (head, 300)):
         os.utime(path, ns=(stamp, stamp))
     if not parent:
-        for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-            (scan.scan_dir / name).unlink()
+        scan.remove_parent_draft()
     originals = {path: path.read_bytes() for path in (result, checkpoint, head)}
     coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, stop_scan, retry)
     pending = [
@@ -1540,16 +1400,8 @@ def test_recovery_projects_receipts_from_their_source_directory(
     retry,
 ):
     scan = publication_scan()
-    initial = scan.add_worker()
-    worker_id = initial.parent.name
-    output = scan.scan_dir / "artifacts" / worker_id / "output"
-    output.mkdir(parents=True)
-    result = output / "result.json"
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_workers SET artifact_dir = ?, result_manifest_path = ? WHERE id = ?",
-            (str(output), str(result), worker_id),
-        )
+    worker_id, result = scan.add_worker_with_id(nested_under="artifacts")
+    output = result.parent
     shared = source == "shared"
     ref = "artifacts/01_context/false_positive_feedback.json" if shared else "artifacts/review.txt"
     if source == "worker-collision":
@@ -1565,21 +1417,12 @@ def test_recovery_projects_receipts_from_their_source_directory(
     surface = review_surface(
         "review", "Completed source review", "no_issue_found", receipts=[source_ref]
     )
-    worker_coverage = {**scan.coverage, "surfaces": [surface], "deferred": []}
+    draft = scan.worker_draft(surfaces=[surface], deferred=[])
     if closure:
-        worker_coverage["resolvedDeferred"] = [
+        draft["coverage"]["resolvedDeferred"] = [
             {"id": "review", "reason": "Source review completed."}
         ]
-    result.write_text(
-        json.dumps(
-            {
-                "scanId": scan.scan_id,
-                "complete": True,
-                "findings": [],
-                "coverage": worker_coverage,
-            }
-        )
-    )
+    result.write_text(json.dumps(draft))
     original = result.read_bytes()
     projected = {
         **surface,
@@ -1596,12 +1439,11 @@ def test_recovery_projects_receipts_from_their_source_directory(
                 **scan.coverage,
                 "surfaces": [projected],
                 "deferred": [],
-                "reviews": [{"workerId": worker_id, "attempt": 1, "completeness": "complete"}],
+                "reviews": [worker_review(worker_id, "complete")],
             },
         )
     else:
-        for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-            (scan.scan_dir / name).unlink()
+        scan.remove_parent_draft()
     coverage = stop_and_recover_projection(workbench_api, workbench_db, scan, stop_scan, retry)
     assert coverage["surfaces"] == [projected]
     assert result.read_bytes() == original
@@ -1611,8 +1453,7 @@ def test_deferred_projection_preserves_each_referenced_source_surface(
     workbench_db, publication_scan
 ):
     scan = publication_scan()
-    result = scan.add_worker()
-    worker_id = result.parent.name
+    worker_id, result = scan.add_worker_with_id()
     surfaces = [
         review_surface(f"source-{index}", f"Source boundary {index}") for index in range(12)
     ]
@@ -1623,8 +1464,7 @@ def test_deferred_projection_preserves_each_referenced_source_surface(
     draft = scan.worker_draft(completeness="partial", surfaces=surfaces, deferred=deferred)
     result.write_text(json.dumps(draft))
     original = result.read_bytes()
-    for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-        (scan.scan_dir / name).unlink()
+    scan.remove_parent_draft()
     scan.fail()
     coverage = read_review_state(workbench_db, scan.scan_dir)
     projected = {row["provenance"]["sourceId"]: row for row in coverage["surfaces"]}

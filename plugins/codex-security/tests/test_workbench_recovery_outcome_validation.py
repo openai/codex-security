@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-from types import SimpleNamespace
 
 import pytest
 from workbench_test_support import (
@@ -24,7 +23,7 @@ from workbench_test_support import (
     ],
 )
 def test_stopped_scan_requires_valid_rejection_evidence_before_sealing(
-    workbench_api, workbench_db, publication_scan, label, error
+    workbench_db, publication_scan, label, error
 ):
     scan = publication_scan(mode="standard")
     report_path = scan.scan_dir / "report.md"
@@ -43,20 +42,9 @@ def test_stopped_scan_requires_valid_rejection_evidence_before_sealing(
     coverage_path.write_text(json.dumps(scan.coverage))
     coverage_bytes = coverage_path.read_bytes()
 
-    workbench_api["saved_results"].fail_scan(
-        workbench_api["_WORKBENCH_DB_CONTEXT"],
-        workbench_db,
-        SimpleNamespace(
-            scan_id=scan.scan_id,
-            cost_json=None,
-            claim_token=None,
-            message="Synthetic interruption",
-        ),
-    )
+    scan.fail("Synthetic interruption")
 
-    row = workbench_db.execute(
-        "SELECT status, completion_warnings_json FROM scans WHERE id = ?", (scan.scan_id,)
-    ).fetchone()
+    row = scan.scan_row()
     assert row["status"] == "failed"
     assert checkpoint.read_bytes() == checkpoint_bytes
     manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]

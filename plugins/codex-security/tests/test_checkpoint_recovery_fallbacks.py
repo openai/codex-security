@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -17,7 +16,11 @@ from workbench_test_support import (
     select_checkpoint,
     write_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
+
+# isort: split
+import workbench_saved_results as saved
 
 
 @pytest.mark.parametrize(
@@ -25,12 +28,9 @@ from workbench_test_support import (
 )
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_published_raw_head_compatibility_converts_before_later_selection(
-    workbench_api, workbench_db, publication_scan, monkeypatch, mode, owner, interrupted
+    publication_scan, monkeypatch, mode, owner, interrupted
 ):
-    scan = publication_scan(mode=mode)
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(mode=mode, parent_has_findings=False)
     for name in ("scan-manifest.json", "coverage.json", "findings.json"):
         os.utime(scan.scan_dir / name, ns=(0, 0))
     directory = scan.scan_dir if owner == "root" else scan.add_worker(status="canceled").parent
@@ -53,36 +53,29 @@ def test_published_raw_head_compatibility_converts_before_later_selection(
         head.relative_to(scan.scan_dir).as_posix()
         in json.loads(original)["scan"]["preservedSources"]
     )
-    args = Namespace(
-        scan_id=scan.scan_id, claim_token=None, thread_id=None, coordinator_generation=None
-    )
 
     with monkeypatch.context() as patch:
         if interrupted:
-            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
+            scan.replace_publication_writer(patch, interrupt_publication)
             with pytest.raises(OSError, match="Synthetic publication interruption"):
-                saved.preserve_scan_results(context, workbench_db, args)
+                scan.preserve()
             assert (scan.scan_dir / "scan-manifest.json").read_bytes() == original
-    result = saved.preserve_scan_results(context, workbench_db, args)["scan"]
+    result = scan.preserve()
     assert not result["resultsRecoveryNeeded"]
     normalized = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
     assert not any(
         Path(path).name == "checkpoint-head.json" for path in normalized["preservedSources"]
     )
-    later = write_checkpoint(directory / "checkpoints", {**initial, "findings": scan.findings})
-    select_checkpoint(directory, later, mtime_ns=200)
+    write_selected_checkpoint(directory, {**initial, "findings": scan.findings}, head_mtime_ns=200)
     recovered = scan.recover()
     assert recovered["findingCount"] == 1
     assert not recovered["resultsRecoveryNeeded"]
 
 
 def test_early_head_error_keeps_captured_records_during_sibling_capture(
-    workbench_api, workbench_db, publication_scan, monkeypatch
+    workbench_db, publication_scan, monkeypatch
 ):
-    scan = publication_scan()
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(parent_has_findings=False)
     first = scan.add_worker(status="canceled").parent
     second = scan.add_worker(status="canceled").parent
     with workbench_db:
@@ -123,18 +116,15 @@ def test_early_head_error_keeps_captured_records_during_sibling_capture(
         patch.setattr("workbench.saved_sources.write_scan_local_bytes", capture_sibling)
         scan.fail()
     assert changed
-    args = Namespace(
-        scan_id=scan.scan_id, claim_token=None, thread_id=None, coordinator_generation=None
-    )
     with pytest.raises(
         saved.ContractError, match="Frozen stopped-scan checkpoint set is incomplete"
     ):
-        saved.preserve_scan_results(context, workbench_db, args)
+        scan.preserve()
     head = first / "checkpoint-head.json"
     later = head.read_bytes()
     head.write_bytes(original)
     os.utime(head, ns=(100, 100))
-    saved.preserve_scan_results(context, workbench_db, args)
+    scan.preserve()
     _, findings, _ = saved.finalize_scan(scan.scan_dir)
     assert {row["identity"]["anchor"] for row in findings["findings"]} == {"before", "second"}
     head.write_bytes(later)
@@ -146,10 +136,9 @@ def test_early_head_error_keeps_captured_records_during_sibling_capture(
 
 @pytest.mark.parametrize("restore_capture", [False, True])
 def test_frozen_model_capture_keeps_earlier_worker_finding(
-    workbench_api, workbench_db, publication_scan, monkeypatch, restore_capture
+    publication_scan, monkeypatch, restore_capture
 ):
     scan = publication_scan()
-    saved = workbench_api["saved_results"]
     model = {"summary": "Retained scan model."}
     manifest_path = scan.scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
@@ -168,7 +157,6 @@ def test_frozen_model_capture_keeps_earlier_worker_finding(
         scan.scan_id, {"threatModel": model}, {"findings": []}, {}
     )
     model_path = f"checkpoints/{saved._digest(model_draft)}.json"
-    initial = []
     write = saved.write_scan_local_bytes
 
     def interrupt_capture(root, relative, content):
@@ -176,15 +164,15 @@ def test_frozen_model_capture_keeps_earlier_worker_finding(
             raise OSError("Synthetic model capture failure.")
         return write(root, relative, content)
 
-    def interrupt(prepared, **kwargs):
-        initial.append(prepared.findings["findings"])
-        interrupt_publication()
-
     with monkeypatch.context() as patch:
         if restore_capture:
             patch.setattr("workbench.retained_coverage.write_scan_local_bytes", interrupt_capture)
         else:
-            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt)
+            initial = scan.observe_publication(
+                patch,
+                lambda prepared: prepared.findings["findings"],
+                interrupt="Synthetic publication interruption",
+            )
         scan.fail()
     if not restore_capture:
         assert len(initial) == len(initial[0]) == 1
@@ -206,11 +194,9 @@ def test_frozen_model_capture_keeps_earlier_worker_finding(
 @pytest.mark.parametrize("late_model", [False, True])
 @pytest.mark.parametrize("failure", ["source-order", "publication"])
 def test_frozen_model_ignores_unselected_live_manifest_changes(
-    workbench_api, workbench_db, publication_scan, monkeypatch, mode, late_model, failure
+    publication_scan, monkeypatch, mode, late_model, failure
 ):
     scan = publication_scan(mode=mode)
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
     manifest_path = scan.scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
     model = {"summary": "Original canonical model"}
@@ -219,12 +205,12 @@ def test_frozen_model_ignores_unselected_live_manifest_changes(
     for name in ("findings.json", "coverage.json", "scan-manifest.json"):
         os.utime(scan.scan_dir / name, ns=(150, 150))
     _, canonical = saved._read_saved_parent_result(scan.scan_dir, scan.scan_id)
-    selected = write_checkpoint(
-        scan.scan_dir / "checkpoints",
+    write_selected_checkpoint(
+        scan.scan_dir,
         {k: v for k, v in canonical.items() if k != "threatModel"},
         mtime_ns=50,
+        head_mtime_ns=200,
     )
-    select_checkpoint(scan.scan_dir, selected, mtime_ns=200)
     write = saved.write_scan_local_bytes
 
     def fail_order(root, relative, contents):
@@ -236,12 +222,8 @@ def test_frozen_model_ignores_unselected_live_manifest_changes(
         if failure == "source-order":
             patch.setattr("workbench.saved_sources.write_scan_local_bytes", fail_order)
         else:
-            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
-        saved.cancel_scan(
-            context,
-            workbench_db,
-            Namespace(scan_id=scan.scan_id, thread_id=None, claim_token=None),
-        )
+            scan.replace_publication_writer(patch, interrupt_publication)
+        scan.cancel()
     retained = json.loads(scan.scan_row()["retained_source_digests_json"])
     digest = saved._digest(canonical)
     assert retained["sources"][f"checkpoints/{digest}.json"] == digest
@@ -263,8 +245,6 @@ def test_frozen_model_ignores_unselected_live_manifest_changes(
 @pytest.mark.parametrize("resume", ["preserve", "recover"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_resumed_head_snapshot_allows_later_recovery(
-    workbench_api,
-    workbench_db,
     publication_scan,
     monkeypatch,
     mode,
@@ -273,10 +253,7 @@ def test_resumed_head_snapshot_allows_later_recovery(
     resume,
     interrupted,
 ):
-    scan = publication_scan(mode=mode)
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(mode=mode, parent_has_findings=False)
     for name in ("scan-manifest.json", "coverage.json", "findings.json"):
         os.utime(scan.scan_dir / name, ns=(0, 0))
     directory = scan.scan_dir if owner == "root" else scan.add_worker(status="canceled").parent
@@ -299,19 +276,16 @@ def test_resumed_head_snapshot_allows_later_recovery(
         if snapshot_failure:
             patch.setattr("workbench.saved_sources.write_scan_local_bytes", fail_head)
         scan.fail()
-    args = Namespace(
-        scan_id=scan.scan_id, claim_token=None, thread_id=None, coordinator_generation=None
-    )
-    retry = saved.preserve_scan_results if resume == "preserve" else saved.recover_scan_results
+    retry = scan.preserve if resume == "preserve" else scan.recover
 
     with monkeypatch.context() as patch:
         if interrupted and snapshot_failure:
-            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
+            scan.replace_publication_writer(patch, interrupt_publication)
             with pytest.raises(OSError, match="Synthetic publication interruption"):
-                retry(context, workbench_db, args)
+                retry()
         else:
-            retry(context, workbench_db, args)
-    saved.preserve_scan_results(context, workbench_db, args)
+            retry()
+    scan.preserve()
     manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
     assert not any(
         Path(path).name == "checkpoint-head.json" for path in manifest["preservedSources"]
@@ -322,10 +296,9 @@ def test_resumed_head_snapshot_allows_later_recovery(
         "observedAtNs": "100",
     }
     assert head.read_text() == original_head
-    later = write_checkpoint(
-        directory / "checkpoints", {**initial, "findings": scan.findings}, mtime_ns=50
+    write_selected_checkpoint(
+        directory, {**initial, "findings": scan.findings}, mtime_ns=50, head_mtime_ns=200
     )
-    select_checkpoint(directory, later, mtime_ns=200)
     result = scan.recover()
     assert result["findingCount"] == 1
     assert not result["resultsRecoveryNeeded"]
@@ -347,7 +320,6 @@ def test_resumed_head_snapshot_allows_later_recovery(
 @pytest.mark.parametrize("model_choice", ["canonical", "accepted", "selected"])
 @pytest.mark.parametrize("live_change", ["coverage", "model"])
 def test_early_head_failure_keeps_frozen_model_choice(
-    workbench_api,
     publication_scan,
     monkeypatch,
     mode,
@@ -356,7 +328,6 @@ def test_early_head_failure_keeps_frozen_model_choice(
     live_change,
 ):
     scan = publication_scan(mode=mode)
-    saved = workbench_api["saved_results"]
     manifest_path = scan.scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["scan"]["threatModel"] = {"summary": "Canonical model"}
@@ -370,10 +341,9 @@ def test_early_head_failure_keeps_frozen_model_choice(
         ("Selected model" if model_choice == "selected" else None, 200),
     ]:
         payload = {**draft, **({"threatModel": {"summary": label}} if label else {})}
-        checkpoint = write_checkpoint(scan.scan_dir / "checkpoints", payload, mtime_ns=50)
-        select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=observed)
+        write_selected_checkpoint(scan.scan_dir, payload, mtime_ns=50, head_mtime_ns=observed)
         if label == "Accepted model":
-            saved._capture_saved_source(scan.scan_dir, "checkpoint-head.json", scan.scan_id)
+            scan.capture_source(scan.scan_dir / "checkpoint-head.json")
     if failure == "worker-head":
         directory = scan.add_worker(status="canceled").parent
         worker_checkpoint = scan.checkpoint(directory, complete=True)
@@ -424,12 +394,9 @@ def test_early_head_failure_keeps_frozen_model_choice(
 @pytest.mark.parametrize("change", ["head", "timestamp", "payload"])
 @pytest.mark.parametrize("resume", ["preserve", "recover"])
 def test_failed_head_fallback_rejects_changes_before_resume(
-    workbench_api, workbench_db, publication_scan, monkeypatch, mode, owner, change, resume
+    publication_scan, monkeypatch, mode, owner, change, resume
 ):
-    scan = publication_scan(mode=mode)
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(mode=mode, parent_has_findings=False)
     for name in ("scan-manifest.json", "coverage.json", "findings.json"):
         os.utime(scan.scan_dir / name, ns=(0, 0))
     directory = scan.scan_dir if owner == "root" else scan.add_worker(status="canceled").parent
@@ -457,21 +424,19 @@ def test_failed_head_fallback_rejects_changes_before_resume(
         patch.setattr("workbench.saved_sources.write_scan_local_bytes", fail_head)
         scan.fail()
     if change == "head":
-        later = write_checkpoint(directory / "checkpoints", {**initial, "findings": scan.findings})
-        select_checkpoint(directory, later, mtime_ns=100)
+        later = write_selected_checkpoint(
+            directory, {**initial, "findings": scan.findings}, head_mtime_ns=100
+        )
     elif change == "timestamp":
         os.utime(head, ns=(200, 200))
     else:
         checkpoint.write_text(json.dumps({**initial, "findings": scan.findings}))
-    args = Namespace(
-        scan_id=scan.scan_id, claim_token=None, thread_id=None, coordinator_generation=None
-    )
-    retry = saved.preserve_scan_results if resume == "preserve" else saved.recover_scan_results
+    retry = scan.preserve if resume == "preserve" else scan.recover
     with pytest.raises(
         saved.ContractError,
         match="changed after the scan stopped|Frozen stopped-scan checkpoint set is incomplete",
     ):
-        retry(context, workbench_db, args)
+        retry()
     assert all(
         (scan.scan_dir / name).read_bytes() == value for name, value in original_outputs.items()
     )
@@ -481,7 +446,7 @@ def test_failed_head_fallback_rejects_changes_before_resume(
     os.utime(checkpoint, ns=(50, 50))
     if change == "head":
         later.unlink()
-    result = saved.preserve_scan_results(context, workbench_db, args)["scan"]
+    result = scan.preserve()
     assert result["findingCount"] == 0
     assert not result["resultsRecoveryNeeded"]
 
@@ -491,8 +456,6 @@ def test_failed_head_fallback_rejects_changes_before_resume(
 @pytest.mark.parametrize("replacement", ["omitted", "valid", "invalid"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_rejected_historical_model_does_not_poison_recovery(
-    workbench_api,
-    workbench_db,
     publication_scan,
     monkeypatch,
     mode,
@@ -501,8 +464,6 @@ def test_rejected_historical_model_does_not_poison_recovery(
     interrupted,
 ):
     scan = publication_scan(mode=mode)
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
     manifest_path = scan.scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
     model = {"summary": "Valid canonical model"}
@@ -517,20 +478,18 @@ def test_rejected_historical_model_does_not_poison_recovery(
     draft.update(findings=scan.findings, coverage={**scan.coverage, **draft["coverage"]})
 
     def select(value, observed):
-        path = write_checkpoint(scan.scan_dir / "checkpoints", value, mtime_ns=50)
-        select_checkpoint(scan.scan_dir, path, mtime_ns=observed)
+        path = write_selected_checkpoint(scan.scan_dir, value, mtime_ns=50, head_mtime_ns=observed)
         return path.relative_to(scan.scan_dir).as_posix()
 
     _, canonical = saved._read_saved_parent_result(scan.scan_dir, scan.scan_id)
     canonical_source = f"checkpoints/{saved._digest(canonical)}.json"
     select({**draft, "threatModel": {"summary": "Older accepted model"}}, 100)
-    saved._capture_saved_source(scan.scan_dir, "checkpoint-head.json", scan.scan_id)
+    scan.capture_source(scan.scan_dir / "checkpoint-head.json")
     invalid_source = select({**draft, "threatModel": invalid}, 200)
     stopped = scan.fail()
     assert stopped["findingCount"] == 1
     assert any("Skipped malformed saved threat model" in warning for warning in stopped["warnings"])
     assert json.loads(manifest_path.read_text())["scan"]["threatModel"] == model
-    args = Namespace(scan_id=scan.scan_id)
     chosen = (
         draft
         if replacement == "omitted"
@@ -545,11 +504,11 @@ def test_rejected_historical_model_does_not_poison_recovery(
 
     with monkeypatch.context() as patch:
         if interrupted:
-            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
+            scan.replace_publication_writer(patch, interrupt_publication)
             with pytest.raises(OSError, match="Synthetic publication interruption"):
-                saved.recover_scan_results(context, workbench_db, args)
+                scan.recover()
         else:
-            saved.recover_scan_results(context, workbench_db, args)
+            scan.recover()
     replayed = scan.preserve()
     published, findings, _ = saved.finalize_scan(scan.scan_dir)
     assert published["scan"]["threatModel"] == (
@@ -577,7 +536,6 @@ def test_rejected_historical_model_does_not_poison_recovery(
 @pytest.mark.parametrize("interrupted", [False, True])
 @pytest.mark.parametrize("repeated_terminal", [False, True])
 def test_partial_head_retains_previous_terminal_coverage_boundary(
-    workbench_api,
     workbench_db,
     publication_scan,
     monkeypatch,
@@ -588,8 +546,7 @@ def test_partial_head_retains_previous_terminal_coverage_boundary(
     interrupted,
     repeated_terminal,
 ):
-    scan = publication_scan(mode=mode)
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(mode=mode, parent_has_findings=False)
     coverage = {
         **scan.coverage,
         "surfaces": [],
@@ -601,7 +558,6 @@ def test_partial_head_retains_previous_terminal_coverage_boundary(
     for name in ("findings.json", "coverage.json", "scan-manifest.json"):
         os.utime(scan.scan_dir / name, ns=(0, 0))
     directory = scan.scan_dir if owner == "root" else scan.add_worker(status="canceled").parent
-    saved = workbench_api["saved_results"]
     for label, observed in [("Obsolete", 100), ("Replacement", 200), ("Partial", partial_time)]:
         draft = saved_draft(scan.scan_id, complete=label != "Partial")
         draft["coverage"] = {**coverage, **draft["coverage"]}
@@ -625,13 +581,11 @@ def test_partial_head_retains_previous_terminal_coverage_boundary(
             scan.recover()
             if repeated_terminal:
                 os.utime(head, ns=(400, 400))
-                saved._capture_saved_source(
-                    scan.scan_dir, head.relative_to(scan.scan_dir).as_posix(), scan.scan_id
-                )
+                scan.capture_source(head)
         else:
             with monkeypatch.context() as patch:
                 if interrupted:
-                    patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
+                    scan.replace_publication_writer(patch, interrupt_publication)
                     with pytest.raises(OSError, match="Synthetic publication interruption"):
                         scan.recover()
                 else:
@@ -650,10 +604,9 @@ def test_partial_head_retains_previous_terminal_coverage_boundary(
 
 @pytest.mark.parametrize("head_time", [100_000, 200_000], ids=["older", "tied"])
 def test_retry_keeps_canonical_finding_when_its_checkpoint_copy_is_unreadable(
-    workbench_api, publication_scan, monkeypatch, head_time
+    publication_scan, monkeypatch, head_time
 ):
     scan = publication_scan(mode="standard")
-    saved = workbench_api["saved_results"]
     manifest_path = scan.scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
     model = {"summary": "Canonical model"}
@@ -668,16 +621,15 @@ def test_retry_keeps_canonical_finding_when_its_checkpoint_copy_is_unreadable(
     broken.write_bytes(b"{")
     select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=head_time)
 
-    attempted = []
-
-    def interrupt(prepared, **kwargs):
-        attempted.append(
-            (prepared.findings["findings"][0]["title"], prepared.manifest["scan"]["threatModel"])
-        )
-        raise OSError("Synthetic publication interruption")
-
     with monkeypatch.context() as patch:
-        patch.setattr(saved, "_write_prepared_scan_finalization", interrupt)
+        attempted = scan.observe_publication(
+            patch,
+            lambda prepared: (
+                prepared.findings["findings"][0]["title"],
+                prepared.manifest["scan"]["threatModel"],
+            ),
+            interrupt="Synthetic publication interruption",
+        )
         scan.fail()
     assert attempted == [(scan.findings[0]["title"], model)]
     with pytest.raises(
@@ -693,8 +645,6 @@ def test_retry_keeps_canonical_finding_when_its_checkpoint_copy_is_unreadable(
 @pytest.mark.parametrize("late_model", [False, True])
 @pytest.mark.parametrize("replay", ["preserve", "recover"])
 def test_inherited_model_capture_is_bound_before_publication_retry(
-    workbench_api,
-    workbench_db,
     publication_scan,
     monkeypatch,
     mode,
@@ -703,8 +653,6 @@ def test_inherited_model_capture_is_bound_before_publication_retry(
     replay,
 ):
     scan = publication_scan(mode=mode)
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
     manifest_path = scan.scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
     model = {"summary": "Original canonical model"}
@@ -736,20 +684,17 @@ def test_inherited_model_capture_is_bound_before_publication_retry(
         if failed_capture:
             patch.setattr("workbench.retained_coverage.write_scan_local_bytes", fail_capture)
         else:
-            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
+            scan.replace_publication_writer(patch, interrupt_publication)
         scan.fail()
-    row = workbench_db.execute(
-        "SELECT retained_source_digests_json, completion_warnings_json FROM scans WHERE id = ?",
-        (scan.scan_id,),
-    ).fetchone()
-    retained = json.loads(row[0])
+    row = scan.scan_row()
+    retained = json.loads(row["retained_source_digests_json"])
     assert retained["sources"][model_source] == saved._digest(model_draft)
     assert (scan.scan_dir / model_source).exists() is not failed_capture
-    assert any("Preserved unreadable checkpoint" in warning for warning in json.loads(row[1]))
-    args = Namespace(
-        scan_id=scan.scan_id, claim_token=None, thread_id=None, coordinator_generation=None
+    assert any(
+        "Preserved unreadable checkpoint" in warning
+        for warning in json.loads(row["completion_warnings_json"])
     )
-    retry = saved.preserve_scan_results if replay == "preserve" else saved.recover_scan_results
+    retry = scan.preserve if replay == "preserve" else scan.recover
     if late_model:
         late = copy.deepcopy(manifest)
         late["scan"]["threatModel"] = {"summary": "Late unselected model"}
@@ -758,10 +703,10 @@ def test_inherited_model_capture_is_bound_before_publication_retry(
             with pytest.raises(
                 saved.ContractError, match="Frozen stopped-scan checkpoint set is incomplete"
             ):
-                retry(context, workbench_db, args)
+                retry()
             assert "artifacts" not in json.loads(manifest_path.read_text())["scan"]
             manifest_path.write_text(json.dumps(manifest))
-    result = retry(context, workbench_db, args)["scan"]
+    result = retry()
     published, findings, _ = saved.finalize_scan(scan.scan_dir)
     assert published["scan"]["threatModel"] == model
     assert len(findings["findings"]) == result["findingCount"] == 1
@@ -781,10 +726,9 @@ def test_inherited_model_capture_is_bound_before_publication_retry(
 @pytest.mark.parametrize("pending", ["linked", "unlinked", "closed"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_restored_terminal_keeps_surfaces_for_surviving_deferred_work(
-    workbench_api, workbench_db, publication_scan, monkeypatch, mode, owner, pending, interrupted
+    workbench_db, publication_scan, monkeypatch, mode, owner, pending, interrupted
 ):
-    scan = publication_scan(mode=mode)
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    scan = publication_scan(mode=mode, parent_has_findings=False)
     coverage = {
         **scan.coverage,
         "surfaces": [],
@@ -796,7 +740,6 @@ def test_restored_terminal_keeps_surfaces_for_surviving_deferred_work(
     for name in ("findings.json", "coverage.json", "scan-manifest.json"):
         os.utime(scan.scan_dir / name, ns=(0, 0))
     directory = scan.scan_dir if owner == "root" else scan.add_worker(status="canceled").parent
-    saved = workbench_api["saved_results"]
     terminal = saved_draft(scan.scan_id, complete=True)
     terminal["coverage"] = {**coverage, **terminal["coverage"]}
     task = {"id": "review-task", "reason": "Review remains pending."}
@@ -812,14 +755,13 @@ def test_restored_terminal_keeps_surfaces_for_surviving_deferred_work(
         sequence.append((closed, 300))
     sequence.append((terminal, 100))
     for index, (draft, observed) in enumerate(sequence):
-        checkpoint = write_checkpoint(directory / "checkpoints", draft, mtime_ns=50)
-        select_checkpoint(directory, checkpoint, mtime_ns=observed)
+        write_selected_checkpoint(directory, draft, mtime_ns=50, head_mtime_ns=observed)
         if index == 0:
             scan.fail()
         else:
             with monkeypatch.context() as patch:
                 if interrupted and index == len(sequence) - 1:
-                    patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
+                    scan.replace_publication_writer(patch, interrupt_publication)
                     with pytest.raises(OSError, match="Synthetic publication interruption"):
                         scan.recover()
                 else:
@@ -838,13 +780,10 @@ def test_restored_terminal_keeps_surfaces_for_surviving_deferred_work(
     assert not replayed["resultsRecoveryNeeded"]
 
 
-def test_source_order_failure_retains_accepted_parent_input(
-    workbench_api, publication_scan, monkeypatch
-):
+def test_source_order_failure_retains_accepted_parent_input(publication_scan, monkeypatch):
     from workbench import saved_sources
 
     scan = publication_scan()
-    saved = workbench_api["saved_results"]
     scan_dir = scan.scan_dir
     manifest = scan_dir / "scan-manifest.json"
     contents = json.loads(manifest.read_text())
@@ -895,11 +834,10 @@ def test_source_order_failure_retains_accepted_parent_input(
     assert [finding["title"] for finding in findings["findings"]] == [scan.findings[0]["title"]]
 
 
-def test_headless_canonical_snapshot_failure(workbench_api, publication_scan, monkeypatch):
+def test_headless_canonical_snapshot_failure(publication_scan, monkeypatch):
     from workbench import saved_sources
 
     scan = publication_scan()
-    saved = workbench_api["saved_results"]
     write = saved_sources.write_scan_local_bytes
     original = scan.findings[0]["title"]
     head = scan.scan_dir / "checkpoint-head.json"
@@ -940,14 +878,9 @@ def test_headless_canonical_snapshot_failure(workbench_api, publication_scan, mo
     ],
 )
 def test_interrupted_recovery_keeps_frozen_parent_reconciliation(
-    workbench_api, workbench_db, publication_scan, monkeypatch, retry, selection
+    workbench_db, publication_scan, monkeypatch, retry, selection
 ):
     scan = publication_scan(mode="deep")
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
-    args = Namespace(
-        scan_id=scan.scan_id, claim_token=None, thread_id=None, coordinator_generation=None
-    )
     with workbench_db:
         workbench_db.execute(
             "UPDATE scans SET status = 'failed', completed_at = started_at WHERE id = ?",
@@ -973,12 +906,12 @@ def test_interrupted_recovery_keeps_frozen_parent_reconciliation(
         interrupt_publication()
 
     with monkeypatch.context() as patch:
-        patch.setattr(saved, "_write_prepared_scan_finalization", interrupt)
+        scan.replace_publication_writer(patch, interrupt)
         if selection == "frozen":
             with pytest.raises(OSError, match="Synthetic publication interruption"):
-                saved.preserve_scan_results(context, workbench_db, args)
+                scan.preserve()
         with pytest.raises(OSError, match="Synthetic publication interruption"):
-            saved.recover_scan_results(context, workbench_db, args)
+            scan.recover()
     if selection == "old-journal":
         retained = json.loads(scan.scan_row()["retained_checkpoint_heads_json"])
         del retained["legacyParent"]
@@ -990,7 +923,7 @@ def test_interrupted_recovery_keeps_frozen_parent_reconciliation(
     findings_file.write_text(
         json.dumps({"findings": [{**scan.findings[0], "title": "Late unselected report"}]})
     )
-    resume = saved.preserve_scan_results if retry == "preserve" else saved.recover_scan_results
-    result = resume(context, workbench_db, args)["scan"]
+    resume = scan.preserve if retry == "preserve" else scan.recover
+    result = resume()
     assert result["findingCount"] == len(expected)
     assert [row["title"] for row in json.loads(findings_file.read_text())["findings"]] == expected

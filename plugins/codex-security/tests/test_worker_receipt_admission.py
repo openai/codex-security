@@ -6,7 +6,6 @@ import copy
 import hashlib
 import json
 import os
-from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -69,16 +68,8 @@ def test_stopped_receipt_ownership_requires_a_matching_checkpoint(
     workbench_api, workbench_db, publication_scan, stop_scan, recorded, retry, archived
 ):
     scan = publication_scan()
-    initial = scan.add_worker()
-    worker_id = initial.parent.name
-    output = scan.scan_dir / "artifacts" / "deep_discovery" / "workers" / worker_id / "output"
-    output.mkdir(parents=True)
-    result = output / "result.json"
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_workers SET artifact_dir = ?, result_manifest_path = ? WHERE id = ?",
-            (str(output), str(result), worker_id),
-        )
+    worker_id, result = scan.add_worker_with_id(nested_under=scan.discovery_workers)
+    output = result.parent
     ref = "artifacts/evidence.txt"
     shared = scan.scan_dir / ref
     shared.parent.mkdir(parents=True, exist_ok=True)
@@ -207,16 +198,7 @@ def test_legacy_file_scope_preserves_shared_receipts_when_stopped(
         draft["scanId"] = scan.scan_id
         draft["findings"][0]["locations"][0]["path"] = scope
     legacy["checkpoint"]["findings"][1]["locations"][0]["path"] = f"{scope}/generated"
-    initial = scan.add_worker()
-    worker_id = initial.parent.name
-    output = scan.scan_dir / "artifacts" / "deep_discovery" / "workers" / worker_id / "output"
-    output.mkdir(parents=True)
-    result = output / "result.json"
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_workers SET artifact_dir = ?, result_manifest_path = ? WHERE id = ?",
-            (str(output), str(result), worker_id),
-        )
+    worker_id, result = scan.add_worker_with_id(nested_under=scan.discovery_workers)
     result.write_text(json.dumps(legacy["result"]))
     checkpoint = write_checkpoint(
         result.parent / "checkpoints", legacy["checkpoint"], mtime_ns=1_000_000_000
@@ -234,16 +216,10 @@ def test_legacy_file_scope_preserves_shared_receipts_when_stopped(
         target.mkdir()
     for name in ("scan-manifest.json", "findings.json", "coverage.json"):
         (scan.scan_dir / name).unlink()
-    saved = workbench_api["saved_results"]
-    args = Namespace(
-        scan_id=scan.scan_id,
-        claim_token=None,
-        thread_id=None,
-        cost_json=None,
-        message="Synthetic stopped review.",
-        coordinator_generation=None,
-    )
-    (saved.fail_scan if outcome == "failed" else saved.cancel_scan)(db, workbench_db, args)
+    if outcome == "failed":
+        scan.fail("Synthetic stopped review.")
+    else:
+        scan.cancel()
     coverage = read_review_state(workbench_db, scan.scan_dir)
     assert len(coverage["surfaces"]) == 1
     assert coverage["surfaces"][0]["receiptRefs"] == [ref]
@@ -255,6 +231,6 @@ def test_legacy_file_scope_preserves_shared_receipts_when_stopped(
     assert "filePaths" not in manifest["scan"]["scope"]
     assert "filePaths" not in coverage
     published = (scan.scan_dir / "scan-manifest.json").read_bytes()
-    saved.preserve_scan_results(db, workbench_db, args)
+    scan.preserve()
     assert (scan.scan_dir / "scan-manifest.json").read_bytes() == published
     assert {path: path.read_bytes() for path in original} == original

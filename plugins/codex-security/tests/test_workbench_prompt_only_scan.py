@@ -309,16 +309,18 @@ def test_native_investigation_policy_survives_retries_and_rejoin(tmp_path: Path,
 @pytest.mark.parametrize("target_changes", [False, True])
 @pytest.mark.parametrize("existing_scan", [False, True])
 def test_prompt_scan_revalidates_target_after_concurrent_database_write(
-    tmp_path: Path, target_changes: bool, existing_scan: bool, headless_standard: bool
+    workbench_api,
+    tmp_path: Path,
+    target_changes: bool,
+    existing_scan: bool,
+    headless_standard: bool,
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "fixture.py"
     source.write_text("original\n")
     saved = create_saved_workspace(state_dir, target)
-    namespace = runpy.run_path(str(SCRIPT), run_name="prompt_scan_lock_test")
-    start = namespace["_start_prompt_driven_scan"]
-    globals_ = start.__globals__
-    identity = globals_["scan_target_identity"]
+    start = workbench_api["_start_prompt_driven_scan"]
+    identity = workbench_api["scan_target_identity"]
     calls = 0
     args = prompt_scan_arguments(target, tmp_path)
 
@@ -342,12 +344,12 @@ def test_prompt_scan_revalidates_target_after_concurrent_database_write(
     with (
         mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
     ):
-        connection = globals_["connect"]()
+        connection = workbench_api["connect"]()
         connection.execute("PRAGMA busy_timeout = 1375")
         if existing_scan:
             start(connection, args, headless_standard=headless_standard)
         try:
-            with mock.patch.dict(globals_, {"scan_target_identity": inspect_identity}):
+            with mock.patch.dict(workbench_api, {"scan_target_identity": inspect_identity}):
                 if target_changes:
                     with pytest.raises(SystemExit, match="target changed"):
                         start(connection, args, headless_standard=headless_standard)
@@ -367,15 +369,13 @@ def test_prompt_scan_revalidates_target_after_concurrent_database_write(
 @pytest.mark.parametrize("target_changes", [False, True])
 @pytest.mark.parametrize("writer_arrival", ["before_hash", "during_hash"])
 def test_prompt_scan_revalidates_target_after_database_lock_wait(
-    tmp_path: Path, target_changes: bool, writer_arrival: str
+    workbench_api, tmp_path: Path, target_changes: bool, writer_arrival: str
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "fixture.py"
     source.write_text("original\n")
-    namespace = runpy.run_path(str(SCRIPT), run_name="prompt_scan_lock_test")
-    start = namespace["_start_prompt_driven_scan"]
-    globals_ = start.__globals__
-    identity = globals_["scan_target_identity"]
+    start = workbench_api["_start_prompt_driven_scan"]
+    identity = workbench_api["scan_target_identity"]
     calls = 0
     args = prompt_scan_arguments(target, tmp_path)
 
@@ -396,7 +396,7 @@ def test_prompt_scan_revalidates_target_after_database_lock_wait(
         return result
 
     with mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}):
-        connection = globals_["connect"]()
+        connection = workbench_api["connect"]()
         blocker = sqlite3.connect(state_dir / "workbench.sqlite3", check_same_thread=False)
 
         class ContendedConnection:
@@ -428,7 +428,7 @@ def test_prompt_scan_revalidates_target_after_database_lock_wait(
         try:
             with (
                 ThreadPoolExecutor(max_workers=1) as pool,
-                mock.patch.dict(globals_, {"scan_target_identity": inspect_identity}),
+                mock.patch.dict(workbench_api, {"scan_target_identity": inspect_identity}),
             ):
                 if target_changes:
                     with pytest.raises(SystemExit, match="target changed"):
@@ -454,15 +454,13 @@ def test_prompt_scan_revalidates_target_after_database_lock_wait(
 
 @pytest.mark.parametrize("headless_standard", [False, True])
 def test_concurrent_prompt_scan_starts_join_the_winner(
-    tmp_path: Path, headless_standard: bool
+    workbench_api, tmp_path: Path, headless_standard: bool
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     (target / "fixture.py").write_text("original\n")
     create_saved_workspace(state_dir, target)
-    namespace = runpy.run_path(str(SCRIPT), run_name="prompt_scan_concurrent_test")
-    start = namespace["_start_prompt_driven_scan"]
-    globals_ = start.__globals__
-    identity = globals_["scan_target_identity"]
+    start = workbench_api["_start_prompt_driven_scan"]
+    identity = workbench_api["scan_target_identity"]
     ready = Barrier(2)
     caller = local()
     args = prompt_scan_arguments(target, tmp_path)
@@ -475,7 +473,7 @@ def test_concurrent_prompt_scan_starts_join_the_winner(
         return result
 
     def begin():
-        connection = globals_["connect"]()
+        connection = workbench_api["connect"]()
         try:
             return start(connection, args, headless_standard=headless_standard)
         finally:
@@ -483,7 +481,7 @@ def test_concurrent_prompt_scan_starts_join_the_winner(
 
     with (
         mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
-        mock.patch.dict(globals_, {"scan_target_identity": synchronized_identity}),
+        mock.patch.dict(workbench_api, {"scan_target_identity": synchronized_identity}),
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         futures = [pool.submit(begin) for _ in range(2)]
@@ -494,13 +492,11 @@ def test_concurrent_prompt_scan_starts_join_the_winner(
         assert connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 1
 
 
-def test_setup_scan_reuses_checked_target_metadata(tmp_path: Path) -> None:
+def test_setup_scan_reuses_checked_target_metadata(workbench_api, tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(state_dir, target)
-    namespace = runpy.run_path(str(SCRIPT), run_name="setup_scan_target_identity_test")
-    start = namespace["start_scan"]
-    start_globals = start.__globals__
-    real_scan_target_identity = start_globals["scan_target_identity"]
+    start = workbench_api["start_scan"]
+    real_scan_target_identity = workbench_api["scan_target_identity"]
     observed_metadata: list[os.stat_result | None] = []
 
     def record_target_identity(
@@ -523,10 +519,10 @@ def test_setup_scan_reuses_checked_target_metadata(tmp_path: Path) -> None:
     with (
         mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
         mock.patch.dict(
-            start_globals,
+            workbench_api,
             {"scan_target_identity": record_target_identity},
         ),
-        closing(start_globals["connect"]()) as connection,
+        closing(workbench_api["connect"]()) as connection,
     ):
         started = start(connection, args)
 
@@ -587,16 +583,15 @@ def test_prompt_only_diff_scan_validates_and_persists_canonical_diff_identity(
 
 @pytest.mark.parametrize("change_target", [False, True])
 def test_prompt_registration_keeps_existing_scans_readable(
-    tmp_path: Path, change_target: bool
+    workbench_api, tmp_path: Path, change_target: bool
 ) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "fixture.py"
     source.write_text("original\n")
     existing = start_prompt_only_scan(state_dir, target, tmp_path / "scans")
     scan_id = existing["scan"]["scanId"]
-    namespace = runpy.run_path(str(SCRIPT), run_name="prompt_registration_readers")
-    start = namespace["_start_prompt_driven_scan"]
-    real_identity = start.__globals__["scan_target_identity"]
+    start = workbench_api["_start_prompt_driven_scan"]
+    real_identity = workbench_api["scan_target_identity"]
     hashing = Event()
     resume = Event()
     calls = 0
@@ -610,7 +605,7 @@ def test_prompt_registration_keeps_existing_scans_readable(
         return real_identity(*args, **kwargs)
 
     def register():
-        with closing(namespace["connect"]()) as connection:
+        with closing(workbench_api["connect"]()) as connection:
             return start(
                 connection,
                 argparse.Namespace(
@@ -640,7 +635,7 @@ def test_prompt_registration_keeps_existing_scans_readable(
 
     with (
         mock.patch.dict(os.environ, {"CODEX_SECURITY_STATE_DIR": str(state_dir)}),
-        mock.patch.dict(start.__globals__, {"scan_target_identity": pause_second_hash}),
+        mock.patch.dict(workbench_api, {"scan_target_identity": pause_second_hash}),
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         registration = pool.submit(register)

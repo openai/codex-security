@@ -15,6 +15,7 @@ from workbench_test_support import (
     saved_draft,
     select_checkpoint,
     write_checkpoint,
+    write_selected_checkpoint,
 )
 
 
@@ -159,16 +160,14 @@ def test_deadline_validates_each_recovered_finding_against_the_completed_contrac
         closures=[{"id": "finished", "reason": "Separate review completed."}],
     )
     if source == "checkpoint":
-        result = write_checkpoint(output / "checkpoints", latest)
-        select_checkpoint(output, result, mtime_ns=300)
+        result = write_selected_checkpoint(output, latest, head_mtime_ns=300)
     else:
         result = output / "result.json"
         result.write_text(json.dumps(latest))
     os.utime(result, ns=(200, 200))
     original = {path: path.read_bytes() for path in (checkpoint, result)}
     if source == "archived-result":
-        selected = write_checkpoint(output / "checkpoints", latest, mtime_ns=200)
-        select_checkpoint(output, selected, mtime_ns=300)
+        selected = write_selected_checkpoint(output, latest, mtime_ns=200, head_mtime_ns=300)
         original[selected] = selected.read_bytes()
 
     scan.finish(terminal_reason="capped")
@@ -481,8 +480,7 @@ def test_malformed_terminal_coverage_preserves_only_earlier_coverage(
         closures=closures,
     )
     if selected_head:
-        result = write_checkpoint(output / "checkpoints", terminal)
-        select_checkpoint(output, result)
+        result = write_selected_checkpoint(output, terminal)
     else:
         result = output / "result.json"
         result.write_text(json.dumps(terminal))

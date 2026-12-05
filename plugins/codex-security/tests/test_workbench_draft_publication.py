@@ -11,18 +11,18 @@ from pathlib import Path
 import pytest
 from test_workbench_standard_deep_results import deep_scan_fixture
 from workbench_test_support import (
+    make_completed_contract,
     read_review_state,
     register_scan,
     repository_recipe,
     run_workbench,
-    write_deep_contract,
 )
 
 
-def stage_model_draft(tmp_path, scan_dir, scan_id, target, model, *, complete=True):
-    contract_dir = tmp_path / "contract"
-    contract_dir.mkdir()
-    documents = write_deep_contract(contract_dir, scan_id, target, relative_path="app.py")
+def stage_model_draft(scan_dir, scan_id, target, model, *, complete=True):
+    documents = make_completed_contract(
+        scan_dir, scan_id, target, relative_path="app.py", coverage_mode="deep_repository"
+    )
     documents["manifest"] = {
         "scan": {
             **{key: documents["manifest"]["scan"][key] for key in ("target", "scope")},
@@ -47,7 +47,7 @@ def test_terminal_deep_draft_compares_previous_bytes_without_parsing_review_docu
 ) -> None:
     state_dir, codex_home, target, scan_dir, scan_id = deep_scan_fixture(tmp_path)
     model = {"format": "markdown", "content": "# Saved model\n"}
-    _, staged = stage_model_draft(tmp_path, scan_dir, scan_id, target, model)
+    _, staged = stage_model_draft(scan_dir, scan_id, target, model)
     args = ("write-scan-draft", "--scan-id", scan_id, "--draft-path", str(staged))
     environment = {"CODEX_HOME": str(codex_home)}
     run_workbench(state_dir, *args, environment=environment)
@@ -129,9 +129,7 @@ def test_deep_setup_draft_before_orchestration(
         )
         scan_id = str(registered["scanId"])
     model = {"format": "markdown", "content": "# Supplied setup model\n"}
-    documents, staged = stage_model_draft(
-        tmp_path, scan_dir, scan_id, target, model, complete=complete
-    )
+    documents, staged = stage_model_draft(scan_dir, scan_id, target, model, complete=complete)
     args = ("write-scan-draft", "--scan-id", scan_id, "--draft-path", str(staged))
     environment = {"CODEX_HOME": str(codex_home)}
     if complete and not initialized:

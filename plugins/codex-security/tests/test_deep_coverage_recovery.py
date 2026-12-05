@@ -13,6 +13,7 @@ import pytest
 from test_workbench_standard_deep_results import write_saved_parent
 from workbench_test_support import (
     archive_finding,
+    make_completed_contract,
     pending_review,
     review_surface,
     saved_binding,
@@ -20,9 +21,9 @@ from workbench_test_support import (
     saved_draft,
     select_checkpoint,
     write_checkpoint,
-    write_completed_contract,
     write_draft_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -239,8 +240,7 @@ def test_finding_only_reducer_preserves_earlier_partial_root_coverage(tmp_path):
     earlier = saved_draft(scan_id, surfaces=[surface])
     earlier["coverage"]["openQuestions"] = [question]
     for observed, draft in [(100_000, earlier), (200_000, saved_draft(scan_id))]:
-        checkpoint = write_checkpoint(tmp_path / "checkpoints", draft)
-        select_checkpoint(tmp_path, checkpoint, mtime_ns=observed)
+        write_selected_checkpoint(tmp_path, draft, head_mtime_ns=observed)
         saved._capture_saved_source(tmp_path, "checkpoint-head.json", scan_id)
 
     finding_path = (
@@ -340,8 +340,7 @@ def test_aggregate_copies_reconcile_once_and_later_worker_closure_removes_pendin
         surfaces=[{**surface, "disposition": "no_issue_found"}],
         closures=[{"id": "review", "reason": "Review completed."}],
     )
-    checkpoint = write_checkpoint(output / "checkpoints", closed, mtime_ns=300)
-    select_checkpoint(output, checkpoint, mtime_ns=400)
+    write_selected_checkpoint(output, closed, mtime_ns=300, head_mtime_ns=400)
     originals = {path: path.read_bytes() for path in tmp_path.rglob("*.json")}
     documents = recover(tmp_path, [source])
     replay = recover(tmp_path, [source], frozen=documents[0]["scan"]["preservedSources"])
@@ -505,8 +504,7 @@ def test_parent_only_task_keeps_link_to_recovered_anonymous_surface(
         write_checkpoint(Path(source["artifact_dir"]) / "checkpoints", older, mtime_ns=50)
     if selected_checkpoint:
         output = Path(source["artifact_dir"])
-        checkpoint = write_checkpoint(output / "checkpoints", draft, mtime_ns=300)
-        select_checkpoint(output, checkpoint, mtime_ns=400)
+        write_selected_checkpoint(output, draft, mtime_ns=300, head_mtime_ns=400)
     parent = copy.deepcopy(draft)
     parent["coverage"]["surfaces"][-1].update(id=published_id, workerId="first")
     if colliding_candidate:
@@ -562,8 +560,7 @@ def test_parent_only_task_keeps_link_to_explicit_worker_surface(
                 "label"
             ] = expected_label
         output = Path(source["artifact_dir"])
-        selected_path = write_checkpoint(output / "checkpoints", selected, mtime_ns=300)
-        select_checkpoint(output, selected_path, mtime_ns=400)
+        write_selected_checkpoint(output, selected, mtime_ns=300, head_mtime_ns=400)
     originals = {path: path.read_bytes() for path in tmp_path.rglob("*.json")}
 
     result = recover(tmp_path, [source])
@@ -687,8 +684,7 @@ def test_parent_link_follows_updated_terminal_checkpoint(tmp_path, colliding_par
     write_checkpoint(output / "checkpoints", older, mtime_ns=50)
     selected = copy.deepcopy(older)
     selected["coverage"]["surfaces"][0]["notes"] = "Updated review."
-    checkpoint = write_checkpoint(output / "checkpoints", selected, mtime_ns=300)
-    select_checkpoint(output, checkpoint, mtime_ns=400)
+    write_selected_checkpoint(output, selected, mtime_ns=300, head_mtime_ns=400)
     parent = copy.deepcopy(draft)
     parent["coverage"]["surfaces"][0].update(id="first/0", workerId="first")
     parent["coverage"]["deferred"] = [pending_review("parent-review", "Review remains.", "first/0")]
@@ -818,8 +814,7 @@ def test_parent_link_follows_replaced_anonymous_surface(tmp_path, repair_only):
         ],
         closures=[] if repair_only else [{"id": "review", "reason": "Worker review completed."}],
     )
-    checkpoint = write_checkpoint(output / "checkpoints", replacement, mtime_ns=300)
-    select_checkpoint(output, checkpoint, mtime_ns=400)
+    write_selected_checkpoint(output, replacement, mtime_ns=300, head_mtime_ns=400)
     originals = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
     frozen = None
     for _ in range(2):
@@ -838,10 +833,10 @@ def test_parent_link_follows_replaced_anonymous_surface(tmp_path, repair_only):
 
 
 def test_parent_only_task_links_to_surface_with_retained_finding_history(tmp_path):
-    template = tmp_path / "template"
-    template.mkdir()
-    write_completed_contract(template, "coverage-scan", tmp_path, target_kind="git_revision")
-    finding = json.loads((template / "findings.json").read_text())["findings"][0]
+    template = make_completed_contract(
+        tmp_path, "coverage-scan", tmp_path, target_kind="git_revision"
+    )
+    finding = template["findings"]["findings"][0]
     finding["provenance"].update(workerId="first", candidateId="review")
     draft = saved_draft(
         "coverage-scan",
@@ -855,7 +850,7 @@ def test_parent_only_task_links_to_surface_with_retained_finding_history(tmp_pat
     parent["coverage"]["deferred"] = [pending_review("parent-review", "Review remains.", "first/0")]
     write_saved_parent(tmp_path, parent, 200)
     manifest = tmp_path / "scan-manifest.json"
-    parent_manifest = json.loads((template / "scan-manifest.json").read_text())
+    parent_manifest = template["manifest"]
     parent_manifest["scan"].update(
         complete=True,
         status="interrupted",
@@ -1150,24 +1145,24 @@ def test_stopped_publication_recovers_unrepaired_failed_worker_receipt_collision
     target = tmp_path / "target"
     target.mkdir()
     (target / "app.py").write_text("synthetic_handler()\n")
-    contract = tmp_path / "contract"
-    contract.mkdir()
-    write_completed_contract(contract, "coverage-scan", target, coverage_mode="deep_repository")
-    fixture_manifest = json.loads((contract / "scan-manifest.json").read_text())
-    finding = json.loads((contract / "findings.json").read_text())["findings"][0]
-    binding = {
-        "scanId": "coverage-scan",
-        "startedAt": fixture_manifest["scan"]["startedAt"],
-        "completedAt": fixture_manifest["scan"]["completedAt"],
-        "producer": fixture_manifest["scan"]["producer"],
-        "status": "interrupted",
-        "allowedTargetKinds": [fixture_manifest["scan"]["target"]["kind"]],
-        "target": fixture_manifest["scan"]["target"],
-        "scope": fixture_manifest["scan"]["scope"],
-        "coverageMode": "deep_repository",
-    }
     root = tmp_path / "scan"
     root.mkdir(mode=0o700)
+    template = make_completed_contract(
+        root, "coverage-scan", target, coverage_mode="deep_repository"
+    )
+    scan = template["manifest"]["scan"]
+    finding = template["findings"]["findings"][0]
+    binding = {
+        "scanId": "coverage-scan",
+        "startedAt": scan["startedAt"],
+        "completedAt": scan["completedAt"],
+        "producer": scan["producer"],
+        "status": "interrupted",
+        "allowedTargetKinds": [scan["target"]["kind"]],
+        "target": scan["target"],
+        "scope": scan["scope"],
+        "coverageMode": "deep_repository",
+    }
     good = saved_draft(
         "coverage-scan",
         complete=True,
@@ -1459,8 +1454,7 @@ def test_receipt_repair_does_not_promote_unselected_checkpoint_evidence(
             surfaces=[{**surface, "receiptRefs": ["artifacts/missing.md"]}],
             mtime_ns=100,
         )
-    selected = write_checkpoint(output / "checkpoints", accepted, mtime_ns=200)
-    select_checkpoint(output, selected, mtime_ns=250)
+    write_selected_checkpoint(output, accepted, mtime_ns=200, head_mtime_ns=250)
     os.utime(output / "result.json", ns=(300, 300))
     (output / "artifacts/unselected.md").write_text("Unselected interrupted observation.\n")
     write_draft_checkpoint(
@@ -1511,8 +1505,7 @@ def test_unselected_receipt_spelling_cannot_replace_accepted_evidence(
         ("distinct.md", "Independent receipt bytes."),
     ):
         (output / "artifacts" / name).write_text(text)
-    selected = write_checkpoint(output / "checkpoints", accepted, mtime_ns=200)
-    select_checkpoint(output, selected, mtime_ns=250)
+    write_selected_checkpoint(output, accepted, mtime_ns=200, head_mtime_ns=250)
     os.utime(output / "result.json", ns=(300, 300))
     if checkpoint != "absent":
         name = {

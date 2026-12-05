@@ -20,6 +20,7 @@ from workbench_test_support import (
     scan_claim_command,
     scan_command,
     scan_cost,
+    start_claimed_handoff,
     start_delivered_scan,
     start_scan_command,
     write_completed_contract,
@@ -125,12 +126,9 @@ def test_cancellation_identifies_committed_scan_when_workspace_has_replacement(
 def test_workbench_records_scan_failure(tmp_path: Path) -> None:
     state_dir, target = empty_target_paths(tmp_path)
     saved = create_saved_workspace(state_dir, target)
-    started = start_scan_command(
+    scan_id, claim_token = start_claimed_handoff(
         state_dir, str(saved["id"]), "--scan-root", str(tmp_path / "scans")
     )
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
     failed = fail_scan(
         state_dir, scan_id, "Repository checkout became unavailable.", "--claim-token", claim_token
     )
@@ -152,11 +150,7 @@ def test_workbench_cancels_running_scan_and_rejects_late_updates(tmp_path: Path)
     state_dir, target = empty_target_paths(tmp_path)
     thread_id = "thread-cancel-owner"
     saved = create_saved_workspace(state_dir, target, thread_id=thread_id)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    claimed = scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
-    assert claimed["results"]["handoffClaimToken"] == claim_token
+    scan_id, claim_token = start_claimed_handoff(state_dir, str(saved["id"]))
 
     wrong_thread = cancel_scan(state_dir, scan_id, "thread-cancel-other", check=False)
     assert wrong_thread["returncode"] != 0
@@ -212,10 +206,7 @@ def test_workbench_rejects_unconfirmed_cross_thread_handoff_delivery(tmp_path: P
     state_dir, target = empty_target_paths(tmp_path)
     thread_id = "thread-handoff-owner"
     saved = create_saved_workspace(state_dir, target, thread_id=thread_id)
-    started = start_scan_command(state_dir, str(saved["id"]))
-    scan_id = str(started["results"]["scanId"])
-    claim_token = str(uuid.uuid4())
-    scan_claim_command(state_dir, "claim-handoff-delivery", scan_id, claim_token)
+    scan_id, claim_token = start_claimed_handoff(state_dir, str(saved["id"]))
 
     wrong_thread = mark_handoff_delivered(
         state_dir, scan_id, claim_token, "--thread-id", "thread-handoff-other", check=False

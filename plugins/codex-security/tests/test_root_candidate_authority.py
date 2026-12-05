@@ -6,7 +6,6 @@ import copy
 import hashlib
 import json
 import os
-from argparse import Namespace
 
 import pytest
 from workbench_test_support import (
@@ -17,7 +16,34 @@ from workbench_test_support import (
     sort_checkpoint_entries,
     write_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
+
+# isort: split
+import workbench_saved_results as saved
+
+
+def rejected_candidate(scan):
+    return saved_draft(
+        scan.scan_id,
+        complete=True,
+        surfaces=[
+            review_surface(
+                "reviewed-surface", "Reviewed surface", "rejected", candidate_id="candidate-review"
+            )
+        ],
+    )
+
+
+def retain_legacy_observations(scan, captures, *, wrapped, heads):
+    sources = {path: digest for path, (digest, _) in captures.items()}
+    if wrapped:
+        sources = {
+            "sources": sources,
+            "sourceTimes": {path: observed for path, (_, observed) in captures.items()},
+        }
+    scan.seed_failed_publication(sources, heads=heads)
+    return {path: (scan.scan_dir / path).read_bytes() for path in captures}
 
 
 def canonical_disposition(scan, disposition, complete_marker):
@@ -57,7 +83,6 @@ def canonical_disposition(scan, disposition, complete_marker):
 @pytest.mark.parametrize("pending_time", [100, 200, 300], ids=["older", "tied", "newer"])
 @pytest.mark.parametrize("flow", ["complete", "prepare", "stop", "interrupted-stop"])
 def test_canonical_candidate_resolution_keeps_legacy_checkpoint_authority(
-    workbench_api,
     workbench_db,
     publication_scan,
     monkeypatch,
@@ -74,22 +99,19 @@ def test_canonical_candidate_resolution_keeps_legacy_checkpoint_authority(
     checkpoint = write_checkpoint(scan.scan_dir / "checkpoints", pending, mtime_ns=pending_time)
     canonical_disposition(scan, disposition, complete_marker)
     original = checkpoint.read_bytes()
-    saved = workbench_api["saved_results"]
-    prepared_coverage = []
-    write = saved._write_prepared_scan_finalization
-
-    def publish(prepared, **kwargs):
-        prepared_coverage.append(copy.deepcopy(prepared[4]))
-        if flow == "interrupted-stop":
-            raise OSError("Synthetic candidate publication interruption")
-        return write(prepared, **kwargs)
-
     if flow in {"complete", "prepare"}:
+        prepared_coverage = []
         completed = scan.complete(prepare_only=flow == "prepare")
         assert completed["progress"]["status"] == ("running" if flow == "prepare" else "complete")
     else:
         with monkeypatch.context() as patch:
-            patch.setattr(saved, "_write_prepared_scan_finalization", publish)
+            prepared_coverage = scan.observe_publication(
+                patch,
+                lambda prepared: prepared.coverage,
+                interrupt="Synthetic candidate publication interruption"
+                if flow == "interrupted-stop"
+                else None,
+            )
             scan.fail()
         if flow == "interrupted-stop":
             row = scan.scan_row()
@@ -122,17 +144,15 @@ def test_canonical_candidate_resolution_keeps_legacy_checkpoint_authority(
 
 @pytest.mark.parametrize("disposition", ["reported", "rejected", "provenance-reported"])
 def test_accepted_pending_root_tie_survives_canonical_disposition(
-    workbench_api, workbench_db, publication_scan, disposition
+    workbench_db, publication_scan, disposition
 ):
     scan = publication_scan(mode="standard")
     pending = saved_draft(
         scan.scan_id,
         deferred=[{"candidateId": "candidate-review", "reason": "Accepted pending review."}],
     )
-    checkpoint = write_checkpoint(scan.scan_dir / "checkpoints", pending, mtime_ns=100)
-    select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=200)
-    saved = workbench_api["saved_results"]
-    saved._capture_saved_source(scan.scan_dir, "checkpoint-head.json", scan.scan_id)
+    write_selected_checkpoint(scan.scan_dir, pending, mtime_ns=100, head_mtime_ns=200)
+    scan.capture_source(scan.scan_dir / "checkpoint-head.json")
     canonical_disposition(scan, disposition, True)
     scan.fail()
     coverage = read_review_state(workbench_db, scan.scan_dir)
@@ -146,7 +166,6 @@ def test_accepted_pending_root_tie_survives_canonical_disposition(
 @pytest.mark.parametrize("pending_time", [99, 100, 101], ids=["older", "tied", "newer"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_restored_root_observation_keeps_tied_pending_payload(
-    workbench_api,
     workbench_db,
     publication_scan,
     monkeypatch,
@@ -156,30 +175,26 @@ def test_restored_root_observation_keeps_tied_pending_payload(
 ):
     scan = publication_scan(mode="standard")
     canonical_disposition(scan, disposition, True)
-    saved = workbench_api["saved_results"]
     _, terminal = saved._read_saved_parent_result(scan.scan_dir, scan.scan_id)
     for name in ("scan-manifest.json", "findings.json", "coverage.json"):
         os.utime(scan.scan_dir / name, ns=(0, 0))
     checkpoint = write_checkpoint(scan.scan_dir / "checkpoints", terminal, mtime_ns=50)
     for observed in (100, 300, 100):
         select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=observed)
-        saved._capture_saved_source(scan.scan_dir, "checkpoint-head.json", scan.scan_id)
+        scan.capture_source(scan.scan_dir / "checkpoint-head.json")
     pending = saved_draft(
         scan.scan_id,
         deferred=[{"candidateId": "candidate-review", "reason": "Review remains pending."}],
     )
     write_checkpoint(scan.scan_dir / "checkpoints", pending, mtime_ns=pending_time)
-    prepared_coverage = []
-    write = saved._write_prepared_scan_finalization
-
-    def publish(prepared, **kwargs):
-        prepared_coverage.append(copy.deepcopy(prepared[4]))
-        if interrupted:
-            raise OSError("Synthetic restored-observation publication interruption")
-        return write(prepared, **kwargs)
-
     with monkeypatch.context() as patch:
-        patch.setattr(saved, "_write_prepared_scan_finalization", publish)
+        prepared_coverage = scan.observe_publication(
+            patch,
+            lambda prepared: prepared.coverage,
+            interrupt="Synthetic restored-observation publication interruption"
+            if interrupted
+            else None,
+        )
         scan.fail()
     scan.preserve()
     coverage = read_review_state(workbench_db, scan.scan_dir)
@@ -202,7 +217,6 @@ def test_restored_root_observation_keeps_tied_pending_payload(
 @pytest.mark.parametrize("flow", ["stop", "recover"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_root_outcome_uses_its_own_completion_marker(
-    workbench_api,
     workbench_db,
     publication_scan,
     monkeypatch,
@@ -213,8 +227,6 @@ def test_root_outcome_uses_its_own_completion_marker(
     interrupted,
 ):
     scan = publication_scan()
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
     canonical_disposition(scan, disposition, True)
     _, root_draft = saved._read_saved_parent_result(scan.scan_dir, scan.scan_id)
     if root_complete is None:
@@ -251,32 +263,23 @@ def test_root_outcome_uses_its_own_completion_marker(
             (scan.scan_id,),
         )
     ] == [str(result) for result in results]
-    stop_args = Namespace(
-        scan_id=scan.scan_id, claim_token=None, cost_json=None, message="Stopped."
-    )
     if flow == "recover":
-        saved.fail_scan(context, workbench_db, stop_args)
-    selected = write_checkpoint(scan.scan_dir / "checkpoints", root_draft, mtime_ns=100)
-    select_checkpoint(scan.scan_dir, selected, mtime_ns=200)
+        scan.fail()
+    selected = write_selected_checkpoint(scan.scan_dir, root_draft, mtime_ns=100, head_mtime_ns=200)
     pending = scan.checkpoint(
         scan.scan_dir,
         deferred=[{"candidateId": "candidate-review", "reason": "Validation is pending."}],
         mtime_ns=200,
     )
     originals = {path: path.read_bytes() for path in [selected, pending, *results]}
-    prepared_coverage = []
-    write = saved._write_prepared_scan_finalization
-
-    def publish(prepared, **kwargs):
-        prepared_coverage.append(copy.deepcopy(prepared[4]))
-        if interrupted:
-            raise OSError("Synthetic mixed-source publication interruption")
-        return write(prepared, **kwargs)
-
     with monkeypatch.context() as patch:
-        patch.setattr(saved, "_write_prepared_scan_finalization", publish)
+        prepared_coverage = scan.observe_publication(
+            patch,
+            lambda prepared: prepared.coverage,
+            interrupt="Synthetic mixed-source publication interruption" if interrupted else None,
+        )
         if flow == "stop":
-            saved.fail_scan(context, workbench_db, stop_args)
+            scan.fail()
         elif interrupted:
             with pytest.raises(OSError, match="Synthetic mixed-source publication interruption"):
                 scan.recover()
@@ -307,7 +310,6 @@ def test_root_outcome_uses_its_own_completion_marker(
 @pytest.mark.parametrize("interrupted", [False, True])
 @pytest.mark.parametrize("later_selection", ["rejected", "pending"])
 def test_legacy_tied_root_parent_preserves_accepted_pending_evidence(
-    workbench_api,
     workbench_db,
     publication_scan,
     monkeypatch,
@@ -320,20 +322,10 @@ def test_legacy_tied_root_parent_preserves_accepted_pending_evidence(
     later_selection,
 ):
     scan = publication_scan(mode=mode)
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
     finding = copy.deepcopy(scan.findings[0])
     finding["extensions"] = {"candidateId": "candidate-review"}
     reported = saved_draft(scan.scan_id, complete=True, findings=[finding])
-    rejected = saved_draft(
-        scan.scan_id,
-        complete=True,
-        surfaces=[
-            review_surface(
-                "reviewed-surface", "Reviewed surface", "rejected", candidate_id="candidate-review"
-            )
-        ],
-    )
+    rejected = rejected_candidate(scan)
     pending = saved_draft(
         scan.scan_id,
         complete=True,
@@ -351,48 +343,25 @@ def test_legacy_tied_root_parent_preserves_accepted_pending_evidence(
         observed = 100 if name == "reported" else 500
         os.utime(checkpoint, ns=(observed, observed))
         select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=observed)
-        captures.update(
-            saved._capture_saved_source(scan.scan_dir, "checkpoint-head.json", scan.scan_id)
-        )
+        captures.update(scan.capture_source(scan.scan_dir / "checkpoint-head.json"))
         checkpoints[name] = checkpoint
     head.unlink()
-    frozen = {path: digest for path, (digest, _) in captures.items()}
-    retained = (
-        {
-            "sources": frozen,
-            "sourceTimes": {path: observed for path, (_, observed) in captures.items()},
-        }
-        if wrapped
-        else frozen
+    originals = retain_legacy_observations(
+        scan, captures, wrapped=wrapped, heads={} if recorded_heads else None
     )
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE scans SET status = 'failed', completed_at = ?, retained_source_digests_json = ?, "
-            "retained_checkpoint_heads_json = ? WHERE id = ?",
-            (scan.timestamp, json.dumps(retained), "{}" if recorded_heads else None, scan.scan_id),
-        )
-    originals = {path: (scan.scan_dir / path).read_bytes() for path in frozen}
     sort_checkpoint_entries(monkeypatch, reverse=reverse_listing)
-    prepared_documents = []
-    write = saved._write_prepared_scan_finalization
-
-    def publish(prepared, **kwargs):
-        prepared_documents.append(copy.deepcopy((prepared[3], prepared[4])))
-        if interrupted:
-            raise OSError("Synthetic legacy-root publication interruption")
-        return write(prepared, **kwargs)
-
-    preserve_args = Namespace(
-        scan_id=scan.scan_id, claim_token=None, thread_id=None, coordinator_generation=None
-    )
     with monkeypatch.context() as patch:
-        patch.setattr(saved, "_write_prepared_scan_finalization", publish)
+        prepared_documents = scan.observe_publication(
+            patch,
+            lambda prepared: (prepared.findings, prepared.coverage),
+            interrupt="Synthetic legacy-root publication interruption" if interrupted else None,
+        )
         if interrupted:
             with pytest.raises(OSError, match="Synthetic legacy-root publication interruption"):
-                saved.preserve_scan_results(context, workbench_db, preserve_args)
+                scan.preserve()
         else:
-            saved.preserve_scan_results(context, workbench_db, preserve_args)
-    published = saved.preserve_scan_results(context, workbench_db, preserve_args)["scan"]
+            scan.preserve()
+    published = scan.preserve()
     assert published["findingCount"] == 1
     assert not published["resultsRecoveryNeeded"]
     manifest_path = scan.scan_dir / "scan-manifest.json"
@@ -454,7 +423,6 @@ def test_legacy_tied_root_parent_preserves_accepted_pending_evidence(
 @pytest.mark.parametrize("accepted_time", [99, 100, 101], ids=["older", "tied", "newer"])
 @pytest.mark.parametrize("identity", ["candidate-only", "explicit", "alias"])
 def test_legacy_pending_ties_aggregate_accepted_provenance(
-    workbench_api,
     workbench_db,
     publication_scan,
     monkeypatch,
@@ -466,23 +434,13 @@ def test_legacy_pending_ties_aggregate_accepted_provenance(
     identity,
 ):
     scan = publication_scan(mode="standard")
-    saved = workbench_api["saved_results"]
-    context = workbench_api["_WORKBENCH_DB_CONTEXT"]
     finding = copy.deepcopy(scan.findings[0])
     finding["extensions"] = {"candidateId": "candidate-review"}
     pending = {"candidateId": "candidate-review", "reason": "Accepted pending review."}
     if identity != "candidate-only":
         pending["id"] = "pending-review" if identity == "alias" else "candidate-review"
     unobserved = {**pending, "reason": "Unobserved pending details."}
-    rejected = saved_draft(
-        scan.scan_id,
-        complete=True,
-        surfaces=[
-            review_surface(
-                "reviewed-surface", "Reviewed surface", "rejected", candidate_id="candidate-review"
-            )
-        ],
-    )
+    rejected = rejected_candidate(scan)
     observations = [
         (saved_draft(scan.scan_id, findings=[finding], complete=True), 50),
         (saved_draft(scan.scan_id, deferred=[pending]), accepted_time),
@@ -499,60 +457,30 @@ def test_legacy_pending_ties_aggregate_accepted_provenance(
     head = scan.scan_dir / "checkpoint-head.json"
     for draft, observed in observations:
         draft["coverage"] = {**scan.coverage, **draft["coverage"]}
-        checkpoint = write_checkpoint(scan.scan_dir / "checkpoints", draft, mtime_ns=observed)
-        select_checkpoint(scan.scan_dir, checkpoint, mtime_ns=observed)
-        captures.update(
-            saved._capture_saved_source(scan.scan_dir, "checkpoint-head.json", scan.scan_id)
-        )
+        write_selected_checkpoint(scan.scan_dir, draft, mtime_ns=observed, head_mtime_ns=observed)
+        captures.update(scan.capture_source(scan.scan_dir / "checkpoint-head.json"))
     head.unlink()
     raw = saved_draft(scan.scan_id, deferred=[unobserved])
     raw["coverage"] = {**scan.coverage, **raw["coverage"]}
     unobserved_path = write_checkpoint(scan.scan_dir / "checkpoints", raw, mtime_ns=100)
-    captures.update(
-        saved._capture_saved_source(
-            scan.scan_dir, unobserved_path.relative_to(scan.scan_dir).as_posix(), scan.scan_id
-        )
-    )
-    frozen = {path: digest for path, (digest, _) in captures.items()}
-    retained = (
-        {
-            "sources": frozen,
-            "sourceTimes": {path: observed for path, (_, observed) in captures.items()},
-        }
-        if wrapped
-        else frozen
-    )
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE scans SET status = 'failed', completed_at = ?, retained_source_digests_json = ?, "
-            "retained_checkpoint_heads_json = '{}' WHERE id = ?",
-            (scan.timestamp, json.dumps(retained), scan.scan_id),
-        )
-    originals = {path: (scan.scan_dir / path).read_bytes() for path in frozen}
+    captures.update(scan.capture_source(unobserved_path))
+    originals = retain_legacy_observations(scan, captures, wrapped=wrapped, heads={})
     sort_checkpoint_entries(
         monkeypatch, key=lambda name: (name == unobserved_path.name) == accepted_first
     )
-    prepared_documents = []
-    write = saved._write_prepared_scan_finalization
-
-    def publish(prepared, **kwargs):
-        prepared_documents.append(copy.deepcopy((prepared[3], prepared[4])))
-        if interrupted:
-            raise OSError("Synthetic tied-pending publication interruption")
-        return write(prepared, **kwargs)
-
-    args = Namespace(
-        scan_id=scan.scan_id, claim_token=None, thread_id=None, coordinator_generation=None
-    )
-    action = saved.preserve_scan_results if flow == "preserve" else saved.recover_scan_results
+    action = scan.preserve if flow == "preserve" else scan.recover
     with monkeypatch.context() as patch:
-        patch.setattr(saved, "_write_prepared_scan_finalization", publish)
+        prepared_documents = scan.observe_publication(
+            patch,
+            lambda prepared: (prepared.findings, prepared.coverage),
+            interrupt="Synthetic tied-pending publication interruption" if interrupted else None,
+        )
         if interrupted:
             with pytest.raises(OSError, match="Synthetic tied-pending publication interruption"):
-                action(context, workbench_db, args)
+                action()
         else:
-            action(context, workbench_db, args)
-    published = saved.preserve_scan_results(context, workbench_db, args)["scan"]
+            action()
+    published = scan.preserve()
     retained_pending = accepted_time >= 100
     assert published["findingCount"] == int(retained_pending)
     assert not published["resultsRecoveryNeeded"]
@@ -570,14 +498,14 @@ def test_legacy_pending_ties_aggregate_accepted_provenance(
         if retained_pending:
             assert pending["reason"] in {row["reason"] for row in candidate_rows}
         assert any(row["id"] == "independent-review" for row in current_coverage["deferred"])
-    recovered = saved.recover_scan_results(context, workbench_db, args)["scan"]
+    recovered = scan.recover()
     assert recovered["findingCount"] == int(retained_pending)
     assert not recovered["resultsRecoveryNeeded"]
     assert json.loads((scan.scan_dir / "findings.json").read_text()) == findings
     assert read_review_state(workbench_db, scan.scan_dir) == coverage
     manifest_path = scan.scan_dir / "scan-manifest.json"
     manifest = manifest_path.read_bytes()
-    saved.recover_scan_results(context, workbench_db, args)
+    scan.recover()
     assert manifest_path.read_bytes() == manifest
     assert all(
         (scan.scan_dir / path).read_bytes() == contents for path, contents in originals.items()

@@ -35,6 +35,7 @@ from workbench_test_support import (
 from workbench_test_support import (
     usage_counts as _counts,
 )
+from workbench_transactions import read_scan_fields, set_scan_fields, workbench_transaction
 
 
 @pytest.fixture(scope="session")
@@ -781,10 +782,7 @@ def test_completion_counts_only_scan_owned_parent_and_descendants(
         ]
         == expected
     )
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
-        stored = connection.execute(
-            "SELECT cost_json FROM scans WHERE id = ?", (fixture.scan_id,)
-        ).fetchone()
+    stored = read_scan_fields(fixture.state_dir, fixture.scan_id, "cost_json")
     assert stored is not None
     assert json.loads(stored[0]) == {"usage": expected}
 
@@ -1565,7 +1563,7 @@ def test_usage_counts_registered_worker_when_its_parent_rollout_is_missing(
     )
     for key, value in fixture.environment.items():
         monkeypatch.setenv(key, value)
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(fixture.state_dir) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute(
             "UPDATE scans SET continuation_thread_id = ? WHERE id = ?",
@@ -2154,10 +2152,7 @@ def test_host_finalizes_exact_completion_turn_without_changing_artifacts(
         for name in ("scan-manifest.json", "findings.json", "coverage.json", "report.md")
         if (fixture.scan_dir / name).is_file()
     }
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
-        stopped_at = connection.execute(
-            "SELECT completed_at FROM scans WHERE id = ?", (fixture.scan_id,)
-        ).fetchone()[0]
+    stopped_at = read_scan_fields(fixture.state_dir, fixture.scan_id, "completed_at")[0]
     late = datetime.fromisoformat(stopped_at.replace("Z", "+00:00")) + timedelta(seconds=1)
     final_events = (
         [
@@ -2389,7 +2384,7 @@ def test_scan_accounting_failure_does_not_replace_stopped_outcome(
         raise OSError("Synthetic accounting storage failure.")
 
     monkeypatch.setattr(context.scan_usage, "collect_scan_usage", unavailable)
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
+    with workbench_transaction(fixture.state_dir) as connection:
         connection.row_factory = sqlite3.Row
         failed = context.saved_results.fail_scan_locked(
             context,
@@ -2655,7 +2650,7 @@ def test_completed_scan_reconciles_late_runtime_usage_envelopes(
         **_counts(40, 0, 5),
     }
     for _ in range(2):
-        with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
+        with workbench_transaction(fixture.state_dir) as connection:
             connection.row_factory = sqlite3.Row
             context = workbench_api["_WORKBENCH_DB_CONTEXT"]
             scan = context.require_scan(connection, fixture.scan_id)
@@ -2972,10 +2967,7 @@ def test_stopped_deep_scan_reconciles_missing_sdk_receipts_with_native_usage(
 def test_cancel_scan_retains_runtime_usage_on_repeated_cancellation(tmp_path: Path) -> None:
     fixture = _start_scan(tmp_path)
     cost = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
-    with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET cost_json = ? WHERE id = ?", (json.dumps(cost), fixture.scan_id)
-        )
+    set_scan_fields(fixture.state_dir, fixture.scan_id, cost_json=json.dumps(cost))
     runtime = {
         "coverage": "complete",
         "source": "codex_runtime",
