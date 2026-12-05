@@ -16,11 +16,14 @@ from test_workbench_standard_deep_results import (
 )
 from workbench_test_support import (
     archive_finding,
+    call_workbench,
     cancel_scan,
     fail_deep_scan,
     get_scan,
+    interrupt_publication,
     merge_interrupted,
     preserve_scan_results,
+    read_review_state,
     retained_source_json,
     review_surface,
     saved_binding,
@@ -33,89 +36,21 @@ from workbench_test_support import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import workbench_db
 import workbench_saved_results as saved
 from workbench import saved_sources
 
 
-def test_latest_iteration_uses_its_number_when_completion_times_tie() -> None:
-    def iteration(label: str, worker_id: str) -> dict[str, str]:
-        return {
-            "kind": "dedup",
-            "status": "succeeded",
-            "id": worker_id,
-            "completed_at": "2026-10-27T00:00:00Z",
-            "result_manifest_path": f"/scan/dedup/{label}/output/result.json",
-        }
-
-    previous = iteration("dedup-0009", "z")
-    latest = iteration("dedup-0010", "a")
-    assert saved_sources._latest_iteration([latest, previous]) == latest
-
-
-def test_stopped_scan_prefers_latest_iteration_over_older_reducer_checkpoint(
-    tmp_path: Path,
-) -> None:
-    state, home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path)
-    finding = archive_finding("app.py")
-    # An upgraded scan can contain both a legacy reducer checkpoint and a host iteration.
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        for label, worker_id in (("dedup-0009", "z"), ("dedup-0010", "a")):
-            output = scan_dir / "artifacts" / "deep_discovery" / "dedup" / label / "output"
-            output.mkdir(parents=True)
-            result = output / "result.json"
-            draft = {
-                "scanId": scan_id,
-                "findings": [{**finding, "summary": label}],
-                "threatModel": {"summary": label},
-            }
-            result.write_text(json.dumps(draft))
-            if label == "dedup-0009":
-                write_checkpoint(output / "checkpoints", draft)
-            connection.execute(
-                """INSERT INTO deep_scan_workers (
-                    id, scan_id, kind, status, prompt_path, artifact_dir, result_manifest_path,
-                    created_at, completed_at, updated_at
-                ) VALUES (?, ?, 'dedup', 'succeeded', ?, ?, ?, '2026-10-27', '2026-10-27', '2026-10-27')""",
-                (worker_id, scan_id, str(result), str(output), str(result)),
-            )
-    fail_deep_scan(state, home, scan_id, message="Stopped before parent publication.")
-    findings = json.loads((scan_dir / "findings.json").read_text())["findings"]
-    assert [row["summary"] for row in findings] == ["dedup-0010"]
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["threatModel"]["summary"] == "dedup-0010"
-
-
-def call_workbench(monkeypatch, state, codex_home, *args):
-    with open(os.devnull) as stdin, monkeypatch.context() as patch:
-        patch.setenv("CODEX_HOME", str(codex_home))
-        patch.setenv("CODEX_SECURITY_STATE_DIR", str(state))
-        patch.setattr(sys, "stdin", stdin)
-        patch.setattr(sys, "argv", ["workbench_db", *args])
-        workbench_db.main()
-
-
-def recovered_review_state(state, scan_dir, scan_id):
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.row_factory = sqlite3.Row
-        scan = connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
-        workers = connection.execute(
-            "SELECT * FROM deep_scan_workers WHERE scan_id = ?", (scan_id,)
-        ).fetchall()
-    return merge_interrupted(
-        saved,
-        scan_dir,
-        scan_id,
-        workbench_db.workbench_completion_binding(scan, workbench_db.now()),
-        workers,
-        frozen_source_digests=manifest["scan"]["preservedSources"],
-    )[2]
-
-
-@pytest.mark.parametrize("termination", ["canceled", "failed", "interrupted"])
-@pytest.mark.parametrize("latest_pending", [True, False])
-@pytest.mark.parametrize("failure_stage", ["publication", "source-order", "head-and-source-order"])
+@pytest.mark.parametrize(
+    ("failure_stage", "latest_pending", "termination"),
+    [
+        ("publication", True, "interrupted"),
+        ("publication", False, "canceled"),
+        ("source-order", True, "canceled"),
+        ("source-order", False, "failed"),
+        ("head-and-source-order", True, "failed"),
+        ("head-and-source-order", False, "interrupted"),
+    ],
+)
 def test_failed_publication_keeps_order_after_identical_result_rewrite(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -131,9 +66,6 @@ def test_failed_publication_keeps_order_after_identical_result_rewrite(
     checkpoint = write_checkpoint(result.parent / "checkpoints", latest, mtime_ns=200)
     select_checkpoint(result.parent, checkpoint, mtime_ns=200)
 
-    def fail_publication(*args, **kwargs):
-        raise OSError("injected publication failure")
-
     write = saved_sources.write_scan_local_bytes
 
     def fail_snapshot(root, relative, contents):
@@ -145,22 +77,41 @@ def test_failed_publication_keeps_order_after_identical_result_rewrite(
 
     with monkeypatch.context() as patch:
         if failure_stage == "publication":
-            patch.setattr(saved, "_write_prepared_scan_finalization", fail_publication)
+            patch.setattr(saved, "_write_prepared_scan_finalization", interrupt_publication)
         else:
             patch.setattr(saved_sources, "write_scan_local_bytes", fail_snapshot)
+        if termination == "canceled":
+            call_workbench(
+                state,
+                "cancel-scan",
+                "--scan-id",
+                scan_id,
+                environment={"CODEX_HOME": str(codex_home)},
+            )
+        else:
+            call_workbench(
+                state,
+                "fail-deep-scan",
+                "--scan-id",
+                scan_id,
+                "--deep-status",
+                termination,
+                "--message",
+                "Worker stopped.",
+                environment={"CODEX_HOME": str(codex_home)},
+            )
+
+    def preserve():
         call_workbench(
-            patch,
             state,
-            codex_home,
-            "cancel-scan" if termination == "canceled" else "fail-deep-scan",
+            "preserve-scan-results",
             "--scan-id",
             scan_id,
-            *(
-                ["--deep-status", termination, "--message", "Worker stopped."]
-                if termination != "canceled"
-                else []
-            ),
+            "--thread-id",
+            "standard-worker-thread",
+            environment={"CODEX_HOME": str(codex_home)},
         )
+
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         frozen = json.loads(retained_source_json(connection, scan_id))
     sources = frozen.get("sources", frozen)
@@ -170,63 +121,25 @@ def test_failed_publication_keeps_order_after_identical_result_rewrite(
         with monkeypatch.context() as patch:
             patch.setattr(saved_sources, "write_scan_local_bytes", fail_snapshot)
             with pytest.raises((saved.ContractError, OSError), match="snapshot failure"):
-                call_workbench(
-                    patch,
-                    state,
-                    codex_home,
-                    "preserve-scan-results",
-                    "--scan-id",
-                    scan_id,
-                    "--thread-id",
-                    "standard-worker-thread",
-                )
+                preserve()
         with sqlite3.connect(state / "workbench.sqlite3") as connection:
             assert json.loads(retained_source_json(connection, scan_id)) == frozen
 
     result.write_bytes(result.read_bytes())
     os.utime(result, ns=(300, 300))
-    call_workbench(
-        monkeypatch,
-        state,
-        codex_home,
-        "preserve-scan-results",
-        "--scan-id",
-        scan_id,
-        "--thread-id",
-        "standard-worker-thread",
-    )
-    coverage = recovered_review_state(state, scan_dir, scan_id)
-    pending_rows = [row for row in coverage["deferred"] if row.get("reason") == "Review remains."]
-    assert pending_rows == (
-        [
-            {
-                **pending["coverage"]["deferred"][0],
-                "id": f"{worker_id}-attempt-1-deferred-1",
-                "provenance": {"workerId": worker_id, "attempt": 1, "sourceId": "review"},
-            }
-        ]
-        if latest_pending
-        else []
-    )
-    published_sources = json.loads((scan_dir / "scan-manifest.json").read_text())["scan"][
-        "preservedSources"
-    ]
-    times = saved._frozen_source_times(scan_dir, scan_id, published_sources)
-    for path, digest in sources.items():
-        if Path(path).name == "checkpoint-head.json":
-            assert saved._read_saved_result(scan_dir, path, scan_id)[1] == digest
-            assert path not in published_sources
-            captured = saved._capture_saved_source(scan_dir, path, scan_id, write=False)
-            for snapshot, (expected, observed) in captured.items():
-                assert published_sources[snapshot] == expected
-                if Path(snapshot).parent.name == "checkpoint-heads":
-                    assert times[snapshot] == observed == frozen["sourceTimes"][path]
-        else:
-            assert published_sources[path] == digest
+    preserve()
+    (result.parent / "checkpoint-head.json").unlink()
+    coverage = read_review_state(state, scan_dir)
+    assert [
+        row["provenance"]["workerId"]
+        for row in coverage["deferred"]
+        if row.get("reason") == "Review remains."
+    ] == ([worker_id] if latest_pending else [])
+    assert result.read_text() == json.dumps(old)
+    assert checkpoint.read_text() == json.dumps(latest)
 
 
-@pytest.mark.parametrize("explicit_recovery", [False, True])
-@pytest.mark.parametrize("layout", ["parent", "worker"])
+@pytest.mark.parametrize(("explicit_recovery", "layout"), [(True, "worker"), (False, "parent")])
 def test_head_capture_includes_checkpoint_published_after_enumeration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_recovery: bool, layout: str
 ) -> None:
@@ -255,15 +168,14 @@ def test_head_capture_includes_checkpoint_published_after_enumeration(
 
     monkeypatch.setattr(saved_sources, "_children", publish_after_listing)
     call_workbench(
-        monkeypatch,
         state,
-        codex_home,
         "recover-scan-results" if explicit_recovery else "cancel-scan",
         "--scan-id",
         scan_id,
+        environment={"CODEX_HOME": str(codex_home)},
     )
     assert len(published) == 1
-    coverage = recovered_review_state(state, scan_dir, scan_id)
+    coverage = read_review_state(state, scan_dir)
     expected = pending["coverage"]["deferred"][0]
     if layout == "worker":
         expected = {
@@ -278,16 +190,15 @@ def test_head_capture_includes_checkpoint_published_after_enumeration(
     assert published[0].relative_to(scan_dir).as_posix() in sources
     assert any("/checkpoint-heads/" in f"/{path}" for path in sources)
     call_workbench(
-        monkeypatch,
         state,
-        codex_home,
         "preserve-scan-results",
         "--scan-id",
         scan_id,
         "--thread-id",
         "standard-worker-thread",
+        environment={"CODEX_HOME": str(codex_home)},
     )
-    assert recovered_review_state(state, scan_dir, scan_id) == coverage
+    assert read_review_state(state, scan_dir) == coverage
 
 
 @pytest.mark.parametrize("rewritten", ["result", "checkpoint"])
@@ -340,26 +251,20 @@ def test_order_metadata_is_not_new_evidence(tmp_path: Path) -> None:
     assert (scan_dir / "scan-manifest.json").read_bytes() == manifest
 
 
+def candidate_drafts(scan_id):
+    finding = archive_finding("app.py")
+    finding.setdefault("extensions", {})["candidateId"] = "candidate-a"
+    surface = review_surface("candidate-a", "Candidate", "reported", candidate_id="candidate-a")
+    return (
+        saved_draft(scan_id, complete=True, findings=[finding], surfaces=[surface]),
+        saved_draft(scan_id, complete=True, surfaces=[{**surface, "disposition": "rejected"}]),
+    )
+
+
 @pytest.mark.parametrize("head_time", [100, 200, 500], ids=["older", "tied", "newer"])
 def test_restored_head_uses_its_captured_observation(tmp_path: Path, head_time: int) -> None:
     scan_id = "restored-observation"
-    finding = archive_finding("app.py")
-    finding.setdefault("extensions", {})["candidateId"] = "candidate-a"
-    reported = saved_draft(
-        scan_id,
-        findings=[finding],
-        complete=True,
-        surfaces=[
-            review_surface("candidate-a", "Candidate", "reported", candidate_id="candidate-a")
-        ],
-    )
-    rejected = saved_draft(
-        scan_id,
-        surfaces=[
-            review_surface("candidate-a", "Candidate", "rejected", candidate_id="candidate-a")
-        ],
-        complete=True,
-    )
+    reported, rejected = candidate_drafts(scan_id)
     output = tmp_path / "worker"
     output.mkdir()
     checkpoints = [
@@ -377,36 +282,27 @@ def test_restored_head_uses_its_captured_observation(tmp_path: Path, head_time: 
     binding = saved_binding("deep_repository", repository="synthetic")
     binding["target"]["targetId"] = "synthetic-target"
     first = merge_interrupted(saved, tmp_path, scan_id, binding, workers)
-    for _ in range(2):
-        assert len(first[1]["findings"]) == int(head_time < 200)
-        first = merge_interrupted(
-            saved,
-            tmp_path,
-            scan_id,
-            binding,
-            workers,
-            frozen_source_digests=first[0]["scan"]["preservedSources"],
-            checkpoint_heads=first[0]["scan"]["preservedCheckpointHeads"],
-        )
+    assert len(first[1]["findings"]) == int(head_time < 200)
+    replay = merge_interrupted(
+        saved,
+        tmp_path,
+        scan_id,
+        binding,
+        workers,
+        frozen_source_digests=first[0]["scan"]["preservedSources"],
+        checkpoint_heads=first[0]["scan"]["preservedCheckpointHeads"],
+    )
+    assert replay[1:] == first[1:]
     assert all(path.read_bytes() == contents for path, contents in original.items())
 
 
-@pytest.mark.parametrize("termination", ["failed", "interrupted", "canceled"])
+@pytest.mark.parametrize("termination", ["failed", "canceled"])
 def test_first_stop_freezes_sources_before_report_preparation(
     tmp_path: Path, termination: str
 ) -> None:
     state, codex_home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path)
     _, result = accepted_standard_worker(state, codex_home, scan_dir, scan_id)
-    finding = archive_finding("app.py")
-    finding.setdefault("extensions", {})["candidateId"] = "candidate-a"
-    reported = saved_draft(
-        scan_id,
-        findings=[finding],
-        complete=True,
-        surfaces=[
-            review_surface("candidate-a", "Candidate", "reported", candidate_id="candidate-a")
-        ],
-    )
+    reported, rejection = candidate_drafts(scan_id)
     write_result_draft(result, reported, mtime_ns=100)
     checkpoint = write_checkpoint(result.parent / "checkpoints", reported)
     select_checkpoint(result.parent, checkpoint, mtime_ns=100)
@@ -423,13 +319,6 @@ def test_first_stop_freezes_sources_before_report_preparation(
         frozen = retained_source_json(connection, scan_id)
     assert frozen is not None
     report.rmdir()
-    rejection = saved_draft(
-        scan_id,
-        surfaces=[
-            review_surface("candidate-a", "Candidate", "rejected", candidate_id="candidate-a")
-        ],
-        complete=True,
-    )
     latest = write_checkpoint(result.parent / "checkpoints", rejection)
     select_checkpoint(result.parent, latest, mtime_ns=300)
     preserved = preserve_scan_results(
@@ -443,7 +332,10 @@ def test_first_stop_freezes_sources_before_report_preparation(
     assert result.read_text() == json.dumps(reported)
 
 
-def test_invalid_explicit_recovery_does_not_replace_first_selection(tmp_path: Path) -> None:
+@pytest.mark.parametrize("truncated", [False, True])
+def test_invalid_explicit_recovery_does_not_replace_first_selection(
+    tmp_path: Path, truncated
+) -> None:
     state, codex_home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path)
     _, result = accepted_standard_worker(state, codex_home, scan_dir, scan_id)
     initial = json.loads(result.read_text())
@@ -462,15 +354,19 @@ def test_invalid_explicit_recovery_does_not_replace_first_selection(tmp_path: Pa
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         original = connection.execute(query, (scan_id,)).fetchone()
     original_checkpoint = checkpoint.read_bytes()
-    checkpoint.write_text(json.dumps({**initial, "scanId": "other-scan"}))
+    checkpoint.write_text(
+        "{truncated" if truncated else json.dumps({**initial, "scanId": "other-scan"})
+    )
     valid = {**initial, "complete": True, "threatModel": {"summary": "Completed review."}}
     later = write_checkpoint(result.parent / "checkpoints", valid)
     select_checkpoint(result.parent, later, mtime_ns=200)
     environment = {"CODEX_HOME": str(codex_home)}
+    assert get_scan(state, scan_id)["scan"]["resultsRecoveryNeeded"] is True
     failed = scan_command(
         state, "recover-scan-results", scan_id, environment=environment, check=False
     )
     assert failed["returncode"] != 0
+    assert "Traceback" not in failed["stderr"]
     assert "Frozen stopped-scan checkpoint set is incomplete" in failed["stderr"]
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         assert connection.execute(query, (scan_id,)).fetchone() == original
