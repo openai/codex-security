@@ -28,10 +28,7 @@ export function formatComponentSummary({
   sourceFindingCount = 0,
   findingCount = 0,
   deduplication,
-}: Pick<
-  ComponentScanResult,
-  "sourceFindingCount" | "findingCount" | "deduplication"
->): string {
+}: ComponentScanResult): string {
   const counts = `${formatItemCount(sourceFindingCount, "finding")} → ${formatItemCount(findingCount, "group")}`;
   if (deduplication?.status === "failed") return `${counts} (matching failed)`;
   if (deduplication?.status === "skipped")

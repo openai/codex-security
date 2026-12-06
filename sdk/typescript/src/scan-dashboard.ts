@@ -162,7 +162,7 @@ export class ScanDashboard {
   #components: ComponentView[] = [];
   #selectedComponent = 0;
   #showComponent = false;
-  #componentResult: ComponentScanResult | null = null;
+  #componentSummary: string | null = null;
   readonly #activities: TimedScanActivity[] = [];
   readonly #activityCache = new WeakMap<
     TimedScanActivity,
@@ -573,7 +573,7 @@ export class ScanDashboard {
   }
 
   public finishComponents(result: ComponentScanResult): void {
-    this.#componentResult = result;
+    this.#componentSummary = formatComponentSummary(result);
     this.showComponents(
       result.failed || result.deduplication?.status === "failed"
         ? "Finished with errors"
@@ -1043,9 +1043,8 @@ export class ScanDashboard {
       0,
     );
     const findings =
-      this.#componentResult === null
-        ? `${formatItemCount(rawFindings, "finding")} before deduplication`
-        : formatComponentSummary(this.#componentResult);
+      this.#componentSummary ??
+      `${formatItemCount(rawFindings, "finding")} before deduplication`;
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
