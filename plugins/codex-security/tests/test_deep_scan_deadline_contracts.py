@@ -15,13 +15,13 @@ from workbench_test_support import (
     select_checkpoint,
     write_checkpoint,
     write_result_draft,
+    write_selected_checkpoint,
 )
 
 
 def save_worker_result(output, draft, *, checkpoint):
     if checkpoint:
-        result = write_checkpoint(output / "checkpoints", draft, mtime_ns=200)
-        select_checkpoint(output, result, mtime_ns=300)
+        result = write_selected_checkpoint(output, draft, mtime_ns=200, head_mtime_ns=300)
     else:
         result = output / "result.json"
         write_result_draft(result, draft, mtime_ns=200)
@@ -175,8 +175,7 @@ def test_deadline_validates_each_recovered_finding_against_the_completed_contrac
     result = save_worker_result(output, latest, checkpoint=source == "checkpoint")
     original = {path: path.read_bytes() for path in (checkpoint, result)}
     if source == "archived-result":
-        selected = write_checkpoint(output / "checkpoints", latest, mtime_ns=200)
-        select_checkpoint(output, selected, mtime_ns=300)
+        selected = write_selected_checkpoint(output, latest, mtime_ns=200, head_mtime_ns=300)
         original[selected] = selected.read_bytes()
 
     completed = scan.finish_deadline()

@@ -17,8 +17,8 @@ from workbench_test_support import (
     read_review_state,
     review_surface,
     saved_draft,
-    select_checkpoint,
     write_checkpoint,
+    write_selected_checkpoint,
 )
 
 
@@ -31,8 +31,7 @@ def test_unselected_reordered_checkpoint_links_to_accepted_worker_surface(tmp_pa
     output = tmp_path / "reviewer"
     result_path = output / "result.json"
     accepted_at = 1_000_000_000
-    selected = write_checkpoint(output / "checkpoints", accepted, mtime_ns=accepted_at)
-    select_checkpoint(output, selected, mtime_ns=accepted_at)
+    write_selected_checkpoint(output, accepted, mtime_ns=accepted_at, head_mtime_ns=accepted_at)
     os.utime(result_path, ns=(accepted_at, accepted_at))
     pending = saved_draft(
         "identity-scan",
