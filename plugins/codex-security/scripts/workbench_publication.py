@@ -42,7 +42,7 @@ def destination_key(destination: Any) -> str:
     elif kind == "jira":
         required, optional = {"type", "cloudId", "projectId"}, set()
         parts = [kind, destination.get("cloudId"), destination.get("projectId")]
-    elif kind in {"github-issue", "github-advisory"}:
+    elif kind in ("github-issue", "github-advisory"):
         required, optional = {"type", "hostname", "repository"}, set()
         parts = [kind, destination.get("hostname"), destination.get("repository")]
     else:
@@ -156,7 +156,7 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
             raise SystemExit(
                 "A finding issue receipt does not belong to the selected sealed findings."
             )
-        if receipt.get("operation") not in {"create", "update", "reuse"}:
+        if receipt.get("operation") not in ("create", "update", "reuse"):
             raise SystemExit("A finding issue receipt requires create, update, or reuse.")
         if "url" in receipt and (not isinstance(receipt["url"], str) or not receipt["url"].strip()):
             raise SystemExit("A finding issue URL must be a nonempty string when supplied.")
@@ -164,7 +164,7 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
             readback = receipt["readback"]
             if (
                 not isinstance(readback, dict)
-                or readback.get("status") not in {"verified", "failed"}
+                or readback.get("status") not in ("verified", "failed")
                 or ("error" in readback and not isinstance(readback["error"], str))
             ):
                 raise SystemExit("A finding issue readback requires verified or failed status.")
@@ -172,11 +172,11 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
 
 
 def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict) or payload.get("action") not in {
+    if not isinstance(payload, dict) or payload.get("action") not in (
         "inspect",
         "prepare",
         "record",
-    }:
+    ):
         raise SystemExit("Finding issues require inspect, prepare, or record action.")
     if not isinstance(payload.get("scanDirectory"), str):
         raise SystemExit("Finding issues require a sealed scan directory.")

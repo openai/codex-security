@@ -269,29 +269,31 @@ def test_issue_tracks_occurrences_of_one_finding_per_destination(tmp_path, issue
 
 
 @pytest.mark.parametrize(
-    ("mutation", "error"),
+    ("request_fields", "receipt_fields", "message"),
     [
-        ("finding", "finding IDs must belong to the sealed scan"),
-        ("occurrence", "receipt does not belong"),
-        ("scan", "selected scan identifier"),
-        ("seal", "source validation failed"),
+        ({"action": {"action": "record"}}, {}, "require inspect, prepare, or record action"),
+        ({"destination": {"type": ["jira"]}}, {}, "destination"),
+        ({"expectedScanId": "other"}, {}, "selected scan identifier"),
+        ({"findingIds": ["other"]}, {}, "finding IDs must belong to the sealed scan"),
+        ({}, {"occurrenceId": "other"}, "receipt does not belong"),
+        ({}, {"operation": ["create"]}, "requires create, update, or reuse"),
+        ({}, {"readback": {"status": ["verified"]}}, "requires verified or failed status"),
     ],
 )
-def test_invalid_source_is_rejected_before_creating_state(
-    tmp_path, source, issues, mutation, error
+def test_invalid_request_is_rejected_before_creating_state(
+    tmp_path, source, issues, request_fields, receipt_fields, message
 ) -> None:
     scan_dir, validated = source
+    request = {"action": "record", **request_fields}
+    with pytest.raises(SystemExit, match=message):
+        issues(scan_dir, **request, receipts=[receipt_for(validated, **receipt_fields)])
+    assert not (tmp_path / "state").exists()
+
+
+def test_damaged_seal_is_rejected_before_creating_state(tmp_path, source, issues) -> None:
+    scan_dir, validated = source
     state = tmp_path / "state"
-    receipt = receipt_for(validated)
-    payload = {"receipts": [receipt]}
-    if mutation == "finding":
-        payload["findingIds"] = ["not-a-finding"]
-    elif mutation == "occurrence":
-        receipt["occurrenceId"] = "not-an-occurrence"
-    elif mutation == "scan":
-        payload["expectedScanId"] = "not-this-scan"
-    else:
-        (scan_dir / "findings.json").write_text("{}")
-    with pytest.raises(SystemExit, match=error):
-        issues(scan_dir, "record", **payload)
+    (scan_dir / "findings.json").write_text("{}")
+    with pytest.raises(SystemExit, match="source validation failed"):
+        issues(scan_dir, "record", receipts=[receipt_for(validated)])
     assert not state.exists()
