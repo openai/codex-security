@@ -827,14 +827,14 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["high", "low"] as const)(
-    "recovery applies the campaign severity policy to %s findings and retains the outcome",
-    async (severity) => {
+  test.each(["high", "critical"] as const)(
+    "recovery applies the campaign severity policy with a %s threshold even if the saved verdict is missing",
+    async (threshold) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
       const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
         scanPrompt: "Shared scan instructions.",
-        scanOptionsByMode: { standard: { failureSeverity: "high" } },
+        scanOptionsByMode: { standard: { failureSeverity: threshold } },
       });
       await runMultiscan(configured);
       await mkdir(join(paths.output, "artifacts", "repo", "attempt-1"), {
@@ -845,7 +845,7 @@ describe("multiscan", () => {
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
           await completedScan(scanDir);
-          const recovered = fakeResult([severity]);
+          const recovered = fakeResult(["high"]);
           return {
             manifest: recovered.manifest,
             review: recovered.review,
@@ -858,16 +858,22 @@ describe("multiscan", () => {
       expect(result).toMatchObject({
         completed: 1,
         failed: 0,
-        policyFailed: severity === "high",
+        policyFailed: threshold === "high",
       });
       expect((await results(result.resultsPath)).at(-1)).toMatchObject({
         attempt: 1,
-        policyFailed: severity === "high",
+        policyFailed: threshold === "high",
       });
+      const rows = await results(result.resultsPath);
+      delete rows.at(-1)!["policyFailed"];
+      await writeFile(
+        result.resultsPath,
+        rows.map((row) => JSON.stringify(row) + "\n").join(""),
+      );
       expect(await runMultiscan(configured)).toMatchObject({
         completed: 1,
         skipped: 1,
-        policyFailed: severity === "high",
+        policyFailed: threshold === "high",
       });
     },
   );

@@ -409,67 +409,63 @@ async function runCampaign(
     const selectedOutputMatches =
       receipt.outputDir === artifactOutput ||
       receipt.outputDir === selectedArtifactOutput;
-    const artifactsPresent =
-      selectedOutputMatches && (await hasArtifacts(artifactOutput));
-    if (
-      completedReceipt &&
-      selectedOutputMatches &&
-      (!(await hasCompletedContract(
-        artifactOutput,
-        await resumePluginRoot(),
-        options.signal,
-      )) ||
-        !artifactsPresent)
-    ) {
+    if (!completedReceipt || !selectedOutputMatches) {
+      pending.push(task);
+      continue;
+    }
+    const findings = await readCompletedFindings(
+      artifactOutput,
+      await resumePluginRoot(),
+      options.signal,
+    );
+    if (findings === undefined || !(await hasArtifacts(artifactOutput))) {
       rejectedCompleted.add(artifactOutput);
       pending.push(task);
       continue;
     }
-    if (artifactsPresent) {
-      if (receipt.status === "completed") {
-        try {
-          if (receipt.cleanupPending === "checkout") {
-            await removeCheckout(
-              join(output, "checkouts", task.id),
-              artifactOutput,
-              options.signal,
-            );
-          } else if (receipt.cleanupPending === "recovery-checkout") {
-            const recoveryRoot = join(output, "recovery-checkouts");
-            await lstat(recoveryRoot);
-            await ensureOutputDirectory(recoveryRoot);
-            const taskRoot = join(recoveryRoot, task.id);
-            await lstat(taskRoot);
-            await ensureOutputDirectory(taskRoot);
-            await removeCheckout(
-              join(taskRoot, `attempt-${receipt.attempt}`),
-              artifactOutput,
-              options.signal,
-            );
-          }
-        } catch {}
-      }
-      const savedWarnings = Array.isArray(receipt.warnings)
-        ? receipt.warnings.filter((warning) => typeof warning === "string")
-        : [];
-      if (receipt.status !== "failed" && savedWarnings.length > 0) {
-        warnings.push({ repository: task.id, warnings: savedWarnings });
-        for (const warning of savedWarnings) {
-          notifyProgress(options, {
-            repository: task.id,
-            status: "completed",
-            attempt: receipt.attempt,
-            warning,
-          });
+    if (receipt.status === "completed") {
+      try {
+        if (receipt.cleanupPending === "checkout") {
+          await removeCheckout(
+            join(output, "checkouts", task.id),
+            artifactOutput,
+            options.signal,
+          );
+        } else if (receipt.cleanupPending === "recovery-checkout") {
+          const recoveryRoot = join(output, "recovery-checkouts");
+          await lstat(recoveryRoot);
+          await ensureOutputDirectory(recoveryRoot);
+          const taskRoot = join(recoveryRoot, task.id);
+          await lstat(taskRoot);
+          await ensureOutputDirectory(taskRoot);
+          await removeCheckout(
+            join(taskRoot, `attempt-${receipt.attempt}`),
+            artifactOutput,
+            options.signal,
+          );
         }
-      }
-      if (completedReceipt) {
-        policyFailed ||= receipt.policyFailed === true;
-        completed += 1;
-        continue;
+      } catch {}
+    }
+    const savedWarnings = Array.isArray(receipt.warnings)
+      ? receipt.warnings.filter((warning) => typeof warning === "string")
+      : [];
+    if (receipt.status !== "failed" && savedWarnings.length > 0) {
+      warnings.push({ repository: task.id, warnings: savedWarnings });
+      for (const warning of savedWarnings) {
+        notifyProgress(options, {
+          repository: task.id,
+          status: "completed",
+          attempt: receipt.attempt,
+          warning,
+        });
       }
     }
-    pending.push(task);
+    const threshold = options.scanOptionsByMode?.[task.mode]?.failureSeverity;
+    if (threshold !== undefined)
+      policyFailed ||= findings.some((finding) =>
+        meetsSeverity(finding, threshold),
+      );
+    completed += 1;
   }
   const skipped = completed + untouched;
   let failed = 0;
@@ -1321,20 +1317,21 @@ async function hasArtifacts(path: string): Promise<boolean> {
   }
 }
 
-async function hasCompletedContract(
+async function readCompletedFindings(
   path: string,
   pluginRoot: string,
   signal?: AbortSignal,
-): Promise<boolean> {
+) {
   try {
     signal?.throwIfAborted();
     const contract = await loadContract(path, { pluginRoot, signal });
-    return contract.manifest.scan.status === "completed";
+    if (contract.manifest.scan.status === "completed")
+      return contract.findings.findings;
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof ContractSchemaError) throw error;
-    return false;
   }
+  return undefined;
 }
 
 function isValidTaskId(id: unknown): id is string {
