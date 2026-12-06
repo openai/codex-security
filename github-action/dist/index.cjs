@@ -55021,10 +55021,20 @@ async function prepareSarif(root) {
   await processReportFile(root, "exports/results.sarif", (bytes) => {
     const sarif = JSON.parse(bytes.toString("utf8"));
     assertSafeSarif(sarif);
-    if (isRecord(sarif) && Array.isArray(sarif.runs)) {
-      for (const run of sarif.runs) if (isRecord(run)) delete run.automationDetails;
+    if (!isRecord(sarif) || !Array.isArray(sarif.runs)) return bytes;
+    let changed = false;
+    for (const run of sarif.runs) {
+      if (!isRecord(run) || run.automationDetails === void 0) continue;
+      const details = run.automationDetails;
+      if (isRecord(details) && typeof details.id === "string") {
+        const properties = isRecord(run.properties) ? run.properties : {};
+        properties.codexSecurityScanId ??= details.id;
+        run.properties = properties;
+      }
+      delete run.automationDetails;
+      changed = true;
     }
-    return Buffer.from(JSON.stringify(sarif));
+    return changed ? Buffer.from(JSON.stringify(sarif)) : bytes;
   });
 }
 async function analyzeResults(options) {
