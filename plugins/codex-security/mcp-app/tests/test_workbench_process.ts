@@ -67,6 +67,8 @@ await test("local Python helpers omit model credentials while the host keeps the
   t.after(
     replaceEnvironment({
       [key]: "fixture-model-key",
+      AWS_BEARER_TOKEN_BEDROCK: "fixture-model-key",
+      STANDARD_COMPUTE_API_KEY: "fixture-model-key",
       MARTLLM_API_KEY: "fixture-model-key",
       MORSE_API_KEY: "fixture-model-key",
       HF_TOKEN: "fixture-model-key",
