@@ -67,14 +67,14 @@ test("context limits include token and character caps with complete error codes"
     "compaction service context window exceeded",
     "The request exceeded the model's context window.",
     "Context length exceeded",
-    "Input exceeds the maximum length of 128,000 characters.",
+    "Input exceeds the maximum length of 1,280,000 characters.",
     "Input exceeds the maximum length of 128000 characters.",
   ]) {
     assert.equal(exceedsContext(message), true, message);
   }
   for (const message of [
     "Keep the context window small when writing prompts.",
-    "Input exceeds the maximum length of 128,00 characters.",
+    "Input exceeds the maximum length of 1,280,00 characters.",
     "Input exceeds the maximum length of 128000 bytes.",
     "unknown_context_length_exceeded",
     "context_length_exceeded_status",
