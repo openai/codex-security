@@ -857,6 +857,51 @@ function selectStoreDirectory(paths: Set<string>, path: string) {
   paths.add(normalize(path));
 }
 
+function selectProjectedCredentials(
+  { directories, files }: ReturnType<typeof credentialPointers>,
+  environment: NodeJS.ProcessEnv,
+  homes: Set<string | undefined>,
+) {
+  // Kubernetes rotates ..data beneath the mount. Swarm also projects secrets
+  // from a separate backing directory on Windows. Protect the whole trees.
+  const windows = process.platform === "win32";
+  const root = windows ? "C:\\" : "/";
+  directories.add(join(root, "run/secrets"));
+  directories.add(join(root, "var/run/secrets"));
+  if (windows) {
+    directories.add("C:\\ProgramData\\Docker\\secrets");
+    directories.add("C:\\ProgramData\\Docker\\internal\\secrets");
+  }
+  if (process.platform === "linux") {
+    files.add("/var/lib/systemd/credential.secret");
+    directories.add("/run/host/credentials");
+    const runtime = ["/run", environment["XDG_RUNTIME_DIR"]];
+    if (process.getuid) runtime.push(`/run/user/${process.getuid()}`);
+    for (const dir of runtime) {
+      if (!dir) continue;
+      selectFilePaths(directories, dir, "credentials");
+      selectFilePaths(directories, dir, "systemd/temporary-credentials");
+    }
+    const sources = [
+      ...runtime,
+      "/etc",
+      "/usr/lib",
+      environment["XDG_CONFIG_HOME"],
+    ];
+    for (const home of homes)
+      if (home)
+        sources.push(
+          relativeFile(home, ".config"),
+          relativeFile(home, ".local/lib"),
+        );
+    for (const dir of sources) {
+      if (!dir) continue;
+      selectFilePaths(directories, dir, "credstore");
+      selectFilePaths(directories, dir, "credstore.encrypted");
+    }
+  }
+}
+
 function credentialPointers() {
   return { files: new Set<string>(), directories: new Set<string>() };
 }
@@ -1379,6 +1424,7 @@ async function collectCredentialPointers(
     }
   }
   selectClientFiles(selected, environment, homes);
+  selectProjectedCredentials(paths, environment, homes);
   const entries = Object.entries(environment);
   if (environment["COMPOSER_HOME"])
     selectComposer(environment["COMPOSER_HOME"]);
@@ -1522,6 +1568,10 @@ async function collectCredentialPointers(
     if (typeof value !== "string" || !value) continue;
     const variable = name.toUpperCase();
     const kind = patchCredentialKind(variable);
+    if (kind === "directory") {
+      selectStoreDirectory(paths.directories, value);
+      continue;
+    }
     if (kind === "kerberos") {
       // DIR: selects a collection, while DIR:: selects a single cache file.
       const collection = /^DIR:([^:].*)$/isu.exec(value);
@@ -1588,9 +1638,6 @@ async function collectCredentialPointers(
       }
       case "KUBECONFIG":
         for (const path of goPathList(value)) if (path) selected.add(path);
-        break;
-      case "GCM_PLAINTEXT_STORE_PATH":
-        selectStoreDirectory(paths.directories, value);
         break;
       case "GLAB_CONFIG_DIR":
         selectFile(value, "config.yml");

@@ -3184,6 +3184,14 @@ Terraform protection covers `TF_CLI_CONFIG_FILE`, `TERRAFORM_CONFIG`, the
 standard CLI configuration and login files, and existing `*.tfrc` and
 `*.tfrc.json` fragments in the user's Terraform configuration directory.
 Git delegates also run with Terraform's `TF_TOKEN_*` variables removed.
+The model and Git delegates cannot read projected secrets under `/run/secrets`
+or `/var/run/secrets`, including Kubernetes service-account tokens after
+rotation. On Windows these paths use drive `C:`, and the rules include
+`C:\ProgramData\Docker\secrets` and `C:\ProgramData\Docker\internal\secrets`.
+The rules also cover Nomad's `NOMAD_SECRETS_DIR`, systemd's runtime
+credentials, `credstore` and `credstore.encrypted` directories, and its
+host credential key. Git delegates drop these services' credential selectors,
+including `CREDENTIALS_DIRECTORY` and `ENCRYPTED_CREDENTIALS_DIRECTORY`.
 For Erlang, the rules cover `~/.erlang.cookie` and `erlang/.erlang.cookie`
 in the platform’s user configuration directory, including `XDG_CONFIG_HOME`.
 Git delegates drop `RABBITMQ_ERLANG_COOKIE` and `RELEASE_COOKIE`.

@@ -58,8 +58,15 @@ export function publicationEnvironmentArgs(
 // This classifier also runs in the standalone Git and hook processes.
 export function patchCredentialKind(
   name: string,
-): "file" | "absolute-file" | "value" | "kerberos" | undefined {
+): "file" | "absolute-file" | "directory" | "value" | "kerberos" | undefined {
   if (/^KRB5(?:CCNAME|_(?:CLIENT_)?KTNAME)$/iu.test(name)) return "kerberos";
+  if (
+    /^(?:(?:ENCRYPTED_)?CREDENTIALS_DIRECTORY|SYSTEMD_(?:ENCRYPTED_)?SYSTEM_CREDENTIALS_DIRECTORY|NOMAD_SECRETS_DIR|GCM_PLAINTEXT_STORE_PATH)$/iu.test(
+      name,
+    )
+  )
+    return "directory";
+  if (/^SYSTEMD_CREDENTIAL_SECRET$/iu.test(name)) return "absolute-file";
   // Oracle accepts inline credentials or absolute paths to credential files.
   if (
     /^OCI_RESOURCE_PRINCIPAL_(?:RPST|PRIVATE_PEM(?:_PASSPHRASE)?)(?:_FOR_LEAF_RESOURCE)?$/iu.test(
@@ -141,7 +148,7 @@ export function patchCredentialKind(
     /^(?:POETRY_HTTP_BASIC_.+|UV_(?:INDEX_.+|PUBLISH)|PDM_(?:PYPI|PUBLISH)|TWINE|FLIT)_USERNAME$/iu.test(
       name,
     ) ||
-    /^(?:AWS_LOGIN_CACHE_DIRECTORY|AZURE_CONFIG_DIR|GCM_PLAINTEXT_STORE_PATH|GNUPGHOME|SOPS_AGE_(?:SSH_PRIVATE_)?KEY_CMD|RCLONE_(?:CONFIG_PASS|PASSWORD_COMMAND))$/iu.test(
+    /^(?:AWS_LOGIN_CACHE_DIRECTORY|AZURE_CONFIG_DIR|GNUPGHOME|SOPS_AGE_(?:SSH_PRIVATE_)?KEY_CMD|RCLONE_(?:CONFIG_PASS|PASSWORD_COMMAND))$/iu.test(
       name,
     ) ||
     /^(?:DATABASE_URL|DOCKER_(?:CONFIG|CERT_PATH)|GH_CONFIG_DIR|GIT_SSH_COMMAND|GLAB_CONFIG_DIR|KUBECONFIG|MYSQL_PWD|OPENAI_FEDERATION_RULE_ID)$/iu.test(
