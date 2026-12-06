@@ -8,9 +8,9 @@ const STALE_COORDINATOR_GENERATION_MESSAGE =
 // terminal messages exactly so repository output embedded in another error
 // cannot be mistaken for a permanent failure.
 const POLICY_REFUSAL_MESSAGES = new Set([
-  "This content was flagged for possible biological risk.",
   "Request blocked by cyberPolicy.",
   "Request blocked by a safety policy violation.",
+  "This content was flagged for possible biological risk.",
   "This content was flagged for possible cybersecurity risk.",
   "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber",
   "This content was flagged for potentially high-risk cyber activity.",

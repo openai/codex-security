@@ -22,9 +22,9 @@ test("only an explicit terminal classification survives a worker exception", () 
 
 test(function testNativeTurnFailureClassification() {
   for (const message of [
-    "This content was flagged for possible biological risk.",
     "Request blocked by cyberPolicy.",
     "Request blocked by a safety policy violation.",
+    "This content was flagged for possible biological risk.",
     "This content was flagged for possible cybersecurity risk.",
     "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber",
     "This content was flagged for potentially high-risk cyber activity.",
@@ -47,9 +47,9 @@ test(function testNativeTurnFailureClassification() {
   }
   for (const message of [
     "Command failed: Request blocked by cyberPolicy.",
-    "Command failed: This content was flagged for possible biological risk.",
     "Error running remote compact task: Request blocked by cyberPolicy.",
     "Request blocked by cyberPolicy. See the fixture.",
+    "Command failed: This content was flagged for possible biological risk.",
     " Request blocked by cyberPolicy.",
     "429 Too Many Requests",
     "Command failed: Quota exceeded. Check your plan and billing details.",
