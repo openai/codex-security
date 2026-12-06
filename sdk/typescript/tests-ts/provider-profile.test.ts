@@ -48,7 +48,7 @@ const config = {
 
 test("native profiles route a declared Hugging Face worker while replay keeps its upstream", async () => {
   const home = await temporaryDirectory();
-  const upstream = "https://router.huggingface.co/v1";
+  const upstream = "https://ROUTER.HUGGINGFACE.CO:443/v1/";
   const selection = {
     ...config,
     model_providers: {

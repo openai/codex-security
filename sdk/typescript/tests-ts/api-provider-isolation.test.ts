@@ -1277,9 +1277,11 @@ test.each([
             model_provider: provider,
             model_providers: {
               [provider]: {
-                ...(provider === "huggingface"
-                  ? HUGGINGFACE_CODEX_PROVIDER
-                  : OPENROUTER_CODEX_PROVIDER),
+                ...(selection === "gateway"
+                  ? { name: "Native Gateway", wire_api: "responses" }
+                  : provider === "huggingface"
+                    ? HUGGINGFACE_CODEX_PROVIDER
+                    : OPENROUTER_CODEX_PROVIDER),
                 base_url: endpoint,
                 query_params: { version: "preview" },
               },
@@ -1332,6 +1334,14 @@ test.each([
                   )
                 : {};
             const expected = structuredClone(routing);
+            if (selection === "gateway") {
+              expect(providerConfig["model_providers"]).toEqual(
+                expected["model_providers"],
+              );
+              expect(options.env!["HF_TOKEN"]).toBeUndefined();
+              const settings = await workerRuntimeSettings(options.env!);
+              expect(settings.environment?.["HF_TOKEN"]).toBeUndefined();
+            }
             if (hosted) {
               const definitions = providerConfig[
                 "model_providers"

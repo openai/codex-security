@@ -86,7 +86,7 @@ import {
   CODEX_AUTH_CONFIG_KEYS,
   EXTERNAL_CODEX_PROVIDERS,
   HUGGINGFACE_CODEX_PROVIDER,
-  huggingFaceCredentialField,
+  huggingFaceProviderDefaults,
   huggingFaceCredentialSource,
   inlineToml,
   isExternalModelProvider,
@@ -7123,12 +7123,8 @@ export function huggingFaceEnvironment(
   const primary =
     providerEnvKey ??
     settings["env_key"] ??
-    (provider === "huggingface" &&
-    config &&
-    isExternalModelProvider(provider, config) &&
-    settings["auth"] == null &&
-    huggingFaceCredentialField(settings) === undefined
-      ? key
+    (provider === "huggingface" && config
+      ? huggingFaceProviderDefaults(settings).env_key
       : undefined);
   if (
     consumesToken(primary) ||

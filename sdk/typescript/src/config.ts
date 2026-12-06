@@ -50,8 +50,9 @@ export function usesHuggingFaceRouter(definition: unknown): boolean {
     return true;
   const url = definition["base_url"];
   return (
-    url === HUGGINGFACE_CODEX_PROVIDER.base_url ||
-    url === HUGGINGFACE_CODEX_PROVIDER.base_url + "/"
+    typeof url === "string" &&
+    URL.parse(url)?.href.replace(/\/$/u, "") ===
+      HUGGINGFACE_CODEX_PROVIDER.base_url
   );
 }
 
@@ -92,15 +93,18 @@ export function huggingFaceCredentialSource(
   return huggingFaceCredentialField(huggingFaceTable(config));
 }
 
-export function huggingFaceProviderDefaults(native: unknown): JsonObject {
+export function huggingFaceProviderDefaults(
+  native: unknown,
+): JsonObject & { env_key?: string } {
   if (!usesHuggingFaceRouter(native)) return {};
-  const preset: JsonObject = { ...HUGGINGFACE_CODEX_PROVIDER };
   if (
     isObject(native) &&
     (native["auth"] != null || huggingFaceCredentialField(native))
-  )
-    delete preset["env_key"];
-  return preset;
+  ) {
+    const { env_key: _, ...defaults } = HUGGINGFACE_CODEX_PROVIDER;
+    return defaults;
+  }
+  return { ...HUGGINGFACE_CODEX_PROVIDER };
 }
 
 export const EXTERNAL_CODEX_PROVIDERS = {
@@ -308,20 +312,13 @@ export function scanProviderEnvKey(
     return undefined;
   const providers = resolveCodexProfile(config)["model_providers"];
   const provider = isObject(providers) ? providers[selected] : undefined;
-  if (
-    selected === "huggingface" &&
-    isObject(provider) &&
-    provider["env_key"] == null &&
-    (!usesHuggingFaceRouter(provider) ||
-      provider["auth"] != null ||
-      huggingFaceCredentialField(provider))
-  )
-    return undefined;
-  return isObject(provider) && typeof provider["env_key"] === "string"
-    ? provider["env_key"]
-    : isExternalModelProvider(selected)
-      ? EXTERNAL_CODEX_PROVIDERS[selected].env_key
-      : undefined;
+  if (isObject(provider) && typeof provider["env_key"] === "string")
+    return provider["env_key"];
+  if (selected === "huggingface")
+    return huggingFaceProviderDefaults(provider).env_key;
+  return isExternalModelProvider(selected)
+    ? EXTERNAL_CODEX_PROVIDERS[selected].env_key
+    : undefined;
 }
 
 /** @internal Native Codex validates the auth table, including invalid selections. */
