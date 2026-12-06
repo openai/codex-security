@@ -542,9 +542,10 @@ with open(sys.argv[1], "w") as f:
     f.write(str(os.getpid()))
 sys.stdout.buffer.write(b"A")
 sys.stdout.buffer.flush()
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + 5
 while not os.path.exists(sys.argv[1] + ".received"):
     if time.monotonic() > deadline:
+        open(sys.argv[1] + ".expired", "w").close()
         sys.exit("The destination never received the first byte")
     time.sleep(0.01)
 sys.stdout.buffer.write(b"B")
@@ -572,6 +573,7 @@ sys.stdout.buffer.write(b"B")
           expect(received).toBe("AB");
         }
         await waitForExit(Number(await readFile(pidFile, "utf8")));
+        expect(await Bun.file(pidFile + ".expired").exists()).toBe(false);
       } finally {
         output.destroy();
       }
