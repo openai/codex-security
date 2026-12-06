@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator
-from html import escape
+from collections.abc import Iterator
 from itertools import chain
 from typing import Any
 
@@ -94,7 +94,7 @@ def _escape_markdown(value: str) -> str:
     return re.sub(pattern, escape, value)
 
 
-def _text(value: Any, fallback: str = "") -> str:
+def _text(value: Any, fallback: str) -> str:
     candidate = value if isinstance(value, str) and value.strip() else fallback
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
@@ -531,12 +531,12 @@ def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
     )
 
 
-def _target_fields(
-    target: dict[str, Any], render: Callable[[str], str]
-) -> Iterator[tuple[str, str]]:
+def _target_fields(target: dict[str, Any], *, markdown: bool = False) -> Iterator[tuple[str, str]]:
     def field(key: str) -> str:
         value = target.get(key)
-        return render(value) if isinstance(value, str) and value.strip() else ""
+        if markdown:
+            return _text(value, "")
+        return value if isinstance(value, str) and value.strip() else ""
 
     yield "Target kind", field("kind") or "not recorded"
     yield "Target ID", field("targetId") or "not recorded"
@@ -870,7 +870,7 @@ def build_report_markdown(
         ),
         "",
         f"- Scan mode: {coverage['mode']}",
-        *(f"- {label}: {value}" for label, value in _target_fields(target, _text)),
+        *(f"- {label}: {value}" for label, value in _target_fields(target, markdown=True)),
         f"- Included paths: {', '.join(include_paths) or 'none'}",
         f"- Excluded paths: {', '.join(exclude_paths) or 'none'}",
     ]
@@ -1087,6 +1087,7 @@ def build_html_projection(
     manifest: dict[str, Any], findings: dict[str, Any], coverage: dict[str, Any]
 ) -> bytes:
     """Render a standalone HTML export from a validated, sealed scan."""
+    escape = html.escape
     scan = manifest["scan"]
     heading = "Codex Security findings — " + escape(scan["target"]["displayName"])
     items = findings["findings"]
@@ -1097,8 +1098,8 @@ def build_html_projection(
             summary += ". The scan stopped before completing its review."
     meta = " · ".join(escape(scan[key]) for key in ("id", "status", "completedAt"))
     target = "".join(
-        f"<dt>{label}</dt><dd>{value}</dd>"
-        for label, value in _target_fields(scan["target"], escape)
+        f"<dt>{label}</dt><dd>{escape(value)}</dd>"
+        for label, value in _target_fields(scan["target"])
     )
     rows: list[str] = []
     details: list[str] = []
