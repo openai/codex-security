@@ -284,6 +284,13 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
+To check a native profile, run its scan command with `--dry-run --json`.
+Check `modelProvider`, `model` and the credential variable in
+`authentication.source` when using an environment key. This checks local
+selection. To exercise streaming and namespaced tools, use a small repository
+you can share with the provider, remove `--dry-run` and add `--full-output`.
+Check that `data.manifest.scan.status` is `completed` and open `data.reportPath`.
+
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -359,10 +366,8 @@ env_key = "MORSE_API_KEY"
 
 Set `MORSE_API_KEY` and run
 `codex-security scan . --codex 'profile="morse"' --dry-run --json`.
-Check that `modelProvider` is `morse`, `model` matches the profile and
-`authentication.source` is `MORSE_API_KEY`. Omit `--dry-run` to try a scan.
-Live completion with streaming and namespaced tools remains unverified for
-this model. [Morse setup](https://trymorse.ai/inference/docs/tools/codex)
+This profile completed a Standard scan with a local Responses fixture.
+Live completion remains unverified. [Morse setup](https://trymorse.ai/inference/docs/tools/codex)
 
 ### xAI Responses API through a local gateway
 
