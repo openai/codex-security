@@ -8,6 +8,7 @@ import { configuredCodexHome } from "./auth.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
+  validateNestedProviderSettings,
   deepMerge,
   modelProviderConfigOverride,
   inlineToml,
@@ -90,6 +91,15 @@ export function privateReplayOverrides(
   return result;
 }
 
+export function declaredProviderKeys(provider: unknown): string[] {
+  if (!isRecord(provider)) return [];
+  const headers = provider["env_http_headers"];
+  return [
+    provider["env_key"],
+    ...(isRecord(headers) ? Object.values(headers) : []),
+  ].filter((name): name is string => typeof name === "string");
+}
+
 /** Provider definitions use a native file layer, never process arguments. */
 export async function createProviderProfile(
   codexHome: string,
@@ -110,10 +120,15 @@ export async function createProviderProfile(
   if (options.replay) {
     await writePrivateConfig(path, JSON.stringify(config));
   } else {
-    const providers = resolveCodexProfile(config)["model_providers"];
-    await writeCodexConfig(path, {
-      model_providers: isRecord(providers) ? providers : {},
-    });
+    const resolved = resolveCodexProfile(config);
+    const providers = resolved["model_providers"];
+    const definitions = isRecord(providers) ? providers : {};
+    for (const [id, provider] of Object.entries(definitions)) {
+      const keys = declaredProviderKeys(provider);
+      if (keys.some((name) => name.toUpperCase() === "MINIMAX_API_KEY"))
+        validateNestedProviderSettings(resolved, id);
+    }
+    await writeCodexConfig(path, { model_providers: definitions });
   }
   return { name, path, cleanup: () => rm(path, { force: true }) };
 }
