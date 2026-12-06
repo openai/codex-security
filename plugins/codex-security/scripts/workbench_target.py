@@ -932,21 +932,22 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
         if mode != b"160000":
             continue
         relative_path = Path(os.fsdecode(raw_path)).relative_to(pathspec)
-        entries.append((target / relative_path, object_id.decode("ascii")))
+        # Git omits children of populated gitlinks from its ordinary file listing.
+        # A file replacing the gitlink belongs to that listing and must be replayed.
+        submodule = target / relative_path
+        try:
+            with os.scandir(submodule) as children:
+                if next(children, None) is None:
+                    continue
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        entries.append((submodule, object_id.decode("ascii")))
     return tuple(entries)
 
 
 def require_clean_submodule_worktrees(target: Path) -> None:
     for submodule, expected_revision in git_submodule_entries(target):
         relative_path = str(submodule.relative_to(target))
-        # Git omits children of an uninitialized gitlink. Only an absent or
-        # empty checkout can be skipped without losing content during replay.
-        try:
-            with os.scandir(submodule) as entries:
-                if next(entries, None) is None:
-                    continue
-        except FileNotFoundError:
-            continue
         root = git_output(submodule, "rev-parse", "--show-toplevel")
         try:
             is_initialized = root is not None and Path(root).samefile(submodule)

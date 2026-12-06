@@ -2315,13 +2315,20 @@ def test_copy_skips_index_paths_under_a_directory_replaced_by_a_file(tmp_path: P
 
 
 @pytest.mark.cross_platform
-def test_reviewed_patch_keeps_a_directory_that_replaced_a_tracked_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("replacement", ["file-to-directory", "gitlink-to-file"])
+def test_reviewed_patch_keeps_replaced_index_paths(tmp_path: Path, replacement: str) -> None:
     target = tmp_path / "target"
     revision = initialize_git_repository(target)
-    tracked = target / "README.md"
-    tracked.unlink()
-    tracked.mkdir()
-    child = tracked / "settings.py"
+    if replacement == "gitlink-to-file":
+        add_submodule_gitlink(target, revision, ".")
+        git_in(target, "commit", "-qm", "record gitlink")
+        revision = workbench_target.git_revision(target)
+        child = target / "submodule"
+    else:
+        tracked = target / "README.md"
+        tracked.unlink()
+        tracked.mkdir()
+        child = tracked / "settings.py"
     child.write_text("replacement = True\n")
     verify = prepare_reviewed_change(target, tmp_path, revision=revision)
     assert verify() == workbench_target.worktree_content_digest(target)
