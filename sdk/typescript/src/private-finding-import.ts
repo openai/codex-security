@@ -2,21 +2,16 @@ import { hash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
-import {
-  normalizeEndorFindings,
-  requiresStructuredEndorReport,
-} from "./endor-findings.js";
+import { normalizeEndorObjects } from "./endor-findings.js";
 import type { ExternalFinding } from "./external-findings.js";
 import type { ImportSource } from "./external-import-models.js";
 import { canonicalJson, isRecord } from "./record.js";
 import { normalizeWizJson } from "./wiz-findings.js";
 
 const structuredFormat = "security.findings.v1";
-const privateFormat = z.enum([
-  structuredFormat,
-  "endor.findings_json.v1",
-  "wiz.vulnerability_json.v1",
-]);
+const endorFormat = "endor.findings_json.v1";
+const wizFormat = "wiz.vulnerability_json.v1";
+const privateFormat = z.enum([structuredFormat, endorFormat, wizFormat]);
 export type PrivateImportFormat = z.infer<typeof privateFormat>;
 const jobVersion = z.union([z.literal(2), z.literal(3)]);
 export type PrivateJobVersion = z.infer<typeof jobVersion>;
@@ -32,9 +27,11 @@ export const privateJobVersions: Partial<
   veracode: 3,
 };
 const fileId = z.string().regex(/^aifile_[0-9a-f]{32}$/u);
+const sourceCheckpoint = z.string().min(1).optional();
 const contextSchema = z.object({
   object: z.literal("security.finding_import_context"),
   context_version: z.string().min(1),
+  source_checkpoint: sourceCheckpoint,
   can_upload: z.boolean(),
   can_create_import_jobs: z.boolean(),
   can_read: z.boolean(),
@@ -56,6 +53,7 @@ const jobSchema = z.object({
   id: z.string().regex(/^import_[0-9a-f]{32}$/u),
   request_id: z.uuid(),
   source: z.object({ provider: z.string(), source_key: z.string() }),
+  source_checkpoint: sourceCheckpoint.nullable(),
   input: z.object({
     type: z.literal("file"),
     file_id: fileId,
@@ -146,34 +144,24 @@ export function selectPrivateReport(
   context: PrivateImportContext,
   approvedFormat?: PrivateImportFormat,
 ): ReturnType<typeof privateReport> {
-  const nativeFormat =
-    provider === "endor"
-      ? "endor.findings_json.v1"
-      : provider === "wiz"
-        ? "wiz.vulnerability_json.v1"
-        : undefined;
-  let format =
-    approvedFormat ??
-    (context.formats.includes(structuredFormat)
-      ? structuredFormat
-      : nativeFormat);
+  const endor = provider === "endor";
+  const nativeFormat = endor
+    ? endorFormat
+    : provider === "wiz"
+      ? wizFormat
+      : undefined;
+  const formats = approvedFormat ? [approvedFormat] : context.formats;
+  const canUseNative = nativeFormat && formats.includes(nativeFormat);
   let sizeError: PrivateReportSizeError | undefined;
-  if (!nativeFormat || !format || format === structuredFormat) {
+  if (!nativeFormat || formats.includes(structuredFormat)) {
     try {
       return privateReport(findings, context.limits);
     } catch (error) {
-      if (
-        !(error instanceof PrivateReportSizeError) ||
-        approvedFormat ||
-        !nativeFormat ||
-        !context.formats.includes(nativeFormat)
-      )
+      if (!(error instanceof PrivateReportSizeError) || !canUseNative)
         throw error;
       sizeError = error;
-      format = nativeFormat;
     }
-  }
-  if (!approvedFormat && !context.formats.includes(format))
+  } else if (!approvedFormat && !canUseNative)
     throw new CodexSecurityError(
       "Private findings import is unavailable for this report format.",
     );
@@ -181,11 +169,10 @@ export function selectPrivateReport(
   // The native endpoint derives its own evidence. Verify that it will receive
   // the selected occurrences with exactly the fields the user reviewed.
   const rows = findings.map(({ evidence }) => evidence.source_data);
-  const endor = provider === "endor";
   const payload = endor ? { list: { objects: rows } } : rows;
   let totalRowBytes = 0;
   if (
-    format === nativeFormat &&
+    canUseNative &&
     findings.length > 0 &&
     findings.length <= 10_000 &&
     rows.every((row, i) => {
@@ -203,11 +190,10 @@ export function selectPrivateReport(
     })
   ) {
     const projected = endor
-      ? normalizeEndorFindings(payload)
+      ? normalizeEndorObjects(rows, "native-upload")
       : normalizeWizJson(payload, "cloud");
     if (
       !projected.excluded.length &&
-      !requiresStructuredEndorReport(projected) &&
       projected.findings.length === findings.length &&
       projected.findings.every(
         (row, i) =>
@@ -217,7 +203,7 @@ export function selectPrivateReport(
     ) {
       const bytes = canonicalJson(payload);
       if (Buffer.byteLength(bytes) <= context.limits.max_direct_file_bytes)
-        return { format, bytes, digest: hash("sha256", bytes) };
+        return { format: nativeFormat, bytes, digest: hash("sha256", bytes) };
     }
   }
   if (sizeError) throw sizeError;
@@ -237,6 +223,7 @@ const checkpointSchema = z.object({
   uploadRequestId: z.uuid(),
   jobRequestId: z.uuid(),
   jobApiVersion: jobVersion.optional(),
+  sourceCheckpoint,
   approvedRepositoryUrl: z.string(),
   approvedRepositoryPlatform: z.literal("other").optional(),
   fileId: fileId.optional(),
@@ -244,7 +231,9 @@ const checkpointSchema = z.object({
   receipt: jobSchema
     .refine((job) => job.status === "completed" || unsuccessfulJob(job))
     .optional(),
-  previousReceipt: jobSchema.refine(unsuccessfulJob).optional(),
+  previousReceipt: jobSchema
+    .refine((job) => unsuccessfulJob(job) || continuumRowErrors(job))
+    .optional(),
 });
 
 function matchesJobScope(
@@ -267,6 +256,14 @@ function matchesJobScope(
 
 export function unsuccessfulJob(job: PrivateImportJob | undefined) {
   return job?.status === "failed" || job?.status === "cancelled";
+}
+
+export function continuumRowErrors(job: PrivateImportJob | undefined) {
+  return (
+    job?.source.provider === "continuum" &&
+    job.status === "completed" &&
+    job.counts.error > 0
+  );
 }
 
 export function parsePrivateCheckpoint(serialized: string | undefined) {
@@ -304,6 +301,8 @@ export function readPrivateCheckpoint(
     (receipt &&
       (receipt.id !== jobId ||
         receipt.request_id !== checkpoint.jobRequestId ||
+        (receipt.source_checkpoint ?? undefined) !==
+          checkpoint.sourceCheckpoint ||
         receipt.input.file_id !== fileId)) ||
     checkpoint.uploadRequestId === checkpoint.jobRequestId
   )
@@ -321,6 +320,15 @@ class PrivateImportRequestError extends CodexSecurityError {
   ) {
     super(message);
   }
+}
+
+export function rejectedSourceRevision(error: unknown) {
+  return (
+    error instanceof PrivateImportRequestError &&
+    error.status === 409 &&
+    (error.code === "version_conflict" ||
+      error.code === "stale_source_snapshot")
+  );
 }
 
 export function privateImportClient(
@@ -362,9 +370,12 @@ export function privateImportClient(
     return response;
   }
   return {
-    async context() {
+    async context(source?: ImportSource) {
+      const query = source
+        ? `?${new URLSearchParams({ provider: source.provider, source_key: source.source_key })}`
+        : "";
       return contextSchema.parse(
-        await (await request("/finding-imports/context")).json(),
+        await (await request(`/finding-imports/context${query}`)).json(),
       );
     },
     async upload(input: {
@@ -418,6 +429,7 @@ export function privateImportClient(
         fileId: string;
         format: PrivateImportFormat;
         source: ImportSource;
+        sourceCheckpoint?: string;
         repository: { id: string; repo_connector_id: string };
         jobId?: string;
         jobApiVersion?: PrivateJobVersion;
@@ -435,6 +447,7 @@ export function privateImportClient(
               request_id: input.requestId,
               context_version: input.contextVersion,
               source: input.source,
+              source_checkpoint: input.sourceCheckpoint,
               input: {
                 type: "file",
                 file_id: input.fileId,
@@ -455,6 +468,7 @@ export function privateImportClient(
           (id !== undefined && job.id !== id) ||
           job.request_id !== input.requestId ||
           job.input.file_id !== input.fileId ||
+          (job.source_checkpoint ?? undefined) !== input.sourceCheckpoint ||
           !matchesJobScope(job, input)
         )
           throw new CodexSecurityError(
