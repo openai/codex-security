@@ -1341,6 +1341,10 @@ def prepare_budget_draft(db: Any, connection: Any, scan: Any, warning: str) -> N
             **prepared.manifest["scan"]["scope"],
             **manifest["scan"]["scope"],
         }
+        snapshot_digest = prepared.manifest["scan"]["target"].get("snapshotDigest")
+        target = manifest["scan"].get("target")
+        if selection is None and snapshot_digest is not None and isinstance(target, dict):
+            target.setdefault("snapshotDigest", snapshot_digest)
         db.verify_manifest_binding(scan, manifest)
         _write_budget_documents(scan_dir, documents)
         if not uses_legacy_review(documents[0]["scan"]):

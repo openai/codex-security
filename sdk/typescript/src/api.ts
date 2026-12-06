@@ -4374,7 +4374,7 @@ export class CodexSecurity {
         try {
           const budgetScanId = activeScan.id;
           const completionCost =
-            snapshot.measurement.coverage === "complete" && verifiedCost
+            verifiedCost && verifiedCost.coverage !== "partial"
               ? measuredScanCost(snapshot.measurement)
               : null;
           const budgetCost = completionCost ?? { lowerBound: failure.cost };

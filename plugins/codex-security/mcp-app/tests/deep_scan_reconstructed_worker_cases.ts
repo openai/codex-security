@@ -32,7 +32,6 @@ import {
   workerPermissionProfileOverride,
 } from "./deep_scan_executor_fixture.ts";
 import {
-  trustedParentSandbox,
   trustedParentSandboxWithDenials,
   deniedWorkerPermissionProfile,
 } from "./support/fake-codex-fixture.ts";

@@ -6173,10 +6173,11 @@ if __name__ == "__main__":
       };
       await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
-        runWorkbench: async (_options, args, input): Promise<JsonObject> =>
-          args[0] === "get-cli-scan-resume"
-            ? registration
-            : mockWorkbench(args, input),
+        runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+          if (args[0] === "get-cli-scan-resume") return registration;
+          if (args[0] === "get-scan") return { scan: registration };
+          return mockWorkbench(args, input);
+        },
         createCodex: () => ({
           startThread: throwing("Expected a resumed thread"),
           resumeThread: (id) => ({
