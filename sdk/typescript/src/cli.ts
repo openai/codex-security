@@ -7078,6 +7078,7 @@ export async function main(
             currentDirectory,
           );
           let scanDir = args.scanDir;
+          const explicitDirectory = scanDir !== undefined;
           if (scanDir === undefined) {
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
@@ -7109,6 +7110,7 @@ export async function main(
           const prepared = await resolveArtifactExportOutput(
             {
               scanDir: resolveInputPath(scanDir, currentDirectory),
+              explicitDirectory,
               artifact: options.artifact,
               format,
               output: outputPath,

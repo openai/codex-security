@@ -541,6 +541,56 @@ try {
     },
   );
   assert.equal(trackingIds, "csf_852f90d6e1177502ff113d4a\n");
+  const shimDir = join(consumer, "python-shims");
+  await mkdir(shimDir);
+  if (process.platform !== "win32") {
+    for (const name of ["python3", "python"]) {
+      await writeFile(
+        join(shimDir, name),
+        '#!/bin/sh\nprintf "called\\n" >> "$0.called"\nexit 1\n',
+        { mode: 0o700 },
+      );
+    }
+  }
+  const exportEnvironment = {
+    ...process.env,
+    PATH: shimDir,
+    PYTHON: "",
+    XDG_CACHE_HOME: shimDir,
+  };
+  const expectedFindings = await readFile(
+    join(publicationScan, "findings.json"),
+    "utf8",
+  );
+  for (const args of [
+    [
+      launcher,
+      "export",
+      publicationScan,
+      "--export-format",
+      "json",
+      "--output",
+      "-",
+    ],
+    [
+      "--input-type=module",
+      "-e",
+      'import { exportArtifact } from "@openai/codex-security"; await exportArtifact({source: {directory: process.argv[1]}, format: "json", output: "-"});',
+      publicationScan,
+    ],
+  ]) {
+    const findings = run(process.execPath, args, {
+      // Keep the shims outside the interpreter resolver's protected working directory.
+      cwd: publicationScan,
+      capture: true,
+      env: exportEnvironment,
+    });
+    assert.equal(findings, expectedFindings);
+  }
+  assert.deepEqual(
+    (await readdir(shimDir)).filter((name) => name.endsWith(".called")),
+    [],
+  );
   assert.match(runLauncher(["publish", "scan", "--help"]), /--skip-existing/u);
   const missingHistory = spawnSync(
     process.execPath,

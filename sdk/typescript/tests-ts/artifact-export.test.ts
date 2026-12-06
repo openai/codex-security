@@ -15,7 +15,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createCliTest } from "./support/cli-run.js";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
@@ -46,6 +46,65 @@ const caseInsensitiveVolume = await stat(join(caseProbe, "REPORTS")).then(
 await rm(caseProbe, { recursive: true, force: true });
 
 describe("offline artifact export", () => {
+  test.each(["success", "failure"])(
+    "cancels directory JSON stdout before a pending write reports %s",
+    async (outcome) => {
+      const controller = new AbortController();
+      let settleWrite!: (error?: Error | null) => void;
+      const output = new Writable({
+        write(_chunk, _encoding, callback) {
+          settleWrite = callback;
+          controller.abort();
+        },
+      });
+      try {
+        await expect(
+          runArtifactExport(
+            {
+              scanDir: join(PLUGIN_ROOT, "examples", "completed-scan"),
+              explicitDirectory: true,
+              format: "json",
+              output: "-",
+              signal: controller.signal,
+            },
+            output,
+          ),
+        ).rejects.toMatchObject({ name: "AbortError" });
+        expect(output.destroyed).toBe(false);
+        settleWrite(
+          outcome === "failure" ? new Error("late write failure") : undefined,
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(output.listenerCount("error")).toBe(0);
+      } finally {
+        output.destroy();
+      }
+    },
+  );
+
+  test("honors an explicit interpreter for SDK directory JSON stdout", async () => {
+    await expect(
+      exportArtifact({
+        source: { directory: join(PLUGIN_ROOT, "examples", "completed-scan") },
+        format: "json",
+        output: "-",
+        pythonPath: join(PLUGIN_ROOT, "missing-python"),
+      }),
+    ).rejects.toThrow("configured plugin Python");
+  });
+
+  test("rejects unknown artifact kinds from JavaScript callers requesting JSON stdout", async () => {
+    await expect(
+      exportArtifact({
+        source: { directory: join(PLUGIN_ROOT, "examples", "completed-scan") },
+        // @ts-expect-error JavaScript callers can supply an invalid artifact name.
+        artifact: "threatmodel",
+        format: "json",
+        output: "-",
+      }),
+    ).rejects.toThrow("--export-artifact");
+  });
+
   test("exports persisted run warnings without changing sealed documents", async () => {
     const root = await fixtures.temporaryDirectory();
     const scanDir = join(root, "scan");

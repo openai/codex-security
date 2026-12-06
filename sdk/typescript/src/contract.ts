@@ -139,6 +139,20 @@ export async function requireScanFile(
   );
 }
 
+export async function readSealedFindingsExport(
+  scanDirectory: string,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  return translateContractError(async () => {
+    const helper = await contractHelper();
+    const { findingsBytes } = await helper.loadSealedContract(scanDirectory, {
+      profile: "findings-export",
+      signal,
+    });
+    return findingsBytes;
+  }, signal);
+}
+
 export async function readScanFile(
   scanDirectory: string,
   relativePath: string,

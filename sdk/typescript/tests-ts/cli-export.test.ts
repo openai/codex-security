@@ -1,4 +1,5 @@
 import { scanRegistrationArguments } from "./support/workbench-command.js";
+import { spawnSync } from "node:child_process";
 import { waitForExit } from "./support/publication.js";
 import { readJson, writeJson } from "./support/json.js";
 import { reseal } from "./support/sealed-scan.js";
@@ -9,6 +10,7 @@ import {
   mkdir,
   readFile,
   realpath,
+  rm,
   stat,
   symlink,
   writeFile,
@@ -48,7 +50,108 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 );
 afterEach(cleanup);
 
+function exportJsonWithSdk(
+  source: { directory: string } | { scanId: string },
+  env = process.env,
+) {
+  return spawnSync(
+    process.execPath,
+    [
+      "-e",
+      `import assert from "node:assert/strict";
+         import { exportArtifact, CodexSecurityError } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+         try {
+           const result = await exportArtifact({source: JSON.parse(process.argv[1]), format: "json", output: "-"});
+           assert.deepEqual(result, {path: null, provenance: null});
+         } catch (error) {
+           if (!(error instanceof CodexSecurityError)) throw error;
+           console.error(error.message);
+           process.exitCode = 2;
+         }`,
+      JSON.stringify(source),
+    ],
+    { env },
+  );
+}
+
 describe("CLI", () => {
+  test.each([
+    ["unlisted, absent report", 0],
+    ["sealed report", 0],
+    ["historical sealedAt", 0],
+    ["incomplete scan marked completed", 2],
+    ["missing sealed report", 2],
+    ["modified sealed report", 2],
+    ["missing coverage", 2],
+    ["modified findings", 2],
+    ["invalid identity", 2],
+    ["unsealed manifest", 2],
+  ] as const)(
+    "CLI and SDK directory JSON stdout match Python with %s",
+    async (scenario, status) => {
+      const directory = await copyCompletedScan(await temporaryDirectory());
+      const manifestPath = join(directory, "scan-manifest.json");
+      const findingsPath = join(directory, "findings.json");
+      const reportPath = join(directory, "report.md");
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      const findings = JSON.parse(await readFile(findingsPath, "utf8"));
+      const finding = findings.findings[0];
+      finding.validation = { evidence_refs: [null, "historical 雪"] };
+      if (scenario === "invalid identity") finding.identity.anchor = "changed";
+      const json = JSON.stringify(findings, null, "\t").replaceAll(
+        "\n",
+        "\r\n",
+      );
+      const bytes = Buffer.from(`\ufeff ${json}\r\n \t`);
+      await writeFile(findingsPath, bytes);
+      if (scenario !== "historical sealedAt") delete manifest.scan.sealedAt;
+      if (scenario === "unlisted, absent report") {
+        await rm(reportPath);
+      } else {
+        manifest.scan.artifacts.push({
+          path: "report.md",
+          mediaType: "text/markdown",
+        });
+      }
+      if (scenario === "unsealed manifest") manifest.scan.artifacts = [];
+      if (scenario === "incomplete scan marked completed")
+        manifest.scan.complete = false;
+      await reseal(directory, manifest);
+      if (scenario === "missing sealed report") await rm(reportPath);
+      if (scenario === "modified sealed report")
+        await writeFile(reportPath, "Changed");
+      if (scenario === "missing coverage")
+        await rm(join(directory, "coverage.json"));
+      if (scenario === "modified findings") await writeFile(findingsPath, json);
+
+      const reference = spawnSync(await resolvePluginPython(), [
+        "-I",
+        "-B",
+        join(PLUGIN_ROOT, "scripts", "finalize_scan_contract.py"),
+        "--scan-dir",
+        directory,
+        "--export-format",
+        "json",
+      ]);
+      expect(reference.status, reference.stderr.toString()).toBe(status);
+      expect(reference.stdout).toEqual(status === 0 ? bytes : Buffer.alloc(0));
+      const cli = createCliTest(main);
+      const args = [
+        "export",
+        directory,
+        "--export-format",
+        "json",
+        "--output",
+        "-",
+      ];
+      expect(await cli.runCli(args, undefined), cli.stderr.text()).toBe(status);
+      expect(Buffer.from(cli.stdout.text())).toEqual(reference.stdout);
+      const sdk = exportJsonWithSdk({ directory });
+      expect(sdk.status, sdk.stderr.toString()).toBe(status);
+      expect(sdk.stdout).toEqual(reference.stdout);
+    },
+  );
+
   test("does not pass credentials or Python startup paths to the exporter", () => {
     expect(
       exportEnvironment({
@@ -353,6 +456,14 @@ describe("CLI", () => {
       expect(latest.status, latest.stderr).toBe(0);
       expect(latest.stdout).toStartWith(content);
       expect(latest.stderr).toBe("");
+      const json = exportJsonWithSdk(
+        { scanId },
+        { ...environment, PYTHON: python },
+      );
+      expect(json.status, json.stderr.toString()).toBe(0);
+      expect(json.stdout).toEqual(
+        await readFile(join(scanDir, "findings.json")),
+      );
       await exportWithSdk();
       expect(await readFile(output, "utf8")).toBe(latest.stdout);
       expect(await readFile(manifestPath)).toEqual(sealedManifest);
