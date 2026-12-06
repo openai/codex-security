@@ -203,7 +203,7 @@ describe("inline patch provider configuration", () => {
     async (standalone) => {
       const xai = {
         name: "xAI",
-        base_url: "https://api.x.ai/v1",
+        base_url: "https://API.X.AI:443/v1/",
         env_key: "SYNTHETIC_PROVIDER_KEY",
         wire_api: "responses",
       };
@@ -216,10 +216,13 @@ describe("inline patch provider configuration", () => {
         ],
         { standalone },
       );
-      const table = child.argv
-        .filter((value) => value.startsWith("model_providers="))
-        .at(-1)!;
-      const providers = parse(table)["model_providers"] as { xai: typeof xai };
+      const tables = child.argv.filter((value) =>
+        value.startsWith("model_providers="),
+      );
+      expect(tables).toHaveLength(1);
+      const providers = parse(tables[0]!)["model_providers"] as {
+        xai: typeof xai;
+      };
       const url = providers.xai.base_url;
       expect(new URL(url).hostname).toBe("127.0.0.1");
       expect(providers.xai).toEqual({ ...xai, base_url: url });

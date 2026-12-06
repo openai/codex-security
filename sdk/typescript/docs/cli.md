@@ -344,11 +344,12 @@ See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents
 
 ### xAI Responses API
 
-Codex 0.172.0 sends collaboration and Codex Security MCP tools as `namespace`
+Codex sends collaboration and Codex Security MCP tools as `namespace`
 declarations. [xAI's Responses API](https://docs.x.ai/developers/rest-api-reference/inference/responses)
 accepts functions and web search. For direct HTTP requests to
 `https://api.x.ai/v1`, the SDK starts a private adapter on `127.0.0.1` for
-Codex and its discovery workers. It translates declarations to functions,
+the scan parent and its discovery workers. CLI validation, patch and verification
+turns start their own adapter for the duration of the command. It translates declarations to functions,
 restores tool calls, and replays plaintext subagent messages as assistant text
 with the sender and recipient. It rejects encrypted subagent messages.
 The adapter uses the scan’s HTTP(S) proxy and bypass settings for upstream

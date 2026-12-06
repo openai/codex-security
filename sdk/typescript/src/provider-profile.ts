@@ -16,7 +16,7 @@ import {
   type JsonObject,
 } from "./config.js";
 import { isRecord } from "./record.js";
-import { routeXaiProvider } from "./responses-compat-proxy.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { nativeCodexLaunch } from "./codex-sdk-environment.js";
 import {
   bundledPluginRoot,
@@ -140,10 +140,10 @@ export async function createProviderProfile(
   const { model_provider: selected, model_providers } =
     resolveCodexProfile(config);
   const definitions = isRecord(model_providers) ? model_providers : {};
-  const adapter = await routeXaiProvider(
-    typeof selected === "string" ? definitions[selected] : undefined,
-    options.environment,
-  );
+  const definition =
+    typeof selected === "string" ? definitions[selected] : undefined;
+  const adapter = await startXaiAdapter(definition, options.environment);
+  if (adapter && isRecord(definition)) definition["base_url"] = adapter.baseUrl;
   try {
     await writeCodexConfig(path, { model_providers: definitions });
   } catch (error) {

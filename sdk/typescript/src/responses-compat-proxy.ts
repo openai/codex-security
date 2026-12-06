@@ -223,8 +223,8 @@ async function* translateEvents(
   }
 }
 
-/** Rewrite only the selected private provider for the lifetime of its profile. */
-export async function routeXaiProvider(
+/** Gate the adapter on the selected endpoint and transport, regardless of provider ID. */
+export async function startXaiAdapter(
   definition: unknown,
   environment?: NodeJS.ProcessEnv,
 ) {
@@ -232,14 +232,13 @@ export async function routeXaiProvider(
   const { base_url, wire_api, supports_websockets } = definition;
   const upstream = "https://api.x.ai/v1";
   if (
-    (base_url !== upstream && base_url !== upstream + "/") ||
+    typeof base_url !== "string" ||
+    URL.parse(base_url)?.href.replace(/\/$/, "") !== upstream ||
     (wire_api ?? "responses") !== "responses" ||
     supports_websockets === true
   )
     return;
-  const proxy = await startResponsesCompatProxy(upstream, environment);
-  definition["base_url"] = proxy.baseUrl;
-  return proxy;
+  return startResponsesCompatProxy(upstream, environment);
 }
 
 export function startResponsesCompatProxy(
