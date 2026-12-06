@@ -7783,7 +7783,11 @@ if __name__ == "__main__":
       };
       const keyed = provider === "synthetic.key";
       const privateProvider = keyed
-        ? { ...metadata, env_key: "SYNTHETIC_GATEWAY_KEY" }
+        ? {
+            ...metadata,
+            env_key: "SYNTHETIC_GATEWAY_KEY",
+            env_http_headers: { "X-Auth": "SYNTHETIC_HEADER" },
+          }
         : {
             ...metadata,
             http_headers: { "X-Key": "secret-header" },
@@ -7804,9 +7808,10 @@ if __name__ == "__main__":
         const selectedHome = captured.codex!.env!["CODEX_HOME"]!;
         expect(selectedHome).toBe(home);
         if (keyed)
-          expect(captured.codex!.env!["SYNTHETIC_GATEWAY_KEY"]).toBe(
-            "secret-gateway-key",
-          );
+          expect(captured.codex!.env).toMatchObject({
+            SYNTHETIC_GATEWAY_KEY: "secret-gateway-key",
+            SYNTHETIC_HEADER: "header-value",
+          });
         expect(captured.codex!.apiKey).toBe(gateway ? undefined : "secret-key");
         const path = await writeUsageSession(
           selectedHome,
@@ -7826,13 +7831,17 @@ if __name__ == "__main__":
           environment: {
             CODEX_SECURITY_STATE_DIR: link,
             OPENAI_API_KEY: "secret-key",
-            ...(keyed && { SYNTHETIC_GATEWAY_KEY: "secret-gateway-key" }),
+            ...(keyed && {
+              SYNTHETIC_GATEWAY_KEY: "secret-gateway-key",
+              SYNTHETIC_HEADER: "header-value",
+            }),
           },
           resolvePluginPython: async () => "/managed/python",
           prepareOutputDir: async () => scanDir,
           repositoryRevision: async () => "deadbeef",
           probeCodexSandbox: async (command, environment) => {
             expect(environment["SYNTHETIC_GATEWAY_KEY"]).toBeUndefined();
+            expect(environment["SYNTHETIC_HEADER"]).toBeUndefined();
             expect(environment["OPENAI_API_KEY"]).toBeUndefined();
             probeArgs.push(...(command.args ?? []));
           },

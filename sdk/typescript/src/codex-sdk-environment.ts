@@ -25,10 +25,13 @@ const MODEL_CREDENTIAL_VARIABLES = new Set([
 /** Local helpers and Git filters inspecting a scan target do not authenticate model requests. */
 export function withoutModelCredentials(
   environment: Readonly<NodeJS.ProcessEnv>,
+  declared: string[] = [],
 ): NodeJS.ProcessEnv {
+  const keys = new Set(MODEL_CREDENTIAL_VARIABLES);
+  for (const name of declared) keys.add(name.toUpperCase());
   return Object.fromEntries(
     Object.entries(environment).filter(
-      ([name]) => !MODEL_CREDENTIAL_VARIABLES.has(name.toUpperCase()),
+      ([name]) => !keys.has(name.toUpperCase()),
     ),
   );
 }

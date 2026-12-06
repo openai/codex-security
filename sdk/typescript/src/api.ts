@@ -1126,15 +1126,7 @@ export class CodexSecurity {
       );
       const git = await inspectTrustedExecutable(
         "git",
-        withoutProviderKey(
-          selectedScanEnvironment(
-            runtime.environment,
-            options.auth,
-            session.modelProvider,
-            session.providerEnvKey,
-          ),
-          session.providerEnvKey,
-        ),
+        modelHelperEnvironment(runtime.environment, session.effectiveConfig),
         [
           (await gitMarkerRoot(inputs.repository, signal, "outermost")) ??
             inputs.repository,
@@ -2433,14 +2425,9 @@ export class CodexSecurity {
       } = session;
       let git: InspectedExecutable = {
         executable: null,
-        environment: withoutProviderKey(
-          selectedScanEnvironment(
-            runtime.environment,
-            options.auth,
-            modelProvider,
-            session.providerEnvKey,
-          ),
-          session.providerEnvKey,
+        environment: modelHelperEnvironment(
+          runtime.environment,
+          effectiveConfig,
         ),
       };
       const hosted = this.#dependencies.hostedScan !== undefined;
@@ -5341,9 +5328,9 @@ export class CodexSecurity {
         );
       }
       notifyObserver(options, "onAuthentication")(authentication);
-      const helperEnvironment = withoutProviderKey(
+      const helperEnvironment = modelHelperEnvironment(
         scanEnvironment,
-        providerEnvKey,
+        requestedConfig,
       );
       const python = await (
         this.#dependencies.resolvePluginPython ?? resolvePluginPython
@@ -5443,7 +5430,9 @@ export class CodexSecurity {
       runtime.plugin.pluginRoot,
       {
         codexCommand: await this.#providerPreflightCommand(mergedConfig),
-        environment: pluginSetupEnvironment(environment, mergedConfig),
+        environment: withoutCodexHome(
+          modelHelperEnvironment(environment, mergedConfig),
+        ),
         signal,
       },
     );
@@ -5923,9 +5912,8 @@ export class CodexSecurity {
       throwIfAborted(signal);
       const codexCommand =
         await this.#providerPreflightCommand(requestedConfig);
-      const bootstrapEnvironment = pluginSetupEnvironment(
-        processEnvironment,
-        requestedConfig,
+      const bootstrapEnvironment = withoutCodexHome(
+        modelHelperEnvironment(processEnvironment, requestedConfig),
       );
       await (this.#dependencies.probeCodexSandbox ?? probeCodexSandbox)(
         codexCommand,
@@ -7016,19 +7004,6 @@ export async function runtimeScanAuthentication(
   return authentication;
 }
 
-/** Local helpers do not authenticate model requests. */
-function withoutProviderKey(
-  environment: ProcessEnvironment,
-  key: string | undefined,
-): ProcessEnvironment {
-  if (key === undefined) return environment;
-  const child = { ...environment };
-  for (const name of Object.keys(child)) {
-    if (name.toUpperCase() === key.toUpperCase()) delete child[name];
-  }
-  return child;
-}
-
 /** @internal */
 export function selectedScanEnvironment(
   environment: ProcessEnvironment,
@@ -7699,23 +7674,37 @@ async function requireCurrentDeepScanPlugin(
   }
 }
 
+function providerCredentialNames(provider: unknown): string[] {
+  if (!isRecord(provider)) return [];
+  const headers = provider["env_http_headers"];
+  return [
+    provider["env_key"],
+    ...Object.values(isRecord(headers) ? headers : {}),
+  ].filter((name): name is string => typeof name === "string");
+}
+
+function modelHelperEnvironment(
+  environment: ProcessEnvironment,
+  config: JsonObject,
+) {
+  const { model_provider: selected, model_providers: providers } =
+    resolveCodexProfile(config);
+  const provider =
+    typeof selected === "string" && isRecord(providers)
+      ? providers[selected]
+      : undefined;
+  return withoutModelCredentials(
+    environment,
+    providerCredentialNames(provider),
+  );
+}
+
 function declaredProviderEnvironment(
   providers: unknown,
   environment: ProcessEnvironment,
 ): Record<string, string> {
   const names = isRecord(providers)
-    ? Object.values(providers)
-        .flatMap((providerConfig) =>
-          isRecord(providerConfig)
-            ? [
-                providerConfig["env_key"],
-                ...(isRecord(providerConfig["env_http_headers"])
-                  ? Object.values(providerConfig["env_http_headers"])
-                  : []),
-              ]
-            : [],
-        )
-        .filter((name): name is string => typeof name === "string")
+    ? Object.values(providers).flatMap(providerCredentialNames)
     : [];
   return Object.fromEntries(
     names.flatMap((name) => {
@@ -7877,16 +7866,6 @@ function bindRuntimeEnvironment(
 }
 
 export { definedEnvironment };
-
-function pluginSetupEnvironment(
-  environment: ProcessEnvironment,
-  config: JsonObject,
-) {
-  const selectedKey = scanProviderEnvKey(config);
-  return withoutCodexHome(
-    withoutProviderKey(withoutModelCredentials(environment), selectedKey),
-  );
-}
 
 function withoutCodexHome(
   environment: ProcessEnvironment,
