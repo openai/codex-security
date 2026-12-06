@@ -48,12 +48,12 @@ test("Markdown keeps underscores in saved report text literal", () => {
 });
 
 test("a trailing URL underscore belongs to the link inside prose wrappers", () => {
-  const reason = `(https://example.org/~sample/?q=x&k=_next_), "www.example.org/a_b_". ftp://example.org/_a_ https://example.org/wiki/(_a_)`;
+  const reason = `(https://example.org/~sample/?q=x&k=_next_), "www.example.org/a_b_". ftp://example.org/_a_ https://example.org/wiki/(_a_) https://example.org/?q=&copy;_end_`;
   const markdown = renderDependencyReportMarkdown(
     repositoryReport(report([], [unresolved(1, { reason })])),
   );
   expect(markdown).toContain(
-    String.raw`(<https://example.org/~sample/?q=x&k=_next_>), "[www\.example.org/a\_b\_](<http://www.example.org/a_b_>)". <ftp://example.org/_a_> https://example.org/wiki/(_a_)`,
+    String.raw`(<https://example.org/~sample/?q=x&k=_next_>), "[www\.example.org/a\_b\_](<http://www.example.org/a_b_>)". <ftp://example.org/_a_> https://example.org/wiki/(_a_) [https\://example.org/?q=&amp;copy;\_end\_](<https://example.org/?q=&amp;copy;_end_>)`,
   );
 });
 
