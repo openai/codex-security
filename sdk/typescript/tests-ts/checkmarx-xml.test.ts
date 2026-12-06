@@ -15,8 +15,12 @@ const node = (file: string, line: number, name: string) =>
      <Name>${name}</Name><Type>Reference</Type><NodeId>1</NodeId>
      <Snippet><Line><Number>${line}</Number><Code><![CDATA[work(a < b);]]></Code></Line></Snippet>
    </PathNode>`;
-const result = (middleLine: number, url?: string) =>
-  `<Result${linkAttribute(url)} FileName="src/input.ts" Line="5" Column="2" Severity="Medium" Status="Recurrent" FalsePositive="True" state="1" NodeId="1001">
+const result = (
+  middleLine: number,
+  url?: string,
+  triage = { falsePositive: "True", state: "1" },
+) =>
+  `<Result${linkAttribute(url)} FileName="src/input.ts" Line="5" Column="2" Severity="Medium" Status="Recurrent" FalsePositive="${triage.falsePositive}" state="${triage.state}" NodeId="1001">
      <Path ResultId="100" PathId="1" SimilarityId="-17">
        ${node("src/input.ts", 5, "input")}
        ${node("src/query.ts", middleLine, "build")}
@@ -61,6 +65,22 @@ test("retains native triage and ordered flow with snippets for each CxSAST resul
     },
   });
   expect(JSON.stringify(evidence)).not.toContain("report owner");
+});
+
+test.each([
+  ["0", "TO_VERIFY"],
+  ["1", "NOT_EXPLOITABLE"],
+  ["2", "CONFIRMED"],
+  ["3", "URGENT"],
+  ["4", "PROPOSED_NOT_EXPLOITABLE"],
+  ["5", "5"],
+])("projects CxSAST state %s as %s", (id, verdict) => {
+  const original = normalize(report(result(13))).findings[0]!;
+  const xml = result(13, undefined, { falsePositive: "False", state: id });
+  const { evidence, source_finding_id } = normalize(report(xml)).findings[0]!;
+  expect(source_finding_id).toBe(original.source_finding_id);
+  expect(evidence.details?.scanner_verdict).toBe(verdict);
+  expect(evidence.source_data?.["result"]).toMatchObject({ state: id });
 });
 
 test("retains optional CxSAST project and team names without changing occurrence IDs", () => {
