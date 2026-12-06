@@ -1,262 +1,148 @@
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
-import {
-  SCAN_DIFF_IDENTITY_FIELD,
-  SCAN_DIFF_IDENTITY_RULE,
-} from "../src/scan-diff.js";
+import { diffScanFindings } from "../src/scan-diff.js";
 import { dependencies } from "./cli-fixtures.js";
-import { captureCli } from "./support/cli-run.js";
+import { createCliTest } from "./support/cli-run.js";
 import { rejecting, throwing } from "./support/errors.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 
-const fixtureRoot = join(import.meta.dir, "fixtures", "scan-diff");
-const scanA = join(fixtureRoot, "scan-a", "findings.json");
-const scanB = join(fixtureRoot, "scan-b", "findings.json");
+const fixtures = createApiTestFixtures("scan-diff-");
+afterEach(fixtures.cleanup);
 
-describe("CLI scans diff", () => {
-  test("rejects a provisional directory even if it contains findings", async () => {
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scans", "diff", scanA, join(fixtureRoot, "scan-b"), "--json"],
-        dependencies({ currentDirectory: fixtureRoot }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("scan-manifest.json");
+const before = {
+  scanId: "before",
+  findings: [
+    { findingId: "stable", title: "Original title", occurrenceId: "one" },
+    { findingId: "earlier", title: "Earlier finding", occurrenceId: "gone" },
+  ],
+};
+const after = {
+  scanId: "after",
+  findings: [
+    { findingId: "stable", title: "Rewritten title", occurrenceId: "two" },
+    { findingId: "later", title: "Later finding", occurrenceId: "new" },
+  ],
+};
+
+async function detached(scan: typeof before) {
+  const directory = await fixtures.temporaryDirectory();
+  const path = join(directory, "findings.json");
+  await writeFile(path, JSON.stringify(scan));
+  return { directory, path };
+}
+
+async function runDiff(
+  args: string[],
+  onWorkbench: (args: readonly string[]) => JsonObject = throwing(
+    "unexpected workbench call",
+  ),
+) {
+  const cli = createCliTest(main, { stdout: true });
+  const deps = dependencies({
+    currentDirectory: import.meta.dir,
+    onWorkbench,
+    onMatch: rejecting("unexpected model call"),
   });
+  deps.createSecurity = throwing("unexpected Codex initialization");
+  const status = await cli.runCli(["scans", "diff", ...args], deps);
+  return { status, text: cli.stdout.text(), error: cli.stderr.text() };
+}
 
-  test("diffs fixture findings files without the workbench or model", async () => {
-    const calls: Array<readonly string[]> = [];
-    const stdout = captureCli(main, "stdout");
-    const deps = dependencies({
-      currentDirectory: fixtureRoot,
-      onWorkbench: (args) => {
-        calls.push(args);
-        return {};
-      },
-      onMatch: rejecting("scan diff must not call the model"),
-    });
-    deps.createSecurity = throwing("scan diff must not initialize Codex");
-    expect(
-      await stdout.run(["scans", "diff", scanA, scanB, "--json"], deps),
-    ).toBe(0);
-    expect(calls).toEqual([]);
-    expect(JSON.parse(stdout.text())).toEqual({
-      completionVerified: false,
-      beforeScanId: "scan_diff_fixture_a",
-      afterScanId: "scan_diff_fixture_b",
-      identity: {
-        field: SCAN_DIFF_IDENTITY_FIELD,
-        rule: SCAN_DIFF_IDENTITY_RULE,
-      },
-      summary: { new: 1, not_observed: 1, persisting: 1 },
-      findings: [
-        {
-          status: "new",
-          findingId: "csf_222222222222222222222222",
-          title: "Comment bodies are rendered without escaping",
-          severity: "medium",
-          path: "src/comments.py",
-          afterOccurrenceId: "occ_dddddddddddddddddddddddd",
-        },
-        {
-          status: "not_observed",
-          findingId: "csf_111111111111111111111111",
-          title: "User filters are concatenated into SQL",
-          severity: "critical",
-          path: "src/query.py",
-          beforeOccurrenceId: "occ_bbbbbbbbbbbbbbbbbbbbbbbb",
-        },
-        {
-          status: "persisting",
-          findingId: "csf_852f90d6e1177502ff113d4a",
-          title: "Archive extraction writes outside the output directory",
-          severity: "high",
-          path: "src/extract.py",
-          beforeOccurrenceId: "occ_aaaaaaaaaaaaaaaaaaaaaaaa",
-          afterOccurrenceId: "occ_cccccccccccccccccccccccc",
-        },
-      ],
-    });
+test("rejects a directory without a sealed manifest", async () => {
+  const a = await detached(before);
+  const b = await detached(after);
+  const result = await runDiff([a.path, b.directory, "--json"]);
+  expect(result.status).toBe(2);
+  expect(result.error).toContain("scan-manifest.json");
+});
+
+test("compares detached files without consulting the workbench", async () => {
+  const a = await detached(before);
+  const b = await detached(after);
+  const result = await runDiff([a.path, b.path, "--json"]);
+  expect(result.status, result.error).toBe(0);
+  expect(JSON.parse(result.text)).toEqual({
+    ...diffScanFindings(before, after),
+    completionVerified: false,
   });
+});
 
-  test("matches rewritten descriptions when diffing saved scan IDs", async () => {
-    const calls: Array<readonly string[]> = [];
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        ["scans", "diff", "scan-before", "scan-after", "--json"],
-        dependencies({
-          onWorkbench: (args): JsonObject => {
-            calls.push(args);
-            const scanId = args[2] ?? "";
-            return {
-              scan: {
-                scanId,
-                progress: { status: "complete" },
-                // A reused output directory now belongs to a different saved scan.
-                scanDir: join(fixtureRoot, "scan-a"),
-                findings: [
-                  {
-                    findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
-                    title:
-                      scanId === "scan-before"
-                        ? "Original title"
-                        : "Completely rewritten title",
-                  },
-                ],
-              },
-            };
-          },
-          onMatch: rejecting("scan diff must not call the model"),
-        }),
-      ),
-    ).toBe(0);
+test("shows each status and warns about unverified completion in the terminal", async () => {
+  const a = await detached(before);
+  const b = await detached(after);
+  const result = await runDiff([a.path, b.path]);
+  expect(result.status, result.error).toBe(0);
+  for (const message of [
+    "SCAN DIFF",
+    "findingId",
+    "completion is unverified",
+    "1 new",
+    "1 not observed",
+    "1 persisting",
+    "Earlier finding",
+    "Later finding",
+    "Rewritten title",
+  ])
+    expect(result.text).toContain(message);
+  expect(result.text).not.toContain("undefined");
+});
+
+function catalog(scanId: string, fields: JsonObject = {}) {
+  return {
+    scan: {
+      ...(scanId === before.scanId ? before : after),
+      progress: { status: "complete" },
+      ...fields,
+    },
+  };
+}
+
+test.each([false, true])(
+  "compares catalog records through a reused scan directory (paged=%s)",
+  async (paged) => {
+    const { directory } = await detached(before);
+    const calls: string[] = [];
+    const result = await runDiff(
+      ["before", "after", "--json"],
+      ([command, , id]) => {
+        calls.push(command!);
+        if (command === "list-findings")
+          return { findingsPage: { findings: after.findings } };
+        return catalog(id!, {
+          scanDir: directory,
+          ...(paged &&
+            id === "after" && { findingsTruncated: true, findings: [] }),
+        });
+      },
+    );
+    expect(result.status, result.error).toBe(0);
     expect(calls).toEqual([
-      ["get-scan", "--scan-id", "scan-before"],
-      ["get-scan", "--scan-id", "scan-after"],
+      "get-scan",
+      "get-scan",
+      ...(paged ? ["list-findings"] : []),
     ]);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    expect(JSON.parse(result.text)).toEqual({
+      ...diffScanFindings(before, after),
       completionVerified: true,
-      beforeScanId: "scan-before",
-      afterScanId: "scan-after",
-      summary: { new: 0, not_observed: 0, persisting: 1 },
-      findings: [
-        {
-          status: "persisting",
-          findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
-          title: "Completely rewritten title",
-        },
-      ],
     });
-  });
+  },
+);
 
-  test("renders a human-readable diff in the terminal", async () => {
-    const stdout = captureCli(main, "stdout", true);
-    expect(
-      await stdout.run(
-        ["scans", "diff", scanA, scanB],
-        dependencies({
-          currentDirectory: fixtureRoot,
-          onWorkbench: throwing("fixture diffs must not use the workbench"),
-          onMatch: rejecting("scan diff must not call the model"),
-        }),
-      ),
-    ).toBe(0);
-    expect(stdout.text()).toContain("SCAN DIFF");
-    expect(stdout.text()).toContain("findingId");
-    expect(stdout.text()).toContain("completion is unverified");
-    for (const status of ["new", "not observed", "persisting"]) {
-      expect(stdout.text()).toContain(`1 ${status}`);
-    }
-    expect(stdout.text()).toContain(
-      "Archive extraction writes outside the output directory",
-    );
-    expect(stdout.text()).toContain(
-      "Comment bodies are rendered without escaping",
-    );
-    expect(stdout.text()).toContain("User filters are concatenated into SQL");
-  });
+test("rejects catalog scans from different targets", async () => {
+  const result = await runDiff(["before", "after", "--json"], (args) =>
+    catalog(args[2]!, { contract: { target: { targetId: args[2]! } } }),
+  );
+  expect(result.status).toBe(2);
+  expect(result.error).toContain("same target");
+});
 
-  test("renders a saved finding without a severity in the terminal", async () => {
-    const stdout = captureCli(main, "stdout", true);
-    const code = await stdout.run(
-      ["scans", "diff", "scan-before", "scan-after"],
-      dependencies({
-        onWorkbench: (args) => ({
-          scan: {
-            scanId: args[2]!,
-            progress: { status: "complete" },
-            findings:
-              args[2] === "scan-before"
-                ? []
-                : [{ findingId: "csf_1", title: "Legacy finding" }],
-          },
-        }),
-      }),
-    );
-    expect(code).toBe(0);
-    expect(stdout.text()).toContain("Legacy finding");
-    expect(stdout.text()).not.toContain("undefined");
-  });
-
-  test("rejects saved scans from different targets", async () => {
-    const stderr = captureCli(main, "stderr");
-    const code = await stderr.run(
-      ["scans", "diff", "before", "after", "--json"],
-      dependencies({
-        onWorkbench: (args) => ({
-          scan: {
-            scanId: args[2]!,
-            contract: { target: { targetId: args[2]! } },
-            progress: { status: "complete" },
-            findings: [],
-          },
-        }),
-      }),
-    );
-    expect(code).toBe(2);
-    expect(stderr.text()).toContain("same target");
-  });
-
-  test("reports an incomplete saved scan without calling the model", async () => {
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scans", "diff", "running-scan", "scan-after"],
-        dependencies({
-          onWorkbench: () => ({
-            scan: {
-              scanId: "running-scan",
-              progress: { status: "running" },
-              findings: [],
-            },
-          }),
-          onMatch: rejecting("scan diff must not call the model"),
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("Scan running-scan is not complete.");
-  });
-
-  test("pages truncated workbench findings", async () => {
-    const calls: Array<readonly string[]> = [];
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        ["scans", "diff", "scan-before", "scan-after", "--json"],
-        dependencies({
-          onWorkbench: (args): JsonObject => {
-            calls.push(args);
-            const paged = { findingId: "csf_paged" };
-            if (args[0] === "list-findings")
-              return { findingsPage: { findings: [paged] } };
-            const scanId = args[2]!;
-            const findingsTruncated = scanId === "scan-after";
-            return {
-              scan: {
-                scanId,
-                progress: { status: "complete" },
-                findingsTruncated,
-                findings: [
-                  findingsTruncated ? { findingId: "csf_truncated" } : paged,
-                ],
-              },
-            };
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(calls.map((args) => args[0])).toEqual([
-      "get-scan",
-      "get-scan",
-      "list-findings",
-    ]);
-    expect(JSON.parse(stdout.text()).summary).toEqual({
-      new: 0,
-      not_observed: 0,
-      persisting: 1,
-    });
-  });
+test("rejects an incomplete catalog scan", async () => {
+  const result = await runDiff(["before", "after"], (args) =>
+    catalog(args[2]!, { progress: { status: "running" } }),
+  );
+  expect(result.status).toBe(2);
+  expect(result.error).toContain("Scan before is not complete.");
 });

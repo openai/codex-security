@@ -10,9 +10,6 @@ import {
 } from "../src/scan-diff.js";
 import { CodexSecurityError } from "../src/errors.js";
 
-const fixtureRoot = join(import.meta.dir, "fixtures", "scan-diff");
-const scanBPath = join(fixtureRoot, "scan-b");
-
 describe("scan finding identity", () => {
   test("uses findingId and ignores blank values", () => {
     expect(
@@ -118,11 +115,7 @@ describe("saved scan fixtures", () => {
   test("loads findings.json from a scan directory or file", async () => {
     const directory = await temporaryDirectory();
     await copyCompletedScanFixture(directory);
-    const fromDirectory = await tryLoadScanDiffFromPath(directory, fixtureRoot);
-    const fromFile = await tryLoadScanDiffFromPath(
-      join(scanBPath, "findings.json"),
-      fixtureRoot,
-    );
+    const fromDirectory = await tryLoadScanDiffFromPath(directory, directory);
     expect(fromDirectory?.scanId).toBe("scan_example_001");
     expect(fromDirectory?.findings).toHaveLength(1);
     expect(fromDirectory?.completionVerified).toBe(true);
@@ -145,12 +138,6 @@ describe("saved scan fixtures", () => {
     await expect(
       tryLoadScanDiffFromPath(directory, directory),
     ).rejects.toThrow();
-    expect(fromFile?.completionVerified).toBe(false);
-    expect(fromFile?.scanId).toBe("scan_diff_fixture_b");
-    expect(fromFile?.findings.map(findingIdentityKey)).toEqual([
-      "csf_852f90d6e1177502ff113d4a",
-      "csf_222222222222222222222222",
-    ]);
   });
 
   test("reads the selected scan directory when a parent follows a directory link", async () => {
@@ -184,13 +171,13 @@ describe("saved scan fixtures", () => {
 
   test("leaves bare scan identifiers to the workbench even when a directory has the same name", async () => {
     expect(
-      await tryLoadScanDiffFromPath("scan-a", fixtureRoot),
+      await tryLoadScanDiffFromPath("fixtures", import.meta.dir),
     ).toBeUndefined();
   });
 
   test("rejects a missing filesystem scan", async () => {
     await expect(
-      tryLoadScanDiffFromPath("./missing-scan", fixtureRoot),
+      tryLoadScanDiffFromPath("./missing-scan", import.meta.dir),
     ).rejects.toThrow(/was not found/);
   });
 
