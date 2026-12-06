@@ -3843,6 +3843,14 @@ command="synthetic-auth"`,
     expect(stderr.text()).not.toContain("Running scan");
   });
 
+  test("an explicit TOON dry run uses the structured Standard plan", async () => {
+    const stdout = captureCli(main, "stdout");
+    const args = ["scan", "repo", "--dry-run", "--format=toon"];
+    expect(await stdout.run(args, dependencies())).toBe(0);
+    expect(stdout.text()).toContain("mode: standard");
+    expect(stdout.text()).not.toContain("checkpointNote");
+  });
+
   test("explains the resolved cost limit in a dry-run plan", async () => {
     const { stdout, runCli } = createCliTest(main);
 
