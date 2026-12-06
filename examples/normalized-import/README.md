@@ -1,6 +1,8 @@
 # Import Trivy and Guardian findings offline
 
-Run this from the repository root with the SDK and plugin built. Set `TMPDIR` to a directory outside any Git worktree. The example uses a saved Trivy report and a recorded Guardian tool response, so it needs no vendor credentials.
+This example imports a saved Trivy report and a recorded Guardian tool response
+without vendor credentials. Build the SDK and plugin first, then run the commands
+from the repository root. Set `TMPDIR` to a directory outside any Git worktree.
 
 ```sh
 demo=$(mktemp -d "${TMPDIR:-/tmp}/stored-findings.XXXXXXXX")
@@ -36,6 +38,13 @@ console.table(await listLocalExternalImports({ repository }));
 JS
 ```
 
-The history shows two imports. The Guardian request selected string ID `9007199254740993` from a response containing two findings. A live MCP connection supplies the same collector's `callTool`.
+The import history should contain two entries. The Guardian request selects
+string ID `9007199254740993` from a response with two findings. For a live MCP
+connection, supply the collector's `callTool` implementation instead of the
+recorded response.
 
-In Codex, open the same checkout with the same workbench state and say **“Preview the high-severity findings from these two imports for publication to my Cloud repository.”** Codex reads the stored versions and shows the source groups and exclusions for review. [User walkthrough](../../docs/scanner-imports/workbench.md) · [SDK selection and publication](../../sdk/typescript/docs/sdk.md#import-external-findings)
+Open the same checkout in Codex with the same workbench state and ask:
+“Preview the high-severity findings from these two imports for publication to my
+Cloud repository.” Codex shows the stored source groups and exclusions for
+review. See the [workbench walkthrough](../../docs/scanner-imports/workbench.md)
+or [SDK import guide](../../sdk/typescript/docs/sdk.md#import-external-findings).

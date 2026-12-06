@@ -1,16 +1,16 @@
 # Releasing Codex Security
 
 [GitHub Releases](https://github.com/openai/codex-security/releases) is the
-canonical changelog. Under the current process, each new release combines a
-short, reviewed summary with an expandable categorized list of merged pull
-requests.
-Historical releases may contain generated notes only. The release tag and npm
-package use the same stable version: `npm-vX.Y.Z` and
-`@openai/codex-security@X.Y.Z`. Releases whose source includes the GitHub Action
-also publish a companion `action-vX.Y.Z` GitHub Release, which installs that
-exact CLI version. The npm release contains the package archive and canonical
-changelog. The Action release contains its manifest and SBOM, links to that
-changelog, and lists the full distribution commit SHA for consumers to pin.
+canonical changelog. Each new release has a reviewed summary and an expandable,
+categorized list of merged pull requests. Historical releases may have generated
+notes only.
+
+The release tag and npm package use the same stable version: `npm-vX.Y.Z` and
+`@openai/codex-security@X.Y.Z`. The npm release contains the package archive and
+changelog. If the release source includes the GitHub Action, publication also
+creates an `action-vX.Y.Z` companion release that installs the exact CLI version.
+It contains the Action manifest and SBOM, links to the npm changelog, and lists
+the full distribution commit SHA for consumers to pin.
 
 ## Release checklist
 
@@ -68,10 +68,10 @@ groups their updates across all three projects, and the SDK tests reject
 mismatched pins or multiple locked SDK versions. The evals override Promptfoo's
 transitive Codex SDK to the direct SDK dependency so it follows the same update.
 
-Each pnpm project applies the same seven-day age policy to newly resolved
-dependencies, including transitive packages, with `openai` and `@openai/*` exempt.
-Committed lockfiles remain installable. The existing Socket release checks remain
-in place.
+Each pnpm project applies that seven-day policy to newly resolved dependencies,
+including transitive packages; `openai` and `@openai/*` are exempt. The policy
+does not prevent installation from committed lockfiles or replace Socket release
+checks.
 
 The production dependency audit is a blocking step in CI package builds and npm
 release validation. `pnpm --dir sdk/typescript run audit:prod` checks the locked
@@ -97,29 +97,29 @@ Review this policy before enabling automation for `1.x`.
 
 ## Rolling release PRs
 
-`node-release-pr` runs after pushes to `main` and can be dispatched manually.
-Newer pushes can replace pending pushes. Manual runs keep their own place.
-Previews and writes share one queue so a preview sees a consistent proposal.
-It defaults to a read-only preview. It does not merge, tag, publish, or change
-the existing publication gates.
+`node-release-pr` previews the proposal after a push to `main` unless
+`RELEASE_PR_ENABLED` is `true`. Manual runs preview by default. Disable
+**dry_run** to let a manual run create or update the PR. A maintainer merges
+the reviewed PR to start the protected release process.
 
-The updater opens one ready-for-review proposal on `release/next-<base-version>`
-once a change reaches `main` after the current package version. It recomputes
-the proposal's version from all changes since that package version first
-reached `main`. Squash-merge release PRs, as required by this
-repository's enabled merge method, so the whole proposal lands as one
-release boundary commit. Generated PR titles and commit subjects use
-`chore(release): X.Y.Z`, matching the proposed package version. Confirm the
-squash commit subject uses the current PR title when merging. A later breaking
-change updates the version and title on the same PR. Each update incorporates
-the latest `main` and appends a commit; the updater never force-pushes.
-A concurrent commit causes it to reread and
-retry. It requests Codex review when the proposal files change. Updates that
-only incorporate `main` keep CI current without repeating the same proposal
-review, even when the earlier request names an older commit. New suggestions
-for human-owned notes still appear in a comment.
-Before merging the proposal, check CI and request a final Codex review
-if the last review targets an older head.
+A newer push can replace a pending push. Each manual run keeps its place.
+Preview and update jobs share one queue so a preview sees a consistent proposal.
+
+After the first change reaches `main` following the current package version, the
+updater opens one ready-for-review proposal on `release/next-<base-version>`. It
+calculates the version from all changes since that package version first reached
+`main`. A later breaking change updates the version and title on the same PR.
+
+Each update incorporates the latest `main` and appends a commit. The updater
+never force-pushes; if another commit lands concurrently, it rereads the branch
+and retries. It requests Codex review when proposal files change. Updates that
+only incorporate `main` keep CI current without requesting the same review
+again. Suggestions for human-owned notes appear in a comment.
+
+Before merging, check CI and request a final Codex review if the last review
+targets an older head. Squash-merge the release PR so it lands as one release
+boundary commit. Confirm the squash commit subject matches the current PR title,
+`chore(release): X.Y.Z`.
 
 The proposal updates the SDK version and the Action version in
 `github-action/package.json` and `github-action/package-lock.json` together.
@@ -139,40 +139,42 @@ finishes. Wait for publication before using that pin.
 The updater sets the `version` in [CITATION.cff](CITATION.cff) to the same
 package version. The tagged GitHub release supplies the publication date.
 
-After updating an existing release branch and its title, the updater waits briefly
-if GitHub still shows the exact commit it just replaced. A different head or a
-newer `main` stops that review handoff; the next updater can use the current branches.
-If GitHub still has not exposed the updated PR head, manually
-rerun the updater with **dry_run** disabled after the PR catches up. This
-allows any deferred review request or note suggestions to be posted. Verify
-review on the current head before merging the proposal.
+GitHub may briefly show the old PR head after the updater changes the release
+branch and title. The updater waits for the expected replacement commit; an
+unexpected head or newer `main` stops the review handoff. If the PR still shows
+the old head, wait for it to catch up, then rerun the updater with **dry_run** disabled
+to post any deferred review request or note suggestions. Verify review on the
+current head before merging.
 
 When the release version merges, the updater waits for another change to
 reach `main` before opening the next proposal. An empty release cycle returns
 `action: "unchanged"` without creating a branch or PR. Publication of the
 previous version still has to complete and pass the verification steps below.
 
-The updater leaves another open `chore(release):` or legacy `release:` PR
-targeting `main`, including a manually prepared release, untouched and does not
-open a duplicate. Finish or close that PR before enabling the new flow.
-Closing an automated proposal
-pauses its cycle; reopen it to resume. Retargeting it away from `main` also
-pauses updates; restore its `main` base before resuming. Both ready proposals
-and existing drafts receive updates. Existing drafts can be marked ready
-without pausing the updater. Review the current head before merging if
-`main` has advanced. The updater rechecks pause conditions before advancing
-the branch. The updater also pauses for edits beyond the version in a package
-file, the citation, or the standalone example, and for edits to other files
-outside the release proposal. These intentional pauses return `action: "held"`
-and leave the workflow successful. Preserve or merge the additional changes,
-then rerun the updater to resume.
+If another open `chore(release):` or legacy `release:` PR targets `main`, the
+updater pauses to avoid a duplicate, including when the other PR was prepared
+manually. Finish or close that PR before enabling the flow. Closing an automated
+proposal or retargeting it away from `main` also pauses updates; reopen it or
+restore its `main` base to resume. Both drafts and ready proposals receive
+updates, and marking a draft ready does not pause them.
+
+The updater also pauses if you edit files outside the proposal or change more
+than the version in a package file, the citation, or the standalone example.
+You can edit the proposal’s notes and ownership state as described below.
+The updater checks again before advancing the branch. A paused run succeeds with
+`action: "held"`. Preserve or merge the additional changes, then rerun the
+updater. If `main` has advanced, review the current head before merging.
 
 ### Editing the release notes
 
-The committed `.github/release-notes.md` is authoritative. The updater
-collects candidate highlights from merged titles in a disclosure and puts marked breaking changes in a separate draft section. Before merging, select the changes users will notice. Replace each breaking title with the affected audience, previous behavior and required action. Link to the versioned procedure when the migration needs several steps.
+Edit the committed `.github/release-notes.md`; it is the source used for publication.
+The updater collects candidate highlights from merged PR titles in a disclosure
+and puts marked breaking changes in a separate draft section. Before merging,
+select the changes users will notice. For each breaking change, name the affected
+audience, previous behavior, and required action. Link to a versioned procedure
+if the migration needs several steps.
 
-Keep the published notes easy to scan:
+Write release notes for people deciding whether and how to upgrade:
 
 - Start with a short overview and the main user-facing highlights. Use bold
   topic labels to make the bullets easy to skim. Put secondary improvements
@@ -349,19 +351,19 @@ provenance. Other registry errors fail immediately. If the wait expires,
 `sdk/typescript/_bundled_plugin/` directory is not a committed release input;
 do not prepare a release by editing or committing files there.
 
-The merged release PR receives one progress comment covering post-merge CI,
-release verification and approval, public-package provenance, installation
-checks, and Action and container publication. It links to any pending deployment.
-The main CI completion handler requests the first update for a merged release
-PR, including when CI fails. Subsequent updates link to the relevant workflows
-and track each publication stage. Each automatic release dispatch starts
-a separate observer using the returned run ID; this does not depend on chained
-`workflow_run` events from the built-in token. The observer checks release jobs
-every 30 seconds, including while protected approval is pending, and requests a refresh
-when a milestone changes. Reruns update the same comment using their latest
-results. Queued duplicates keep the active run and its approval link visible.
-Historical stages without a recorded run are marked **Not recorded**. Completion
-covers the automated workflows; Marketplace publication remains a separate step.
+A single progress comment on the merged release PR tracks post-merge CI,
+verification and approval, public-package provenance, installation checks, and
+Action and container publication. It links to pending deployments and relevant
+workflows. Main CI completion requests the first update even if CI failed.
+
+Each automatic release dispatch starts an observer with the returned run ID;
+it does not rely on chained `workflow_run` events from the built-in token. The
+observer checks release jobs every 30 seconds, including during protected approval
+waits, and requests a refresh when a milestone changes. Reruns update the same
+comment with their latest results; queued duplicates leave the active run and
+approval link visible. Historical stages without a recorded run appear as
+**Not recorded**. The comment covers automated workflows; Marketplace publication
+is a separate step.
 
 Observers are subject to GitHub's job time limit. To resume observation after a
 long approval wait, run `release-progress` on `main` with the release `run-id`
@@ -376,14 +378,12 @@ within the downstream resolver's 60-second completion wait. Progress-reporting
 failures do not block publication; workflow results remain authoritative.
 
 Monitor all three workflows and the final status in `node-github-release`.
-The automated release is complete when npm and GitHub publication, exact-version
-install checks, and applicable Action and container publication have succeeded.
-The final job summarizes each result and identifies Marketplace publication as a
-separate step. A successful workflow does not confirm a Marketplace listing.
-
-The npm package and CLI GitHub release become public before the installation and
-Action and container checks finish. Use the final workflow result before
-announcing that the automated release is complete.
+The npm package and CLI GitHub release become public before the installation,
+Action, and container checks finish. Announce the automated release as complete
+only after npm and GitHub publication, exact-version installation checks, and
+applicable Action and container publication have all succeeded. The final job
+summarizes each result. Marketplace publication is a separate step; a successful
+workflow does not confirm a Marketplace listing.
 
 For new scanner releases, `node-github-release` publishes the matching Action
 before starting the Debian and Wolfi builders. The Action distribution records
@@ -478,8 +478,8 @@ from the repository. Omit the version to check `latest`.
 ## Recover or repair a release
 
 Do not retarget a release tag or publish a second package under the same
-version. The workflows are designed to recover from partial publication while
-keeping the original tag and package identity.
+version. The workflows can recover from partial publication while keeping the
+original tag and package identity.
 
 When the package is already published, `node-release` requests **npm** approval
 for **Verify existing npm release**. This job verifies the original archive

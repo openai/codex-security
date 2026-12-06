@@ -215,8 +215,8 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.match(result.logs, /Estimated cost: \$0.1250/);
   assert.equal(result.outputs['estimated-cost'], '0.125');
   assert.ok(result.summary.includes('1,200 input (0 cached) · 50 output'));
-  assert.match(result.logs, /Scan completed\. Findings are reported without failing the job\./);
-  assert.match(result.summary, /\*\*Scan completed\. Findings are reported without failing the job\.\*\*/);
+  assert.match(result.logs, /Scan completed\. Findings are report-only\./);
+  assert.match(result.summary, /\*\*Scan completed\. Findings are report-only\.\*\*/);
 });
 
 test('findings below the threshold pass with an explicit outcome', async (t) => {
@@ -607,7 +607,7 @@ test('missing optional CLI SARIF preserves a successful scan and uploads the rem
   assert.match(result.logs, /::warning::SARIF report is unavailable; scan results and other reports are still available\./);
   assert.match(result.logs, /^::warning .*file=src\/extract\.py/m);
   assert.doesNotMatch(result.logs, /::error::/);
-  assert.match(result.summary, /\*\*Scan completed\. Findings are reported without failing the job\.\*\*/);
+  assert.match(result.summary, /\*\*Scan completed\. Findings are report-only\.\*\*/);
   assert.match(result.summary, /SARIF report is unavailable/);
 });
 

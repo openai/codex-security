@@ -164,7 +164,7 @@ const openSchema = {
   targetSummary: requiredText
     .max(2400)
     .optional()
-    .describe("Optional bounded target/security context."),
+    .describe("Brief context about the target or security work."),
   targetTitle: requiredText
     .max(200)
     .optional()
@@ -1021,7 +1021,7 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Start or Join Codex Security Deep Scan",
       description:
-        "Run or rejoin independent Standard security scans and return their deduplicated findings. Pass scanId and its handoffClaimToken to resume, or targetPath to start headlessly. The coordinator finalizes the parent even if this caller detaches. For an SDK-registered scan it returns the aggregate to the SDK for finalization. Follow the returned instructions for the authoritative scanId, scanDir, and manifestPath.",
+        "Run or rejoin repeated Standard security scans and return their findings grouped by matching issue. Pass scanId and its handoffClaimToken to resume, or targetPath to start headlessly. The coordinator finalizes the parent even if this caller detaches. For an SDK-registered scan it returns the aggregate to the SDK for finalization. Follow the returned instructions for the authoritative scanId, scanDir, and manifestPath.",
       inputSchema: startDeepScanSchema,
       annotations: writingAnnotations,
       _meta: modelActionMeta,
@@ -1350,7 +1350,7 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Cancel Codex Security Scan",
       description:
-        "Stop a running scan from its owning Codex thread, prevent further progress or completion updates, and cancel any active deterministic Deep Scan SDK workers.",
+        "Stop a running scan from its owning Codex thread, prevent further progress or completion updates, and cancel any active Deep Scan SDK workers.",
       inputSchema: scanSchema,
       annotations: destructiveAnnotations,
       _meta: modelActionMeta,
@@ -1373,7 +1373,7 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Cancel Codex Security Scan From App",
       description:
-        "App-only. Stop a running scan from the native Codex Security workbench, prevent further progress or completion updates, and cancel any active deterministic Deep Scan SDK workers.",
+        "App-only. Stop a running scan from the native Codex Security workbench, prevent further progress or completion updates, and cancel any active Deep Scan SDK workers.",
       inputSchema: scanSchema,
       annotations: destructiveAnnotations,
       _meta: appMeta,
@@ -1386,7 +1386,7 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Recover Codex Security Scan Results",
       description:
-        "App-only. Explicitly validate and republish retained checkpoints for one stopped scan, updating its artifacts, finding index, and counts.",
+        "App-only. Validate and republish retained checkpoints for a failed, non-canceled scan, updating its artifacts, finding index, and counts.",
       inputSchema: scanSchema,
       annotations: destructiveAnnotations,
       _meta: appMeta,

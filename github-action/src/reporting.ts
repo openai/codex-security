@@ -19,7 +19,7 @@ export function resultTitle(result: ScanResults, inputs: Inputs): string {
   if (result.scanStatus !== 'completed') return 'Scan could not complete.';
   if (result.reportStatus === 'failed') return 'Scan completed, but required reporting failed.';
   if (result.policyStatus === 'failed') return 'Scan completed. Findings meet the configured failure threshold.';
-  if (inputs.failOnSeverity === 'none') return 'Scan completed. Findings are reported without failing the job.';
+  if (inputs.failOnSeverity === 'none') return 'Scan completed. Findings are report-only.';
   return 'Scan completed. No findings meet the failure threshold.';
 }
 export function resultSummary(result: ScanResults, inputs: Inputs, target: Target, artifactUrl?: string): string {
@@ -39,9 +39,9 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
     `**Commit:** <code>${target.scannedSha}</code>`,
     `**Configured provider:** <code>${esc(inputs.provider)}</code> · **Model:** <code>${esc(inputs.model)}</code> · **Reasoning effort:** ${inputs.effort}`,
     `**Tokens:** ${tokens} · **Estimated cost:** ${cost}`,
-    `**Failure threshold:** ${inputs.failOnSeverity === 'none' ? 'report-only findings' : inputs.failOnSeverity + ' and above'}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
+    `**Failure threshold:** ${inputs.failOnSeverity === 'none' ? 'none (findings are report-only)' : inputs.failOnSeverity + ' and above (findings fail the Action)'}. Scanner and required reporting errors also fail the Action.`,
     ...(inputs.maxCost !== undefined ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : []),
-    'Applicable root and nested SECURITY.md policy is discovered by the scanner.',
+    'The scanner uses applicable root and nested SECURITY.md guidance.',
   ];
   if (result.scopeLimitations?.length) {
     parts.push('**Scope limitations**\n\n' + result.scopeLimitations.map(note => `- ${esc(note)}`).join('\n'));
@@ -53,8 +53,8 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
     parts.push(`<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>\n\n<code>${esc(finding.path ?? 'No source location')}:${finding.startLine ?? '?'}</code>\n\n<pre>${esc(finding.summary, 1200)}</pre>`);
   }
   const additional = result.findings.length - 30;
-  if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? 'finding is' : 'findings are'} available in the JSON/SARIF reports.`);
-  parts.push('Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.');
+  if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? 'finding is' : 'findings are'} available in the JSON report and any available SARIF report.`);
+  parts.push('Use the Action outputs to locate available JSON and SARIF reports. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.');
   // GitHub check output is byte bounded. Truncate at UTF-8 boundaries.
   return Buffer.from(parts.join('\n\n')).subarray(0, 58_000).toString('utf8').replace(/\uFFFD$/, '');
 }

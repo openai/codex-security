@@ -365,6 +365,7 @@ interface ScanCostTrackerOptions {
 export interface ScanUsageMeasurement {
   usage: Readonly<ScanTokenUsage> | null;
   cost: Readonly<ScanCost> | null;
+  /** Completeness of usage collection across sessions, not source-code coverage. */
   coverage: "complete" | "partial" | "unavailable";
   observedAt: string;
   threadCount: number;

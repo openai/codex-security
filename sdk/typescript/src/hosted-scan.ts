@@ -219,7 +219,7 @@ export interface HostedScanOptions {
   onEvent?: (event: ScanExecutionEvent) => void;
 }
 
-/** One invocation, with only scan-domain state. The host decides retry/reconciliation. */
+/** Run one hosted Standard scan. The host manages retries and reconciles its execution records. */
 export function runHostedScan(
   value: HostedScanInput,
   options: HostedScanOptions,

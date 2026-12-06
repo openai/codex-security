@@ -34,7 +34,9 @@ export async function installManagedHook(
   }
 
   const refuse = () =>
-    new Error(`A pre-commit hook already exists at ${hook}.`);
+    new Error(
+      `A pre-commit hook already exists at ${hook}. Review it before installing another hook.`,
+    );
   const templates = REPORTABLE_SEVERITIES.flatMap((level) => [
     header + unset + scan(command, level),
     header +

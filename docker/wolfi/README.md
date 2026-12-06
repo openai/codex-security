@@ -1,11 +1,11 @@
 # Wolfi scanner image
 
-Each new scanner release includes a Linux amd64 Wolfi image.
-[melange](https://github.com/chainguard-dev/melange) creates the scanner APK.
-[apko](https://github.com/chainguard-dev/apko) assembles it
-with packages from the [public Wolfi repository](https://github.com/wolfi-dev/os).
-The image uses the same entrypoint, UID/GID 10001, and `/input`, `/output`, and
-`/state` directories as the Debian image.
+Each new scanner release includes a Linux amd64 Wolfi image. The build uses
+[melange](https://github.com/chainguard-dev/melange) to create the scanner APK
+and [apko](https://github.com/chainguard-dev/apko) to assemble the image with
+packages from the [public Wolfi repository](https://github.com/wolfi-dev/os).
+It shares the Debian image's entrypoint, UID/GID 10001, and `/input`, `/output`,
+and `/state` directories.
 
 To run a published version on amd64, select the Wolfi digest for your scanner
 version in the container release summary. Use
@@ -55,13 +55,12 @@ docker/wolfi/tests/smoke.sh codex-security:wolfi-amd64
 sudo apparmor_parser --skip-cache --remove docker/codex-security.apparmor
 ```
 
-A successful smoke test exits with status 0. It uses the repository's seccomp
-profile with a read-only root filesystem, no capabilities, and no external
-network. It exercises the CLI, the bundled plugin,
-artifact and SARIF output, saved history, and a model turn against a loopback
-fixture. It also checks that a sandboxed child can read the test repository but
-cannot modify it. A real scan needs a compatible model endpoint; the image
-does not include a model.
+The smoke test exits with status 0 on success. With the repository's seccomp
+profile, a read-only root filesystem, no capabilities, and no external network,
+it checks the CLI, bundled plugin, artifact and SARIF output, saved history, and
+a model turn against a loopback fixture. It also checks that a sandboxed child
+can read but cannot modify the test repository. For a real scan, configure a
+compatible model endpoint; the image does not include a model.
 
 ### Test an offline melange build
 

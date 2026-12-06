@@ -1,18 +1,21 @@
 # Hosted patching and fix verification
 
-`runHostedRemediation(input, { executor, signal, onEvent })` runs one patch or
-verification using the same skills, prompts, and result schemas as the local
-CLI. It requires a host executor and never starts local inference. This API is
-separate from the Standard scan API and does not create scan/workbench state.
+`runHostedRemediation(input, { executor, signal, onEvent })` generates one
+patch or verifies one fix with your host's executor. It uses the same skills,
+prompts, and result schemas as the local CLI, without starting local inference.
+It is separate from the Standard scan API and creates no scan or workbench state.
 
-The host prepares an isolated checkout, freezes its HEAD, supplies the original
-finding evidence and repository instructions, and enforces the requested
-sandbox. For patching, the agent must edit the supplied checkout and leave its
-changes uncommitted so the host can capture the diff. For verification, the
-host must first apply the exact candidate patch to its recorded base. The API
-does not apply a patch or infer a branch from the finding. It checks HEAD
-before dispatch and before accepting a completed execution. The host checks
-the candidate's bytes/digest and verifies that verification did not change them.
+The host prepares an isolated checkout at a frozen HEAD, supplies the original
+finding evidence and repository instructions, and enforces the requested sandbox.
+
+- For patching, the agent must edit the checkout and leave changes uncommitted so
+  the host can capture the diff.
+- For verification, the host must first apply the exact candidate patch to its
+  recorded base. The API does not apply the patch or infer a branch from the
+  finding. The host checks the candidate's bytes and digest, and confirms that
+  verification did not change them.
+
+The API checks HEAD before dispatch and before accepting completed execution.
 
 In this TypeScript host integration, `executor` is your application's
 `RemediationExecutor`. It runs the request in the prepared checkout and returns
@@ -62,14 +65,15 @@ verification are separate operations.
 Set `verificationMode: "static"` to review attack paths, bypasses, and legitimate
 behavior from source and diffs, without installing dependencies or executing
 builds, tests, reproducers, or the application. Select it for both `patch` and
-`verify` requests when both stages should be static. Use `"standard"` (the default) when runtime checks are appropriate.
+`verify` requests when both stages should be static. Use `"standard"` (the
+default) when runtime checks are appropriate.
 
-Static mode treats validation instructions as source-review questions. Missing
-runtime tooling alone is not a blocker; material proof gaps still produce
-`blocked` or `inconclusive`. Results must cite source evidence and state that
-runtime checks were not performed. Hosts should retain and display the selected
-mode with each attempt. This is an assessment policy; sandbox permissions remain
-unchanged and do not enforce the static scope.
+In static mode, treat validation instructions as questions to answer from source.
+Missing runtime tooling alone is not a blocker, but a material proof gap still
+requires `blocked` or `inconclusive`. Cite source evidence in the result and say
+that runtime checks were not performed. Retain and display the selected mode
+with each attempt. Static mode sets an assessment policy; it does not change
+sandbox permissions or enforce the scope itself.
 
 The executor receives one request with a unique `requestId`, operation,
 repository/revision, identity, finding ID, prompt, model, reasoning effort,
@@ -106,9 +110,10 @@ returns `verification.checks`. The executor's original report, when supplied,
 remains in `execution.finalResponse`. Invalid or contradictory verdicts return
 `INVALID_RESULT` with the execution receipt.
 
-The host owns durable attempts, cancellation/reconciliation, usage, artifact
-storage and publication. No operation publishes a pull request or marks a
-finding closed. Retrying persistence must not resubmit execution.
+The host saves attempts and artifacts, handles cancellation and reconciliation,
+tracks usage, and controls publication. Neither operation publishes a pull
+request or closes a finding. If saving a result fails, retry that write without
+resubmitting execution.
 
 ## JSON-RPC launcher
 

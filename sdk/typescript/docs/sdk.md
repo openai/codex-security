@@ -1,13 +1,13 @@
 # Codex Security SDK guide
 
-Run Codex Security from TypeScript or the command line to find, validate, and fix
-security vulnerabilities in your code. The package includes the Codex runtime,
-security plugin, and TypeScript declarations. It uses ES modules.
+Codex Security can find, validate, and fix vulnerabilities through TypeScript or
+the command line. The package includes the Codex runtime,
+security plugin, and TypeScript declarations, and uses ES modules.
 
 - Scan repositories, selected paths, or Git changes. Deep scans repeat Standard
   scans of the selected scope and merge their findings after each batch.
 - Validate findings, generate patches, and verify existing fixes.
-- Draft security policies and retain threat models.
+- Draft security policies and save threat models.
 - Review saved findings, identify duplicates, classify severity, and suggest owners.
 - Import GitHub code scanning alerts, export SARIF, JSON, or CSV, and publish
   findings to Linear or a findings service.
@@ -15,9 +15,8 @@ security plugin, and TypeScript declarations. It uses ES modules.
   See the [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md) for supported vendors and formats.
 - Automate scans across repositories and project components.
 
-See the [CLI reference](cli.md),
-[findings guide](findings-service.md), or
-[online documentation](https://learn.chatgpt.com/docs/security) for setup and examples.
+The [CLI reference](cli.md), [findings guide](findings-service.md), and
+[online documentation](https://learn.chatgpt.com/docs/security) include more examples.
 
 Before version `1.0.0`, minor releases may change the public API.
 
@@ -68,7 +67,7 @@ If you installed only the SDK locally, sign in from your project directory:
 npx @openai/codex-security login
 ```
 
-In the following CLI examples, replace `cs` with `npx @openai/codex-security`
+In the CLI examples, replace `cs` with `npx @openai/codex-security`
 when using a local SDK installation, including the API-key login example below.
 
 For CI, set `OPENAI_API_KEY` or `CODEX_API_KEY` in the scan process's environment.
@@ -168,8 +167,8 @@ as in the example to enforce a severity threshold.
 
 ### Scan options and output
 
-Pass scan settings as the second argument to `run()`. The following SDK snippets
-assume an open `CodexSecurity` client named `security`; close it when finished.
+Pass scan settings as the second argument to `run()`. These examples assume an
+open `CodexSecurity` client named `security`; close it when finished.
 
 ```ts
 const result = await security.run("/path/to/repository", {
@@ -204,18 +203,19 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 
-Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
-to write `owner-suggestions.json` beside a completed committed Git scan. Project
-files can set `scan.owner_suggestions: true`. The report uses the scan's finding
-IDs and frozen revision; it does not change the sealed findings or assign users.
-Owner failures leave the base scan completed and appear as
-`result.ownerSuggestionsError`; successful reports set `result.ownerSuggestionsPath`.
-The scan records optional owner hints within its existing session and budget.
-Report finalization applies CODEOWNERS and validates Git evidence without another
-model call, including when `maxCostUsd` is set. Missing hints abstain and invalid
-hints produce per-finding errors. Working-tree and directory snapshots are
-unsupported. Explicit owner-only analysis remains available through `suggestOwners`
-and `suggest-owners`, sharing the same evidence validation and report code.
+Set `ownerSuggestions: true`, run `codex-security scan --owner-suggestions`, or
+configure `scan.owner_suggestions: true` in the project file. A completed
+committed Git scan then writes `owner-suggestions.json` using its finding IDs and
+frozen revision. The report does not alter sealed findings or assign users.
+Working-tree and directory snapshots are unsupported.
+
+The scan gathers optional owner hints within its existing session and budget.
+Report finalization applies CODEOWNERS and validates Git evidence without a new
+model call, including when `maxCostUsd` is set. Missing hints abstain; invalid
+hints produce per-finding errors. A report failure leaves the scan completed and
+sets `result.ownerSuggestionsError`; success sets `result.ownerSuggestionsPath`.
+For owner-only analysis, use `suggestOwners` or `suggest-owners`. Both use the
+same evidence validation and report code.
 
 ### Use a validation provider
 
@@ -278,7 +278,7 @@ const result = await security.run("/path/to/repository", {
 
 `DiffTarget.refs()` compares the base with `HEAD` unless you supply `head`.
 The checkout must be clean, complete, and at that head revision.
-Use `DiffTarget.workingTree()` for staged and unstaged changes relative to `HEAD`.
+Use `DiffTarget.workingTree()` for staged, unstaged, and untracked changes relative to the base (default: `HEAD`).
 Diff targets require standard mode.
 
 ### Configure the client
@@ -420,14 +420,14 @@ For `runComponentScans()`, subscribe to `onScanEvent` and select events with
 component scans also emit `deep-progress` events with independent review counts.
 
 Group observations by `scanId`. A completed scan with
-`hasReportableFindings: false` finished with zero reportable findings.
-The field is `null` until that outcome is known. Saved scan history retains
-the lifecycle snapshot after the originating process exits. The snapshot
-includes the launch surface, package and plugin versions when available,
-and whether the scan used a mock. Offline imports appear in history with
-lifecycle mode `import`. Exclude imports and mock scans when counting executed
-scans. For older records, saved recipes identify known imports, mock scans,
-and the plugin version used at launch. Missing fields stay unknown.
+`hasReportableFindings: false` finished with no reportable findings; the field is `null`
+until the outcome is known. Scan history keeps the lifecycle snapshot after the
+process exits, including how the scan was launched, available package and plugin
+versions, and whether it was a mock.
+
+Offline imports use lifecycle mode `import`. Exclude imports and mock scans when
+counting executed scans. For older records, saved recipes identify known imports,
+mock scans, and the plugin version used at launch. Treat missing fields as unknown.
 
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
@@ -638,7 +638,7 @@ Existing files stay unchanged until you review and copy the draft to the
 **Policy target** shown. Scans already use root and component policies; you can
 keep them without generating new ones.
 
-The SDK provides `generatePolicy()`, `preflightPolicy()`, and `previewPolicy()`. See
+From the SDK, use `generatePolicy()`, `preflightPolicy()`, or `previewPolicy()`. See
 [policy generation](cli.md#generate-a-security-policy) for SDK examples,
 policy locations and reporting instructions, headless use, and saved artifacts.
 
@@ -698,8 +698,7 @@ In Codex desktop or the interactive Codex CLI, ask:
 > recorded assignee, patch links, verification results, and latest scan status.
 > Do not change anything.
 
-After completing connection setup, the same host connection can be used by
-`codex exec`:
+After setup, use the same host connection with `codex exec`:
 
 ```bash
 codex exec --ephemeral --json -s read-only 'Use $codex-security:cloud-findings to read findings and the latest scan status for example/security-demo in my selected workspace. Inspect one finding and its report. If the workspace or repository is ambiguous, explain the required selection and stop. Do not change anything.'
@@ -717,17 +716,16 @@ and does not describe failed or unfinished scans as clean.
 
 ### Publish findings to Cloud
 
-Use `publish scan --to cloud` for completed Codex Security scans or a Codex
-Security findings CSV. Preview either input offline with `--dry-run`. Uploads
-require a file-backed ChatGPT login. [Cloud publication](cli.md#publish-completed-scans)
-
-For a report exported by a scanner, see [Import external findings](#import-external-findings).
-For issue tracking, see [Linear publication](cli.md#publish-completed-scans-to-linear).
+`publish scan --to cloud` accepts completed Codex Security scans or a Codex
+Security findings CSV. Preview either input offline with `--dry-run`; uploading
+requires a file-backed ChatGPT login. See [Cloud publication](cli.md#publish-completed-scans)
+for details, [Import external findings](#import-external-findings) for scanner
+reports, or [Linear publication](cli.md#publish-completed-scans-to-linear) for issue tracking.
 
 ### Import external findings
 
-For an agent-written parser, use the normalized import API. Pass an absolute
-checkout path, a stable source namespace and the repository URL when known.
+An agent-written parser can use the normalized import API. Pass an absolute
+checkout path, a stable source namespace, and the repository URL when known.
 Count each input occurrence in `read` and supply its evidence or a numbered
 exclusion. Keep the upstream occurrence ID as a string.
 
@@ -775,34 +773,36 @@ console.log(
 );
 ```
 
-Show the user all destinations, findings and exclusions together. For each
-approved group, retain its selection and review ID, then call
-`group.publish(approvedReviewId)`. Check the returned status, receipts and
-per-item errors before proceeding. If a submission is interrupted, reprepare
-that group and subsequent unstarted groups from their saved selections and use
-the original review IDs. Report a terminal partial result with its exclusions
-and errors. If the approved ID was lost or the preview changed, show the new
-preview for review.
-`listLocalFindingPublications({ repository, id })` returns receipts for a
-stored version, including completed private inbox job IDs. Custom provider
-names and Tenable can be used locally. Cloud eligibility follows its provider
-contract and the selected destination.
+Show all destinations, findings, and exclusions together for review. Save each
+approved group's selection and review ID, then call
+`group.publish(approvedReviewId)`. Check its status, receipts, and per-item
+errors before continuing.
 
-For a saved scanner report, call `prepareLocalExternalImport` for a checkout
+If submission is interrupted, prepare that group and any unstarted groups again
+from their saved selections, using the original review IDs. Report a terminal
+partial result with its exclusions and errors. If you lose an approved ID or the
+preview changes, show the new preview for review.
+
+`listLocalFindingPublications({ repository, id })` returns receipts for a
+stored version, including completed private inbox job IDs. Local imports support
+custom provider names and Tenable. Cloud eligibility depends on the provider
+contract and selected destination.
+
+To import a saved scanner report, call `prepareLocalExternalImport` for a checkout
 or `prepareExternalPublication` for a connected Cloud repository. Review the
 returned `preview`, then call `import()` to save locally or `publish()` to
 upload. The [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md)
 list the supported report formats and destinations for each provider.
 
-For a Continuum inbox import, `preview.privateImport.sourceCheckpoint`
+In a Continuum inbox import, `preview.privateImport.sourceCheckpoint`
 identifies the source revision on which the update is based. Call `publish()`
 on the object you reviewed. If Cloud rejects the revision, compare the current
 inbox evidence with a new preview. A preview with `retryOfJobId` and
 `resumed: false` offers a fresh attempt for the full selection. A resumed
 upload retains the approved revision and any prior job ID.
 
-For normalized evidence, use `prepareNormalizedLocalImport(findings, options)`
-or `prepareNormalizedExternalPublication(findings, options)` and review the
+Pass normalized evidence to `prepareNormalizedLocalImport(findings, options)`
+or `prepareNormalizedExternalPublication(findings, options)`, then review the
 preview in the same way. Cloud file imports use `ExternalPublicationOptions`,
 and normalized Cloud imports use `NormalizedExternalPublicationOptions`. Keep
 Cloud receipts and saved requests when retrying an interrupted submission. Use the SDK build that created a pending submission to finish it before upgrading.
@@ -828,10 +828,11 @@ finding evidence does not include the surrounding inventory.
 
 #### Collect and normalize scanner evidence
 
-To collect selected Sonar issues, pass their keys to `collectSonarIssues` in `options.issueKeys`.
-Omit `issueKeys` to collect the project's open security issues. An empty list is rejected.
-If you know the source repository, pass its Git URL in `options.sourceRepositoryUrl`
-to check the Sonar binding before fetching issues.
+To collect selected Sonar issues, pass their keys in `options.issueKeys` to
+`collectSonarIssues`. Omit the option to collect the project's open security
+issues. An empty list is rejected. If you know the source repository, set
+`options.sourceRepositoryUrl` to its Git URL so the collector checks the Sonar
+binding before fetching issues.
 
 For AWS Continuum, use `readContinuumFindings(path, sourceRepositoryUrl)` with a
 saved issue export, single-finding capture, or native finding response. Use
@@ -856,15 +857,14 @@ To prepare a local import, pass `provider: "checkmarx"` and the verified
 Checkmarx findings scoped to one scan and its repository.
 [Checkmarx SAST import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/checkmarx.md)
 
-Use `collectSelectedSemgrepGuardianFindings` with a connected Guardian MCP client to
-[capture selected Code or Supply Chain findings](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#import-selected-guardian-findings) using the user's Guardian sign-in.
-Use `normalizeSelectedSemgrepPlatformFindings` for selected SAST findings from saved
-Semgrep Web API responses. See the [Semgrep SDK example](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#import-selected-semgrep-platform-sast-findings-with-the-sdk).
-Use `selectSemgrepPlatformFindings` to [save a selection for the local CLI](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#existing-platform-findings).
-Use `collectSemgrepPlatformFindings` to [collect one project at an explicit ref](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#collect-a-platform-project-and-branch) for a single product (default `sast`).
+Semgrep has separate APIs for each source:
 
-Use `collectSnykIssues` to [collect existing Open Source or Code issues](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/snyk.md#existing-issues-from-snyk) for local import or Cloud publication.
-For a private repository with a verified SCM, pass its URL and `platform: "gitlab"` or `"github"` in `sourceRepositories` to match standard SSH clone URLs.
+- `collectSelectedSemgrepGuardianFindings` [captures selected Code or Supply Chain findings](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#import-selected-guardian-findings) through a connected Guardian MCP client using the user's Guardian sign-in.
+- `normalizeSelectedSemgrepPlatformFindings` normalizes selected SAST findings from saved Semgrep Web API responses. See the [Semgrep SDK example](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#import-selected-semgrep-platform-sast-findings-with-the-sdk).
+- `selectSemgrepPlatformFindings` [saves a selection for the local CLI](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#existing-platform-findings).
+- `collectSemgrepPlatformFindings` [collects one project at an explicit ref](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#collect-a-platform-project-and-branch) for a single product (default `sast`).
+
+`collectSnykIssues` [collects existing Open Source or Code issues](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/snyk.md#existing-issues-from-snyk) for local import or Cloud publication. To match standard SSH clone URLs for a private repository with a verified SCM, pass its URL and `platform: "gitlab"` or `"github"` in `sourceRepositories`.
 
 To inspect dependency vulnerabilities in a saved Trivy schema-v2 repository or filesystem
 report, call `readTrivyFindings` with the JSON or gzip path. Use `normalizeTrivyFindings`

@@ -1,8 +1,8 @@
 # Telemetry and measurement
 
-Codex Security keeps model-request attribution, native analytics, local usage
-accounting, and host-owned telemetry export separate. It does not configure a new
-remote collector.
+Codex Security keeps model-request attribution, native analytics, and local usage
+accounting separate. Your host controls telemetry export; Codex Security does not
+configure a remote collector.
 
 ## Controls and collection
 
@@ -35,30 +35,32 @@ The [hosted remediation executor](./hosted-remediation.md) owns request
 attribution, durable attempt tracking, and usage reporting for
 `runHostedRemediation`.
 
-Local operational receipts are saved under `telemetry/` in the existing Codex
-Security state directory. These are local history, not an analytics upload.
-Removing that directory removes these receipts and their resume bindings.
-Receipts are never written inside the protected repository; a journal failure
-remains observable and does not override the main operation.
-Retention and remote deletion in a host's collector remain the host's
-responsibility. Existing scan output, diagnostics, and explicit feedback retain
-their existing behavior.
+Local operation receipts are saved under `telemetry/` in the Codex Security
+state directory; they are not uploaded as analytics. Deleting `telemetry/`
+removes the receipts and their resume bindings. Receipts are never written
+inside the protected repository. A journal failure produces a warning without
+overriding the main operation.
+
+The host controls retention and deletion in its remote collector. Scan output,
+diagnostics, and explicit feedback keep their existing behavior.
 
 ## Operation receipts
 
-SDK `run`, `patch`, `validate`, and `generatePolicy` capture an `attempt_started`
-receipt at invocation and one `attempt_finished` receipt on settlement. Local
-initialization can delay start delivery; its occurrence time remains the original
-invocation time. Inference preparation waits for that initialization.
-CLI scans use the SDK path. Standalone CLI patch, validation, verification, and
-patch-risk assessment also record native invocation starts and outcomes. Mock
-scans and preflight-only calls are excluded. Policy generation emits its start to
-observers immediately and buffers disk persistence until policy path validation
-establishes all protected Git stores. Policy attempts rejected before that point
-are observable only through `onTelemetry`; they do not create local state.
-Finding workflows likewise defer persistence until explicit and saved artifact
-paths have been protected. Their journal cannot write into either artifact tree,
-including when the selected artifact directory occupies the journal path.
+SDK `run`, `patch`, `validate`, and `generatePolicy` capture one `attempt_started`
+receipt at invocation and one `attempt_finished` when the operation settles.
+Initialization may delay delivery of the start receipt, but its timestamp remains
+the invocation time. Inference preparation waits for initialization. CLI scans
+use this SDK path; standalone CLI patch, validation, verification, and patch-risk assessment
+also record native invocation starts and outcomes. Mock scans and preflight-only
+calls are excluded.
+
+Policy generation notifies observers immediately but waits to persist its start
+until path validation establishes all protected Git stores. A policy attempt
+rejected before that point is visible only through `onTelemetry` and creates no
+local state. Finding workflows also wait until explicit and saved artifact paths
+are protected. Their journal cannot write into either artifact tree, including
+when the selected artifact directory occupies the journal path.
+
 Each receipt has a schema version, stable event ID, random operation/attempt IDs,
 occurrence and local observation times, command, surface, package version, and
 resume status. Terminal receipts add duration, outcome, a bounded failure category,
@@ -139,13 +141,14 @@ await security.run(repository, {
 
 The observation contains `usage`, `cost`, `coverage`, `observedAt`, measured
 `threadCount`, and `missingThreadCount`. Coverage is `complete`, `partial`, or
-`unavailable`. An incompletely measured thread can contribute to both thread
-counts. Complete coverage means all discovered threads are accounted for;
-descendants absent from native metadata and worker receipts cannot be detected.
-A newly discovered worker can change complete usage to partial. The
-dashboard updates the qualifier and clears unavailable values. Existing
-`onUsage` and `onCost` observers retain their complete-only behavior; budget
-enforcement still uses known spending subtotals.
+`unavailable`; an incompletely measured thread can contribute to both counts.
+Complete coverage accounts for every discovered thread, but cannot detect
+descendants missing from native metadata and worker receipts.
+
+A newly discovered worker can change complete usage to partial. The dashboard
+updates the qualifier and clears unavailable values. `onUsage` and `onCost`
+continue to report complete observations only; budget enforcement still uses
+known spending subtotals.
 
 Coverage applies to the tracked scan threads, including optional owner evidence
 recorded during the scan. Automatic owner reports validate that evidence without

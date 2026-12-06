@@ -122,7 +122,7 @@ export async function runPolicyCommand(
               signal: AbortSignal,
             ) => {
               write(
-                "Answer what you know; leave other answers blank for later review.",
+                "Answer the questions you can. Leave others blank for later review.",
               );
               const answers: string[] = [];
               for (const question of questions) {
@@ -177,7 +177,7 @@ export async function runPolicyCommand(
         write(`Threat model: ${display(draft.threatModelPath)}`);
       if (changed)
         write(
-          "No repository files changed. Review the draft, then copy only SECURITY.md to the Policy target shown.",
+          "No repository files changed. Review the saved draft, then copy SECURITY.md to the policy target listed above.",
         );
     }
     const seconds = Math.max(0, (dependencies.now() - started) / 1000);

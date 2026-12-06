@@ -1,18 +1,18 @@
 # Validation providers
 
 AWS Continuum can assess code findings after a Codex scan finishes. The host
-sends findings to AWS and reads the resulting verdicts and issue scores.
-The sealed source report, Codex severity and `--fail-on-severity` stay unchanged.
-Provider work falls outside Codex cost accounting. Scan cost limits and
-`scan --validate` cannot be combined.
+sends the findings to AWS and retrieves verdicts and issue scores. The sealed
+report, Codex severities, and `--fail-on-severity` result reflect the original
+scan. AWS provider work falls outside Codex cost accounting, so `scan --validate`
+cannot be combined with a scan cost limit.
 
 ## Choose the destination
 
-Install AWS CLI v2.38.5 or later outside the checkout. Configure credentials
-and a Region. Run from a Git repository root. The Continuum environment must
-have exactly one Git source, matching a remote of the checkout, and no S3
-sources. Codex checks the repository before submitting. It cannot establish
-that the deployed revision matches the scanned source.
+Run from the Git repository root with AWS CLI v2.38.5 or later installed outside
+the checkout, credentials configured, and an AWS Region selected. The Continuum
+environment must contain exactly one Git source matching a checkout remote and
+no S3 sources. Codex checks the source configuration before submitting, but
+cannot verify that the deployed revision matches the scanned source.
 
 Select a trusted [project file](project-configuration.md#validation-provider-settings)
 explicitly. Check the AWS account, environment and Region before starting.
@@ -26,12 +26,13 @@ scan:
       aws_region: us-east-1
 ```
 
-AWS receives the repository, finding identifiers, titles, summaries, severities,
-CWEs when available, and paths and line ranges. These fields may contain
-sensitive information. Posture questions and other deferred work are excluded.
-By default the local validation method and summary stay on the host. Setting
-`include_local_validation: true` under `continuum` sends both in full, including
-any secrets in them. Oversized findings fail individually.
+AWS receives the repository, finding IDs, titles, summaries, severities, CWEs
+when available, and code paths and line ranges. Review these fields for sensitive
+information. Posture questions and deferred work are excluded. By default, the
+local validation method and summary stay on the host. Set
+`include_local_validation: true` under `continuum` only if you intend to send
+both in full, including any secrets they contain. Oversized findings fail
+individually.
 
 ## Start a scan
 
@@ -44,30 +45,33 @@ if none is configured. `--validate=NAME` selects a validation provider.
 `--provider` selects the inference provider. SDK callers can use
 [`validate()`](../sdk/typescript/docs/sdk.md#use-a-validation-provider).
 
-For automatic submission from the plugin, install the packaged plugin or
-build it from the full checkout with SDK dependencies installed. Select the
-file in scan setup or explicitly request it.
+For automatic submission, use the packaged plugin or build it from the full
+checkout with SDK dependencies installed. Select the project file in scan setup
+or name it in your request:
 
 > Scan this repository for security issues using codex-security.yaml.
 
-Review the destination in setup. The plugin saves the selection before the
-scan and submits the findings automatically after sealing. Rejoining keeps
-the saved settings. If the scan opted into sending local validation text and
-you explicitly select a file on rejoin, the file must still opt in for the
-same provider, environment, Region and profile. A conflict or unreadable file
-disables automatic submission for this scan, including later completion by
-the original caller. For a running Deep Scan, the rejoin returns a notice
-immediately. Rejoin by scan ID alone to wait for the local result.
-A batch already uploading may finish. Finish
-locally and use `validate --scan` to submit the findings you review. Omit
-the file on rejoin to retain the original grant when recovering a scan.
-A standalone plugin source build has no AWS provider.
+After you review the destination in setup, the plugin saves it and submits
+findings automatically once the scan report is sealed. Rejoining uses the saved
+settings.
+
+If the scan was allowed to send local validation text, rejoining by scan ID
+alone retains that permission. To retain it when you explicitly select a project
+file on rejoin, the file must set `include_local_validation: true` for the saved
+provider, environment, Region, and profile. A conflicting or unreadable file
+disables automatic submission for the scan, even if the original caller later
+completes it. An upload already in progress may finish.
+
+If this happens during a Deep Scan, the rejoin returns a notice immediately.
+Rejoin by scan ID alone to wait for the local result. After reviewing the
+findings, use `validate --scan` to submit them. A standalone plugin source
+build has no AWS provider.
 
 ## Review a saved scan before sending
 
-Run the scan without provider validation first. From the original checkout,
-find the scan, inspect its occurrence IDs, then review the full sealed
-findings. Keep the export private.
+To review findings before submission, run the scan without provider validation.
+From the original checkout, find the scan and inspect its occurrence IDs and full
+sealed findings. Keep the export private.
 
 ```sh
 codex-security scans list --json
@@ -82,16 +86,16 @@ directory. Use an explicit scan ID for retries. New submissions require
 the registered scan and the original source snapshot. A receipt allows
 polling an accepted finding after the checkout changes.
 
-The command returns `schemaVersion`, `scanId`, `status` and `items` in JSON.
-Check `status` even on exit code 0. An inconclusive verdict can be incomplete
-without a transport error. Exit code 1 can indicate a failure for just one
-finding. Check its `findingId` before assuming the upload failed.
+The JSON result includes `schemaVersion`, `scanId`, `status`, and `items`. Check
+`status` even when the command exits with code 0: an inconclusive assessment can
+still be incomplete. Exit code 1 may mean only one finding failed. Check that
+item's `findingId` to see whether AWS accepted the upload.
 
 ## Read the results
 
-Scan completion writes `validation.md` and `validation.json` beside the scan
-report. Treat them as sensitive. Read the detailed records in `items` for
-the exact identity, evidence, timestamps and disposition of each finding.
+When a scan completes, Codex writes `validation.md` and `validation.json`
+beside the scan report. Treat both as sensitive. Inspect `items` for each
+finding's identity, evidence, timestamps, and disposition.
 
 | Question                                  | What to check                                                                                                                                                                                     |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -102,10 +106,10 @@ the exact identity, evidence, timestamps and disposition of each finding.
 | What did AWS say about the issue?         | `issueVerdict` can differ from a finding verdict. `providerSeverity` is the issue severity. `reachableFromAttacker` describes the issue. An absent value means unknown.                           |
 | How old is the evidence?                  | See `validationArtifactId`, `scoringArtifactId` and `freshness`. `joinedValidatedIssue` indicates pre-existing issue validation. A recent timestamp does not establish the deployed revision.     |
 
-Codex checks issue membership and reads validation runs newest first.
-When applicable runs share the newest timestamp, Codex defers the verdict.
-Retry after a newer run appears. While a finding is being submitted or
-validated, only current evidence specific to that finding can end polling.
+Codex checks issue membership and reads validation runs newest first. If
+applicable runs share the newest timestamp, Codex defers the verdict. Retry
+once a newer run appears. While a finding is being submitted or validated,
+only current evidence specific to that finding can end polling.
 It skips bundles explicitly for other findings when looking for a member
 result. A newer failed or partial run for the issue takes precedence over
 an older conclusive member result. A reason labelled `FINDING` comes from
@@ -142,15 +146,15 @@ Completion retries pending items and keeps finished assessments. If
 `status` is `incomplete` and `retryable` is false, check the individual
 run statuses before deciding how to proceed.
 
-A missing code location or oversized document sets `invalidInput` on the
-item. No upload was attempted for that item. Completion skips it on retry.
-Correct the input and rescan instead of editing sealed findings.
-If local validation text pushed the document over the limit, submit the
-selected occurrence with `include_local_validation` disabled.
+A missing code location or oversized document sets `invalidInput` on the item.
+Codex does not upload that item and skips it on retry. If local validation text
+caused the size limit, disable `include_local_validation` and submit the selected
+occurrence again. Otherwise, correct the input and rescan. Do not edit sealed
+findings.
 
-After a finding loses its issue membership, `issueUnlinked` stays true
-until validation can confirm the link again. An issue ID shown with that
-flag identifies the issue reported by the finding. Its evidence is withheld.
+If a finding loses its issue membership, `issueUnlinked` stays true until
+validation confirms the link again. While that flag is set, the displayed issue
+ID is the issue reported by the finding; Codex withholds its evidence.
 
 For a CLI retry, repeat `validate --scan` with the same ID, project file
 and affected occurrence IDs. Read the new result on stdout. The CLI saves

@@ -1,20 +1,11 @@
 # Contributing
 
-Start with the [source map](#where-to-make-a-change) for a code or documentation change. For a bug or feature request, [search existing issues](https://github.com/openai/codex-security/issues) first. Report vulnerabilities through the [security policy](SECURITY.md).
+Start with [Where to make a change](#where-to-make-a-change) for source locations and checks. If you're filing a bug or feature request, [search existing issues](https://github.com/openai/codex-security/issues) first. Report vulnerabilities privately through the [security policy](SECURITY.md).
 
 ## Where to make a change
 
-Start with the owner of the behavior, then follow its callers when the change
-crosses a process, persistence, or package boundary.
-
-Keep evidence criteria, scope, and user choices in the skill. When the executor
-or caller already knows which instructions apply, supply those instructions at
-invocation. Native skills and the SDK share the
-[runtime instruction selector](plugins/codex-security/references/skill-runtime.md).
-Add a command topic to the selector and to both [shell catalogs](plugins/codex-security/templates/skill-runtime/).
-Use a level-two heading for each topic. Text before the first heading applies
-to every topic in that catalog. Exercise the command on its supported platforms.
-For scan workflow changes, check SDK custom validation against the installed skill.
+Start in the module that implements the behavior. Follow its callers if the
+change affects another process, stored state, or package.
 
 | Change                                          | Source to start with                                                                                                                                                                                                                   | Relevant checks                                                                                                                                                                                                                                         |
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -28,25 +19,34 @@ For scan workflow changes, check SDK custom validation against the installed ski
 | Markdown report rendering                       | [Scan report projection](plugins/codex-security/scripts/report_projection.py) and [threat-model projection](plugins/codex-security/scripts/threat_model_projection.py)                                                                 | [Report tests](plugins/codex-security/tests/test_report_projection.py) and [threat-model tests](plugins/codex-security/tests/test_threat_model_projection.py)                                                                                           |
 | Packaged plugin contents                        | [Plugin manifest](plugins/codex-security/plugin-files.json) and [SDK plugin builder](sdk/typescript/scripts/build-plugin.mjs)                                                                                                          | [Package inspection and installed consumers](sdk/typescript/TESTING.md)                                                                                                                                                                                 |
 
-The SDK routes selected stored-finding and classification commands to the Node
-helper; scan lifecycle commands still use the Python workbench. Trace the
-specific command before changing either implementation. Shared Deep Scan
-behavior belongs in the plugin engine, with adapter changes in the MCP server
-or SDK only when their entrypoint behavior differs.
+For skill changes, keep evidence criteria, scope, and user choices in the skill.
+If the executor or caller knows which instructions apply, pass them when invoking
+it. Native skills and the SDK share the
+[runtime instruction selector](plugins/codex-security/references/skill-runtime.md).
+When adding or changing a command topic, update the selector and both
+[shell catalogs](plugins/codex-security/templates/skill-runtime/). Use a
+level-two heading for each topic; text before the first heading applies to every
+topic in the catalog. Exercise the command on its supported platforms. For scan
+workflow changes, check SDK custom validation against the installed skill.
+
+The SDK routes some stored-finding and classification commands to the Node
+helper. Scan lifecycle commands use the Python workbench. Trace the command you
+are changing before editing either implementation. Put shared Deep Scan behavior
+in the plugin engine; change the MCP or SDK adapter when an entrypoint needs
+different behavior.
 
 ## How this repository works
 
-`plugins/codex-security/` is the canonical source for the Codex Security
-plugin. Make plugin changes there.
+Make plugin changes in `plugins/codex-security/`, the source for the Codex
+Security plugin.
 
 To inspect the bundled npm plugin, run `pnpm --dir sdk/typescript run build:plugin` from the repository root. The build writes `sdk/typescript/_bundled_plugin/`. Packaging also generates this directory during `prepack`. Edit the plugin source and leave generated files out of commits.
 
-Compact artifact contracts are authored in `plugins/codex-security/mcp-app/src/artifact-contracts.ts`, with shared finding and threat-model definitions in `finding-detail-schemas.ts` and `threat-model-schema.ts`.
-Canonical findings, scan-manifest, and coverage exports are defined in `mcp-app/scripts/canonical-schemas.mts`; patch-risk exports and their static type are defined in `mcp-app/src/patch-risk-schema.ts`.
-The corresponding JSON schemas are generated compatibility resources. Canonical runtime validation continues to use the selected plugin's JSON schemas.
-Model-facing MCP schemas are projected by [`artifact-schema-loader.ts`](plugins/codex-security/mcp-app/src/artifact-schema-loader.ts).
-After editing the contracts, run `node plugins/codex-security/mcp-app/scripts/generate-artifact-schemas.mjs`.
-The MCP `typecheck` command checks that the generated resources are current. SDK model generation remains based on the canonical JSON exports.
+For compact artifact contracts, edit `plugins/codex-security/mcp-app/src/artifact-contracts.ts`. Shared finding and threat-model definitions are in `finding-detail-schemas.ts` and `threat-model-schema.ts`. [`artifact-schema-loader.ts`](plugins/codex-security/mcp-app/src/artifact-schema-loader.ts) projects model-facing MCP schemas.
+
+The canonical findings, scan-manifest, and coverage exports are in `mcp-app/scripts/canonical-schemas.mts`; patch-risk exports and their static type are in `mcp-app/src/patch-risk-schema.ts`. Runtime validation uses the selected plugin's JSON schemas.
+
+After changing a contract, run `node plugins/codex-security/mcp-app/scripts/generate-artifact-schemas.mjs`. MCP `typecheck` verifies that generated resources are current. SDK models are generated from the canonical JSON exports.
 
 `pnpm --dir sdk/typescript run generate:models` also copies workbench argument
 encoding and executable path handling from the plugin source into the SDK. Edit the
@@ -83,6 +83,13 @@ customer data, and security findings before posting.
 
 Open an issue describing the problem and the workflow you want to support.
 Use synthetic examples that contributors can reproduce and share publicly.
+
+## Writing documentation
+
+Start with what the reader wants to do or what they can expect to happen. Use
+concrete verbs and direct instructions; show a working example before covering
+edge cases when that helps. Keep commands, defaults, and necessary caveats exact.
+Cut hype, filler, and strings of adjectives that do not add useful information.
 
 ## Report a security issue
 
@@ -160,7 +167,7 @@ exceptions when changing the affected workflows.
 
 CI package builds and npm release validation require the production dependency
 audit to pass. Run it locally with `pnpm --dir sdk/typescript run audit:prod`.
-The existing policy checks production dependencies at the high-severity threshold.
+The audit checks production dependencies at the high-severity threshold.
 Resolve high or critical advisories, or audit service failures, before retrying.
 
 [GitHub Releases](https://github.com/openai/codex-security/releases) is the

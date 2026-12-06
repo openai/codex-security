@@ -1,7 +1,7 @@
 # Import AWS Continuum code issues and findings
 
-Import Continuum issues to create one Codex Security record per issue ARN. The
-issue provides exploitability and severity analysis, supporting details, and an
+Import Continuum issues to create one Codex Security record per issue ARN. An
+issue includes exploitability and severity analysis, supporting details, and an
 initial patch when available.
 
 For follow-up validation of Codex Security scans, see [validation providers](../validation-providers.md).
@@ -38,6 +38,8 @@ The command requires exactly one configured Git repository and records it as
 environment with zero or multiple Git repositories fails before collection.
 The command collects all issue pages, issue details, linked findings, and
 `EVIDENCE` and `VALIDATION_EVIDENCE` attachments across the environment.
+Use it only when that environment-wide read is within the requested scope; the
+collector cannot restrict collection to a single checkout or issue selection.
 It also collects `PATCH` artifacts when Git is the only source. If the environment includes S3 sources,
 use the [selected-finding collector](#collect-a-finding-with-patches) and the
 exact AWS source name to capture patches for the Git repository. Before

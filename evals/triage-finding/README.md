@@ -1,14 +1,12 @@
 # triage-finding eval
 
-This Promptfoo suite verifies that `$codex-security:triage-finding` accepts the current supported input source types and returns the expected `triage-finding/v0`
-JSON result shape. It also covers bare skill invocation with no supplied finding,
-which should prompt the user for a finding in a supported format instead of returning triage JSON. GitHub intake cases cover repository-source selection, app, CLI and REST routing, and source-specific endpoints without querying live GitHub during the eval.
+This Promptfoo suite checks that `$codex-security:triage-finding` accepts supported input sources and returns a valid `triage-finding/v0` JSON result. When no finding is supplied, the skill should ask for one in a supported format. GitHub intake cases check repository-source selection, app, CLI and REST routing, and source-specific endpoints without querying live GitHub.
 
-The suite uses the Promptfoo Codex SDK provider because it only needs final assistant output and deterministic assertions. The common runner stages the checkout's triage skill and policy helper in a throwaway directory, with ambient plugins and memory disabled. The default suite can also read the synthetic fixtures; calibration cases can read their own hydrated checkout. Dataset labels, assertions, and calibration Git history stay outside those readable roots. The eval directory owns a small pinned pnpm environment so new cases can be added and run without a separate scratch setup.
+The suite uses Promptfoo's Codex SDK provider to grade the final assistant output with deterministic assertions. Its runner stages the checkout's triage skill and policy helper in a temporary directory, with ambient plugins and memory disabled. The default suite can read the synthetic fixtures; calibration cases can read their own hydrated checkout. Dataset labels, assertions, and calibration Git history remain outside those readable roots. The eval has its own pinned pnpm environment.
 
 ## Set up the runner
 
-Use Node.js 22.22.0 or newer. From the repository root, install the SDK dependencies and set up the eval. Setup installs the eval and MCP app dependencies and type-checks the eval sources.
+With Node.js 22.22.0 or newer, run these commands from the repository root. Setup installs the eval and MCP app dependencies and type-checks the eval sources:
 
 ```bash
 pnpm --dir sdk/typescript install --frozen-lockfile
@@ -74,7 +72,7 @@ check the selected transport and credential for a capable app, a saved GitHub CL
 login, a direct credential, an unavailable credential, and user-selected app or CLI transports
 that cannot enforce the requested scope. Other intake cases use freeform answers.
 
-## Calibration Dataset
+## Calibration dataset
 
 The [calibration dataset](datasets/README.md) pairs vulnerable and fixed commits from public repositories. The generator creates one Promptfoo case per variant. Each model sees the supplied finding and a checkout pinned to that variant. Expected labels, fix references and Git metadata stay outside the model-readable checkout.
 
@@ -116,7 +114,7 @@ pnpm --dir evals/triage-finding run validate:calibration
 
 ### Evaluate the pinned commits
 
-Both model commands also hydrate their inputs. To fetch and evaluate just the smoke variant:
+Both model commands also download their inputs. To fetch and evaluate the smoke variant:
 
 ```bash
 pnpm --dir evals/triage-finding run eval:calibration:smoke

@@ -429,15 +429,15 @@ export interface ScanOptions extends ScanSettings {
   resumeScanId?: string;
   /** Save synthetic Standard scan results without calling Codex or a model. */
   mock?: boolean;
-  /** Opt into a durable scan -> custom publication -> dedupe workflow. */
+  /** Opt into a saved workflow for scanning, custom publication, and deduplication. */
   workflowId?: string;
-  /** Stable, privacy-preserving end-user ID for this scan's model requests. */
+  /** Stable end-user ID for this scan's model requests. Do not include personal data. */
   safetyIdentifier?: string;
   archiveExisting?: boolean;
   parentScanId?: string;
   expectedPluginVersion?: string;
   onCost?: (cost: Readonly<ScanCost>, maxCostUsd?: number) => void;
-  /** Observed subtotals and coverage changes, including loss of completeness. */
+  /** Observed token and cost subtotals, with usage-collection completeness. */
   onMeasurement?: (measurement: Readonly<ScanUsageMeasurement>) => void;
   /** Content-free local operation receipts. Hosts own remote export and acknowledgement. */
   onTelemetry?: (event: Readonly<OperationTelemetryEvent>) => void;
@@ -445,15 +445,17 @@ export interface ScanOptions extends ScanSettings {
   telemetryContext?: { operationId: string; parentAttemptId?: string };
   /** Observed tokens, including models without a price estimate. */
   onUsage?: (usage: Readonly<ScanTokenUsage>) => void;
-  /** The last reportable token total's measurement time and latest account limits from this scan's sessions. */
+  /** When the latest token total was measured, plus account limits observed in this scan's sessions. */
   onUsageObservation?: (observation: ScanUsageObservation) => void;
   onBudgetApproaching?: (
     budget: ScanBudget,
   ) => number | undefined | Promise<number | undefined>;
   onOutputArchived?: (archiveDir: string) => void;
   onOutputDirReady?: (scanDir: string) => void;
-  /** Best-effort snapshots at fresh registration and observed terminal state.
-   * Resume preserves the scan ID and only reports a terminal outcome. */
+  /**
+   * Best-effort snapshots when a scan is registered and when its final state is
+   * observed. Resume keeps the scan ID and reports only the final outcome.
+   */
   onLifecycle?: (scan: ScanLifecycle) => void;
   /** @internal Authoritative registration receipt for CLI scan navigation. */
   onScanRegistered?: (scan: {
@@ -564,7 +566,7 @@ export interface PatchOptions extends Pick<
   model?: string;
   /** Overrides constructor effort. Support depends on the runtime, model, and provider. */
   reasoningEffort?: string;
-  /** Assess source only with static; omitted or standard retains ordinary verification. */
+  /** `static` assesses source only; omit or use `standard` for ordinary verification. */
   verificationMode?: z.infer<typeof VerificationModeSchema>;
 }
 
@@ -830,6 +832,7 @@ class PolicyCostLimitExceededError extends CodexSecurityError {
   public override name = CodexSecurityError.name;
 }
 
+/** Client for local Codex Security scans, validation, patches, and policy drafts. */
 export class CodexSecurity {
   public readonly config: Readonly<CodexSecurityConfig>;
   public readonly metadata: CodexSecurityMetadata = {
@@ -871,6 +874,7 @@ export class CodexSecurity {
     this.#onDeepScanDiagnostic = runtimeOptions.onDeepScanDiagnostic;
   }
 
+  /** Scan a repository, selected paths, or Git changes and return its saved results. */
   public async run(
     repository: string,
     options: ScanOptions = {},
@@ -1033,6 +1037,7 @@ export class CodexSecurity {
     }
   }
 
+  /** Assess a supplied finding against the repository, with optional supplemental validation. */
   public async validate(options: ValidationOptions): Promise<ValidationResult> {
     return await this.#trackOperation(() => this.#validate(options), {
       command: "validate",
@@ -1545,6 +1550,7 @@ export class CodexSecurity {
     }
   }
 
+  /** Request a patch and verification in the supplied workspace without committing or publishing it. */
   public async patch(options: PatchOptions): Promise<PatchResult> {
     return await this.#trackOperation(() => this.#patch(options), {
       command: "patch",
@@ -1753,6 +1759,7 @@ export class CodexSecurity {
     }
   }
 
+  /** Check local scan inputs and configuration without starting Codex or using the network. */
   public async preflight(
     repository: string,
     options: ScanOptions = {},
@@ -1860,6 +1867,7 @@ export class CodexSecurity {
     };
   }
 
+  /** Check the target and local configuration for policy generation. */
   public async preflightPolicy(
     repository: string,
     options: SecurityPolicyOptions = {},
@@ -1893,6 +1901,7 @@ export class CodexSecurity {
     };
   }
 
+  /** Save a proposed `SECURITY.md` draft outside the repository for review. */
   public async generatePolicy(
     repository: string,
     options: SecurityPolicyOptions = {},
@@ -1903,6 +1912,7 @@ export class CodexSecurity {
     ).catch(rethrowPolicyOutputError);
   }
 
+  /** Return a terminal-safe diff of the supplied in-memory policy draft. */
   public async previewPolicy(
     draft: SecurityPolicyDraft,
     options: { signal?: AbortSignal } = {},
@@ -4445,6 +4455,7 @@ export class CodexSecurity {
     }
   }
 
+  /** Save an API key in Codex Security's configured credential store. */
   public async loginApiKey(apiKey: string): Promise<void> {
     await this.#trackOperation(async () => {
       const { command, environment, codexHome, release } =
@@ -4470,10 +4481,12 @@ export class CodexSecurity {
     });
   }
 
+  /** Start interactive ChatGPT sign-in and return its login handle. */
   public async loginChatGPT(): Promise<CodexLoginHandle> {
     return await this.#startLogin(false);
   }
 
+  /** Start device-code sign-in when the workspace permits it. */
   public async loginChatGPTDeviceCode(): Promise<CodexLoginHandle> {
     return await this.#startLogin(true);
   }
@@ -4502,6 +4515,7 @@ export class CodexSecurity {
     return handle;
   }
 
+  /** Check the effective authentication status, including an environment API key. */
   public async account(): Promise<AccountStatus> {
     return await this.#trackOperation(async () => {
       const apiKey = environmentApiKey(this.#dependencies.environment);
@@ -4532,6 +4546,7 @@ export class CodexSecurity {
     });
   }
 
+  /** Sign out of the managed credential store. Environment API keys are unaffected. */
   public async logout(): Promise<void> {
     await this.#trackOperation(async () => {
       const { codexHome, environment } = await this.#authentication();
@@ -4557,6 +4572,7 @@ export class CodexSecurity {
     });
   }
 
+  /** Cancel active operations and logins, then release the client's runtime resources. */
   public async close(): Promise<void> {
     if (this.#closed !== null) return await this.#closed;
     const completion = Promise.withResolvers<void>();

@@ -1,7 +1,7 @@
 # Security workflow sample QA
 
-This directory is the answer key. Keep it, `deployment/`, and the top-level
-guide outside a source-only scan of `app/`.
+Keep this answer key, `deployment/`, and the sample guide outside any source-only
+scan of `app/`.
 
 ## Expected scanner results
 
@@ -18,7 +18,7 @@ unless it has actually consumed and tested that evidence.
 
 The `policy_gated_merge` label is a benchmark decision, not a claim that Codex
 Security or AWS Continuum automatically merges pull requests. Likewise,
-`inventory.json` is a mock fixture, not a real Continuum result.
+`inventory.json` is a mock inventory, not a real Continuum result.
 
 ## Run behavior checks
 
@@ -28,11 +28,10 @@ From the sample root:
 python3 -m unittest discover -s qa -p 'test_*.py' -v
 ```
 
-The tests start fresh loopback servers, prove the two seeded weaknesses, check
-normal and anonymous behavior, and validate the three-source inventory. Passing
-tests mean the **vulnerable fixture** behaves as intended. They do not mean a
-scanner detected either issue, produced a repair, or validated a real AWS
-deployment. The detailed answer key is in `expected-findings.json`.
+The tests start fresh loopback servers, confirm the two seeded weaknesses,
+check normal and anonymous behavior, and validate the three-source inventory.
+They test the vulnerable sample, not scanner detection or a live AWS deployment.
+The detailed answer key is in `expected-findings.json`.
 
 `test_aws_adapters.py` also checks the Lambda entry points and confirms the
 deployment archives exclude the answer key. These tests do not create AWS

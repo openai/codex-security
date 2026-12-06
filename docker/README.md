@@ -1,8 +1,9 @@
 # Container releases
 
-Each scanner release publishes two images to `ghcr.io/openai/codex-security`
-from the same verified npm tarball and runtime dependency lock. Both run the
-scanner CLI and use the runner's local SQLite database for saved-scan deduplication.
+Codex Security publishes Debian and Wolfi scanner images at
+`ghcr.io/openai/codex-security`. Each new scanner release builds both from the
+same verified npm tarball and runtime dependency lock. Both images use the
+runner's local SQLite database to deduplicate saved scans.
 
 | Tag                                       | Image                             | Platforms             |
 | ----------------------------------------- | --------------------------------- | --------------------- |
@@ -10,7 +11,7 @@ scanner CLI and use the runner's local SQLite database for saved-scan deduplicat
 | `X.Y.Z-wolfi-amd64`                       | Wolfi                             | Linux amd64           |
 | `X.Y.Z-wolfi-amd64-rN`                    | Wolfi OS update for scanner X.Y.Z | Linux amd64           |
 
-Version tags are immutable. Only the newest stable Debian release gets `latest`.
+Version tags are immutable. `latest` points to the newest stable Debian release.
 
 - [Run the scanner with Compose](#workflow-runner) to scan a checkout and keep its results.
 - [Verify a Debian image](#image-metadata-and-verification) before deploying it.
@@ -19,17 +20,15 @@ Version tags are immutable. Only the newest stable Debian release gets `latest`.
 
 ## Image metadata and verification
 
-Debian release images include OCI metadata in each platform's image labels and in the
-final multiarchitecture index: title, description, source, license, vendor,
-version, source commit, build timestamp, release notes, and documentation pinned
-to that commit. GHCR reads the multiarchitecture description from the index,
-not from the Dockerfile labels alone.
+Debian images include OCI metadata in the platform labels and multiarchitecture
+index: title, description, source, license, vendor, version, source commit,
+build timestamp, release notes, and documentation pinned to that commit. GHCR
+reads the multiarchitecture description from the index.
 
-The workflow generates metadata once for both architectures, verifies it on the
-published candidate, then signs and promotes that exact digest. Metadata changes
-require a new digest and a new release; existing stable versions are not updated.
-The successful release run's summary includes the digest, supported platforms,
-documentation links, and commands to pull and verify the published image.
+The release workflow generates metadata once for both architectures, verifies it
+on the published candidate, then signs and promotes that digest. Changing
+metadata requires a new release and digest. The successful run's summary lists
+the digest, platforms, documentation, and pull and verification commands.
 
 Replace `VERSION` with an available stable version. Resolve its index digest once
 and use that reference for inspection, verification, and deployment:
@@ -52,8 +51,8 @@ use that filename in the certificate identity. For an older image published from
 a `container-vVERSION` tag, use `refs/tags/container-vVERSION` for both refs
 and pass `--source-digest` with the release commit.
 
-Set `CODEX_SECURITY_IMAGE` to the verified
-`reference` when using Compose. The index selects the native `amd64` or `arm64`
+Set `CODEX_SECURITY_IMAGE` to the verified `reference` when using Compose. The
+index selects the native `amd64` or `arm64`
 image. Its `unknown/unknown` entries contain the per-platform SBOM and build
 provenance; they are not runnable platforms and should not be removed.
 
@@ -82,11 +81,10 @@ docker compose -f compose.runner.yaml pull
 docker compose -f compose.runner.yaml run --rm codex-security login --device-auth
 ```
 
-The `login --device-auth` command above signs the runner in with ChatGPT and
-requires device auth to be enabled in your workspace. If device auth is
-disabled, skip that command and export `OPENAI_API_KEY` or `CODEX_API_KEY` in
-your host shell. Compose passes the key to the runner. Use API keys for
-unattended runs too.
+`login --device-auth` signs the runner in with ChatGPT when device auth is
+enabled for your workspace. Otherwise, export `OPENAI_API_KEY` or
+`CODEX_API_KEY` in the host shell; Compose passes it to the runner. Use an API
+key for unattended runs.
 
 Git authentication uses `GH_TOKEN`/`GITHUB_TOKEN` and optional
 `CODEX_SECURITY_GIT_HOST` settings. Pass only the credentials the runner needs.
@@ -111,11 +109,10 @@ the host directories (default `./results` and `./state`):
 | `/output/.codex-security-state/codex-home` | Wrapper sign-in credentials and private runtime configuration |
 | `/state`                                   | Ambient Codex configuration and credentials imported at setup |
 
-Keep both host mounts across runner replacements. The results mount also holds
-the wrapper's private credential directory. Keep the approved source checkout
-available at the same container path for later source reviews. For example,
-place a checkout under `results/repository`, then scan it with artifacts outside
-the checkout:
+Preserve both host mounts when replacing a runner. The results mount includes
+the wrapper's private credential directory. Later source reviews also need the
+approved checkout at the same container path. For example, put a checkout under
+`results/repository` and keep scan artifacts outside it:
 
 ```bash
 docker compose -f compose.runner.yaml run --rm codex-security \
@@ -148,12 +145,13 @@ and retries.
 
 ### Sandbox and lifecycle
 
-The runner starts with a nonroot user, dropped capabilities,
-no-new-privileges, and the project's seccomp profile. On hosts that restrict
-nested user namespaces, install the [AppArmor profile](../sdk/typescript/docs/cli.md#containerized-bulk-scans)
+The runner starts as a nonroot user with capabilities dropped,
+no-new-privileges enabled, and the project's seccomp profile. On hosts that
+restrict nested user namespaces, install the [AppArmor profile](../sdk/typescript/docs/cli.md#containerized-bulk-scans)
 and add `-f compose.apparmor.yaml` after `-f compose.runner.yaml` in the
-Compose commands. Both files configure the `codex-security` service. Source inspection requires a host that supports
-Bubblewrap and permits its user namespaces.
+Compose commands. Both files configure the `codex-security` service. Source
+inspection requires a host that supports Bubblewrap and permits its user
+namespaces.
 
 The bundled Compose seccomp profile allows direct socket calls for Unix sockets,
 IPv4, IPv6, and the route netlink sockets Bubblewrap uses to configure loopback.

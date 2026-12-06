@@ -373,8 +373,12 @@ function occurrence(entry: Entry | string, root: string) {
   };
 }
 
-/** Import native Trivy dependency occurrences. Local scans require their checkout-relative
- * scan root. The package ecosystem is the PURL type when supplied, otherwise the analyzer. */
+/**
+ * Normalize dependency vulnerabilities from a Trivy schema-v2 report. Supply
+ * the checkout-relative scan root unless the report's remote target and Git
+ * metadata establish a whole-checkout scan. Package ecosystems come from the
+ * PURL type when present, or from the analyzer otherwise.
+ */
 export function normalizeTrivyFindings(
   input: unknown,
   target: ExternalImportTarget = "cloud",
@@ -560,6 +564,7 @@ export function normalizeTrivyFindings(
   return findings;
 }
 
+/** Read a saved Trivy JSON or gzip report and normalize its dependency findings. */
 export async function readTrivyFindings(
   path: string,
   target: ExternalImportTarget = "cloud",

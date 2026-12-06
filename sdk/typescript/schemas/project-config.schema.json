@@ -3,13 +3,13 @@
   "type": "object",
   "properties": {
     "$schema": {
-      "description": "Editor schema URI or relative path. The CLI does not fetch or select a validator from this value.",
+      "description": "Schema URI or path for your editor. The CLI does not fetch it or use it to choose a validator.",
       "type": "string",
       "minLength": 1
     },
     "auth": {
       "default": "auto",
-      "description": "Credential-source choice only; never a credential value.",
+      "description": "Choose where to read credentials. Do not put a credential value here.",
       "type": "string",
       "enum": ["auto", "chatgpt", "api-key"]
     },
@@ -36,7 +36,7 @@
           "type": "boolean"
         },
         "scope": {
-          "description": "One scope variant. Omit for the whole repository. Mode compatibility is checked after overrides.",
+          "description": "Choose paths, a committed diff, or working-tree changes. Omit to scan the whole repository. The selected mode must support the scope after overrides.",
           "anyOf": [
             {
               "type": "object",
@@ -97,17 +97,17 @@
           "items": { "type": "string", "minLength": 1 }
         },
         "knowledge_base": {
-          "description": "Context files or directories, relative to this file. An empty list selects no additional context.",
+          "description": "Context files or directories relative to the project file. An empty list adds no context.",
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
         "instructions_file": {
-          "description": "Additional scan instructions, relative to this file.",
+          "description": "File containing additional scan instructions, relative to the project file.",
           "type": "string",
           "minLength": 1
         },
         "validation_file": {
-          "description": "Custom validation instructions, relative to this file; not supported in active deep scans.",
+          "description": "File containing custom validation instructions, relative to the project file. Not supported in Deep mode.",
           "type": "string",
           "minLength": 1
         },
@@ -138,7 +138,7 @@
           "additionalProperties": false
         },
         "deep": {
-          "description": "Deep defaults; a valid block may be retained while standard mode is selected.",
+          "description": "Settings for Deep mode. You can keep this block in the file when using standard mode.",
           "type": "object",
           "properties": {
             "workers": {
@@ -224,7 +224,7 @@
               "type": "object",
               "properties": {
                 "input": {
-                  "description": "Capture file, directory or glob, relative to this config file.",
+                  "description": "Stack capture file, directory, or glob relative to the project file.",
                   "type": "string",
                   "minLength": 1,
                   "pattern": "\\S"
@@ -261,7 +261,7 @@
       "additionalProperties": false
     },
     "codex": {
-      "description": "Native Codex overrides. Common key types are checked here; existing native and wrapper restrictions still apply.",
+      "description": "Codex configuration overrides. Common keys are type-checked here; Codex and scan restrictions also apply.",
       "type": "object",
       "properties": {
         "model": { "type": "string", "minLength": 1 },
@@ -274,7 +274,7 @@
       "type": "object",
       "properties": {
         "max_cost_usd_per_scan": {
-          "description": "Estimated USD limit per launched scan attempt, not a total batch budget. Omit for no limit.",
+          "description": "Estimated cost limit in USD for each scan attempt. This is not a total batch budget. Omit for no limit.",
           "type": "number",
           "exclusiveMinimum": 0
         }
@@ -285,7 +285,7 @@
       "type": "object",
       "properties": {
         "fail_on_severity": {
-          "description": "Exit threshold; does not filter retained findings. Omit for report-only behavior.",
+          "description": "Fail when a reported finding reaches this severity. All findings are retained. Omit to report without failing on findings.",
           "type": "string",
           "enum": ["critical", "high", "medium", "low"]
         }
@@ -296,7 +296,7 @@
       "type": "object",
       "properties": {
         "directory": {
-          "description": "Artifact directory relative to this file; existing outside-worktree checks still apply.",
+          "description": "Artifact directory relative to the project file. It must be outside the scan target and enclosing Git worktrees.",
           "type": "string",
           "minLength": 1
         }
@@ -322,6 +322,6 @@
     }
   },
   "title": "Codex Security project configuration",
-  "description": "Input schema for explicitly selected YAML or JSON project files. Filesystem, active scan combinations, native configuration, and runtime availability are checked separately.",
+  "description": "Schema for YAML or JSON project files selected by the user. Paths, scan settings, Codex configuration, and runtime availability are checked separately.",
   "$comment": "Generated from ProjectConfigInputSchema. Defaults are annotations; apply defaults only after merging input layers."
 }

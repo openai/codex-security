@@ -1,25 +1,28 @@
 # Codex Security
 
-Codex Security helps you find, investigate, and fix vulnerabilities in your code.
-Use its security workflows in Codex, or automate them with the
-`@openai/codex-security` CLI and TypeScript SDK.
+Codex Security finds and investigates potential vulnerabilities in your code. You
+can use it in Codex, run scans from a terminal, or build security workflows with
+the `@openai/codex-security` TypeScript SDK.
 
 - **In Codex:** [choose a security workflow](docs/agent-workflows.md).
 - **In a terminal:** [install the CLI and scan your repository](#quick-start).
-- **In automation:** use the [TypeScript SDK](#typescript-sdk) or
+- **In CI or your own tools:** use the [TypeScript SDK](#typescript-sdk) or
   [GitHub Action](#github-actions).
 
 ## Features
 
-- Scan repositories, selected paths, or Git changes. Deep scans repeat Standard scans and return their deduplicated findings.
-- Validate candidate findings, generate patches, and verify existing fixes.
-- Draft `SECURITY.md` policies and save threat models for later review.
-- Browse saved scans and findings, identify duplicates, assess severity against
-  your own rubric, and suggest owners from source and Git history.
-- Preview third-party scanner findings, save them locally, or publish supported reports to Codex Security Cloud. [Scanner import guides](docs/scanner-imports/README.md).
-- Track findings in Linear, Jira, or GitHub, publish completed scans, or export SARIF, JSON, and CSV. [Integration workflows](docs/plugin-connectors.md).
-- Automate scans across repositories or project components, including in CI and
-  containers.
+- Scan a repository, selected paths, or Git changes. Deep scans repeat Standard
+  scans and merge related findings, retaining the original observations.
+- Validate findings, generate patches, and verify fixes.
+- Draft a `SECURITY.md` policy and save threat models for review.
+- Review scan history, classify severity with your own rubric, and suggest
+  owners from source code and Git history.
+- Preview third-party findings and save them locally. For supported report formats,
+  you can also publish findings to Codex Security Cloud; see the
+  [scanner import guides](docs/scanner-imports/README.md).
+- [Track findings](docs/plugin-connectors.md) in Linear, Jira, or GitHub, or
+  export findings as SARIF, JSON, or CSV.
+- Run scans across repositories and components, in CI, or in containers.
 
 ## Use in Codex
 
@@ -29,15 +32,14 @@ then ask:
 > Run a Codex Security scan on this repository, focusing on authentication and
 > authorization. Return the saved report, source evidence, and coverage limits.
 
-A completed scan saves a report and findings. Read the report for source
-evidence and exclusions, then request a patch or ask Codex to verify an
-existing fix. See the [agent workflow guide](docs/agent-workflows.md) for setup,
-task selection, and recovery.
+Review the saved report for findings and evidence, and the scan manifest for
+scope and exclusions. You can then ask Codex to patch a finding or verify a fix.
+More setup and follow-up examples are in [Security workflows in Codex](docs/agent-workflows.md).
 
 ## Quick start
 
-Requires Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, and Python 3.10+.
-Python 3.10 also requires `tomli`.
+You need Node.js 22.x (22.13.0 or later), 24.x, or 26.x, plus Python 3.10 or
+later. Python 3.10 also requires `tomli`.
 
 Install the CLI globally and sign in:
 
@@ -52,18 +54,21 @@ Run your first scan from the repository directory:
 cs scan .
 ```
 
-When the scan completes, open the Markdown file at the **REPORT** path in the
-terminal. Run `cs scans show` from the same repository to find its latest
-completed scan again. See [scan scope and follow-up work](sdk/typescript/docs/cli.md#understand-scan-scope-and-follow-up-work)
-for how to interpret exclusions in the report.
+Open the Markdown file at the **REPORT** path printed in your terminal. The
+report contains the findings, and the manifest records requested and additional
+path exclusions. Review reports and logs before sharing them because they can
+contain source code, credentials, and vulnerability details. To return to the
+latest completed scan, run `cs scans show` from the same repository. See
+[scan scope and follow-up work](sdk/typescript/docs/cli.md#understand-scan-scope-and-follow-up-work)
+for how to interpret the result.
 
 `cs` and `codex-security` run the same CLI. If the short name conflicts with
 another command, use `codex-security`. To skip the global install, or if npm
 reports an `EEXIST` conflict, use `npx @openai/codex-security` in place of
 `cs` for both login and scanning.
 
-For CI, set `OPENAI_API_KEY` or `CODEX_API_KEY` in the scan process's environment.
-For a headless machine, see [device or SSH login](sdk/typescript/docs/cli.md#authentication).
+In CI, set `OPENAI_API_KEY` or `CODEX_API_KEY` in the scan process's environment.
+Headless machines can also use [device or SSH login](sdk/typescript/docs/cli.md#authentication).
 
 ### Scan options
 
@@ -83,26 +88,23 @@ cs scan . --diff origin/main
 cs scan . --mode deep
 ```
 
-Use `cs scan . --max-time 15` for an advisory 15-minute Standard investigation
-allowance. See [investigation time](sdk/typescript/docs/cli.md#set-investigation-time)
-for timing semantics and Deep Scan limits.
+`cs scan . --max-time 15` gives a Standard scan an advisory 15-minute
+[investigation budget](sdk/typescript/docs/cli.md#set-investigation-time).
+The scan can take longer to finish its report. In
+[Deep Scan](sdk/typescript/docs/cli.md#configure-deep-scans), the same flag
+limits discovery time. Run `cs scan --help` for scan options or `cs --help` for
+all commands.
 
-Use `cs --help` to browse commands, or `cs scan --help`
-for scan options, cost limits, and patching after a scan.
-
-For an application spread across repositories, see
-[review one system across repositories](sdk/typescript/docs/cli.md#review-one-system-across-repositories).
-Use [bulk scans](sdk/typescript/docs/cli.md#bulk-scans) for independent repository
-reviews in one resumable campaign.
-
-Scans use existing root and component `SECURITY.md` guidance. To write or
-revise it, see [Generate SECURITY.md](#generate-securitymd).
+For larger projects, you can [review one system across repositories](sdk/typescript/docs/cli.md#review-one-system-across-repositories)
+or run independent [bulk scans](sdk/typescript/docs/cli.md#bulk-scans) in a
+resumable campaign. Scans read `SECURITY.md` guidance at the repository root
+and in components; you can also [draft or revise that guidance](#generate-securitymd).
 
 Some cybersecurity requests and protected findings require
-[Trusted Access for Cyber](https://chatgpt.com/cyber). For accounts with Daybreak
-access, see [Daybreak opt-in](sdk/typescript/docs/cli.md#daybreak-opt-in) for the
-Codex toggle and [Cyber access programs](sdk/typescript/docs/cli.md#select-a-cyber-access-program)
-to select a program explicitly.
+[Trusted Access for Cyber](https://chatgpt.com/cyber). Accounts with Daybreak
+access can [enable the Daybreak toggle](sdk/typescript/docs/cli.md#daybreak-opt-in)
+or [select a Cyber access program explicitly](sdk/typescript/docs/cli.md#select-a-cyber-access-program),
+which takes precedence over the toggle.
 
 ## TypeScript SDK
 
@@ -112,7 +114,7 @@ Install the package locally in your TypeScript project:
 npm install @openai/codex-security
 ```
 
-Then import it:
+Create a client and run a scan:
 
 ```ts
 import { CodexSecurity } from "@openai/codex-security";
@@ -130,45 +132,35 @@ try {
 The [SDK guide](sdk/typescript/docs/sdk.md) includes deep-scan configuration,
 validation, severity classification, owner suggestions, and result handling.
 
-Linked Git worktrees share scan history and saved findings when they use the same
-Codex Security state directory. Keep `CODEX_SECURITY_STATE_DIR` stable to retain
-that shared history and sign-in scope. See the [scan history guide](sdk/typescript/docs/cli.md#scan-history-and-reruns).
-
 ## Read existing Cloud findings
 
-When Codex Security Cloud is available to your account, the Security plugin's
-`$cloud-findings` skill can read findings, reports, recorded assignment and
-verification, and scan status in Codex desktop or the Codex CLI. Cloud is an
-optional connection; local scans work without it.
-
-See [Cloud connection setup and CLI reads](sdk/typescript/docs/sdk.md#read-existing-cloud-findings)
-for authentication requirements and a read-only example.
+With Codex Security Cloud access, `$cloud-findings` can read findings, reports,
+assignment and verification records, and scan status in Codex desktop or the
+Codex CLI. [Set up the Cloud connection](sdk/typescript/docs/sdk.md#read-existing-cloud-findings)
+for authentication details and a read-only example. Local scans work without a
+Cloud connection.
 
 ## Generate SECURITY.md
 
-Use `policy` to draft a new `SECURITY.md` or update an existing one. Use `--path`
-to select a component:
+The `policy` command drafts a new or revised `SECURITY.md`.
+Add `--path` to select a component:
 
 ```bash
 cs policy .
 cs policy . --path services/api --knowledge-base architecture.md
 ```
 
-The command saves its draft outside the repository and leaves existing files
-unchanged. Review the diff and notes, edit the draft, then copy only `SECURITY.md`
-to the displayed **Policy target**. Keep the saved architecture and threat-model
-documents outside the repository.
+The command saves a draft outside the repository. Review the diff and notes,
+edit the draft, then copy only `SECURITY.md` to the displayed **Policy target**.
+Keep the saved architecture and threat-model documents outside the repository.
 
-Scans already use root and component `SECURITY.md` files. Keep your current policy
-if it needs no changes. When updating it, preserve its vulnerability-reporting
-instructions. If the command says the policy is already up to date, no copy is
-needed.
+Preserve any vulnerability-reporting instructions in your current policy. If
+the command reports that the policy is up to date, you don't need to copy it.
 
-Files at `.github/SECURITY.md` or `docs/SECURITY.md` often contain reporting
-instructions. Preserve them when drafting a policy; those locations do not
-automatically provide repository-wide scan guidance. See the
-[policy guide](sdk/typescript/docs/cli.md#generate-a-security-policy) for policy
-locations, unanswered questions, saved artifacts, and SDK usage.
+Reporting instructions may also live in `.github/SECURITY.md` or
+`docs/SECURITY.md`; preserve them, too. Those locations do not automatically
+provide repository-wide scan guidance. See [policy locations and saved artifacts](sdk/typescript/docs/cli.md#generate-a-security-policy)
+for details, including SDK usage and unanswered policy questions.
 
 ## Save and export threat models
 
@@ -179,10 +171,10 @@ model without starting another analysis:
 cs export --scan SCAN_ID --artifact threat-model --output threatmodel.md
 ```
 
-Omit `--scan` to use the current repository's latest completed scan. The
-[export guide](sdk/typescript/docs/cli.md#exports-and-ci) also covers findings,
-SARIF output for CI, and the offline TypeScript API. For ServiceNow Application
-Vulnerability Response, see [Export findings for ServiceNow](sdk/typescript/docs/cli.md#export-findings-for-servicenow).
+Without `--scan`, the command uses the current repository's latest completed
+scan. You can also [export findings and SARIF for CI](sdk/typescript/docs/cli.md#exports-and-ci),
+use the offline TypeScript API, or [export findings for ServiceNow Application
+Vulnerability Response](sdk/typescript/docs/cli.md#export-findings-for-servicenow).
 
 ## GitHub Actions
 
@@ -195,37 +187,39 @@ To run a weekly repository scan on GitHub-hosted Ubuntu:
 3. To try the workflow before the next scheduled run, open **Actions → Codex
    Security repository → Run workflow**.
 
-The example uses an estimated $5 limit per scan and reports findings without
-failing the job. Requests in progress can exceed the limit. For a severity
-threshold, pull request checks, or runner requirements, see the
-[Action guide](github-action/README.md). For eligible accounts, see
-[Daybreak access](github-action/README.md#daybreak-access-and-refusals).
+The example reports findings without failing the job and sets an estimated $5
+limit per scan, which requests in progress can exceed. To configure severity
+thresholds, pull request checks, or runners, follow the [Action guide](github-action/README.md).
+Eligible accounts can also configure [Daybreak access](github-action/README.md#daybreak-access-and-refusals).
 
 ## Containerized bulk scans
 
-Scan a list of repositories with the included Docker Compose configuration,
-which keeps results and authentication between runs. See the
-[container quick start](sdk/typescript/docs/cli.md#containerized-bulk-scans).
-The [workflow runner](docker/README.md#workflow-runner) runs individual CLI stages
-in containers and can connect to a separately deployed findings service.
+The included [Docker Compose configuration](sdk/typescript/docs/cli.md#containerized-bulk-scans)
+scans a list of repositories and keeps results and authentication between runs.
+For individual CLI stages, the [workflow runner](docker/README.md#workflow-runner)
+runs in containers and can connect to a separately deployed findings service.
 
 ## Findings storage and deduplication
 
-The [findings guide](sdk/typescript/docs/findings-service.md) covers local
-storage, deduplication, and compatibility with independently operated endpoints
-through `publish scan --to custom` and explicit `--findings-url`. The local
-`serve` command and browser dashboard have been removed; existing databases and
-scan artifacts remain available.
+Findings are stored locally and can be deduplicated or published to a custom
+endpoint with `publish scan --to custom` and `--findings-url`; see the
+[findings guide](sdk/typescript/docs/findings-service.md). The local `serve` command and
+browser dashboard are no longer available; existing databases and scan artifacts
+remain accessible.
+
+Linked Git worktrees can [share scan history and saved findings](sdk/typescript/docs/cli.md#scan-history-and-reruns)
+when their scans record the same repository generation in the same state
+database. Keep `CODEX_SECURITY_STATE_DIR` stable to retain history and sign-in
+scope.
 
 ## Other providers
 
-Scans support OpenAI, Amazon Bedrock, OpenRouter, and Fireworks AI. Bedrock uses AWS
-credentials and does not require a separate OpenAI login. See
-[Bedrock setup](docs/bedrock.md) for AWS profiles, regions, and model access.
+Scans support OpenAI, Amazon Bedrock, OpenRouter, and Fireworks AI.
+[Bedrock](docs/bedrock.md) uses AWS credentials and does not require a separate
+OpenAI login.
 
-For OpenRouter and Fireworks AI, set the provider's API key and choose a supported
-model. See [provider configuration](sdk/typescript/docs/cli.md#native-command-authentication-and-other-providers)
-for examples.
+For OpenRouter and Fireworks AI, set the provider's API key and
+[choose a supported model](sdk/typescript/docs/cli.md#native-command-authentication-and-other-providers).
 
 ## Documentation
 

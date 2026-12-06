@@ -530,7 +530,7 @@ const MATCHING_OPTIONS = modelOptions(
 ).extend({
   force: optInFlag("Recompute saved finding matches."),
 });
-const SKILL_CODEX_OVERRIDE_DESCRIPTION = `Repeat TOML KEY=VALUE; quote strings, e.g. --codex "model='gpt-5.6-terra'" or --codex "model_reasoning_effort='high'". Also supports model_provider, model_providers.<name>.<key>, daybreak=true, and analytics.enabled=false.`;
+const SKILL_CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings. Quote strings, e.g. --codex "model='gpt-5.6-terra'" or --codex "model_reasoning_effort='high'". Also accepts model_provider, model_providers.<name>.<key>, daybreak=true, and analytics.enabled=false.`;
 const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
@@ -540,7 +540,7 @@ const DAYBREAK_FEATURES = [
   "api_key_cyber_access_programs",
   "api_key_model_discovery",
 ] as const;
-const CODEX_OVERRIDE_DESCRIPTION = `Repeat TOML KEY=VALUE; e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
+const CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings, e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
 const RUNTIME_OPTION_SCHEMAS = runtimeOptions(optionValue);
 
 function runtimeOptions(value: typeof optionValue) {
@@ -559,15 +559,15 @@ function runtimeOptions(value: typeof optionValue) {
       .describe(CODEX_OVERRIDE_DESCRIPTION),
   };
 }
+const AUTH_DESCRIPTION =
+  "Use chatgpt, api-key (e.g. OPENAI_API_KEY or CODEX_API_KEY), or auto";
 const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(
-  "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication (default: auto).",
+  `${AUTH_DESCRIPTION} (default: auto).`,
 );
 const SKILL_AUTH_OPTION = z
   .enum(SCAN_AUTH_MODES)
   .default("auto")
-  .describe(
-    "Select ChatGPT, OPENAI_API_KEY/CODEX_API_KEY, or automatic authentication.",
-  );
+  .describe(AUTH_DESCRIPTION);
 const VERIFICATION_MODE_OPTION = VerificationModeSchema.optional().describe(
   "Use static source review or standard verification (default: standard).",
 );
@@ -577,7 +577,9 @@ const PROJECT_CONFIG_OPTION = optionalValue("--config").describe(
 const VALIDATION_PROMPT_OPTION = optionalValue("--validation-prompt-file");
 const POST_SCAN_PROMPT_OPTION = optionalValue(
   "--post-scan-prompt-file",
-).describe("Run FILE after each scan, including failures.");
+).describe(
+  "Send the contents of FILE as model instructions after each scan, including failures; skip setup failures, cancellation, and cost-limit stops.",
+);
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
   .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
@@ -592,7 +594,7 @@ const VERBOSE_OPTION = optInFlag(
   "Print additional scan diagnostics to stderr.",
 );
 const SHOW_COST_OPTION = optInFlag(
-  "Show estimated USD cost; always shown when a cost limit is set.",
+  "Show the estimated cost in USD when available. Setting a cost limit enables this option.",
 );
 const CREATE_PR_OPTION = optInFlag(
   "Create a draft GitHub pull request or GitLab merge request after verified patches.",
@@ -3218,7 +3220,7 @@ export async function main(
     })
     .command("show", {
       description: "Show the results and saved configuration for a scan.",
-      hint: "Without an ID, show selects the latest completed scan; logs selects the latest scan of any status. Pass the same ID to inspect one run.",
+      hint: "Omit the ID to show the latest completed scan. The logs command defaults to the latest scan of any status; pass the same ID to inspect one run.",
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest completed).",
@@ -3275,7 +3277,7 @@ export async function main(
     })
     .command("logs", {
       description: "Show saved activity for a scan and its workers.",
-      hint: "Without an ID, logs selects the latest scan, including failed and active runs; show selects the latest completed scan. Pass the same ID to inspect one run.",
+      hint: "Omit the ID to show activity from the latest scan, including failed and active runs. The show command defaults to the latest completed scan; pass the same ID to inspect one run.",
       args: z.object({
         scanId: optionalArgument.describe(
           "Scan ID, unique prefix, or latest (default: latest, any status).",
@@ -3582,8 +3584,7 @@ export async function main(
       examples: [
         {
           args: { beforeId: "BEFORE", afterId: "AFTER" },
-          description:
-            "Compare two scans, using the model and saving decisions on a cache miss.",
+          description: "Compare two saved scans.",
         },
         { args: {}, description: "Compare the latest two completed scans." },
       ],
@@ -3631,7 +3632,7 @@ export async function main(
     }
   };
   const publication = Cli.create("publish", {
-    description: "Publish Codex Security findings.",
+    description: "Publish scan findings or import vendor reports.",
   }).command("scan", {
     description: "Publish findings from a completed scan.",
     examples: [
@@ -3661,7 +3662,7 @@ export async function main(
     }),
     options: PUBLICATION_DESTINATION_OPTIONS.extend({
       findingId: repeatedValue("--finding-id").describe(
-        "Publish only this finding ID; repeat to select deduplicated findings (Linear only).",
+        "Deduplicated finding ID, not an occurrence ID; repeat for more (Linear only).",
       ),
       workflowId: optionalValue("--workflow-id").describe(
         "Resume the named local scan, custom publication, and dedupe workflow.",
@@ -3670,7 +3671,7 @@ export async function main(
         "Saved scan ID, unique prefix, or latest; Linear and custom accept one scan.",
       ),
       scanDir: repeatedValue("--scan-dir").describe(
-        "Use the positional directory for one scan. Repeat this flag for destinations that accept multiple scans.",
+        "Repeat to select multiple scan directories where supported; use the positional argument for one.",
       ),
       // Cloud remains an internal destination, omitted from public discovery.
       to: z
@@ -3683,7 +3684,7 @@ export async function main(
               "Unsupported publication destination. Use --to linear or --to custom.",
           },
         )
-        .describe("Required publication destination: linear or custom."),
+        .describe("Publish to linear or custom (required)."),
       findingsUrl: optionValue("--findings-url")
         .url()
         .optional()
@@ -4289,7 +4290,12 @@ export async function main(
           },
         },
       ],
-      hint: "Choose your scanner with --provider. Reuse --source-key for later imports from the same source. For findings already in the workbench, use the SDK's prepareStoredFindingsPublication. The installed @openai/codex-security package includes the workflow in docs/sdk.md under Import external findings. See the scanner import guide for supported formats, repository setup, and export examples: https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md. Gzip files are supported. Use --to local to save unassessed findings without a Cloud login. Use --full-output with --format json or --format jsonl.",
+      hint:
+        "Select a scanner with --provider and reuse --source-key for later imports from that source. Gzip reports are supported. Use --to local to save unassessed findings without a Cloud login.\n\n" +
+        "For findings already in the workbench, use the SDK's prepareStoredFindingsPublication. See Import external findings in docs/sdk.md in the installed @openai/codex-security package.\n\n" +
+        "Supported formats, repository setup, and export examples:\n" +
+        "https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md\n\n" +
+        "Use --full-output with --format json or --format jsonl.",
       destructive: true,
       args: z.object({
         file: z
@@ -4320,7 +4326,7 @@ export async function main(
           "Repository-relative directory scanned by Trivy. Use . for the repository root. Required unless Git metadata confirms a whole-checkout scan.",
         ),
         sourceKey: optionValue("--source-key").describe(
-          "Stable vendor tenant and finding namespace; not a project selection filter.",
+          "Stable namespace for the vendor tenant and findings; does not select a project.",
         ),
         dryRun: optInFlag(
           "Read and preview the destination and findings without storing them.",
@@ -4692,7 +4698,7 @@ export async function main(
   }).command("github", {
     examples: [{ args: { repository: "owner/repo" } }],
     description: "Read GitHub code scanning alerts without changing GitHub.",
-    hint: "Save complete --format json output for publish findings --provider github. This command reads code-scanning alerts; Dependabot and secret-scanning alerts are not supported. To save CSV or JSON findings as a local scan, use codex-security scan import --help.",
+    hint: "Save the complete --format json output for publish findings --provider github. Dependabot and secret-scanning alerts are not supported. To save CSV or JSON findings as a local scan, see codex-security scan import --help.",
     destructive: false,
     args: z.object({
       repository: z
@@ -4719,7 +4725,7 @@ export async function main(
         .enum(GITHUB_ALERT_STATES)
         .default("open")
         .describe(
-          "State to list; all includes dismissed and fixed alerts. Not used with exact alert numbers.",
+          "State to list; all includes dismissed and fixed alerts. Not used with exact alert numbers",
         ),
     }),
     output: z
@@ -4833,7 +4839,7 @@ export async function main(
         },
       ],
       description:
-        "Read all AWS Continuum issues or collect one finding with its matching validation evidence and patches.",
+        "Collect all AWS Continuum issues or one finding with matching validation evidence and patches.",
       hint: "Requires AWS CLI v2.38.5 or later installed outside the checkout. Bulk collection requires exactly one Git repository and allows S3 sources. For one finding, pass --finding-id and --source-root. The CLI checks for one Git repository and no S3 sources when --repository-name is omitted. Save --format json output for publish findings --provider continuum.",
       destructive: false,
       args: z.object({ environmentId: continuumEnvironmentId }),
@@ -4937,13 +4943,13 @@ export async function main(
           .enum(["repository", "global"])
           .default("repository")
           .describe(
-            "Advisory API to read; global requires exact IDs and never lists the database.",
+            "Advisory API to read; global requires exact IDs and never lists the database",
           ),
         githubState: z
           .enum(GITHUB_ADVISORY_STATES)
           .default("published")
           .describe(
-            "Repository advisory list state; omit when selecting exact GHSA IDs.",
+            "Repository advisory list state; omit when selecting exact GHSA IDs",
           ),
       }),
       output: z
@@ -5007,7 +5013,7 @@ export async function main(
         snykProduct: z
           .enum(["open-source", "code"])
           .default("open-source")
-          .describe("Snyk product to retrieve."),
+          .describe("Snyk product to retrieve"),
         snykApiOrigin: optionalValue("--snyk-api-origin").describe(
           "Official regional Snyk API origin (default: https://api.snyk.io).",
         ),
@@ -5061,7 +5067,7 @@ export async function main(
         },
       ],
       description:
-        "Read a full Semgrep Platform project and ref through the Web API.",
+        "Collect Semgrep Platform findings for one project and ref through the Web API.",
       examples: [
         {
           args: { project: "owner/project" },
@@ -5089,7 +5095,7 @@ export async function main(
         semgrepProduct: z
           .enum(SEMGREP_PLATFORM_PRODUCTS)
           .default("sast")
-          .describe("Semgrep Findings API issue type."),
+          .describe("Semgrep Findings API issue type"),
         sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
           "Explicit mapping when the Semgrep project has no SCM URL.",
         ),
@@ -5168,7 +5174,7 @@ export async function main(
         to: z
           .enum(["local", "cloud"])
           .default("local")
-          .describe("Store locally, or also publish to Codex Security Cloud."),
+          .describe("Store locally, or also publish to Codex Security Cloud"),
         dryRun: optInFlag(
           "Save a private evidence copy and preview the selected findings and destinations.",
         ),
@@ -5448,7 +5454,7 @@ export async function main(
         { args: { repository: "." }, options: { path: "services/api" } },
       ],
       hint:
-        "Review the diff and notes. Edit the draft, then copy only SECURITY.md to the Policy target shown.\n" +
+        "Review the diff and notes, edit the draft, then copy only SECURITY.md to the reported policy target.\n" +
         "Your existing policy stays unchanged until you replace it.\n\n" +
         "Save a draft without answering questions:\n" +
         "  codex-security policy . --output-dir ../policy-draft --json",
@@ -5566,7 +5572,7 @@ export async function main(
             "[repository] [--path PATH | --diff REF | --working-tree] [options]",
         },
         { suffix: "--host [--diff REF]" },
-        { suffix: "import (--csv FILE | --json FILE) [options]" },
+        { suffix: "import FILE [options]" },
       ],
       examples: [
         { args: { repository: "." }, options: { dryRun: true } },
@@ -5659,17 +5665,17 @@ export async function main(
             "Override the configured provider; if omitted, use configured provider or openai.",
           ),
           outputDir: optionalValue("--output-dir").describe(
-            "New/empty artifact directory outside the enclosing Git worktree (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
+            "New or empty artifact directory outside the enclosing Git worktree (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
           ),
           archiveExisting: ARCHIVE_EXISTING_OPTION.describe(
             "Archive existing results in the output directory set by --output-dir or configuration.",
           ),
           ...RUNTIME_OPTION_SCHEMAS,
           failOnSeverity: FailureSeveritySchema.optional().describe(
-            "Exit 1 for unresolved findings at or above LEVEL after patching.",
+            "Exit 1 if findings at or above LEVEL remain after optional patching.",
           ),
           patch: optInFlag(
-            "Patch and verify findings after a scan without a cost limit.",
+            "Patch and verify findings after the scan; cannot be combined with a scan cost limit.",
           ),
           validate: optInFlag(
             "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider.",
@@ -5906,7 +5912,7 @@ export async function main(
     .command(createScanCommands())
     .command("install-hook", {
       description:
-        "Install a pre-commit hook that scans staged and unstaged working-tree changes and blocks on errors or findings at the selected severity.",
+        "Install a hook that scans staged, unstaged, and untracked changes and blocks commits on errors or findings at the selected severity.",
       examples: [
         { args: { repository: "." }, options: { failOnSeverity: "high" } },
       ],
@@ -6060,7 +6066,7 @@ export async function main(
       destructive: true,
       options: z.object({
         runs: reviewRunsOption.describe(
-          `Number of independent classification runs (1–10; default: ${DEFAULT_REVIEW_RUNS}).`,
+          "Number of independent classification runs (1–10)",
         ),
         records: optInFlag(
           "Classify canonical records through host-provided reviews over version 1 JSON-RPC. Accepts --runs. Hosts can enable CLI diagnostics with the Node condition codex-security-records-logs-v1.",
@@ -6081,7 +6087,7 @@ export async function main(
           "Supporting security context; repeat for more files or directories.",
         ),
         findingId: repeatedValue("--finding-id").describe(
-          "Classify only this finding ID; repeat to select deduplicated findings.",
+          "Deduplicated finding ID, not an occurrence ID; repeat for more.",
         ),
         ...modelOptions(
           "Model for rubric classification.",
@@ -6176,7 +6182,7 @@ export async function main(
         concurrency: positiveInteger
           .default(DEFAULT_DEDUPE_CONCURRENCY)
           .describe(
-            "Maximum concurrent dedupe jobs across Luna and Sol; use 1 for serial execution.",
+            "Maximum concurrent screening and pair-review jobs; use 1 to run them serially",
           ),
         records: optInFlag(
           "Run the versioned records JSON-RPC protocol on stdin/stdout; use alone.",
@@ -6348,7 +6354,7 @@ export async function main(
       usage: [
         {
           suffix:
-            "[repository] (--component PATH | --components-file FILE | --auto) --output-dir DIR [options]",
+            "[repository] (--component PATH | --components-file FILE | --auto) [--output-dir DIR] [options]",
         },
       ],
       examples: [
@@ -6368,7 +6374,7 @@ export async function main(
           },
         },
       ],
-      hint: "Supply --output-dir or configure output.directory. Automatic planning can call a model even with --plan-only. A per-component --max-cost does not cover planning.",
+      hint: "Set --output-dir or output.directory in project configuration. Automatic planning can call a model even with --plan-only. The per-component --max-cost does not cover planning.",
       destructive: true,
       alias: { config: "c" },
       args: z.object({
@@ -6400,7 +6406,7 @@ export async function main(
           workers: positiveInteger
             .default(4)
             .describe(
-              "Concurrent component scans; deep workers are configured per scan.",
+              "Concurrent component scans; deep workers are configured per scan",
             ),
           knowledgeBase: optionalRepeatedValue("--knowledge-base").describe(
             "Read shared security docs for every component.",
@@ -6415,7 +6421,7 @@ export async function main(
             "Stop each component scan if estimated USD cost exceeds AMOUNT.",
           ),
           maxTotalCost: ScanSettingsSchema.shape.maxCostUsd.describe(
-            "Divide estimated USD among explicit components for this invocation. Skips model-based finding matching and owner suggestions.",
+            "Divide the estimated USD budget among explicit components for this invocation; skip model-based finding matching and owner suggestions.",
           ),
           showCost: SHOW_COST_OPTION,
           ...RUNTIME_OPTION_SCHEMAS,
@@ -6692,7 +6698,7 @@ export async function main(
           .min(1, "--output-dir must not be empty.")
           .optional()
           .describe(
-            "Results directory. Required with a CSV and used as the initial directory in the wizard.",
+            "Results directory; required with a CSV unless output.directory is configured. Sets the wizard's initial directory.",
           ),
         knowledgeBase: optionalRepeatedValue("--knowledge-base").describe(
           "Read shared security docs for every repository.",
@@ -6700,7 +6706,7 @@ export async function main(
         workers: positiveInteger
           .default(4)
           .describe(
-            "Concurrent repository scans. Per-scan Codex workers are separate.",
+            "Concurrent repository scans. Per-scan Codex workers are separate",
           ),
         mode: ScanSettingsSchema.shape.mode.describe(
           "Default scan mode for repositories without a CSV mode.",
@@ -6713,24 +6719,24 @@ export async function main(
         ),
         postScanPromptFile: POST_SCAN_PROMPT_OPTION,
         ...modelOptions(
-          `OpenAI model for each repository (default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}).`,
+          `Model for each repository (OpenAI default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}).`,
         ).shape,
         provider: PROVIDER_OPTION,
         maxAttempts: positiveInteger
           .default(1)
-          .describe("Try each CSV row up to this many times per run."),
+          .describe("Try each CSV row up to this many times per run"),
         maxCost: ScanSettingsSchema.shape.maxCostUsd.describe(
           "Stop each repository attempt if estimated USD cost exceeds AMOUNT.",
         ),
         maxTotalCost: ScanSettingsSchema.shape.maxCostUsd.describe(
-          "Divide estimated USD among pending repository attempts, including retries, for this invocation. Skips model-based finding matching and owner suggestions.",
+          "Divide the estimated USD budget among pending repository attempts, including retries, for this invocation; skip model-based finding matching and owner suggestions.",
         ),
         ...runtimeOptions(() => z.string().min(1)),
       }),
       usage: [
         { suffix: "[options]" },
-        { suffix: "repositories.csv --output-dir DIR [options]" },
-        { suffix: "repositories.csv --recover --output-dir DIR [options]" },
+        { suffix: "repositories.csv [--output-dir DIR] [options]" },
+        { suffix: "repositories.csv --recover [--output-dir DIR] [options]" },
       ],
       examples: [
         {
@@ -6998,7 +7004,7 @@ export async function main(
           artifact: z
             .enum(["findings", "threat-model"])
             .default("findings")
-            .describe("Saved artifact to export."),
+            .describe("Saved artifact to export"),
           scan: optionalValue("--scan").describe(
             "Saved scan ID, unique prefix, or latest completed scan ('latest').",
           ),
