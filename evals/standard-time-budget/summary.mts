@@ -79,9 +79,7 @@ function summarizeArm(records: RunRecord[]) {
     (record): record is CompletedRunRecord => record.status === "completed",
   );
   const qualityCount = (getValue: (report: RunReport) => number) =>
-    completed.length
-      ? completed.reduce((total, record) => total + getValue(record.report), 0)
-      : null;
+    sumKnown(completed.map((record) => getValue(record.report)));
   return {
     ...summarizeAttempts(records, completed.length),
     meanRecall: mean(completed.map((record) => record.report.recall)),

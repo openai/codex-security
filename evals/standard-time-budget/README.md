@@ -149,7 +149,7 @@ Failure messages are preserved verbatim and may contain local paths, command
 output, or secrets.
 
 Use `comparableRecall` to compare discovery across corpus revisions. A case
-is comparable when its ID, relative path, line span, accepted CWE set, and
+is comparable when its ID, relative path, line span, set of literal expected CWE values, and
 source-file hash are unchanged. Check the separate lists of added, removed,
 and changed cases and files. A change to a shared context file can affect a
 case even if its own source file is unchanged.
