@@ -78,32 +78,24 @@ test('long scope notes leave room for the scan status and report guidance', () =
 });
 
 test('the summary keeps the last finding when the complete report fits exactly', () => {
-  const result: Pick<ScanResults, 'findings' | 'errors'> = {
-    findings:[{severity:'low', title:'Last finding', summary:'Synthetic explanation. '.repeat(12)}],
-    errors:['&'.repeat(4000), '&'.repeat(4000), '&'.repeat(3300)],
-  };
-  const render = () => summarize(result, {}, 58_000);
-  const padding = 'x'.repeat(58_000 - Buffer.byteLength(render()) - '\n\n<pre></pre>'.length);
+  const finding = {severity:'low', title:'Last finding', summary:'A & B 😀'} as const;
+  const findings = [finding];
+  const full = summarize({findings});
+  const bytes = Buffer.byteLength(full);
+  assert.ok(full.includes('<h3>LOW: Last finding</h3>'));
+  assert.equal(summarize({findings}, {}, bytes), full);
 
-  result.errors.push(padding);
-  const exact = render();
-  assert.equal(Buffer.byteLength(exact), 58_000);
-  assert.ok(exact.includes('<h3>LOW: Last finding</h3>'));
-  assert.ok(!exact.includes('additional finding'));
+  const short = summarize({findings}, {}, bytes - 1);
+  assert.ok(Buffer.byteLength(short) < bytes);
+  assert.ok(short.includes('1 additional finding is available in the JSON/SARIF reports.'));
+  assert.ok(!short.includes('<h3>'));
 
-  result.errors[3] += 'x';
-  const over = render();
-  assert.ok(Buffer.byteLength(over) <= 58_000);
-  assert.ok(over.includes('1 additional finding is available in the JSON/SARIF reports.'));
-  assert.ok(!over.includes('<h3>LOW: Last finding</h3>'));
-
-  result.errors[3] = padding;
-  result.findings.push({severity:'low', title:'One more finding', summary:'Another synthetic explanation.'});
-  const needsNotice = render();
-  assert.ok(Buffer.byteLength(needsNotice) <= 58_000);
-  assert.ok(needsNotice.includes('2 additional findings are available in the JSON/SARIF reports.'));
-  assert.ok(!needsNotice.includes('<h3>'));
-  assert.ok(needsNotice.includes('Use the action outputs for full JSON and SARIF.'));
+  // The first finding fits, but needs to make room for the omission notice.
+  const two = summarize({findings:[finding, finding]}, {}, bytes);
+  assert.ok(Buffer.byteLength(two) <= bytes);
+  assert.ok(two.includes('2 additional findings are available in the JSON/SARIF reports.'));
+  assert.ok(!two.includes('<h3>'));
+  assert.ok(two.includes('Use the action outputs for full JSON and SARIF.'));
 });
 
 test('multiline finding text cannot introduce Markdown, raw HTML or mentions', () => {

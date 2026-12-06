@@ -98245,7 +98245,7 @@ function emitAnnotations(result) {
     };
     warning(message, props);
   }
-  if (result.findings.length > 50) notice("Additional findings are available in the job summary and reports.");
+  if (result.findings.length > 50) notice("Showing the first 50 annotations. Check the action outputs for available reports.");
 }
 
 // src/main.ts

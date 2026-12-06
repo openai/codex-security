@@ -111,5 +111,5 @@ export function emitAnnotations(result: ScanResults): void {
       startLine: finding.startLine, endLine: finding.endLine};
     core.warning(message, props);
   }
-  if (result.findings.length > 50) core.notice('Additional findings are available in the job summary and reports.');
+  if (result.findings.length > 50) core.notice('Showing the first 50 annotations. Check the action outputs for available reports.');
 }
