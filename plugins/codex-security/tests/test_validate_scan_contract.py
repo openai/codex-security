@@ -21,12 +21,10 @@ VALIDATOR = load_script("validate_scan_contract")
 
 @pytest.mark.parametrize("missing", ["mode", "review"])
 def test_inline_manifest_requires_mode_and_review(tmp_path: Path, missing: str) -> None:
-    scan_dir = tmp_path / "scan"
-    shutil.copytree(PLUGIN_ROOT / "examples" / "completed-scan", scan_dir)
-    path = scan_dir / "scan-manifest.json"
-    manifest = json.loads(path.read_text(encoding="utf-8"))
+    scan_dir = shutil.copytree(PLUGIN_ROOT / "examples" / "completed-scan", tmp_path / "scan")
+    manifest = VALIDATOR.validate_contract(scan_dir)["manifest"]
     del manifest["scan"][missing]
-    path.write_text(json.dumps(manifest), encoding="utf-8")
+    (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     with pytest.raises(VALIDATOR.FINALIZER.ContractError) as error:
         VALIDATOR.validate_contract(scan_dir)
