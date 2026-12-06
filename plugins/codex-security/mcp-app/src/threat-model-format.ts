@@ -10,38 +10,69 @@ function collapse(value: string): string {
   return value.replace(whitespace, " ").replace(/^ | $/gu, "");
 }
 
-/** Match report_projection._escape_markdown without changing URL ampersands. */
+// collapse() has reduced all whitespace to spaces. Match // or a dotted host
+// with /, ? or #, and bare www links inside Markdown punctuation.
+const urlTokens =
+  /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
+const webLink =
+  /(?:(?<![a-z])https?:\/\/|(?<![^ ("'])www\.)[a-z0-9.:-]+[/?#][^ <>\\`*\[\]|"]+/i;
+const emphasisUnderscore = /(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/gu;
+const inlineCode = /(?<!`)`[^`\n]+`(?!`)/u;
+const punctuation = /[\\`*_\[\]<>]/u;
+const literals = new RegExp(
+  `(${emphasisUnderscore.source})|${punctuation.source}|${entityAmp.source}`,
+  "g",
+);
+// ASCII case folding keeps the web link scheme and host in sync with Python.
+const markdown = new RegExp(
+  `${inlineCode.source}|(${webLink.source})|${literals.source}`,
+  "gi",
+);
+const linkLabel = new RegExp("[_~]|" + entityAmp.source, "gu");
+
+/** Match report_projection._escape_markdown, including bare web link handling. */
 function escapeMarkdown(value: string): string {
-  const urls = [
-    ...value.matchAll(
-      /(?<![^\p{White_Space}\u001c-\u001f*_~(])www\.[^\p{White_Space}\u001c-\u001f<>]+/giu,
-    ),
-  ].map((match) => ({
-    start: match.index,
-    end: match.index + match[0].length,
-  }));
-  // Preserve protocol-relative and fuzzy links without a domain/TLD table.
-  for (const match of value.matchAll(/[^\p{White_Space}\u001c-\u001f<>]+/gu)) {
-    const token = match[0];
-    const dot = token.split("/", 1)[0]!.indexOf(".");
-    if (
-      token.includes("//") ||
-      (dot >= 0 && /[/?#]/u.test(token.slice(dot + 1)))
-    ) {
-      urls.push({ start: match.index, end: match.index + token.length });
-    }
+  if (!punctuation.test(value) && !entityAmp.test(value)) return value;
+  const inUrl = new Uint8Array(value.length);
+  for (const match of value.matchAll(urlTokens)) {
+    inUrl.fill(1, match.index, match.index + match[0].length);
   }
-  const pattern = new RegExp(
-    /(?<!`)`[^`\n]+`(?!`)|[\\`*_\[\]<>]/u.source + "|" + entityAmp.source,
-    "gu",
-  );
-  return value.replace(pattern, (match, offset: number) =>
-    match.length > 1 ||
-    (match === "&" &&
-      urls.some(({ start, end }) => start <= offset && offset < end))
-      ? match
-      : "\\" + match,
-  );
+  function literal(char: string, emphasis: string | undefined, offset: number) {
+    return (char === "&" || char === "_") &&
+      emphasis === undefined &&
+      inUrl[offset]
+      ? char
+      : "\\" + char;
+  }
+  return value.replace(markdown, (match, link, emphasis, offset: number) => {
+    if (link !== undefined) {
+      const next = value[offset + match.length];
+      if (next && next !== " " && next !== '"')
+        return match.replace(literals, (char, marker, index: number) =>
+          literal(char, marker, offset + index),
+        );
+      if (match.search(emphasisUnderscore) === -1) return match;
+      let extra = 0;
+      for (const char of match) {
+        if (char === ")") extra++;
+        if (char === "(") extra--;
+      }
+      let end = match.length;
+      while (
+        ".,:;!?".includes(match[end - 1]!) ||
+        (match[end - 1] === ")" && extra > 0)
+      ) {
+        if (match[end - 1] === ")") extra--;
+        end--;
+      }
+      if (value[offset - 1] === "'" && match[end - 1] === "'") end--;
+      const url = match.slice(0, end);
+      const label = url.replace(/[:.]/u, "\\$&").replace(linkLabel, "\\$&");
+      const target = /^www\./iu.test(url) ? "http://" + url : url;
+      return `[${label}](<${target.replaceAll("&", "&amp;")}>)${match.slice(end)}`;
+    }
+    return match.length > 1 ? match : literal(match, emphasis, offset);
+  });
 }
 
 /** Match report_projection._path_text with ensure_ascii for quoted scope paths. */

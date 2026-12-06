@@ -31,7 +31,22 @@ DISPOSITION_LABELS = {
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
 ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
-WWW_LINK_RE = r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+# Whole tokens with // or a dotted host and /, ? or #. A bare www link can also
+# start just inside Markdown punctuation.
+URL_TOKEN_RE = re.compile(
+    r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
+    r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+)
+PUNCTUATION = r"[\\`*_\[\]<>]"
+# Match complete, plain web links without consuming Markdown syntax or parenthetical wrappers.
+WEB_LINK_RE = (
+    r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+'
+)
+EMPHASIS_UNDERSCORE_RE = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
+MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
+MARKDOWN_SPAN_RE = re.compile(
+    rf"(?P<code>{INLINE_CODE_RE})|(?P<link>{WEB_LINK_RE})|{MARKDOWN_ESCAPE_RE.pattern}"
+)
 
 
 class ReportProjectionError(ValueError):
@@ -46,35 +61,68 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     return None
 
 
-def _escape_markdown(value: str) -> str:
-    # Locate whole URLs before matching code spans: a URL can contain backticks.
-    urls = [match.span() for match in re.finditer(WWW_LINK_RE, value)]
-    # Preserve protocol-relative and fuzzy links without a domain/TLD table.
-    for match in re.finditer(r"[^\s<>]+", value):
-        token = match[0]
-        dot = token.split("/", 1)[0].find(".")
-        if "//" in token or (dot >= 0 and re.search(r"[/?#]", token[dot + 1 :])):
-            urls.append(match.span())
-    punctuation = r"[\\`*_\[\]<>]|" + ENTITY_AMP_RE
-    pattern = f"(?P<code>{INLINE_CODE_RE})|{punctuation}"
+def _escape_markdown(value: str, *, link_label: bool = False) -> str:
+    if MARKDOWN_ESCAPE_RE.search(value) is None:
+        return value
+    urls = URL_TOKEN_RE.finditer(value)
+    current = None
+
+    def literal(match: re.Match[str], offset: int = 0) -> str:
+        nonlocal current
+        # GFM autolinks retain backslashes literally, including in query strings.
+        # An underscore between ASCII letters or digits cannot delimit emphasis.
+        position = offset + match.start()
+        if match[0] == "&" or (
+            match[0] == "_" and not EMPHASIS_UNDERSCORE_RE.match(value, position)
+        ):
+            while current is None or current.end() <= position:
+                current = next(urls, None)
+                if current is None:
+                    break
+            if current and current.start() <= position:
+                return match[0]
+        return "\\" + match[0]
 
     def escape(match: re.Match[str]) -> str:
         if match.lastgroup == "code":
             return match[0]
-        # GFM autolinks retain backslashes literally, including in query strings.
-        if match[0] == "&" and any(start <= match.start() < end for start, end in urls):
-            return "&"
-        return "\\" + match[0]
+        if match.lastgroup == "link":
+            token = match[0]
+            # Consume the whole prefix before testing the terminator. A lookahead
+            # would rescan every embedded scheme on a malformed link.
+            if match.end() < len(value) and value[match.end()] not in ' "':
+                return MARKDOWN_ESCAPE_RE.sub(lambda part: literal(part, match.start()), token)
+            if not EMPHASIS_UNDERSCORE_RE.search(token):
+                return token
+            # Parentheses can occur in a URL or wrap it in prose.
+            extra = token.count(")") - token.count("(")
+            end = len(token)
+            while token[end - 1] in ".,:;!?" or (token[end - 1] == ")" and extra > 0):
+                if token[end - 1] == ")":
+                    extra -= 1
+                end -= 1
+            if match.start() and value[match.start() - 1] == "'" and token[end - 1] == "'":
+                end -= 1
+            url = token[:end]
+            # Bare links can lose a final underscore or turn __names__ into emphasis.
+            # Quote the first scheme colon or www dot to suppress autolinking inside the label.
+            label = re.sub(r"[:.]", r"\\\g<0>", url, count=1)
+            label = re.sub(r"[_~]|" + ENTITY_AMP_RE, r"\\\g<0>", label)
+            if link_label:
+                return label + token[end:]
+            target = "http://" + url if url.lower().startswith("www.") else url
+            return f"[{label}](<{target.replace('&', '&amp;')}>)" + token[end:]
+        return literal(match)
 
-    return re.sub(pattern, escape, value)
+    return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
-def _text(value: Any, fallback: str) -> str:
+def _text(value: Any, fallback: str, *, link_label: bool = False) -> str:
     candidate = value if isinstance(value, str) and value.strip() else fallback
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
         normalized = f"Text: {normalized}"
-    return _escape_markdown(normalized)
+    return _escape_markdown(normalized, link_label=link_label)
 
 
 def _string_values(value: Any) -> Iterator[str]:
@@ -101,11 +149,11 @@ def _path_text(value: str, *, ensure_ascii: bool = False) -> str:
         marker = _code_fence(label, minimum=1)
         padding = " " if label.startswith("`") or label.endswith("`") else ""
         return f"{marker}{padding}{label}{padding}{marker}"
-    return re.sub(r"([\\`*_\[\]<>])", r"\\\1", value)
+    return re.sub(PUNCTUATION, r"\\\g<0>", value)
 
 
-def _cell(value: Any) -> str:
-    return _text(value, "none").replace("|", "\\|").replace("\n", "<br>")
+def _cell(value: Any, *, link_label: bool = False) -> str:
+    return _text(value, "none", link_label=link_label).replace("|", "\\|").replace("\n", "<br>")
 
 
 def _deep_report_id(finding: dict[str, Any]) -> str:
@@ -209,7 +257,7 @@ def _deep_group_row(group: list[tuple[int, dict[str, Any], str | None]]) -> str:
         identity = finding.get("identity")
         if label_counts[label] > 1 and isinstance(identity, dict):
             label = identity.get("instance") or report_id
-        label = _cell(label)
+        label = _cell(label, link_label=True)
         report_links.append(f"[{label}](#finding-{number})")
         writeup_links.append(f"[Open {label}]({path})" if path else f"{label}: inline below")
     return (
@@ -922,7 +970,7 @@ def build_report_markdown(
                 ]
             )
             for number, finding, report_path in numbered_findings:
-                title = _cell(finding["title"])
+                title = _cell(finding["title"], link_label=True)
                 finding_link = f"[{title}](#finding-{number})"
                 writeup_link = f"[Open report]({report_path})" if report_path else "inline below"
                 lines.append(
