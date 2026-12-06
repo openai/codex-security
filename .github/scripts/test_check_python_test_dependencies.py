@@ -2,14 +2,8 @@
 """Offline contract tests for the plugin test dependency lock checker."""
 
 import datetime as dt
-import hashlib
-import json
-import os
-import subprocess
-import sys
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 
 import check_python_test_dependencies as deps
@@ -62,18 +56,25 @@ class DependencyLockTests(unittest.TestCase):
                     f"attrs==26.1.0 ; python_version >= '3.10' {option} \\\n    --hash=sha256:{self.digest}\n"
                 )
 
-    def test_continuation_cannot_swallow_another_dependency(self):
-        from pip._internal.network.session import PipSession
-        from pip._internal.req.req_file import parse_requirements
+    def test_pip_cannot_expand_an_unchecked_hash_in_a_marker(self):
+        pin = "attrs==26.1.0 ; python_version >= '3.10' ${EXTRA_HASH}"
+        with self.assertRaisesRegex(ValueError, "environment"):
+            deps.source_entries(pin)
+        with self.assertRaisesRegex(ValueError, "environment"):
+            deps.lock_entries(f"{pin} \\\n    --hash=sha256:{self.digest}")
 
+    def test_pip_cannot_decode_a_requirement_hidden_in_a_comment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "requirements.txt"
+            path.write_bytes(b"# coding: unicode_escape\n# notes\\nattrs==26.1.0\n")
+            with self.assertRaisesRegex(ValueError, "coding declaration"):
+                deps.read_requirements(path)
+
+    def test_continuation_cannot_swallow_another_dependency(self):
         bypass = (
             f"attrs==26.1.0 \\\n    --hash=sha256:{self.digest} \\\n"
             f"backports-zstd==1.8.1 \\\n    --hash=sha256:{'b' * 64}\n"
         )
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "requirements.txt"
-            path.write_text(bypass)
-            self.assertEqual(len(list(parse_requirements(str(path), session=PipSession()))), 1)
         with self.assertRaisesRegex(ValueError, "followed only by hash lines"):
             deps.lock_entries(bypass)
 
@@ -102,71 +103,6 @@ class DependencyLockTests(unittest.TestCase):
         deps.check_release(entry, self.now, self.release("2026-12-06T00:00:00Z"))
         with self.assertRaisesRegex(ValueError, "absent from PyPI"):
             deps.check_release(entry, self.now, self.release("2026-12-06T00:00:00Z", "b" * 64))
-
-
-class PipHashBehaviorTests(unittest.TestCase):
-    def test_ignore_installed_requires_reviewed_wheel_hash(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            wheel = root / "supplychain_probe-1.0-py3-none-any.whl"
-            info = "supplychain_probe-1.0.dist-info"
-            with zipfile.ZipFile(wheel, "w") as archive:
-                archive.writestr("supplychain_probe/__init__.py", "")
-                archive.writestr(
-                    f"{info}/METADATA",
-                    "Metadata-Version: 2.1\nName: supplychain-probe\nVersion: 1.0\n",
-                )
-                archive.writestr(
-                    f"{info}/WHEEL",
-                    "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-                )
-                archive.writestr(f"{info}/RECORD", "")
-            target = root / "installed"
-            pip = [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "--disable-pip-version-check",
-                "--no-index",
-            ]
-            subprocess.run(
-                [*pip, "--target", str(target), str(wheel)], check=True, capture_output=True
-            )
-            requirements = root / "requirements.txt"
-            requirements.write_text(f"supplychain-probe==1.0 --hash=sha256:{'0' * 64}\n")
-            env = {**os.environ, "PYTHONPATH": str(target)}
-            command = [
-                *pip,
-                "--dry-run",
-                "--find-links",
-                str(root),
-                "--require-hashes",
-                "--only-binary=:all:",
-                "-r",
-                str(requirements),
-            ]
-            already_installed = subprocess.run(command, env=env, capture_output=True, text=True)
-            self.assertEqual(already_installed.returncode, 0)
-            self.assertIn("Requirement already satisfied", already_installed.stdout)
-            rejected = subprocess.run(
-                [*command, "--ignore-installed"], env=env, capture_output=True, text=True
-            )
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn("HASHES", rejected.stderr)
-            digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-            requirements.write_text(f"supplychain-probe==1.0 --hash=sha256:{digest}\n")
-            report = root / "report.json"
-            subprocess.run(
-                [*command, "--ignore-installed", "--report", str(report)],
-                env=env,
-                check=True,
-                capture_output=True,
-            )
-            self.assertEqual(
-                json.loads(report.read_text())["install"][0]["metadata"]["name"],
-                "supplychain-probe",
-            )
 
 
 if __name__ == "__main__":

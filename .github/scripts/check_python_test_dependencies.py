@@ -30,10 +30,14 @@ def canonical(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def normalized_marker(marker: str | None) -> str:
-    # The updater copies source markers verbatim. Exact comparison preserves
-    # both quoted contents and whether an operand is an environment variable.
-    return (marker or "").strip()
+def read_requirements(path: Path) -> str:
+    # pip uses coding declarations in the first two LF-delimited lines. An
+    # alternate codec can turn a comment into a requirement after verification.
+    data = path.read_bytes()
+    for line in data.split(b"\n", 2)[:2]:
+        if line.startswith(b"#") and re.search(rb"coding[:=]\s*[-\w.]+", line):
+            raise ValueError(f"{path} must use UTF-8 without a coding declaration")
+    return data.decode("utf-8")
 
 
 @dataclass
@@ -51,6 +55,9 @@ class Entry:
 def requirement(line: str) -> Entry:
     # pip accepts options such as --hash or -f on requirement lines. Every
     # permitted hash must instead appear alone on a checked continuation line.
+    # pip substitutes ${NAME} before parsing options, including inside markers.
+    if re.search(r"\$\{[A-Z0-9_]+\}", line):
+        raise ValueError("Dependency pins and markers must be independent of the environment")
     if any(token.startswith("-") for token in shlex.split(line)):
         raise ValueError("Pip options are not permitted on dependency pin or marker lines")
     match = REQUIREMENT.fullmatch(line.strip())
@@ -101,12 +108,9 @@ def lock_entries(text: str) -> list[Entry]:
 
 
 def check_source(source: list[Entry], locked: list[Entry]) -> None:
+    pins = {(item.key, item.marker) for item in locked}
     for direct in source:
-        if not any(
-            item.key == direct.key
-            and normalized_marker(item.marker) == normalized_marker(direct.marker)
-            for item in locked
-        ):
+        if (direct.key, direct.marker) not in pins:
             raise ValueError(
                 f"Lock is missing source pin or marker: {direct.name}=={direct.version}. "
                 "Regenerate it with: python .github/scripts/check_python_test_dependencies.py update"
@@ -144,8 +148,8 @@ def check_release(entry: Entry, now: dt.datetime, fetch=registry_release) -> Non
 
 
 def check(offline: bool = False) -> None:
-    locked = lock_entries(LOCK.read_text())
-    check_source(source_entries(SOURCE.read_text()), locked)
+    locked = lock_entries(read_requirements(LOCK))
+    check_source(source_entries(read_requirements(SOURCE)), locked)
     if not offline:
         now = dt.datetime.now(dt.timezone.utc)
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -160,8 +164,9 @@ def check(offline: bool = False) -> None:
 
 def update(cutoff: str | None) -> None:
     cutoff = cutoff or (dt.datetime.now(dt.timezone.utc) - COOLDOWN).strftime("%Y-%m-%dT%H:%M:%SZ")
-    direct = {canonical(item.name): item for item in source_entries(SOURCE.read_text())}
-    with tempfile.TemporaryDirectory() as temp:
+    source = source_entries(read_requirements(SOURCE))
+    direct = {item.key: item.marker for item in source}
+    with tempfile.TemporaryDirectory(dir=LOCK.parent) as temp:
         output = Path(temp) / "requirements.txt"
         subprocess.run(
             [
@@ -184,20 +189,23 @@ def update(cutoff: str | None) -> None:
             check=True,
             stdout=subprocess.DEVNULL,
         )
-        lines = output.read_text().splitlines()
-    for i, raw in enumerate(lines):
-        line = raw.strip().removesuffix("\\").strip()
-        match = REQUIREMENT.fullmatch(line)
-        if match and (entry := direct.get(canonical(match.group(1)))) and entry.marker:
-            lines[i] = f"{match.group(1)}=={match.group(2)} ; {entry.marker} " + "\\"
-    header = [
-        "# Universal plugin test dependency lock; do not edit hashes by hand.",
-        "# Regeneration requires an installed uv.",
-        f"# Regenerate: python .github/scripts/check_python_test_dependencies.py update --cutoff {cutoff}",
-        "",
-    ]
-    LOCK.write_text("\n".join(header + lines) + "\n")
-    check(offline=True)
+        lines = read_requirements(output).splitlines()
+        for i, raw in enumerate(lines):
+            line = raw.strip().removesuffix("\\").strip()
+            match = REQUIREMENT.fullmatch(line)
+            if match and (marker := direct.get((canonical(match[1]), match[2]))):
+                lines[i] = f"{match.group(1)}=={match.group(2)} ; {marker} " + "\\"
+        header = [
+            "# Universal plugin test dependency lock; do not edit hashes by hand.",
+            "# Regeneration requires an installed uv.",
+            f"# Regenerate: python .github/scripts/check_python_test_dependencies.py update --cutoff {cutoff}",
+            "",
+        ]
+        candidate = "\n".join(header + lines) + "\n"
+        check_source(source, lock_entries(candidate))
+        output.write_bytes(candidate.encode())
+        output.replace(LOCK)
+    print(f"Updated {LOCK}")
 
 
 def main() -> int:
