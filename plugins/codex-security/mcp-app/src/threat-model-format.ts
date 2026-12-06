@@ -15,7 +15,7 @@ function collapse(value: string): string {
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
 const webLink =
-  /(?<![^ ("])(?:https?:\/\/|www\.)[a-z0-9.:-]+[/?#][^ <>\\`*\[\]|()"]+(?=$|[ )"])/i;
+  /(?:(?<![a-z])https?:\/\/|(?<![^ ("])www\.)[a-z0-9.:-]+[/?#][^ <>\\`*\[\]|"]+(?=$|[ "])/i;
 const wordUnderscore = /(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])/gu;
 const inlineCode = /(?<!`)`[^`\n]+`(?!`)/u;
 const punctuation = /[\\`*_\[\]<>]/u;
@@ -34,11 +34,24 @@ function escapeMarkdown(value: string): string {
   }
   return value.replace(markdown, (match, link, word, offset: number) => {
     if (link !== undefined) {
-      const url = match.replace(/(?<![.,:;!?])[.,:;!?]+$/u, "");
-      if (!url.replace(wordUnderscore, "").includes("_")) return match;
-      const label = url.replace(linkLabel, "\\$&");
+      if (!match.replace(wordUnderscore, "").includes("_")) return match;
+      let extra = 0;
+      for (const char of match) {
+        if (char === ")") extra++;
+        if (char === "(") extra--;
+      }
+      let end = match.length;
+      while (
+        ".,:;!?".includes(match[end - 1]!) ||
+        (match[end - 1] === ")" && extra > 0)
+      ) {
+        if (match[end - 1] === ")") extra--;
+        end--;
+      }
+      const url = match.slice(0, end);
+      const label = url.replace(/[:.]/u, "\\$&").replace(linkLabel, "\\$&");
       const target = /^www\./iu.test(url) ? "http://" + url : url;
-      return `[${label}](<${target.replaceAll("&", "&amp;")}>)${match.slice(url.length)}`;
+      return `[${label}](<${target.replaceAll("&", "&amp;")}>)${match.slice(end)}`;
     }
     return match.length > 1 ||
       ((match === "&" || word !== undefined) && inUrl[offset])

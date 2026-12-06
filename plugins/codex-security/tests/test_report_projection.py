@@ -582,14 +582,20 @@ def test_projection_preserves_inline_code_and_existing_url_escapes() -> None:
 
 def test_projection_preserves_emphasis_and_trailing_underscores_in_web_links() -> None:
     url = "https://example.com/__init__.py?q=a&key=_private_"
-    label = r"https://example.com/\_\_init\_\_.py?q=a&key=\_private\_"
+    label = r"https\://example.com/\_\_init\_\_.py?q=a&key=\_private\_"
     markdown = report_with_finding(
         title=url, summary=f"See ({url}), www.example.com/_end_. Keep snake_case and `{url}`."
     )
     assert f"[{label}](#finding-1)" in markdown
     assert f"See ([{label}](<{url.replace('&', '&amp;')}>))," in markdown
-    assert r"[www.example.com/\_end\_](<http://www.example.com/_end_>)." in markdown
+    assert r"[www\.example.com/\_end\_](<http://www.example.com/_end_>)." in markdown
     assert f"Keep snake\\_case and `{url}`." in markdown
+
+
+def test_projection_distinguishes_parentheses_in_links_from_surrounding_prose() -> None:
+    url = "https://example.com/wiki/Help_(foo_(bar_baz))"
+    markdown = report_with_finding(summary=f"See ({url}).")
+    assert f"](<{url}>))." in markdown
 
 
 @pytest.mark.parametrize("status", ["completed", "interrupted"])

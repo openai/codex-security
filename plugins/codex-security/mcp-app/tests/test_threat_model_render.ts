@@ -147,7 +147,7 @@ equivalent(
 );
 equivalent("footer URL underscores", markdownModel, {
   target:
-    "(https://example.com/__init__.py?q=a&key=_private_), WWW.example.com/_end_. www.example.com/a_b_c snake_case",
+    "(https://example.com/__init__.py?q=a&key=_private_), WWW.example.com/_end_. www.example.com/a_b_c snake_case (https://example.com/wiki/Help_(foo_(bar_baz))).",
 });
 for (const [paths, expected] of [
   [

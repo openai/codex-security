@@ -39,7 +39,7 @@ URL_TOKEN_RE = (
 )
 # Match complete, plain web links without consuming Markdown syntax or parenthetical wrappers.
 WEB_LINK_RE = (
-    r'(?<![^\s("])(?ai:https?://|www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|()"]+(?=$|[\s)"])'
+    r'(?ai:(?<![a-z])https?://|(?<![^\s("])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+(?=$|[\s"])'
 )
 WORD_UNDERSCORE_RE = r"(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])"
 MARKDOWN_RE = re.compile(
@@ -70,15 +70,25 @@ def _escape_markdown(value: str, *, link_label: bool = False) -> str:
         if match.lastgroup == "code":
             return match[0]
         if match.lastgroup == "link":
-            url = match[0].rstrip(".,:;!?")
-            if "_" not in re.sub(WORD_UNDERSCORE_RE, "", url):
-                return match[0]
+            token = match[0]
+            if "_" not in re.sub(WORD_UNDERSCORE_RE, "", token):
+                return token
+            # Parentheses can occur in a URL or wrap it in prose.
+            extra = token.count(")") - token.count("(")
+            end = len(token)
+            while token[end - 1] in ".,:;!?" or (token[end - 1] == ")" and extra > 0):
+                if token[end - 1] == ")":
+                    extra -= 1
+                end -= 1
+            url = token[:end]
             # Bare links can lose a final underscore or turn __names__ into emphasis.
-            label = re.sub(r"[_~]|" + ENTITY_AMP_RE, r"\\\g<0>", url)
+            # Quote the first scheme colon or www dot to suppress autolinking inside the label.
+            label = re.sub(r"[:.]", r"\\\g<0>", url, count=1)
+            label = re.sub(r"[_~]|" + ENTITY_AMP_RE, r"\\\g<0>", label)
             if link_label:
-                return label + match[0][len(url) :]
+                return label + token[end:]
             target = "http://" + url if url.lower().startswith("www.") else url
-            return f"[{label}](<{target.replace('&', '&amp;')}>)" + match[0][len(url) :]
+            return f"[{label}](<{target.replace('&', '&amp;')}>)" + token[end:]
         # GFM autolinks retain backslashes literally, including in query strings.
         # An underscore between ASCII letters or digits cannot delimit emphasis.
         if (match[0] == "&" or match.lastgroup == "word") and in_url[match.start()]:
