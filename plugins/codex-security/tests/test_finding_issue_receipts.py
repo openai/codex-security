@@ -312,7 +312,9 @@ def test_non_string_receipt_values_are_rejected(
         issues(scan_dir, "record", receipts=[receipt_for(validated, **receipt_fields)])
 
 
-def test_non_string_action_is_rejected_before_creating_state(tmp_path, issues) -> None:
+def test_non_string_dispatch_fields_are_rejected_before_creating_state(tmp_path, issues) -> None:
     with pytest.raises(SystemExit, match="require inspect, prepare, or record action"):
         issues(tmp_path / "scan", {"action": "record"})
+    with pytest.raises(SystemExit, match="destination"):
+        issues(tmp_path / "scan", "inspect", destination={"type": ["jira"]})
     assert not (tmp_path / "state").exists()

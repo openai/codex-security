@@ -42,7 +42,7 @@ def destination_key(destination: Any) -> str:
     elif kind == "jira":
         required, optional = {"type", "cloudId", "projectId"}, set()
         parts = [kind, destination.get("cloudId"), destination.get("projectId")]
-    elif kind in {"github-issue", "github-advisory"}:
+    elif kind in ("github-issue", "github-advisory"):
         required, optional = {"type", "hostname", "repository"}, set()
         parts = [kind, destination.get("hostname"), destination.get("repository")]
     else:
