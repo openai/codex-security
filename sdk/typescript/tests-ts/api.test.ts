@@ -2959,7 +2959,7 @@ if __name__ == "__main__":
   const nativeFailure = "Synthetic native turn failure";
   test.each([
     ["turn.failed", refusal, null, 1],
-    ["error", refusal, null, 1, "working_tree"],
+    ["working tree error", refusal, null, 1],
     [
       "turn.failed",
       "This content was flagged for possible biological risk.",
@@ -2980,21 +2980,15 @@ if __name__ == "__main__":
     ["error", requestRefusal, "after", 1],
   ] as const)(
     "records the scan outcome and Standard follow-up for %s (%s, cancel %p)",
-    async (
-      type,
-      message,
-      cancel,
-      turns,
-      target: "working_tree" | undefined = undefined,
-    ) => {
+    async (type, message, cancel, turns) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      if (target === "working_tree") initGit(repository);
+      if (type === "working tree error") initGit(repository);
       const controller = new AbortController();
       async function* events(): AsyncGenerator<ThreadEvent> {
         yield { type: "thread.started", thread_id: "thread-1" };
         if (cancel === "before") controller.abort();
         try {
-          if (type === "error") yield { type, message };
+          if (type !== "turn.failed") yield { type: "error", message };
           yield* failedEvents(message);
         } finally {
           // The reader closes the stream when it observes a failure.
@@ -3021,7 +3015,7 @@ if __name__ == "__main__":
       await expect(
         client.run(repository, {
           target:
-            target === "working_tree"
+            type === "working tree error"
               ? DiffTarget.workingTree({ base: "HEAD" })
               : "repository",
           signal: controller.signal,
