@@ -32,6 +32,18 @@ OFF_TARGET_PLUGIN_TARGETS = {
     "darwin-arm64", "darwin-x64", "linux-arm64-gnu", "linux-arm64-musl",
     "linux-x64-musl", "win32-arm64", "win32-x64",
 }
+RIPGREP_15_SOURCE = "e89fff89ac9af12e8d4ce9d5fd07beb408ca730f"
+RIPGREP_16_SOURCE = "669cb4c755db20b26c3af3d923c042ae224c7496"
+# Codex's native npm archive includes ripgrep. Record the reviewed ripgrep
+# source for each reviewed Codex archive without executing target binaries.
+CODEX_RIPGREP_SOURCES = {
+    **dict.fromkeys((
+        "0.164.0-linux-x64", "0.165.0-linux-x64", "0.166.0-linux-x64",
+        "0.167.0-linux-x64", "0.167.1-linux-x64", "0.167.2-linux-x64",
+        "0.170.0-linux-x64", "0.171.0-linux-x64", "0.172.0-linux-x64",
+    ), RIPGREP_15_SOURCE),
+    "0.174.0-linux-x64": RIPGREP_16_SOURCE,
+}
 
 # Reuse this repository's Docker scripts at their released hashes. The root
 # LICENSE is byte-identical to the LICENSE in the pinned native Codex release.
@@ -103,13 +115,20 @@ def write_attributions(root, app, wanted):
         ValueError: A notice, declared license, or source falls outside the reviewed set.
     """
     license_dir = root / LICENSE_DIR
+    codex_version = wanted["node_modules/@openai/codex-linux-x64"]["version"]
+    if codex_version not in CODEX_RIPGREP_SOURCES:
+        raise ValueError(f"Review the bundled ripgrep source and notice for Codex {codex_version}")
+    ripgrep_sha = CODEX_RIPGREP_SOURCES[codex_version]
     notices = read_json(HERE / "notices/sources.json")
+    notices["RIPGREP-LICENSE-MIT"]["source"] = (
+        f"https://raw.githubusercontent.com/BurntSushi/ripgrep/{ripgrep_sha}/LICENSE-MIT"
+    )
     for name, item in notices.items():
         source = HERE / "notices" / name
         if hashlib.sha256(source.read_bytes()).hexdigest() != item["sha256"]:
             raise ValueError(f"Changed upstream notice: {name}")
         shutil.copyfile(source, license_dir / name)
-    shutil.copyfile(HERE / "notices/sources.json", license_dir / "NOTICE-SOURCES.json")
+    (license_dir / "NOTICE-SOURCES.json").write_text(json.dumps(notices, indent=2) + "\n")
     npm = []
     for key, lock_record in sorted(wanted.items()):
         pkg = read_json(app / key / "package.json")
@@ -134,7 +153,7 @@ def write_attributions(root, app, wanted):
         VENDOR + "/bin/codex": codex_source + "/codex-rs/cli",
         VENDOR + "/bin/codex-code-mode-host": codex_source + "/codex-rs/code-mode-host",
         VENDOR + "/codex-resources/bwrap": codex_source + "/codex-rs/vendor/bubblewrap",
-        VENDOR + "/codex-path/rg": "https://github.com/BurntSushi/ripgrep/tree/e89fff89ac9af12e8d4ce9d5fd07beb408ca730f",
+        VENDOR + "/codex-path/rg": f"https://github.com/BurntSushi/ripgrep/tree/{ripgrep_sha}",
     }
     omitted = [VENDOR + "/codex-resources/voice"]
     if (app / LEGACY_PLUGIN_ADDON).is_file():
