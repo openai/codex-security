@@ -999,13 +999,14 @@ def test_git_metadata_and_worktree_context_preserve_unicode(
     initialize_git_repository(target)
     git_in(target, "commit", "--allow-empty", "-qm", subject)
     git_in(target, "config", "i18n.logOutputEncoding", log_encoding)
+    pathspec = "src/日本語"
+    nested = target / pathspec
+    nested.mkdir(parents=True)
     set_default_subprocess_encoding(monkeypatch, encoding)
 
     assert workbench_target.git_target_metadata(target)["commitSubject"] == subject
-    nested = target / "répertoire"
-    nested.mkdir()
     assert workbench_target.git_worktree_context(target) == (target.resolve(), ".")
-    assert workbench_target.git_worktree_context(nested) == (target.resolve(), nested.name)
+    assert workbench_target.git_worktree_context(nested) == (target.resolve(), pathspec)
     assert workbench_target.git_bytes(
         target, "show", "-s", "--format=%s", "HEAD"
     ) == f"{subject}\n".encode("utf-8")
