@@ -162,7 +162,7 @@ const started = (service: ReturnType<typeof tenzai>) =>
 test("a confirmed test is reportable and keeps the Codex severity", async () => {
   const service = tenzai();
   const { stateDirectory, context, validate } = await fixture(service, {
-    applicationId: appId.toUpperCase(),
+    applicationId: "5C2goB0vVRsXMguFbVunOA",
   });
 
   const assessment = await validate();
@@ -191,7 +191,10 @@ test("a confirmed test is reportable and keeps the Codex severity", async () => 
   );
   expect(assessment.unavailable).toBeUndefined();
   expect(started(service)[0]!.path).toBe(`/v1/applications/${appId}/tests`);
-  const other = await fixture(service, { stateDirectory });
+  const other = await fixture(service, {
+    stateDirectory,
+    applicationId: appId.toUpperCase(),
+  });
   await other.validate(context);
   expect(started(service)).toHaveLength(1);
 });
@@ -427,7 +430,10 @@ test("a finding without an identity starts no test", async () => {
 test("withdrawal after the first submission blocks the rest, but permits receipt polls", async () => {
   const service = tenzai();
   const { provider, context } = await fixture(service);
-  const items = [finding(1), finding(2)];
+  const items = [
+    finding(),
+    { ...finding(), occurrenceId: finding(2).occurrenceId },
+  ];
   const checked = {
     ...context,
     checkSubmissionTarget: async () => {
@@ -464,29 +470,6 @@ test("a missing token or target is reported before any request", async () => {
   expect(
     () => new TenzaiValidationProvider({ targetUrl: "", applicationId: appId }),
   ).toThrow("target_url");
-});
-
-test("an application ID copied from a console link names the same application", async () => {
-  const service = tenzai();
-  const { validate } = await fixture(service, {
-    applicationId: "5C2goB0vVRsXMguFbVunOA",
-  });
-
-  await validate();
-
-  expect(
-    service.calls.some(
-      ({ method, path }) =>
-        method === "POST" && path === `/v1/applications/${appId}/tests`,
-    ),
-  ).toBe(true);
-  expect(
-    () =>
-      new TenzaiValidationProvider({
-        targetUrl: target,
-        applicationId: "TEST-MTFA",
-      }),
-  ).toThrow("application_id must be a UUID or the 22-character ID");
 });
 
 test("project settings select the Tenzai provider", () => {
@@ -544,23 +527,6 @@ test.each([
       expect(result.record!.freshness.stale).toBe(true);
   }
   expect(started(service)).toHaveLength(1);
-});
-
-test("a new occurrence needs a checked submission", async () => {
-  const service = tenzai();
-  const { provider, context, validate } = await fixture(service);
-  await validate();
-  const item = { ...finding(), occurrenceId: "new" };
-  const result = await provider.validate(item, {
-    ...context,
-    checkSubmissionTarget: async () => {
-      throw Error("changed");
-    },
-  });
-  expect(result.unavailable).toContain("changed");
-  expect(started(service)).toHaveLength(1);
-  await provider.validate(item, context);
-  expect(started(service)).toHaveLength(2);
 });
 
 test("a lost POST response blocks another paid submission", async () => {
@@ -701,6 +667,7 @@ test("rejects an invalid console origin or application before submission", () =>
   for (const settings of [
     { consoleBaseUrl: target + "path" },
     { applicationId: "" },
+    { applicationId: "TEST-MTFA" },
   ])
     expect(
       () =>
@@ -710,4 +677,23 @@ test("rejects an invalid console origin or application before submission", () =>
           ...settings,
         }),
     ).toThrow();
+});
+
+test("a paid batch keeps its selected claims and their identities during upload", async () => {
+  const selected = [finding(1), finding(2)];
+  const service = tenzai();
+  const { provider, context } = await fixture(service);
+  const results = await provider.validateBatch(selected, {
+    ...context,
+    checkSubmissionTarget: async () => {
+      Object.assign(selected[1]!, finding(3));
+    },
+  });
+  expect(started(service)[1]!.body).toMatchObject({
+    profileConfig: { alertId: finding(2).findingId },
+  });
+  expect(results[1]).toMatchObject({
+    record: { itemId: finding(2).occurrenceId },
+    disposition: "reportable",
+  });
 });

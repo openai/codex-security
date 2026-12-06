@@ -309,7 +309,7 @@ import {
 } from "./semgrep-platform-collector.js";
 import {
   collectTenzaiFindings,
-  tenzaiCollectionFormat,
+  tenzaiCollectionSchema,
 } from "./tenzai-collector.js";
 import {
   GITHUB_ALERT_STATES,
@@ -5379,19 +5379,7 @@ export async function main(
           "Finding UUID or display ID such as FIND-123; repeat to select a subset.",
         ),
       }),
-      output: z
-        .object({
-          format: z.literal(tenzaiCollectionFormat),
-          apiOrigin: z.string(),
-          testId: z.string(),
-          appId: z.string().optional(),
-          findingCount: z.number().int().nonnegative(),
-          items: z.array(z.record(z.string(), z.unknown())),
-          total: z.number().int().nonnegative(),
-          page: z.literal(1),
-          pages: z.literal(1),
-        })
-        .optional(),
+      output: tenzaiCollectionSchema.optional(),
       run: ({ args, options, error, format }) => {
         setTerminalOutputFormat(format);
         return collectHostedFindings("Tenzai", error, (signal) =>

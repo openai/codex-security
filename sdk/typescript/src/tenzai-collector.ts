@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import {
   hostedScannerHttp,
@@ -68,17 +69,18 @@ export interface TenzaiCollectionOptions {
  * A complete single-page findings response, the shape `publish findings
  * --provider tenzai` reads, with the collection scope alongside it.
  */
-export interface TenzaiCollectionReport {
-  format: typeof tenzaiCollectionFormat;
-  apiOrigin: string;
-  testId: string;
-  appId?: string;
-  findingCount: number;
-  items: Record<string, unknown>[];
-  total: number;
-  page: 1;
-  pages: 1;
-}
+export const tenzaiCollectionSchema = z.object({
+  format: z.literal(tenzaiCollectionFormat),
+  apiOrigin: z.string(),
+  testId: z.string(),
+  appId: z.string().optional(),
+  findingCount: z.number().int().nonnegative(),
+  items: z.array(z.record(z.string(), z.unknown())),
+  total: z.number().int().nonnegative(),
+  page: z.literal(1),
+  pages: z.literal(1),
+});
+export type TenzaiCollectionReport = z.infer<typeof tenzaiCollectionSchema>;
 
 export function tenzaiOrigin(configured: string, label: string): string {
   const url = URL.parse(configured);
@@ -89,7 +91,7 @@ export function tenzaiOrigin(configured: string, label: string): string {
     url.password ||
     url.search ||
     url.hash ||
-    (url.pathname !== "/" && url.pathname !== "")
+    url.pathname !== "/"
   )
     throw new CodexSecurityError(
       `${label} must be an https origin without a path.`,

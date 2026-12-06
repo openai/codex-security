@@ -110,9 +110,23 @@ function severityLevel(finding: AnyFinding): string | undefined {
   return text(isRecord(severity) ? severity["level"] : severity)?.toLowerCase();
 }
 
-function occurrence(finding: AnyFinding): string | undefined {
-  return text(finding["occurrenceId"]) ?? text(finding["findingId"]);
+// Capture only the fields used for submission and attribution, before asynchronous work.
+function prepareClaim(item: AnyFinding | string, target: string) {
+  const finding = typeof item === "string" ? {} : item;
+  const occurrence = text(finding["occurrenceId"]);
+  const itemId = occurrence ?? text(finding["findingId"]) ?? "unknown";
+  const severity = severityLevel(finding) ?? "unknown";
+  try {
+    if (!occurrence)
+      throw new Error(
+        "Tenzai requires a structured finding with an occurrenceId.",
+      );
+    return { itemId, severity, lead: findingToTenzaiLead(finding, target) };
+  } catch (error) {
+    return { itemId, severity, error };
+  }
 }
+type Claim = ReturnType<typeof prepareClaim>;
 
 /**
  * Describe one finding as a Tenzai single-issue test request. Tenzai receives
@@ -296,6 +310,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
       ? AbortSignal.any([timeout, context.signal])
       : timeout;
     const deadline = now().getTime() + wait;
+    const claims = items.map((item) => prepareClaim(item, this.#target));
     const results: ValidationProviderAssessment[] = [];
     const pending = new Map<number, Submission>();
     let api: Api;
@@ -305,42 +320,35 @@ export class TenzaiValidationProvider implements ValidationProvider {
       submit = await this.#submitter(api, context, signal, now);
     } catch (error) {
       context.signal?.throwIfAborted();
-      return items.map((item) => this.#pending(item, error));
+      return claims.map((claim) => this.#pending(claim, error));
     }
-    for (const [i, item] of items.entries()) {
-      let lead: TenzaiLeadRequest;
-      try {
-        if (typeof item === "string" || !text(item["occurrenceId"]))
-          throw new Error(
-            "Tenzai requires a structured finding with an occurrenceId.",
-          );
-        lead = findingToTenzaiLead(item, this.#target);
-      } catch (error) {
-        results[i] = this.#pending(item, error);
+    for (const [i, claim] of claims.entries()) {
+      if (!claim.lead) {
+        results[i] = this.#pending(claim, claim.error);
         results[i]!.record!.invalidInput = true;
         continue;
       }
       try {
-        const submission = await submit(occurrence(item)!, lead);
+        const submission = await submit(claim.itemId, claim.lead);
         pending.set(i, submission);
-        results[i] = this.#pending(item, waiting, submission);
+        results[i] = this.#pending(claim, waiting, submission);
       } catch (error) {
-        results[i] = this.#pending(item, error);
+        results[i] = this.#pending(claim, error);
       }
     }
     while (pending.size && !signal.aborted && now().getTime() < deadline) {
       for (const [i, submission] of pending) {
-        const item = items[i] as AnyFinding;
+        const claim = claims[i]!;
         try {
-          const result = await this.#poll(item, submission, api);
+          const result = await this.#poll(claim, submission, api);
           await submission.setRestartRequired(result?.record?.restartRequired);
           if (!result) {
-            results[i] = this.#pending(item, waiting, submission);
+            results[i] = this.#pending(claim, waiting, submission);
             continue;
           }
           results[i] = result;
         } catch (error) {
-          results[i] = this.#pending(item, error, submission);
+          results[i] = this.#pending(claim, error, submission);
           if (
             error instanceof TypeError ||
             (error instanceof ScannerHttpError && error.status >= 500)
@@ -466,11 +474,9 @@ export class TenzaiValidationProvider implements ValidationProvider {
     };
   }
 
-  #record(item: AnyFinding | string, submission?: Submission) {
-    const fields = typeof item === "string" ? {} : item;
-    const severity = severityLevel(fields) ?? "unknown";
+  #record({ itemId, severity }: Claim, submission?: Submission) {
     return {
-      itemId: occurrence(fields) ?? "unknown",
+      itemId,
       provider: this.name,
       severityBefore: severity,
       severityAfter: severity,
@@ -483,14 +489,14 @@ export class TenzaiValidationProvider implements ValidationProvider {
   }
 
   #pending(
-    item: AnyFinding | string,
+    claim: Claim,
     error: unknown,
     submission?: Submission,
   ): ValidationProviderAssessment {
     const assessment = unavailableAssessment(this, error);
     if (submission) assessment.provenance.referenceId = submission.testId;
     assessment.record = {
-      ...this.#record(item, submission),
+      ...this.#record(claim, submission),
       verdict: "UNAVAILABLE",
       disposition: "deferred",
       unavailable: assessment.unavailable,
@@ -501,7 +507,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
   }
 
   async #poll(
-    item: AnyFinding,
+    claim: Claim,
     submission: Submission,
     api: Api,
   ): Promise<ValidationProviderAssessment | undefined> {
@@ -531,7 +537,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     ) {
       const reason =
         "Tenzai completion time is invalid or predates submission.";
-      const stale = this.#pending(item, reason, submission);
+      const stale = this.#pending(claim, reason, submission);
       stale.record!.freshness = {
         stale: true,
         reasons: [reason],
@@ -543,7 +549,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const lead = single(await api.call(`${path}/leads?size=100`));
     const found = single(await api.call(`${path}/findings?size=100`));
     const state = text(lead?.["status"]);
-    const alertId = clip(text(item["findingId"])!, LIMITS.alertId);
+    const { alertId } = claim.lead!;
     const config = test["profileConfig"];
     if (config != null) {
       const profile = asRecord(config);
@@ -577,7 +583,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const closed = text(lead?.["closedReason"]);
     const reason = statusMessage ?? closed;
     if ((failed && (!lead || state === "OPEN")) || state === "BLOCKED") {
-      const pending = this.#pending(item, restart, submission);
+      const pending = this.#pending(claim, restart, submission);
       Object.assign(pending.record!, {
         verdict: "INCONCLUSIVE",
         terminalStatus,
@@ -610,7 +616,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
         validatedAt: completedAt,
       },
       record: {
-        ...this.#record(item, submission),
+        ...this.#record(claim, submission),
         verdict,
         disposition,
         terminalStatus,
