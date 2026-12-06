@@ -1,7 +1,7 @@
 import { isDeepStrictEqual as sameArray } from "node:util";
 import { createHash, hash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { dirname, join, resolve, win32 } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
@@ -19,12 +19,8 @@ import type {
   FindingsDocument,
   ScanManifest,
 } from "./models.js";
-import { openScanReadRoot, windowsBinding } from "./native.js";
-import { widePath, windowsFileSystem } from "../../native/windows-files.mjs";
-import {
-  filesystemErrorMessage,
-  resolvedPathText,
-} from "./helpers/helper-files.js";
+import { openScanReadRoot } from "./scan-read-root.js";
+import { filesystemErrorMessage, fsPath } from "./helpers/helper-files.js";
 import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path.js";
 import { escapeControls } from "./helpers/json.js";
 import {
@@ -551,9 +547,9 @@ async function validateSeal(
   signal?: AbortSignal,
 ): Promise<void> {
   const scan = manifest.scan;
-  if (scan.sealedAt !== scan.completedAt) {
+  if (scan.status === "completed" && scan["complete"] === false) {
     throw new ContractValidationError(
-      "Manifest sealedAt must match completedAt.",
+      "Cannot validate an incomplete scan as completed.",
     );
   }
 
@@ -686,7 +682,7 @@ async function requireScanRoot(
     const identity = await scanDirectoryIdentity(absolute);
     const path =
       process.platform === "win32"
-        ? resolvedPathText(absolute)
+        ? await realpath(absolute)
         : decodePosixBytes(
             await realpath(encodePosixPath(absolute), { encoding: "buffer" }),
           );
@@ -724,12 +720,7 @@ async function requireScanRoot(
 }
 
 async function scanDirectoryIdentity(path: string) {
-  if (process.platform === "win32") {
-    return windowsFileSystem(windowsBinding()).directoryIdentity(
-      widePath(path),
-    );
-  }
-  const metadata = await lstat(encodePosixPath(path), { bigint: true });
+  const metadata = await lstat(fsPath(path), { bigint: true });
   if (!metadata.isDirectory()) throw new Error("not a directory");
   return { dev: metadata.dev, ino: metadata.ino };
 }
@@ -753,18 +744,7 @@ async function verifyScanRoot(
 }
 
 async function requireOwnedScanRoot(path: string): Promise<void> {
-  if (process.platform === "win32") {
-    const error = windowsBinding().validateWindowsOutputPath(
-      widePath(win32.toNamespacedPath(path)),
-      false,
-    );
-    if (error !== 0) {
-      throw new ContractValidationError(
-        `Scan output directory or its parent could not be trusted (Windows error ${error}): ${path}`,
-      );
-    }
-    return;
-  }
+  if (process.platform === "win32") return;
   const effectiveUid = process.geteuid?.();
   const metadata = await lstat(encodePosixPath(path));
   if (effectiveUid !== undefined && metadata.uid !== effectiveUid)
