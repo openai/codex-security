@@ -141,11 +141,10 @@ export function scanModelConfiguration(
   return { model, reasoningEffort };
 }
 
-/** Configured thread limit for a parent Codex session, including its root thread. */
+/** Parent session capacity in a resolved Codex profile, including its root thread. */
 export function configuredParentSessionThreadLimit(
-  config: JsonObject,
+  resolved: Readonly<JsonObject>,
 ): number | undefined {
-  const resolved = resolveCodexProfile(config);
   const features = resolved["features"];
   if (!isObject(features)) return undefined;
   const key = "max_concurrent_threads_per_session";

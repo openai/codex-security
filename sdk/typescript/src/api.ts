@@ -1806,9 +1806,11 @@ export class CodexSecurity {
       );
       await knowledgeBase.cleanup();
     }
-    const configuration = await mergedCodexConfig(
-      this.config,
-      scanCodexHome(this.#dependencies.environment),
+    const configuration = resolveCodexProfile(
+      await mergedCodexConfig(
+        this.config,
+        scanCodexHome(this.#dependencies.environment),
+      ),
     );
     const model = scanModelConfiguration(configuration);
     const modelProvider = scanModelProvider(configuration);
