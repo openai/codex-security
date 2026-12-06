@@ -1,4 +1,3 @@
-import { windowsFiles } from "./resolve-security-md";
 import { decodePosixBytes } from "./posix-path";
 import { readChunks } from "./helper-files";
 
@@ -130,10 +129,7 @@ export function createSourceSampler() {
 export function sampleFile(path: string): [Buffer, boolean] {
   try {
     const sampler = createSourceSampler();
-    if (process.platform === "win32")
-      windowsFiles().readChunks(Buffer.from(path, "utf16le"), sampler.consume);
-    else
-      for (const chunk of readChunks(path)) if (!sampler.consume(chunk)) break;
+    for (const chunk of readChunks(path)) if (!sampler.consume(chunk)) break;
     return sampler.finish();
   } catch {
     return [Buffer.alloc(0), true];

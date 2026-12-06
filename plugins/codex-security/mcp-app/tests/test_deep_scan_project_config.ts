@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { join, sep } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { applicationRoot, buildServer } from "./build-server.ts";
@@ -10,53 +10,40 @@ import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type { readDeepScanProjectConfig as Reader } from "../src/deep-scan/project-config.js";
 
 const { readDeepScanProjectConfig } = (await importSource(
-  join(import.meta.dirname, "../src/deep-scan/project-config.ts"),
+  "src/deep-scan/project-config.ts",
 )) as { readDeepScanProjectConfig: typeof Reader };
 
-await test("explicit YAML and JSON selection use the CLI project format and minute budget", async () => {
+const validation = {
+  provider: "continuum",
+  continuum: { environment_id: "synthetic-environment" },
+};
+
+test("explicit BOM-prefixed JSON retains zero subagents, equivalent time limits and validation", async (t) => {
   const root = await temporaryDirectory("deep-project-config-", true);
-  try {
-    for (const [name, content] of [
-      [
-        "security.yaml",
-        "scan:\n  mode: deep\n  max_time_minutes: 30\n  deep:\n    workers: 2\n    subagents_per_worker: 1\n    stop_after_no_new: 2\n    max_discovery_runs: 4\n",
-      ],
-      [
-        "security.json",
-        `\uFEFF${JSON.stringify({
-          scan: {
-            mode: "deep",
-            max_time_minutes: 30,
-            deep: {
-              workers: 2,
-              subagents_per_worker: 1,
-              stop_after_no_new: 2,
-              max_discovery_runs: 4,
-            },
-          },
-        })}`,
-      ],
-    ]) {
-      await writeFile(join(root, name), content);
-      assert.deepEqual(await readDeepScanProjectConfig(name, root), {
-        path: join(root, name),
-        settings: {
-          workers: 2,
-          subagents: 1,
-          stopAfterNoNew: 2,
-          maxDiscoveryRuns: 4,
-          maxTimeHours: 0.5,
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "security.json");
+  await writeFile(
+    path,
+    "\uFEFF" +
+      JSON.stringify({
+        scan: {
+          mode: "deep",
+          max_time_minutes: 30,
+          deep: { max_time_hours: 0.5, subagents_per_worker: 0 },
+          validation,
         },
-      });
-    }
-    assert.equal(
-      await readDeepScanProjectConfig(undefined, root),
-      undefined,
-      "A repository configuration must not activate without explicit selection.",
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+      }),
+  );
+  assert.equal(await readDeepScanProjectConfig(undefined, root), undefined);
+  await mkdir(join(root, "nested"));
+  assert.deepEqual(
+    await readDeepScanProjectConfig("../security.json", join(root, "nested")),
+    {
+      path,
+      settings: { maxTimeHours: 0.5, subagents: 0 },
+      validation,
+    },
+  );
 });
 
 await test("unsupported settings and contradictory time aliases fail before launch", async () => {
@@ -83,25 +70,6 @@ await test("unsupported settings and contradictory time aliases fail before laun
       await writeFile(path, JSON.stringify(input));
       await assert.rejects(readDeepScanProjectConfig(path, root), message);
     }
-    await mkdir(join(root, "nested"));
-    await writeFile(
-      path,
-      JSON.stringify({
-        scan: {
-          max_time_minutes: 30,
-          deep: { max_time_hours: 0.5, subagents_per_worker: 0 },
-        },
-      }),
-    );
-    assert.equal(
-      (
-        await readDeepScanProjectConfig(
-          "../security.json",
-          join(root, "nested"),
-        )
-      )?.settings.subagents,
-      0,
-    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -123,13 +91,19 @@ await test("built MCP setup previews and saves the selected project before scan 
     await writeFile(join(targetPath, "fixture.py"), "print('fixture')\n");
     await writeFile(
       projectConfigPath,
-      "scan:\n  mode: deep\n  max_time_minutes: 30\n  deep:\n    workers: 2\n    subagents_per_worker: 1\n    stop_after_no_new: 2\n    max_discovery_runs: 4\n",
+      "scan:\n  mode: deep\n  max_time_minutes: 30\n  deep:\n    workers: 2\n    subagents_per_worker: 1\n    stop_after_no_new: 3\n    max_discovery_runs: 4\n",
     );
     await writeFile(
       legacyConfigPath,
       "[deep_scan]\nworkers=7\nmax_time_hours=4\n",
     );
     await buildServer(bundle, {
+      alias: {
+        "#validation-runtime": join(
+          applicationRoot,
+          "../../../sdk/typescript/src/plugin-validation.ts",
+        ),
+      },
       banner: {
         js: `require("node:diagnostics_channel").subscribe("child_process", ({ process: child }) => {
           child.once("spawn", () => {
@@ -138,31 +112,40 @@ await test("built MCP setup previews and saves the selected project before scan 
           });
         });`,
       },
-      logOverride: { "empty-import-meta": "silent" },
     });
     await client.connect(
       new StdioClientTransport({
         command: process.execPath,
         args: [bundle, "--stdio"],
-        cwd: applicationRoot,
         env: {
           ...process.env,
           HOME: root,
           USERPROFILE: root,
           CODEX_HOME: join(root, "home"),
-          CODEX_SECURITY_PLUGIN_ROOT: resolve(applicationRoot, ".."),
+          CODEX_SECURITY_PLUGIN_ROOT: join(applicationRoot, ".."),
           CODEX_SECURITY_STATE_DIR: join(root, "state"),
           CODEX_SECURITY_SCAN_ROOT: join(root, "scans"),
           CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: legacyConfigPath,
         } as Record<string, string>,
       }),
     );
-    const call = async (name: string, arguments_: Record<string, unknown>) => {
-      const result = await client.callTool({
+    const request = (name: string, arguments_: Record<string, unknown>) =>
+      client.callTool({
         name,
         arguments: arguments_,
         _meta: { "openai/threadId": "project-owner" },
       });
+    const reject = async (
+      name: string,
+      args: Record<string, unknown>,
+      pattern: RegExp,
+    ) => {
+      const result = await request(name, args);
+      assert.equal(result.isError, true);
+      assert.match(JSON.stringify(result.content), pattern);
+    };
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const result = await request(name, args);
       assert.notEqual(result.isError, true, JSON.stringify(result.content));
       return result.structuredContent as Record<string, any>;
     };
@@ -177,6 +160,9 @@ await test("built MCP setup previews and saves the selected project before scan 
     assert.equal(await readFile(workbenchCalls, "utf8"), "call\n");
     assert.equal(preview.settings.maxTimeHours, 0.5);
     assert.equal(preview.settings.workers, 2);
+    assert.equal(preview.settings.subagents, 1);
+    assert.equal(preview.settings.stopAfterNoNew, 3);
+    assert.equal(preview.settings.maxDiscoveryRuns, 4);
     assert.equal(preview.sources.workers, "project");
     assert.equal(preview.projectConfigPath, projectConfigPath);
     const homeTarget = await call("inspect_codex_security_setup", {
@@ -184,16 +170,15 @@ await test("built MCP setup previews and saves the selected project before scan 
       targetPath: "~/repository",
     });
     assert.deepEqual(homeTarget.setup.deepScanConfig, preview);
-    const invalid = await client.callTool({
-      name: "inspect_codex_security_setup",
-      arguments: {
+    await reject(
+      "inspect_codex_security_setup",
+      {
         ...selection,
         targetPath: "repository",
         projectConfigPath: "missing.yaml",
       },
-    });
-    assert.equal(invalid.isError, true);
-    assert.match(JSON.stringify(invalid.content), /absolute local directory/);
+      /absolute local directory/,
+    );
     if (process.platform === "win32" && /^[A-Za-z]:/.test(targetPath)) {
       selection.projectConfigPath = `${targetPath.slice(0, 2)}selected.yaml`;
       const driveRelative = (
@@ -243,6 +228,116 @@ await test("built MCP setup previews and saves the selected project before scan 
       await call("start_codex_security_scan", { sessionId: workspace.id })
     ).workspace;
     assert.deepEqual(started.deepScanConfig, preview);
+
+    const validationPath = join(root, "validation.json");
+    const writeSelection = () =>
+      writeFile(
+        validationPath,
+        JSON.stringify({ scan: { mode: "standard", validation } }),
+      );
+    const standard = {
+      targetPath,
+      scope: ".",
+      mode: "standard",
+      projectConfigPath: validationPath,
+    };
+    const configPath = (scanId: string) =>
+      join(root, "state", "validation-providers", scanId + ".json");
+    const assertBound = async (scanId: string) =>
+      assert.deepEqual(
+        JSON.parse(await readFile(configPath(scanId), "utf8")),
+        validation,
+      );
+
+    await writeFile(
+      validationPath,
+      JSON.stringify({ scan: { validation, max_time_minutes: 30 } }),
+    );
+    await reject(
+      "inspect_codex_security_setup",
+      standard,
+      /scan.max_time_minutes/,
+    );
+    await writeSelection();
+    const setup = (await call("inspect_codex_security_setup", standard)).setup;
+    assert.equal(setup.validationProvider, validation.provider);
+    assert.match(setup.validationNotice, /synthetic-environment.*omit/);
+    assert.equal(setup.deepScanConfig, undefined);
+    const session = await call("open_codex_security_workspace", {
+      targetPath,
+      mode: "standard",
+    });
+    const sessionId = session.workspace.id;
+    await call("submit_codex_security_setup", { ...standard, sessionId });
+    await rm(validationPath);
+    const launched = (await call("start_codex_security_scan", { sessionId }))
+      .workspace;
+    await assertBound(launched.results.scanId);
+    assert.equal(launched.validationProviderConfiguration, undefined);
+
+    const tool = "start_codex_security_standard_scan";
+    const args = { targetPath, projectConfigPath: validationPath };
+    const promptTool = "start_codex_security_prompt_only_scan";
+    await reject(tool, args, /ENOENT.*validation\.json/);
+    await writeFile(
+      validationPath,
+      JSON.stringify({ scan: { validation, exclude_paths: ["fixture.py"] } }),
+    );
+    await reject(promptTool, standard, /scan.exclude_paths/);
+    for (const [name, input] of [
+      [tool, args],
+      [promptTool, standard],
+    ] as const) {
+      await writeSelection();
+      const created = await call(name, input);
+      assert.equal(created.startDisposition, "created");
+      assert.equal(created.validationProviderConfiguration, undefined);
+      await assertBound(created.scan.scanId);
+      await rm(validationPath);
+      await rm(configPath(created.scan.scanId));
+      const joined = await call(name, input);
+      assert.equal(joined.startDisposition, "joined");
+      assert.equal(joined.scan.scanId, created.scan.scanId);
+      await assertBound(joined.scan.scanId);
+    }
+
+    const optInPath = join(root, "share.json");
+    await writeFile(
+      optInPath,
+      JSON.stringify({
+        scan: {
+          validation: {
+            provider: "continuum",
+            continuum: {
+              ...validation.continuum,
+              include_local_validation: true,
+            },
+          },
+        },
+      }),
+    );
+    await writeSelection();
+    const target = { targetPath, userContext: "check rejoin sharing" };
+    const optedIn = await call(tool, {
+      ...target,
+      projectConfigPath: optInPath,
+    });
+    const conflict = await request(tool, {
+      ...target,
+      projectConfigPath: validationPath,
+    });
+    assert.equal(
+      (conflict.structuredContent as Record<string, unknown>)?.scanId,
+      optedIn.scanId,
+    );
+    assert.match(
+      JSON.stringify(conflict.content),
+      /Automatic Continuum validation is disabled/,
+    );
+    assert.doesNotMatch(
+      JSON.stringify(conflict.content),
+      /Submissions include/,
+    );
   } finally {
     await client.close();
     await rm(root, { recursive: true, force: true });
