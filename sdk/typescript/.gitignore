@@ -7,3 +7,5 @@
 /.stryker-tmp/
 /private_release/dist/
 /*.tsbuildinfo
+/schemas/dependency-stack-inputs-v2.schema.json
+/schemas/exploitability-report.schema.json
