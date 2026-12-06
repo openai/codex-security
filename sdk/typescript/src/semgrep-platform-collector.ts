@@ -3,6 +3,9 @@ import {
   type ExternalSourceRepository,
 } from "./external-findings.js";
 import {
+  hostedResponseRecord as responseRecord,
+  stringifyHostedResponse,
+  stringifyHostedEvidence,
   hostedScannerToken,
   hostedRepositoryUrl,
   hostedScannerHttp,
@@ -11,14 +14,12 @@ import {
 import {
   checkSemgrepPlatformRow,
   projectAliases,
-  responseRecord,
   semgrepPlatformFormat,
   selectionRepository,
   semgrepNativeProjectUrl,
   semgrepProjectUrlEvidence,
   semgrepPlatformId,
   semgrepPlatformIdOrUndefined,
-  stringifySemgrepFinding,
   SEMGREP_PLATFORM_PRODUCTS,
   type SemgrepPlatformProduct,
   type SemgrepPlatformScope,
@@ -145,11 +146,11 @@ export async function collectSemgrepPlatformFindings(
         (repository["id"] != null || text(repository["url"]))
       )
         witnessed.add(label);
-      const raw = JSON.stringify(finding);
+      const raw = stringifyHostedResponse(finding);
       return {
         key:
           semgrepPlatformIdOrUndefined(finding["id"]) ??
-          stringifySemgrepFinding(finding),
+          stringifyHostedEvidence(finding),
         raw,
       };
     });

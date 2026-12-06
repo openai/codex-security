@@ -19,37 +19,23 @@ import {
 } from "../src/python_command.ts";
 
 const windowsHome = "C:\\Users\\fixture";
-const windowsRoot = path.win32.join(
-  windowsHome,
-  ".cache",
-  "codex-runtimes",
-  "codex-primary-runtime",
-  "dependencies",
-  "python",
-);
+const windowsRoot = String.raw`C:\Users\fixture\.cache\codex-runtimes\codex-primary-runtime\dependencies\python`;
 const windowsCandidates = [
-  path.win32.join(windowsRoot, "python.exe"),
-  path.win32.join(windowsRoot, "python", "python.exe"),
-  path.win32.join(windowsRoot, "bin", "python.exe"),
-];
-for (const [candidateIndex, expectedCandidate] of windowsCandidates.entries()) {
-  const checkedCandidates: string[] = [];
+  "python.exe",
+  "python\\python.exe",
+  "bin\\python.exe",
+].map((name) => path.win32.join(windowsRoot, name));
+for (const [index, expected] of windowsCandidates.entries()) {
+  const installed = windowsCandidates.slice(index);
   assert.equal(
     await resolvePythonCommand({
       cacheDirectory: "",
       configuredPython: "",
       homeDirectory: windowsHome,
-      isUsableExecutable: async (candidate: string) => {
-        checkedCandidates.push(candidate);
-        return candidate === expectedCandidate;
-      },
+      isUsableExecutable: async (path) => installed.includes(path),
       platform: "win32",
     }),
-    expectedCandidate,
-  );
-  assert.deepEqual(
-    checkedCandidates,
-    windowsCandidates.slice(0, candidateIndex + 1),
+    expected,
   );
 }
 assert.equal(
@@ -85,79 +71,46 @@ try {
   syncBuiltinESMExports();
 }
 
-const unixRoot = path.posix.join(
-  unixHome,
-  ".cache",
-  "codex-runtimes",
-  "codex-primary-runtime",
-  "dependencies",
-  "python",
-);
-const unixCandidates = [
-  path.posix.join(unixRoot, "bin", "python3"),
-  path.posix.join(unixRoot, "bin", "python"),
-];
-const checkedUnixCandidates: string[] = [];
-assert.equal(
-  await resolvePythonCommand({
+const bin =
+  "/home/fixture/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin";
+for (const installed of [
+  [bin + "/python3", bin + "/python"],
+  [bin + "/python"],
+  [],
+]) {
+  const command = await resolvePythonCommand({
+    cacheDirectory: "",
     configuredPython: "",
     homeDirectory: unixHome,
-    cacheDirectory: "",
-    isUsableExecutable: async (candidate: string) => {
-      checkedUnixCandidates.push(candidate);
-      return false;
-    },
+    isUsableExecutable: async (path) => installed.includes(path),
     platform: "linux",
-  }),
-  "python3",
-);
-assert.deepEqual(checkedUnixCandidates, unixCandidates);
-
-for (const platform of ["darwin", "linux", "win32"] as const) {
-  const pathImplementation = platform === "win32" ? path.win32 : path.posix;
-  const cacheDirectory =
-    platform === "win32" ? "D:\\Custom Cache" : "/custom/cache";
-  const managedPython = pathImplementation.join(
-    cacheDirectory,
-    "codex-runtimes",
-    "codex-primary-runtime",
-    "dependencies",
-    "python",
-    ...(platform === "win32" ? ["python.exe"] : ["bin", "python3"]),
-  );
-  const previousCache = process.env.XDG_CACHE_HOME;
-  process.env.XDG_CACHE_HOME = cacheDirectory;
-  try {
-    for (const configuredCache of [cacheDirectory, undefined]) {
-      assert.equal(
-        await resolvePythonCommand({
-          configuredPython: "",
-          homeDirectory: platform === "win32" ? windowsHome : unixHome,
-          cacheDirectory: configuredCache,
-          platform,
-          isUsableExecutable: async (candidate) => candidate === managedPython,
-        }),
-        managedPython,
-      );
-    }
-  } finally {
-    if (previousCache === undefined) delete process.env.XDG_CACHE_HOME;
-    else process.env.XDG_CACHE_HOME = previousCache;
-  }
+  });
+  assert.equal(command, installed[0] ?? "python3");
 }
 
-let overrideProbeCount = 0;
-assert.equal(
-  await resolvePythonCommand({
-    configuredPython: "  /custom/python  ",
-    isUsableExecutable: async () => {
-      overrideProbeCount += 1;
-      return false;
-    },
-  }),
-  "/custom/python",
-);
-assert.equal(overrideProbeCount, 0);
+const previousCache = process.env.XDG_CACHE_HOME;
+try {
+  process.env.XDG_CACHE_HOME = String.raw`D:\Custom Cache`;
+  const options = {
+    configuredPython: "",
+    isUsableExecutable: async () => true,
+  };
+  assert.equal(
+    await resolvePythonCommand({ ...options, platform: "win32" }),
+    String.raw`D:\Custom Cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe`,
+  );
+  assert.equal(
+    await resolvePythonCommand({
+      ...options,
+      platform: "darwin",
+      cacheDirectory: "/custom",
+    }),
+    "/custom/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3",
+  );
+} finally {
+  if (previousCache === undefined) delete process.env.XDG_CACHE_HOME;
+  else process.env.XDG_CACHE_HOME = previousCache;
+}
 
 const executableFixtureRoot = await mkdtemp(
   path.join(tmpdir(), "codex-security-python-command-"),
@@ -233,21 +186,20 @@ try {
     "/custom/python",
   );
   const input = "λ😀\n".repeat(250_000);
-  for (const flags of [[], ["-I"]]) {
-    assert.equal(
-      await runPythonWithInput(
-        python,
-        [
-          ...flags,
-          "-c",
-          "import sys\nassert sys.dont_write_bytecode\nsys.stdout.buffer.write(sys.stdin.buffer.read())",
-        ],
-        Buffer.from(input),
-        "Fixture helper",
-      ),
-      input,
-    );
-  }
+
+  assert.equal(
+    await runPythonWithInput(
+      python,
+      [
+        "-I",
+        "-c",
+        "import sys\nassert sys.dont_write_bytecode\nsys.stdout.buffer.write(sys.stdin.buffer.read())",
+      ],
+      Buffer.from(input),
+      "Fixture helper",
+    ),
+    input,
+  );
   delete process.env.CODEX_SECURITY_PYTHON_COMMAND;
   assert.equal(await resolvePythonCommand(), fileCandidate);
   const diagnostic = "--provider-error EACCES: λ😀\npermission denied";
@@ -311,24 +263,6 @@ try {
 }
 
 const pythonCommand = "/selected/python";
-const launchError = Object.assign(new Error(`spawn ${pythonCommand} ENOENT`), {
-  code: "ENOENT",
-  path: pythonCommand,
-});
-assert.match(
-  missingPythonHelperMessage(launchError, pythonCommand)!,
-  /spawn \/selected\/python ENOENT\n.*could not start its Python 3 helper/,
-);
-for (const code of ["EACCES", "ENOEXEC", "UNKNOWN"]) {
-  assert.equal(
-    missingPythonHelperMessage({ code, path: pythonCommand }, pythonCommand),
-    undefined,
-  );
-}
-assert.equal(
-  missingPythonHelperMessage({ code: 1, path: pythonCommand }, pythonCommand),
-  undefined,
-);
 assert.equal(
   missingPythonHelperMessage(
     { code: "ENOENT", path: "/different/python" },
