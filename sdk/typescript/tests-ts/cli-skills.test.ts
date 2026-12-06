@@ -1,3 +1,4 @@
+import { expectCliExit } from "./support/cli-expect.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -980,46 +981,50 @@ describe("CLI skill commands", () => {
     expect(stderr.text()).toBe("");
   });
 
-  test("explicit local finding file URLs resolve escapes and fail before model work when missing", async () => {
+  const missingLocalInput =
+    "explicit local finding file URLs resolve escapes and fail before model work when missing";
+  test(missingLocalInput, async () => {
     await using temp = await scopedTemporaryDirectory(
       "codex-security-file-url-",
     );
-    const directory = temp.path;
+    if (
+      runTestInSubprocess(import.meta.filename, missingLocalInput, {
+        HOME: temp.path,
+        USERPROFILE: temp.path,
+      })
+    )
+      return;
+    const directory = join(temp.path, "repository");
+    await mkdir(directory);
     const file = join(directory, "finding #1.md");
     const url = pathToFileURL(file).href;
     const onCodex = mock<OnCodex>().mockReturnValue(0);
     const deps = dependencies({ currentDirectory: directory, onCodex });
     for (const command of ["validate", "patch", "verify-fix"]) {
-      const stderr = captureCli(main, "stderr");
-      expect(await stderr.run([command, url], deps)).toBe(2);
-      expect(stderr.text()).toContain("finding #1.md");
       for (const path of [
+        url,
         file,
         "./missing.md",
         "../missing.md",
         "~/missing.md",
       ]) {
-        expect(await stderr.run([command, path], deps)).toBe(2);
-        expect(stderr.text()).toContain(
-          path === file ? "finding #1.md" : "missing.md",
+        const { stderr } = await expectCliExit(2, [command, path], deps);
+        expect(stderr).toContain(
+          path === file || path === url ? "finding #1.md" : "missing.md",
         );
       }
     }
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["validate", "file://example.invalid/share/finding"],
-        deps,
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain("must refer to local files");
+    const { stderr } = await expectCliExit(
+      2,
+      ["validate", "file://example.invalid/share/finding"],
+      deps,
+    );
+    expect(stderr).toContain("must refer to local files");
     expect(onCodex).not.toHaveBeenCalled();
-    expect(
-      await runCapturedCli(main, ["validate", "text:./missing.md"], deps),
-    ).toBe(0);
+    await expectCliExit(0, ["validate", "text:./missing.md"], deps);
     expect(onCodex.mock.lastCall?.[3]).toContain("./missing.md");
     await writeFile(file, "Finding supplied through a file URL.");
-    expect(await runCapturedCli(main, ["validate", url], deps)).toBe(0);
+    await expectCliExit(0, ["validate", url], deps);
     expect(onCodex.mock.lastCall?.[3]).toContain(
       "Finding supplied through a file URL.",
     );
