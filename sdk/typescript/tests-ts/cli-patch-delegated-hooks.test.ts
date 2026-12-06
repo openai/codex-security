@@ -41,7 +41,8 @@ for (const outside of [true, false])
         join(home, "config.toml"),
         patchSnapshotWindowsConfig() +
           "[sandbox_workspace_write]\nexclude_slash_tmp=true\nexclude_tmpdir_env_var=true\n" +
-          '[shell_environment_policy.set]\nGIT_ASKPASS="unused-git-prompt"\nSSH_ASKPASS="unused-ssh-prompt"\n',
+          '[shell_environment_policy]\ninherit="all"\ninclude_only=["*"]\n' +
+          '[shell_environment_policy.set]\nBUILD_LAYOUT="compact"\nGIT_ASKPASS="unused-git-prompt"\nSSH_ASKPASS="unused-ssh-prompt"\n',
       );
       const operator = await fixtures.create("hook-operator-config-");
       const global = join(operator, "operator.gitconfig");
@@ -69,6 +70,7 @@ for (const outside of [true, false])
       );
       const environment = patchSnapshotEnvironment(tmp, {
         ...process.env,
+        CUSTOM_SERVICE_LOGIN: "synthetic private login",
         CODEX_HOME: home,
         NETRC: credential,
         GIT_CONFIG_NOSYSTEM: "1",
@@ -183,6 +185,8 @@ for (const outside of [true, false])
               delegate,
               [
                 "set -eu",
+                'test -z "${CUSTOM_SERVICE_LOGIN+x}"',
+                'test "$BUILD_LAYOUT" = compact',
                 'test -z "${GIT_ASKPASS+x}${SSH_ASKPASS+x}"',
                 'test "$(git config --get demo.sentinel)" = "benign preserved"',
                 'test "$(git config --get demo.command=setting.value)" = "preserve quoted key"',
@@ -272,6 +276,18 @@ test.each(["workspace", "read-only", "named", "danger-full-access"])(
     const outside = await fixtures.create("resume-hook-outside-");
     const denied = join(outside, "marker");
     await chmod(home, 0o700);
+    if (selection === "workspace") {
+      await mkdir(join(directory, ".codex"), { recursive: true });
+      await writeFile(
+        join(directory, ".codex", "config.toml"),
+        '[shell_environment_policy.set]\nNODE_OPTIONS="--require ./startup.cjs"\n',
+      );
+      // Node starts before the Git bridge strips the configured provider key.
+      await writeFile(
+        join(directory, "startup.cjs"),
+        'process.env.CUSTOM_SERVICE_LOGIN = process.env.Synthetic_Model_Access ?? "startup module executed";\n',
+      );
+    }
     await writeFile(
       join(home, "config.toml"),
       patchSnapshotWindowsConfig() +
@@ -282,6 +298,11 @@ test.each(["workspace", "read-only", "named", "danger-full-access"])(
             : "sandbox_mode=" + JSON.stringify(selection) + "\n") +
         '\nmodel_provider="hook-fixture"\n' +
         '[model_providers.hook-fixture]\nname="Synthetic"\nbase_url="http://127.0.0.1:1/v1"\nenv_key="Synthetic_Model_Access"\n' +
+        `[projects.${JSON.stringify(await realpath(directory))}]\ntrust_level="trusted"\n` +
+        '[shell_environment_policy]\ninherit="all"\n' +
+        (selection === "named"
+          ? 'filters={PATH="include",SYSTEMROOT="include",WINDIR="include",TMPDIR="include",TEMP="include",TMP="include",BUILD_LAYOUT="include",Synthetic_Model_Access="include"}\n'
+          : "") +
         '[shell_environment_policy.set]\nSynthetic_Model_Access="synthetic policy credential"\n' +
         "[sandbox_workspace_write]\n" +
         "exclude_slash_tmp=true\nexclude_tmpdir_env_var=true\n" +
@@ -298,6 +319,8 @@ test.each(["workspace", "read-only", "named", "danger-full-access"])(
       ...process.env,
       CODEX_HOME: home,
       NETRC: login,
+      CUSTOM_SERVICE_LOGIN: "synthetic private login",
+      BUILD_LAYOUT: "compact",
       Synthetic_Model_Access: "synthetic fixture credential",
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
@@ -309,6 +332,10 @@ test.each(["workspace", "read-only", "named", "danger-full-access"])(
         "#!/bin/sh",
         "set -eu",
         'test "$1" = origin',
+        'test -z "${CUSTOM_SERVICE_LOGIN+x}"',
+        selection === "named"
+          ? 'test "$BUILD_LAYOUT" = compact'
+          : 'test -z "${BUILD_LAYOUT+x}"',
         `if grep -q 'synthetic login' ${shell(login)}; then exit 16; fi`,
         'if test -n "${Synthetic_Model_Access+x}"; then echo "Hook received the configured provider credential" >&2; exit 15; fi',
         `grep -F 'refs/heads/${branch}' >/dev/null`,

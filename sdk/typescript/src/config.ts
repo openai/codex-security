@@ -283,6 +283,19 @@ export function modelProviderConfigOverride(config: JsonObject): string[] {
     : [`model_providers=${inlineToml(config["model_providers"])}`];
 }
 
+/** @internal Pin the canonical root before Codex loads checkout settings. */
+export function untrustedProjectConfig(directory: string): JsonObject {
+  // Codex prefers an exact ASCII-lowercase trust key on Windows.
+  const key =
+    process.platform === "win32"
+      ? directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+      : directory;
+  return {
+    project_root_markers: [],
+    projects: { [key]: { trust_level: "untrusted" } },
+  };
+}
+
 /** @internal Resolve settings; literal-key tables use native file layers. */
 export function structuredCodexConfig(config: JsonObject = {}): JsonObject {
   const structured = resolveCodexProfile(config);

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { chmod, readFile, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { stringify as stringifyToml } from "smol-toml";
 import { runRepositoryCommand } from "../src/cli.js";
 import {
   verifiedPatchResponse,
@@ -28,13 +29,13 @@ for (const [policy, action] of [
   ["exclude", "no-op"],
   ["set", "edit"],
   ["control", "risk"],
-  ["exclude", "publish"],
-  ["set", "risk-publish"],
+  ["control", "publish"],
+  ["include", "risk-publish"],
   ["exclude", "batch"],
   ["set", "batch-risk"],
   ["exclude", "batch-publish"],
   ["set", "batch-risk-publish"],
-  ["set", "inline-publish"],
+  ["control", "inline-publish"],
   ["control", "batch-edited-publish"],
 ] as const) {
   const batch = action.startsWith("batch");
@@ -62,11 +63,24 @@ for (const [policy, action] of [
           SNAPSHOT_STYLE: "host",
         },
       );
-      const effective =
-        policy === "set" ? "policy" : policy === "exclude" ? "unset" : "host";
+      const operatorShellPolicy = {
+        inherit: "all",
+        ...(policy === "exclude" && { exclude: ["SNAPSHOT_STYLE"] }),
+        ...(policy === "set" && { set: { SNAPSHOT_STYLE: "policy" } }),
+        ...(policy === "include" && {
+          include_only: ["PATH", "SYSTEMROOT", "SNAPSHOT_STYLE"],
+        }),
+      };
+      const effective = {
+        control: publish ? "unset" : "host",
+        exclude: "unset",
+        set: "policy",
+        include: "host",
+      }[policy];
       await writeFile(
         join(home, "config.toml"),
-        `${patchSnapshotWindowsConfig()}[shell_environment_policy]\ninherit="all"\n${policy === "exclude" ? 'exclude=["SNAPSHOT_STYLE"]\n' : ""}${policy === "set" ? '[shell_environment_policy.set]\nSNAPSHOT_STYLE="policy"\n' : ""}`,
+        patchSnapshotWindowsConfig() +
+          stringifyToml({ shell_environment_policy: operatorShellPolicy }),
       );
       const clean = join(
         await fixtures.create("patch-policy-filter-"),
@@ -76,7 +90,7 @@ for (const [policy, action] of [
       await writeFile(
         clean,
         `const fs=require("node:fs");const input=fs.readFileSync(0,"utf8");
-if(process.env.SNAPSHOT_STATUS_TRACE === "1") fs.writeSync(2, "status-filter:"+(process.env.SNAPSHOT_STYLE??"unset")+"\\n");
+fs.writeSync(2, "status-filter:"+(process.env.SNAPSHOT_STYLE??"unset")+"\\n");
 if(input.startsWith("new")){try{fs.writeFileSync(${JSON.stringify(outsideWrite)},"unexpected");}catch(error){if(!["EACCES","EPERM","EROFS"].includes(error.code))throw error;}}
 process.stdout.write(input+(process.env.SNAPSHOT_STYLE??"unset")+"\\n"+(input.startsWith("new")?require("node:crypto").randomUUID()+"\\n":""));\n`,
       );
@@ -105,7 +119,7 @@ process.stdout.write(input+(process.env.SNAPSHOT_STYLE??"unset")+"\\n"+(input.st
         publish && !inline
           ? {
               ...environment,
-              SNAPSHOT_STYLE: policy === "exclude" ? undefined : effective,
+              SNAPSHOT_STYLE: effective === "unset" ? undefined : effective,
             }
           : environment;
       git(["add", "."], recorded);
@@ -167,11 +181,7 @@ process.stdout.write(input+(process.env.SNAPSHOT_STYLE??"unset")+"\\n"+(input.st
             }
             const result = await runRepositoryCommand(command, args, cwd, {
               ...options,
-              environment: {
-                ...environment,
-                ...options?.environment,
-                ...(status && { SNAPSHOT_STATUS_TRACE: "1" }),
-              },
+              environment: { ...environment, ...options?.environment },
               ...(status && {
                 onStderr: (chunk: Buffer) => trace.push(chunk),
               }),
@@ -205,6 +215,7 @@ process.stdout.write(input+(process.env.SNAPSHOT_STYLE??"unset")+"\\n"+(input.st
             output!.appServer!.onPermissions!({
               directory,
               environment,
+              publicationShellPolicy: operatorShellPolicy,
               snapshotStoragePaths: output!.appServer!.snapshotStoragePaths,
               profile: {
                 extends: ":workspace",

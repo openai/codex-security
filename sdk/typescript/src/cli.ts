@@ -129,6 +129,7 @@ import {
 } from "./patch-ssh-config.js";
 import {
   patchCredentialKind,
+  publicationEnvironmentArgs,
   filterCommandConfig,
   proxyUserinfo,
   removePatchCredentials,
@@ -282,6 +283,7 @@ import {
   mergeCodexOverrides,
   hasCommandAuth,
   inlineToml,
+  untrustedProjectConfig,
   quoteTomlString,
   modelProviderConfigOverride,
   resolveCommandAuthConfig,
@@ -1530,6 +1532,7 @@ interface SkillPermissions {
 
 interface PatchSnapshotSandbox {
   readonly profile: JsonObject;
+  readonly publicationShellPolicy?: JsonObject;
   readonly snapshotConfig?: PatchSnapshotConfig;
   readonly environment: NodeJS.ProcessEnv;
   readonly providerKeyVariable?: string;
@@ -1795,11 +1798,14 @@ function gitInvocation(args: readonly string[], directory: string) {
   };
 }
 
-function shellEnvironmentSettings(config: JsonObject): JsonObject | undefined {
+function shellEnvironmentPolicy(config: JsonObject): JsonObject {
   const policy = config["shell_environment_policy"];
-  return isJsonObject(policy) && isJsonObject(policy["set"])
-    ? policy["set"]
-    : undefined;
+  return isJsonObject(policy) ? policy : {};
+}
+
+function shellEnvironmentSettings(config: JsonObject): JsonObject | undefined {
+  const set = shellEnvironmentPolicy(config)["set"];
+  return isJsonObject(set) ? set : undefined;
 }
 
 async function resumeHookSandbox(
@@ -1856,6 +1862,7 @@ async function resumeHookSandbox(
   return {
     directory,
     environment,
+    publicationShellPolicy: shellEnvironmentPolicy(config),
     providerKeyVariable: scanProviderEnvKey(config),
     stripAwsCredentials: scanModelProvider(config) === "amazon-bedrock",
     profile: await patchWorkspaceProfile(
@@ -2206,12 +2213,20 @@ async function windowsGitConfigRuntime(options: PluginPythonOptions) {
   return { python, server, coordinator: coordinatorSid };
 }
 
-function isPatchStartupOverride(name: string): boolean {
+function isBridgeStartupOverride(name: string): boolean {
   return (
     isGitLoaderOverride(name) ||
+    /^(?:NODE_(?:OPTIONS|PATH)|BUN_OPTIONS|OPENSSL_(?:CONF(?:_INCLUDE)?|MODULES|ENGINES))$/iu.test(
+      name,
+    )
+  );
+}
+
+function isPatchStartupOverride(name: string): boolean {
+  return (
+    isBridgeStartupOverride(name) ||
     // Kerberos profiles and GSS mechanism lists can both select native modules.
     /^(?:KRB5_CONFIG|GSS_MECH_CONFIG)$/iu.test(name) ||
-    /^OPENSSL_(?:CONF(?:_INCLUDE)?|MODULES|ENGINES)$/iu.test(name) ||
     /^(?:TCL_LIBRARY|TK_LIBRARY|TCLLIBPATH|TCL\d+[._]\d+_TM_PATH)$/iu.test(
       name,
     ) ||
@@ -2223,7 +2238,7 @@ function isPatchStartupOverride(name: string): boolean {
     /^BUNDLER?_/iu.test(name) ||
     /^(?:RHOME$|R_)/iu.test(name) ||
     /^(?:AWKPATH|AWKLIBPATH|GAWK_PERSIST_FILE)$/iu.test(name) ||
-    /^(?:NODE_(?:OPTIONS|PATH)|BUN_OPTIONS|PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEM_(?:HOME|PATH)|BASH_ENV|ENV|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
+    /^(?:PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEM_(?:HOME|PATH)|BASH_ENV|ENV|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
       name,
     ) ||
     /^(?:PHPRC|PHP_INI_SCAN_DIR|LUA_(?:INIT|C?PATH)(?:_\d+_\d+)?|DOTNET_STARTUP_HOOKS|(?:JAVA_TOOL|JDK_JAVA|_JAVA)_OPTIONS|CLASSPATH)$/iu.test(
@@ -2241,6 +2256,10 @@ export async function runRepositoryCommand(
   options?.signal?.throwIfAborted();
   const hooks = options?.publicationHooks;
   const sandbox = options?.sandbox ?? options?.hookSandbox;
+  const policy = sandbox?.publicationShellPolicy;
+  const sandboxDirectory = policy
+    ? await realpath(sandbox!.directory)
+    : sandbox?.directory;
   if (process.platform === "win32" && sandbox !== undefined) {
     // The native Windows sandbox CLI does not enforce narrower read-only
     // carveouts within an explicit write grant. Keep hooks and configuration
@@ -2485,6 +2504,27 @@ export async function runRepositoryCommand(
         ? [sandbox.providerKeyVariable.toUpperCase()]
         : []),
     ];
+    let environmentArgs: string[] = [];
+    if (policy) {
+      // Native policy.set is applied after exclusions. Blank sensitive entries
+      // before Node starts, then remove them from the delegate environment.
+      const set = isJsonObject(policy["set"]) ? policy["set"] : {};
+      const safe = { ...set } as NodeJS.ProcessEnv;
+      removePatchCredentials(
+        safe,
+        credentialNames,
+        sandbox?.stripAwsCredentials,
+      );
+      const masked = Object.keys(set).filter(
+        (name) => !Object.hasOwn(safe, name) || isBridgeStartupOverride(name),
+      );
+      environmentArgs = publicationEnvironmentArgs(
+        sandboxDirectory!,
+        policy,
+        masked,
+      );
+      credentialNames.push(...masked.map((name) => name.toUpperCase()));
+    }
     let bindings: ReturnType<typeof gitEnvironmentFrame> | undefined;
     const hookMarker = hookDirectory
       ? "codexsecurity.hookbridge" + randomUUID().replaceAll("-", "")
@@ -2510,7 +2550,8 @@ export async function runRepositoryCommand(
           git: executable.executable,
           codex: executablePathForSpawn(codex.command),
           codexArgs: codex.args ?? [],
-          directory: sandbox.directory,
+          environmentArgs,
+          directory: sandboxDirectory!,
           home: configuredCodexHome(sandbox.environment),
           profile,
           message: options?.hookMessagePath,
@@ -2579,8 +2620,9 @@ export async function runRepositoryCommand(
         : [
             ...(codex.args ?? []),
             "sandbox",
+            ...environmentArgs,
             "--cd",
-            sandbox!.directory,
+            sandboxDirectory!,
             "--profile",
             profile,
             "--permission-profile",
@@ -3377,9 +3419,14 @@ async function runCodexSkillProcess(
                         return pendingPreparation;
                       },
                       signal: preparation.signal,
-                      onPermissions: (profile, configuration) =>
+                      onPermissions: (
+                        profile,
+                        configuration,
+                        publicationShellPolicy,
+                      ) =>
                         output.appServer!.onPermissions?.({
                           profile,
+                          publicationShellPolicy,
                           directory: output.appServer!.directory,
                           environment,
                           stripAwsCredentials:
@@ -3844,6 +3891,10 @@ export async function main(
                   onPermissions(context: PatchSnapshotSandbox) {
                     patchSandbox = {
                       ...context,
+                      // A saved scan prepares publication once, before the first finding.
+                      publicationShellPolicy: publicationHooks
+                        ? (context.publicationShellPolicy ?? {})
+                        : undefined,
                       snapshotConfig: appServer.snapshotConfig,
                     };
                   },
@@ -17710,10 +17761,6 @@ async function executeDependencyAgent(
       default_tools_approval_mode: "approve",
     };
   }
-  const trustKey =
-    process.platform === "win32"
-      ? request.directory.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-      : request.directory;
   const command = "exploitability";
   const settings: JsonObject = {
     ...overrides,
@@ -17737,8 +17784,7 @@ async function executeDependencyAgent(
       set: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
     },
     project_doc_max_bytes: 0,
-    project_root_markers: [],
-    projects: { [trustKey]: { trust_level: "untrusted" } },
+    ...untrustedProjectConfig(request.directory),
     mcp_servers: servers,
     features: {
       // App tools are discovered independently of the native MCP server table.
@@ -18204,6 +18250,7 @@ export async function readSkillCommandOutput(
     readonly onPermissions?: (
       profile: JsonObject,
       configuration: JsonObject,
+      operatorShellPolicy: JsonObject,
     ) => void;
     readonly directory?: string;
     readonly environment?: NodeJS.ProcessEnv;
@@ -18559,10 +18606,11 @@ export async function readSkillCommandOutput(
               for (const path of appServer.permissions.externalConfigPaths ??
                 [])
                 profile.filesystem[path] = { ".": "deny" };
-            appServer.onPermissions?.(profile, {
-              ...config,
-              ...workspaceOverride,
-            });
+            appServer.onPermissions?.(
+              profile,
+              { ...config, ...workspaceOverride },
+              shellEnvironmentPolicy(resolvedConfig),
+            );
             // Never turn a checkout-selected cache outside the repository into
             // a read grant. Narrow only the operator's explicit writable roots.
             const modelReadOnlyPaths = new Set(

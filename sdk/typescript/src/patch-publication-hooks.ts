@@ -2,6 +2,11 @@ import { snapshotConfigBytes } from "./windows-git-config.js";
 import { spawnSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
+import {
+  inlineToml,
+  untrustedProjectConfig,
+  type JsonObject,
+} from "./config.js";
 import type { PatchPublicationHooks } from "./patch-git-controls.js";
 
 export const proxyUserinfo = /^(?:[a-z][\w+.-]*:\/{1,3})?[^/@?#\s]+@/iu;
@@ -11,6 +16,44 @@ export const gitSecretSetting =
 
 export const httpCredentialFile =
   /^http(?:\..*)?\.(?:cookiefile|(?:proxy)?ssl(?:key|cert))$/iu;
+
+// Native trust is resolved before loading project config. A checkout-selected
+// startup module could otherwise read an operator's shell settings before the
+// Git runner removes credentials.
+export function publicationEnvironmentArgs(
+  directory: string,
+  operatorPolicy: JsonObject,
+  maskedNames: readonly string[] = [],
+): string[] {
+  const patterns = (action: "include" | "exclude") =>
+    Object.entries(operatorPolicy["filters"] ?? {})
+      .filter(([, value]) => value === action)
+      .map(([name]) => name);
+  const include = operatorPolicy["include_only"] ?? patterns("include");
+  const explicit =
+    Array.isArray(include) &&
+    include.length > 0 &&
+    include.every((name) => typeof name === "string" && !/[*?]/u.test(name));
+  let inherit = operatorPolicy["inherit"] ?? "all";
+  if (inherit !== "none" && !explicit) inherit = "core";
+  // Native arrays replace lower layers, including keyed filters. Keep their
+  // actions together and keep configured values out of command arguments.
+  const overrides = {
+    ...untrustedProjectConfig(directory),
+    shell_environment_policy: {
+      inherit,
+      include_only: include,
+      exclude: operatorPolicy["exclude"] ?? patterns("exclude"),
+      ignore_default_excludes:
+        operatorPolicy["ignore_default_excludes"] ?? null,
+      set: Object.fromEntries(maskedNames.map((name) => [name, ""])),
+    },
+  };
+  return Object.entries(overrides).flatMap(([key, value]) => [
+    "-c",
+    `${key}=${inlineToml(value)}`,
+  ]);
+}
 
 // This classifier also runs in the standalone Git and hook processes.
 export function patchCredentialKind(
@@ -58,9 +101,10 @@ export function patchCredentialKind(
     /(?:^|_)(?:TOKEN|(?:ACCESS|API|AUTH|BEARER|ID|OIDC|REFRESH)_?TOKENS?|JWT|PAT)$/iu.test(
       base,
     ) ||
-    /(?:^|_)(?:PASS_?(?:WORDS?|PHRASES?)|SECRETS?|CREDENTIALS?|AUTH(?:ORIZATION|_SOCK)?|DOCKER_AUTH_CONFIG)$/iu.test(
+    /(?:PASS_?(?:WORDS?|PHRASES?)|PASSWD|SECRETS?|CREDENTIALS?)$/iu.test(
       base,
     ) ||
+    /(?:^|_)(?:AUTH(?:ORIZATION|_SOCK)?|DOCKER_AUTH_CONFIG)$/iu.test(base) ||
     /(?:^|_)(?:(?:API|ACCESS|SECRET|PRIVATE|SSH|TLS|SOPS_AGE)_?KEYS?|KEY_CONTENT)$/iu.test(
       base,
     ) ||
@@ -99,7 +143,7 @@ export function patchCredentialKind(
     /^(?:AWS_LOGIN_CACHE_DIRECTORY|AZURE_CONFIG_DIR|GCM_PLAINTEXT_STORE_PATH|GNUPGHOME|SOPS_AGE_(?:SSH_PRIVATE_)?KEY_CMD|RCLONE_(?:CONFIG_PASS|PASSWORD_COMMAND))$/iu.test(
       name,
     ) ||
-    /^(?:DATABASE_URL|DOCKER_(?:CONFIG|CERT_PATH)|GH_CONFIG_DIR|GIT_SSH_COMMAND|GLAB_CONFIG_DIR|KUBECONFIG|MYSQL_PWD|OPENAI_FEDERATION_RULE_ID|PGPASSWORD)$/iu.test(
+    /^(?:DATABASE_URL|DOCKER_(?:CONFIG|CERT_PATH)|GH_CONFIG_DIR|GIT_SSH_COMMAND|GLAB_CONFIG_DIR|KUBECONFIG|MYSQL_PWD|OPENAI_FEDERATION_RULE_ID)$/iu.test(
       name,
     )
   )
@@ -617,6 +661,7 @@ try {
     [
       ...plan.codexArgs,
       "sandbox",
+      ...plan.environmentArgs,
       "--cd",
       plan.directory,
       "--profile",
@@ -694,6 +739,7 @@ export async function writePublicationHooks(
     runtime: string;
     codex: string;
     codexArgs: readonly string[];
+    environmentArgs: readonly string[];
     marker: string;
     git: string;
     directory: string;
