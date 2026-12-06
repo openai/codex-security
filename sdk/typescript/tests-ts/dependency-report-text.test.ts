@@ -52,7 +52,7 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
 
 test("Markdown keeps underscores in saved report text literal", () => {
   const links =
-    'URL=https://example.org/_next/ "ftp://example.org/_a_" www.example.org/a_b_';
+    '参照https://example.org/__init__.py URL=https://example.org/_next/ "ftp://example.org/_a_" www.example.org/a_b_';
   const reason =
     "__proto__ _only_ merge_deep `__len__` src/www._lookup_.ts " + links;
   const markdown = renderDependencyReportMarkdown(
