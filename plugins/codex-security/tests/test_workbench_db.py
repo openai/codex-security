@@ -1918,7 +1918,7 @@ def test_patch_preview_counts_hunk_lines_that_look_like_file_headers(tmp_path, w
         b"-SELECT * FROM accounts;\n"
         b"+++ returns the caller's accounts\n"
         b"+SELECT * FROM accounts WHERE owner_id = ?;\n"
-        b"-- \ndiff --git a/other b/other\n--- a/other\n+++ b/other\n"
+        b"-- \n---\n 1 file changed\n\ndiff --git a/other b/other\n--- a/other\n+++ b/other\n"
     )
     _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
     assert stats == {"additions": 2, "deletions": 2, "fileCount": 1, "previewTruncated": False}

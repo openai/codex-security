@@ -13,6 +13,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, suppress
 from datetime import datetime, timedelta, timezone
+from itertools import chain, pairwise
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -91,69 +92,61 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
     additions = deletions = files = remaining = 0
     mail_start = None
     separator = None
-    signature = False
-    file_header = None
-    for index, raw in enumerate(lines):
+    signature = git_header = False
+    for index, (raw, following) in enumerate(pairwise(chain(lines, [b""]))):
         if (index == 0 or mail_start is not None) and _FORMAT_PATCH_FROM.fullmatch(raw):
             mail_start = (additions, deletions, files)
             separator = None
-            signature = False
-            file_header = None
+            signature = git_header = False
             remaining = 0
             continue
         line = raw.rstrip(b"\r\n")
-        starts_file = line.startswith(b"diff --git ")
-        if mail_start is not None:
-            # The generated diffstat ends the commit message, which can quote a patch.
+        if mail_start is not None and separator != "body":
+            # Discard quoted examples when the generated diffstat ends the message.
             if line == b"---":
                 separator = "stat"
-            elif separator in ("stat", "summary") and line.startswith(b" "):
+            elif separator and line.startswith(b" "):
                 if re.match(rb" [0-9]+ files? changed(?:,|$)", line):
                     separator = "summary"
-            elif separator == "summary" and not line:
+            elif separator == "summary" and not line and following.startswith(b"diff --git "):
+                additions, deletions, files = mail_start
                 separator = "body"
+                signature = False
             else:
-                if separator == "body" and starts_file:
-                    # Discard examples quoted by this message, preserving earlier commits.
-                    additions, deletions, files = mail_start
-                    remaining = 0
-                    signature = False
                 separator = None
         if signature:
             continue
-        if starts_file:
+        if line.startswith(b"diff --git "):
             remaining = 0
-            files += mail_start is None
-            file_header = "git" if mail_start is None else "await_metadata"
-            continue
-        if file_header == "await_metadata":
-            if re.match(_GIT_FILE_METADATA, line):
+            git_header = True
+            if mail_start is None or re.match(_GIT_FILE_METADATA, following):
                 files += 1
-            file_header = "git"
+            continue
         if mail_start is not None and files == mail_start[2]:
             continue
         if hunk := _HUNK_HEADER.match(line):
-            file_header = None
+            git_header = False
             remaining = 0
             with suppress(ValueError):
                 remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
             continue
         if remaining > 0:
-            if not line.startswith(b"\\"):
-                additions += line.startswith(b"+")
-                deletions += line.startswith(b"-")
-                remaining -= 1 if line.startswith((b"+", b"-")) else 2
+            if line.startswith(b"\\"):
+                continue
+            remaining -= 1 if line.startswith((b"+", b"-")) else 2
         elif mail_start is not None and line == b"-- ":
             signature = True
-        elif line.startswith(b"--- "):
-            file_header = "unified" if file_header != "git" else None
-        elif line.startswith(b"+++ "):
-            files += file_header == "unified"
-            file_header = None
-        elif file_header == "git" and mail_start is None:
+            continue
+        elif line.startswith((b"--- ", b"+++ ")):
+            if not git_header and line.startswith(b"--- ") and following.startswith(b"+++ "):
+                files += 1
+            git_header = False
+            continue
+        elif not git_header or mail_start is not None:
             # Legacy previews can contain changes immediately after a bare Git header.
-            additions += line.startswith(b"+")
-            deletions += line.startswith(b"-")
+            continue
+        additions += line.startswith(b"+")
+        deletions += line.startswith(b"-")
     return {"additions": additions, "deletions": deletions, "fileCount": files}
 
 
