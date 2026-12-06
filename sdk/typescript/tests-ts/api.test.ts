@@ -575,8 +575,14 @@ describe("CodexSecurity orchestration", () => {
     });
   });
 
-  test("omits a parent thread limit supplied through literal dotted SDK keys", async () => {
+  test("omits the parent thread limit only for overlapping dotted SDK keys", async () => {
     const { repository } = await repositoryDirectories();
+    await using client = localClient({
+      codexOverrides: { "features.multi_agent_v2": { enabled: true } },
+    }).client;
+    expect(
+      (await client.preflight(repository)).configuredParentSessionThreadLimit,
+    ).toBe(9);
     const overrides: JsonObject[] = [
       { "features.multi_agent_v2": { max_concurrent_threads_per_session: 4 } },
       { "features.multi_agent_v2.max_concurrent_threads_per_session": 0 },

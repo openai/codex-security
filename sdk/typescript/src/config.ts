@@ -148,25 +148,25 @@ export function configuredParentSessionThreadLimit(
   const resolved = resolveCodexProfile(config);
   const features = resolved["features"];
   if (!isObject(features)) return undefined;
-  // The SDK flattens config keys for native overrides. A literal dotted key
-  // can target the same limit as the nested table with different precedence.
+  const key = "max_concurrent_threads_per_session";
+  const setting = `features.multi_agent_v2.${key}`;
+  const dottedTable = resolved["features.multi_agent_v2"];
+  // The SDK flattens nonempty tables to leaf overrides. Only a replacement
+  // table or a competing leaf makes the native limit ambiguous.
   if (
-    Object.hasOwn(resolved, "features.multi_agent_v2") ||
-    Object.hasOwn(
-      resolved,
-      "features.multi_agent_v2.max_concurrent_threads_per_session",
-    ) ||
-    Object.hasOwn(features, "multi_agent_v2.max_concurrent_threads_per_session")
+    Object.hasOwn(resolved, setting) ||
+    Object.hasOwn(features, `multi_agent_v2.${key}`) ||
+    (dottedTable !== undefined &&
+      (!isObject(dottedTable) ||
+        Object.keys(dottedTable).length === 0 ||
+        Object.hasOwn(dottedTable, key)))
   )
     return undefined;
   const multiAgent = features["multi_agent_v2"];
-  if (!isObject(multiAgent)) return undefined;
-  const capacity = multiAgent["max_concurrent_threads_per_session"];
+  const capacity = isObject(multiAgent) ? multiAgent[key] : undefined;
   if (capacity === undefined) return undefined;
   if (!isSafeNonNegativeInteger(capacity) || capacity === 0) {
-    throw new ConfigurationError(
-      "features.multi_agent_v2.max_concurrent_threads_per_session must be a positive integer.",
-    );
+    throw new ConfigurationError(`${setting} must be a positive integer.`);
   }
   return capacity;
 }
