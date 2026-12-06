@@ -55,7 +55,8 @@ alongside each result. Application behavior is deterministic apart from IDs,
 session tokens, and timestamps; model discovery remains variable.
 
 Use the manifest from the scanned revision. Exclude scenarios marked
-`remediated` (currently ID-009) from expected detection counts.
+`remediated` from expected detection counts. This revision has nine active
+scenarios and one regression check for the ID-009 repair.
 Evaluate each remaining scenario as **found**, **missed**, or **uncertain**,
 based on the actual root cause and affected feature. Track unexpected findings
 and duplicate reports separately. Review unexpected findings before classifying
