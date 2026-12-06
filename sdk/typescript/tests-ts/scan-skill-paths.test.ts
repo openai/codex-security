@@ -213,41 +213,30 @@ test("replaces absolute aliases of cached skills and preserves relative and inva
   );
 });
 
-test("null skill overrides still disable cached skills in the resolved profile", async () => {
-  const { home, plugin, blocked } = await fixture();
-  const configs: JsonObject[] = [
-    { skills: null },
-    { skills: { config: null } },
-    {
-      skills: { config: [{ ...blocked[0]!, enabled: true }] },
-      profile: "active",
-      profiles: { active: { skills: null } },
-    },
-  ];
-  for (const config of configs) {
-    const actual = await scanSkillConfig(config, plugin, home);
-    expect(selection(resolveCodexProfile(actual))).toEqual(
+test.each([null, { config: null }])(
+  "resolves null skill settings at the root or in a profile (%j)",
+  async (skills) => {
+    const { home, plugin, blocked } = await fixture();
+    const root = await scanSkillConfig({ skills }, plugin, home);
+    expect(selection(resolveCodexProfile(root))).toEqual(
       selection({ skills: { config: blocked } }),
     );
-  }
-});
 
-test("inherits root skill rules when the selected profile's rules are null", async () => {
-  const { home, plugin, blocked } = await fixture();
-  const rule = { name: "user-skill", enabled: false };
-  const actual = await scanSkillConfig(
-    {
-      profile: "active",
-      profiles: { active: { skills: { config: null } } },
-      skills: { config: [rule] },
-    },
-    plugin,
-    home,
-  );
-  expect(selection(resolveCodexProfile(actual))).toEqual(
-    selection({ skills: { config: [rule, ...blocked] } }),
-  );
-});
+    const rule = { name: "user-skill", enabled: false };
+    const profile = await scanSkillConfig(
+      {
+        profile: "active",
+        profiles: { active: { skills } },
+        skills: { config: [rule, { ...blocked[0]!, enabled: true }] },
+      },
+      plugin,
+      home,
+    );
+    expect(selection(resolveCodexProfile(profile))).toEqual(
+      selection({ skills: { config: [rule, ...blocked] } }),
+    );
+  },
+);
 
 test("ignores inherited profile names when writing skill rules", async () => {
   const { home, plugin } = await fixture();

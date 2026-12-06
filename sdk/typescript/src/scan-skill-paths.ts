@@ -27,21 +27,29 @@ export async function scanSkillConfig(
     if (error.code === "ENOENT") return [];
     throw error;
   });
-  const paths = skills
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => join(installedRoot, "skills", entry.name, "SKILL.md"));
-  if (paths.length === 0) return config;
+  const paths = new Set(
+    skills
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => join(installedRoot, "skills", entry.name, "SKILL.md")),
+  );
+  if (paths.size === 0) return config;
   const configured = resolveCodexProfile(config)["skills"];
   // Leave malformed user settings intact so native configuration reports them.
   if (configured !== undefined && !isRecord(configured)) return config;
   const entries = configured?.["config"];
   if (entries !== undefined && !Array.isArray(entries)) return config;
   const rules = [];
-  if (entries?.length) {
-    const cached = new Set(await Promise.all(paths.map(canonicalSkillPath)));
-    for (const entry of entries) {
-      if (!(await selectsCachedSkill(entry, cached))) rules.push(entry);
+  let cached: Set<string> | undefined;
+  for (const entry of entries ?? []) {
+    const selector = absoluteSkillSelector(entry);
+    if (selector) {
+      if (paths.has(selector)) continue;
+      cached ??= new Set(
+        await Promise.all(Array.from(paths, canonicalSkillPath)),
+      );
+      if (cached.has(await canonicalSkillPath(selector))) continue;
     }
+    rules.push(entry);
   }
   // Codex applies the last matching rule.
   for (const path of paths) rules.push({ path, enabled: false });
@@ -53,19 +61,18 @@ export async function scanSkillConfig(
   return updated;
 }
 
-async function selectsCachedSkill(entry: unknown, paths: Set<string>) {
+function absoluteSkillSelector(entry: unknown) {
   if (
     !isRecord(entry) ||
     entry["name"] !== undefined ||
     typeof entry["enabled"] !== "boolean"
   )
-    return false;
+    return;
   const path = entry["path"];
-  if (typeof path !== "string" || !isAbsolute(path)) return false;
+  if (typeof path !== "string" || !isAbsolute(path)) return;
   // A Windows path rooted without a drive still depends on the base path.
-  if (process.platform === "win32" && parse(path).root.length === 1)
-    return false;
-  return paths.has(await canonicalSkillPath(path));
+  if (process.platform === "win32" && parse(path).root.length === 1) return;
+  return path;
 }
 
 function canonicalSkillPath(path: string) {
