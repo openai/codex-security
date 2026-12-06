@@ -80,6 +80,8 @@ export interface ValidationProviderAssessment {
 }
 
 export interface ValidationProviderContext {
+  /** Authorize replacement of a failed paid test for explicitly selected findings. */
+  restartFailedOccurrences?: ReadonlySet<string>;
   repositoryPath: string;
   signal?: AbortSignal;
   /** Verify a saved scan's target before a new external submission. */

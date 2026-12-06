@@ -71,8 +71,14 @@ export interface TenzaiValidationOptions {
 
 type TenzaiLeadRequest = ReturnType<typeof findingToTenzaiLead>;
 const id = z.string().regex(tenzaiUUID).toLowerCase();
-const receipt = z.object({ testId: id, submittedAt: z.iso.datetime() });
-type Submission = z.infer<typeof receipt> & { forget: () => Promise<void> };
+const receipt = z.object({
+  testId: id,
+  submittedAt: z.iso.datetime(),
+  restartRequired: z.literal(true).optional(),
+});
+type Submission = z.infer<typeof receipt> & {
+  markRestartRequired: () => Promise<void>;
+};
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -277,7 +283,7 @@ function conclusion(
 const waiting = "The Tenzai test is still running. Repeat validation later.";
 const deployment = "Deployment revision unverified.";
 const restart =
-  "Resolve the blocker before retrying. Retrying starts a new paid Tenzai test.";
+  "Resolve the blocker, then use codex-security validate --scan with this occurrence ID to authorize a new paid Tenzai test.";
 
 export class TenzaiValidationProvider implements ValidationProvider {
   readonly name = "tenzai";
@@ -436,25 +442,28 @@ export class TenzaiValidationProvider implements ValidationProvider {
         signal,
         async () => {
           const saved = await read();
+          let previous;
           if (saved != null) {
             const data: unknown = JSON.parse(saved);
             if (isRecord(data) && data["pending"] === true)
               throw new Error(
                 `Tenzai may have accepted this test. Check the application before removing ${path} to authorize another paid test.`,
               );
-            return receipt.parse(data);
+            previous = receipt.parse(data);
+            if (
+              !previous.restartRequired ||
+              !context.restartFailedOccurrences?.has(occurrenceId)
+            )
+              return previous;
           }
           const submittedAt = now().toISOString();
           // The POST has no idempotency key. Preserve uncertainty across lost responses and crashes.
           await writeAtomicJson(path, { pending: true, submittedAt });
+          let sending = false;
           try {
             await context.checkSubmissionTarget?.(signal);
             signal.throwIfAborted();
-          } catch (error) {
-            await rm(path);
-            throw error;
-          }
-          try {
+            sending = true;
             const created = await api.call(
               `/v1/applications/${applicationId}/tests`,
               lead,
@@ -466,24 +475,29 @@ export class TenzaiValidationProvider implements ValidationProvider {
             await writeAtomicJson(path, accepted);
             return accepted;
           } catch (error) {
-            if (
+            const rejected =
               error instanceof HttpError &&
               error.status >= 400 &&
               error.status < 500 &&
-              error.status !== 408
-            )
-              await rm(path);
+              error.status !== 408;
+            if (!sending || rejected) {
+              if (previous) await writeAtomicJson(path, previous);
+              else await rm(path);
+            }
             throw error;
           }
         },
       );
       return {
         ...accepted,
-        forget: () =>
+        markRestartRequired: () =>
           withPublicationLock(state, key, signal, async () => {
             const saved = await read();
             if (saved && JSON.parse(saved).testId === accepted.testId)
-              await rm(path);
+              await writeAtomicJson(path, {
+                ...accepted,
+                restartRequired: true,
+              });
           }),
       };
     };
@@ -595,7 +609,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     const closed = text(lead?.["closedReason"]);
     const reason = statusMessage ?? closed;
     if ((failed && (!lead || state === "OPEN")) || state === "BLOCKED") {
-      await submission.forget();
+      if (!submission.restartRequired) await submission.markRestartRequired();
       const pending = this.#pending(item, restart, submission);
       Object.assign(pending.record!, {
         verdict: "INCONCLUSIVE",

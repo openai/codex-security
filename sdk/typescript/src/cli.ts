@@ -7290,6 +7290,7 @@ export async function main(
             const removeSignals = listenForAbort(dependencies, controller);
             try {
               const context = {
+                restartFailedOccurrences: new Set(positionals),
                 repositoryPath: selected.repository,
                 signal: controller.signal,
                 checkSubmissionTarget: (signal?: AbortSignal) =>

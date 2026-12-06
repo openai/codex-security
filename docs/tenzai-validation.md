@@ -66,9 +66,11 @@ Scan completion writes `validation.md` and `validation.json`.
 - A pending test can be polled with the same command. Preserve private host
   state, checkout path, occurrence, submitted details and destination across
   CI jobs. Losing state or changing those inputs can start a new paid test.
-- When `restartRequired` is true, resolve the blocker first. Retrying can
-  start a **new paid test**. Unknown or conflicting results retain the
-  original receipt. Inspect the test in Tenzai.
+- When `restartRequired` is true, inspect the test in Tenzai and resolve the
+  blocker. Automatic validation, plugin rejoins and commands without finding
+  IDs reuse the saved test. To authorize a **new paid test** for that finding,
+  include its occurrence ID in the `validate --scan` command above. Unknown or
+  conflicting results always retain the original receipt.
 - If a submission loses its response, the service may still have accepted it.
   Codex blocks automatic resubmission. Check the application before removing
   the indicated pending receipt. Remove it only to authorize a new test.

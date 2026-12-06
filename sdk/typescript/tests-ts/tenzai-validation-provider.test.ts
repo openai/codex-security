@@ -565,7 +565,7 @@ test("a lost POST response blocks another paid submission", async () => {
   expect(started(service)).toHaveLength(1);
 });
 
-test("an old reader cannot delete a replacement receipt", async () => {
+test("only an explicit retry can replace a paid blocked test, even with concurrent polls", async () => {
   let blocked = true;
   const service = tenzai({
     outcome: () =>
@@ -606,14 +606,71 @@ test("an old reader cannot delete a replacement receipt", async () => {
       terminalStatus: "ERROR",
       unavailable: expect.stringContaining("paid"),
     });
-    expect((await run()).disposition).toBe("reportable");
+    const rejoin = await assessPluginFindings(
+      { provider: "tenzai" },
+      [finding()],
+      context,
+      () => adapter,
+      plugin.retry!,
+    );
+    expect(rejoin.records.items[0]).toMatchObject({ restartRequired: true });
+    await adapter.validate(finding(), {
+      ...context,
+      restartFailedOccurrences: new Set([finding(2).occurrenceId]),
+    });
+    expect(started(service)).toHaveLength(1);
+    const explicit = await adapter.validate(finding(), {
+      ...context,
+      restartFailedOccurrences: new Set([finding().occurrenceId]),
+    });
+    expect(explicit.disposition).toBe("reportable");
   } finally {
     release.resolve();
     await reader;
   }
-  expect((await run()).disposition).toBe("reportable");
+  const after = await adapter.validate(finding(), {
+    ...context,
+    restartFailedOccurrences: new Set([finding().occurrenceId]),
+  });
+  expect(after.disposition).toBe("reportable");
   expect(started(service)).toHaveLength(2);
 });
+
+test.each(["permission", "rejection"])(
+  "retains the failed receipt after a replacement %s failure",
+  async (cause) => {
+    const service = tenzai({
+      outcome: () => ({ status: "ERROR", lead: { status: "BLOCKED" } }),
+    });
+    let reject = false;
+    const { provider: adapter, context } = await provider(service, {
+      fetch: (url, init) => {
+        if (reject && init.method === "POST")
+          return Promise.resolve(new Response("rejected", { status: 403 }));
+        return service.fetch(url, init);
+      },
+    });
+    const initial = await adapter.validate(finding(), context);
+    reject = cause === "rejection";
+    const replacement = await adapter.validate(finding(), {
+      ...context,
+      restartFailedOccurrences: new Set([finding().occurrenceId]),
+      checkSubmissionTarget: async () => {
+        if (cause === "permission") throw new Error("withdrawn");
+      },
+    });
+    expect(replacement.unavailable).toContain(
+      cause === "permission" ? "withdrawn" : "rejected",
+    );
+    reject = false;
+    const resumed = await adapter.validate(finding(), context);
+    expect(resumed.record).toMatchObject({
+      findingId: initial.record!.findingId,
+      restartRequired: true,
+    });
+    expect(started(service)).toHaveLength(1);
+  },
+);
 
 test("rejects an invalid console origin or application before submission", () => {
   for (const settings of [
