@@ -2322,7 +2322,7 @@ def test_copy_keeps_a_directory_that_replaced_a_tracked_file(tmp_path: Path) -> 
     tracked.mkdir()
     (tracked / "settings.py").write_text("replacement = True\n")
     destination = tmp_path / "copied"
-    WORKBENCH_TARGET["copy_git_worktree_files"](target, destination, ())
+    workbench_target.copy_git_worktree_files(target, destination, ())
     assert (destination / tracked.name / "settings.py").read_text() == "replacement = True\n"
     assert not (destination / tracked.name / ".git").exists()
 
