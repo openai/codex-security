@@ -28,7 +28,7 @@ and retries. [Save or publish and verify](README.md#save-or-publish-and-verify).
 ## Collect an existing scan with Codex
 
 Ask **publish-findings** for the full scan from a trusted session. Supply a native
-Python 3.10+ interpreter and vendor tools installed outside the scanned source tree.
+Node.js 22.13+ runtime and vendor tools installed outside the scanned source tree.
 
 > Preview the full Checkmarx One scan `SCAN_ID` for `example-project` on `main`.
 > Its repository is `https://github.com/example/project`.
