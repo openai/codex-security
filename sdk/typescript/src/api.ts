@@ -1,5 +1,5 @@
-import { withoutTenzaiToken } from "./tenzai-environment.js";
 /// <reference lib="esnext.disposable" preserve="true" />
+import { withoutTenzaiToken } from "./tenzai-environment.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";

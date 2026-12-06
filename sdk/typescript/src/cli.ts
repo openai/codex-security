@@ -1954,6 +1954,7 @@ async function runCodexSkillProcess(
   processEnvironment: NodeJS.ProcessEnv,
   input?: string,
 ): Promise<number> {
+  processEnvironment = withoutTenzaiToken(processEnvironment);
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let stackHome: string | undefined;
   try {
@@ -2164,7 +2165,7 @@ async function runCodexSkillProcess(
       process.platform === "win32"
         ? environmentValue(processEnvironment, "CODEX_HOME")
         : processEnvironment["CODEX_HOME"];
-    const environment = withoutTenzaiToken(processEnvironment);
+    const environment = { ...processEnvironment };
     for (const name of Object.keys(environment)) {
       if (name.toUpperCase() === "CODEX_HOME") delete environment[name];
     }
