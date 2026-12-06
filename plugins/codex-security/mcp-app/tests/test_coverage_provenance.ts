@@ -1,154 +1,167 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import {
   publishCoverageFixture,
-  publishReceiptFixture,
-  readFixtureCoverage,
+  writeReceipt,
+  type DiscoveryAttempt,
 } from "./deep_scan_coverage_fixture.ts";
+import { reviewSurface } from "./scan-draft-fixture.ts";
 
-for (const resume of [false, true]) {
-  for (const outcome of ["recovery", "no parent"] as const) {
-    test(`worker-local same-attempt closeout survives ${resume ? "resumed" : "live"} ${outcome}`, () =>
-      publishReceiptFixture({
-        resume,
-        firstCheckpointReceipt: "worker",
-        sameAttemptCloseout: true,
-        outcome,
-      }));
-  }
-}
-
-for (const resume of [false, true]) {
-  for (const outcome of ["completion", "recovery", "no parent"] as const) {
-    test(`coverage provenance survives ${resume ? "reconstructed" : "live"} reduction and ${outcome}`, async () => {
-      const root = await mkdtemp(path.join(tmpdir(), "coverage-provenance-"));
-      try {
-        const { scanDir } = await publishCoverageFixture(root, "partial", {
-          resume,
-          outcome,
-        });
-        const coverage = await readFixtureCoverage(scanDir);
-        assert.equal("completeness" in coverage, false);
-        assert.equal(coverage.reviews.length, 3);
-        assert.deepEqual(
-          coverage.surfaces.map((surface) => surface.label),
-          Array(3).fill(["Archive route", "Archive settings"]).flat(),
-        );
-        assert.deepEqual(
-          coverage.deferred
-            .filter((item) => item.id !== "scan-stopped")
-            .map((item) => item.reason),
-          ["Verify entry boundaries.", "Verify symbolic links."],
-        );
-        for (const item of coverage.deferred.filter(
-          (item) => item.id !== "scan-stopped",
-        )) {
-          const linked = coverage.surfaces.find(
-            (surface) => surface.id === item.surfaceIds[0],
-          );
-          assert.ok(linked);
-          assert.equal(linked.label, "Archive route");
-          assert.equal(linked.provenance.workerId, item.provenance.workerId);
-          assert.equal(linked.provenance.attempt, item.provenance.attempt);
-        }
-        for (const surface of coverage.surfaces) {
-          assert.equal(
-            await readFile(path.join(scanDir, surface.receiptRefs[0]), "utf8"),
-            "Synthetic review evidence.\n",
-          );
-        }
-        for (const field of [
-          "surfaces",
-          "explicitExclusions",
-          "deferred",
-          "openQuestions",
-        ] as const) {
-          const records = coverage[field].filter(
-            (item) => item.id !== "scan-stopped",
-          );
-          assert.ok(records.length > 0, field);
-          for (const [index, item] of records.entries()) {
-            const review = coverage.reviews.find(
-              (review) => review.workerId === item.provenance.workerId,
-            );
-            assert.ok(review, "ownership comes from the accepted worker");
-            assert.deepEqual(item.provenance, {
-              description: `Original ${field} context.`,
-              details: { evidence: ["source review"] },
-              workerId: review.workerId,
-              attempt: review.attempt,
-              ...(field === "surfaces"
-                ? {
-                    sourceId:
-                      index % 2 === 0 ? "shared-surface" : "shared-surface-2",
-                  }
-                : {}),
-              ...(field === "deferred"
-                ? { sourceId: "same-id", candidateId: "candidate-1" }
-                : {}),
-            });
-          }
-        }
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    });
-  }
-}
-
-for (const resume of [false, true]) {
-  test(`legacy coverage preserves exclusions through ${resume ? "resumed" : "live"} subsequent review`, async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "unknown-coverage-"));
-    try {
-      const { scanDir } = await publishCoverageFixture(root, "unknown", {
-        resume,
-        continueAfterResume: resume,
-      });
-      const coverage = await readFixtureCoverage(scanDir);
-      assert.equal("completeness" in coverage, false);
-      assert.equal(coverage.reviews.length, 3);
-      assert.equal(coverage.explicitExclusions.length, 3);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-}
-
-for (const outcome of ["completion", "recovery", "frozen recovery"] as const) {
-  test(`open questions are retained once through ${outcome}`, async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "question-coverage-"));
-    try {
-      const { scanDir } = await publishCoverageFixture(root, "complete", {
-        outcome,
-        questionRows: [
-          "  Which deployment controls apply?  ",
+const provenance = {
+  description: "Worker notes",
+  details: { evidence: ["source review"] },
+  workerId: "forged",
+  attempt: 99,
+  sourceId: "forged",
+  candidateId: "forged",
+};
+function inspect(completeness: string, reason: string): DiscoveryAttempt {
+  return async ({ record, output }) => {
+    const refs = ["artifacts/review.md"];
+    await writeReceipt(output, refs[0], reason);
+    await record({
+      coverage: {
+        completeness,
+        reviews: [
+          { workerId: "forged", attempt: 99, completeness: "complete" },
+        ],
+        surfaces: [
           {
-            question: "  Which runtime settings apply?  ",
-            followUpPrompt: " Check the deployment settings. ",
+            ...reviewSurface("route", "Archive route", "needs_follow_up", refs),
+            provenance,
+          },
+          {
+            ...reviewSurface(
+              "route",
+              "Archive settings",
+              "no_issue_found",
+              refs,
+            ),
+            provenance,
+          },
+          { label: "Response writer", disposition: "no_issue_found" },
+        ],
+        explicitExclusions: [
+          { pattern: "vendor/", reason: "External dependency.", provenance },
+          { id: "1", pattern: "generated/", reason: "Generated output." },
+        ],
+        deferred: [
+          {
+            id: "gap",
+            candidateId: "candidate-1",
+            reason,
+            surfaceIds: ["route"],
+            provenance,
+          },
+          { reason: "Pending routing review" },
+        ],
+        openQuestions: [
+          `  ${reason} deployment?  `,
+          {
+            question: `  ${reason} runtime?  `,
+            followUpPrompt: " Check the settings. ",
+            provenance,
           },
         ],
-      });
-      const coverage = await readFixtureCoverage(scanDir);
+      },
+    });
+  };
+}
+
+for (const [history, acceptedWorkers, outcome] of [
+  ["live reduction", 0, "completion"],
+  ["continued legacy reducer", 1, "frozen recovery"],
+  ["restored legacy reducer", 2, "no parent"],
+] as const) {
+  test(`each accepted worker owns its linked coverage through ${history} and ${outcome}`, async (t) => {
+    const { scanDir, coverage, workers, terminal } =
+      await publishCoverageFixture(
+        t,
+        [
+          [async () => {}, inspect("unknown", "Symlinks")],
+          [inspect("partial", "Entry bounds")],
+        ],
+        { acceptedWorkers, outcome },
+      );
+    assert.equal(terminal.noNewStreak, 2);
+    assert.equal("completeness" in coverage, false);
+    assert.equal(workers.length, 2);
+    assert.equal(coverage.reviews.length, 2);
+
+    assert.equal(coverage.openQuestions.length, 4);
+    assert.equal(coverage.explicitExclusions.length, 4);
+    const gaps = coverage.deferred.filter((gap) => gap.id !== "scan-stopped");
+    for (const [records, count] of [
+      [coverage.surfaces, 6],
+      [gaps, 4],
+    ] as const) {
+      assert.equal(records.length, count);
+      assert.ok(records.every((row) => row.id));
+      assert.equal(new Set(records.map((row) => row.id)).size, count);
+    }
+    for (const worker of workers) {
+      const owner = { workerId: worker.id, attempt: worker.attempt };
+      const reason = worker.attempt === 2 ? "Symlinks" : "Entry bounds";
+      assert.ok(
+        coverage.reviews.some(
+          (row) =>
+            row.workerId === owner.workerId && row.attempt === owner.attempt,
+        ),
+      );
+      const notes = {
+        ...owner,
+        description: "Worker notes",
+        details: { evidence: ["source review"] },
+      };
+      const [route, settings, writer] = coverage.surfaces.filter(
+        (s) => s.provenance.workerId === worker.id,
+      );
       assert.deepEqual(
-        coverage.openQuestions.map((item) => item.question.trim()),
-        ["Which deployment controls apply?", "Which runtime settings apply?"],
+        [route.label, settings.label, writer.label],
+        ["Archive route", "Archive settings", "Response writer"],
       );
-      assert.equal(
-        coverage.openQuestions[1].followUpPrompt,
-        " Check the deployment settings. ",
-      );
-      for (const question of coverage.openQuestions) {
+      assert.deepEqual(route.provenance, { ...notes, sourceId: "route" });
+      assert.deepEqual(settings.provenance, { ...notes, sourceId: "route-2" });
+      for (const surface of [route, settings])
         assert.equal(
-          question.provenance.workerId,
-          coverage.reviews[0].workerId,
+          await readFile(path.join(scanDir, surface.receiptRefs[0]), "utf8"),
+          reason,
         );
-        assert.equal(question.provenance.attempt, coverage.reviews[0].attempt);
-      }
-    } finally {
-      await rm(root, { recursive: true, force: true });
+      const gap = coverage.deferred.find((row) => row.reason === reason);
+      assert.deepEqual(gap?.provenance, {
+        ...notes,
+        sourceId: "gap",
+        candidateId: "candidate-1",
+      });
+      assert.deepEqual(gap?.surfaceIds, [route.id]);
+      assert.ok(
+        gaps.some(
+          (row) =>
+            row.reason === "Pending routing review" &&
+            row.provenance.workerId === worker.id,
+        ),
+      );
+      const exclusions = coverage.explicitExclusions.filter(
+        (row) => row.provenance.workerId === worker.id,
+      );
+      assert.deepEqual(exclusions.map((row) => row.pattern).sort(), [
+        "generated/",
+        "vendor/",
+      ]);
+      assert.deepEqual(
+        exclusions.find((row) => row.pattern === "vendor/")?.provenance,
+        notes,
+      );
+      const [deployment, runtime] = coverage.openQuestions.filter(
+        (row) => row.provenance.workerId === worker.id,
+      );
+      assert.equal(deployment.question.trim(), reason + " deployment?");
+      assert.deepEqual(deployment.provenance, owner);
+      assert.equal(runtime.question.trim(), reason + " runtime?");
+      assert.equal(runtime.followUpPrompt, " Check the settings. ");
+      assert.deepEqual(runtime.provenance, notes);
     }
   });
 }

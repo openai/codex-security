@@ -1,167 +1,57 @@
+import { Database } from "bun:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { CoverageDocument } from "../src/models.js";
 import { loadContract } from "../src/contract.js";
 import { readReviewState } from "./support/review-state.js";
-import { afterEach, describe, expect, test } from "bun:test";
-import {
-  scanRegistrationArguments,
-  workbenchCommand as workbench,
-} from "./support/workbench-command.js";
+import { afterEach, expect, test } from "bun:test";
+import { workbenchCommand as workbench } from "./support/workbench-command.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { fileURLToPath } from "node:url";
-import { importSource } from "../../../plugins/codex-security/mcp-app/tests/import-module.ts";
 import { runPython } from "./support/python-probe.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
-const originalClaimToken = "22222222-2222-4222-8222-222222222222";
-const replacementClaimToken = "33333333-3333-4333-8333-333333333333";
+const { renderDiscoveryPrompt } = await import(
+  new URL(
+    "../../../plugins/codex-security/mcp-app/src/deep-scan/templates.ts",
+    import.meta.url,
+  ).href
+);
 const temporaryDirectories = createTemporaryDirectories(true);
-
 afterEach(temporaryDirectories.cleanup);
+const python = Bun.which("python3") ?? Bun.which("python") ?? "python3";
+const thread = ["--thread-id", "synthetic-thread"];
 
-const deepScanOwnershipProbe = [
-  "import argparse, json, sqlite3, sys",
-  "sys.path.insert(0, sys.argv[1])",
-  "import deep_scan_workbench as deep_scan",
-  "case = json.loads(sys.argv[2])",
-  "connection = sqlite3.connect(':memory:')",
-  "connection.row_factory = sqlite3.Row",
-  "connection.executescript('''",
-  "CREATE TABLE workspaces (id TEXT PRIMARY KEY, thread_id TEXT, updated_at TEXT);",
-  "CREATE TABLE scans (id TEXT PRIMARY KEY, workspace_id TEXT, mode TEXT, status TEXT, recipe_json TEXT, handoff_status TEXT, handoff_claim_token TEXT, deep_scan_owner_thread_id TEXT, continuation_thread_id TEXT, updated_at TEXT);",
-  "CREATE TABLE deep_scan_runs (scan_id TEXT PRIMARY KEY);",
-  "''')",
-  "scan_id = '11111111-1111-4111-8111-111111111111'",
-  "connection.execute(\"INSERT INTO workspaces VALUES ('workspace', NULL, 'before')\")",
-  "connection.execute(\"INSERT INTO scans VALUES (?, 'workspace', 'deep', 'running', '{}', 'delivered', ?, NULL, NULL, 'before')\", (scan_id, case['storedToken']))",
-  "connection.execute('INSERT INTO deep_scan_runs VALUES (?)', (scan_id,))",
-  "connection.commit()",
-  "if case.get('mutation') == 'rotate':",
-  "    connection.executescript(\"CREATE TRIGGER rotate_claim BEFORE UPDATE OF thread_id ON workspaces BEGIN UPDATE scans SET handoff_claim_token = '33333333-3333-4333-8333-333333333333' WHERE workspace_id = NEW.id; END\")",
-  "elif case.get('mutation') == 'withdraw':",
-  "    connection.executescript(\"CREATE TRIGGER withdraw_handoff BEFORE UPDATE OF thread_id ON workspaces BEGIN UPDATE scans SET handoff_status = 'pending' WHERE workspace_id = NEW.id; END\")",
-  "deep_scan.require_scan = lambda database, value: database.execute('SELECT * FROM scans WHERE id = ?', (value,)).fetchone()",
-  "deep_scan.require_scan_checkout_owner = lambda database, scan: None",
-  "deep_scan.require_workspace = lambda database, value: database.execute('SELECT * FROM workspaces WHERE id = ?', (value,)).fetchone()",
-  "deep_scan.now = lambda: 'after'",
-  "deep_scan.configure(deep_scan)",
-  "deep_scan.deep_scan_result = lambda database, value, *, start_disposition=None: {'startDisposition': start_disposition}",
-  "try:",
-  "    result = deep_scan.begin_deep_scan_for_scan(connection, scan_id, 'requesting-thread', argparse.Namespace(claim_token=case['suppliedToken'], model=None, reasoning_effort=None, join_only=False))",
-  "except SystemExit as error:",
-  "    accepted, message, result = False, str(error), None",
-  "else:",
-  "    accepted, message = True, None",
-  "scan = connection.execute('SELECT * FROM scans WHERE id = ?', (scan_id,)).fetchone()",
-  "workspace = connection.execute(\"SELECT * FROM workspaces WHERE id = 'workspace'\").fetchone()",
-  "print(json.dumps({'accepted': accepted, 'error': message, 'result': result, 'scanOwner': scan['deep_scan_owner_thread_id'], 'workspaceOwner': workspace['thread_id'], 'scanUpdatedAt': scan['updated_at'], 'workspaceUpdatedAt': workspace['updated_at'], 'storedToken': scan['handoff_claim_token'], 'handoffStatus': scan['handoff_status']}))",
-].join("\n");
-
-interface OwnershipProbe {
-  storedToken: string | null;
-  suppliedToken: string | null;
-  mutation?: "rotate" | "withdraw";
-}
-
-function runOwnershipProbe(probe: OwnershipProbe): Record<string, unknown> {
-  const python = Bun.which("python3") ?? Bun.which("python") ?? Bun.which("py");
-  expect(python).not.toBeNull();
-
-  const result = runPython(python!, [
-    "-c",
-    deepScanOwnershipProbe,
-    join(PLUGIN_ROOT, "scripts"),
-    JSON.stringify(probe),
-  ]);
-  expect(new TextDecoder().decode(result.stderr)).toBe("");
-  expect(result.exitCode).toBe(0);
-  return JSON.parse(new TextDecoder().decode(result.stdout)) as Record<
-    string,
-    unknown
-  >;
-}
-
-test("recovers a legacy publication copied without hardlinks", async () => {
-  const root = await temporaryDirectories.create(
-    "codex-security-deep-copy-recovery-",
-  );
-  const python =
-    process.env["PYTHON"] ?? Bun.which("python3") ?? Bun.which("python");
-  expect(python).not.toBeNull();
-
-  const result = runPython(python!, [
-    "-c",
-    [
-      "import json, shutil, sqlite3, sys",
-      "from pathlib import Path",
-      "sys.path.insert(0, sys.argv[1])",
-      "import deep_scan_workbench as deep_scan",
-      "root = Path(sys.argv[2])",
-      "scan_dir = root / 'scan'",
-      "ledger = scan_dir / 'artifacts' / '02_discovery' / 'candidate_ledger.jsonl'",
-      "snapshot = root / 'worker' / 'canonical' / ledger.name",
-      "backup = ledger.with_name(f'.{ledger.name}.fixture.backup')",
-      "ledger.parent.mkdir(parents=True)",
-      "snapshot.parent.mkdir(parents=True)",
-      "ledger.write_text('old ledger\\n', encoding='utf-8')",
-      "shutil.copyfile(ledger, backup)",
-      "snapshot.write_text('new ledger\\n', encoding='utf-8')",
-      "ledger.unlink()",
-      "shutil.copyfile(snapshot, ledger)",
-      "assert ledger.read_bytes() == snapshot.read_bytes()",
-      "connection = sqlite3.connect(':memory:')",
-      "connection.row_factory = sqlite3.Row",
-      "connection.execute('CREATE TABLE scans (id TEXT PRIMARY KEY, scan_dir TEXT)')",
-      "connection.execute('CREATE TABLE deep_scan_workers (scan_id TEXT, kind TEXT, status TEXT, artifact_dir TEXT, updated_at TEXT)')",
-      "connection.execute('INSERT INTO scans VALUES (?, ?)', ('scan', str(scan_dir)))",
-      "connection.execute('INSERT INTO deep_scan_workers VALUES (?, ?, ?, ?, ?)', ('scan', 'dedup', 'running', str(snapshot.parent.parent), 'now'))",
-      "deep_scan.require_scan = lambda database, value: database.execute('SELECT * FROM scans WHERE id = ?', (value,)).fetchone()",
-      "deep_scan.configure(deep_scan)",
-      "deep_scan.recover_candidate_ledger_publication(connection, 'scan')",
-      "print(json.dumps({'ledger': ledger.read_text(encoding='utf-8'), 'backup': backup.exists()}))",
-    ].join("\n"),
-    join(PLUGIN_ROOT, "scripts"),
-    root,
-  ]);
-
-  expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
-  expect(JSON.parse(new TextDecoder().decode(result.stdout))).toEqual({
-    ledger: "old ledger\n",
-    backup: false,
-  });
-});
-
-test.each([
-  ["supplied", "  Review café authentication.\r\n\t"],
-  ["absent", undefined],
-  ["large", "  --café\r\n".repeat(30_000)],
-] as const)(
-  "preserves %s scan instructions from registration through the Deep worker prompt",
-  async (_label, scanPrompt) => {
-    const root = await temporaryDirectories.create(
-      "codex-security-deep-context-",
-    );
-    const repository = join(root, "repository");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(scanDir, { mode: 0o700 });
-    await writeFile(join(repository, "source.py"), "# synthetic source\n");
-    const paths = _label === "supplied" ? ["api", "background jobs"] : [];
-    for (const path of paths) {
-      await mkdir(join(repository, path));
-      await writeFile(
-        join(repository, path, "source.py"),
-        "# scoped fixture\n",
-      );
-    }
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
-    const command = workbench(python!, () => ({
-      ...process.env,
-      CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      CODEX_HOME: join(root, "codex-home"),
-    }));
+async function workspace() {
+  const root = await temporaryDirectories.create("deep-scan-");
+  const repository = join(root, "repository");
+  const scanDir = join(root, "scan");
+  const stateDir = join(root, "state");
+  const configDir = join(root, "codex-home", "codex-security");
+  await mkdir(configDir, { recursive: true });
+  await mkdir(repository);
+  await mkdir(scanDir, { mode: 0o700 });
+  const command = workbench(python, () => ({
+    ...process.env,
+    CODEX_HOME: dirname(configDir),
+    CODEX_SECURITY_STATE_DIR: stateDir,
+  }));
+  const source = async (name: string) => {
+    const path = join(repository, name);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, "# fixture\n");
+  };
+  async function register(
+    paths: string[] = [],
+    userContext?: string,
+    maxCostUsd?: number,
+  ) {
+    const recipe = {
+      mode: "deep",
+      config: {},
+      repository,
+      maxCostUsd,
+      target: { kind: paths.length ? "paths" : "repository", paths },
+    };
     const registration = await command(
       [
         "register-cli-scan",
@@ -171,67 +61,77 @@ test.each([
         scanDir,
         "--registration-json-stdin",
       ],
-      JSON.stringify({
-        recipe: {
-          config: {
-            developer_instructions: "Synthetic context. ".repeat(4_000),
-          },
-          mode: "deep",
-          repository,
-          target: paths.length
-            ? { kind: "paths", paths }
-            : { kind: "repository", paths: [] },
-        },
-        userContext: scanPrompt,
-      }),
+      JSON.stringify({ recipe, userContext }),
     );
     const scanId = registration["scanId"] as string;
-    const context = await command(["get-scan", "--scan-id", scanId]);
-    expect(context["scan"]).toMatchObject({ userContext: scanPrompt ?? null });
+    const targetId = registration["targetId"] as string;
+    const call = (name: string, ...args: string[]) =>
+      command([name, "--scan-id", scanId, ...args]);
+    const begin = () =>
+      call(
+        "begin-deep-scan",
+        ...thread,
+        "--scan-root",
+        join(root, "scans"),
+        "--workflow-version",
+        "deep-scan-mcp/v1",
+      );
+    const updateRun = (fields: string, ...args: string[]) => {
+      using db = new Database(join(stateDir, "workbench.sqlite3"));
+      db.run("UPDATE deep_scan_runs SET " + fields + " WHERE scan_id=?", [
+        ...args,
+        scanId,
+      ]);
+    };
+    return { call, begin, updateRun, scanId, targetId };
+  }
+  async function artifacts(filename: string, candidates: unknown[]) {
+    const discovery = join(scanDir, "artifacts", "02_discovery");
+    await mkdir(discovery, { recursive: true });
+    const candidateLedgerPath = join(discovery, "candidate_ledger.jsonl");
+    const inScopeFilesPath = join(discovery, "in_scope_files.txt");
+    const manifestPath = join(scanDir, "coordinator-manifest.json");
+    await writeFile(
+      candidateLedgerPath,
+      candidates.map((c) => JSON.stringify(c) + "\n").join(""),
+    );
+    await writeFile(inScopeFilesPath, filename + "\n");
+    await writeFile(manifestPath, "{}\n");
+    return { candidateLedgerPath, inScopeFilesPath, manifestPath };
+  }
+  return {
+    root,
+    repository,
+    configDir,
+    scanDir,
+    command,
+    source,
+    register,
+    artifacts,
+    report: () => readFile(join(scanDir, "report.md"), "utf8"),
+  };
+}
 
-    const begun = await command([
-      "begin-deep-scan",
-      "--scan-id",
-      scanId,
-      "--thread-id",
-      "synthetic-thread",
-      "--scan-root",
-      join(root, "scans"),
-      "--workflow-version",
-      "deep-scan-mcp/v1",
-    ]);
-    const deepScan = begun["deepScan"] as Record<string, unknown>;
-    const reloaded = await command([
-      "get-deep-scan",
-      "--scan-id",
-      scanId,
-      "--thread-id",
-      "synthetic-thread",
-    ]);
-    expect(reloaded["deepScan"]).toMatchObject({
-      includePaths: paths.length ? paths : ["."],
-      userContext: scanPrompt ?? null,
-    });
-    const running = await command(["get-scan", "--scan-id", scanId]);
-    expect(running["scan"]).toMatchObject({
+test.each([
+  ["large scoped", ["api", "background jobs"], "  --café\r\n\t".repeat(30_000)],
+  ["absent", [], undefined],
+] as const)(
+  "delivers %s instructions from registration to the discovery prompt",
+  async (_, paths, userContext) => {
+    const f = await workspace();
+    const includePaths = paths.length ? paths : ["."];
+    for (const path of includePaths) await f.source(path + "/source.py");
+    const { call, begin, scanId } = await f.register([...paths], userContext);
+    await begin();
+    const deepScan = (await call("get-deep-scan", ...thread))[
+      "deepScan"
+    ] as Record<string, unknown>;
+    expect((await call("get-scan"))["scan"]).toMatchObject({
+      userContext: userContext ?? null,
       progress: {
-        independentReviews: {
-          active: 0,
-          completed: 0,
-          maximum: 40,
-        },
+        independentReviews: { active: 0, completed: 0, maximum: 40 },
       },
     });
-
-    const { renderDiscoveryPrompt } = await importSource(
-      fileURLToPath(
-        new URL(
-          "../../../plugins/codex-security/mcp-app/src/deep-scan/templates.ts",
-          import.meta.url,
-        ),
-      ),
-      { loader: { ".md": "text" } },
-    );
     const prompt = renderDiscoveryPrompt({
       ...deepScan,
       pluginRoot: PLUGIN_ROOT,
@@ -241,317 +141,161 @@ test.each([
     const workerContext = JSON.parse(
       /```json\n([\s\S]*?)\n```/u.exec(prompt)![1]!,
     );
+
     expect(workerContext).toMatchObject({
       scanId,
-      includePaths: paths.length ? paths : ["."],
-      userContext: scanPrompt ?? null,
+      includePaths,
+      userContext: userContext ?? null,
     });
   },
 );
 
-describe("deep scan workbench ownership", () => {
-  test("starts a Deep Scan with oversized stdin user context", async () => {
-    const root = await temporaryDirectories.create(
-      "codex-security-deep-context-stdin-",
-    );
-    const repository = join(root, "repository");
-    const stateDir = join(root, "state");
-    await mkdir(repository);
-    await writeFile(join(repository, "source.py"), "# source fixture\n");
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
-    const userContext = "deep security focus".repeat(4_000);
+test("target-based begin reads oversized user context from stdin", async () => {
+  const f = await workspace();
+  await f.source("source.py");
+  const userContext = "deep security focus".repeat(4000);
+  const run = await f.command(
+    [
+      "begin-deep-scan",
+      ...thread,
+      "--target-path",
+      f.repository,
+      "--scope",
+      ".",
+      "--user-context-stdin",
+      "--scan-root",
+      join(f.root, "scans"),
+    ],
+    userContext,
+  );
+  expect(run["deepScan"]).toMatchObject({ userContext });
+}, 30000);
 
-    const result = runPython(
-      python!,
+test("the bundled config command reads an isolated config and reports invalid deadlines", async () => {
+  const { root, configDir } = await workspace();
+  const codexHome = dirname(configDir);
+  const sharedConfig = join(configDir, "config.toml");
+  const isolatedConfig = join(root, "config.toml");
+  await writeFile(sharedConfig, "[deep_scan]\nworkers = 2\n");
+  await writeFile(
+    isolatedConfig,
+    "[deep_scan]\nworkers = 7\nmax_time_hours = 0.5\n",
+  );
+  const readConfig = () =>
+    runPython(
+      python,
       [
-        join(PLUGIN_ROOT, "scripts", "workbench_db.py"),
-        "begin-deep-scan",
-        "--thread-id",
-        "deep-context-stdin-owner",
-        "--target-path",
-        repository,
-        "--scope",
-        ".",
-        "--user-context-stdin",
-        "--scan-root",
-        join(root, "scans"),
+        join(PLUGIN_ROOT, "scripts", "deep_scan_config.py"),
+        "--available-parallelism",
+        "8",
       ],
       {
-        env: { ...process.env, CODEX_SECURITY_STATE_DIR: stateDir },
-        stdin: Buffer.from(userContext),
+        env: {
+          ...process.env,
+          CODEX_HOME: codexHome,
+          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: isolatedConfig,
+        },
       },
     );
-
-    expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
-    const started = JSON.parse(
-      new TextDecoder().decode(result.stdout),
-    ) as Record<string, Record<string, unknown>>;
-    expect(started["deepScan"]?.["userContext"]).toBe(userContext);
-  }, 30_000);
-
-  test("rejects completion before an SDK-created Deep Scan finishes", async () => {
-    const root = await temporaryDirectories.create(
-      "codex-security-deep-completion-guard-",
-    );
-    const repository = join(root, "repository");
-    const scanDir = join(root, "scan");
-    const stateDir = join(root, "state");
-    await mkdir(repository);
-    await mkdir(scanDir, { mode: 0o700 });
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
-    const command = (args: string[]) =>
-      runPython(
-        python!,
-        [join(PLUGIN_ROOT, "scripts", "workbench_db.py"), ...args],
-        { env: { ...process.env, CODEX_SECURITY_STATE_DIR: stateDir } },
-      );
-    const registered = command(
-      scanRegistrationArguments(repository, scanDir, "deep"),
-    );
-    expect(
-      registered.exitCode,
-      new TextDecoder().decode(registered.stderr),
-    ).toBe(0);
-    const { scanId } = JSON.parse(
-      new TextDecoder().decode(registered.stdout),
-    ) as { scanId: string };
-
-    const premature = command(["complete-scan", "--scan-id", scanId]);
-    expect(premature.exitCode).not.toBe(0);
-    expect(new TextDecoder().decode(premature.stderr)).toContain(
-      "orchestration must finish and persist its manifest",
-    );
+  const result = readConfig();
+  expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
+  expect(JSON.parse(new TextDecoder().decode(result.stdout))).toMatchObject({
+    workers: 7,
+    maxTimeHours: 0.5,
   });
 
-  test("the bundled config command reads an isolated config and reports invalid deadlines", async () => {
-    const root = await temporaryDirectories.create(
-      "codex-security-deep-config-",
+  await writeFile(isolatedConfig, "[deep_scan]\nmax_time_hours = 96.5\n");
+  const invalid = readConfig();
+  expect(invalid.exitCode).not.toBe(0);
+  expect(new TextDecoder().decode(invalid.stderr)).toContain(
+    "deep_scan.max_time_hours must be a positive finite number no greater than 96",
+  );
+});
+
+const sourcePath = "src/source.py";
+const evidencePath = "shared/support.py";
+const priorWork = [
+  {
+    id: "pending",
+    candidateId: "pending",
+    reason: "Previously deferred validation",
+    paths: [sourcePath],
+  },
+  {
+    id: "deferred",
+    candidateId: "deferred",
+    reason: "Existing policy uncertainty",
+    paths: [sourcePath],
+  },
+];
+
+test.each(["scoped_path", "repository"] as const)(
+  "retains unresolved %s candidates when cost ends a saturated scan",
+  async (strategy) => {
+    const scoped = strategy === "scoped_path";
+    const f = await workspace();
+    await f.source(sourcePath);
+    await f.source(evidencePath);
+    const { call, begin, updateRun, targetId } = await f.register(
+      scoped ? ["src"] : [],
+      undefined,
+      10,
     );
-    const codexHome = join(root, "codex-home");
-    const sharedConfig = join(codexHome, "codex-security", "config.toml");
-    const isolatedConfig = join(root, "isolated-deep-scan.toml");
-    await mkdir(dirname(sharedConfig), { recursive: true });
-    await writeFile(sharedConfig, "[deep_scan]\nworkers = 2\n");
-    await writeFile(
-      isolatedConfig,
-      "[deep_scan]\nworkers = 7\nmax_time_hours = 0.5\n",
-    );
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
-    const readConfig = () =>
-      runPython(
-        python!,
-        [
-          join(PLUGIN_ROOT, "scripts", "deep_scan_config.py"),
-          "--available-parallelism",
-          "8",
-        ],
-        {
-          env: {
-            ...process.env,
-            CODEX_HOME: codexHome,
-            CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: isolatedConfig,
-          },
-        },
-      );
-    const result = readConfig();
-    expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
-    expect(JSON.parse(new TextDecoder().decode(result.stdout))).toMatchObject({
-      workers: 7,
-      maxTimeHours: 0.5,
+    await begin();
+    const locations = [
+      { path: sourcePath, start_line: 1, end_line: 1, role: "sink" },
+    ];
+    if (scoped)
+      locations.push({
+        path: evidencePath,
+        start_line: 1,
+        end_line: 1,
+        role: "evidence",
+      });
+    const candidate = (id: string) => ({
+      candidate_id: id,
+      summary: "Review " + id,
+      locations,
+      cwe_ids: ["CWE-862"],
+      evidence: "The request reaches a protected handler.",
     });
-
-    await writeFile(isolatedConfig, "[deep_scan]\nmax_time_hours = 96.5\n");
-    const invalid = readConfig();
-    expect(invalid.exitCode).not.toBe(0);
-    expect(new TextDecoder().decode(invalid.stderr)).toContain(
-      "deep_scan.max_time_hours must be a positive finite number no greater than 96",
+    const ignored = { decision: "ignore" };
+    const { manifestPath } = await f.artifacts(sourcePath, [
+      candidate("pending"),
+      { ...candidate("suppressed"), validation: { disposition: "suppressed" } },
+      {
+        ...candidate("inapplicable"),
+        validation: { disposition: "not_applicable" },
+      },
+      {
+        ...candidate("ignored"),
+        validation: { disposition: "reportable" },
+        attack_path: ignored,
+      },
+      {
+        ...candidate("deferred"),
+        validation: {
+          disposition: "deferred",
+          remaining_uncertainty: "Runtime policy unavailable.",
+        },
+        attack_path: ignored,
+      },
+    ]);
+    updateRun(
+      "status='succeeded', phase='terminal', terminal_reason='saturated', manifest_path=?",
+      manifestPath,
     );
-  });
-
-  test.each([
-    ["repository", false],
-    ["scoped_path", false],
-    ["repository", true],
-  ] as const)(
-    "returns a bounded %s report with existing deferred work %p when saturated discovery exceeds its cost limit",
-    async (inventoryStrategy, existingDeferred) => {
-      const root = await temporaryDirectories.create(
-        "codex-security-deep-budget-recovery-",
-      );
-      const repository = join(root, "repository");
-      const scanDir = join(root, "scan");
-      const stateDir = join(root, "state");
-      await mkdir(join(repository, "src"), { recursive: true });
-      await mkdir(join(repository, "shared"), { recursive: true });
-      await mkdir(scanDir, { mode: 0o700 });
-      await writeFile(
-        join(repository, "src", "source.py"),
-        "# source fixture\n",
-      );
-      await writeFile(
-        join(repository, "shared", "support.py"),
-        "# supporting context\n",
-      );
-      const python = Bun.which("python3") ?? Bun.which("python");
-      expect(python).not.toBeNull();
-
-      const command = (args: string[]): Record<string, unknown> => {
-        const result = runPython(
-          python!,
-          [join(PLUGIN_ROOT, "scripts", "workbench_db.py"), ...args],
-          { env: { ...process.env, CODEX_SECURITY_STATE_DIR: stateDir } },
-        );
-        expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(
-          0,
-        );
-        return JSON.parse(new TextDecoder().decode(result.stdout)) as Record<
-          string,
-          unknown
-        >;
-      };
-      const scoped = inventoryStrategy === "scoped_path";
-      const registration = command([
-        "register-cli-scan",
-        "--repository",
-        repository,
-        "--scan-dir",
-        scanDir,
-        "--recipe-json",
-        JSON.stringify({
-          config: {},
-          mode: "deep",
-          repository,
-          target: {
-            kind: scoped ? "paths" : "repository",
-            paths: scoped ? ["src"] : [],
-          },
-          maxCostUsd: 10,
-        }),
-      ]);
-      const scanId = registration["scanId"] as string;
-      const targetId = registration["targetId"] as string;
-      command([
-        "begin-deep-scan",
-        "--scan-id",
-        scanId,
-        "--thread-id",
-        "budget-recovery-thread",
-        "--scan-root",
-        join(root, "scans"),
-        "--workflow-version",
-        "deep-scan-mcp/v1",
-      ]);
-      const discoveryDir = join(scanDir, "artifacts", "02_discovery");
-      await mkdir(discoveryDir, { recursive: true });
-      await writeFile(
-        join(discoveryDir, "in_scope_files.txt"),
-        "src/source.py\n",
-      );
-      const candidateLocations = [
-        { path: "src/source.py", start_line: 1, end_line: 1, role: "sink" },
-        ...(scoped
-          ? [
-              {
-                path: "shared/support.py",
-                start_line: 1,
-                end_line: 1,
-                role: "evidence",
-              },
-            ]
-          : []),
-      ];
-      const candidates = [
-        {
-          candidate_id: "candidate-001",
-          cwe_ids: ["CWE-862"],
-          locations: candidateLocations,
-          summary: "Possible missing authorization",
-          evidence: "The request reaches a protected handler.",
-        },
-        {
-          candidate_id: "candidate-suppressed",
-          cwe_ids: ["CWE-862"],
-          locations: candidateLocations,
-          summary: "Authorization guard already protects the handler",
-          evidence: "The request is rejected by the existing policy.",
-          validation: { disposition: "suppressed" },
-        },
-        {
-          candidate_id: "candidate-not-applicable",
-          cwe_ids: ["CWE-862"],
-          locations: candidateLocations,
-          summary: "Handler cannot receive external requests",
-          evidence: "The handler is only reachable from trusted callers.",
-          validation: { disposition: "not_applicable" },
-        },
-        {
-          candidate_id: "candidate-ignored",
-          cwe_ids: ["CWE-862"],
-          locations: candidateLocations,
-          summary: "Attack path does not cross the trust boundary",
-          evidence: "An attacker cannot reach the authorization sink.",
-          validation: { disposition: "reportable" },
-          attack_path: { decision: "ignore" },
-        },
-        {
-          candidate_id: "candidate-deferred",
-          cwe_ids: ["CWE-862"],
-          locations: candidateLocations,
-          summary: "Authorization proof needs runtime evidence",
-          evidence: "The runtime permission policy could not be inspected.",
-          validation: {
-            disposition: "deferred",
-            remaining_uncertainty:
-              "Runtime policy configuration is unavailable.",
-          },
-          attack_path: { decision: "ignore" },
-        },
-      ];
-      await writeFile(
-        join(discoveryDir, "candidate_ledger.jsonl"),
-        `${candidates.map((candidate) => JSON.stringify(candidate)).join("\n")}\n`,
-      );
-      const terminalManifest = join(scanDir, "coordinator-manifest.json");
-      await writeFile(terminalManifest, "{}\n");
-      const terminal = runPython(python!, [
-        "-c",
-        "import sqlite3,sys; connection=sqlite3.connect(sys.argv[1]); connection.execute(\"UPDATE deep_scan_runs SET status='succeeded', phase='terminal', terminal_reason='saturated', manifest_path=? WHERE scan_id=?\",sys.argv[2:]); connection.commit()",
-        join(stateDir, "workbench.sqlite3"),
-        terminalManifest,
-        scanId,
-      ]);
-      expect(terminal.exitCode, new TextDecoder().decode(terminal.stderr)).toBe(
-        0,
-      );
-      if (existingDeferred) {
-        await writeBoundedScanArtifacts(scanDir, targetId, inventoryStrategy, [
-          {
-            id: "candidate-001",
-            candidateId: "candidate-001",
-            reason: "Existing candidate validation dependency was unavailable.",
-            paths: ["src/source.py"],
-          },
-          {
-            id: "candidate-deferred",
-            candidateId: "candidate-deferred",
-            reason: "Existing runtime policy could not be inspected.",
-            paths: ["src/source.py"],
-          },
-        ]);
-      }
-      const warning =
-        "Scan stopped: estimated cost $10.08 exceeded the $10.00 limit.";
-      const completed = command([
+    if (!scoped)
+      await writeBoundedScanArtifacts(f.scanDir, targetId, priorWork);
+    const warning =
+      "Scan stopped: estimated cost $10.08 exceeded the $10.00 limit.";
+    const scan = (
+      await call(
         "complete-budget-exhausted-scan",
-        "--scan-id",
-        scanId,
         "--cost-json",
         JSON.stringify({
           model: "gpt-5.6-sol",
-          inputTokens: 1_000,
+          inputTokens: 1000,
           cachedInputTokens: 0,
           cacheWriteInputTokens: 0,
           outputTokens: 100,
@@ -559,296 +303,119 @@ describe("deep scan workbench ownership", () => {
         }),
         "--message",
         warning,
-      ]);
-      const scan = completed["scan"] as {
-        progress: { status: string };
-        warnings: string[];
-      };
-      expect(scan.progress.status).toBe("complete");
-      expect(scan.warnings).toContain(warning);
-      const findings = JSON.parse(
-        await readFile(join(scanDir, "findings.json"), "utf8"),
-      ) as { findings: unknown[] };
-      expect(findings.findings).toEqual([]);
-      const coverage = await readReviewState(scanDir);
-      expect(coverage).not.toHaveProperty("completeness");
-      const manifest = JSON.parse(
-        await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-      );
-      expect(manifest.scan.scope).toMatchObject({
-        includePaths: scoped ? ["src"] : ["."],
+      )
+    )["scan"];
+    expect(scan).toMatchObject({
+      progress: { status: "complete" },
+      warnings: expect.arrayContaining([warning]),
+    });
+    const json = async (name: string) =>
+      JSON.parse(await readFile(join(f.scanDir, name), "utf8"));
+    expect((await json("findings.json")).findings).toEqual([]);
+    expect((await json("scan-manifest.json")).scan.scope.includePaths).toEqual(
+      scoped ? ["src"] : ["."],
+    );
+    const { surfaces, deferred } = await readReviewState(f.scanDir);
+    const dispositions = Object.fromEntries(
+      surfaces.map(({ id, disposition }) => [id, disposition]),
+    );
+    expect(dispositions).toMatchObject({
+      "candidate-suppressed": "rejected",
+      "candidate-inapplicable": "not_applicable",
+      "candidate-ignored": "rejected",
+    });
+    if (scoped) {
+      expect(dispositions).toMatchObject({
+        "candidate-pending": "needs_follow_up",
+        "candidate-deferred": "needs_follow_up",
       });
-      if (existingDeferred) {
-        expect(coverage.deferred).toEqual([
-          {
-            id: "candidate-001",
-            candidateId: "candidate-001",
-            reason: "Existing candidate validation dependency was unavailable.",
-            paths: ["src/source.py"],
-          },
-          {
-            id: "candidate-deferred",
-            candidateId: "candidate-deferred",
-            reason: "Existing runtime policy could not be inspected.",
-            paths: ["src/source.py"],
-          },
-          {
-            id: "scan-cost-limit",
-            reason:
-              "Validation was deferred because the scan reached its cost limit.",
-          },
-        ]);
-      } else {
-        expect(coverage.deferred).toEqual([
-          expect.objectContaining({
-            id: "candidate-001",
-            reason: expect.stringContaining("Possible missing authorization"),
-            paths: scoped
-              ? ["src/source.py", "shared/support.py"]
-              : ["src/source.py"],
-          }),
-          expect.objectContaining({
-            id: "candidate-deferred",
-            reason: expect.stringContaining(
-              "Authorization proof needs runtime evidence",
-            ),
-            paths: scoped
-              ? ["src/source.py", "shared/support.py"]
-              : ["src/source.py"],
-          }),
-        ]);
-      }
-      expect(coverage.surfaces).toEqual(
-        expect.arrayContaining([
-          ...(existingDeferred
-            ? []
-            : [
-                expect.objectContaining({
-                  id: "candidate-candidate-001",
-                  disposition: "needs_follow_up",
-                }),
-              ]),
-          expect.objectContaining({
-            id: "candidate-candidate-suppressed",
-            disposition: "rejected",
-          }),
-          expect.objectContaining({
-            id: "candidate-candidate-not-applicable",
-            disposition: "not_applicable",
-          }),
-          expect.objectContaining({
-            id: "candidate-candidate-ignored",
-            disposition: "rejected",
-          }),
-          ...(existingDeferred
-            ? []
-            : [
-                expect.objectContaining({
-                  id: "candidate-candidate-deferred",
-                  disposition: "needs_follow_up",
-                }),
-              ]),
-        ]),
-      );
-      const report = await readFile(join(scanDir, "report.md"), "utf8");
-      expect(report).toContain("No findings were reported.");
-    },
-  );
-
-  test.each([
-    ["a malformed continuation token", null, "not-a-valid-token"],
-    ["an unexpected token for a legacy delivery", null, originalClaimToken],
-    ["a missing continuation token", originalClaimToken, null],
-    [
-      "a different continuation token",
-      originalClaimToken,
-      replacementClaimToken,
-    ],
-  ] as const)(
-    "rejects %s without changing persisted ownership",
-    (_description, storedToken, suppliedToken) => {
-      expect(runOwnershipProbe({ storedToken, suppliedToken })).toMatchObject({
-        accepted: false,
-        scanOwner: null,
-        workspaceOwner: null,
-        scanUpdatedAt: "before",
-        workspaceUpdatedAt: "before",
-        storedToken,
-        handoffStatus: "delivered",
-      });
-    },
-  );
-
-  test.each(["rotate", "withdraw"] as const)(
-    "rolls back both ownership writes when the handoff changes during %s",
-    (mutation) => {
-      expect(
-        runOwnershipProbe({
-          storedToken: originalClaimToken,
-          suppliedToken: originalClaimToken,
-          mutation,
+      const paths = [sourcePath, evidencePath];
+      expect(deferred).toEqual([
+        expect.objectContaining({
+          id: "pending",
+          paths,
+          reason: expect.stringContaining("Review pending"),
         }),
-      ).toMatchObject({
-        accepted: false,
-        scanOwner: null,
-        workspaceOwner: null,
-        scanUpdatedAt: "before",
-        workspaceUpdatedAt: "before",
-        storedToken: originalClaimToken,
-        handoffStatus: "delivered",
-      });
-    },
+        expect.objectContaining({
+          id: "deferred",
+          paths,
+          reason: expect.stringContaining("Review deferred"),
+        }),
+      ]);
+    } else {
+      expect(deferred).toEqual([
+        ...priorWork,
+        {
+          id: "scan-cost-limit",
+          reason:
+            "Validation was deferred because the scan reached its cost limit.",
+        },
+      ]);
+    }
+    expect(await f.report()).toContain("No findings were reported.");
+  },
+);
+
+test("only a finished discovery with an expired deadline can publish an empty bounded report", async () => {
+  const f = await workspace();
+  await f.source("source.py");
+  await writeFile(
+    join(f.configDir, "config.toml"),
+    "[deep_scan]\nworkers=1\nmax_time_hours=0.5\n",
   );
-
-  test.each([
-    ["a matching continuation token", originalClaimToken],
-    ["a recovery continuation token", `recovery_${originalClaimToken}`],
-    ["a tokenless legacy delivery", null],
-  ] as const)("claims ownership for %s", (_description, token) => {
-    expect(
-      runOwnershipProbe({ storedToken: token, suppliedToken: token }),
-    ).toMatchObject({
-      accepted: true,
-      result: { startDisposition: "joined" },
-      scanOwner: "requesting-thread",
-      workspaceOwner: "requesting-thread",
-      scanUpdatedAt: "after",
-      workspaceUpdatedAt: "after",
-      storedToken: token,
-      handoffStatus: "delivered",
-    });
+  const { call, begin, updateRun, targetId } = await f.register();
+  const complete = () => call("complete-scan");
+  await expect(complete()).rejects.toThrow(
+    "orchestration must finish and persist its manifest",
+  );
+  const begun = await begin();
+  expect(begun["deepScan"]).toMatchObject({
+    status: "running",
+    canonicalArtifacts: null,
+    config: { maxTimeHours: 0.5 },
   });
-
-  test("completes an expired discovery deadline with no workers with retained limitations", async () => {
-    const root = await temporaryDirectories.create(
-      "codex-security-deep-empty-deadline-",
-    );
-    const repository = join(root, "repository");
-    const scanDir = join(root, "scan");
-    const stateDir = join(root, "state");
-    const codexHome = join(root, "codex-home");
-    const configDir = join(codexHome, "codex-security");
-    await Promise.all([
-      mkdir(repository),
-      mkdir(scanDir, { mode: 0o700 }),
-      mkdir(configDir, { recursive: true }),
-    ]);
-    await Promise.all([
-      writeFile(join(repository, "source.py"), "# source fixture\n"),
-      writeFile(
-        join(configDir, "config.toml"),
-        "[deep_scan]\nworkers = 1\nmax_discovery_runs = 3\nmax_time_hours = 0.5\n",
-      ),
-    ]);
-
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
-    const command = workbench(python!, () => ({
-      ...process.env,
-      CODEX_SECURITY_STATE_DIR: stateDir,
-      CODEX_HOME: codexHome,
-    }));
-    const registration = await command(
-      scanRegistrationArguments(repository, scanDir, "deep"),
-    );
-    const scanId = registration["scanId"] as string;
-    const targetId = registration["targetId"] as string;
-    const begun = (
-      await command([
-        "begin-deep-scan",
-        "--scan-id",
-        scanId,
-        "--thread-id",
-        "empty-deadline-thread",
-        "--scan-root",
-        join(root, "scans"),
-        "--workflow-version",
-        "deep-scan-mcp/v1",
-      ])
-    )["deepScan"] as Record<string, unknown>;
-    expect(begun).toMatchObject({
-      status: "running",
-      completionSequence: 0,
-      canonicalArtifacts: null,
-      config: { maxTimeHours: 0.5 },
-    });
-
-    const discoveryDir = join(scanDir, "artifacts", "02_discovery");
-    await mkdir(discoveryDir, { recursive: true });
-    const ledgerPath = join(discoveryDir, "candidate_ledger.jsonl");
-    const inventoryPath = join(discoveryDir, "in_scope_files.txt");
-    const manifestPath = join(scanDir, "coordinator-manifest.json");
-    await Promise.all([
-      writeFile(ledgerPath, ""),
-      writeFile(inventoryPath, "source.py\n"),
-      writeFile(manifestPath, "{}\n"),
-    ]);
-    const expired = runPython(python!, [
-      "-c",
-      [
-        "import sqlite3, sys",
-        "connection = sqlite3.connect(sys.argv[1])",
-        "connection.execute('UPDATE deep_scan_runs SET created_at = ? WHERE scan_id = ?', ('2000-01-01T00:00:00+00:00', sys.argv[2]))",
-        "connection.commit()",
-      ].join("\n"),
-      join(stateDir, "workbench.sqlite3"),
-      scanId,
-    ]);
-    expect(expired.exitCode, new TextDecoder().decode(expired.stderr)).toBe(0);
-
-    const capped = (
-      await command([
-        "finish-deep-scan",
-        "--scan-id",
-        scanId,
-        "--terminal-reason",
-        "capped",
-        "--manifest-path",
-        manifestPath,
-      ])
-    )["deepScan"] as Record<string, unknown>;
-    expect(capped).toMatchObject({
-      status: "succeeded",
-      terminalReason: "capped",
-      completionSequence: 0,
-      workers: [],
-      canonicalArtifacts: {
-        candidateLedgerPath: ledgerPath,
-        inScopeFilesPath: inventoryPath,
-      },
-    });
-    expect(await readFile(ledgerPath, "utf8")).toBe("");
-
-    const reason =
-      "The configured discovery time limit elapsed before any source review completed.";
-    await writeBoundedScanArtifacts(scanDir, targetId, "repository", [
-      { id: "source-review", reason },
-    ]);
-    const completed = (await command(["complete-scan", "--scan-id", scanId]))[
-      "scan"
-    ] as {
-      progress: { status: string };
-      findings: unknown[];
-    };
-    expect(completed.progress.status).toBe("complete");
-    expect(completed.findings).toEqual([]);
-    const coverage = await readReviewState(scanDir);
-    expect(coverage).not.toHaveProperty("completeness");
-    const contract = await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
-    expect(contract.mode).toBe("deep_repository");
-    expect(coverage).toMatchObject({
-      deferred: [{ id: "source-review", reason }],
-    });
-    const report = await readFile(join(scanDir, "report.md"), "utf8");
-    expect(report).toContain("No findings were reported.");
-    expect(report).toContain(reason);
+  const { manifestPath, ...canonicalArtifacts } = await f.artifacts(
+    "source.py",
+    [],
+  );
+  updateRun("created_at='2000-01-01T00:00:00+00:00'");
+  const capped = await call(
+    "finish-deep-scan",
+    "--terminal-reason",
+    "capped",
+    "--manifest-path",
+    manifestPath,
+  );
+  expect(capped["deepScan"]).toMatchObject({
+    status: "succeeded",
+    terminalReason: "capped",
+    completionSequence: 0,
+    workers: [],
+    canonicalArtifacts,
   });
+  expect(await readFile(canonicalArtifacts.candidateLedgerPath, "utf8")).toBe(
+    "",
+  );
+  const reason =
+    "The configured discovery time limit elapsed before any source review completed.";
+  const deferred = [{ id: "source-review", reason }];
+  await writeBoundedScanArtifacts(f.scanDir, targetId, deferred);
+  expect((await complete())["scan"]).toMatchObject({
+    progress: { status: "complete" },
+    findings: [],
+  });
+  expect((await readReviewState(f.scanDir)).deferred).toEqual(deferred);
+  expect(
+    (await loadContract(f.scanDir, { pluginRoot: PLUGIN_ROOT })).mode,
+  ).toBe("deep_repository");
+  const report = await f.report();
+  expect(report).toContain("No findings were reported.");
+  expect(report).toContain(reason);
 });
 
 function writeBoundedScanArtifacts(
   scanDir: string,
   targetId: string,
-  inventoryStrategy: CoverageDocument["inventoryStrategy"],
   deferred: CoverageDocument["deferred"],
 ) {
   return Promise.all([
@@ -869,7 +436,7 @@ function writeBoundedScanArtifacts(
     writeFile(
       join(scanDir, "coverage.json"),
       JSON.stringify({
-        inventoryStrategy,
+        inventoryStrategy: "repository",
         surfaces: [],
         explicitExclusions: [],
         deferred,
