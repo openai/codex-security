@@ -910,24 +910,17 @@ def test_unsafe_discovery_count_fails_before_scan_creation(tmp_path: Path, count
 
 @pytest.mark.cross_platform
 def test_unsafe_saved_count_fails_before_orchestration(tmp_path: Path) -> None:
-    scan = start_app_scan(tmp_path)
-    with scan.db() as db:
-        saved = json.loads(db.execute("SELECT deep_scan_config_json FROM workspaces").fetchone()[0])
-        saved["settings"]["maxDiscoveryRuns"] = 10**30
-        db.execute("UPDATE workspaces SET deep_scan_config_json = ?", (json.dumps(saved),))
-    thread = "continuation"
-    token = ("--claim-token", str(uuid.uuid4()))
-    scan.command("claim-handoff-delivery", *token)
-    scan.command("attach-scan-continuation-thread", *token, "--thread-id", thread)
-    reject(
-        f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}",
-        resume_deep_scan,
-        scan.state_dir,
-        scan.id,
-        thread,
-        *token,
-    )
-    with scan.db() as db:
+    state, target = empty_target_paths(tmp_path)
+    workspace = save_app_workspace(state, target, "owner")
+    scan = start_delivered_scan(state, workspace, "--scan-root", str(tmp_path / "scans"))
+    with workbench_transaction(state) as db:
+        db.execute(
+            "UPDATE workspaces SET deep_scan_config_json = "
+            "json_set(deep_scan_config_json, '$.settings.maxDiscoveryRuns', 1e30)"
+        )
+    resume = partial(resume_deep_scan, state, scan["scanId"], "owner")
+    reject(f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}", resume)
+    with workbench_transaction(state) as db:
         assert not db.execute("SELECT 1 FROM deep_scan_runs").fetchone()
 
 
