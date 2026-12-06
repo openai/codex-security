@@ -273,69 +273,72 @@ test("a deployed revision cannot stand in for the checkout in report headers", (
   }
 });
 
-test("the terminal reports each missed MCP source until a lookup returns", async () => {
-  const gap = "No evidence from the configured sources.";
-  const input = report([]);
-  const batch = repositoryBatch({ ...input, limitations: [gap] });
-  const searches = batch.vulnerabilities[0]!.analyses[0]!.coverage!.searches;
-  const failed: (typeof searches)[number] = {
-    source: "builds",
-    tool: "MCP startup",
-    scope: [],
-    startedAt: null,
-    finishedAt: "2099-02-01T01:00:00Z",
-    result: "not_run",
-    completeness: "unavailable",
-    details: ["Startup failed."],
-    evidenceReferences: [],
-  };
-  const lookup = { ...failed, tool: "lookup", details: [] };
-  searches.push(
-    { ...failed, details: ["Earlier startup failure."] },
-    failed,
-    {
-      ...failed,
-      source: "deployments",
-      tool: "MCP inventory",
-      completeness: "skipped",
-      details: ["No lookup."],
-    },
-    { ...lookup, result: "unknown", completeness: "error" },
-  );
-  const first = summarizeDependencyReport(
-    prepareDependencyReport(reviewedBatch(input.cve, batch)),
-  );
-  expect(first).toContain(gap);
-  expect(first.split("builds · unavailable at startup")).toHaveLength(2);
-  expect(first).not.toContain("Earlier startup failure.");
-  expect(first).toContain("Startup failed.");
-  expect(first).toContain("deployments · skipped · No lookup.");
-
-  const later = repositoryBatch(input);
-  later.vulnerabilities[0]!.analyses[0]!.coverage!.searches.push({
-    ...lookup,
-    result: "returned",
-    completeness: "unknown",
-  });
-  const raw = await runPreparedAnalyzers(
-    [
-      { name: "repository", run: async () => batch },
-      { name: "repository", run: async () => later },
-    ],
-    input.cve,
-    () => {},
-    signal,
-    {
-      async synthesize() {
-        throw new Error("Synthesis unavailable");
+test.each(["returned", "matches", "no_match"] as const)(
+  "the terminal clears a missed MCP source after a %s lookup",
+  async (result) => {
+    const gap = "No evidence from the configured sources.";
+    const input = report([]);
+    const batch = repositoryBatch({ ...input, limitations: [gap] });
+    const searches = batch.vulnerabilities[0]!.analyses[0]!.coverage!.searches;
+    const failed: (typeof searches)[number] = {
+      source: "builds",
+      tool: "MCP startup",
+      scope: [],
+      startedAt: null,
+      finishedAt: "2099-02-01T01:00:00Z",
+      result: "not_run",
+      completeness: "unavailable",
+      details: ["Startup failed."],
+      evidenceReferences: [],
+    };
+    const lookup = { ...failed, tool: "lookup", details: [] };
+    searches.push(
+      { ...failed, details: ["Earlier startup failure."] },
+      failed,
+      {
+        ...failed,
+        source: "deployments",
+        tool: "MCP inventory",
+        completeness: "skipped",
+        details: ["No lookup."],
       },
-    },
-  );
-  const blocked = summarizeDependencyReport(prepareDependencyReport(raw));
-  expect(blocked).toContain("Investigation blocked · Synthesis unavailable");
-  expect(blocked).not.toContain("builds");
-  expect(blocked).toContain("deployments · skipped · No lookup.");
-  expect(raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual(
-    searches,
-  );
-});
+      { ...lookup, result: "unknown", completeness: "error" },
+    );
+    const first = summarizeDependencyReport(
+      prepareDependencyReport(reviewedBatch(input.cve, batch)),
+    );
+    expect(first).toContain(gap);
+    expect(first.split("builds · unavailable at startup")).toHaveLength(2);
+    expect(first).not.toContain("Earlier startup failure.");
+    expect(first).toContain("Startup failed.");
+    expect(first).toContain("deployments · skipped · No lookup.");
+
+    const later = repositoryBatch(input);
+    later.vulnerabilities[0]!.analyses[0]!.coverage!.searches.push({
+      ...lookup,
+      result,
+      completeness: "unknown",
+    });
+    const raw = await runPreparedAnalyzers(
+      [
+        { name: "repository", run: async () => batch },
+        { name: "repository", run: async () => later },
+      ],
+      input.cve,
+      () => {},
+      signal,
+      {
+        async synthesize() {
+          throw new Error("Synthesis unavailable");
+        },
+      },
+    );
+    const blocked = summarizeDependencyReport(prepareDependencyReport(raw));
+    expect(blocked).toContain("Investigation blocked · Synthesis unavailable");
+    expect(blocked).not.toContain("builds");
+    expect(blocked).toContain("deployments · skipped · No lookup.");
+    expect(raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual(
+      searches,
+    );
+  },
+);
