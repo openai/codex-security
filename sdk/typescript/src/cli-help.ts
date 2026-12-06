@@ -236,15 +236,9 @@ function globalRows(
     );
   });
   const formats = visible.find((row) => rowName(row) === "format");
-  if (
-    formats &&
-    (scan || command === "scans rerun" || command === "scans resume")
-  ) {
-    formats.label = formats.label.replace("|md", "");
-  }
-  if (formats && dependencyReport)
-    formats.label = `--format <${cliOutputFormats(dependencyReport).join("|")}>`;
   if (formats) {
+    const choices = cliOutputFormats(dependencyReport, command.split(" "));
+    formats.label = `--format <${choices.join("|")}>`;
     visible.push({
       label: "--json",
       description: "Shorthand for --format json.",

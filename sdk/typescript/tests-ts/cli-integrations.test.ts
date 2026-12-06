@@ -155,7 +155,7 @@ describe("integration command dispatch", () => {
   );
 
   test.each([
-    "cs --verbose scan . --format",
+    "cs --verbose --model synthetic scan . --format",
     "codex-security --format scan import sample.json",
     "cs scans rerun sample-id --format",
     "cs --token-limit 10 scans --full-output resume sample-id --format",

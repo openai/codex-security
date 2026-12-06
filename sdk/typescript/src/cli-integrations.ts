@@ -7,9 +7,17 @@ import { registerMcp } from "./cli-mcp.js";
 
 const cliName = "codex-security";
 const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
-export const cliOutputFormats = (
+export function cliOutputFormats(
   dependencyReport: boolean,
-): readonly string[] => (dependencyReport ? [...formats, "html"] : formats);
+  [command, verb]: readonly (string | undefined)[] = [],
+): readonly string[] {
+  if (
+    command === "scan" ||
+    (command === "scans" && (verb === "rerun" || verb === "resume"))
+  )
+    return formats.filter((format) => format !== "md");
+  return dependencyReport ? [...formats, "html"] : formats;
+}
 export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
 const depth = z
   .number()
@@ -273,7 +281,7 @@ export function completeCli(
   cliOptions: Cli.create.Options,
   shell: z.infer<typeof completionShell>,
   words: string[],
-  scanOutput: boolean,
+  commandPath: readonly (string | undefined)[],
 ) {
   if (words.length === 0)
     return [cliName, ...(cliOptions.aliases ?? [])]
@@ -295,10 +303,7 @@ export function completeCli(
       [...words.slice(0, index), "--report-file"],
       index,
     ).some((candidate) => candidate.value === "--report-file");
-  const formats = cliOutputFormats(reportFormat);
-  const outputFormats = scanOutput
-    ? formats.filter((format) => format !== "md")
-    : formats;
+  const outputFormats = cliOutputFormats(reportFormat, commandPath);
   const candidates = Completions.complete(commands, undefined, words, index, {
     schema: z.object({ format: z.enum(outputFormats) }),
   });

@@ -8394,13 +8394,12 @@ export async function main(
   const verbIndex = firstNonGlobal(argv, commandIndex + 1, command === "scan");
   let following = argv[verbIndex];
   if (completion.success) {
-    const scanOutput =
-      command === "scan" ||
-      (command === "scans" &&
-        (following === "rerun" || following === "resume"));
     await writeCliOutput(
       output,
-      completeCli(cli, cliOptions, completion.data, shellWords, scanOutput),
+      completeCli(cli, cliOptions, completion.data, shellWords, [
+        command,
+        following,
+      ]),
     );
     return 0;
   }
