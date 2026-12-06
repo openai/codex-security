@@ -214,10 +214,14 @@ Codex session, including an explicit Standard selection. Discovery workers retai
 persisted turn context, workers use their runner configuration; CLI and SDK scans
 use the explicit scan settings above.
 
-Daybreak requires the built-in OpenAI provider and compatible account or API
+The Daybreak toggle requires the built-in OpenAI provider and compatible account or API
 project access. Codex selects the available program; this setting does not
 grant access. An explicit [Cyber access program](#select-a-cyber-access-program)
 takes precedence over the toggle for that turn.
+
+On Amazon Bedrock, set `AWS_REGION` and pass
+`--provider amazon-bedrock --model <mantle-model-id>` for your provisioned model.
+See [Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red).
 
 ### Daybreak Blue with an API key
 
@@ -1303,11 +1307,11 @@ Include custom provider definitions in the file so the scan
 can use them from its isolated Codex home. An absent file contributes no
 settings. Existing inline `profiles` tables still work.
 
-To use API Route for a local scan, set `API_ROUTE_API_KEY` in the scan
-environment and save these settings in `review.config.toml` as described above.
-Choose a model and route available to your key that support
-[streaming Responses](https://www.api-route.com/openapi.json) and namespaced
-tools. If you enable web search, the route must also support it.
+For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
+following settings in `review.config.toml`. Replace `<model-id>` with a model
+available to your key. Its route must support streaming Responses and
+namespaced tools, plus web search if enabled. See the
+[API Route specification](https://www.api-route.com/openapi.json).
 
 ```toml
 model = "<model-id>"
@@ -1320,8 +1324,8 @@ wire_api = "responses"
 env_key = "API_ROUTE_API_KEY"
 ```
 
-The profile was tested against a local Responses endpoint. End-to-end scan
-completion through API Route remains unverified.
+Verification covered a request to a local Responses endpoint. Scan completion
+through the hosted gateway remains unverified.
 
 Choose plugins with `--plugin-path`; native plugin and marketplace overrides are
 rejected. New and resumed Deep Scans require the current plugin's direct engine,
