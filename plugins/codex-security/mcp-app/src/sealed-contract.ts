@@ -1075,7 +1075,7 @@ const RFC3339_DATE_TIME = new RegExp(
   "i",
 );
 
-function validRfc3339DateTime(value: string): boolean {
+export function validRfc3339DateTime(value: string): boolean {
   return !value.startsWith("0000") && RFC3339_DATE_TIME.test(value);
 }
 

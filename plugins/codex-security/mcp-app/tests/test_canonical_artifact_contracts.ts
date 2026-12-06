@@ -7,11 +7,16 @@ import addFormats from "ajv-formats";
 import type { ValidateFunction } from "ajv";
 import Ajv2020 from "ajv/dist/2020.js";
 import * as z from "zod/v4";
+import { importSource } from "./import-module.ts";
 import { reviewSurface, workerDraft } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
 
+const { validRfc3339DateTime } = await importSource("src/sealed-contract.ts");
 const ajv = addFormats(new Ajv2020({ strict: false }));
+ajv.addFormat("date-time", validRfc3339DateTime);
+ajv.addFormat("uuid", z.regexes.guid);
 const examples = join(import.meta.dirname, "../../examples");
+const current = join(examples, "completed-scan");
 const legacy = join(examples, "legacy-completed-scan");
 const schemas = join(import.meta.dirname, "../../schemas");
 
@@ -45,8 +50,8 @@ function rejects(validate: ValidateFunction, data: unknown, reason: string) {
   assert.equal(params.missingProperty ?? params.format ?? keyword, reason);
 }
 
-async function contract(name: string, directory = "completed-scan") {
-  const example = await readJson(examples, directory, `${name}.json`);
+async function contract(name: string, directory = current) {
+  const example = await readJson(directory, `${name}.json`);
   const validate = ajv.getSchema(`${name}.schema.json`)!;
   const { schema } = validate;
   assert.ok(typeof schema === "object");
@@ -56,10 +61,9 @@ async function contract(name: string, directory = "completed-scan") {
 
 const findings = await contract("findings");
 const manifest = await contract("scan-manifest");
-const coverage = await contract("coverage", "legacy-completed-scan");
-const legacyFindings = await readJson(legacy, "findings.json");
-assert.equal(findings.validate(legacyFindings), true);
-const legacyManifest = await readJson(legacy, "scan-manifest.json");
+const coverage = await contract("coverage", legacy);
+const { example: legacyFindings } = await contract("findings", legacy);
+const { example: legacyManifest } = await contract("scan-manifest", legacy);
 
 // Persisted findings retain legacy values that semantic scan drafts reject.
 // Compile the extracted Finding just as SDK deduplication does.
@@ -128,10 +132,9 @@ for (const [field, valid, invalid] of [
 }
 
 for (const [root, example] of [
-  [join(examples, "completed-scan"), manifest.example],
+  [current, manifest.example],
   [legacy, legacyManifest],
 ] as const) {
-  assert.equal(manifest.validate(example), true);
   for (const kind of [
     "git_revision",
     "git_worktree",
@@ -156,20 +159,20 @@ for (const [root, example] of [
   if (example.scan.coverageRef) paths.push("coverage.json");
   for (const path of paths) {
     const document = structuredClone(example);
-    const artifact = document.scan.artifacts.find(
+    const { artifacts } = document.scan;
+    const index = artifacts.findIndex(
       (entry: { path: string }) => entry.path === path,
     );
+    assert.notEqual(index, -1, path);
+    const [artifact] = artifacts.splice(index, 1);
     const bytes = await readFile(join(root, path));
     assert.equal(JSON.parse(bytes.toString("utf8")).scanId, document.scan.id);
     assert.equal(
       createHash("sha256").update(bytes).digest("hex"),
       artifact.sha256,
     );
-    document.scan.artifacts = document.scan.artifacts.filter(
-      (entry: { path: string }) => entry.path !== path,
-    );
     rejects(manifest.validate, document, "contains");
-    document.scan.artifacts.push(artifact, artifact);
+    artifacts.push(artifact, artifact);
     rejects(manifest.validate, document, "contains");
   }
 }
@@ -221,8 +224,10 @@ for (const [path, valid] of [
 
 test("manifest checks the timestamp, snapshot version, remote and artifact paths", () => {
   const document = structuredClone(legacyManifest);
-  document.scan.startedAt = "2026-99-99T00:00:00Z";
-  rejects(manifest.validate, document, "date-time");
+  for (const timestamp of ["2026-99-99T00:00:00Z", "2026-11-01T19:30:00+01"]) {
+    document.scan.startedAt = timestamp;
+    rejects(manifest.validate, document, "date-time");
+  }
 
   for (const fields of [
     { snapshotDigest: "sha256:worktree-example" },
@@ -358,6 +363,5 @@ for (const [pointer, value, keyword] of [
   const validate = ajv.getSchema(
     `patch-risk-assessment.schema.json#${pointer}`,
   )!;
-  assert.equal(validate(value), false);
-  assert.equal(validate.errors?.[0]?.keyword, keyword);
+  rejects(validate, value, keyword);
 }
