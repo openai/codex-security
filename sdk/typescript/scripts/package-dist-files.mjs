@@ -257,6 +257,7 @@ const distModules = [
   "trusted-executable",
   "value",
   "version",
+  "windows-git-config",
   "windows-path",
   "worker-progress",
 ];

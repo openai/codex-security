@@ -1849,9 +1849,8 @@ def test_completion_regenerates_report_and_reopen_tracks_availability(tmp_path):
 
 @pytest.mark.parametrize("git_headers", [False, True])
 def test_patch_statistics_distinguish_hunk_content_from_file_headers(
-    tmp_path: Path, git_headers: bool
+    workbench_api, tmp_path: Path, git_headers: bool
 ) -> None:
-    namespace = runpy.run_path(str(SCRIPT))
     patch = b""
     for filename in (b"first.txt", b"second.txt"):
         if git_headers:
@@ -1859,7 +1858,7 @@ def test_patch_statistics_distinguish_hunk_content_from_file_headers(
         patch += b"--- a/" + filename + b"\n+++ b/" + filename + b"\n"
         patch += b"@@ -1,2 +1,2 @@\n--- deleted content\n+++ added content\n-old\n+new\n"
     (tmp_path / "patch.diff").write_bytes(patch)
-    preview, stats = namespace["patch_artifact_preview"](
+    preview, stats = workbench_api["patch_artifact_preview"](
         tmp_path, "patch.diff", f"sha256:{hashlib.sha256(patch).hexdigest()}"
     )
     assert preview == patch.decode()
@@ -1867,8 +1866,9 @@ def test_patch_statistics_distinguish_hunk_content_from_file_headers(
 
 
 @pytest.mark.parametrize("blank_context", [b" \n", b"\n"])
-def test_patch_statistics_count_blank_context_lines(tmp_path: Path, blank_context: bytes) -> None:
-    namespace = runpy.run_path(str(SCRIPT))
+def test_patch_statistics_count_blank_context_lines(
+    workbench_api, tmp_path: Path, blank_context: bytes
+) -> None:
     patch = b""
     for filename in (b"first.txt", b"second.txt"):
         (tmp_path / filename.decode()).write_bytes(b"old\n\nlast\n")
@@ -1879,15 +1879,14 @@ def test_patch_statistics_count_blank_context_lines(tmp_path: Path, blank_contex
     subprocess.run(["git", "apply", "patch.diff"], cwd=tmp_path, check=True)
     for filename in ("first.txt", "second.txt"):
         assert (tmp_path / filename).read_bytes() == b"new\n\nlast\n"
-    preview, stats = namespace["patch_artifact_preview"](
+    preview, stats = workbench_api["patch_artifact_preview"](
         tmp_path, "patch.diff", f"sha256:{hashlib.sha256(patch).hexdigest()}"
     )
     assert preview == patch.decode()
     assert stats == {"additions": 2, "deletions": 2, "fileCount": 2, "previewTruncated": False}
 
 
-def test_patch_preview_tolerates_integer_conversion_failure(tmp_path: Path) -> None:
-    namespace = runpy.run_path(str(SCRIPT))
+def test_patch_preview_tolerates_integer_conversion_failure(workbench_api, tmp_path: Path) -> None:
     count = b"0" * 5000 + b"1"
     patch = (
         b"--- a/file.txt\n+++ b/file.txt\n@@ -1," + count + b" +1," + count + b" @@\n-old\n+new\n"
@@ -1896,7 +1895,7 @@ def test_patch_preview_tolerates_integer_conversion_failure(tmp_path: Path) -> N
     (tmp_path / "patch.diff").write_bytes(patch)
     subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
     subprocess.run(["git", "apply", "--check", "patch.diff"], cwd=tmp_path, check=True)
-    assert namespace["patch_artifact_preview"](
+    assert workbench_api["patch_artifact_preview"](
         tmp_path, "patch.diff", f"sha256:{hashlib.sha256(patch).hexdigest()}"
     ) == (None, None)
 
