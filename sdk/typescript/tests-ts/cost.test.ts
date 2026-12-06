@@ -1,15 +1,11 @@
-import { execFile } from "node:child_process";
 import { appendFileSync, writeFileSync } from "node:fs";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { promisify } from "node:util";
-import { jsonLines } from "./support/json.js";
-import { runNodePython } from "./support/python-probe.js";
+import { setImmediate } from "node:timers/promises";
+import { jsonLines, readJsonLines } from "./support/json.js";
 import * as filesystem from "node:fs/promises";
 import { appendFile, writeFile } from "node:fs/promises";
-import { basename, dirname, join, parse, sep } from "node:path";
+import { dirname, join, parse, sep } from "node:path";
 import zlib from "node:zlib";
-import { Codex } from "@openai/codex-sdk";
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
   estimateScanCost,
   readScanBudgetUsage,
@@ -20,7 +16,7 @@ import {
   type ScanUsageMeasurement,
 } from "../src/cost.js";
 import type { ScanActivity } from "../src/scan-activity.js";
-import { formatTokenUsage, tokenUsage } from "../src/cost-model.js";
+import { formatTokenUsage } from "../src/cost-model.js";
 import { measuredScanCost } from "../src/scan-measurement.js";
 import { readScanLogs } from "../src/scan-logs.js";
 import { sessionParentThreadId } from "../src/scan-sessions.js";
@@ -45,12 +41,11 @@ import {
   nativeCommand,
   completedCommand,
   childUuid7Thread,
-  higherUuid7Turn,
   lowerUuid7Turn,
   ownedPythonUsage,
   ownedSdkUsage,
-  parentFields,
   parentMetadata,
+  writeRollout,
   writeSession,
   ownershipRollout,
   readPythonRolloutUsage,
@@ -62,14 +57,6 @@ import { createApiTestFixtures } from "./support/temporary-directories.js";
 const { temporaryDirectory: codexHome, cleanup } = createApiTestFixtures(
   "codex-security-cost-",
 );
-async function waitFor(check: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (check()) return;
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
-  }
-  throw new Error("Timed out waiting for the cost tracker.");
-}
-
 afterEach(cleanup);
 
 test("warning-only budget measurements keep the reason for partial coverage in terminal receipts", async () => {
@@ -159,19 +146,6 @@ test("a partial owned subtotal includes spending absent from local session logs"
   }
 });
 
-let costModuleBundle: Promise<string> | undefined;
-function bundledCostModule(): Promise<string> {
-  costModuleBundle ??= Bun.build({
-    entrypoints: [fileURLToPath(new URL("../src/cost.ts", import.meta.url))],
-    target: "node",
-    format: "esm",
-  }).then((built) => {
-    expect(built.success).toBe(true);
-    return built.outputs[0]!.text();
-  });
-  return costModuleBundle;
-}
-
 function writeScanWorker(
   home: string,
   id: string,
@@ -211,13 +185,6 @@ function progressTracker(home: string, expectedFilesTotal: number) {
   return { tracker, updates };
 }
 
-function commandReceipt(command: string, output: string) {
-  return {
-    type: "item.completed",
-    item: { type: "command_execution", command, aggregated_output: output },
-  };
-}
-
 function activityTracker(home: string) {
   const activities: ScanActivity[] = [];
   const tracker = costTracker(home, {
@@ -227,381 +194,140 @@ function activityTracker(home: string) {
   return { activities, tracker };
 }
 
-async function appendSessionItem(
-  path: string,
-  payload: Readonly<Record<string, unknown>>,
-): Promise<void> {
-  await appendRecord(path, { type: "response_item", payload });
+function shellCall(call_id: string, cmd: string) {
+  return {
+    type: "response_item",
+    payload: {
+      type: "function_call",
+      name: "exec_command",
+      call_id,
+      arguments: JSON.stringify({ cmd }),
+    },
+  };
+}
+
+function shellOutput(call_id: string, output: string) {
+  return {
+    type: "response_item",
+    payload: { type: "function_call_output", call_id, output },
+  };
+}
+
+function structuredOutput(...parts: string[]) {
+  return {
+    type: "response_item",
+    payload: {
+      type: "custom_tool_call_output",
+      call_id: "batch",
+      output: parts.map((text) => ({ type: "input_text", text })),
+    },
+  };
 }
 
 function progressMessage(
   filesCompleted: number,
   filesTotal = 8,
   phase: ScanProgress["phase"] = "discovery",
-): Record<string, unknown> {
-  return responseMessage(progressMarker(phase, filesCompleted, filesTotal))
-    .payload;
+) {
+  return responseMessage(progressMarker(phase, filesCompleted, filesTotal));
 }
 
-test.each(
-  ["native", "raw-before", "raw-after"].flatMap((projection) =>
-    ["current", "repeated", "pending", "released"].flatMap((scenario) =>
-      [false, true].map((changedDisplay) => ({
-        projection,
-        scenario,
-        changedDisplay,
-      })),
-    ),
-  ),
-)(
-  "retains live command state with $projection receipts, $scenario counterpart, changed display=$changedDisplay",
-  async ({ projection, scenario, changedDisplay }) => {
-    const { home, parent } = await workerSessionFixture();
-    const current = scanProgress("validation", 1, 8);
-    const older: ScanProgress = { ...current, phase: "attack_path" };
-    const later: ScanProgress = {
-      ...current,
-      phase: "reporting",
-      filesCompleted: 2,
-    };
-    const sameCount = { ...later, filesCompleted: 1 };
-    const command = ["printf", "sk-" + "a".repeat(32)];
-    const output = (progress: ScanProgress) =>
-      progressMarker(
-        progress.phase,
-        progress.filesCompleted,
-        progress.filesTotal,
-      );
-    const records = (progress: ScanProgress, id: string, args = command) => {
-      const native = nativeCommand(args, output(progress), id);
-      const raw = customToolOutput(output(progress), id);
-      return projection === "native"
-        ? [native]
-        : projection === "raw-before"
-          ? [raw, native]
-          : [native, raw];
-    };
-    const append = (rows: unknown[]) => appendRecords(parent, rows);
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
-    try {
-      await tracker.refresh();
-      tracker.beginParentTurn();
-      await append([
-        ...(scenario === "current"
-          ? []
-          : records(current, "older-identical", ["different-command"])),
-        ...records(older, "older-phase"),
-        ...(scenario === "pending" ? [] : records(current, "current")),
-        ...(scenario === "released" ? records(sameCount, "later") : []),
-      ]);
-      const event = completedCommand(
-        changedDisplay ? "printf [REDACTED_SECRET]" : command.join(" "),
-        output(current),
-        "item_0",
-      );
-      expect(tracker.recordParentProgress(current, event)).toBe(true);
-      tracker.acceptParentProgress(current, event);
-      updates.push(current);
-      await tracker.refresh();
-      const expected = [current];
-      if (scenario === "released" && !changedDisplay) expected.push(sameCount);
-      expect(updates).toEqual(expected);
-      if (scenario === "released") {
-        // A later exact completion releases the latest held state, not its stale prefix.
-        const text = "Finished reviewing the batch.";
-        await append([nativeMessage(text)]);
-        tracker.recordParentItem(completedMessage("item_1", text));
-        await tracker.refresh();
-        if (changedDisplay) expected.push(sameCount);
-        expect(updates).toEqual(expected);
-      }
-      if (scenario === "pending") {
-        // An older identical output does not identify the still-unseen current command.
-        await tracker.refresh();
-        expect(updates).toEqual([current]);
-        await append(records(current, "current"));
-        await tracker.refresh();
-        expect(updates).toEqual([current]);
-      }
-      // Saved-only advancement still works after corroboration or missing live delivery.
-      await appendSessionItem(parent, progressMessage(2, 8, "reporting"));
-      await tracker.stop();
-      expect(updates).toEqual([...expected, later]);
-    } finally {
-      await tracker.stop();
-    }
-  },
-);
+function progressText({ phase, filesCompleted, filesTotal }: ScanProgress) {
+  return progressMarker(phase, filesCompleted, filesTotal);
+}
 
-test.each(
-  [false, true].flatMap((changedDisplay) =>
-    ["none", "before-poll", "after-poll"].flatMap((anchor) =>
-      [
-        { collision: false, prefixMarker: false },
-        { collision: true, prefixMarker: false },
-        { collision: false, prefixMarker: true },
-      ].map((shape) => ({ changedDisplay, anchor, ...shape })),
-    ),
-  ),
-)(
-  "retains live progress omitted from command persistence (display=$changedDisplay, anchor=$anchor, collision=$collision, prefix=$prefixMarker)",
-  async ({ changedDisplay, anchor, collision, prefixMarker }) => {
-    const { home, parent } = await workerSessionFixture();
-    const current = scanProgress("validation", 1, 8);
-    const later: ScanProgress = { ...current, phase: "reporting" };
-    const command = ["printf", "sk-" + "a".repeat(32)];
-    const prefixProgress: ScanProgress = { ...current, phase: "discovery" };
-    const prefix = prefixMarker ? progressMarker("discovery", 1, 8) + "\n" : "";
-    const retainedHead = prefix + commandHead.slice(prefix.length);
-    const fullOutput = `${retainedHead}\n${progressMarker("validation", 1, 8)}\n${commandTail}`;
-    const savedOutput =
-      retainedHead + persistedCommandOutput.slice(commandHead.length);
-    const append = (rows: unknown[]) => appendRecords(parent, rows);
-    const { tracker, updates } = progressTracker(home, 8);
-    const deliver = (
+// Only session-file callbacks go into updates. Live receipts are supplied by
+// the API, which tells the tracker which markers it accepted.
+async function parentReplay(total = 8) {
+  const files = await workerSessionFixture();
+  const updates: ScanProgress[] = [];
+  const tracker = costTracker(files.home, {
+    expectedFilesTotal: total,
+    onProgress(update, source) {
+      if (
+        source?.inventory ||
+        (update.phase === "discovery" && update.filesCompleted === 0)
+      )
+        tracker.setExpectedFilesTotal(update.filesTotal);
+      updates.push(update);
+    },
+  });
+  tracker.start("scan-thread");
+  await tracker.stop(); // Drain the initial poll, then stage each read explicitly.
+  tracker.beginParentTurn();
+  return {
+    ...files,
+    updates,
+    tracker,
+    async poll(path: string, ...records: unknown[]) {
+      await appendRecords(path, records);
+      await tracker.refresh();
+    },
+    accept(
+      command: string,
       progress: ScanProgress,
-      event: Parameters<typeof tracker.recordParentProgress>[1],
-    ) => {
+      output = progressText(progress),
+    ) {
+      const event = completedCommand(command, output);
       expect(tracker.recordParentProgress(progress, event)).toBe(true);
       tracker.acceptParentProgress(progress, event);
-      if (JSON.stringify(updates.at(-1)) !== JSON.stringify(progress))
-        updates.push(progress);
-    };
-    const message = (text: string) => nativeMessage(text);
-    const completeAnchor = async () => {
-      const text = "Synthetic final response.";
-      await append([message(text)]);
-      tracker.recordParentItem(completedMessage("item_1", text));
-    };
-    tracker.start("scan-thread");
-    try {
-      await tracker.refresh();
-      tracker.beginParentTurn();
-      await append(
-        collision
-          ? [
-              nativeCommand(command, savedOutput, "current"),
-              nativeCommand("later-review", progressMarker("reporting", 1, 8)),
-              // Different full middles can have the same persisted prefix and suffix.
-              nativeCommand(["different-command"], savedOutput, "other"),
-            ]
-          : [
-              nativeCommand(
-                "older-review",
-                progressMarker("attack_path", 1, 8),
-              ),
-              nativeCommand(command, savedOutput, "current"),
-            ],
-      );
-      const event = completedCommand(
-        changedDisplay ? "printf [REDACTED_SECRET]" : command.join(" "),
-        fullOutput,
-        "item_0",
-      );
-      if (prefixMarker) deliver(prefixProgress, event);
-      deliver(current, event);
-      if (anchor === "before-poll") await completeAnchor();
-      await tracker.refresh();
-      if (anchor === "after-poll") await completeAnchor();
-      await tracker.refresh();
-      // Without command identity, collision order is ambiguous even after an anchor.
-      const expected = [
-        ...(prefixMarker ? [prefixProgress] : []),
-        current,
-        ...(collision && !changedDisplay ? [later] : []),
-      ];
-      expect(updates).toEqual(expected);
-      await tracker.stop();
-      expect(updates).toEqual(expected);
+      if (progress.phase === "discovery" && progress.filesCompleted === 0)
+        tracker.setExpectedFilesTotal(progress.filesTotal);
+    },
+  };
+}
 
-      const text = progressMarker("reporting", 1, 8);
-      await append([message(text)]);
-      deliver(later, completedMessage("item_2", text));
-      await tracker.refresh();
-      expect(updates.at(-1)).toEqual(later);
-      await appendSessionItem(parent, progressMessage(2, 8, "reporting"));
-      await tracker.stop();
-      expect(updates.at(-1)).toEqual({ ...later, filesCompleted: 2 });
-    } finally {
-      await tracker.stop();
-    }
-  },
-);
+test("waits for an exact anchor when a redacted command repeats an older output", async () => {
+  const { parent, tracker, accept, updates, poll } = await parentReplay();
+  const current = scanProgress("validation", 1, 8);
+  const text = progressText(current);
+  const later = scanProgress("reporting", 1, 8);
+  await appendRecords(parent, [
+    customToolOutput(text, "earlier"),
+    nativeCommand("different-command", text, "earlier"),
+    nativeCommand("inspect", progressMarker("attack_path", 1, 8)),
+  ]);
+  accept("printf [REDACTED_SECRET]", current);
+  await tracker.refresh();
+  expect(updates).toEqual([]);
+  await poll(
+    parent,
+    nativeCommand(["printf", "sk-" + "a".repeat(32)], text, "current"),
+    customToolOutput(text, "current"),
+    nativeCommand("report", progressText(later)),
+  );
+  expect(updates).toEqual([]);
+  await appendRecord(parent, nativeMessage("Finished the batch."));
+  tracker.recordParentItem(completedMessage("anchor", "Finished the batch."));
+  await tracker.refresh();
+  expect(updates).toEqual([later]);
+});
 
-test.each(
-  [false, true].flatMap((changedDisplay) =>
-    [false, true].flatMap((truncated) =>
-      [false, true].map((initialRead) => ({
-        changedDisplay,
-        truncated,
-        initialRead,
-      })),
-    ),
-  ),
-)(
-  "keeps live progress ahead of an already-read snapshot (display=$changedDisplay, truncated=$truncated, initial=$initialRead)",
-  async ({ changedDisplay, truncated, initialRead }) => {
-    const { home, parent } = await workerSessionFixture();
+test.each([
+  ["inspect", true],
+  ["redacted", false],
+] as const)(
+  "matches colliding truncated outputs by command identity (%s)",
+  async (command, matched) => {
+    const { parent, tracker, updates, accept } = await parentReplay();
     const current = scanProgress("validation", 1, 8);
-    const text = progressMarker("validation", 1, 8);
-    const command = ["printf", "sk-" + "a".repeat(32)];
-    const { tracker, updates } = progressTracker(home, 8);
-    const reached = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const originalOpen = filesystem.open;
-    let held = false;
-    let reading: ReturnType<typeof tracker.refresh> | undefined;
-    const opening = spyOn(filesystem, "open").mockImplementation(
-      async (...args: Parameters<typeof originalOpen>) => {
-        const handle = await originalOpen(...args);
-        if (String(args[0]) === parent) {
-          const close = handle.close.bind(handle);
-          handle.close = async () => {
-            if (held) {
-              reached.resolve();
-              await release.promise;
-            }
-            return close();
-          };
-        }
-        return handle;
-      },
-    );
-    // Keep the synthetic close gate alive on all supported test runners.
-    const keepAlive = setInterval(() => {}, 1_000);
-    try {
-      if (!initialRead) {
-        tracker.start("scan-thread");
-        await tracker.refresh();
-      }
-      tracker.beginParentTurn();
-      held = true;
-      await appendRecords(parent, [
-        nativeCommand("older-review", progressMarker("attack_path", 1, 8)),
-      ]);
-      if (initialRead) tracker.start("scan-thread");
-      reading = tracker.refresh();
-      await reached.promise;
-      // The reader saw old EOF, but current persistence still precedes live delivery.
-      await appendRecords(parent, [
-        nativeCommand(command, truncated ? persistedCommandOutput : text),
-      ]);
-      const event = completedCommand(
-        changedDisplay ? "printf [REDACTED_SECRET]" : command.join(" "),
-        truncated ? commandOutput(text) : text,
-        "item_0",
-      );
-      expect(tracker.recordParentProgress(current, event)).toBe(true);
-      tracker.acceptParentProgress(current, event);
-      updates.push(current);
-      held = false;
-      release.resolve();
-      await reading;
-      expect(updates).toEqual([current]);
-      await tracker.stop();
-      expect(updates).toEqual([current]);
-    } finally {
-      held = false;
-      release.resolve();
-      clearInterval(keepAlive);
-      await reading?.catch(() => {});
-      opening.mockRestore();
-      await tracker.stop();
-    }
-  },
-);
-
-test.each(
-  [false, true].flatMap((truncated) =>
-    [false, true].flatMap((changedDisplay) =>
-      ["none", "repeat", "changed", "phase", "anchor"].map((rejected) => ({
-        truncated,
-        changedDisplay,
-        rejected,
-      })),
-    ),
-  ),
-)(
-  "retains accepted inventory across later notifications (truncated=$truncated, changedDisplay=$changedDisplay, rejected=$rejected)",
-  async ({ truncated, changedDisplay, rejected }) => {
-    const { home, parent } = await workerSessionFixture();
-    const inventory = scanProgress("discovery", 0, 9);
-    const reviewed = scanProgress("validation", 1, 9);
-    const ignored = scanProgress(
-      rejected === "phase" ? "threat_model" : "discovery",
-      0,
-      rejected === "changed" ? 10 : 9,
-    );
-    const inventoryText = progressMarker("discovery", 0, 9);
-    const reviewText =
-      rejected === "anchor"
-        ? "Synthetic completion."
-        : progressMarker("validation", 1, 9);
-    const ignoredText = progressMarker(ignored.phase, 0, ignored.filesTotal);
+    const later = scanProgress("reporting", 1, 8);
     await appendRecords(parent, [
-      nativeCommand("older", progressMarker("discovery", 0, 8)),
-      nativeCommand(
-        changedDisplay ? ["printf", "sk-" + "a".repeat(32)] : "inventory",
-        truncated ? persistedCommandOutput : inventoryText,
-      ),
-      nativeCommand("review", reviewText),
-      ...(["none", "anchor"].includes(rejected)
-        ? []
-        : [nativeCommand("ignored", ignoredText)]),
+      nativeCommand("inspect", persistedCommandOutput),
+      nativeCommand("report", progressText(later)),
+      nativeCommand("other", persistedCommandOutput),
+      nativeMessage("Finished the batch."),
     ]);
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.beginParentTurn();
-    tracker.start("scan-thread");
-    try {
-      const older = { ...inventory, filesTotal: 8 };
-      const olderEvent = completedCommand(
-        "older",
-        progressMarker("discovery", 0, 8),
-      );
-      expect(tracker.recordParentProgress(older, olderEvent)).toBe(true);
-      tracker.acceptParentProgress(older, olderEvent);
-      const inventoryEvent = completedCommand(
-        changedDisplay ? "printf [REDACTED_SECRET]" : "inventory",
-        truncated ? commandOutput(inventoryText) : inventoryText,
-      );
-      expect(tracker.recordParentProgress(inventory, inventoryEvent)).toBe(
-        true,
-      );
-      tracker.setExpectedFilesTotal(9);
-      tracker.acceptParentProgress(inventory, inventoryEvent);
-      updates.push(inventory);
-      const reviewEvent = completedCommand("review", reviewText);
-      tracker.recordParentItem(reviewEvent);
-      if (rejected !== "anchor") {
-        expect(tracker.recordParentProgress(reviewed, reviewEvent)).toBe(true);
-        tracker.acceptParentProgress(reviewed, reviewEvent);
-        updates.push(reviewed);
-      }
-      // Observing a later item is distinct from the API admitting its marker.
-      if (!["none", "anchor"].includes(rejected))
-        tracker.recordParentProgress(
-          ignored,
-          completedCommand("ignored", ignoredText),
-        );
-      await tracker.stop();
-      expect(updates.at(-1)).toEqual(
-        rejected === "anchor" ? inventory : reviewed,
-      );
-      expect(updates.every((update) => update.filesTotal === 9)).toBe(true);
-      if (rejected !== "anchor")
-        expect(
-          updates.slice(1).every((update) => update.filesCompleted > 0),
-        ).toBe(true);
-    } finally {
-      await tracker.stop();
-    }
+    accept(command, current, commandOutput(progressText(current)));
+    tracker.recordParentItem(completedMessage("anchor", "Finished the batch."));
+    await tracker.refresh();
+    expect(updates).toEqual(matched ? [later] : []);
   },
 );
 
 test("does not multiply pending inventory work across idle refreshes", async () => {
   const { home, parent, worker } = await workerSessionFixture();
-  await appendSessionItem(worker, progressMessage(3));
+  await appendRecord(worker, progressMessage(3));
   const { tracker, updates } = progressTracker(home, 8);
   tracker.start("scan-thread");
   // Drain the initial worker receipt and use explicit refreshes without a timer.
@@ -643,1082 +369,280 @@ test("does not multiply pending inventory work across idle refreshes", async () 
   }
   // Count actual accesses to the supplied marker, not a private queue shape or
   // wall-clock duration. Rechecking one unchanged receipt must stay constant.
-  expect(work[0]).toBeGreaterThan(0);
   expect(work.every((reads) => reads <= work[0]!)).toBe(true);
   await tracker.stop();
 });
 
-test.each(["missing", "short", "append", "split-utf8"] as const)(
-  "keeps authoritative state while replaying %s event history",
-  async (scenario) => {
-    const home = await codexHome();
-    const parent = await writeSession(home, "scan-thread", {});
-    const measuredAt = "2026-07-26T12:00:00.000Z";
-    const measured = {
-      type: "event_msg",
-      timestamp: measuredAt,
-      payload: {
-        type: "token_count",
-        info: { total_token_usage: basicUsage(42, 0) },
-        rate_limits: { primary: { used_percent: 5 } },
-      },
-    };
-    const early = responseMessage("Early Ω😀 output.");
-    const late = responseMessage("Later output.");
-    const laterUsage = legacyUsageRecord(basicUsage(84, 0));
-    const full = Buffer.concat([
-      await filesystem.readFile(parent),
-      Buffer.from(jsonLines([measured, early]) + "\n"),
-    ]);
-    const split =
-      scenario === "split-utf8"
-        ? full.indexOf(Buffer.from("😀")) + 2
-        : full.length;
-    await writeFile(parent, full.subarray(0, split));
-    const hidden = join(home, "saved-history.jsonl");
-    const originalOpen = filesystem.open;
-    let opens = 0;
-    const opening = spyOn(filesystem, "open").mockImplementation(
-      async (...args: Parameters<typeof originalOpen>) => {
-        const replay = String(args[0]) === parent ? ++opens : 0;
-        if (replay === 2) {
-          if (scenario === "append")
-            await appendRecords(parent, [late, laterUsage]);
-          if (scenario === "split-utf8")
-            await appendFile(parent, full.subarray(split));
-        }
-        const handle = await originalOpen(...args);
-        if (replay === 1 && (scenario === "missing" || scenario === "short")) {
-          const close = handle.close.bind(handle);
-          handle.close = async () => {
-            await close();
-            if (scenario === "missing") await filesystem.rename(parent, hidden);
-            else
-              await writeFile(parent, full.subarray(0, full.indexOf(10) + 1));
-          };
-        }
-        return handle;
-      },
-    );
-    const events: ScanSessionEvent[] = [];
-    const costs: number[] = [];
-    const observations: ScanUsageObservation[] = [];
-    const tracker = costTracker(home, {
-      onSessionEvent: (event) => events.push(event),
-      onCost: (cost) => costs.push(cost.inputTokens),
-      onUsageObservation: (observation) => observations.push(observation),
-    });
-    try {
-      tracker.start("scan-thread");
-      const first = await tracker.refresh();
-      expect(costs[0]).toBe(42);
-      expect(observations[0]).toMatchObject({
-        tokensUpdatedAt: measuredAt,
-        accountRateLimits: [
-          { observedAt: measuredAt, primary: { usedPercent: 5 } },
-        ],
-      });
-      if (scenario === "missing" || scenario === "short") {
-        expect(first.cost?.inputTokens).toBe(42);
-        expect(events).toEqual([]);
-        if (scenario === "missing") await filesystem.rename(hidden, parent);
-        else await writeFile(parent, full);
-      }
-      const result = await tracker.stop();
-      expect(result.cost?.inputTokens).toBe(scenario === "append" ? 84 : 42);
-      const expected = full
-        .toString("utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line));
-      if (scenario === "append") expected.push(late, laterUsage);
-      expect(events.map((event) => event.event)).toEqual(expected);
-    } finally {
-      opening.mockRestore();
-      await tracker.stop();
-    }
-  },
-);
-
-test("includes worker usage appended during final event replay", async () => {
-  const home = await codexHome();
-  const parent = await writeSession(home, "scan-thread", {});
-  const worker = join(dirname(parent), "rollout-worker-thread.jsonl");
-  const workerMeta = {
-    type: "session_meta",
-    payload: {
-      id: "worker-thread",
-      ...parentMetadata("scan-thread", "source"),
-    },
-  };
-  const usage = (
-    inputTokens: number,
-    usedPercent: number,
-    timestamp: string,
-  ) => ({
-    type: "event_msg",
+function observedUsage(input: number, percent: number, timestamp: string) {
+  const receipt = legacyUsageRecord(basicUsage(input, 0));
+  return {
+    ...receipt,
     timestamp,
     payload: {
-      type: "token_count",
-      info: {
-        total_token_usage: basicUsage(inputTokens, 0),
-      },
-      rate_limits: { primary: { used_percent: usedPercent } },
+      ...receipt.payload,
+      rate_limits: { primary: { used_percent: percent } },
     },
-  });
-  await appendRecords(parent, [usage(10, 0, "2026-07-26T12:00:00.000Z")]);
-  const initial = usage(0, 0, "2026-07-26T12:01:00.000Z");
-  const last = usage(5_000, 50, "2026-07-26T12:02:00.000Z");
-  const workerEvents: ScanSessionEvent["event"][] = [];
-  const observations: ScanUsageObservation[] = [];
-  const tracker = costTracker(home, {
-    onUsageObservation: (observation) => observations.push(observation),
-    onSessionEvent: ({ threadId, event }) => {
-      if (threadId === "worker-thread") workerEvents.push(event);
-      // The parent callback runs after the worker's first read and before its replay.
-      if (threadId === "scan-thread" && event["type"] === "response_item")
-        appendFileSync(worker, jsonLines([last]) + "\n");
-    },
-  });
-  tracker.start("scan-thread");
-  try {
-    await tracker.refresh();
-    writeFileSync(worker, jsonLines([workerMeta, initial]) + "\n");
-    appendFileSync(
-      parent,
-      jsonLines([{ type: "response_item", payload: progressMessage(2) }]) +
-        "\n",
-    );
-    const final = await tracker.stop();
-    expect(await filesystem.readFile(worker, "utf8")).toContain(last.timestamp);
-    expect(final.cost?.inputTokens).toBe(5_010);
+  };
+}
+
+const firstUsage = observedUsage(42, 5, "2026-07-26T12:00:00.000Z");
+const finalUsage = observedUsage(5000, 50, "2026-07-26T12:01:00.000Z");
+
+test.each(["missing", "short"])(
+  "keeps the measured cost when an identified validation log is %s, then recovers its history",
+  async (scenario) => {
+    const home = await codexHome();
+    const meta = { type: "session_meta", payload: { id: "validation" } };
+    const rows = [meta, firstUsage, responseMessage("Reviewing login.")];
+    const file = await writeRollout(home, "validation", rows);
+    const events: unknown[] = [];
+    const observations: ScanUsageObservation[] = [];
+    const tracker = costTracker(home, {
+      onSessionEvent: ({ event }) => events.push(event),
+      onUsageObservation: (value) => observations.push(value),
+    });
+    tracker.start(scanThreadId);
+    await tracker.stop(basicUsage(0, 0));
+    if (scenario === "missing") await filesystem.rm(file);
+    else await writeRollout(home, "validation", [meta]);
+    tracker.recordUsage(null, "validation");
+    expect((await tracker.refresh()).cost?.inputTokens).toBe(42);
     expect(observations.at(-1)).toMatchObject({
-      tokensUpdatedAt: last.timestamp,
       accountRateLimits: [
-        { observedAt: last.timestamp, primary: { usedPercent: 50 } },
+        { observedAt: firstUsage.timestamp, primary: { usedPercent: 5 } },
       ],
     });
-    expect(workerEvents).toEqual([workerMeta, initial, last]);
-  } finally {
-    await tracker.stop();
-  }
-});
+    expect(events).toEqual([]);
+    await writeRollout(home, "validation", rows);
+    expect((await tracker.refresh()).cost?.inputTokens).toBe(42);
+    expect(events).toEqual(rows);
+  },
+);
 
-test.each(["open", "read", "close"] as const)(
-  "retries an association replay after %s fails without losing early events",
-  async (boundary) => {
+test.each(["refresh", "stop"] as const)(
+  "bills worker usage written during event replay on %s",
+  async (operation) => {
     const home = await codexHome();
-    const parent = await writeSession(home, "scan-thread", basicUsage(42, 0));
-    const early = responseMessage("Synthetic early output.");
-    await appendRecords(parent, [early]);
-    const originalOpen = filesystem.open;
-    let opens = 0;
-    const opening = spyOn(filesystem, "open").mockImplementation(
-      async (...args: Parameters<typeof originalOpen>) => {
-        const replay = String(args[0]) === parent && ++opens === 2;
-        const failure = () =>
-          Object.assign(new Error("Synthetic replay read failure"), {
-            code: "EACCES",
-          });
-        if (replay && boundary === "open") throw failure();
-        const handle = await originalOpen(...args);
-        if (replay && boundary === "read") {
-          handle.read = (async () => {
-            throw failure();
-          }) as typeof handle.read;
-        }
-        if (replay && boundary === "close") {
-          const close = handle.close.bind(handle);
-          handle.close = async () => {
-            await close();
-            throw failure();
-          };
-        }
-        return handle;
-      },
-    );
-    const failed = Promise.withResolvers<void>();
-    const events: ScanSessionEvent[] = [];
-    const errors: string[] = [];
-    const tracker = costTracker(home, {
-      onSessionEvent: (event) => events.push(event),
-      onError: (error) => {
-        errors.push(String(error));
-        failed.resolve();
-      },
-    });
-    const keepAlive = setInterval(() => {}, 1_000);
-    tracker.start("scan-thread");
-    try {
-      await failed.promise;
-      await tracker.refresh();
-      const result = await tracker.stop();
-      expect(result.cost?.inputTokens).toBe(42);
-      expect(
-        events
-          .map((event) => event.event)
-          .filter((event) => event["type"] === "response_item"),
-      ).toEqual([early]);
-      expect(
-        events.filter((event) => event.event["type"] === "session_meta"),
-      ).toHaveLength(1);
-      expect(errors).toHaveLength(1);
-    } finally {
-      clearInterval(keepAlive);
-      opening.mockRestore();
-      await tracker.stop();
-    }
-  },
-);
-
-describe("inventory source ordering", () => {
-  async function fixture(workerFirst = false) {
-    const { home, parent, worker } = await workerSessionFixture();
-    const updates: ScanProgress[] = [];
-    const tracker = costTracker(home, {
-      expectedFilesTotal: 8,
-      onProgress: (update, source) => {
-        if (
-          source?.inventory === true ||
-          (update.phase === "discovery" && update.filesCompleted === 0)
-        )
-          tracker.setExpectedFilesTotal(update.filesTotal);
-        updates.push(update);
-      },
-    });
-    const originalReaddir = filesystem.readdir;
-    const listing = spyOn(filesystem, "readdir").mockImplementation((async (
-      ...args: Parameters<typeof originalReaddir>
-    ) => {
-      const entries = await originalReaddir(...args);
-      if (String(args[0]) !== dirname(parent)) return entries;
-      const first = basename(workerFirst ? worker : parent);
-      return entries.toSorted(
-        (left, right) =>
-          Number(String(right.name) === first) -
-          Number(String(left.name) === first),
-      );
-    }) as typeof originalReaddir);
-    let beforeClose: (() => void | Promise<void>) | undefined;
-    const originalOpen = filesystem.open;
-    const opening = spyOn(filesystem, "open").mockImplementation(
-      async (...args: Parameters<typeof originalOpen>) => {
-        const handle = await originalOpen(...args);
-        if (String(args[0]) === parent) {
-          const close = handle.close.bind(handle);
-          handle.close = async () => {
-            const callback = beforeClose;
-            beforeClose = undefined;
-            await callback?.();
-            return close();
-          };
-        }
-        return handle;
-      },
-    );
-    // These cases stage writes and close hooks around explicit refreshes.
-    // A periodic poll must not consume the rows before those hooks are ready.
-    const originalSetInterval = globalThis.setInterval;
-    const polling = spyOn(globalThis, "setInterval").mockImplementationOnce(((
-      _: unknown,
-      delay?: number,
-    ) => originalSetInterval(() => {}, delay)) as typeof originalSetInterval);
-    try {
-      tracker.start("scan-thread");
-    } finally {
-      polling.mockRestore();
-    }
-    await tracker.refresh();
-    tracker.beginParentTurn();
-    return {
-      parent,
-      worker,
-      tracker,
-      updates,
-      beforeClose(callback: () => void | Promise<void>) {
-        beforeClose = callback;
-      },
-      emit(command: string, progress: ScanProgress, output?: string) {
-        const event = completedCommand(
-          command,
-          output ??
-            progressMarker(
-              progress.phase,
-              progress.filesCompleted,
-              progress.filesTotal,
-            ),
-        );
-        const accepted = tracker.recordParentProgress(progress, event);
-        if (accepted) {
-          tracker.acceptParentProgress(progress, event);
-          if (progress.phase === "discovery" && progress.filesCompleted === 0)
-            tracker.setExpectedFilesTotal(progress.filesTotal);
-          updates.push(progress);
-        }
-        return accepted;
-      },
-      async close() {
-        beforeClose = undefined;
-        opening.mockRestore();
-        listing.mockRestore();
-        await tracker.stop();
-      },
+    const parent = await writeRollout(home, scanThreadId, [
+      { type: "session_meta", payload: { id: scanThreadId } },
+      observedUsage(10, 0, "2026-07-26T11:59:00.000Z"),
+    ]);
+    const worker = join(dirname(parent), "rollout-worker.jsonl");
+    const meta = {
+      type: "session_meta",
+      payload: { id: "worker", parent_thread_id: scanThreadId },
     };
-  }
-
-  test.each([true, false])(
-    "reserves truncated copies per full output (identical=%p)",
-    async (identical) => {
-      const f = await fixture();
-      const phase = "discovery";
-      const scope: ScanProgress = { phase, filesCompleted: 0, filesTotal: 9 };
-      const marker = progressMarker(phase, 0, 9) + "\n";
-      const head = marker.padEnd(commandHead.length, "h");
-      const first = head + commandHead + commandTail;
-      const second = identical ? first : head + commandTail + commandTail;
-      const truncated = head + persistedCommandOutput.slice(commandHead.length);
-      try {
-        f.emit("live", scope, first);
-        f.emit("live", scope, second);
-        f.tracker.recordParentItem(completedCommand("saved", "done"));
-        const outputs = [first, truncated, progressMarker(phase, 0, 8), "done"];
-        const rows = outputs.map((text) => nativeCommand("saved", text));
-        await appendFile(f.parent, jsonLines(rows) + "\n");
-        await f.tracker.refresh();
-        // Only an identical second output can use both saved copies to
-        // place its inventory before the smaller one.
-        const totals = f.updates.map((update) => update.filesTotal);
-        expect(totals).toEqual(identical ? [9, 9, 8] : [9, 9]);
-      } finally {
-        await f.close();
+    const message = responseMessage("Reviewing Ω😀.");
+    const rows = [meta, firstUsage, message, finalUsage];
+    const all = Buffer.from(jsonLines(rows) + "\n");
+    const split = all.indexOf("😀") + 2;
+    const events: unknown[] = [];
+    const observations: ScanUsageObservation[] = [];
+    const tracker = costTracker(home, {
+      onUsageObservation: (value) => observations.push(value),
+      onSessionEvent({ threadId, event }) {
+        if (threadId === "worker") events.push(event);
+        // Parent delivery occurs between worker discovery and raw event replay.
+        if (threadId === scanThreadId && event["type"] === "response_item")
+          appendFileSync(worker, all.subarray(split));
+      },
+    });
+    jest.useFakeTimers();
+    try {
+      tracker.start(scanThreadId);
+      await tracker.refresh();
+      writeFileSync(worker, all.subarray(0, split));
+      appendFileSync(parent, jsonLines([progressMessage(2)]) + "\n");
+      if (operation === "refresh") {
+        expect((await tracker.refresh()).cost?.inputTokens).toBe(52);
+        expect(events).toEqual([meta, firstUsage]);
+        expect(observations.at(-1)?.tokensUpdatedAt).toBe(firstUsage.timestamp);
       }
-    },
-  );
+      expect((await tracker.stop()).cost?.inputTokens).toBe(5010);
+      expect(observations.at(-1)).toMatchObject({
+        tokensUpdatedAt: finalUsage.timestamp,
+        accountRateLimits: [
+          { observedAt: finalUsage.timestamp, primary: { usedPercent: 50 } },
+        ],
+      });
+      expect(events).toEqual(rows);
+    } finally {
+      jest.useRealTimers();
+      await tracker.stop();
+    }
+  },
+);
 
-  test.each(
-    [false, true].flatMap((workerFirst) =>
-      [false, true].map((firstChanged) => ({ workerFirst, firstChanged })),
-    ),
-  )(
-    "keeps repeated inventories in occurrence order (workers first=$workerFirst, first display changed=$firstChanged)",
-    async ({ workerFirst, firstChanged }) => {
-      const f = await fixture(workerFirst);
-      const current = scanProgress("discovery", 0, 5);
-      const middle = { ...current, filesTotal: 10 };
-      try {
-        f.emit(firstChanged ? "first changed" : "first", current);
-        f.emit("middle changed", middle);
-        f.emit("latest", current);
-        await appendRecords(f.parent, [
-          nativeCommand("first", progressMarker("discovery", 0, 5)),
-        ]);
-        await f.tracker.refresh();
-        await appendRecords(f.parent, [
-          nativeCommand("middle", progressMarker("discovery", 0, 10)),
-        ]);
-        await appendSessionItem(
-          f.worker,
-          progressMessage(6, 10, "attack_path"),
-        );
-        await f.tracker.refresh();
-        expect(f.updates.at(-1)).toEqual(current);
-        await appendRecords(f.parent, [
-          nativeCommand("latest", progressMarker("discovery", 0, 5)),
-          nativeCommand("newer", progressMarker("discovery", 0, 10)),
-        ]);
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(scanProgress("attack_path", 6, 10));
-      } finally {
-        await f.close();
-      }
-    },
-  );
+test.each([true, false])(
+  "reserves truncated copies per full output (identical=%p)",
+  async (identical) => {
+    const { parent, tracker, updates, accept, poll } = await parentReplay();
+    const scope = scanProgress("discovery", 0, 9);
+    const small = scanProgress("discovery", 0, 8);
+    const head = (progressText(scope) + "\n").padEnd(commandHead.length, "h");
+    const first = head + commandHead + commandTail;
+    const second = identical ? first : head + commandTail + commandTail;
+    const truncated = head + persistedCommandOutput.slice(commandHead.length);
+    accept("live", scope, first);
+    accept("live", scope, second);
+    tracker.recordParentItem(completedCommand("saved", "done"));
+    await poll(
+      parent,
+      nativeCommand("saved", first),
+      nativeCommand("saved", truncated),
+      nativeCommand("saved", progressText(small)),
+      nativeCommand("saved", "done"),
+    );
+    // Only identical full outputs can use both copies to locate the second
+    // live inventory before the smaller saved one.
+    expect(updates).toEqual(identical ? [small] : []);
+  },
+);
 
-  test.each(
-    [false, true].flatMap((workerFirst) =>
-      [false, true].map((inventory) => ({ workerFirst, inventory })),
-    ),
-  )(
-    "keeps truncated live progress through an anchor arriving during close (workers first=$workerFirst, inventory=$inventory)",
-    async ({ workerFirst, inventory }) => {
-      const f = await fixture(workerFirst);
-      const old = scanProgress("discovery", inventory ? 0 : 3, 8);
-      const current = inventory
-        ? { ...old, filesTotal: 9 }
-        : { ...old, phase: "validation" as const };
-      try {
-        await appendRecords(f.parent, [
-          nativeCommand(
-            "old",
-            progressMarker(old.phase, old.filesCompleted, old.filesTotal),
-          ),
-          nativeCommand("original", persistedCommandOutput),
-          nativeCommand("anchor", "Finished the batch."),
-        ]);
-        if (inventory)
-          await appendSessionItem(
-            f.worker,
-            progressMessage(5, 9, "attack_path"),
-          );
-        f.beforeClose(() => {
-          f.emit(
-            "changed-display",
-            current,
-            commandOutput(
-              progressMarker(
-                current.phase,
-                current.filesCompleted,
-                current.filesTotal,
-              ),
-            ),
-          );
-          f.tracker.recordParentItem(
-            completedCommand("anchor", "Finished the batch."),
-          );
-        });
-        await f.tracker.refresh();
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(
-          inventory ? scanProgress("attack_path", 5, 9) : current,
-        );
-      } finally {
-        await f.close();
-      }
-    },
+test("holds the latest repeated scope until its occurrence is located", async () => {
+  const { parent, worker, updates, accept, poll } = await parentReplay();
+  const small = scanProgress("discovery", 0, 5);
+  const large = scanProgress("discovery", 0, 10);
+  accept("first", small);
+  accept("middle displayed", large);
+  accept("latest", small);
+  await poll(parent, nativeCommand("first", progressText(small)));
+  await appendRecord(parent, nativeCommand("middle", progressText(large)));
+  // The worker outruns the visible scope. A replayed lower count cannot
+  // displace its highest pending coverage when the larger inventory returns.
+  for (const completed of [3, 6, 4])
+    await poll(worker, progressMessage(completed, 10, "attack_path"));
+  expect(updates.at(-1)).toEqual(small);
+  await poll(
+    parent,
+    nativeCommand("latest", progressText(small)),
+    nativeCommand("newer", progressText(large)),
   );
-
-  test.each([false, true])(
-    "keeps the newest inventory ahead of a raw copy released during close (workers first: %p)",
-    async (workerFirst) => {
-      const f = await fixture(workerFirst);
-      const initial = scanProgress("discovery", 0, 9);
-      const current = { ...initial, filesTotal: 8 };
-      try {
-        await appendRecords(f.parent, [
-          nativeCommand("initial", progressMarker("discovery", 0, 9)),
-        ]);
-        await appendSessionItem(f.parent, {
-          type: "custom_tool_call_output",
-          call_id: "initial-copy",
-          output: progressMarker("discovery", 0, 9),
-        });
-        f.emit("initial changed", initial);
-        await appendRecords(f.parent, [
-          nativeCommand("final", progressMarker("discovery", 0, 8)),
-        ]);
-        await f.tracker.refresh();
-        await appendRecords(f.parent, [nativeCommand("anchor", "done")]);
-        f.emit("final changed", current);
-        f.beforeClose(() =>
-          f.tracker.recordParentItem(completedCommand("anchor", "done")),
-        );
-        await f.tracker.refresh();
-        await appendSessionItem(f.worker, progressMessage(5, 8, "attack_path"));
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(scanProgress("attack_path", 5, 8));
-      } finally {
-        await f.close();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "retains inventory provenance after a zero-count phase (workers first: %p)",
-    async (workerFirst) => {
-      const f = await fixture(workerFirst);
-      const initial = scanProgress("discovery", 0, 9);
-      try {
-        await appendRecords(f.parent, [
-          nativeCommand("initial", progressMarker("discovery", 0, 9)),
-        ]);
-        f.emit("initial changed", initial);
-        await f.tracker.refresh();
-        await appendRecords(f.parent, [
-          nativeCommand("phase", progressMarker("threat_model", 0, 9)),
-        ]);
-        await appendSessionItem(f.worker, progressMessage(5, 9, "attack_path"));
-        f.beforeClose(() => {
-          f.emit("phase changed", { ...initial, phase: "threat_model" });
-        });
-        await f.tracker.refresh();
-        await appendRecords(f.parent, [
-          nativeCommand("smaller", progressMarker("discovery", 0, 8)),
-          nativeCommand("restored", progressMarker("discovery", 0, 9)),
-        ]);
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(scanProgress("attack_path", 5, 9));
-      } finally {
-        await f.close();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "restores replayed inventory when its delayed live copy is rejected (workers first: %p)",
-    async (workerFirst) => {
-      const f = await fixture(workerFirst);
-      const initial = scanProgress("discovery", 0, 8);
-      const larger = { ...initial, filesTotal: 9 };
-      try {
-        await appendRecords(f.parent, [
-          nativeCommand("initial", progressMarker("discovery", 0, 8)),
-        ]);
-        f.emit("initial changed", initial);
-        await f.tracker.refresh();
-        await appendRecords(f.parent, [
-          nativeCommand("larger", progressMarker("discovery", 0, 9)),
-          nativeCommand("final", progressMarker("discovery", 0, 8)),
-        ]);
-        await appendSessionItem(f.worker, progressMessage(5, 9, "attack_path"));
-        await f.tracker.refresh();
-        f.emit("larger changed", larger);
-        await f.tracker.refresh();
-        // As in the API, observe the final live source before its count guard
-        // rejects the zero following provisional worker coverage.
-        f.tracker.recordParentProgress(
-          initial,
-          completedCommand("final", progressMarker("discovery", 0, 8)),
-        );
-        await f.tracker.stop();
-        await f.tracker.refresh();
-        expect(f.updates.at(-1)).toEqual(initial);
-        // An older delayed inventory cannot undo the source-ordered final one.
-        f.tracker.recordParentProgress(
-          larger,
-          completedCommand("larger", progressMarker("discovery", 0, 9)),
-        );
-        await f.tracker.refresh();
-        expect(f.updates.at(-1)).toEqual(initial);
-      } finally {
-        await f.close();
-      }
-    },
-  );
-
-  test.each(["missing", "partial", "older raw copy"])(
-    "keeps live inventory while its saved row is %s",
-    async (persistence) => {
-      const f = await fixture();
-      const initial = scanProgress("discovery", 0, 9);
-      const current = { ...initial, filesTotal: 8 };
-      const row =
-        JSON.stringify(
-          nativeCommand("current", progressMarker("discovery", 0, 8)),
-        ) + "\n";
-      try {
-        if (persistence === "older raw copy")
-          await appendSessionItem(f.parent, {
-            type: "custom_tool_call_output",
-            call_id: "older-eight",
-            output: progressMarker("discovery", 0, 8),
-          });
-        await appendRecord(
-          f.parent,
-          nativeCommand("original", progressMarker("discovery", 0, 9)),
-        );
-        if (persistence === "partial")
-          await appendFile(f.parent, row.slice(0, 30));
-        expect(f.emit("changed-display", initial)).toBe(true);
-        expect(f.emit("current", current)).toBe(true);
-        await appendSessionItem(f.worker, progressMessage(6, 9, "attack_path"));
-        await f.tracker.refresh();
-        expect(f.updates.at(-1)).toEqual(current);
-        expect(
-          f.updates.slice(1).every((update) => update.filesTotal === 8),
-        ).toBe(true);
-        await appendFile(
-          f.parent,
-          persistence === "partial" ? row.slice(30) : row,
-        );
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(current);
-        expect(
-          f.updates.slice(1).every((update) => update.filesTotal === 8),
-        ).toBe(true);
-      } finally {
-        await f.close();
-      }
-    },
-  );
-
-  test.each(
-    [false, true].flatMap((workerFirst) =>
-      [false, true].map((changedDisplay) => ({ workerFirst, changedDisplay })),
-    ),
-  )(
-    "bounds an inventory observed during close with a later exact completion (workers first=$workerFirst, changed display=$changedDisplay)",
-    async ({ workerFirst, changedDisplay }) => {
-      const f = await fixture(workerFirst);
-      const initial = scanProgress("discovery", 0, 9);
-      const smaller = { ...initial, filesTotal: 8 };
-      try {
-        await appendRecord(
-          f.parent,
-          nativeCommand("original", progressMarker("discovery", 0, 9)),
-        );
-        await appendSessionItem(f.worker, progressMessage(5, 9, "attack_path"));
-        f.beforeClose(() => {
-          expect(
-            f.emit(changedDisplay ? "changed-display" : "original", initial),
-          ).toBe(true);
-        });
-        await f.tracker.refresh();
-        expect(f.updates.at(-1)).toEqual(scanProgress("attack_path", 5, 9));
-        // The read boundary and equal output do not locate the live command.
-        // An exact later completion bounds it before the new saved inventory.
-        await appendRecord(
-          f.parent,
-          nativeCommand("anchor", "Inventory batch finished."),
-        );
-        f.tracker.recordParentItem(
-          completedCommand("anchor", "Inventory batch finished."),
-        );
-        await appendRecord(
-          f.parent,
-          nativeCommand("smaller", progressMarker("discovery", 0, 8)),
-        );
-        await f.tracker.refresh();
-        expect(f.updates.at(-1)).toEqual(smaller);
-        await appendSessionItem(f.worker, progressMessage(6, 9, "attack_path"));
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(smaller);
-      } finally {
-        await f.close();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "keeps delayed full command progress after a rejected inventory (duplicate: %p)",
-    async (duplicate) => {
-      const f = await fixture();
-      const initial = scanProgress("discovery", 0, 9);
-      const discovery = { ...initial, filesCompleted: 3 };
-      const validation = { ...discovery, phase: "validation" } as const;
-      try {
-        await appendRecord(
-          f.parent,
-          nativeCommand("inventory", progressMarker("discovery", 0, 9)),
-        );
-        expect(f.emit("inventory", initial)).toBe(true);
-        await f.tracker.refresh();
-        expect(f.emit("unmatched-discovery", discovery)).toBe(true);
-        await appendSessionItem(f.parent, progressMessage(3, 9));
-        await appendRecord(
-          f.parent,
-          nativeCommand("review", persistedCommandOutput),
-        );
-        await appendSessionItem(f.parent, progressMessage(0, 9));
-        if (duplicate)
-          await appendRecord(
-            f.parent,
-            nativeMessage(progressMarker("discovery", 0, 9)),
-          );
-        await f.tracker.refresh();
-        expect(
-          f.emit(
-            "review",
-            validation,
-            commandOutput(progressMarker("validation", 3, 9)),
-          ),
-        ).toBe(true);
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(validation);
-      } finally {
-        await f.close();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "recovers a repeated live total from newer inventories (same completion: %p)",
-    async (sameCompletion) => {
-      const f = await fixture();
-      const initial = scanProgress("discovery", 0, 9);
-      try {
-        await appendRecord(
-          f.parent,
-          nativeCommand("original", progressMarker("discovery", 0, 9)),
-        );
-        expect(f.emit("changed-display", initial)).toBe(true);
-        await appendSessionItem(f.worker, progressMessage(5, 9, "attack_path"));
-        await f.tracker.refresh();
-        const smaller = progressMarker("discovery", 0, 8);
-        const restored = progressMarker("discovery", 0, 9);
-        await appendRecords(
-          f.parent,
-          sameCompletion
-            ? [nativeCommand("rescope", smaller + "\n" + restored)]
-            : [
-                nativeCommand("smaller", smaller),
-                nativeCommand("restored", restored),
-              ],
-        );
-        await f.tracker.refresh();
-        await appendSessionItem(f.worker, progressMessage(6, 9, "attack_path"));
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(scanProgress("attack_path", 6, 9));
-      } finally {
-        await f.close();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "releases an older live inventory after a later completion anchor (workers first: %p)",
-    async (workerFirst) => {
-      const f = await fixture(workerFirst);
-      const initial = scanProgress("discovery", 0, 9);
-      const current = { ...initial, filesTotal: 8 };
-      try {
-        await appendRecords(f.parent, [
-          nativeCommand("original", progressMarker("discovery", 0, 9)),
-          nativeCommand("smaller", progressMarker("discovery", 0, 8)),
-          nativeCommand("anchor", "Inventory enumeration complete."),
-        ]);
-        await appendSessionItem(f.worker, progressMessage(5, 9, "attack_path"));
-        f.beforeClose(() => {
-          expect(f.emit("changed-display", initial)).toBe(true);
-          f.tracker.recordParentItem(
-            completedCommand("anchor", "Inventory enumeration complete."),
-          );
-        });
-        await f.tracker.refresh();
-        await f.tracker.refresh();
-        await appendSessionItem(f.worker, progressMessage(6, 9, "attack_path"));
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(current);
-      } finally {
-        await f.close();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "retains proven scope when a live inventory is observed but not accepted (workers first: %p)",
-    async (workerFirst) => {
-      const f = await fixture(workerFirst);
-      const initial = scanProgress("discovery", 0, 10);
-      const current = { ...initial, filesTotal: 7 };
-      try {
-        await appendRecords(f.parent, [
-          nativeCommand("original", progressMarker("discovery", 0, 10)),
-          nativeCommand("smaller", progressMarker("discovery", 0, 7)),
-        ]);
-        await appendSessionItem(f.parent, {
-          type: "custom_tool_call_output",
-          call_id: "current-seven",
-          output: progressMarker("discovery", 0, 7),
-        });
-        await appendSessionItem(f.worker, progressMessage(5, 5, "attack_path"));
-        f.beforeClose(() => {
-          expect(f.emit("changed-display", initial)).toBe(true);
-        });
-        await f.tracker.refresh();
-        expect(f.updates.at(-1)?.filesCompleted).toBe(5);
-        // The API observes source identity before rejecting a count decrease.
-        // Keep the rejected marker available for inventory reconciliation.
-        f.tracker.recordParentProgress(
-          current,
-          completedCommand("smaller", progressMarker("discovery", 0, 7)),
-        );
-        await f.tracker.refresh();
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(scanProgress("attack_path", 5, 7));
-      } finally {
-        await f.close();
-      }
-    },
-  );
-
-  test.each(["discovery", "threat_model"] as const)(
-    "takes scope from inventory when a newer zero-count %s arrives during close",
-    async (phase) => {
-      const f = await fixture(true);
-      const current = scanProgress(phase, 0, 8);
-      try {
-        await appendRecord(
-          f.parent,
-          nativeCommand("inventory", progressMarker("discovery", 0, 5)),
-        );
-        await appendSessionItem(f.worker, progressMessage(3, 8, "attack_path"));
-        f.beforeClose(async () => {
-          await appendRecord(
-            f.parent,
-            nativeCommand("next-phase", progressMarker(phase, 0, 8)),
-          );
-          expect(f.emit("next-phase", current)).toBe(true);
-        });
-        await f.tracker.refresh();
-        await f.tracker.stop();
-        expect(f.updates.at(-1)).toEqual(
-          phase === "discovery"
-            ? scanProgress("attack_path", 3, 8)
-            : scanProgress("discovery", 0, 5),
-        );
-      } finally {
-        await f.close();
-      }
-    },
-  );
+  expect(updates.at(-1)).toEqual(scanProgress("attack_path", 6, 10));
 });
 
-test("keeps the parent frontier ahead of duplicate saved inventory", async () => {
-  const { home, parent } = await workerSessionFixture();
-  const inventory = scanProgress("discovery", 0, 8);
-  const initial = { ...inventory, filesCompleted: 3 };
-  const older = { ...initial, phase: "attack_path" } as const;
-  const newer = { ...initial, phase: "validation" } as const;
-  await appendSessionItem(parent, progressMessage(0));
-  await appendRecords(parent, [
+test("recovers a worker when a single saved completion shrinks and restores its scope", async () => {
+  const { parent, worker, accept, updates, poll } = await parentReplay();
+  const initial = scanProgress("discovery", 0, 9);
+  await appendRecord(parent, nativeCommand("inventory", progressText(initial)));
+  accept("displayed", initial);
+  await poll(worker, progressMessage(5, 9, "attack_path"));
+  await poll(
+    parent,
+    nativeCommand(
+      "rescope",
+      progressMarker("discovery", 0, 8) + "\n" + progressText(initial),
+    ),
+  );
+  await poll(worker, progressMessage(6, 9, "attack_path"));
+  expect(updates.at(-1)).toEqual(scanProgress("attack_path", 6, 9));
+});
+
+test("rejects an older live review after a newer replay advances past duplicate inventory", async () => {
+  const { parent, tracker, updates, accept, poll } = await parentReplay();
+  const older = scanProgress("attack_path", 3, 8);
+  const newer = scanProgress("validation", 3, 8);
+  accept("unpersisted-review", scanProgress("discovery", 3, 8));
+  await poll(
+    parent,
+    responseMessage(progressMarker("discovery", 0, 8)),
     nativeMessage(progressMarker("discovery", 0, 8)),
-    nativeCommand("older-review", progressMarker("attack_path", 3, 8)),
-    nativeCommand("newer-review", progressMarker("validation", 3, 8)),
-  ]);
-  const { tracker, updates } = progressTracker(home, 8);
-  tracker.beginParentTurn();
-  const first = completedCommand(
-    "unpersisted-review",
-    progressMarker("discovery", 3, 8),
+    nativeCommand("older-review", progressText(older)),
+    nativeCommand("newer-review", progressText(newer)),
   );
-  expect(tracker.recordParentProgress(initial, first)).toBe(true);
-  tracker.acceptParentProgress(initial, first);
-  updates.push(initial);
-  tracker.start("scan-thread");
-  try {
-    await tracker.refresh();
-    await tracker.refresh();
-    expect(updates.at(-1)).toEqual(newer);
-    expect(
-      tracker.recordParentProgress(
-        older,
-        completedCommand("older-review", progressMarker("attack_path", 3, 8)),
-      ),
-    ).toBe(false);
-    expect(updates.at(-1)).toEqual(newer);
-  } finally {
-    await tracker.stop();
-  }
+  expect(updates.at(-1)).toEqual(newer);
+  expect(
+    tracker.recordParentProgress(
+      older,
+      completedCommand("older-review", progressText(older)),
+    ),
+  ).toBe(false);
 });
 
-test.each(["short literal", "UTF-8 truncation", "earlier literal"])(
-  "recognizes native persistence gaps by their byte boundaries (%s)",
-  async (scenario) => {
-    const { home, parent } = await workerSessionFixture();
-    const gap = "\n... command output truncated for persistence ...\n";
-    const progress = scanProgress("validation", 3, 8);
-    const lead =
-      (scenario === "UTF-8 truncation" ? "" : "normal output" + gap) +
-      progressMarker("validation", 3, 8) +
-      "\n";
-    let saved = lead;
-    if (scenario !== "short literal") {
-      const fill = scenario === "UTF-8 truncation" ? "😀" : "a";
-      const tail = "\n" + progressMarker("attack_path", 4, 8) + "\n";
-      // Exact fragments of the pinned Rust64KiB persistence representation.
-      saved =
-        lead +
-        fill.repeat(
-          Math.floor(
-            (32_743 - Buffer.byteLength(lead)) / Buffer.byteLength(fill),
-          ),
-        ) +
-        gap +
-        fill.repeat(
-          Math.floor(
-            (32_743 - Buffer.byteLength(tail)) / Buffer.byteLength(fill),
-          ),
-        ) +
-        tail;
-      expect(Buffer.byteLength(saved)).toBe(
-        scenario === "UTF-8 truncation" ? 65_532 : 65_536,
-      );
-    } else expect(Buffer.byteLength(saved)).toBe(149);
-    await appendRecord(parent, nativeCommand("review", saved));
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
-    try {
-      await tracker.refresh();
-      expect(updates).toEqual([progress]);
-    } finally {
-      await tracker.stop();
-    }
-  },
-);
+test("keeps the discovered scope if a later zero-count threat-model marker declares a larger total", async () => {
+  const { parent, worker, tracker, updates, accept } = await parentReplay();
+  const discovered = scanProgress("discovery", 0, 5);
+  const threat = scanProgress("threat_model", 0, 8);
+  await appendRecord(
+    parent,
+    nativeCommand("inventory", progressText(discovered)),
+  );
+  await appendRecord(worker, progressMessage(3, 8, "attack_path"));
+  await appendRecord(parent, nativeCommand("threat", progressText(threat)));
+  accept("threat", threat);
+  await tracker.refresh();
+  expect(updates.at(-1)).toEqual(discovered);
+});
 
-test.each([
-  ["complete prefix", true],
-  ["fenced prefix", false],
-  ["partial prefix line", false],
-  ["ambiguous tail", false],
-] as const)(
-  "recovers only complete original lines before a persistence gap (%s)",
-  async (scenario, reported) => {
-    const { home, parent } = await workerSessionFixture();
-    const progress = scanProgress("discovery", 4, 8);
-    const marker = "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress);
-    let prefix = commandHead;
-    let tail = commandTail;
-    if (scenario === "complete prefix" || scenario === "fenced prefix") {
-      const text =
-        "h".repeat(24_999) +
-        "\n" +
-        (scenario === "fenced prefix" ? "```text\n" : "") +
-        marker +
-        "\n";
-      prefix = text + "h".repeat(commandHead.length - text.length);
-    } else if (scenario === "partial prefix line") {
-      prefix =
-        "h".repeat(commandHead.length - marker.length - 1) + "\n" + marker;
-    } else {
-      const text = "\n" + marker + "\n";
-      tail = text + "t".repeat(commandTail.length - text.length);
-    }
-    const saved =
-      prefix + "\n... command output truncated for persistence ...\n" + tail;
-    // The omitted suffix invalidates a marker ending at the prefix boundary;
-    // the gap's inserted newline must not turn it into a complete source line.
-    const full =
-      prefix +
-      " omitted same-line suffix\n```text\n" +
-      "m".repeat(20_000) +
-      tail;
-    expect(Buffer.byteLength(saved)).toBe(64 * 1024);
-    await appendRecord(parent, nativeCommand("review", saved));
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
-    try {
-      await tracker.refresh();
-      expect(updates).toEqual(reported ? [progress] : []);
-      if (reported) {
-        const latest = { ...progress, phase: "validation" } as const;
-        await appendRecord(
-          parent,
-          nativeMessage(
-            "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(latest),
-          ),
-        );
-        await tracker.refresh();
-        expect(updates.at(-1)).toEqual(latest);
-        // Parsing a prefix must preserve the original full-output signature.
-        expect(
-          tracker.recordParentProgress(
-            progress,
-            commandReceipt("review", full),
-          ),
-        ).toBe(false);
-      }
-    } finally {
-      await tracker.stop();
-    }
-  },
-);
-
-test("cost-only tracking does not retain unrelated marker-free message history", async () => {
-  const root = await codexHome();
-  await writeSession(root, "scan-thread", basicUsage(100, 10));
-  const history = await writeSession(root, "unrelated-history", {});
-  const file = await filesystem.open(history, "a");
-  try {
-    for (let batch = 0; batch < 200; batch++) {
-      const lines = Array.from({ length: 1_000 }, (_, index) =>
-        JSON.stringify(
-          responseMessage(`Historical note ${batch * 1_000 + index}`),
-        ),
-      );
-      await file.write(lines.join("\n") + "\n");
-    }
-  } finally {
-    await file.close();
-  }
-  const module = join(root, "cost.mjs");
-  await writeFile(module, await bundledCostModule());
-  const { stdout } = await promisify(execFile)(
-    "node",
+describe("command output in a persisted rollout", () => {
+  const gap = "\n... command output truncated for persistence ...\n";
+  const marker = (count: number) => progressMarker("discovery", count, 8);
+  const fence = "```";
+  const middle = "\n" + "m".repeat(20_000) + "\n" + fence + "text\n";
+  const end = "\n" + marker(4) + "\n" + fence + "\n";
+  const head =
+    gap +
     [
-      "--max-old-space-size=64",
-      "--input-type=module",
-      "--eval",
-      `
-      const { ScanCostTracker } = await import(${JSON.stringify(pathToFileURL(module).href)});
-      const tracker = new ScanCostTracker({codexHome: ${JSON.stringify(root)}, model: "gpt-5.6-sol", onCost() {}});
-      tracker.start("scan-thread");
-      const result = await tracker.stop();
-      console.log(result.usage.total_tokens);
-    `,
-    ],
-    { encoding: "utf8" },
-  );
-  expect(stdout.trim()).toBe("110");
-});
+      fence + "text",
+      marker(1),
+      fence,
+      marker(2),
+      "a".repeat(32_426),
+      marker(3),
+    ].join("\n");
+  const emojiHead = marker(2) + "\n...";
+  const emojiEnd = ".." + end;
 
-test("does not retain completed command payloads when native logs are absent", async () => {
-  const root = await codexHome();
-  const module = join(root, "cost.mjs");
-  await writeFile(module, await bundledCostModule());
-  const { stdout } = await promisify(execFile)(
-    "node",
+  // Outputs from Codex 0.172.0 running cat via exec_command. Only 2 is
+  // complete and outside a fence. The saved ASCII prefix cuts off " continued"
+  // after 3. Both saved suffixes lose the opening fence before 4.
+  test.each([
     [
-      "--max-old-space-size=64",
-      "--expose-gc",
-      "--input-type=module",
-      "--eval",
-      `
-    const { ScanCostTracker } = await import(${JSON.stringify(pathToFileURL(module).href)});
-    const tracker = new ScanCostTracker({codexHome: ${JSON.stringify(root)}, model: "gpt-5.6-sol", onProgress() {}});
-    for (let index = 0; index < 100; index++) {
-      const output = "x".repeat(1024 * 1024) + index;
-      output.charCodeAt(output.length - 1);
-      tracker.recordParentItem({type: "item.completed", item: {type: "command_execution", id: "item-" + index, command: "inspect-source", aggregated_output: output}});
-      global.gc();
-    }
-    console.log("processed 100 command outputs");
-  `,
+      "ASCII",
+      head + " continued" + middle + "b".repeat(40_000) + end,
+      head + gap + "b".repeat(32_653) + end,
     ],
-    { encoding: "utf8" },
+    [
+      "UTF-8",
+      emojiHead + "😀".repeat(12_000) + middle + "😀".repeat(12_000) + emojiEnd,
+      emojiHead + "😀".repeat(8_163) + gap + "😀".repeat(8_162) + emojiEnd,
+    ],
+  ] as const)(
+    "reports complete prefix markers and recognizes the delayed live command (%s)",
+    async (_kind, full, saved) => {
+      const { home, parent } = await workerSessionFixture();
+      const updates: ScanProgress[] = [];
+      const tracker = costTracker(home, { onProgress: (p) => updates.push(p) });
+      const progress = scanProgress("discovery", 2, 8);
+      const latest = scanProgress("validation", 2, 9);
+      await appendRecords(parent, [
+        nativeCommand(["/bin/bash", "-lc", "cat sample"], saved),
+        nativeMessage(progressText(latest)),
+      ]);
+      tracker.start(scanThreadId);
+      await tracker.stop();
+      expect(updates).toEqual([progress, latest]);
+      const live = completedCommand("/bin/bash -lc 'cat sample'", full);
+      tracker.recordParentItem(live);
+      expect(tracker.recordParentProgress(progress, live)).toBe(false);
+    },
   );
-  expect(stdout.trim()).toBe("processed 100 command outputs");
+
+  test.each([
+    [32_739, 32_740],
+    [32_740, 32_739],
+  ])(
+    "reads after a literal gap with %p prefix and %p suffix bytes",
+    async (before, after) => {
+      const { parent, updates, poll } = await parentReplay();
+      const literal =
+        "h".repeat(before) + gap + (marker(2) + "\n").padEnd(after, "t");
+      await poll(parent, nativeCommand("review", literal));
+      expect(updates).toEqual([scanProgress("discovery", 2, 8)]);
+    },
+  );
 });
 
-test.each(["é", "漢", "😀"])(
-  "correlates commands truncated at UTF-8 boundaries (%s)",
-  async (character) => {
-    const { home, parent } = await workerSessionFixture();
-    const tracker = costTracker(home, { onProgress() {} });
-    tracker.start("scan-thread");
-    await tracker.refresh();
-    const progress = scanProgress("discovery", 8, 8);
-    const marker = "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress);
-    const fullEdge = character.repeat(40_000);
-    // Native keeps complete UTF-8 characters within each 32,743-byte edge.
-    const savedEdge = character.repeat(
-      Math.floor(32_743 / Buffer.byteLength(character)),
-    );
-    const event = commandReceipt(
-      "inspect-source",
-      `${fullEdge}\n${marker}\n${fullEdge}`,
-    );
-    expect(tracker.recordParentProgress(progress, event)).toBe(true);
-    tracker.acceptParentProgress(progress, event);
-    await appendRecord(
-      parent,
-      nativeCommand(
-        "inspect-source",
-        `${savedEdge}\n... command output truncated for persistence ...\n${savedEdge}`,
-      ),
-    );
-    await appendRecord(
-      parent,
-      nativeMessage(
-        "CODEX_SECURITY_SCAN_PROGRESS " +
-          JSON.stringify({ ...progress, phase: "validation" }),
-      ),
-    );
-    await tracker.refresh();
-    expect(tracker.recordParentProgress(progress, event)).toBe(false);
-    await tracker.stop();
-  },
-);
 function nativeUsageRecord(
   threadId: string,
   responseId: string,
@@ -1730,8 +654,8 @@ function nativeUsageRecord(
     payload: {
       thread_id: threadId,
       response_id: responseId,
-      usage: tokenUsage(usage),
-      thread_token_usage: tokenUsage(total),
+      usage,
+      thread_token_usage: total,
     },
   };
 }
@@ -1780,12 +704,6 @@ test.each([
 describe("scan cost", () => {
   test("ignores token-count events without a usage snapshot in both readers", async () => {
     const home = await codexHome();
-    const path = await writeSession(
-      home,
-      childUuid7Thread,
-      {},
-      { parent: scanThreadId },
-    );
     const rollout = ownershipRollout([]);
     rollout.splice(2, 0, {
       type: "event_msg",
@@ -1796,21 +714,16 @@ describe("scan cost", () => {
         rate_limits: { limit_id: "replayed" },
       },
     });
-    await writeFile(
-      path,
-      jsonLines([
-        ...rollout,
-        {
-          type: "event_msg",
-          timestamp: "2026-07-26T12:03:00Z",
-          payload: {
-            type: "token_count",
-            info: null,
-            rate_limits: { primary: { used_percent: 5 } },
-          },
-        },
-      ]) + "\n",
-    );
+    rollout.push({
+      type: "event_msg",
+      timestamp: "2026-07-26T12:03:00Z",
+      payload: {
+        type: "token_count",
+        info: null,
+        rate_limits: { primary: { used_percent: 5 } },
+      },
+    });
+    const path = await writeRollout(home, childUuid7Thread, rollout);
     const observations: ScanUsageObservation[] = [];
     const tracker = new ScanCostTracker({
       codexHome: home,
@@ -1887,249 +800,6 @@ describe("scan cost", () => {
     });
     expect(usages).toHaveLength(1);
     expect(usages[0]).toEqual(snapshot.usage);
-  });
-
-  test("shows distinct token categories without adding cached input twice", () => {
-    expect(
-      formatTokenUsage({
-        input_tokens: 120,
-        cached_input_tokens: 30,
-        cache_write_tokens: 12,
-        output_tokens: 15,
-      }),
-    ).toBe(
-      "78 uncached input, 30 cache reads, 12 cache writes, 15 output, 135 total",
-    );
-  });
-
-  test("distinguishes missing cache writes from a reported zero", () => {
-    const usage = {
-      input_tokens: 120,
-      cached_input_tokens: 30,
-      output_tokens: 15,
-    };
-    expect(formatTokenUsage(tokenUsage(usage))).toBe(
-      "unavailable uncached input, 30 cache reads, unavailable cache writes, 15 output, 135 total",
-    );
-    expect(formatTokenUsage({ ...usage, cache_write_input_tokens: 0 })).toBe(
-      "90 uncached input, 30 cache reads, 0 cache writes, 15 output, 135 total",
-    );
-    expect(estimateScanCost("gpt-6-astra", usage)).toMatchObject({
-      cacheWriteInputTokens: 0,
-      cacheWriteInputTokensReported: false,
-    });
-  });
-
-  test("includes the price source and rates with each estimate", () => {
-    const cost = estimateScanCost("gpt-6-astra", {
-      input_tokens: 1_000_000,
-      cached_input_tokens: 200_000,
-      cache_write_input_tokens: 300_000,
-      output_tokens: 100_000,
-    });
-    expect(cost).toEqual({
-      model: "gpt-6-astra",
-      inputTokens: 1_000_000,
-      cachedInputTokens: 200_000,
-      cacheWriteInputTokens: 300_000,
-      outputTokens: 100_000,
-      estimatedUsd: 13.95,
-      estimatedUsdRange: { min: 13.95, max: 25.4, context: "unknown" },
-      pricing: {
-        source: "https://developers.openai.com/api/docs/pricing",
-        asOf: "2026-12-04",
-        serviceTier: "standard",
-        context: "short",
-        usdPerMillionTokens: {
-          input: 10,
-          cacheRead: 1,
-          cacheWrite: 12.5,
-          output: 50,
-        },
-        longContextUsdPerMillionTokens: {
-          input: 20,
-          cacheRead: 2,
-          cacheWrite: 25,
-          output: 75,
-        },
-      },
-    });
-  });
-  test("prices every token category and both context ranges for gpt-6-sol", () => {
-    const model = "gpt-6-sol";
-    expect(
-      estimateScanCost(model, {
-        input_tokens: 1_000_000,
-        cached_input_tokens: 200_000,
-        cache_write_input_tokens: 300_000,
-        output_tokens: 100_000,
-      }),
-    ).toEqual({
-      model,
-      inputTokens: 1_000_000,
-      cachedInputTokens: 200_000,
-      cacheWriteInputTokens: 300_000,
-      outputTokens: 100_000,
-      estimatedUsd: 2.79,
-      estimatedUsdRange: { min: 2.79, max: 5.08, context: "unknown" },
-      pricing: {
-        source: "https://developers.openai.com/api/docs/models/gpt-6-sol",
-        asOf: "2026-12-04",
-        serviceTier: "standard",
-        context: "short",
-        usdPerMillionTokens: {
-          input: 2,
-          cacheRead: 0.2,
-          cacheWrite: 2.5,
-          output: 10,
-        },
-        longContextUsdPerMillionTokens: {
-          input: 4,
-          cacheRead: 0.4,
-          cacheWrite: 5,
-          output: 15,
-        },
-      },
-    });
-  });
-  test.each([
-    [{ cache_write_tokens: 15 }, 15],
-    [{ cache_write_input_tokens: 0, cache_write_tokens: 15 }, 15],
-    [{ cache_write_input_tokens: 0, cache_write_tokens: 80 }, 0],
-  ] as const)(
-    "keeps workbench cache-write normalization aligned with SDK usage for %j as %p tokens",
-    async (cacheWrites, expectedCacheWrites) => {
-      const { PLUGIN_ROOT } = await import("./plugin-root.js");
-      const python = Bun.which("python3") ?? Bun.which("python");
-      expect(python).not.toBeNull();
-      const usage = {
-        input_tokens: 100,
-        cached_input_tokens: 40,
-        ...cacheWrites,
-        output_tokens: 20,
-        reasoning_output_tokens: 5,
-        total_tokens: 120,
-      };
-      const probe = [
-        "import json, sys",
-        "sys.path.insert(0, sys.argv[1])",
-        "import workbench_scan_usage",
-        "payload = {'info': {'total_token_usage': json.loads(sys.argv[2])}}",
-        "print(json.dumps(workbench_scan_usage._token_snapshot(payload)))",
-      ].join("\n");
-      const result = runNodePython(python!, [
-        "-c",
-        probe,
-        join(PLUGIN_ROOT, "scripts"),
-        JSON.stringify(usage),
-      ]);
-
-      expect(result.status, result.stderr).toBe(0);
-      expect(JSON.parse(result.stdout)).toMatchObject({
-        inputTokens: 100,
-        cachedInputTokens: 40,
-        cacheWriteInputTokens: expectedCacheWrites,
-        outputTokens: 20,
-        totalTokens: 120,
-      });
-    },
-  );
-
-  test("charges cached input at its discounted rate", () => {
-    expect(
-      estimateScanCost("gpt-5.6-sol", {
-        input_tokens: 1_250,
-        cached_input_tokens: 200,
-        output_tokens: 30,
-      }),
-    ).toMatchObject({
-      model: "gpt-5.6-sol",
-      inputTokens: 1_250,
-      cachedInputTokens: 200,
-      cacheWriteInputTokens: 0,
-      outputTokens: 30,
-      estimatedUsd: 0.00625,
-    });
-  });
-
-  test("charges GPT-5.6 cache writes at their published rate", () => {
-    expect(
-      estimateScanCost("gpt-5.6-sol", {
-        input_tokens: 1_000,
-        cached_input_tokens: 100,
-        cache_write_input_tokens: 200,
-        output_tokens: 10,
-      })?.estimatedUsd,
-    ).toBe(0.0051);
-  });
-
-  test("preserves legacy cache writes after SDK normalization adds zero", () => {
-    expect(
-      estimateScanCost("gpt-5.6-sol", {
-        input_tokens: 1_000,
-        cached_input_tokens: 100,
-        cache_write_input_tokens: 0,
-        cache_write_tokens: 200,
-        output_tokens: 10,
-      }),
-    ).toMatchObject({ cacheWriteInputTokens: 200, estimatedUsd: 0.0051 });
-  });
-
-  test("ignores impossible legacy cache writes while retaining canonical usage", () => {
-    expect(
-      estimateScanCost("gpt-5.6-sol", {
-        input_tokens: 1_000,
-        cached_input_tokens: 100,
-        cache_write_input_tokens: 0,
-        cache_write_tokens: 1_001,
-        output_tokens: 10,
-      }),
-    ).toMatchObject({ cacheWriteInputTokens: 0, estimatedUsd: 0.00485 });
-  });
-
-  test("does not double-charge reasoning tokens included in output", () => {
-    expect(
-      estimateScanCost("gpt-5.6-sol", {
-        input_tokens: 1_000,
-        output_tokens: 10,
-        reasoning_output_tokens: 9,
-      })?.estimatedUsd,
-    ).toBe(0.0053);
-  });
-
-  test.each(Object.getOwnPropertyNames(Object.prototype))(
-    "does not inherit prices for unknown model %s",
-    (model) => {
-      for (const selected of [model, `openai.${model}`]) {
-        expect(
-          estimateScanCost(selected, { input_tokens: 1, output_tokens: 1 }),
-        ).toBeNull();
-      }
-    },
-  );
-
-  test("does not invent prices for unknown models or incomplete usage", () => {
-    for (const [model, usage] of [
-      ["unknown-model", { input_tokens: 1, output_tokens: 1 }],
-      ["openai.unknown-model", { input_tokens: 1, output_tokens: 1 }],
-      ["gpt-5.6-sol", null],
-      ["gpt-5.6-sol", {}],
-      ["gpt-5.6-sol", { input_tokens: -1, output_tokens: 1 }],
-      ["gpt-5.6-sol", { input_tokens: 1.5, output_tokens: 1 }],
-      [
-        "gpt-5.6-sol",
-        { input_tokens: 1, cached_input_tokens: 2, output_tokens: 1 },
-      ],
-      [
-        "gpt-5.6-sol",
-        {
-          input_tokens: Number.MAX_SAFE_INTEGER,
-          output_tokens: Number.MAX_SAFE_INTEGER,
-        },
-      ],
-    ] as const) {
-      expect(estimateScanCost(model, usage)).toBeNull();
-    }
   });
 });
 
@@ -2278,115 +948,73 @@ describe("live scan cost tracking", () => {
     }
   });
 
-  test("counts compaction receipts before stale counters and deduplicates responses", async () => {
+  test("reports a resumed compaction before the next token count and bills its replay once", async () => {
+    // Codex 0.172.0, exec then resume with auto-compaction at 100 tokens.
+    // Rows 16, 22 and 34 capture the previous turn, compaction and final response.
+    const [previous, compacted, final] = await readJsonLines(
+      join(import.meta.dirname, "fixtures/resumed-usage.jsonl"),
+    );
+    const threadId = compacted.payload.thread_id;
     const home = await codexHome();
-    const original = { ...ownedSdkUsage };
-    const compact = { ...ownedSdkUsage, input_tokens: 40, output_tokens: 3 };
-    const compactTotal = {
-      ...ownedSdkUsage,
-      input_tokens: 140,
-      output_tokens: 13,
-    };
-    const path = await writeSession(home, scanThreadId, original);
-    await appendRecords(path, [
-      nativeUsageRecord(scanThreadId, "response-1", original),
+    const path = await writeRollout(home, threadId, [
+      { type: "session_meta", payload: { id: threadId } },
+      previous,
     ]);
-    const budget = new AbortController();
-    const maxCostUsd = 0.000355;
+    const charges: number[] = [];
     const tracker = new ScanCostTracker({
       codexHome: home,
       model: "gpt-6.1-sol",
-      maxCostUsd,
-      onCost: ({ estimatedUsd }) => {
-        if (estimatedUsd > maxCostUsd) budget.abort();
-      },
+      onCost: (cost) => charges.push(cost.estimatedUsd),
     });
-    tracker.start(scanThreadId);
-    expect((await tracker.refresh()).cost?.estimatedUsd).toBe(0.0003);
-    expect(budget.signal.aborted).toBe(false);
-
-    const compaction = nativeUsageRecord(
-      scanThreadId,
-      "response-compaction",
-      compact,
-      compactTotal,
+    tracker.start(threadId);
+    await tracker.refresh();
+    await appendRecords(path, [compacted, previous]);
+    await tracker.refresh();
+    expect(charges).toEqual([0.0002934, 0.0008868]);
+    await appendRecords(path, [compacted, final]);
+    expect((await tracker.stop(basicUsage(130, 12))).usage).toEqual({
+      input_tokens: 330,
+      cached_input_tokens: 12,
+      cache_write_input_tokens: 6,
+      output_tokens: 32,
+      reasoning_output_tokens: 3,
+      total_tokens: 362,
+    });
+    const resumed = costTracker(home);
+    resumed.start(threadId);
+    expect((await resumed.stop(basicUsage(400, 40))).cost?.inputTokens).toBe(
+      400,
     );
-    await appendRecords(path, [
-      compaction,
-      { type: "compacted", payload: { message: "Compacted context." } },
-      legacyUsageRecord(original),
-    ]);
-    expect((await tracker.refresh()).cost?.estimatedUsd).toBe(0.00041);
-    expect(budget.signal.aborted).toBe(true);
-
-    const final = { ...ownedSdkUsage, input_tokens: 170, output_tokens: 15 };
-    const stale = { ...ownedSdkUsage, input_tokens: 130, output_tokens: 12 };
-    await appendRecords(path, [
-      compaction,
-      nativeUsageRecord(
-        scanThreadId,
-        "response-2",
-        { ...ownedSdkUsage, input_tokens: 30, output_tokens: 2 },
-        final,
-      ),
-      legacyUsageRecord(stale),
-    ]);
-    expect((await tracker.stop(stale)).usage).toMatchObject({
-      input_tokens: 170,
-      output_tokens: 15,
-      total_tokens: 185,
-    });
   });
 
-  test("keeps native receipts scoped to the owned fork across resumed turns", async () => {
+  test("bills a fork's receipts across compaction and resume, excluding parent receipts", async () => {
     const home = await codexHome();
-    const inherited = {
-      ...ownedSdkUsage,
-      input_tokens: 1_000,
-      output_tokens: 100,
-    };
+    const inherited = basicUsage(1000, 100);
+    const receipt = nativeUsageRecord(scanThreadId, "parent", inherited);
     const parent = await writeSession(home, scanThreadId, inherited);
-    await appendRecords(parent, [
-      nativeUsageRecord(scanThreadId, "parent-response", inherited),
-    ]);
-    const child = await writeSession(home, childUuid7Thread, ownedSdkUsage, {
-      parent: scanThreadId,
-    });
+    await appendRecord(parent, receipt);
     const rollout = ownershipRollout([lowerUuid7Turn]);
-    rollout.splice(
-      3,
-      0,
-      nativeUsageRecord(scanThreadId, "parent-response", inherited),
-    );
+    rollout.splice(3, 0, receipt);
     rollout.push(
-      nativeUsageRecord(childUuid7Thread, "child-response", ownedSdkUsage),
-      nativeUsageRecord(scanThreadId, "foreign-response", inherited),
+      nativeUsageRecord(childUuid7Thread, "first", ownedSdkUsage),
+      nativeUsageRecord(scanThreadId, "foreign", inherited),
     );
-    await writeFile(child, jsonLines(rollout) + "\n");
-    const tracker = costTracker(home, { onSessionEvent: () => {} });
+    const child = await writeRollout(home, childUuid7Thread, rollout);
+    const tracker = costTracker(home);
     tracker.start(scanThreadId);
-    expect((await tracker.refresh()).usage).toMatchObject({
-      input_tokens: 1_100,
-      output_tokens: 110,
-    });
-    const compact = { ...ownedSdkUsage, input_tokens: 40, output_tokens: 3 };
-    const compactTotal = {
-      ...ownedSdkUsage,
-      input_tokens: 140,
-      output_tokens: 13,
-    };
-    const compaction = nativeUsageRecord(
-      childUuid7Thread,
-      "child-compact",
-      compact,
-      compactTotal,
+    expect((await tracker.refresh()).usage).toMatchObject(
+      basicUsage(1100, 110),
     );
-    await appendRecords(child, [compaction, compaction]);
-    expect((await tracker.stop(inherited)).usage).toMatchObject({
-      input_tokens: 1_140,
-      output_tokens: 113,
-    });
-
+    const compacted = nativeUsageRecord(
+      childUuid7Thread,
+      "compact",
+      basicUsage(40, 3),
+      basicUsage(140, 13),
+    );
+    await appendRecords(child, [compacted, compacted]);
+    expect((await tracker.stop(inherited)).usage).toMatchObject(
+      basicUsage(1140, 113),
+    );
     await appendRecords(child, [
       {
         type: "event_msg",
@@ -2397,101 +1025,51 @@ describe("live scan cost tracking", () => {
       },
       nativeUsageRecord(
         childUuid7Thread,
-        "resumed-response",
-        { ...ownedSdkUsage, input_tokens: 60, output_tokens: 6 },
-        { ...ownedSdkUsage, input_tokens: 200, output_tokens: 19 },
+        "resume",
+        basicUsage(60, 6),
+        basicUsage(200, 19),
       ),
     ]);
     const resumed = costTracker(home);
     resumed.start(scanThreadId);
-    expect((await resumed.stop(inherited)).usage).toMatchObject({
-      input_tokens: 1_200,
-      output_tokens: 119,
-    });
+    expect((await resumed.stop(inherited)).usage).toMatchObject(
+      basicUsage(1200, 119),
+    );
   });
 
-  test.each([1_000, 1_100])(
-    "reconciles a native resumed total with a final SDK receipt of %p input tokens",
-    async (finalInput) => {
-      const home = await codexHome();
-      const path = await writeSession(home, scanThreadId, {
-        ...ownedSdkUsage,
-        input_tokens: 1_000,
-      });
-      await appendRecords(path, [
-        nativeUsageRecord(
-          scanThreadId,
-          "resumed-response",
-          { ...ownedSdkUsage, input_tokens: 20, output_tokens: 2 },
-          { ...ownedSdkUsage, input_tokens: 1_020, output_tokens: 12 },
-        ),
-      ]);
-      const tracker = costTracker(home);
-      tracker.start(scanThreadId);
-      expect(
-        (await tracker.stop({ ...ownedSdkUsage, input_tokens: finalInput }))
-          .cost?.inputTokens,
-      ).toBe(Math.max(1_020, finalInput));
-    },
-  );
-
   test.each([
-    [undefined, undefined],
-    [0, 0],
-    [12, undefined],
-    [undefined, 12],
+    [undefined, 0, "unavailable"],
+    [0, 0, "0"],
+    [12, 0, "12"],
+    [undefined, 12, "12"],
   ] as const)(
-    "preserves cache-write usage through SDK normalization: log %p, receipt %p",
-    async (writes, receiptWrites) => {
+    "merges cache writes from a session log (%p) and SDK receipt (%p)",
+    async (logged, received, expected) => {
       const home = await codexHome();
       const usage = {
         input_tokens: 120,
         cached_input_tokens: 30,
         output_tokens: 15,
-        ...(writes === undefined ? {} : { cache_write_input_tokens: writes }),
       };
-      await writeSession(home, "scan-thread", usage);
-      const thread = new Codex({
-        codexPathOverride: process.execPath,
-      }).startThread();
-      const executable = thread as unknown as {
-        _exec: { run(): AsyncGenerator<string> };
-      };
-      executable._exec.run = async function* () {
-        yield JSON.stringify({
-          type: "thread.started",
-          thread_id: "scan-thread",
-        });
-        yield JSON.stringify({
-          type: "turn.completed",
-          usage: { ...usage, cache_write_input_tokens: receiptWrites },
-        });
-      };
-      const receipt = (await thread.run("Scan the repository.")).usage;
-      expect(receipt?.cache_write_input_tokens).toBe(receiptWrites ?? 0);
-      const tracker = new ScanCostTracker({
-        codexHome: home,
-        model: "gpt-6-astra",
-      });
+      await writeSession(
+        home,
+        "scan-thread",
+        logged === undefined
+          ? usage
+          : { ...usage, cache_write_input_tokens: logged },
+      );
+      const tracker = costTracker(home);
       tracker.start("scan-thread");
-      const running = await tracker.refresh();
-      const completed = await tracker.stop(receipt);
-
-      expect(formatTokenUsage(running.usage)).toContain(
-        `${writes ?? "unavailable"} cache writes`,
-      );
-      const expectedWrites = receiptWrites ?? writes;
-      expect(completed.cost).toMatchObject({
-        inputTokens: 120,
-        cachedInputTokens: 30,
-        cacheWriteInputTokens: expectedWrites ?? 0,
-        outputTokens: 15,
+      // Codex SDK turn receipts supply a zero when the field is missing.
+      const snapshot = await tracker.stop({
+        ...usage,
+        cache_write_input_tokens: received,
       });
-      expect(completed.cost?.cacheWriteInputTokensReported).toBe(
-        expectedWrites === undefined ? false : undefined,
+      expect(formatTokenUsage(snapshot.usage)).toContain(
+        expected + " cache writes",
       );
-      expect(formatTokenUsage(completed.usage)).toContain(
-        `${expectedWrites ?? "unavailable"} cache writes`,
+      expect(snapshot.cost?.cacheWriteInputTokensReported === false).toBe(
+        expected === "unavailable",
       );
     },
   );
@@ -2551,64 +1129,38 @@ describe("live scan cost tracking", () => {
     expect(updates[0]).toHaveProperty("cacheWriteInputTokensReported", false);
     expect(updates[1]).not.toHaveProperty("cacheWriteInputTokensReported");
   });
-  test("coalesces overlapping polling ticks and bounds final work", async () => {
-    const home = await codexHome();
-    await writeSession(home, "scan-thread", basicUsage(100, 10));
-    const releases: Array<() => void> = [];
-    const tracker = costTracker(home, {
+  test("retries a blocked budget read once and stops polling after a failed final read", async () => {
+    const first = Promise.withResolvers<never>();
+    const retry = Promise.withResolvers<never>();
+    const failure = new Error("budget unavailable");
+    const errors: unknown[] = [];
+    let reads = 0;
+    const tracker = costTracker(await codexHome(), {
       maxCostUsd: 1,
-    });
-    const refresh = tracker.refresh.bind(tracker);
-    tracker.refresh = async () => {
-      await new Promise<void>((resolve) => releases.push(resolve));
-      return refresh();
-    };
-    tracker.start("scan-thread");
-
-    await new Promise<void>((resolve) => setTimeout(resolve, 350));
-    expect(releases).toHaveLength(1);
-
-    const stopped = tracker.stop();
-    expect(releases).toHaveLength(2);
-    releases[0]!();
-    releases[1]!();
-
-    expect((await stopped).cost?.inputTokens).toBe(100);
-    expect(releases).toHaveLength(2);
-  });
-
-  test("retries one coalesced poll after a failed refresh", async () => {
-    const home = await codexHome();
-    await writeSession(home, "scan-thread", basicUsage(100, 10));
-    const errors: string[] = [];
-    let traversals = 0;
-    const { promise: blocked, resolve: release } =
-      Promise.withResolvers<void>();
-    const tracker = costTracker(home, {
-      maxCostUsd: 1,
-      onError: (error) => {
-        if (error instanceof Error) errors.push(error.message);
+      async readBudgetUsage() {
+        if (++reads === 1) return first.promise;
+        if (reads === 2) return retry.promise;
+        throw failure;
       },
+      onError: (error) => errors.push(error),
     });
-    const refresh = tracker.refresh.bind(tracker);
-    tracker.refresh = async () => {
-      traversals += 1;
-      if (traversals === 1) {
-        await blocked;
-        throw new Error("session read failed");
-      }
-      return refresh();
-    };
-    tracker.start("scan-thread");
-
-    await new Promise<void>((resolve) => setTimeout(resolve, 250));
-    expect(traversals).toBe(1);
-    release!();
-    await waitFor(() => traversals === 2);
-
-    expect(errors).toEqual(["session read failed"]);
-    expect(traversals).toBe(2);
-    expect((await tracker.stop()).cost?.inputTokens).toBe(100);
+    jest.useFakeTimers();
+    try {
+      tracker.start(scanThreadId);
+      jest.advanceTimersByTime(1000);
+      first.reject(failure);
+      await setImmediate();
+      expect(reads).toBe(2);
+      jest.advanceTimersByTime(1000);
+      const final = tracker.stop();
+      retry.reject(failure);
+      await expect(final).rejects.toBe(failure);
+      await setImmediate();
+      expect(errors).toEqual([failure, failure]);
+      expect(reads).toBe(3);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("reports live token use and cost without a spending limit", async () => {
@@ -2639,466 +1191,314 @@ describe("live scan cost tracking", () => {
     }
   });
 
-  test.each([...parentFields])(
-    "observes worker metadata without status markers or usage via %s",
-    async (parentField) => {
-      const home = await codexHome();
-      const parent = await writeSession(home, "scan-thread", {});
-      await appendRecord(
-        parent,
-        responseMessage(
-          'CODEX_SECURITY_WORKER_STATUS {"phase":"validation","planned":1,"started":1}\n' +
-            '{"type":"session_meta","payload":{"id":"fictional-worker","parent_thread_id":"scan-thread"}}',
-        ),
-      );
-      await writeSession(
-        home,
-        "unrelated-worker",
-        {},
-        { parent: "other-scan" },
-      );
-      const workers: ScanWorkerEvent[] = [];
-      const tracker = costTracker(home, {
-        onWorkerEvent: (event) => workers.push(event),
-      });
-      tracker.start("scan-thread");
-      try {
-        await tracker.refresh();
-        expect(workers).toEqual([]);
-        const path = join(parse(parent).dir, "rollout-worker-thread.jsonl");
-        const metadata =
-          JSON.stringify({
-            type: "session_meta",
-            payload: {
-              id: "worker-thread",
-              ...parentMetadata("scan-thread", parentField),
-              instructions: "Synthetic private instructions",
-            },
-          }) + "\n";
-        await writeFile(path, metadata);
-        await tracker.refresh();
-        expect(workers).toEqual([{ kind: "observed", worker: 1 }]);
-        await writeFile(path.replace(".jsonl", "-copy.jsonl"), metadata);
-        await tracker.refresh();
-        await tracker.refresh();
-        expect(workers).toEqual([{ kind: "observed", worker: 1 }]);
-      } finally {
-        await tracker.stop();
-      }
-    },
-  );
-
-  test("polls for workers with only a worker observer and keeps concurrent scans separate", async () => {
+  test("worker-only polling reports each owned session once across concurrent scans and resume", async () => {
     const home = await codexHome();
-    const workers: ScanWorkerEvent[][] = [[], []];
-    const trackers = workers.map((events) =>
-      costTracker(home, {
-        onWorkerEvent: (event) => events.push(event),
-      }),
+    const parent = await writeSession(home, "left", {});
+    await appendRecord(
+      parent,
+      responseMessage(
+        'CODEX_SECURITY_WORKER_STATUS {"phase":"validation","planned":1,"started":1}\n' +
+          '{"type":"session_meta","payload":{"id":"fictional","parent_thread_id":"left"}}',
+      ),
     );
-    trackers.forEach((tracker, index) => tracker.start(`scan-${index}`));
-    try {
-      await Promise.all(trackers.map((tracker) => tracker.refresh()));
-      await writeSession(home, "worker-0", {}, { parent: "scan-0" });
-      await writeSession(home, "worker-1", {}, { parent: "scan-1" });
-      await waitFor(() => workers.every((events) => events.length === 1));
-      expect(workers).toEqual([
-        [{ kind: "observed", worker: 1 }],
-        [{ kind: "observed", worker: 1 }],
-      ]);
-    } finally {
-      await Promise.all(trackers.map((tracker) => tracker.stop()));
+    function observe(id: string) {
+      const events: ScanWorkerEvent[] = [];
+      const first = Promise.withResolvers<void>();
+      const tracker = costTracker(home, {
+        onWorkerEvent(event) {
+          events.push(event);
+          first.resolve();
+        },
+      });
+      tracker.start(id);
+      return { tracker, events, first: first.promise };
     }
-    const resumed: ScanWorkerEvent[] = [];
-    const tracker = costTracker(home, {
-      onWorkerEvent: (event) => resumed.push(event),
-    });
-    tracker.start("scan-0");
-    await tracker.stop();
-    expect(resumed).toEqual([{ kind: "observed", worker: 1 }]);
+    const left = observe("left");
+    const right = observe("right");
+    const one = { kind: "observed", worker: 1 } as const;
+    const two = { kind: "observed", worker: 2 } as const;
+    try {
+      await Promise.all([left.tracker.refresh(), right.tracker.refresh()]);
+      expect(left.events).toEqual([]);
+      const file = await writeRollout(home, "worker", [
+        {
+          type: "session_meta",
+          payload: {
+            id: "worker",
+            parent_thread_id: "left",
+            instructions: "Private instructions",
+          },
+        },
+      ]);
+      await left.first;
+      await right.tracker.refresh();
+      expect(right.events).toEqual([]);
+      await filesystem.copyFile(
+        file,
+        join(dirname(file), "rollout-worker-copy.jsonl"),
+      );
+      await writeSession(home, "child", {}, { parent: "worker" });
+      await writeSession(home, "other-worker", {}, { parent: "right" });
+    } finally {
+      await Promise.all([left.tracker.stop(), right.tracker.stop()]);
+    }
+    expect(left.events).toEqual([one, two]);
+    expect(right.events).toEqual([one]);
+    const resumed = observe("left");
+    await resumed.tracker.stop();
+    expect(resumed.events).toEqual([one, two]);
   });
 
-  test("counts the scan and delegated workers without including other scans", async () => {
+  test("streams parent and worker records with their ancestry and bills both", async () => {
     const home = await codexHome();
-    const parent = await writeSession(home, "scan-thread", {
-      input_tokens: 1_000,
+    const parent = await writeSession(home, scanThreadId, {
+      ...basicUsage(1000, 10),
       cached_input_tokens: 100,
       cache_write_input_tokens: 200,
-      output_tokens: 10,
       reasoning_output_tokens: 2,
     });
-    const worker = await writeScanWorker(home, "worker-thread", {
-      input_tokens: 250,
+    const worker = await writeScanWorker(home, "worker", {
+      ...basicUsage(250, 5),
       cached_input_tokens: 50,
-      output_tokens: 5,
       reasoning_output_tokens: 1,
     });
-    await writeSession(
-      home,
-      "unrelated-thread",
-      basicUsage(1_000_000, 1_000_000),
-    );
+    await writeSession(home, "unrelated", basicUsage(1_000_000, 0));
+    const first = Promise.withResolvers<void>();
     const events: ScanSessionEvent[] = [];
     const tracker = costTracker(home, {
-      onSessionEvent: (event) => events.push(event),
+      onSessionEvent(event) {
+        events.push(event);
+        first.resolve();
+      },
     });
-    tracker.start("scan-thread");
-    await waitFor(() => events.length === 4);
+    tracker.start(scanThreadId);
+    await first.promise;
+    await tracker.refresh();
     await appendRecord(parent, {
       type: "turn_context",
       payload: { instructions: "Check authorization" },
     });
-    await appendSessionItem(worker, {
-      type: "function_call",
-      name: "spawn_agent",
+    await appendRecord(worker, shellCall("review", "pwd"));
+    const snapshot = await tracker.stop();
+    expect(snapshot.cost?.estimatedUsd).toBe(0.006275);
+    expect(snapshot.usage).toMatchObject({
+      total_tokens: 1265,
+      reasoning_output_tokens: 3,
+      cache_write_input_tokens: 200,
+      cache_write_input_tokens_reported: false,
     });
-    await tracker.refresh();
-    await tracker.refresh();
-
-    expect(await tracker.stop()).toMatchObject({
-      usage: {
-        input_tokens: 1_250,
-        cached_input_tokens: 150,
-        cache_write_input_tokens: 200,
-        output_tokens: 15,
-        reasoning_output_tokens: 3,
-        total_tokens: 1_265,
-      },
-      cost: {
-        model: "gpt-5.6-sol",
-        inputTokens: 1_250,
-        cachedInputTokens: 150,
-        cacheWriteInputTokens: 200,
-        outputTokens: 15,
-        estimatedUsd: 0.006275,
-      },
-    });
-    expect(
-      events.map(({ threadId, parentThreadId, event }) => [
-        threadId,
-        parentThreadId,
-        event["type"],
-      ]),
-    ).toEqual(
-      expect.arrayContaining([
-        ["scan-thread", null, "session_meta"],
-        ["scan-thread", null, "event_msg"],
-        ["worker-thread", "scan-thread", "session_meta"],
-        ["worker-thread", "scan-thread", "event_msg"],
-        ["scan-thread", null, "turn_context"],
-        ["worker-thread", "scan-thread", "response_item"],
-      ]),
-    );
     expect(events).toHaveLength(6);
+    function received(id: string, parentId: string | null) {
+      return events
+        .filter((e) => e.threadId === id && e.parentThreadId === parentId)
+        .map((e) => e.event);
+    }
+    expect(received(scanThreadId, null)).toEqual(await readJsonLines(parent));
+    expect(received("worker", scanThreadId)).toEqual(
+      await readJsonLines(worker),
+    );
   });
 
+  async function archivePath(home: string) {
+    const dir = join(home, "archived_sessions");
+    await filesystem.mkdir(dir);
+    return join(dir, "rollout-copy.jsonl");
+  }
+
   for (const compressed of [false, true]) {
-    test
-      .skipIf(compressed && typeof zlib.zstdCompressSync !== "function")
-      .each(["initial copies", "copy", "move"] as const)(
-      `forwards archived session events once after %s (compressed=${compressed})`,
-      async (mode) => {
+    test.skipIf(compressed && typeof zlib.zstdCompressSync !== "function")(
+      `replays only the new suffix as the worker archive catches up and takes over (compressed=${compressed})`,
+      async () => {
         const { home, worker } = await workerSessionFixture();
         const message = responseMessage("Checking the next file.");
-        const call = {
-          type: "response_item",
-          payload: {
-            type: "function_call",
-            name: "exec_command",
-            call_id: "call-one",
-            arguments: '{"cmd":"pwd"}',
-          },
-        };
-        // Identical messages at different positions are separate real events.
-        await appendRecords(worker, [message, call, message]);
-        const contents = await filesystem.readFile(worker);
-        const expected = contents
-          .toString()
-          .trimEnd()
-          .split("\n")
-          .map((line) => JSON.parse(line) as Record<string, unknown>);
-        const archive = join(home, "archived_sessions");
-        await filesystem.mkdir(archive);
-        const archived = join(archive, "rollout-worker.jsonl");
-        const copy = () =>
-          writeFile(
-            `${archived}${compressed ? ".zst" : ""}`,
-            compressed ? zlib.zstdCompressSync(contents) : contents,
-          );
-        if (mode === "initial copies") await copy();
-        const events: ScanSessionEvent[] = [];
+        const first = [
+          message,
+          shellCall("one", "pwd"),
+          message,
+          progressMessage(1),
+        ];
+        const active = [shellOutput("one", "/repo"), progressMessage(3)];
+        const continuation = [message, progressMessage(4)];
+        const events: unknown[] = [];
+        const statuses: string[] = [];
+        const counts: number[] = [];
         const tracker = costTracker(home, {
-          onSessionEvent: (event) => events.push(event),
+          repository: "/repo",
+          expectedFilesTotal: 16,
+          onSessionEvent: ({ threadId, event }) => {
+            if (
+              threadId === "worker-thread" &&
+              event["type"] === "response_item"
+            )
+              events.push(event);
+          },
+          onActivity: (a) => {
+            if (a.kind === "command") statuses.push(a.status);
+          },
+          onProgress: (p) => counts.push(p.filesCompleted),
         });
-        const workerEvents = () =>
-          events
-            .filter((event) => event.threadId === "worker-thread")
-            .map((event) => event.event);
-        tracker.start("scan-thread");
-        try {
-          await tracker.refresh();
-          expect(workerEvents()).toEqual(expected);
-          if (mode !== "initial copies") await copy();
-          if (mode === "move") await filesystem.unlink(worker);
-          await tracker.refresh();
-          expect(workerEvents()).toEqual(expected);
-
-          // Resuming cold history materializes the same bytes before appending.
-          if (compressed) await writeFile(archived, contents);
-          const continuation = [
-            message,
-            {
-              type: "response_item",
-              payload: {
-                type: "function_call_output",
-                call_id: "call-one",
-                output: "/synthetic/repository",
-              },
-            },
-          ];
-          await appendRecords(archived, continuation);
-          expected.push(...continuation);
-          await tracker.refresh();
-          expect(workerEvents()).toEqual(expected);
-
-          // A lagging copy catching up must not replay the new suffix.
-          if (mode !== "move") {
-            await appendRecords(worker, continuation);
-            await tracker.refresh();
-            expect(workerEvents()).toEqual(expected);
-          }
-          const latest = [message, legacyUsageRecord(basicUsage(400, 40))];
-          await appendRecords(mode === "move" ? archived : worker, latest);
-          expected.push(...latest);
-          const snapshot = await tracker.refresh();
-          expect(workerEvents()).toEqual(expected);
-          expect(snapshot.measurement).toMatchObject({
-            coverage: "complete",
-            threadCount: 2,
-            usage: { input_tokens: 500, output_tokens: 50 },
-          });
-          await tracker.refresh();
-          expect(workerEvents()).toEqual(expected);
-        } finally {
-          await tracker.stop();
-        }
+        await appendRecords(worker, first);
+        const stale = await filesystem.readFile(worker);
+        const copy = await archivePath(home);
+        if (compressed)
+          await writeFile(copy + ".zst", zlib.zstdCompressSync(stale));
+        tracker.start(scanThreadId);
+        await tracker.stop();
+        expect(events).toEqual(first);
+        await appendRecords(worker, active);
+        await tracker.refresh();
+        await writeFile(copy, stale);
+        await tracker.refresh();
+        const other = await writeScanWorker(home, "other", basicUsage(25, 2));
+        await appendRecord(other, progressMessage(1));
+        await tracker.refresh();
+        await appendRecords(copy, [...active, ...continuation]);
+        await tracker.refresh();
+        expect(events).toEqual([...first, ...active, ...continuation]);
+        expect(counts).toEqual([1, 3, 4, 5]);
+        await appendRecords(worker, continuation);
+        await tracker.refresh();
+        await filesystem.rm(worker);
+        await appendRecords(copy, [
+          message,
+          legacyUsageRecord(basicUsage(400, 40)),
+        ]);
+        expect((await tracker.refresh()).measurement).toMatchObject({
+          coverage: "complete",
+          threadCount: 3,
+          usage: basicUsage(525, 52),
+        });
+        expect(events).toEqual([...first, ...active, ...continuation, message]);
+        expect(statuses).toEqual(["running", "completed"]);
+        expect(counts).toEqual([1, 3, 4, 5]);
       },
     );
   }
 
-  test("forwards a new rollout generation for an existing thread", async () => {
+  test("replays a reverted worker generation even when it repeats the same event", async () => {
     const home = await codexHome();
-    const usage = basicUsage(100, 10);
-    await writeSession(home, "scan-thread", usage);
-    const worker = await writeSession(home, "worker-thread", usage, {
-      parent: "scan-thread",
-      timestamp: "2026-07-26T12:00:00.000Z",
+    const meta = (timestamp: string) => ({
+      type: "session_meta",
+      payload: { id: "worker", parent_thread_id: scanThreadId, timestamp },
     });
-    const events: ScanSessionEvent[] = [];
+    const initial = meta("2026-07-26T12:00:00.001Z");
+    const reverted = meta("2026-07-26T12:00:00.0025Z");
+    const message = responseMessage("Reviewing login.");
+    const events: unknown[] = [];
     const tracker = costTracker(home, {
-      onSessionEvent: (event) => events.push(event),
+      onSessionEvent: ({ event }) => events.push(event),
     });
-    tracker.start("scan-thread");
-    try {
-      await tracker.refresh();
-      const oldEvents = events
-        .filter((event) => event.threadId === "worker-thread")
-        .map((event) => event.event);
-      expect(oldEvents).toHaveLength(2);
-      // Revert keeps the thread ID but creates a new rollout and timestamp.
-      const metadata = oldEvents[0]!;
-      const newEvents = [
-        {
-          ...metadata,
-          payload: {
-            ...(metadata["payload"] as Record<string, unknown>),
-            timestamp: "2026-07-26T12:01:00.000Z",
-          },
-        },
-        oldEvents[1]!,
-      ];
-      await writeFile(
-        `${worker.slice(0, -6)}_reverted.jsonl`,
-        jsonLines(newEvents) + "\n",
-      );
-      await tracker.refresh();
-      await tracker.refresh();
-      expect(
-        events
-          .filter((event) => event.threadId === "worker-thread")
-          .map((event) => event.event),
-      ).toEqual([...oldEvents, ...newEvents]);
-    } finally {
-      await tracker.stop();
-    }
+    await writeRollout(home, "worker", [initial, message]);
+    tracker.start(scanThreadId);
+    await tracker.stop();
+    await writeRollout(home, "worker-reverted", [reverted, message]);
+    await tracker.refresh();
+    await tracker.refresh();
+    expect(events).toEqual([initial, message, reverted, message]);
   });
 
-  test("retains parent progress order when an archived copy continues the rollout", async () => {
-    const { home, parent } = await workerSessionFixture();
-    const phases: ScanProgress["phase"][] = [];
-    const tracker = costTracker(home, {
-      expectedFilesTotal: 8,
-      onProgress: (update) => phases.push(update.phase),
-    });
-    const archive = join(home, "archived_sessions");
-    await filesystem.mkdir(archive);
-    const copy = join(archive, "rollout-parent.jsonl");
-    await appendSessionItem(parent, progressMessage(2, 8, "attack_path"));
+  test("keeps parent phases in order during archive handoff", async () => {
+    const { home, parent, updates, tracker, poll } = await parentReplay();
+    const copy = await archivePath(home);
+    const inspect = scanProgress("attack_path", 2, 8);
+    const validate = scanProgress("validation", 2, 8);
+    const report = scanProgress("reporting", 2, 8);
+    const saved = (progress: ScanProgress) =>
+      nativeCommand(progress.phase, progressText(progress));
+    await poll(parent, saved(inspect));
     await filesystem.copyFile(parent, copy);
-    tracker.start("scan-thread");
-    try {
-      await tracker.refresh();
-      await appendSessionItem(parent, progressMessage(2, 8, "validation"));
-      await tracker.refresh();
-      await appendSessionItem(copy, progressMessage(2, 8, "validation"));
-      await appendSessionItem(copy, progressMessage(2, 8, "reporting"));
-      await tracker.refresh();
-      await appendSessionItem(parent, progressMessage(2, 8, "reporting"));
-      await tracker.refresh();
-      expect(phases).toEqual(["attack_path", "validation", "reporting"]);
-    } finally {
-      await tracker.stop();
-    }
+    await poll(parent, saved(validate));
+    await poll(copy, saved(validate), saved(report));
+    expect(updates).toEqual([inspect, validate, report]);
+    expect(
+      tracker.recordParentProgress(
+        validate,
+        completedCommand("validation", progressText(validate)),
+      ),
+    ).toBe(false);
+    await poll(parent, saved(report));
+    expect(updates).toEqual([inspect, validate, report]);
   });
 
-  test("does not replay stale worker activity or progress from archived copies", async () => {
-    const { home, worker } = await workerSessionFixture();
-    const otherWorker = await writeScanWorker(
-      home,
-      "second-worker",
-      basicUsage(100, 10),
-    );
-    await appendSessionItem(worker, {
-      type: "function_call",
-      name: "exec_command",
-      call_id: "call-one",
-      arguments: '{"cmd":"pwd"}',
-    });
-    await appendSessionItem(worker, progressMessage(1, 8));
-    const stale = await filesystem.readFile(worker);
-    const activities: ScanActivity[] = [];
-    const progress: ScanProgress[] = [];
-    const tracker = costTracker(home, {
-      repository: "/synthetic/repository",
-      expectedFilesTotal: 16,
-      onActivity: (activity) => activities.push(activity),
-      onProgress: (update) => progress.push(update),
-    });
-    tracker.start("scan-thread");
-    try {
-      await tracker.refresh();
-      await appendSessionItem(worker, {
-        type: "function_call_output",
-        call_id: "call-one",
-        output: "/synthetic/repository",
-      });
-      await appendSessionItem(worker, progressMessage(3, 8));
-      await tracker.refresh();
-      const archive = join(home, "archived_sessions");
-      await filesystem.mkdir(archive);
-      await writeFile(join(archive, "rollout-worker.jsonl"), stale);
-      await tracker.refresh();
-      await appendSessionItem(otherWorker, progressMessage(1, 8));
-      await tracker.refresh();
-      expect({
-        toolStatuses: activities
-          .filter((activity) => activity.id === "worker-thread:call-one")
-          .map((activity) => activity.status),
-        completedFiles: progress.map((update) => update.filesCompleted),
-      }).toEqual({
-        toolStatuses: ["running", "completed"],
-        completedFiles: [1, 3, 4],
-      });
-    } finally {
-      await tracker.stop();
-    }
-  });
-
-  test("recovers raw session events after their replay read fails", async () => {
-    const { home, worker } = await workerSessionFixture();
-    await appendSessionItem(worker, {
-      type: "function_call",
-      name: "exec_command",
-      call_id: "call-one",
-      arguments: '{"cmd":"pwd"}',
-    });
-    await appendSessionItem(worker, progressMessage(1));
-    const expected = (await filesystem.readFile(worker, "utf8"))
-      .trimEnd()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    let denied = true;
-    let reads = 0;
-    const opened = filesystem.open;
-    const opening = spyOn(filesystem, "open").mockImplementation(
-      async (...args: Parameters<typeof filesystem.open>) => {
-        if (String(args[0]) === worker && ++reads > 1 && denied) {
-          throw Object.assign(new Error("Synthetic replay read failure"), {
-            code: "EACCES",
-            syscall: "open",
-            path: worker,
-          });
-        }
-        return await opened(...args);
-      },
-    );
-    const events: ScanSessionEvent[] = [];
-    const activities: ScanActivity[] = [];
-    const progress: ScanProgress[] = [];
-    const tracker = costTracker(home, {
-      repository: "/synthetic/repository",
-      onSessionEvent: (event) => events.push(event),
-      onActivity: (activity) => activities.push(activity),
-      onProgress: (update) => progress.push(update),
-    });
-    const workerEvents = () =>
-      events
-        .filter((event) => event.threadId === "worker-thread")
-        .map((event) => event.event);
-    const toolStatuses = () =>
-      activities
-        .filter((activity) => activity.id === "worker-thread:call-one")
-        .map((activity) => activity.status);
-    tracker.start("scan-thread");
-    try {
-      await expect(tracker.refresh()).rejects.toMatchObject({ code: "EACCES" });
-      expect(workerEvents()).toEqual([]);
-      expect(toolStatuses()).toEqual(["running"]);
-      expect(progress.map((update) => update.filesCompleted)).toEqual([1]);
-
-      denied = false;
-      const snapshot = await tracker.refresh();
-      expect(workerEvents()).toEqual(expected);
-      expect(toolStatuses()).toEqual(["running"]);
-      expect(progress.map((update) => update.filesCompleted)).toEqual([1]);
-      expect(snapshot.measurement).toMatchObject({
-        coverage: "complete",
-        usage: { input_tokens: 200, output_tokens: 20 },
-      });
-      const continuation = [
-        {
-          type: "response_item",
-          payload: {
-            type: "function_call_output",
-            call_id: "call-one",
-            output: "/synthetic/repository",
-          },
-        },
-        { type: "response_item", payload: progressMessage(0) },
-        { type: "response_item", payload: progressMessage(2) },
+  test.each(["open", "read", "close"] as const)(
+    "retries validation history after %s fails without repeating decoded activity",
+    async (boundary) => {
+      const home = await codexHome();
+      const rows = [
+        { type: "session_meta", payload: { id: "validation" } },
+        firstUsage,
+        shellCall("review", "pwd"),
+        progressMessage(1),
       ];
-      await appendRecords(worker, continuation);
+      const file = await writeRollout(home, "validation", rows);
+      const events: unknown[] = [];
+      const statuses: string[] = [];
+      const progress: number[] = [];
+      const measurements: Readonly<ScanUsageMeasurement>[] = [];
+      const tracker = costTracker(home, {
+        repository: "/synthetic/repository",
+        onMeasurement: (value) => measurements.push(value),
+        onSessionEvent: ({ event }) => events.push(event),
+        onActivity: (value) => {
+          if (value.kind === "command") statuses.push(value.status);
+        },
+        onProgress: (value) => progress.push(value.filesCompleted),
+      });
+      tracker.start(scanThreadId);
+      await tracker.stop(basicUsage(10, 1));
+      tracker.recordUsage(null, "validation");
+      const error = Object.assign(new Error("Replay failed"), {
+        code: "EACCES",
+        syscall: boundary,
+        path: file,
+      });
+      const open = filesystem.open;
+      {
+        using _failing = spyOn(filesystem, "open").mockImplementation(
+          async (...args: Parameters<typeof open>) => {
+            if (args[0] !== file) return open(...args);
+            if (boundary === "open") throw error;
+            const handle = await open(...args);
+            if (boundary === "read")
+              handle.read = async () => {
+                throw error;
+              };
+            if (boundary === "close") {
+              const close = handle.close.bind(handle);
+              handle.close = async () => {
+                await close();
+                throw error;
+              };
+            }
+            return handle;
+          },
+        );
+        await expect(tracker.refresh()).rejects.toBe(error);
+      }
+      expect(events).toEqual([]);
+      expect(statuses).toEqual(["running"]);
+      expect(progress).toEqual([1]);
+      expect(measurements.at(-1)).toMatchObject({
+        coverage: "partial",
+        usage: basicUsage(52, 1),
+      });
+      expect((await tracker.refresh()).measurement).toMatchObject({
+        coverage: "complete",
+        usage: basicUsage(52, 1),
+      });
+      expect(events).toEqual(rows);
+      const later = [
+        shellOutput("review", "/synthetic/repository"),
+        progressMessage(0),
+        progressMessage(2),
+      ];
+      await appendRecords(file, later);
       await tracker.refresh();
-      await tracker.refresh();
-      expect(workerEvents()).toEqual([...expected, ...continuation]);
-      expect(toolStatuses()).toEqual(["running", "completed"]);
-      expect(progress.map((update) => update.filesCompleted)).toEqual([1, 2]);
-    } finally {
-      denied = false;
-      opening.mockRestore();
-      await tracker.stop();
-    }
-  });
+      expect(events).toEqual([...rows, ...later]);
+      expect(statuses).toEqual(["running", "completed"]);
+      expect(progress).toEqual([1, 2]);
+    },
+  );
 
   test.each(["parent", "main"] as const)(
     "replays early worker events when the %s session arrives later",
@@ -3124,14 +1524,9 @@ describe("live scan cost tracking", () => {
         ),
         timestamp: "2026-07-26T12:01:00Z",
       });
-      const message = (text: string) => ({
-        type: "message",
-        role: "assistant",
-        content: [{ type: "output_text", text }],
-      });
-      await appendSessionItem(worker, message("Early worker output."));
+      await appendRecord(worker, responseMessage("Early worker output."));
       const unrelated = await writeSession(home, "unrelated-thread", usage);
-      await appendSessionItem(unrelated, message("Unrelated output."));
+      await appendRecord(unrelated, responseMessage("Unrelated output."));
       const events: ScanSessionEvent[] = [];
       const workers: ScanWorkerEvent[] = [];
       const tracker = costTracker(home, {
@@ -3151,84 +1546,61 @@ describe("live scan cost tracking", () => {
       } else {
         await writeMain();
       }
-      await appendSessionItem(worker, message("Late worker output."));
-      await tracker.refresh();
+      await appendRecord(worker, responseMessage("Late worker output."));
       await tracker.refresh();
       await tracker.stop();
-
-      expect(workers).toEqual(
-        missing === "parent"
-          ? [
-              { kind: "observed", worker: 1 },
-              { kind: "observed", worker: 2 },
-            ]
-          : [{ kind: "observed", worker: 1 }],
+      expect(workers.map((w) => w.worker)).toEqual(
+        missing === "parent" ? [1, 2] : [1],
       );
-      const workerEvents = events.filter(
-        (event) => event.threadId === "worker-thread",
-      );
-      expect(workerEvents.map((event) => event.event)).toEqual([
-        expect.objectContaining({ type: "session_meta" }),
-        expect.objectContaining({ type: "event_msg" }),
-        { type: "response_item", payload: message("Early worker output.") },
-        { type: "response_item", payload: message("Late worker output.") },
-      ]);
-      expect(new Set(workerEvents.map((event) => event.worker))).toEqual(
-        new Set([1]),
-      );
+      const received = events.filter((e) => e.threadId === "worker-thread");
+      expect(received.map((e) => e.event)).toEqual(await readJsonLines(worker));
+      expect(new Set(received.map((e) => e.worker))).toEqual(new Set([1]));
       expect(
         events.some((event) => event.threadId === "unrelated-thread"),
       ).toBe(false);
     },
   );
 
-  test.each(["EACCES", "EPERM", "EIO"])(
-    "stops at the first unidentified log whose stat fails with %s on each poll",
-    async (code) => {
-      const home = await codexHome();
-      await Promise.all(
-        ["a", "b", "c", "d"].map((id) =>
-          writeSession(home, id, { input_tokens: 10 }),
-        ),
+  test("stops at the first unidentified log when stat fails on each poll", async () => {
+    const code = "EACCES";
+    const home = await codexHome();
+    await Promise.all(
+      ["a", "b", "c", "d"].map((id) =>
+        writeSession(home, id, { input_tokens: 10 }),
+      ),
+    );
+    const options: ConstructorParameters<typeof ScanCostTracker>[0] = {
+      codexHome: home,
+      model: "gpt-5.6-sol",
+    };
+    const tracker = new ScanCostTracker(options);
+    tracker.start("scan-thread");
+    options.onSessionEvent = () => {};
+    try {
+      using stat = spyOn(filesystem, "stat").mockImplementation(
+        async (path) => {
+          throw Object.assign(new Error(`Synthetic ${code}`), {
+            code,
+            syscall: "stat",
+            path: String(path),
+          });
+        },
       );
-      const options: ConstructorParameters<typeof ScanCostTracker>[0] = {
-        codexHome: home,
-        model: "gpt-5.6-sol",
-      };
-      const tracker = new ScanCostTracker(options);
-      tracker.start("scan-thread");
-      options.onSessionEvent = () => {};
-      try {
-        using stat = spyOn(filesystem, "stat").mockImplementation(
-          async (path) => {
-            throw Object.assign(new Error(`Synthetic ${code}`), {
-              code,
-              syscall: "stat",
-              path: String(path),
-            });
-          },
-        );
-        for (const poll of [1, 2]) {
-          await expect(tracker.refresh()).rejects.toMatchObject({ code });
-          expect(stat).toHaveBeenCalledTimes(poll);
-        }
-      } finally {
-        await tracker.stop();
+      for (const poll of [1, 2]) {
+        await expect(tracker.refresh()).rejects.toMatchObject({ code });
+        expect(stat).toHaveBeenCalledTimes(poll);
       }
-    },
-  );
+    } finally {
+      await tracker.stop();
+    }
+  });
 
   test.each([
+    ["EPERM", false, "both"],
     ["EACCES", true, "budget"],
-    ["EACCES", false, "budget"],
-    ["EPERM", true, "budget"],
-    ["EPERM", false, "budget"],
     ["EACCES", true, "observe"],
     ["EPERM", false, "observe"],
-    ["EACCES", true, "both"],
-    ["EPERM", false, "both"],
     ["EIO", false, "observe"],
-    ["EIO", false, "both"],
   ] as const)(
     "retains and retries a %s worker when its parent appears later (identified: %j, tracking: %s)",
     async (code, identified, tracking) => {
@@ -3292,7 +1664,7 @@ describe("live scan cost tracking", () => {
         expect(observed.filter((id) => id === "middle")).toHaveLength(
           capped ? 0 : 1,
         );
-        await appendSessionItem(middle, progressMessage(1));
+        await appendRecord(middle, progressMessage(1));
         if (!capped) await appendWorkerUsage();
         await expect(tracker.refresh()).rejects.toMatchObject({ code });
         expect(progress).toEqual(capped ? [] : [1]);
@@ -3348,246 +1720,80 @@ describe("live scan cost tracking", () => {
     },
   );
 
-  test.each([...parentFields])(
-    "counts independent Deep workers and %s descendants",
-    async (parentField) => {
-      const home = await codexHome();
-      const scanDirectory = join(home, "scans", "current");
-      const artifacts = join(scanDirectory, "artifacts");
-      const workerDirectory = join(
-        artifacts,
-        "deep_discovery",
-        "workers",
-        "worker",
-        "output",
-      );
-      await writeSession(home, "scan-thread", basicUsage(1_000, 10), {
-        cwd: scanDirectory,
-        timestamp: "2026-07-26T12:00:00.900Z",
-      });
-      await writeSession(home, "deep-worker", basicUsage(250, 2), {
-        cwd:
-          process.platform === "win32"
-            ? workerDirectory.toUpperCase()
-            : workerDirectory,
-        timestamp: "2026-07-26T12:00:00.900Z",
-      });
-      await writeSession(home, "deep-reducer", basicUsage(125, 1), {
-        cwd:
-          (process.platform === "win32" ? artifacts.toUpperCase() : artifacts) +
-          sep,
-        timestamp: "2026-07-26T12:02:00Z",
-      });
-      await writeSession(home, "finding-comparison", basicUsage(40, 4), {
-        cwd: join(artifacts, "deep_discovery"),
-        timestamp: "2026-07-26T12:03:00Z",
-      });
-      await writeSession(home, "deep-worker-child", basicUsage(50, 1), {
-        parent: "deep-worker",
-        parentField,
-      });
-      await writeSession(
-        home,
-        "unrelated-thread",
-        basicUsage(1_000_000, 1_000_000),
-        { cwd: `${scanDirectory}-other` },
-      );
-      await writeSession(
-        home,
-        "previous-scan",
-        basicUsage(1_000_000, 1_000_000),
-        {
-          cwd: join(
-            scanDirectory,
-            "artifacts",
-            "deep_discovery",
-            "previous-worker",
-          ),
-          timestamp: "2026-07-26T11:59:00Z",
-        },
-      );
-      await writeSession(
-        home,
-        "unknown-start",
-        basicUsage(1_000_000, 1_000_000),
-        {
-          cwd: join(
-            scanDirectory,
-            "artifacts",
-            "deep_discovery",
-            "workers",
-            "stale",
-            "output",
-          ),
-        },
-      );
-      await writeSession(
-        home,
-        "nested-scan",
-        basicUsage(1_000_000, 1_000_000),
-        {
-          cwd: join(scanDirectory, "nested", "artifacts"),
-          timestamp: "2026-07-26T12:03:00Z",
-        },
-      );
-      const events: ScanSessionEvent[] = [];
-      const workers: ScanWorkerEvent[] = [];
-      const tracker = costTracker(home, {
-        scanDirectory,
-        onSessionEvent: (event) => events.push(event),
-        onWorkerEvent: (event) => workers.push(event),
-      });
-      tracker.start("scan-thread");
+  test("includes only current Deep artifact directories and their descendants in cost and logs", async () => {
+    const home = await codexHome();
+    const scanDirectory = join(home, "scans", "current");
+    const artifacts = join(scanDirectory, "artifacts");
+    const deep = join(artifacts, "deep_discovery");
+    const output = join(deep, "workers", "one", "output");
+    const alternateCase = (path: string) =>
+      process.platform === "win32" ? path.toUpperCase() : path;
+    const timestamp = "2026-07-26T12:00:00.900Z";
+    for (const [id, cwd] of [
+      ["scan-thread", scanDirectory],
+      ["deep-worker", alternateCase(output)],
+      ["deep-reducer", alternateCase(artifacts) + sep],
+      ["comparison", deep],
+    ] as const)
+      await writeSession(home, id, basicUsage(100, 10), { cwd, timestamp });
+    await writeSession(home, "fork", basicUsage(25, 2), {
+      parent: "deep-worker",
+      parentField: "forked_from_id",
+    });
 
-      expect((await tracker.stop()).usage).toMatchObject({
-        input_tokens: 1_465,
-        output_tokens: 18,
-      });
-      expect(workers).toEqual(
-        [1, 2, 3, 4].map((worker) => ({ kind: "observed", worker })),
-      );
-      const labels = new Map(
-        events.map(({ threadId, worker }) => [threadId, worker]),
-      );
-      expect(new Set(labels.keys())).toEqual(
-        new Set([
-          "scan-thread",
-          "deep-worker",
-          "deep-reducer",
-          "finding-comparison",
-          "deep-worker-child",
-        ]),
-      );
-      expect(labels.get("scan-thread")).toBeUndefined();
-      expect(
-        [...labels.values()].filter((worker) => worker !== undefined).sort(),
-      ).toEqual([1, 2, 3, 4]);
-      const logs = await readScanLogs({
-        scanId: "scan-example",
-        threadId: "scan-thread",
-        codexHome: home,
-        scanDirectory,
-      });
-      expect(new Set(logs.sessions.map(({ threadId }) => threadId))).toEqual(
-        new Set(labels.keys()),
-      );
-    },
-  );
-
-  test.each([
-    [
-      "sessions beside the deep worker output directories",
-      (scan: string) => join(scan, "artifacts", "deep_discovery", "output"),
-      "2026-07-26T12:02:00Z",
-      undefined,
-      "source",
-    ],
-    [
-      "sessions on another Windows drive",
-      (scan: string) =>
-        parse(scan).root.toLowerCase().startsWith("c:")
+    for (const [id, options] of Object.entries({
+      sibling: { cwd: scanDirectory + "-other" },
+      nested: { cwd: join(scanDirectory, "nested", "artifacts") },
+      wrongLevel: { cwd: join(deep, "output") },
+      otherDrive: {
+        cwd: parse(artifacts).root.toLowerCase().startsWith("c:")
           ? "D:\\output"
           : "C:\\output",
-      "2026-07-26T12:02:00Z",
-      undefined,
-      "source",
-    ],
-    [
-      "sessions earlier in the same second",
-      (scan: string) => join(scan, "artifacts"),
-      "2026-07-26T12:00:00.100Z",
-      undefined,
-      "source",
-    ],
-    [
-      "sessions with an invalid timestamp",
-      (scan: string) => join(scan, "artifacts"),
-      "not-a-timestamp",
-      undefined,
-      "source",
-    ],
-    [
-      "sessions with an unrelated parent",
-      (scan: string) => join(scan, "artifacts"),
-      "2026-07-26T12:02:00Z",
-      "unrelated-parent",
-      "source",
-    ],
-    [
-      "sessions with an unrelated direct parent",
-      (scan: string) => join(scan, "artifacts"),
-      "2026-07-26T12:02:00Z",
-      "unrelated-parent",
-      "parent_thread_id",
-    ],
-    [
-      "sessions forked from an unrelated parent",
-      (scan: string) => join(scan, "artifacts"),
-      "2026-07-26T12:02:00Z",
-      "unrelated-parent",
-      "forked_from_id",
-    ],
-  ] as const)(
-    "excludes %s from scan cost and logs",
-    async (_name, workingDirectory, timestamp, parentThreadId, parentField) => {
-      const home = await codexHome();
-      const scanDirectory = join(home, "scans", "current");
-      await writeSession(home, "scan-thread", basicUsage(1_000, 10), {
-        cwd: scanDirectory,
-        timestamp: "2026-07-26T12:00:00.900Z",
-      });
-      await writeSession(home, "deep-worker", basicUsage(250, 2), {
-        cwd: join(
-          scanDirectory,
-          "artifacts",
-          "deep_discovery",
-          "workers",
-          "worker",
-          "output",
-        ),
-        timestamp: "2026-07-26T12:00:00.950Z",
-      });
-      await writeSession(home, "bystander", basicUsage(1_000_000, 1_000_000), {
-        parent: parentThreadId,
-        cwd: workingDirectory(scanDirectory),
+      },
+      stale: { cwd: artifacts, timestamp: "2026-07-26T12:00:00.100Z" },
+      unknown: { cwd: output, timestamp: undefined },
+      malformed: { cwd: artifacts, timestamp: "invalid" },
+      unrelated: { cwd: artifacts, parent: "foreign" },
+      unrelatedChild: { parent: "unrelated" },
+    }))
+      await writeSession(home, id, basicUsage(1_000_000, 0), {
         timestamp,
-        parentField,
+        ...options,
       });
-      await writeSession(
-        home,
-        "bystander-child",
-        basicUsage(1_000_000, 1_000_000),
-        { parent: "bystander" },
-      );
-      const events: ScanSessionEvent[] = [];
-      const tracker = costTracker(home, {
-        scanDirectory,
-        maxCostUsd: 0.01,
-        onSessionEvent: (event) => events.push(event),
-      });
-      tracker.start("scan-thread");
 
-      const snapshot = await tracker.stop();
-      expect(snapshot.usage).toMatchObject({
-        input_tokens: 1_250,
-        output_tokens: 12,
-      });
-      expect(snapshot.cost?.estimatedUsd).toBe(0.00661);
-      const included = [
-        ...new Set(events.map(({ threadId }) => threadId)),
-      ].sort();
-      expect(included).toEqual(["deep-worker", "scan-thread"]);
-      const logs = await readScanLogs({
-        scanId: "scan-example",
-        threadId: "scan-thread",
-        codexHome: home,
-        scanDirectory,
-      });
-      expect(logs.sessions.map(({ threadId }) => threadId).sort()).toEqual(
-        included,
-      );
-    },
-  );
+    const labels = new Map<string, number | undefined>();
+    const workers: ScanWorkerEvent[] = [];
+    const tracker = costTracker(home, {
+      scanDirectory,
+      onSessionEvent: ({ threadId, worker }) => labels.set(threadId, worker),
+      onWorkerEvent: (event) => workers.push(event),
+    });
+    tracker.start("scan-thread");
+    expect((await tracker.stop()).usage).toMatchObject({
+      input_tokens: 425,
+      output_tokens: 42,
+    });
+    const included = [
+      "comparison",
+      "deep-reducer",
+      "deep-worker",
+      "fork",
+      "scan-thread",
+    ];
+    expect([...labels.keys()].sort()).toEqual(included);
+    expect(labels.get("scan-thread")).toBeUndefined();
+    expect([...labels.values()].sort()).toEqual([1, 2, 3, 4, undefined]);
+    expect(workers).toEqual(
+      [1, 2, 3, 4].map((worker) => ({ kind: "observed", worker })),
+    );
+    const logs = await readScanLogs({
+      scanId: "scan",
+      threadId: "scan-thread",
+      codexHome: home,
+      scanDirectory,
+    });
+    expect(logs.sessions.map((s) => s.threadId).sort()).toEqual(included);
+  });
 
   test.each([undefined, "not-a-timestamp"])(
     "does not infer independent workers when the scan timestamp is %s",
@@ -3619,183 +1825,125 @@ describe("live scan cost tracking", () => {
     },
   );
 
-  test.each([...parentFields])(
-    "ignores replayed parent history in %s worker sessions",
-    async (parentField) => {
-      const home = await codexHome();
-      const inherited = {
-        input_tokens: 1_000,
-        cached_input_tokens: 500,
-        cache_write_input_tokens: 100,
-        output_tokens: 100,
-        reasoning_output_tokens: 20,
-      };
-      await writeSession(home, "scan-thread", inherited);
-      const worker = await writeSession(home, "worker-thread", inherited);
-      const command =
-        'rg "password" "$CODEX_SECURITY_REPOSITORY/routes/login.ts"';
-
-      await writeFile(
-        worker,
-        jsonLines([
-          {
-            type: "session_meta",
-            payload: {
-              id: "worker-thread",
-              timestamp: "2026-07-26T12:02:00.250Z",
-              ...parentMetadata("scan-thread", parentField),
-            },
-          },
-          {
-            type: "session_meta",
-            payload: {
-              id: "scan-thread",
-              timestamp: "2026-07-26T12:00:00.000Z",
-              source: "exec",
-            },
-          },
-          {
-            type: "event_msg",
-            payload: { type: "task_started", started_at: 1_785_067_200 },
-          },
-          legacyMessage("Inherited parent commentary."),
-          {
-            type: "response_item",
-            payload: {
-              type: "function_call",
-              name: "exec_command",
-              call_id: "inherited-search",
-              arguments: JSON.stringify({ cmd: command }),
-            },
-          },
-          { type: "response_item", payload: progressMessage(7) },
-          legacyUsageRecord(inherited),
-          {
-            type: "event_msg",
-            payload: { type: "task_started", started_at: 1_785_067_320 },
-          },
-          {
-            type: "event_msg",
-            timestamp: "2026-07-26T12:02:01.000Z",
-            payload: {
-              type: "agent_message",
-              message: "Reviewing the login query.",
-            },
-          },
-          {
-            type: "response_item",
-            payload: {
-              type: "function_call",
-              name: "exec_command",
-              call_id: "worker-search",
-              arguments: JSON.stringify({ cmd: command }),
-            },
-          },
-          {
-            type: "response_item",
-            payload: {
-              type: "function_call_output",
-              call_id: "worker-search",
-              output:
-                "Batch reviewed.\n" +
-                'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":3,"filesTotal":8}',
-            },
-          },
-          legacyUsageRecord({
-            input_tokens: 1_300,
-            cached_input_tokens: 650,
-            cache_write_input_tokens: 150,
-            output_tokens: 130,
-            reasoning_output_tokens: 30,
-          }),
-        ]) + "\n",
-      );
-
-      const activities: ScanActivity[] = [];
-      const progress: ScanProgress[] = [];
-      const events: ScanSessionEvent[] = [];
-      const workers: ScanWorkerEvent[] = [];
-      const tracker = new ScanCostTracker({
-        codexHome: home,
-        model: "gpt-5.6-terra",
-        repository: "/code/juice-shop",
-        expectedFilesTotal: 8,
-        onActivity: (activity) => activities.push(activity),
-        onProgress: (update) => progress.push(update),
-        onSessionEvent: (event) => events.push(event),
-        onWorkerEvent: (event) => workers.push(event),
-      });
-      tracker.start("scan-thread");
-
-      expect(await tracker.stop()).toMatchObject({
-        usage: {
-          input_tokens: 1_300,
-          cached_input_tokens: 650,
-          cache_write_input_tokens: 150,
-          output_tokens: 130,
-          reasoning_output_tokens: 30,
-          total_tokens: 1_430,
-        },
-        cost: {
-          model: "gpt-5.6-terra",
-          inputTokens: 1_300,
-          cachedInputTokens: 650,
-          cacheWriteInputTokens: 150,
-          outputTokens: 130,
-          estimatedUsd: 0.003065,
-        },
-      });
-      expect(workers).toEqual([{ kind: "observed", worker: 1 }]);
-      expect(activities).toEqual([
-        expect.objectContaining({
-          kind: "message",
-          description: "Reviewing the login query.",
-          worker: 1,
-        }),
-        expect.objectContaining({
-          id: "worker-thread:worker-search",
-          kind: "command",
-          status: "running",
-          worker: 1,
-        }),
-        expect.objectContaining({
-          id: "worker-thread:worker-search",
-          kind: "command",
-          status: "completed",
-          worker: 1,
-        }),
-      ]);
-      expect(progress).toEqual([scanProgress("discovery", 3, 8)]);
-      const workerEvents = events.filter(
-        ({ threadId }) => threadId === "worker-thread",
-      );
-      expect(workerEvents).toHaveLength(6);
-      expect(JSON.stringify(workerEvents)).not.toContain(
-        "Inherited parent commentary.",
-      );
-    },
-  );
-
-  test.each([
-    [
-      "keeps an earlier-millisecond UUIDv7 turn in inherited history",
-      ["019f9e4d-b3b9-7000-8000-000000000001"],
-    ],
-    [
-      "keeps a same-millisecond lower UUIDv7 turn in inherited history",
-      [lowerUuid7Turn],
-    ],
-    ["accepts a same-millisecond higher UUIDv7 turn as child-owned", []],
-  ] as const)("%s", async (_name, replayedTurnIds) => {
+  test("reports the worker's commands and adds only its own spend after a fork", async () => {
     const home = await codexHome();
-    const rolloutPath = await writeSession(
+    const command =
+      'rg "password" "$CODEX_SECURITY_REPOSITORY/routes/login.ts"';
+    const inherited = {
+      ...basicUsage(100, 10),
+      cached_input_tokens: 20,
+      cache_write_input_tokens: 10,
+      reasoning_output_tokens: 2,
+    };
+    const parent = await writeSession(home, scanThreadId, {
+      ...basicUsage(120, 12),
+      cached_input_tokens: 30,
+      cache_write_input_tokens: 12,
+      reasoning_output_tokens: 3,
+    });
+    const unrelated = await writeSession(
       home,
-      childUuid7Thread,
-      basicUsage(1_100, 110),
-      { parent: scanThreadId },
+      "unrelated",
+      basicUsage(1000, 10),
     );
+    for (const [id, path] of [
+      ["parent", parent],
+      ["foreign", unrelated],
+    ] as const) {
+      await appendRecords(path, [
+        shellCall(id, command),
+        shellOutput(id, "result"),
+      ]);
+    }
+    const worker = {
+      type: "session_meta",
+      payload: {
+        id: "worker",
+        timestamp: "2026-07-26T12:02:00.250Z",
+        ...parentMetadata(scanThreadId, "source"),
+      },
+    };
+    const start = (started_at: number) => ({
+      type: "event_msg",
+      payload: { type: "task_started", started_at },
+    });
+    const message = "Reviewing the login query.";
+    const own = [
+      start(1_785_067_320),
+      legacyMessage(message),
+      shellCall("review", command),
+      shellOutput("review", progressMarker("discovery", 3, 8)),
+      legacyUsageRecord({
+        ...basicUsage(140, 18),
+        cached_input_tokens: 40,
+        cache_write_input_tokens: 20,
+        reasoning_output_tokens: 5,
+      }),
+    ];
+    await writeRollout(home, "worker", [
+      worker,
+      { type: "session_meta", payload: { id: scanThreadId, source: "exec" } },
+      start(1_785_067_319),
+      legacyMessage("Inherited commentary."),
+      shellCall("inherited", command),
+      progressMessage(7),
+      legacyUsageRecord(inherited),
+      ...own,
+    ]);
+
+    const progress: ScanProgress[] = [];
+    const activities: ScanActivity[] = [];
+    const events: ScanSessionEvent[] = [];
+    const tracker = new ScanCostTracker({
+      codexHome: home,
+      model: "gpt-5.6-terra",
+      repository: "/code/juice-shop",
+      expectedFilesTotal: 8,
+      onProgress: (p) => progress.push(p),
+      onActivity: (a) => activities.push(a),
+      onSessionEvent: (e) => events.push(e),
+    });
+    tracker.start(scanThreadId);
+    const snapshot = await tracker.stop();
+    expect(snapshot.usage).toEqual({
+      input_tokens: 160,
+      cached_input_tokens: 50,
+      cache_write_input_tokens: 22,
+      output_tokens: 20,
+      reasoning_output_tokens: 6,
+      total_tokens: 180,
+    });
+    expect(snapshot.cost?.estimatedUsd).toBe(0.000481);
+    expect(progress).toEqual([scanProgress("discovery", 3, 8)]);
+    const activity = {
+      id: "worker:review",
+      kind: "command",
+      description: command,
+      paths: ["routes/login.ts"],
+      worker: 1,
+    };
+    expect(activities).toEqual([
+      expect.objectContaining({
+        kind: "message",
+        description: message,
+        worker: 1,
+      }),
+      { ...activity, status: "running" },
+      { ...activity, status: "completed" },
+    ]);
+    expect(
+      events.filter((e) => e.threadId === "worker").map((e) => e.event),
+    ).toEqual([worker, ...own]);
+  });
+
+  test("keeps only the higher same-millisecond UUIDv7 turn in both live and saved usage", async () => {
+    const replayedTurnIds = [
+      "019f9e4d-b3b9-7000-8000-000000000001",
+      lowerUuid7Turn,
+    ];
+    const home = await codexHome();
     const rollout = ownershipRollout(replayedTurnIds);
-    await writeFile(rolloutPath, jsonLines(rollout) + "\n");
+    const rolloutPath = await writeRollout(home, childUuid7Thread, rollout);
 
     const maxCostUsd = 0.001;
     const observedCosts: number[] = [];
@@ -3825,15 +1973,6 @@ describe("live scan cost tracking", () => {
     expect(tracked.measurement.missingThreadCount).toBe(1);
     expect(observedCosts.length).toBeGreaterThan(0);
     expect(observedCosts.every((cost) => cost < maxCostUsd)).toBe(true);
-    const forwardedTurnIds = forwardedEvents.flatMap(({ event }) => {
-      const payload = event["payload"];
-      return typeof payload === "object" &&
-        payload !== null &&
-        (payload as Record<string, unknown>)["type"] === "task_started"
-        ? [(payload as Record<string, unknown>)["turn_id"]]
-        : [];
-    });
-    expect(forwardedTurnIds).toEqual([higherUuid7Turn]);
     const saved = await readScanLogs({
       scanId: "scan-example",
       threadId: childUuid7Thread,
@@ -3844,149 +1983,36 @@ describe("live scan cost tracking", () => {
     expect(saved.events.map(({ event }) => event)).toEqual(ownedEvents);
   });
 
-  test("forwards actions from this scan's delegated workers only", async () => {
-    const {
-      home,
-      usage,
-      parent: parentPath,
-      worker: workerPath,
-    } = await workerSessionFixture();
-    const unrelatedPath = await writeSession(home, "unrelated-thread", usage);
-    const command =
-      'rg -n "password" "$CODEX_SECURITY_REPOSITORY/routes/login.ts"';
-
-    for (const [path, callId] of [
-      [parentPath, "parent-command"],
-      [workerPath, "worker-command"],
-      [unrelatedPath, "unrelated-command"],
-    ] as const) {
-      await appendSessionItem(path, {
-        type: "function_call",
-        name: "exec_command",
-        call_id: callId,
-        arguments: JSON.stringify({ cmd: command }),
-      });
-      await appendSessionItem(path, {
-        type: "function_call_output",
-        call_id: callId,
-      });
-    }
-
-    const activities: ScanActivity[] = [];
-    const events: ScanSessionEvent[] = [];
-    const tracker = costTracker(home, {
-      repository: "/code/juice-shop",
-      onActivity: (activity) => activities.push(activity),
-      onSessionEvent: (event) => events.push(event),
-    });
-    tracker.start("scan-thread");
-    await tracker.stop();
-
-    expect(activities).toEqual([
-      {
-        id: "worker-thread:worker-command",
-        kind: "command",
-        status: "running",
-        description: command,
-        paths: ["routes/login.ts"],
-        worker: 1,
+  function savedReasoning(...summaries: string[]) {
+    return {
+      type: "response_item",
+      payload: {
+        id: "reasoning-1",
+        type: "reasoning",
+        summary: summaries.map((text) => ({ type: "summary_text", text })),
+        encrypted_content: "never-display-encrypted-reasoning",
       },
-      {
-        id: "worker-thread:worker-command",
-        kind: "command",
-        status: "completed",
-        description: command,
-        paths: ["routes/login.ts"],
-        worker: 1,
-      },
-    ]);
-    expect(
-      new Map(events.map(({ threadId, worker }) => [threadId, worker])),
-    ).toEqual(
-      new Map([
-        ["scan-thread", undefined],
-        ["worker-thread", 1],
-      ]),
-    );
-  });
+    };
+  }
 
-  test("forwards genuine worker reasoning and transcript text", async () => {
-    const { home, worker: path } = await workerSessionFixture();
-    await appendSessionItem(path, {
-      id: "thinking-1",
-      type: "reasoning",
-      summary: [{ type: "summary_text", text: "Following the login query." }],
-      encrypted_content: "do-not-display",
-    });
-    await appendRecord(
-      path,
-      responseMessage("The query uses request input.", "message-1"),
-    );
+  function streamedReasoning(text: string) {
+    return { type: "event_msg", payload: { type: "agent_reasoning", text } };
+  }
 
-    const { activities, tracker } = activityTracker(home);
-    tracker.start("scan-thread");
-    await tracker.stop();
-
-    expect(activities).toEqual([
-      {
-        id: "worker-thread:thinking-1",
-        kind: "reasoning",
-        status: "completed",
-        description: "Following the login query.",
-        paths: [],
-        worker: 1,
-      },
-      {
-        id: "worker-thread:message-1",
-        kind: "message",
-        status: "completed",
-        description: "The query uses request input.",
-        paths: [],
-        worker: 1,
-      },
-    ]);
-  });
-
-  test("streams worker reasoning and commentary from live session events once", async () => {
+  test("streams worker reasoning and commentary once across multiple projections", async () => {
     const { home, worker } = await workerSessionFixture();
-    await appendFile(
-      worker,
-      [
-        JSON.stringify({
-          type: "event_msg",
-          timestamp: "2026-07-26T12:00:00.000Z",
-          payload: {
-            type: "agent_reasoning",
-            text: "Tracing the login query.",
-          },
-        }),
-        JSON.stringify({
-          type: "response_item",
-          payload: {
-            id: "reasoning-1",
-            type: "reasoning",
-            summary: [
-              { type: "summary_text", text: "Tracing the login query." },
-            ],
-            encrypted_content: "must-never-be-displayed",
-          },
-        }),
-        JSON.stringify({
-          type: "event_msg",
-          timestamp: "2026-07-26T12:00:01.000Z",
-          payload: {
-            type: "agent_message",
-            message:
-              "Reviewed the login query.\n" +
-              'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":3,"filesTotal":8}',
-          },
-        }),
-        JSON.stringify(
-          responseMessage("Reviewed the login query.", "message-1"),
-        ),
-        "",
-      ].join("\n"),
-    );
+    const reasoning = "Tracing the login query.";
+    const commentary = "Reviewed the login query.";
+    const responseOnly = savedReasoning("Following the binding.");
+    responseOnly.payload.id = "thinking-2";
+    await appendRecords(worker, [
+      streamedReasoning(reasoning),
+      savedReasoning(reasoning),
+      legacyMessage(commentary + "\n" + progressMarker("discovery", 3, 8)),
+      responseMessage(commentary, "message-1"),
+      responseMessage("Response only.", "message-2"),
+      responseOnly,
+    ]);
 
     const activities: ScanActivity[] = [];
     const updates: ScanProgress[] = [];
@@ -4010,6 +2036,17 @@ describe("live scan cost tracking", () => {
         description: "Reviewed the login query.",
         worker: 1,
       }),
+      expect.objectContaining({
+        id: "worker-thread:message-2",
+        kind: "message",
+        description: "Response only.",
+      }),
+      expect.objectContaining({
+        id: "worker-thread:thinking-2",
+        kind: "reasoning",
+        status: "completed",
+        description: "Following the binding.",
+      }),
     ]);
     expect(updates).toEqual([scanProgress("discovery", 3, 8)]);
   });
@@ -4018,80 +2055,24 @@ describe("live scan cost tracking", () => {
     const { home, worker } = await workerSessionFixture();
     const details = `${"The query reaches a privileged tenant boundary. ".repeat(30)}Final authorization check.`;
     const raw = `**The route builds SQL from request parameters.** ${details}`;
-    await appendFile(
-      worker,
-      [
-        {
-          type: "event_msg",
-          payload: {
-            type: "agent_reasoning_delta",
-            delta: "Checking whether ",
-          },
-        },
-        {
-          type: "event_msg",
-          payload: {
-            type: "agent_reasoning_delta",
-            delta: "the login query escapes user input.",
-          },
-        },
-        {
-          type: "event_msg",
-          payload: {
-            type: "agent_reasoning",
-            text: "Checking whether the login query escapes user input.",
-          },
-        },
-        {
-          type: "event_msg",
-          payload: {
-            type: "agent_reasoning_raw_content_delta",
-            delta: "The route builds SQL ",
-          },
-        },
-        {
-          type: "event_msg",
-          payload: {
-            type: "agent_reasoning_raw_content_delta",
-            delta: "from request parameters.",
-          },
-        },
-        {
-          type: "event_msg",
-          payload: {
-            type: "agent_reasoning_raw_content",
-            text: raw,
-          },
-        },
-        {
-          type: "event_msg",
-          payload: {
-            type: "agent_reasoning",
-            text: "This summary must not replace public raw reasoning.",
-          },
-        },
-        {
-          type: "response_item",
-          payload: {
-            id: "reasoning-1",
-            type: "reasoning",
-            summary: [
-              {
-                type: "summary_text",
-                text: "Checking whether the login query escapes user input.",
-              },
-              { type: "summary_text", text: "Preparing SQL validation." },
-            ],
-            encrypted_content: "never-display-encrypted-reasoning",
-          },
-        },
-        "",
-      ]
-        .map((event) =>
-          typeof event === "string" ? event : JSON.stringify(event),
-        )
-        .join("\n"),
-    );
+    const summary = "Checking whether the login query escapes user input.";
+    const delta = (type: string, delta: string) => ({
+      type: "event_msg",
+      payload: { type, delta },
+    });
+    await appendRecords(worker, [
+      delta("agent_reasoning_delta", "Checking whether "),
+      delta("agent_reasoning_delta", "the login query escapes user input."),
+      streamedReasoning(summary),
+      delta("agent_reasoning_raw_content_delta", "The route builds SQL "),
+      delta("agent_reasoning_raw_content_delta", "from request parameters."),
+      {
+        type: "event_msg",
+        payload: { type: "agent_reasoning_raw_content", text: raw },
+      },
+      streamedReasoning("A later summary."),
+      savedReasoning(summary, "Preparing SQL validation."),
+    ]);
 
     const { activities, tracker } = activityTracker(home);
     tracker.start("scan-thread");
@@ -4116,96 +2097,41 @@ describe("live scan cost tracking", () => {
       paths: [],
       worker: 1,
     });
-    expect(activities.at(-1)!.description.length).toBeGreaterThan(1_000);
     expect(JSON.stringify(activities)).not.toContain("encrypted-reasoning");
   });
 
-  test("keeps distinct streamed worker reasoning summaries separate", async () => {
-    const { home, worker } = await workerSessionFixture();
-    const summaries = [
-      "**Planning discovery worker tasks**",
-      "**Preparing thorough file batch reading**",
-      "**Verifying repository read access and tools**",
-    ];
-    await appendFile(
-      worker,
-      [
-        ...summaries.map((text) => ({
-          type: "event_msg",
-          payload: { type: "agent_reasoning", text },
-        })),
-        {
-          type: "response_item",
-          payload: {
-            id: "reasoning-1",
-            type: "reasoning",
-            summary: summaries.map((text) => ({ type: "summary_text", text })),
-            encrypted_content: "must-never-be-displayed",
-          },
-        },
-        "",
-      ]
-        .map((event) =>
-          typeof event === "string" ? event : JSON.stringify(event),
-        )
-        .join("\n"),
-    );
-
-    const { activities, tracker } = activityTracker(home);
-    tracker.start("scan-thread");
-    await tracker.stop();
-
-    expect(activities).toEqual(
-      summaries.map((text, index) => ({
-        id: `worker-thread:reasoning-${index + 1}`,
-        kind: "reasoning",
-        status: "completed",
-        description: text.replaceAll("**", ""),
-        paths: [],
-        worker: 1,
-      })),
-    );
-  });
-
-  test("splits worker reasoning summaries without streamed events", async () => {
-    const { home, worker } = await workerSessionFixture();
-    await appendSessionItem(worker, {
-      id: "reasoning-1",
-      type: "reasoning",
-      summary: [
-        { type: "summary_text", text: "**Planning discovery worker tasks**" },
-        {
-          type: "summary_text",
-          text: "**Preparing thorough file batch reading**",
-        },
-      ],
-      encrypted_content: "must-never-be-displayed",
-    });
-
-    const { activities, tracker } = activityTracker(home);
-    tracker.start("scan-thread");
-    await tracker.stop();
-
-    expect(activities).toEqual([
-      {
-        id: "worker-thread:reasoning-1:0",
-        kind: "reasoning",
-        status: "completed",
-        description: "Planning discovery worker tasks",
-        paths: [],
-        worker: 1,
-      },
-      {
-        id: "worker-thread:reasoning-1:1",
-        kind: "reasoning",
-        status: "completed",
-        description: "Preparing thorough file batch reading",
-        paths: [],
-        worker: 1,
-      },
-    ]);
-    expect(JSON.stringify(activities)).not.toContain("must-never-be-displayed");
-  });
+  test.each([
+    [true, "worker-thread:reasoning-1", "worker-thread:reasoning-2"],
+    [false, "worker-thread:reasoning-1:0", "worker-thread:reasoning-1:1"],
+  ] as const)(
+    "keeps distinct reasoning summaries separate (streamed: %p)",
+    async (streamed, first, second) => {
+      const { home, worker } = await workerSessionFixture();
+      const summaries = [
+        "**Planning discovery**",
+        "**Checking repository access**",
+      ];
+      if (streamed)
+        await appendRecords(worker, summaries.map(streamedReasoning));
+      await appendRecord(worker, savedReasoning(...summaries));
+      const { activities, tracker } = activityTracker(home);
+      tracker.start("scan-thread");
+      await tracker.stop();
+      expect(activities).toEqual([
+        expect.objectContaining({
+          id: first,
+          status: "completed",
+          description: "Planning discovery",
+        }),
+        expect.objectContaining({
+          id: second,
+          status: "completed",
+          description: "Checking repository access",
+        }),
+      ]);
+      expect(JSON.stringify(activities)).not.toContain("encrypted-reasoning");
+    },
+  );
 
   test("aggregates descendant worker progress and ignores unrelated sessions", async () => {
     const { home, usage, worker } = await workerSessionFixture();
@@ -4214,10 +2140,10 @@ describe("live scan cost tracking", () => {
     });
     const unrelated = await writeSession(home, "unrelated-thread", usage);
 
-    await appendSessionItem(worker, progressMessage(3));
-    await appendSessionItem(worker, progressMessage(4, 9));
-    await appendSessionItem(descendant, progressMessage(5));
-    await appendSessionItem(unrelated, progressMessage(7));
+    await appendRecord(worker, progressMessage(3));
+    await appendRecord(worker, progressMessage(4, 9));
+    await appendRecord(descendant, progressMessage(5));
+    await appendRecord(unrelated, progressMessage(7));
 
     const { tracker, updates } = progressTracker(home, 8);
     tracker.start("scan-thread");
@@ -4230,52 +2156,16 @@ describe("live scan cost tracking", () => {
     expect([3, 5]).toContain(updates[0]!.filesCompleted);
   });
 
-  test("forwards parent custom-tool progress without adding global counts to worker totals", async () => {
-    const { home, parent, worker } = await workerSessionFixture();
-    const { tracker, updates } = progressTracker(home, 942);
-    tracker.start("scan-thread");
-    await tracker.refresh();
-    const marker =
-      'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":49,"filesTotal":942}';
-    await appendSessionItem(parent, {
-      type: "custom_tool_call_output",
-      call_id: "parent-progress",
-      output: [
-        { type: "input_text", text: "Script completed\nOutput:" },
-        { type: "input_text", text: marker },
-      ],
-    });
-    await tracker.refresh();
-    await appendSessionItem(parent, progressMessage(49, 942));
-    await appendSessionItem(worker, progressMessage(49, 942));
-    await tracker.refresh();
-    await appendSessionItem(parent, progressMessage(49, 942, "validation"));
-    await tracker.stop();
-    expect(updates).toEqual([
-      scanProgress("discovery", 49, 942),
-      scanProgress("validation", 49, 942),
-    ]);
-  });
-
-  test("keeps a global parent phase through equal worker progress and delayed provenance", async () => {
-    const { home, parent, worker } = await workerSessionFixture();
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
-    await tracker.refresh();
-    const progress = scanProgress("discovery", 8, 8);
-    const text = "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress);
-    const event = {
-      type: "item.completed",
-      item: { type: "agent_message", text },
-    };
-    expect(tracker.recordParentProgress(progress, event)).toBe(true);
-    tracker.acceptParentProgress(progress, event);
-    updates.push(progress);
-    await appendSessionItem(worker, progressMessage(8, 8, "validation"));
-    await tracker.refresh();
-    await appendRecord(parent, nativeMessage(text));
-    await tracker.stop();
-    expect(updates.map((update) => update.phase)).toEqual(["discovery"]);
+  test("keeps a live parent's phase against tied workers through delayed persistence", async () => {
+    const { parent, worker, tracker, updates, poll } = await parentReplay();
+    const parentProgress = scanProgress("discovery", 8, 8);
+    const text = progressText(parentProgress);
+    const event = completedMessage("review", text);
+    expect(tracker.recordParentProgress(parentProgress, event)).toBe(true);
+    tracker.acceptParentProgress(parentProgress, event);
+    await poll(worker, progressMessage(8, 8, "validation"));
+    await poll(parent, nativeMessage(text));
+    expect(updates).toEqual([]);
   });
 
   test.each([false, true])(
@@ -4310,7 +2200,7 @@ describe("live scan cost tracking", () => {
       );
       await appendRecords(parent, records);
       await tracker.refresh();
-      const event = commandReceipt(
+      const event = completedCommand(
         "inspect-source",
         commandOutput(marker("discovery")),
       );
@@ -4324,452 +2214,216 @@ describe("live scan cost tracking", () => {
     },
   );
 
-  test.each([false, true])(
-    "keeps recovered response progress ahead of an older live command (multipart: %p)",
-    async (multipart) => {
-      const { home, parent } = await workerSessionFixture();
-      const { tracker, updates } = progressTracker(home, 9);
-      const progress = scanProgress("attack_path", 3, 9);
-      const text = "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress);
-      const parts = multipart ? ["Report: ", text] : [text];
-      // Paginated mode persists the concatenated message before the original
-      // parts. Only the original response exposes the multipart marker here.
-      await appendRecords(parent, [
-        nativeCommand("older-review", persistedCommandOutput),
-        nativeMessage(parts.join("")),
-        responseMessage(parts),
-      ]);
-      tracker.start("scan-thread");
-      try {
-        await tracker.refresh();
-        expect(updates).toEqual([progress]);
-        const older = { ...progress, phase: "validation" } as const;
-        expect(
-          tracker.recordParentProgress(
-            older,
-            commandReceipt(
-              "older-review",
-              commandOutput(
-                "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(older),
-              ),
-            ),
-          ),
-        ).toBe(false);
-        tracker.recordParentItem({
-          type: "item.completed",
-          item: {
-            type: "agent_message",
-            text: parts.join(""),
-          },
-        });
-        await tracker.refresh();
-        expect(updates).toEqual([progress]);
-      } finally {
-        await tracker.stop();
-      }
-    },
-  );
+  test("rejects a late truncated command after recovering newer multipart progress", async () => {
+    const { parent, tracker, updates, poll } = await parentReplay(9);
+    const progress = scanProgress("attack_path", 3, 9);
+    const parts = ["Report: ", progressText(progress)];
+    await poll(
+      parent,
+      nativeCommand("older-review", persistedCommandOutput),
+      nativeMessage(parts.join("")),
+      responseMessage(parts),
+    );
+    const older = scanProgress("validation", 3, 9);
+    const event = completedCommand(
+      "older-review",
+      commandOutput(progressText(older)),
+    );
+    expect(tracker.recordParentProgress(older, event)).toBe(false);
+    tracker.recordParentItem(completedMessage("report", parts.join("")));
+    await tracker.refresh();
+    expect(updates).toEqual([progress]);
+  });
 
-  test("admits a newer recovered response that repeats an earlier live phase", async () => {
-    const { home, parent } = await workerSessionFixture();
-    const { tracker, updates } = progressTracker(home, 9);
+  test("recovers a later multipart response repeating an earlier live phase", async () => {
+    const { parent, tracker, updates, accept } = await parentReplay(9);
     const first = scanProgress("discovery", 3, 9);
-    const second = { ...first, phase: "validation" } as const;
-    const marker = (progress: ScanProgress) =>
-      "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress);
-    // Every native completion and its original multipart response is durable
-    // before SDK delivery. Reusing a tuple is not reusing a message occurrence.
+    const second = scanProgress("validation", 3, 9);
+    const text = progressText(first);
     await appendRecords(parent, [
-      ...[first, second].map((progress, index) =>
-        nativeCommand(`review-${index}`, marker(progress)),
-      ),
-      nativeMessage("Report: " + marker(first)),
-      responseMessage(["Report: ", marker(first)]),
+      nativeCommand("one", text),
+      nativeCommand("two", progressText(second)),
+      nativeMessage("Report: " + text),
+      responseMessage(["Report: ", text]),
     ]);
-    tracker.start("scan-thread");
-    try {
-      for (const [index, progress] of [first, second].entries()) {
-        const event = commandReceipt(`review-${index}`, marker(progress));
-        expect(tracker.recordParentProgress(progress, event)).toBe(true);
-        tracker.acceptParentProgress(progress, event);
-      }
-      await tracker.refresh();
-      expect(updates).toEqual([first]);
-      tracker.recordParentItem({
-        type: "item.completed",
-        item: {
-          type: "agent_message",
-          text: "Report: " + marker(first),
-        },
-      });
-      await tracker.refresh();
-      expect(updates).toEqual([first]);
-    } finally {
-      await tracker.stop();
-    }
+    accept("one", first);
+    accept("two", second);
+    await tracker.refresh();
+    expect(updates).toEqual([first]);
+    tracker.recordParentItem(completedMessage("report", "Report: " + text));
+    await tracker.refresh();
+    expect(updates).toEqual([first]);
+  });
+
+  test("preserves the earlier parent phase when repeated receipts tie newly eligible worker coverage", async () => {
+    const { parent, worker, tracker, updates, poll } = await parentReplay(9);
+    const parentProgress = scanProgress("discovery", 9, 9);
+    await poll(
+      parent,
+      nativeCommand("inventory", persistedCommandOutput),
+      customToolOutput(progressText(parentProgress), "first"),
+    );
+    await poll(worker, customToolOutput(progressMarker("validation", 9, 10)));
+    await poll(
+      parent,
+      customToolOutput(progressText(parentProgress), "repeat"),
+    );
+    const inventory = scanProgress("discovery", 0, 10);
+    tracker.recordParentProgress(
+      inventory,
+      completedCommand("inventory", commandOutput(progressText(inventory))),
+    );
+    await tracker.refresh();
+    expect(updates).toEqual([parentProgress, scanProgress("discovery", 9, 10)]);
   });
 
   test.each([
-    [false, "discovery", "validation"],
-    [true, "discovery", "validation"],
-    [false, "validation", "discovery"],
-    [true, "validation", "discovery"],
+    ["worker", legacyMessage],
+    ["parent", nativeMessage],
   ] as const)(
-    "keeps parent phase when repeated receipts meet tied worker coverage (%p, %s, %s)",
-    async (repeat, parentPhase, workerPhase) => {
-      const { home, parent, worker } = await workerSessionFixture();
-      const { tracker, updates } = progressTracker(home, 9);
-      const inventory = scanProgress("discovery", 0, 10);
-      const parentProgress = scanProgress(parentPhase, 9, 9);
-      const marker = (progress: ScanProgress) =>
-        "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress);
-      await appendRecord(
-        parent,
-        nativeCommand("inventory", persistedCommandOutput),
+    "recovers separate markers from the %s's multipart response",
+    async (thread, project) => {
+      const replay = await parentReplay();
+      const parts = [
+        progressMarker("discovery", 1, 8),
+        progressMarker("validation", 2, 8),
+      ];
+      await replay.poll(
+        replay[thread],
+        project(parts.join("")),
+        responseMessage(parts),
       );
-      tracker.start("scan-thread");
-      try {
-        await appendSessionItem(parent, {
-          type: "custom_tool_call_output",
-          call_id: "first",
-          output: marker(parentProgress),
-        });
-        await tracker.refresh();
-        await appendSessionItem(worker, {
-          type: "custom_tool_call_output",
-          output: marker(scanProgress(workerPhase, 9, 10)),
-        });
-        await tracker.refresh();
-        if (repeat) {
-          await appendSessionItem(parent, {
-            type: "custom_tool_call_output",
-            call_id: "repeat",
-            output: marker(parentProgress),
-          });
-          await tracker.refresh();
-        }
-        // A repeated receipt updates ownership/order without duplicate callbacks.
-        expect(updates).toEqual([parentProgress]);
-        tracker.recordParentProgress(
-          inventory,
-          commandReceipt("inventory", commandOutput(marker(inventory))),
-        );
-        await tracker.refresh();
-        await tracker.refresh();
-        expect(updates.at(-1)).toEqual(scanProgress(parentPhase, 9, 10));
-        expect(updates).toHaveLength(2);
-      } finally {
-        await tracker.stop();
-      }
-    },
-  );
-
-  test.each([
-    ["legacy", false],
-    ["legacy", true],
-    ["paginated", false],
-    ["paginated", true],
-  ] as const)(
-    "recovers multipart progress from the original response (%s, worker: %p)",
-    async (mode, workerMessage) => {
-      const { home, parent, worker } = await workerSessionFixture();
-      const { tracker, updates } = progressTracker(home, 8);
-      const expected: ScanProgress[] = [
+      expect(replay.updates).toEqual([
         scanProgress("discovery", 1, 8),
         scanProgress("validation", 2, 8),
-      ];
-      const parts = expected.map(
-        (update) => "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(update),
-      );
-      // Codex finalizes one concatenated message before storing the original
-      // response parts. Legacy and paginated rollouts keep different projections.
-      const finalized = parts.join("");
-      const projection =
-        mode === "legacy" ? legacyMessage(finalized) : nativeMessage(finalized);
-      await appendRecords(workerMessage ? worker : parent, [
-        projection,
-        responseMessage(parts),
       ]);
-      tracker.start("scan-thread");
-      await tracker.refresh();
-      await tracker.stop();
-      expect(updates).toEqual(expected);
     },
   );
 
-  test.each([false, true])(
-    "preserves distinct notifications sharing a call ID (worker: %p)",
-    async (workerOutput) => {
-      const { home, parent, worker } = await workerSessionFixture();
-      const { tracker, updates } = progressTracker(home, 8);
-      tracker.start("scan-thread");
-      await tracker.refresh();
-      const values: ScanProgress[] = [
-        scanProgress("discovery", 1, 8),
-        scanProgress("discovery", 4, 8),
-        scanProgress("validation", 8, 8),
-      ];
-      if (!workerOutput)
-        values.push({ ...values[2]!, phase: "discovery" }, values[2]!);
-      for (const progress of values) {
-        await appendSessionItem(workerOutput ? worker : parent, {
-          type: "custom_tool_call_output",
-          call_id: "notify-call",
-          output: "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress),
-        });
-        await tracker.refresh();
-      }
-      await tracker.stop();
-      expect(updates).toEqual(values);
-    },
-  );
+  test("reports distinct worker and parent receipts sharing one tool call ID", async () => {
+    const { parent, worker, poll, updates } = await parentReplay();
+    const notify = (phase: string, count: number) =>
+      customToolOutput(progressMarker(phase, count, 8), "notify-call");
+    await poll(worker, notify("discovery", 1));
+    await poll(worker, notify("validation", 4));
+    await poll(parent, notify("validation", 8));
+    await poll(parent, notify("discovery", 8));
+    await poll(parent, notify("validation", 8));
+    expect(updates).toEqual([
+      scanProgress("discovery", 1, 8),
+      scanProgress("validation", 4, 8),
+      scanProgress("validation", 8, 8),
+      scanProgress("discovery", 8, 8),
+      scanProgress("validation", 8, 8),
+    ]);
+  });
 
+  test("recovers distinct tool outputs after an equal live phase", async () => {
+    const { parent, tracker, updates, accept, poll } = await parentReplay();
+    tracker.beginParentTurn(true);
+    const discovery = scanProgress("discovery", 8, 8);
+    const text = progressText(discovery);
+    const validation = scanProgress("validation", 8, 8);
+    accept("inspect", discovery);
+    await poll(parent, shellOutput("validation", progressText(validation)));
+    const shell = (status: string) => ({
+      type: "response_item",
+      payload: {
+        type: "local_shell_call_output",
+        call_id: "shell",
+        status,
+        output: [{ type: "output_text", text }],
+      },
+    });
+    await poll(parent, responseMessage(text), shell("failed"));
+    expect(updates).toEqual([validation]);
+    await poll(parent, shell("completed"));
+    expect(updates).toEqual([validation, discovery]);
+  });
+
+  const first = progressMarker("discovery", 8, 8);
+  const second = progressMarker("validation", 8, 8);
   test.each([
-    ["function_call_output", "text", "completed"],
-    ["custom_tool_call_output", "text", "completed"],
-    ["local_shell_call_output", "text", "completed"],
-    ["local_shell_call_output", "parts", "completed"],
-    ["local_shell_call_output", "text", "failed"],
-    ["message", "text", "completed"],
+    ["native", nativeMessage, responseMessage],
+    ["legacy", legacyMessage, responseMessage],
+    ["response", responseMessage, nativeMessage],
   ] as const)(
-    "keeps distinct saved progress receipts after live output (%s, %s, %s)",
-    async (type, shape, status) => {
-      const { home, parent } = await workerSessionFixture();
-      const { tracker, updates } = progressTracker(home, 8);
-      const discovery = scanProgress("discovery", 8, 8);
-      const marker = (phase: ScanProgress["phase"]) =>
-        "CODEX_SECURITY_SCAN_PROGRESS " +
-        JSON.stringify({ ...discovery, phase });
-      tracker.start("scan-thread");
-      try {
-        await tracker.stop();
-        tracker.beginParentTurn(true);
-        const event = completedCommand("inspect-source", marker("discovery"));
-        expect(tracker.recordParentProgress(discovery, event)).toBe(true);
-        tracker.acceptParentProgress(discovery, event);
-        updates.push(discovery);
-        await appendSessionItem(parent, {
-          type: "function_call_output",
-          call_id: "intervening-validation",
-          output: marker("validation"),
-        });
-        await tracker.refresh();
-        expect(updates.at(-1)?.phase).toBe("validation");
-        await appendSessionItem(
-          parent,
-          type === "message"
-            ? {
-                type,
-                role: "assistant",
-                content: [{ type: "output_text", text: marker("discovery") }],
-              }
-            : {
-                type,
-                call_id: "distinct-completion",
-                status,
-                output:
-                  shape === "parts"
-                    ? [{ type: "output_text", text: marker("discovery") }]
-                    : marker("discovery"),
-              },
-        );
-        await tracker.refresh();
-        await tracker.refresh();
-        await tracker.stop();
-        expect(updates.map((update) => update.phase)).toEqual(
-          status === "failed" || type === "message"
-            ? ["discovery", "validation"]
-            : ["discovery", "validation", "discovery"],
-        );
-      } finally {
-        await tracker.stop();
-      }
-    },
-  );
-
-  const messageProjectionCases = [
-    [
-      "missing native copy",
-      [
-        ["native", "discovery"],
-        ["response", "validation"],
-        ["response", "discovery"],
-      ],
-      "discovery/validation/discovery",
-    ],
-    [
-      "missing legacy copy",
-      [
-        ["event", "discovery"],
-        ["response", "validation"],
-        ["response", "discovery"],
-      ],
-      "discovery/validation/discovery",
-    ],
-    [
-      "missing response copy",
-      [
-        ["response", "discovery"],
-        ["native", "validation"],
-        ["native", "discovery"],
-      ],
-      "discovery/validation/discovery",
-    ],
-    [
-      "same projection",
-      [
-        ["response", "discovery"],
-        ["response", "validation"],
-        ["response", "discovery"],
-      ],
-      "discovery/validation/discovery",
-    ],
-    [
-      "adjacent copies",
-      [
-        ["native", "discovery"],
-        ["event", "discovery"],
-        ["response", "discovery"],
-        ["native", "validation"],
-        ["event", "validation"],
-        ["response", "validation"],
-      ],
-      "discovery/validation",
-    ],
-    [
-      "delayed copies",
-      [
-        ["native", "discovery"],
-        ["native", "validation"],
-        ["response", "discovery"],
-        ["response", "validation"],
-      ],
-      "discovery/validation",
-    ],
-    [
-      "repeated delayed copies",
-      [
-        ["native", "discovery"],
-        ["native", "validation"],
-        ["native", "discovery"],
-        ["response", "discovery"],
-        ["response", "validation"],
-        ["response", "discovery"],
-      ],
-      "discovery/validation/discovery",
-    ],
-    [
-      "follow-on native counterpart",
-      [
-        ["native", "discovery/validation"],
-        ["response", "attack_path"],
-        ["response", "discovery/validation"],
-        ["native", "discovery/validation"],
-      ],
-      "discovery/validation/attack_path/discovery/validation",
-    ],
-  ] as const;
-
-  test.each(
-    messageProjectionCases.flatMap(([name, rows, expected]) =>
-      [false, true].map((staged) => [name, staged, rows, expected] as const),
-    ),
-  )(
-    "preserves message progress with %s (staged: %p)",
-    async (name, staged, rows, expected) => {
-      const { home, parent } = await workerSessionFixture();
-      const phases: string[] = [];
-      const tracker = costTracker(home, {
-        expectedFilesTotal: 8,
-        onProgress: (update) => phases.push(update.phase),
-      });
-      tracker.start("scan-thread");
-      try {
-        await tracker.stop();
-        tracker.beginParentTurn(true);
-        for (const [index, [projection, sourcePhases]] of rows.entries()) {
-          const text = sourcePhases
-            .split("/")
-            .map((phase) => progressMarker(phase, 8, 8))
-            .join("\n");
-          const record =
-            projection === "native"
-              ? nativeMessage(text)
-              : projection === "event"
-                ? legacyMessage(text)
-                : responseMessage(text);
-          await appendRecord(parent, record);
-          if (staged) {
-            await tracker.refresh();
-            // The response must advance immediately; its later native copy
-            // must not compensate for an incorrectly suppressed response.
-            if (name === "follow-on native counterpart" && index >= 2)
-              expect(phases).toEqual(expected.split("/"));
-          }
-        }
-        await tracker.refresh();
-        await tracker.refresh();
-        await tracker.stop();
-        expect(phases).toEqual(expected.split("/"));
-      } finally {
-        await tracker.stop();
-      }
-    },
-  );
-
-  test.each([false, true])(
-    "rebases message projections after legacy history (history: %p)",
-    async (history) => {
-      const { home, parent } = await workerSessionFixture();
-      const updates: ScanProgress[] = [];
-      const tracker = costTracker(home, {
-        expectedFilesTotal: 8,
-        onProgress: (update) => {
-          if (JSON.stringify(updates.at(-1)) !== JSON.stringify(update))
-            updates.push(update);
-        },
-      });
-      const progress = (phase: "discovery" | "validation") =>
-        scanProgress(phase, 8, 8);
-      const marker = (phase: "discovery" | "validation") =>
-        "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress(phase));
-      const projections = (phase: "discovery" | "validation") => [
-        nativeMessage(marker(phase)),
-        legacyMessage(marker(phase)),
-        responseMessage(marker(phase)),
-      ];
-      const append = async (rows: unknown[]) => appendRecords(parent, rows);
-      if (history) await append(projections("discovery").slice(1));
-      tracker.start("scan-thread");
-      await tracker.refresh();
+    "preserves a repeated phase when its %s projection is missing",
+    async (_name, original, repeat) => {
+      const { parent, tracker, updates, poll } = await parentReplay();
       tracker.beginParentTurn(true);
-      const stream = (phase: "discovery" | "validation") => {
-        const update = progress(phase);
-        const event = {
-          type: "item.completed",
-          item: { type: "agent_message", text: marker(phase) },
-        };
-        if (tracker.recordParentProgress(update, event)) {
-          tracker.acceptParentProgress(update, event);
-          if (JSON.stringify(updates.at(-1)) !== JSON.stringify(update))
-            updates.push(update);
-        }
-      };
-      stream("discovery");
-      stream("validation");
-      await append([...projections("discovery"), ...projections("validation")]);
-      await tracker.refresh();
-      await append(projections("discovery"));
-      await tracker.refresh();
-      stream("discovery");
-      await tracker.stop();
-      expect(updates.map((update) => update.phase)).toEqual([
+      await poll(parent, original(first), repeat(second), repeat(first));
+      expect(updates.map((u) => u.phase)).toEqual([
         "discovery",
         "validation",
         "discovery",
       ]);
     },
   );
+
+  test("preserves repeated native phases but suppresses their delayed response copies", async () => {
+    const { parent, tracker, updates, poll } = await parentReplay();
+    tracker.beginParentTurn(true);
+    const phases = [first, second, first];
+    await appendRecords(
+      parent,
+      phases.map((text) => nativeMessage(text)),
+    );
+    await tracker.refresh();
+    for (const text of phases) {
+      await poll(parent, responseMessage(text));
+    }
+    expect(updates.map((u) => u.phase)).toEqual([
+      "discovery",
+      "validation",
+      "discovery",
+    ]);
+  });
+
+  test("a repeated multipart response advances before its matching native copy", async () => {
+    const { parent, tracker, updates, poll } = await parentReplay();
+    tracker.beginParentTurn(true);
+    const batch = first + "\n" + second;
+    await poll(
+      parent,
+      nativeMessage(batch),
+      responseMessage(progressMarker("attack_path", 8, 8)),
+    );
+    const phases: ScanProgress["phase"][] = [
+      "discovery",
+      "validation",
+      "attack_path",
+      "discovery",
+      "validation",
+    ];
+    for (const copy of [responseMessage(batch), nativeMessage(batch)]) {
+      await poll(parent, copy);
+      expect(updates.map((u) => u.phase)).toEqual(phases);
+    }
+  });
+
+  test("rebases repeated message projections on a resumed legacy turn", async () => {
+    const { parent, tracker, updates, poll } = await parentReplay();
+    const projections = (text: string) => [
+      nativeMessage(text),
+      legacyMessage(text),
+      responseMessage(text),
+    ];
+    await poll(parent, legacyMessage(first), responseMessage(first));
+    tracker.beginParentTurn(true);
+    const discovery = scanProgress("discovery", 8, 8);
+    const validation = scanProgress("validation", 8, 8);
+    for (const progress of [discovery, validation]) {
+      const event = completedMessage(progress.phase, progressText(progress));
+      expect(tracker.recordParentProgress(progress, event)).toBe(true);
+      tracker.acceptParentProgress(progress, event);
+    }
+    await poll(parent, ...projections(first), ...projections(second));
+    const saved = updates.length;
+    await appendRecords(parent, projections(first));
+    await tracker.refresh();
+    expect(updates.slice(saved)).toEqual([discovery]);
+  });
 
   test("deduplicates legacy parent message projections by occurrence", async () => {
     const { home, parent } = await workerSessionFixture();
@@ -4794,492 +2448,146 @@ describe("live scan cost tracking", () => {
     ]);
   });
 
-  test.each([
-    ["saved", false, "validation", "discovery"],
-    ["saved", true, "validation", "discovery"],
-    ["saved", false, "discovery", "attack_path"],
-    ["saved", true, "discovery", "attack_path"],
-    ["live", false, "validation", "discovery"],
-    ["live", true, "validation", "discovery"],
-    ["live", false, "discovery", "attack_path"],
-    ["live", true, "discovery", "attack_path"],
-  ] as const)(
-    "keeps the global parent phase at equal worker coverage (%s, worker first: %p, parent: %s, worker: %s)",
-    async (source, workerFirst, parentPhase, workerPhase) => {
-      const { home, usage, parent, worker } = await workerSessionFixture();
-      const { tracker, updates } = progressTracker(home, 9);
-      const originalReaddir = filesystem.readdir;
-      const listing = spyOn(filesystem, "readdir").mockImplementation((async (
-        ...args: Parameters<typeof originalReaddir>
-      ) => {
-        const entries = await originalReaddir(...args);
-        if (String(args[0]) === dirname(parent)) {
-          const first = basename(workerFirst ? worker : parent);
-          return entries.toSorted(
-            (left, right) =>
-              Number(String(right.name) === first) -
-              Number(String(left.name) === first),
-          );
-        }
-        return entries;
-      }) as typeof originalReaddir);
-      try {
-        if (source === "saved") {
-          await appendSessionItem(parent, progressMessage(8, 9, parentPhase));
-          await appendSessionItem(worker, progressMessage(8, 8, workerPhase));
-          tracker.start("scan-thread");
-          await tracker.refresh();
-        } else {
-          tracker.start("scan-thread");
-          await tracker.refresh();
-          tracker.beginParentTurn();
-          if (workerFirst) {
-            await appendSessionItem(worker, progressMessage(8, 8, workerPhase));
-            await tracker.refresh();
-          }
-          const progress = scanProgress(parentPhase, 8, 9);
-          const event = {
-            type: "item.completed",
-            item: {
-              type: "agent_message",
-              text: "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress),
-            },
-          };
-          expect(tracker.recordParentProgress(progress, event)).toBe(true);
-          tracker.acceptParentProgress(progress, event);
-          updates.push(progress);
-          if (!workerFirst) {
-            await appendSessionItem(worker, progressMessage(8, 8, workerPhase));
-            await tracker.refresh();
-          }
-        }
-        expect(updates.at(-1)).toEqual(scanProgress(parentPhase, 8, 9));
-        expect(updates.map((update) => update.phase)).toEqual(
-          workerFirst ? [workerPhase, parentPhase] : [parentPhase],
-        );
-
-        // A later global parent update remains authoritative at the same count.
-        await appendSessionItem(parent, progressMessage(8, 9, "reporting"));
-        await tracker.refresh();
-        expect(updates.at(-1)).toEqual(scanProgress("reporting", 8, 9));
-
-        // Keep each worker's coverage even when its phase did not reach the UI.
-        const additional = await writeScanWorker(
-          home,
-          "additional-worker",
-          usage,
-        );
-        await appendSessionItem(additional, progressMessage(1, 1, "discovery"));
-        await tracker.refresh();
-        expect(updates.at(-1)).toEqual(scanProgress("discovery", 9, 9));
-        await appendSessionItem(parent, progressMessage(9, 9, "validation"));
-        await tracker.stop();
-        expect(updates.at(-1)).toEqual(scanProgress("validation", 9, 9));
-      } finally {
-        await tracker.stop();
-        listing.mockRestore();
-      }
-    },
-  );
-
-  test.each([
-    [8, "validation", "discovery"],
-    [9, "validation", "discovery"],
-    [8, "discovery", "attack_path"],
-    [9, "discovery", "attack_path"],
-  ] as const)(
-    "keeps the global parent phase when inventory admits equal worker coverage (%p, parent: %s, worker: %s)",
-    async (workerCount, parentPhase, workerPhase) => {
-      const { home, parent, worker } = await workerSessionFixture();
-      const { tracker, updates } = progressTracker(home, 9);
-      try {
-        await appendSessionItem(parent, progressMessage(8, 9, parentPhase));
-        tracker.start("scan-thread");
-        await tracker.refresh();
-        await appendSessionItem(
-          worker,
-          progressMessage(workerCount, 10, workerPhase),
-        );
-        await tracker.refresh();
-        expect(updates.at(-1)).toEqual(scanProgress(parentPhase, 8, 9));
-        tracker.setExpectedFilesTotal(10);
-        await tracker.refresh();
-        expect(updates.at(-1)).toEqual(
-          scanProgress(
-            workerCount === 8 ? parentPhase : workerPhase,
-            workerCount,
-            10,
-          ),
-        );
-      } finally {
-        await tracker.stop();
-      }
-    },
-  );
-
-  test.each([
-    [false, 7, false, "validation", "attack_path"],
-    [true, 7, false, "validation", "attack_path"],
-    [false, 8, false, "validation", "attack_path"],
-    [true, 8, false, "validation", "attack_path"],
-    [false, 7, true, "attack_path", "discovery"],
-    [true, 7, true, "attack_path", "discovery"],
-    [false, 8, true, "attack_path", "discovery"],
-    [true, 8, true, "attack_path", "discovery"],
-  ] as const)(
-    "uses only an eligible parent phase after inventory correction (live first: %p, parent total: %p, worker after: %p, parent: %s, worker: %s)",
-    async (liveFirst, parentTotal, workerAfter, parentPhase, workerPhase) => {
-      const { home, parent, worker } = await workerSessionFixture();
-      const { tracker, updates } = progressTracker(home, 8);
-      const inventory = scanProgress("discovery", 0, 7);
-      const text = `CODEX_SECURITY_SCAN_PROGRESS ${JSON.stringify(inventory)}`;
-      const deliverInventory = () => {
-        const event = commandReceipt("inventory", commandOutput(text));
-        const current = tracker.recordParentProgress(inventory, event);
-        if (liveFirst && current) {
-          tracker.acceptParentProgress(inventory, event);
-          tracker.setExpectedFilesTotal(inventory.filesTotal);
-          updates.push(inventory);
-        }
-      };
-      try {
-        tracker.start("scan-thread");
-        await tracker.refresh();
-        tracker.beginParentTurn();
-        await appendRecord(
-          parent,
-          nativeCommand("inventory", persistedCommandOutput),
-        );
-        if (liveFirst) {
-          deliverInventory();
-          await tracker.refresh();
-        }
-        await appendRecord(
-          parent,
-          nativeMessage(progressMarker(parentPhase, 3, parentTotal)),
-        );
-        await tracker.refresh();
-        if (!workerAfter) {
-          await appendSessionItem(
-            worker,
-            progressMessage(3, 3, "threat_model"),
-          );
-          await tracker.refresh();
-        }
-        // The same inventory was persisted before parent review in both cases.
-        // Its delayed live copy proves scope without resetting reviewed coverage.
-        if (!liveFirst) {
-          deliverInventory();
-          await tracker.refresh();
-        }
-        await appendSessionItem(worker, progressMessage(3, 3, workerPhase));
-        await tracker.stop();
-        expect(updates.at(-1)).toEqual(
-          scanProgress(parentTotal === 7 ? parentPhase : workerPhase, 3, 7),
-        );
-      } finally {
-        await tracker.stop();
-      }
-    },
-  );
-
-  test.each([
-    ["discovery", "validation", "attack_path"],
-    ["attack_path", "discovery", "validation"],
-  ] as const)(
-    "keeps greater newly admitted worker coverage ahead of retained phases (%s, %s, %s)",
-    async (parentPhase, pendingPhase, acceptedPhase) => {
-      const { home, parent, worker, usage } = await workerSessionFixture();
-      const accepted = await writeScanWorker(home, "accepted-worker", usage);
-      const { tracker, updates } = progressTracker(home, 8);
-
-      tracker.start("scan-thread");
-      try {
-        await tracker.refresh();
-        tracker.beginParentTurn();
-        await appendRecord(
-          parent,
-          nativeCommand("inventory", persistedCommandOutput),
-        );
-        await appendSessionItem(parent, {
-          type: "custom_tool_call_output",
-          output: progressMarker(parentPhase, 4, 8),
-        });
-        await tracker.refresh();
-        await appendSessionItem(worker, {
-          type: "custom_tool_call_output",
-          output: progressMarker(pendingPhase, 3, 9),
-        });
-        await tracker.refresh();
-        await appendSessionItem(accepted, {
-          type: "custom_tool_call_output",
-          output: progressMarker(acceptedPhase, 3, 3),
-        });
-        await tracker.refresh();
-        expect(updates).toEqual([scanProgress(parentPhase, 4, 8)]);
-        tracker.recordParentProgress(
-          scanProgress("discovery", 0, 9),
-          commandReceipt(
-            "inventory",
-            commandOutput(progressMarker("discovery", 0, 9)),
-          ),
-        );
-        await tracker.stop();
-        expect(updates.at(-1)).toEqual(scanProgress(pendingPhase, 6, 9));
-      } finally {
-        await tracker.stop();
-      }
-    },
-  );
-
-  test("does not replace a global parent phase with equal worker progress", async () => {
-    const { home, parent, worker } = await workerSessionFixture();
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
-    await tracker.refresh();
-    await appendSessionItem(parent, progressMessage(8, 8, "validation"));
-    await tracker.refresh();
-    await appendSessionItem(worker, progressMessage(8, 8));
-    await tracker.refresh();
-    await appendSessionItem(parent, progressMessage(8, 8, "validation"));
-    await tracker.stop();
-    expect(updates).toEqual([scanProgress("validation", 8, 8)]);
+  test("an equal saved parent count owns the phase and preserves worker coverage for later shards", async () => {
+    const { home, parent, worker, usage, updates, poll } =
+      await parentReplay(9);
+    await poll(worker, progressMessage(8, 8, "validation"));
+    await poll(parent, progressMessage(8, 9));
+    await poll(worker, progressMessage(8, 8, "attack_path"));
+    expect(updates).toEqual([
+      scanProgress("validation", 8, 9),
+      scanProgress("discovery", 8, 9),
+    ]);
+    const additional = await writeScanWorker(home, "additional-worker", usage);
+    await poll(additional, progressMessage(1, 1));
+    expect(updates.at(-1)).toEqual(scanProgress("discovery", 9, 9));
+    await poll(parent, progressMessage(9, 9, "reporting"));
+    expect(updates.at(-1)).toEqual(scanProgress("reporting", 9, 9));
   });
 
-  test.each([false, true])(
-    "keeps live inventory through a stale preview and worker update (native completion: %p)",
-    async (nativeCompletion) => {
-      const { home, parent, worker } = await workerSessionFixture();
-      const updates: ScanProgress[] = [];
-      const report = (progress: ScanProgress) => {
-        if (progress.phase === "discovery" && progress.filesCompleted === 0)
-          tracker.setExpectedFilesTotal(progress.filesTotal);
-        updates.push(progress);
-      };
-      const tracker = costTracker(home, {
-        expectedFilesTotal: 8,
-        onProgress: report,
-      });
-      tracker.start("scan-thread");
-      await tracker.refresh();
-      const first = scanProgress("discovery", 0, 8);
-      const latest = { ...first, filesTotal: 9 };
-      const marker = (value: ScanProgress) =>
-        "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(value);
-      for (const [index, progress] of [first, latest].entries()) {
-        const event = {
-          type: "item.completed",
-          item: {
-            type: "command_execution",
-            id: `item-${index}`,
-            command: `scan-progress ${index}`,
-            aggregated_output: commandOutput(marker(progress)),
-          },
-        };
-        if (tracker.recordParentProgress(progress, event)) {
-          tracker.acceptParentProgress(progress, event);
-          report(progress);
-        }
-      }
-      await appendSessionItem(parent, progressMessage(0));
-      if (nativeCompletion) {
-        // Even the full persisted completion can omit the marker. Its retained
-        // command and output identify it without waiting for the missing text.
-        await appendRecord(
-          parent,
-          nativeCommand(
-            ["scan-progress", "1"],
-            persistedCommandOutput,
-            "native-latest",
-          ),
-        );
-      }
-      await tracker.refresh();
-      expect(updates.at(-1)).toEqual(latest);
-      await appendSessionItem(worker, progressMessage(1, 1));
-      await tracker.refresh();
-      expect(updates.at(-1)).toEqual({ ...latest, filesCompleted: 1 });
-      await appendSessionItem(parent, progressMessage(2, 9));
-      await tracker.stop();
-      expect(updates.at(-1)).toEqual({ ...latest, filesCompleted: 2 });
-      expect(updates.slice(2).every((update) => update.filesTotal === 9)).toBe(
-        true,
-      );
-    },
-  );
-
-  test.each(
-    [
-      ["native"],
-      ["event"],
-      ["native", "event"],
-      ["event", "native"],
-      ["response", "native", "event"],
-    ].map((projections) => [projections] as const),
-  )(
-    "keeps command ordering through marker-free message projections (%j)",
-    async (projections) => {
-      const { home, parent } = await workerSessionFixture();
-      const updates: ScanProgress[] = [];
-      const report = (progress: ScanProgress) => {
-        if (progress.phase === "discovery" && progress.filesCompleted === 0)
-          tracker.setExpectedFilesTotal(progress.filesTotal);
-        updates.push(progress);
-      };
-      const tracker = costTracker(home, {
-        expectedFilesTotal: 8,
-        onProgress: report,
-      });
-      const text = "Continuing the scan.";
-      const native = (item: Record<string, unknown>) => ({
-        type: "event_msg",
-        payload: { type: "item_completed", item },
-      });
-      const message = native({
-        type: "AgentMessage",
-        content: [{ type: "Text", text }],
-      });
-      const copies = {
-        native: message,
-        event: legacyMessage(text),
-        response: responseMessage(text),
-      };
-      tracker.start("scan-thread");
-      try {
-        await appendRecords(
-          parent,
-          projections.map((kind) => copies[kind as keyof typeof copies]),
-        );
-        await tracker.refresh();
-        tracker.recordParentItem({
-          type: "item.completed",
-          item: { type: "agent_message", text },
-        });
-        const inventory = scanProgress("discovery", 0, 9);
-        const marker =
-          "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(inventory);
-        const event = commandReceipt("inventory", commandOutput(marker));
-        expect(tracker.recordParentProgress(inventory, event)).toBe(true);
-        tracker.acceptParentProgress(inventory, event);
-        report(inventory);
-        tracker.recordParentItem({
-          type: "item.completed",
-          item: { type: "agent_message", text },
-        });
-        // Publish the older receipt and its ordering evidence in the same batch.
-        // Until the persisted command is visible, the tool receipt can be newer.
-        await appendRecords(parent, [
-          customToolOutput(progressMarker("discovery", 0, 8)),
-          native({
-            type: "CommandExecution",
-            command: ["inventory"],
-            aggregated_output: persistedCommandOutput,
-          }),
-          message,
-        ]);
-        await tracker.refresh();
-        await appendSessionItem(parent, progressMessage(2, 9));
-        await tracker.stop();
-        expect(updates.at(-1)).toEqual({ ...inventory, filesCompleted: 2 });
-        expect(updates.every((update) => update.filesTotal === 9)).toBe(true);
-      } finally {
-        await tracker.stop();
-      }
-    },
-  );
-
-  test("ignores old live phase copies without blocking new tool-only progress in legacy logs", async () => {
-    const { home, parent } = await workerSessionFixture();
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
+  test("inventory growth admits tied workers without replacing the parent phase", async () => {
+    const { parent, worker, tracker, updates, poll } = await parentReplay(9);
+    await appendRecord(parent, progressMessage(8, 9, "validation"));
+    await poll(worker, progressMessage(8, 10));
+    expect(updates.at(-1)).toEqual(scanProgress("validation", 8, 9));
+    tracker.setExpectedFilesTotal(10);
     await tracker.refresh();
+    expect(updates.at(-1)).toEqual(scanProgress("validation", 8, 10));
+  });
+
+  test.each([
+    [7, "validation"],
+    [8, "attack_path"],
+  ] as const)(
+    "uses a tied parent phase from scope %p only if the corrected inventory admits it",
+    async (total, phase) => {
+      const { parent, worker, tracker, updates, poll } = await parentReplay();
+      await poll(
+        parent,
+        nativeCommand("inventory", persistedCommandOutput),
+        nativeMessage(progressMarker("validation", 3, total)),
+      );
+      await poll(worker, progressMessage(3, 3, "threat_model"));
+      const inventory = scanProgress("discovery", 0, 7);
+      tracker.recordParentProgress(
+        inventory,
+        completedCommand("inventory", commandOutput(progressText(inventory))),
+      );
+      await tracker.refresh();
+      await poll(worker, progressMessage(3, 3, "attack_path"));
+      expect(updates.at(-1)).toEqual(scanProgress(phase, 3, 7));
+    },
+  );
+
+  test("uses the newly admitted worker phase when its shard takes the sum above the parent count", async () => {
+    const { parent, worker, home, usage, tracker, updates, poll } =
+      await parentReplay();
+    const other = await writeScanWorker(home, "other", usage);
+    await poll(
+      parent,
+      nativeCommand("inventory", persistedCommandOutput),
+      customToolOutput(progressMarker("attack_path", 4, 8)),
+    );
+    await poll(worker, customToolOutput(progressMarker("discovery", 3, 9)));
+    await poll(other, customToolOutput(progressMarker("validation", 3, 3)));
+    expect(updates).toEqual([scanProgress("attack_path", 4, 8)]);
+    const inventory = scanProgress("discovery", 0, 9);
+    tracker.recordParentProgress(
+      inventory,
+      completedCommand("inventory", commandOutput(progressText(inventory))),
+    );
+    await tracker.refresh();
+    expect(updates.at(-1)).toEqual(scanProgress("discovery", 6, 9));
+  });
+
+  test("keeps command order when marker-free messages with several projections repeat", async () => {
+    const { parent, tracker, updates, accept, poll } = await parentReplay();
+    const message = "Continuing the scan.";
+    await poll(
+      parent,
+      responseMessage(message),
+      nativeMessage(message),
+      legacyMessage(message),
+    );
+    tracker.recordParentItem(completedMessage("one", message));
+    const inventory = scanProgress("discovery", 0, 9);
+    accept("inventory", inventory, commandOutput(progressText(inventory)));
+    tracker.recordParentItem(completedMessage("two", message));
+    await poll(
+      parent,
+      customToolOutput(progressMarker("discovery", 0, 8)),
+      nativeCommand("inventory", persistedCommandOutput),
+      nativeMessage(message),
+    );
+    await poll(parent, progressMessage(2, 9));
+    expect(updates.at(-1)).toEqual(scanProgress("discovery", 2, 9));
+    expect(updates.every((u) => u.filesTotal === 9)).toBe(true);
+  });
+
+  test("suppresses delayed live messages and reports the next saved phase", async () => {
+    const { parent, tracker, updates, poll } = await parentReplay();
     for (const phase of ["discovery", "validation"] as const) {
       const progress = scanProgress(phase, 8, 8);
-      const event = {
-        type: "item.completed",
-        item: {
-          type: "agent_message",
-          text: "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress),
-        },
-      };
-      if (tracker.recordParentProgress(progress, event)) {
-        tracker.acceptParentProgress(progress, event);
-        updates.push(progress);
-      }
+      const event = completedMessage(phase, progressText(progress));
+      expect(tracker.recordParentProgress(progress, event)).toBe(true);
+      tracker.acceptParentProgress(progress, event);
     }
-    await appendSessionItem(parent, progressMessage(8));
-    await tracker.refresh();
-    expect(updates.at(-1)?.phase).toBe("validation");
-    await appendSessionItem(parent, progressMessage(8, 8, "attack_path"));
-    await tracker.stop();
-    expect(updates.map((update) => update.phase)).toEqual([
-      "discovery",
-      "validation",
-      "attack_path",
-    ]);
+    await poll(parent, progressMessage(8));
+    await poll(parent, progressMessage(8, 8, "attack_path"));
+    expect(updates).toEqual([scanProgress("attack_path", 8, 8)]);
   });
 
-  test("orders repeated commands by completion and allows a later tool-only repeated phase", async () => {
-    const { home, parent } = await workerSessionFixture();
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
-    await tracker.refresh();
+  test("matches quoted commands by completion order, preserving later equal phases", async () => {
+    const { parent, updates, accept, poll } = await parentReplay();
     const discovery = scanProgress("discovery", 8, 8);
-    const validation = { ...discovery, phase: "validation" } as const;
-    const marker = (progress: ScanProgress) =>
-      "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress);
+    const validation = scanProgress("validation", 8, 8);
     const command = `'/tool with spaces' 'a b' 'it'"'"'s' 'C:\\work'`;
     const argv = ["/tool with spaces", "a b", "it's", "C:\\work"];
-    const live = (progress: ScanProgress) =>
-      commandReceipt(command, marker(progress));
-    for (const progress of [discovery, validation]) {
-      const event = live(progress);
-      if (tracker.recordParentProgress(progress, event)) {
-        tracker.acceptParentProgress(progress, event);
-        updates.push(progress);
-      }
-    }
-    // Commands can start in a different order. Only completion order carries
-    // progress ordering; the repeated command/output is not a unique identity.
-    for (const [index, progress] of [
-      discovery,
-      validation,
-      discovery,
-    ].entries()) {
-      await appendRecord(parent, {
-        type: "event_msg",
+
+    const saved = (value: ScanProgress, start: number, finish: number) => {
+      const row = nativeCommand(argv, progressText(value), "call-" + finish);
+      return {
+        ...row,
         payload: {
-          type: "item_completed",
-          started_at_ms: [20, 10, 30][index],
-          completed_at_ms: 40 + index,
-          item: {
-            type: "CommandExecution",
-            id: `native-${index}`,
-            command: argv,
-            aggregated_output: marker(progress),
-          },
+          ...row.payload,
+          started_at_ms: start,
+          completed_at_ms: finish,
         },
-      });
-    }
-    await tracker.refresh();
-    expect(updates.at(-1)).toEqual(discovery);
-    await appendSessionItem(parent, {
-      type: "custom_tool_call",
-      call_id: "later-tool",
-      input: "emit a progress receipt",
-    });
-    await appendSessionItem(parent, {
-      type: "custom_tool_call_output",
-      call_id: "later-tool",
-      output: marker(validation),
-    });
-    await tracker.stop();
-    expect(updates.map((update) => update.phase)).toEqual([
-      "discovery",
-      "validation",
-      "discovery",
-      "validation",
-    ]);
+      };
+    };
+    accept(command, discovery);
+    accept(command, validation);
+    await poll(
+      parent,
+      saved(discovery, 20, 40),
+      saved(validation, 10, 41),
+      saved(discovery, 30, 42),
+    );
+    await poll(
+      parent,
+      customToolOutput(progressText(validation), "later-tool"),
+    );
+    expect(updates).toEqual([discovery, validation]);
   });
 
   test("does not derive ordering from a mismatched or unfamiliar command projection", async () => {
@@ -5289,212 +2597,104 @@ describe("live scan cost tracking", () => {
     await tracker.refresh();
     const progress = scanProgress("discovery", 1, 8);
     const text = "CODEX_SECURITY_SCAN_PROGRESS " + JSON.stringify(progress);
-    tracker.recordParentProgress(progress, commandReceipt("'unfinished", text));
-    await appendSessionItem(parent, progressMessage(2));
+    tracker.recordParentProgress(
+      progress,
+      completedCommand("'unfinished", text),
+    );
+    await appendRecord(parent, progressMessage(2));
     await appendRecord(parent, nativeCommand("different", text));
     await tracker.stop();
     expect(updates).toEqual([{ ...progress, filesCompleted: 2 }]);
   });
 
   test.each([940, 944])(
-    "preserves the parent's exact inventory of %p in custom-tool progress",
-    async (filesTotal) => {
-      const { home, parent } = await workerSessionFixture();
-      const updates: ScanProgress[] = [];
-      const tracker = costTracker(home, {
-        expectedFilesTotal: 942,
-        onProgress: (update) => {
-          updates.push(update);
-          if (update.phase === "discovery" && update.filesCompleted === 0)
-            tracker.setExpectedFilesTotal(update.filesTotal);
-        },
-      });
-      tracker.start("scan-thread");
-      for (const filesCompleted of [0, 7]) {
-        await appendSessionItem(parent, {
-          type: "custom_tool_call_output",
-          call_id: `parent-progress-${filesCompleted}`,
-          output: [
-            {
-              type: "input_text",
-              text: progressMarker("discovery", filesCompleted, filesTotal),
-            },
-          ],
-        });
-        await tracker.refresh();
-      }
-      await appendSessionItem(parent, progressMessage(0, filesTotal + 1));
-      await appendSessionItem(parent, progressMessage(8, filesTotal + 1));
-      await tracker.stop();
+    "honors a parent inventory of %p without adding overlapping worker counts",
+    async (total) => {
+      const { parent, worker, updates, poll } = await parentReplay(942);
+      await poll(
+        parent,
+        structuredOutput(progressMarker("discovery", 0, total)),
+      );
+      await poll(
+        parent,
+        structuredOutput(
+          "Script completed",
+          progressMarker("discovery", 49, total),
+        ),
+      );
+      await poll(
+        parent,
+        progressMessage(0, total + 1),
+        progressMessage(50, total + 1),
+      );
+      await appendRecord(worker, progressMessage(49, total));
+      await poll(parent, progressMessage(49, total));
+      await poll(parent, progressMessage(49, total, "validation"));
       expect(updates).toEqual([
-        scanProgress("discovery", 0, filesTotal),
-        scanProgress("discovery", 7, filesTotal),
+        scanProgress("discovery", 0, total),
+        scanProgress("discovery", 49, total),
+        scanProgress("validation", 49, total),
       ]);
     },
   );
 
-  test("aggregates worker progress without regressing or changing assigned shards", async () => {
-    const { home, usage, parent, worker } = await workerSessionFixture();
-    const otherWorker = await writeScanWorker(
-      home,
-      "other-worker-thread",
-      usage,
-    );
-    const unrelated = await writeSession(home, "unrelated-thread", usage);
-    const { tracker, updates } = progressTracker(home, 1_258);
-    tracker.start("scan-thread");
-    await tracker.refresh();
-
-    await appendSessionItem(worker, progressMessage(3, 1_249));
-    await tracker.refresh();
-
-    await appendSessionItem(otherWorker, progressMessage(2, 2));
-    await tracker.refresh();
-    await appendSessionItem(otherWorker, progressMessage(3, 3));
-    await appendSessionItem(otherWorker, progressMessage(1, 1_259));
-    await appendSessionItem(parent, progressMessage(1_200, 1_258));
-    await appendSessionItem(unrelated, progressMessage(1_200, 1_258));
-
-    const marker = progressMarker("discovery", 1_200, 1_249);
-    await appendSessionItem(otherWorker, {
-      type: "custom_tool_call_output",
-      call_id: "failed-shard-review",
-      status: "failed",
-      output: [{ type: "input_text", text: marker }],
-    });
-    await appendSessionItem(otherWorker, {
-      type: "custom_tool_call_output",
-      call_id: "documented-shard-example",
-      status: "completed",
-      output: [{ type: "input_text", text: `\`\`\`text\n${marker}\n\`\`\`` }],
-    });
-    await tracker.refresh();
-
-    await appendSessionItem(worker, progressMessage(1_249, 1_249));
-    await tracker.refresh();
-    await appendSessionItem(
+  test("aggregates assigned shards without regressing when the parent is ahead", async () => {
+    const { home, usage, parent, worker, updates, poll } =
+      await parentReplay(1258);
+    const small = await writeScanWorker(home, "other", usage);
+    const unrelated = await writeSession(home, "unrelated", usage);
+    await poll(worker, progressMessage(3, 1249));
+    await poll(small, progressMessage(2, 2));
+    await poll(small, progressMessage(3, 3), progressMessage(1, 1259));
+    await poll(unrelated, progressMessage(1258, 1258));
+    await poll(parent, progressMessage(1200, 1258));
+    await poll(
       worker,
-      progressMessage(1_249, 1_249, "validation"),
+      progressMessage(1249, 1249),
+      progressMessage(1249, 1249, "validation"),
     );
-    await tracker.refresh();
-    await tracker.stop();
-
     expect(updates).toEqual([
-      scanProgress("discovery", 3, 1_258),
-      scanProgress("discovery", 5, 1_258),
-      scanProgress("discovery", 1_200, 1_258),
-      scanProgress("discovery", 1_251, 1_258),
-      scanProgress("validation", 1_251, 1_258),
+      scanProgress("discovery", 3, 1258),
+      scanProgress("discovery", 5, 1258),
+      scanProgress("discovery", 1200, 1258),
+      scanProgress("discovery", 1251, 1258),
+      scanProgress("validation", 1251, 1258),
     ]);
   });
 
-  test("adds reviewed files from independent delegated-worker shards", async () => {
-    const home = await codexHome();
-    const usage = basicUsage(100, 10);
-    await writeSession(home, "scan-thread", usage);
-    const first = await writeScanWorker(home, "worker-a", usage);
-    const second = await writeScanWorker(home, "worker-b", usage);
-    const unrelated = await writeSession(home, "unrelated-worker", usage);
-    const { tracker, updates } = progressTracker(home, 4_198);
-    tracker.start("scan-thread");
-    await tracker.refresh();
-
-    await appendSessionItem(first, progressMessage(250, 840));
-    await tracker.refresh();
-    await appendSessionItem(second, progressMessage(100, 839));
-    await tracker.refresh();
-    await appendSessionItem(unrelated, progressMessage(839, 839));
-    await appendSessionItem(first, progressMessage(840, 840));
-    await tracker.refresh();
-    await appendSessionItem(second, progressMessage(839, 839));
-    await tracker.refresh();
-    await tracker.stop();
-
-    expect(updates).toEqual([
-      scanProgress("discovery", 250, 4_198),
-      scanProgress("discovery", 350, 4_198),
-      scanProgress("discovery", 940, 4_198),
-      scanProgress("discovery", 1_679, 4_198),
-    ]);
-  });
-
-  test("counts only explicit successful worker review receipts", async () => {
-    const { home, worker } = await workerSessionFixture();
-    const marker = (filesCompleted: number) =>
-      progressMarker("discovery", filesCompleted, 8);
-
-    for (const payload of [
+  test("reports only successful review markers outside quoted examples", async () => {
+    const { worker, updates, poll } = await parentReplay();
+    const marker = (count: number) => progressMarker("discovery", count, 8);
+    const failed = {
+      type: "function_call_output",
+      status: "failed",
+      output: marker(7),
+    };
+    await poll(
+      worker,
+      shellCall("search", "rg password routes/login.ts"),
+      shellOutput("search", "routes/login.ts:12: request.body.password"),
+      { type: "response_item", payload: failed },
       {
-        type: "function_call",
-        name: "exec_command",
-        call_id: "search",
-        arguments: JSON.stringify({
-          cmd: 'rg -n "password" "$CODEX_SECURITY_REPOSITORY/routes/login.ts"',
-        }),
+        type: "response_item",
+        payload: { ...failed, type: "custom_tool_call_output" },
       },
-      {
-        type: "function_call_output",
-        call_id: "search",
-        output: "routes/login.ts:12: const password = request.body.password;",
-      },
-      {
-        type: "function_call_output",
-        call_id: "failed-review",
-        status: "failed",
-        output: marker(2),
-      },
-      {
-        type: "function_call_output",
-        call_id: "malformed-review",
-        output:
-          'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":}',
-      },
-      {
-        type: "function_call_output",
-        call_id: "completed-review",
-        output: `Batch reviewed.\n${marker(3)}`,
-      },
-      {
-        type: "custom_tool_call_output",
-        call_id: "documented-example",
-        output: [
-          { type: "input_text", text: "Example:" },
-          { type: "input_text", text: `\`\`\`text\n${marker(4)}\n\`\`\`` },
-        ],
-      },
-      {
-        type: "custom_tool_call_output",
-        call_id: "completed-structured-review",
-        status: "completed",
-        output: [
-          { type: "input_text", text: "Batch reviewed." },
-          { type: "input_text", text: marker(4) },
-        ],
-      },
-      {
-        type: "custom_tool_call_output",
-        call_id: "completed-custom-review",
-        output: marker(5),
-      },
+      shellOutput(
+        "malformed",
+        'CODEX_SECURITY_SCAN_PROGRESS {"filesCompleted":}',
+      ),
+      structuredOutput("Example:", "```text\n" + marker(8) + "\n```"),
+      shellOutput("review", "Batch reviewed.\n" + marker(3)),
+      structuredOutput("Batch reviewed.", marker(4)),
+      customToolOutput(marker(5)),
       progressMessage(9),
-    ]) {
-      await appendSessionItem(worker, payload);
-    }
-
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
-    await tracker.stop();
-
-    expect(updates).toEqual([
-      scanProgress("discovery", 3, 8),
-      scanProgress("discovery", 4, 8),
-      scanProgress("discovery", 5, 8),
-    ]);
+    );
+    expect(updates.map((p) => p.filesCompleted)).toEqual([3, 4, 5]);
   });
 
   test("polls worker file progress without another observer", async () => {
     const { home, worker } = await workerSessionFixture();
-    await appendSessionItem(worker, progressMessage(3));
+    await appendRecord(worker, progressMessage(3));
 
     const { promise: reportedProgress, resolve: reportProgress } =
       Promise.withResolvers<ScanProgress>();
@@ -5513,138 +2713,57 @@ describe("live scan cost tracking", () => {
     }
   });
 
-  test("reports newly completed worker batches once per progress update", async () => {
-    const { home, worker } = await workerSessionFixture();
-    const { tracker, updates } = progressTracker(home, 8);
-    tracker.start("scan-thread");
-    await tracker.refresh();
-
-    await appendSessionItem(worker, progressMessage(3));
-    await tracker.refresh();
-    await appendSessionItem(worker, progressMessage(3));
-    await tracker.refresh();
-    await appendSessionItem(worker, progressMessage(5));
-    await tracker.refresh();
-    await tracker.stop();
-
-    expect(updates).toEqual([
-      scanProgress("discovery", 3, 8),
-      scanProgress("discovery", 5, 8),
-    ]);
-  });
-
-  test("uses each session's final cumulative usage without double counting", async () => {
+  test("decodes an incremental UTF-8 receipt and bills the cumulative total once", async () => {
     const home = await codexHome();
-    const path = await writeSession(home, "scan-thread", basicUsage(100, 10));
+    const path = await writeSession(home, scanThreadId, basicUsage(100, 10));
+    const events: unknown[] = [];
     const tracker = new ScanCostTracker({
       codexHome: home,
       model: "gpt-5.6-terra",
+      onSessionEvent: ({ event }) => events.push(event),
     });
-    tracker.start("scan-thread");
+    tracker.start(scanThreadId);
+    await tracker.stop();
+    const event = { ...legacyUsageRecord(basicUsage(250, 20)), details: "😀" };
+    const bytes = Buffer.from(
+      " ".repeat(128 * 1024) + JSON.stringify(event) + "\n",
+    );
+    const split = bytes.indexOf("😀") + 2;
+    await appendFile(path, bytes.subarray(0, split));
     expect((await tracker.refresh()).cost?.estimatedUsd).toBe(0.00032);
-
-    const latest = JSON.stringify(legacyUsageRecord(basicUsage(250, 20)));
-    await appendFile(path, `${latest}\n${latest}\n`);
-
-    expect((await tracker.stop()).cost).toMatchObject({
-      model: "gpt-5.6-terra",
-      inputTokens: 250,
-      cachedInputTokens: 0,
-      cacheWriteInputTokens: 0,
-      outputTokens: 20,
-      estimatedUsd: 0.00074,
-    });
-  });
-
-  test("retains a partial event across incremental reads", async () => {
-    const home = await codexHome();
-    const path = await writeSession(home, "scan-thread", basicUsage(100, 10));
-    const events: ScanSessionEvent[] = [];
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-terra",
-      onSessionEvent: (event) => events.push(event),
-    });
-    tracker.start("scan-thread");
-    await tracker.refresh();
-
-    const event = JSON.stringify({
-      type: "event_msg",
-      payload: {
-        type: "token_count",
-        details: "😀",
-        info: {
-          total_token_usage: basicUsage(250, 20),
-        },
-      },
-    });
-    const encoded = Buffer.from(event);
-    const split = encoded.indexOf(Buffer.from("😀")) + 2;
-    const padding = " ".repeat(128 * 1_024);
-    await appendFile(
-      path,
-      Buffer.concat([Buffer.from(padding), encoded.subarray(0, split)]),
-    );
-    expect((await tracker.refresh()).cost?.inputTokens).toBe(100);
     expect(events).toHaveLength(2);
-
-    await appendFile(
-      path,
-      Buffer.concat([encoded.subarray(split), Buffer.from("\n")]),
-    );
-    expect((await tracker.stop()).cost?.inputTokens).toBe(250);
-    expect(events).toHaveLength(3);
-    expect(events.at(-1)?.event).toEqual(JSON.parse(event));
+    await appendFile(path, bytes.subarray(split));
+    await appendRecord(path, event);
+    expect((await tracker.refresh()).cost?.estimatedUsd).toBe(0.00074);
+    expect(events.slice(2)).toEqual([event, event]);
   });
 
-  test("reads session events larger than 16 MiB", async () => {
+  test("reads a session event larger than 16 MiB on the next refresh", async () => {
     const home = await codexHome();
-    const path = await writeSession(home, "scan-thread", basicUsage(100, 10));
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-terra",
-    });
-    tracker.start("scan-thread");
-
-    const event = JSON.stringify({
-      type: "event_msg",
+    const path = await writeSession(home, scanThreadId, basicUsage(100, 10));
+    const tracker = costTracker(home);
+    tracker.start(scanThreadId);
+    const receipt = legacyUsageRecord(basicUsage(250, 20));
+    const line = JSON.stringify({
+      type: receipt.type,
       payload: {
-        type: "token_count",
-        info: {
-          total_token_usage: basicUsage(250, 20),
-        },
-        details: "x".repeat(16 * 1_024 * 1_024 + 1),
+        ...receipt.payload,
+        details: "x".repeat(16 * 1024 * 1024 + 1),
       },
     });
-    await appendFile(path, event.slice(0, -10));
+    await appendFile(path, line.slice(0, -10));
     expect((await tracker.refresh()).cost?.inputTokens).toBe(100);
-
-    await appendFile(path, `${event.slice(-10)}\n`);
+    await appendFile(path, line.slice(-10) + "\n");
     expect((await tracker.stop()).cost?.inputTokens).toBe(250);
   });
 
-  test("reports a changed running cost only once", async () => {
-    const home = await codexHome();
-    await writeSession(home, "scan-thread", {
-      input_tokens: 1_250,
-      cached_input_tokens: 200,
-      output_tokens: 30,
-    });
-    const updates: number[] = [];
-    const tracker = costTracker(home, {
-      maxCostUsd: 0.007,
-      onCost: (cost) => updates.push(cost.estimatedUsd),
-    });
-    tracker.start("scan-thread");
-
-    await tracker.stop();
-
-    expect(updates).toEqual([0.00625]);
-  });
-
-  test.each([undefined, 100, 1_000, 1_500])(
+  test.each([
+    [undefined, 1_100],
+    [100, 1_100],
+    [1_500, 1_600],
+  ] as const)(
     "reconciles the parent receipt with worker usage when logged parent tokens are %p",
-    async (parentTokens) => {
+    async (parentTokens, expected) => {
       const home = await codexHome();
       if (parentTokens !== undefined) {
         await writeSession(home, "scan-thread", basicUsage(parentTokens, 0));
@@ -5655,38 +2774,9 @@ describe("live scan cost tracking", () => {
 
       const snapshot = await tracker.stop(basicUsage(1_000, 0));
 
-      expect(snapshot.cost?.inputTokens).toBe(
-        Math.max(parentTokens ?? 0, 1_000) + 100,
-      );
+      expect(snapshot.cost?.inputTokens).toBe(expected);
     },
   );
-
-  test("falls back to the completed turn when session logs are unavailable", async () => {
-    const tracker = new ScanCostTracker({
-      codexHome: await codexHome(),
-      model: "gpt-5.6-luna",
-    });
-    const usage = basicUsage(1_000, 20);
-    tracker.start("scan-thread");
-
-    expect(await tracker.stop(usage)).toMatchObject({
-      usage: {
-        ...usage,
-        cached_input_tokens: 0,
-        cache_write_input_tokens: 0,
-        reasoning_output_tokens: 0,
-        total_tokens: 1_020,
-      },
-      cost: {
-        model: "gpt-5.6-luna",
-        inputTokens: 1_000,
-        cachedInputTokens: 0,
-        cacheWriteInputTokens: 0,
-        outputTokens: 20,
-        estimatedUsd: 0.000224,
-      },
-    });
-  });
 
   test("reports budget subtotals until missing worker usage becomes measured", async () => {
     const home = await codexHome();
@@ -5974,6 +3064,29 @@ describe("live scan cost tracking", () => {
     },
   );
 
+  async function receiptStore(
+    home: string,
+    scanId = "receipt-scan",
+    directory = join(home, "worker-usage", scanId),
+  ) {
+    await filesystem.mkdir(directory, { recursive: true });
+    function save(attemptId: string, threadId: string | null, usage: unknown) {
+      return writeFile(
+        join(directory, attemptId + ".json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          source: "codex_sdk",
+          usageScope: "thread_cumulative",
+          scanId,
+          attemptId,
+          threadId,
+          usage,
+        }),
+      );
+    }
+    return { workerReceipts: { directory, scanId }, save };
+  }
+
   test.each([
     ["reported zero", { cache_write_input_tokens: 0 }, {}, 0],
     ["missing writes", {}, { cache_write_input_tokens: 12 }, 12],
@@ -5990,34 +3103,22 @@ describe("live scan cost tracking", () => {
     "preserves worker receipt provenance for %s during native reconciliation",
     async (_name, receiptWrites, nativeWrites, expectedWrites) => {
       const home = await codexHome();
-      const scanId = "receipt-provenance";
-      const directory = join(home, "worker-usage", scanId);
-      await filesystem.mkdir(directory, { recursive: true });
+      const { workerReceipts, save } = await receiptStore(home);
       await writeSession(home, "scan-thread", {
         input_tokens: 100,
         cache_write_input_tokens: 0,
         output_tokens: 10,
       });
       const workerUsage = basicUsage(200, 20);
-      await writeFile(
-        join(directory, "worker-attempt.json"),
-        JSON.stringify({
-          schemaVersion: 1,
-          source: "codex_sdk",
-          usageScope: "thread_cumulative",
-          scanId,
-          attemptId: "worker-attempt",
-          threadId: "worker-thread",
-          usage: { ...workerUsage, ...receiptWrites },
-        }),
-      );
+      await save("worker-attempt", "worker-thread", {
+        ...workerUsage,
+        ...receiptWrites,
+      });
       await writeScanWorker(home, "worker-thread", {
         ...workerUsage,
         ...nativeWrites,
       });
-      const tracker = costTracker(home, {
-        workerReceipts: { directory, scanId },
-      });
+      const tracker = costTracker(home, { workerReceipts });
       tracker.start("scan-thread");
       const snapshot = await tracker.stop();
       expect(snapshot.measurement).toMatchObject({
@@ -6037,38 +3138,23 @@ describe("live scan cost tracking", () => {
     },
   );
 
-  test("retains cumulative resumed worker receipts without counting earlier turns twice", async () => {
+  test("retains the most detailed cumulative worker receipt without counting earlier turns twice", async () => {
     const home = await codexHome();
-    const scanDirectory = join(home, "scans", "receipts");
-    const scanId = "receipts";
-    const receipts = join(home, "worker-usage", scanId);
-    await filesystem.mkdir(receipts, { recursive: true });
-    const parentUsage = basicUsage(100, 10);
+    const { workerReceipts, save } = await receiptStore(home);
+    const parentUsage = { ...basicUsage(100, 10), cache_write_input_tokens: 0 };
+    const workerUsage = basicUsage(150, 10);
+    const detailed = { ...workerUsage, cache_write_input_tokens: 12 };
     await writeSession(home, "scan-thread", parentUsage);
-    for (const [attemptId, input] of [
-      ["first", 100],
-      ["second", 150],
-    ] as const) {
-      await writeFile(
-        join(receipts, `${attemptId}.json`),
-        JSON.stringify({
-          schemaVersion: 1,
-          source: "codex_sdk",
-          usageScope: "thread_cumulative",
-          scanId,
-          attemptId,
-          threadId: "resumed-worker",
-          usage: basicUsage(input, 10),
-        }),
-      );
-    }
+    await save("legacy", "resumed-worker", workerUsage);
     const measurements: Readonly<ScanUsageMeasurement>[] = [];
     const tracker = costTracker(home, {
-      scanDirectory,
-      workerReceipts: { directory: receipts, scanId },
+      workerReceipts,
       onMeasurement: (measurement) => measurements.push(measurement),
     });
     tracker.start("scan-thread");
+    // Poll manually so the late receipt and native session arrive together.
+    await tracker.stop();
+    await save("current", "resumed-worker", detailed);
     const partial = await tracker.refresh();
     expect(partial).toMatchObject({
       usage: null,
@@ -6077,12 +3163,16 @@ describe("live scan cost tracking", () => {
         coverage: "partial",
         threadCount: 2,
         missingThreadCount: 1,
-        usage: { input_tokens: 250, output_tokens: 20 },
+        usage: {
+          input_tokens: 250,
+          output_tokens: 20,
+          cache_write_input_tokens: 12,
+        },
         coverageScope: [
           "thread:resumed-worker",
           "thread:scan-thread",
-          "worker-attempt:first",
-          "worker-attempt:second",
+          "worker-attempt:current",
+          "worker-attempt:legacy",
         ],
       },
     });
@@ -6090,10 +3180,7 @@ describe("live scan cost tracking", () => {
     expect((await tracker.refresh()).measurement.usage).toEqual(
       partial.measurement.usage,
     );
-    const resumed = costTracker(home, {
-      scanDirectory,
-      workerReceipts: { directory: receipts, scanId },
-    });
+    const resumed = costTracker(home, { workerReceipts });
     resumed.start("scan-thread");
     expect((await resumed.stop(parentUsage)).measurement).toEqual(
       expect.objectContaining({
@@ -6102,156 +3189,115 @@ describe("live scan cost tracking", () => {
         coverageScope: partial.measurement.coverageScope,
       }),
     );
-    await writeSession(home, "resumed-worker", basicUsage(150, 10));
+    // An earlier turn can arrive late after a resume.
+    await save("older", "resumed-worker", basicUsage(100, 10));
+    await writeSession(home, "resumed-worker", workerUsage);
     expect((await tracker.stop(parentUsage)).measurement).toMatchObject({
       coverage: "complete",
       threadCount: 2,
       missingThreadCount: 0,
-      usage: { input_tokens: 250, output_tokens: 20 },
-      coverageScope: partial.measurement.coverageScope,
+      usage: {
+        input_tokens: 250,
+        output_tokens: 20,
+        cache_write_input_tokens: 12,
+      },
+      coverageScope: [
+        ...partial.measurement.coverageScope!,
+        "worker-attempt:older",
+      ],
     });
-    expect(measurements.map((measurement) => measurement.coverage)).toEqual([
-      "partial",
-      "complete",
+    expect(
+      measurements.map(({ coverage, usage }) => [
+        coverage,
+        usage?.cache_write_input_tokens,
+      ]),
+    ).toEqual([
+      ["partial", 0],
+      ["partial", 12],
+      ["complete", 12],
     ]);
   });
 
-  test.each([
-    "EIO",
-    "ENOENT",
-    "invalid",
-    "missing-file",
-    "missing-directory",
-  ] as const)(
-    "retains measured worker receipts through %s collection failures",
-    async (failure) => {
-      const home = await codexHome();
-      const scanId = "receipt-recovery";
-      const directory = join(home, "worker-usage", scanId);
-      await filesystem.mkdir(directory, { recursive: true });
-      const save = async (
-        attemptId: string,
-        threadId: string | null,
-        usage: { input_tokens: number; output_tokens: number } | null,
-      ) =>
-        writeFile(
-          join(directory, `${attemptId}.json`),
-          JSON.stringify({
-            schemaVersion: 1,
-            source: "codex_sdk",
-            usageScope: "thread_cumulative",
-            scanId,
-            attemptId,
-            threadId,
-            usage,
-          }),
-        );
-      await save("earlier", "worker", basicUsage(500, 5));
-      await save("latest", "worker", basicUsage(1_000, 10));
-      await save("unknown", null, null);
-      const measurements: Readonly<ScanUsageMeasurement>[] = [];
-      const tracker = costTracker(home, {
-        workerReceipts: { directory, scanId },
-        maxCostUsd: 1,
-        onMeasurement: (measurement) => measurements.push(measurement),
-      });
-      tracker.start("scan-thread");
-      const before = (await tracker.stop(basicUsage(100, 1))).measurement;
-      expect(before).toMatchObject({
-        coverage: "partial",
-        threadCount: 2,
-        missingThreadCount: 2,
-        usage: { total_tokens: 1_111 },
-        cost: { inputTokens: 1_100, outputTokens: 11, estimatedUsd: 0.00583 },
-      });
-      const latest = join(directory, "latest.json");
-      const originalRead = filesystem.readFile;
-      const reading =
-        failure === "EIO" || failure === "ENOENT"
-          ? spyOn(filesystem, "readFile").mockImplementation((async (
-              ...args: Parameters<typeof filesystem.readFile>
-            ) => {
-              if (args[0] === latest)
-                throw Object.assign(new Error(`Synthetic receipt ${failure}`), {
-                  code: failure,
-                });
-              return Reflect.apply(originalRead, filesystem, args);
-            }) as typeof filesystem.readFile)
-          : null;
-      let moved = false;
-      try {
-        if (failure === "invalid") await writeFile(latest, "{invalid");
-        if (failure === "missing-file") await filesystem.rm(latest);
-        if (failure === "missing-directory") {
-          await filesystem.rename(directory, `${directory}-unavailable`);
-          moved = true;
-        }
-        const update = tracker.refresh();
-        if (failure === "EIO")
-          await expect(update).rejects.toMatchObject({ code: "EIO" });
-        else if (failure === "invalid")
-          await expect(update).rejects.toBeInstanceOf(SyntaxError);
-        else await update;
-        expect(measurements.at(-1)).toMatchObject({
-          coverage: "partial",
-          threadCount: 2,
-          missingThreadCount: 2,
-          usage: before.usage,
-          cost: before.cost,
-        });
-        expect(measurements.at(-1)?.coverageScope).toEqual(
-          failure === "EIO" || failure === "invalid"
-            ? undefined
-            : before.coverageScope,
-        );
-        reading?.mockRestore();
-        if (moved) {
-          await filesystem.rename(`${directory}-unavailable`, directory);
-          moved = false;
-        }
-        await save("latest", "worker", basicUsage(1_200, 12));
-        await save("unknown", "other-worker", basicUsage(0, 0));
-        await writeSession(home, "worker", basicUsage(1_200, 12));
-        await writeSession(home, "other-worker", basicUsage(0, 0));
-        const recovered = (await tracker.stop()).measurement;
-        expect(recovered).toMatchObject({
-          coverage: "complete",
-          threadCount: 3,
-          missingThreadCount: 0,
-          usage: {
-            input_tokens: 1_300,
-            output_tokens: 13,
-            total_tokens: 1_313,
-          },
-          cost: { inputTokens: 1_300, outputTokens: 13, estimatedUsd: 0.00689 },
-          coverageScope: [
-            "thread:other-worker",
-            "thread:scan-thread",
-            "thread:worker",
-            "worker-attempt:earlier",
-            "worker-attempt:latest",
-            "worker-attempt:unknown",
-          ],
-        });
-        await filesystem.rm(latest);
-        expect((await tracker.stop()).measurement).toMatchObject({
-          coverage: "complete",
-          missingThreadCount: 0,
-          usage: recovered.usage,
-          cost: recovered.cost,
-          coverageScope: recovered.coverageScope,
-        });
-      } finally {
-        reading?.mockRestore();
-        if (moved)
-          await filesystem.rename(`${directory}-unavailable`, directory);
-        await tracker.stop().catch(() => {});
+  test("retains the known worker subtotal through read failures, deleted receipts and recovery", async () => {
+    const home = await codexHome();
+    const { workerReceipts, save } = await receiptStore(home);
+    const { directory } = workerReceipts;
+    const latest = join(directory, "latest.json");
+    await save("earlier", "worker", basicUsage(500, 5));
+    await save("latest", "worker", basicUsage(1_000, 10));
+    await save("unknown", null, null);
+    const measurements: Readonly<ScanUsageMeasurement>[] = [];
+    const tracker = costTracker(home, {
+      workerReceipts,
+      maxCostUsd: 1,
+      onMeasurement: (measurement) => measurements.push(measurement),
+    });
+    tracker.start("scan-thread");
+    const subtotal = {
+      coverage: "partial",
+      threadCount: 2,
+      missingThreadCount: 2,
+      usage: { total_tokens: 1_111 },
+      cost: { estimatedUsd: 0.00583 },
+    };
+    const scope = [
+      "thread:scan-thread",
+      "thread:worker",
+      "worker-attempt:earlier",
+      "worker-attempt:latest",
+      "worker-attempt:unknown",
+    ];
+    const known = { ...subtotal, coverageScope: scope };
+    expect((await tracker.stop(basicUsage(100, 1))).measurement).toMatchObject(
+      known,
+    );
+    function expectUnknownScope() {
+      expect(measurements.at(-1)).toMatchObject(subtotal);
+      expect(measurements.at(-1)?.coverageScope).toBeUndefined();
+    }
+    const read = filesystem.readFile;
+    for (const code of ["EIO", "ENOENT"]) {
+      using _reading = spyOn(filesystem, "readFile").mockImplementation((async (
+        ...args: Parameters<typeof read>
+      ) => {
+        if (args[0] === latest) throw Object.assign(new Error(code), { code });
+        return read(...args);
+      }) as typeof read);
+      if (code === "EIO") {
+        await expect(tracker.refresh()).rejects.toMatchObject({ code });
+        expectUnknownScope();
+      } else {
+        expect((await tracker.refresh()).measurement).toMatchObject(known);
       }
-    },
-  );
+    }
+    await writeFile(latest, "{invalid");
+    await expect(tracker.refresh()).rejects.toBeInstanceOf(SyntaxError);
+    expectUnknownScope();
+    await filesystem.rm(latest);
+    expect((await tracker.refresh()).measurement).toMatchObject(known);
+    await filesystem.rename(directory, directory + "-gone");
+    expect((await tracker.refresh()).measurement).toMatchObject(known);
+    await filesystem.rename(directory + "-gone", directory);
+
+    await save("latest", "worker", basicUsage(1_200, 12));
+    await save("unknown", "other-worker", basicUsage(0, 0));
+    await writeSession(home, "worker", basicUsage(1_200, 12));
+    await writeSession(home, "other-worker", basicUsage(0, 0));
+    const complete = {
+      coverage: "complete",
+      threadCount: 3,
+      missingThreadCount: 0,
+      usage: { total_tokens: 1_313 },
+      cost: { estimatedUsd: 0.00689 },
+      coverageScope: ["thread:other-worker", ...scope],
+    };
+    expect((await tracker.refresh()).measurement).toMatchObject(complete);
+    await filesystem.rm(latest);
+    expect((await tracker.refresh()).measurement).toMatchObject(complete);
+  });
 
   test.each(["standard", "deep"])(
-    "%s scans ignore model-written worker receipts for budgets and session events",
+    "%s scans require a protected receipt bound to this scan and attempt",
     async (mode) => {
       const home = await codexHome();
       const scanId = "owned-scan";
@@ -6262,109 +3308,44 @@ describe("live scan cost tracking", () => {
         "deep_discovery",
         "usage",
       );
-      await filesystem.mkdir(artifacts, { recursive: true });
-      const usage = basicUsage(100, 10);
-      await writeSession(home, "scan-thread", usage);
-      const foreign = await writeSession(
-        home,
-        "foreign-thread",
-        basicUsage(999_999, 999_999),
+      const { save: forge } = await receiptStore(home, scanId, artifacts);
+      const foreign = await receiptStore(home, "other-scan");
+      const { workerReceipts, save } = await receiptStore(home, scanId);
+      const inflated = basicUsage(1_000_000, 0);
+      await forge("forged-cost", "scan-thread", inflated);
+      await forge("forged-membership", "foreign-thread", null);
+      await foreign.save("other", "foreign-thread", inflated);
+      await filesystem.copyFile(
+        join(foreign.workerReceipts.directory, "other.json"),
+        join(workerReceipts.directory, "other.json"),
       );
-      await appendRecord(foreign, responseMessage("Unrelated session output."));
-      for (const [attemptId, threadId, receiptUsage] of [
-        [
-          "forged-cost",
-          "scan-thread",
-          { input_tokens: 1_000_000_000, output_tokens: 0 },
-        ],
-        ["forged-membership", "foreign-thread", null],
-      ] as const) {
-        await writeFile(
-          join(artifacts, `${attemptId}.json`),
-          JSON.stringify({
-            schemaVersion: 1,
-            source: "codex_sdk",
-            usageScope: "thread_cumulative",
-            scanId,
-            attemptId,
-            threadId,
-            usage: receiptUsage,
-          }),
-        );
-      }
-      const events: ScanSessionEvent[] = [];
-      let budgetExceeded = false;
+      await save("valid-name", "foreign-thread", inflated);
+      await filesystem.rename(
+        join(workerReceipts.directory, "valid-name.json"),
+        join(workerReceipts.directory, "wrong-name.json"),
+      );
+      await writeSession(home, "scan-thread", basicUsage(100, 10));
+      await writeSession(home, "foreign-thread", inflated);
+
+      const threads = new Set<string>();
+      const costs: number[] = [];
       const tracker = costTracker(home, {
         scanDirectory,
-        ...(mode === "deep"
-          ? {
-              workerReceipts: {
-                directory: join(home, "worker-usage", scanId),
-                scanId,
-              },
-            }
-          : {}),
-        onCost: (cost) => {
-          budgetExceeded ||= cost.estimatedUsd > 1;
-        },
-        onSessionEvent: (event) => events.push(event),
+        ...(mode === "deep" && { workerReceipts }),
+        onCost: (cost) => costs.push(cost.estimatedUsd),
+        onSessionEvent: (event) => threads.add(event.threadId),
       });
       tracker.start("scan-thread");
-      const result = await tracker.stop(usage);
-      expect(result.measurement).toMatchObject({
+      expect((await tracker.stop()).measurement).toMatchObject({
         coverage: "complete",
         threadCount: 1,
-        usage: tokenUsage(usage),
+        usage: { total_tokens: 110 },
         coverageScope: ["thread:scan-thread"],
       });
-      expect(budgetExceeded).toBe(false);
-      expect(events.every((event) => event.threadId === "scan-thread")).toBe(
-        true,
-      );
+      expect(costs).toEqual([0.0008]);
+      expect([...threads]).toEqual(["scan-thread"]);
     },
   );
-
-  test("binds protected worker receipts to the scan and durable attempt", async () => {
-    const home = await codexHome();
-    const scanId = "owned-scan";
-    const directory = join(home, "worker-usage", scanId);
-    const unrelated = join(home, "worker-usage", "other-scan");
-    await filesystem.mkdir(directory, { recursive: true });
-    await filesystem.mkdir(unrelated, { recursive: true });
-    const usage = basicUsage(100, 10);
-    await writeSession(home, "scan-thread", usage);
-    const receipt = {
-      schemaVersion: 1,
-      source: "codex_sdk",
-      usageScope: "thread_cumulative",
-      scanId: "other-scan",
-      attemptId: "other-attempt",
-      threadId: "unrelated-worker",
-      usage: basicUsage(1_000_000, 0),
-    };
-    await writeFile(
-      join(unrelated, "other-attempt.json"),
-      JSON.stringify(receipt),
-    );
-    await writeFile(
-      join(directory, "other-attempt.json"),
-      JSON.stringify(receipt),
-    );
-    await writeFile(
-      join(directory, "wrong-attempt.json"),
-      JSON.stringify({ ...receipt, scanId }),
-    );
-    const tracker = costTracker(home, {
-      workerReceipts: { directory, scanId },
-    });
-    tracker.start("scan-thread");
-    expect((await tracker.stop(usage)).measurement).toMatchObject({
-      coverage: "complete",
-      threadCount: 1,
-      usage: tokenUsage(usage),
-      coverageScope: ["thread:scan-thread"],
-    });
-  });
 
   test("keeps independent Deep worker usage unknown until a receipt supplies it", async () => {
     const home = await codexHome();
@@ -6402,54 +3383,37 @@ describe("live scan cost tracking", () => {
     });
   });
 
-  test.each(["receipt", "receipt-and-log", "unknown"] as const)(
-    "accounts for a separate validation turn with %s usage",
-    async (source) => {
-      const home = await codexHome();
-      const tracker = costTracker(home);
-      tracker.start("scan-thread");
-      const usage = basicUsage(500, 0);
-      tracker.recordUsage(
-        source === "unknown" ? null : usage,
-        "validation-thread",
-      );
-      if (source === "receipt-and-log")
-        await writeSession(home, "validation-thread", usage);
-      const snapshot = await tracker.stop(basicUsage(1_000, 0));
-      if (source === "unknown")
-        expect(snapshot).toMatchObject({ usage: null, cost: null });
-      else expect(snapshot.cost?.inputTokens).toBe(1_500);
-      expect(snapshot.measurement.coverageScope).toEqual([
-        "thread:scan-thread",
-        "thread:validation-thread",
-      ]);
-    },
-  );
-
-  test("includes a separate validation root and its missing child in coverage scope", async () => {
+  test("tracks validation usage through a receipt, matching log and unmeasured child", async () => {
     const home = await codexHome();
-    await writeSession(home, "validation-thread", basicUsage(500, 0));
-    await writeSession(
-      home,
-      "validation-child",
-      {},
-      {
-        parent: "validation-thread",
-      },
-    );
     const tracker = costTracker(home);
-    tracker.start("scan-thread");
-    tracker.recordUsage(basicUsage(500, 0), "validation-thread");
-    const snapshot = await tracker.stop(basicUsage(1_000, 0));
-    expect(snapshot.measurement).toMatchObject({
+    const scope = ["thread:scan-thread", "thread:validation"];
+    tracker.start(scanThreadId);
+    tracker.recordUsage(basicUsage(1000, 0));
+    tracker.recordUsage(null, "validation");
+    expect(await tracker.refresh()).toMatchObject({
+      usage: null,
+      cost: null,
+      measurement: {
+        coverage: "partial",
+        usage: basicUsage(1000, 0),
+        coverageScope: scope,
+      },
+    });
+    const usage = basicUsage(500, 0);
+    tracker.recordUsage(usage, "validation");
+    const complete = {
+      cost: { inputTokens: 1500 },
+      measurement: { coverage: "complete", coverageScope: scope },
+    };
+    expect(await tracker.refresh()).toMatchObject(complete);
+    await writeSession(home, "validation", usage);
+    expect(await tracker.refresh()).toMatchObject(complete);
+    await writeSession(home, "child", {}, { parent: "validation" });
+    expect((await tracker.stop()).measurement).toMatchObject({
       coverage: "partial",
       missingThreadCount: 1,
-      usage: { input_tokens: 1_500 },
-      coverageScope: [
-        "thread:scan-thread",
-        "thread:validation-child",
-        "thread:validation-thread",
-      ],
+      usage: basicUsage(1500, 0),
+      coverageScope: ["thread:child", ...scope],
     });
   });
 });

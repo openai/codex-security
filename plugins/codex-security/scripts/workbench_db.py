@@ -66,7 +66,6 @@ from workbench_cli import parse_args
 from workbench_constants import (
     ARTIFACTS,
     CLAIM_LEASE_SECONDS,
-    DELIVERED_ACTION_LEASE_SECONDS,
     FINDING_ABSOLUTE_PATH_BYTES,
     FINDING_LEVEL_BYTES,
     FINDING_LOCATION_ORDER_SQL,
@@ -2051,39 +2050,26 @@ def claim_finding_remediation_resend(
             raise SystemExit("This remediation attempt does not have a pending host request.")
         previous_token = current["pending_action_claim_token"]
         if previous_token != action_token:
+            # BEGIN IMMEDIATE holds the request stable through the ownership change.
+            active = remediation_state.remediation_claim_is_active(current)
             if current["pending_action_delivered_at"] is not None:
-                cutoff = stale_claim_before(DELIVERED_ACTION_LEASE_SECONDS)
-                unavailable = (
-                    "This remediation worker is still within its execution lease. Retry later."
+                if previous_token is None or active:
+                    raise SystemExit(
+                        "This remediation worker is still within its execution lease. Retry later."
+                    )
+            elif current["pending_action_claimed_at"] is not None and active:
+                raise SystemExit(
+                    "This remediation host request is still owned by another panel. Retry after its lease expires."
                 )
-            else:
-                cutoff = stale_claim_before()
-                unavailable = "This remediation host request is still owned by another panel. Retry after its lease expires."
-            updated = connection.execute(
+            connection.execute(
                 """
                 UPDATE finding_remediation_attempts
-                SET pending_action_claimed_at = :now, pending_action_claim_token = :token,
-                    pending_action_delivered_at = NULL, updated_at = :now
-                WHERE request_id = :request AND occurrence_id = :occurrence
-                    AND pending_action IS NOT NULL
-                    AND CASE WHEN pending_action_delivered_at IS NULL
-                        THEN pending_action_claim_token IS NULL OR pending_action_claimed_at IS NULL
-                            OR pending_action_claimed_at <= :cutoff
-                        ELSE pending_action_claim_token = :previous_token
-                            AND pending_action_delivered_at <= :cutoff
-                    END
+                SET pending_action_claimed_at = ?, pending_action_claim_token = ?,
+                    pending_action_delivered_at = NULL, updated_at = ?
+                WHERE request_id = ?
                 """,
-                {
-                    "now": timestamp,
-                    "token": action_token,
-                    "request": request_id,
-                    "occurrence": occurrence["id"],
-                    "previous_token": previous_token,
-                    "cutoff": cutoff,
-                },
+                (timestamp, action_token, timestamp, request_id),
             )
-            if updated.rowcount != 1:
-                raise SystemExit(unavailable)
     result = scan_context(connection, occurrence["scan_id"])
     result["actionToken"] = action_token
     return result
