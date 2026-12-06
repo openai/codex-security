@@ -1,7 +1,7 @@
 import { workbenchArgs } from "./workbench-arguments.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { sha256Text as digest } from "./contract.js";
+import { contractHelper, sha256Text as digest } from "./contract.js";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -186,14 +186,28 @@ async function writePolicyArtifact(
   path: string,
   content: string,
   signal: AbortSignal,
+  options: { replace?: boolean; sync?: boolean } = {},
 ): Promise<void> {
   signal.throwIfAborted();
-  const file = await open(path, "wx", 0o600);
+  const temporary = options.replace
+    ? join(dirname(path), `.${randomUUID()}.tmp`)
+    : undefined;
+  const file = await open(temporary ?? path, "wx", 0o600);
   try {
-    await file.chmod(0o600);
-    await file.writeFile(content, { encoding: "utf8", signal });
-  } finally {
-    await file.close();
+    try {
+      await file.chmod(0o600);
+      await file.writeFile(content, { encoding: "utf8", signal });
+      if (options.sync) await file.sync();
+    } finally {
+      await file.close();
+    }
+    if (temporary) {
+      signal.throwIfAborted();
+      await rename(temporary, path);
+    }
+  } catch (error) {
+    if (temporary) await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
   }
 }
 
@@ -881,31 +895,49 @@ export async function runSecurityPolicyStages(options: {
     threatModel: retainedThreatModel,
     reviewNotes: [] as string[],
   };
-  const saveManifest = async (): Promise<void> => {
-    const temporary = join(outputDir, `.policy-draft-${randomUUID()}.json`);
-    try {
-      await writePolicyArtifact(
-        temporary,
-        `${JSON.stringify(manifest, null, 2)}\n`,
-        signal,
-      );
-      await rename(temporary, join(outputDir, MANIFEST_NAME));
-    } finally {
-      await rm(temporary, { force: true }).catch(() => undefined);
-    }
+  const saveBundledModel = async (directory: string) => {
+    const { renderThreatModel } = await contractHelper();
+    const content: string = renderThreatModel({
+      threatModel: manifest.threatModel,
+      provenance: {
+        source: "policy",
+        target: manifest.repository,
+        revision: manifest.revision,
+        scanScope: { includePaths: [manifest.scope] },
+        status: manifest.status,
+        provisional: manifest.status !== "completed",
+      },
+    });
+    const path = join(directory, "threatmodel.md");
+    const entry = await lstat(path).catch(nullIfMissingFile);
+    if (entry && !entry.isFile())
+      throw new Error("threatmodel.md: expected a regular non-symlink file");
+    await writePolicyArtifact(path, content, signal, {
+      replace: true,
+      sync: true,
+    });
   };
-  const saveModelDocument = async (): Promise<string | null> => {
-    let warning: string;
+  const saveModelDocument = async (
+    pinned: string | undefined,
+  ): Promise<string | null> => {
+    let warning: string | undefined;
     try {
-      warning = await writeThreatModel(outputDir, {
-        pluginRoot: options.pluginRoot,
-        pythonPath: options.pythonPath,
-        protectedRoot: options.protectedRoot,
-        signal,
-      });
+      if (pinned) {
+        await saveBundledModel(pinned);
+      } else {
+        warning = await writeThreatModel(outputDir, {
+          pluginRoot: options.pluginRoot,
+          pythonPath: options.pythonPath,
+          protectedRoot: options.protectedRoot,
+          signal,
+        });
+      }
     } catch (error) {
       signal.throwIfAborted();
-      warning = `Could not save threatmodel.md; the retained threat model remains exportable: ${error instanceof Error ? error.message : String(error)}`;
+      const reason = error instanceof Error ? error.message : String(error);
+      warning = pinned
+        ? `Automatic threat model save failed: ${reason}. Saved canonical content can be exported with \`codex-security export <result-dir> --artifact threat-model\`.`
+        : `Could not save threatmodel.md; the retained threat model remains exportable: ${reason}`;
     }
     if (warning) {
       try {
@@ -914,6 +946,34 @@ export async function runSecurityPolicyStages(options: {
     }
     signal.throwIfAborted();
     return warning ? null : threatModelPath;
+  };
+  const saveCheckpoint = async () => {
+    // Keep both publications relative to the same directory descriptor on Linux.
+    const root =
+      process.platform === "linux" && options.pluginPath === undefined
+        ? await open(
+            outputDir,
+            constants.O_DIRECTORY | constants.O_NOFOLLOW,
+          ).catch(() => undefined)
+        : undefined;
+    try {
+      const directory = root && `/proc/self/fd/${root.fd}`;
+      const pinned =
+        directory &&
+        (await realpath(directory).catch(() => undefined)) ===
+          resolve(outputDir)
+          ? directory
+          : undefined;
+      await writePolicyArtifact(
+        join(pinned ?? outputDir, MANIFEST_NAME),
+        `${JSON.stringify(manifest, null, 2)}\n`,
+        signal,
+        { replace: true },
+      );
+      return await saveModelDocument(pinned);
+    } finally {
+      await root?.close();
+    }
   };
   const threatModel = await run(
     "threat_model",
@@ -935,8 +995,7 @@ export async function runSecurityPolicyStages(options: {
         ...result.reviewNotes,
         ...result.questions,
       ];
-      await saveManifest();
-      await saveModelDocument();
+      await saveCheckpoint();
     },
   );
   const policy = await run(
@@ -971,8 +1030,7 @@ export async function runSecurityPolicyStages(options: {
   await requireSecurityPolicyRepositoryBinding(target, signal);
   manifest.status = "completed";
   manifest.reviewNotes = reviewNotes;
-  await saveManifest();
-  const savedThreatModelPath = await saveModelDocument();
+  const savedThreatModelPath = await saveCheckpoint();
 
   return {
     ...target,
