@@ -39,23 +39,33 @@ const USAGE_LIMIT_MESSAGES = new Set([
 // default message, HTTP 400 surfaces the API body, and HTTP 403 adds metadata.
 function isAccessProgramDenial(reason: string): boolean {
   const forbidden =
-    /^unexpected status 403 Forbidden: (.*), url: https?:\/\/\S+/s.exec(reason);
+    /^unexpected status 403 Forbidden: (\{.*\}|.*?)(?:, url: https?:\/\/\S|, (?:cf-ray|request id|auth error(?: code)?): \S|$)/s.exec(
+      reason,
+    );
   const body = forbidden?.[1] ?? reason;
   if (
     body === "The requested access program is not enabled." ||
     body === "The requested access program cannot be used with this model."
   )
     return true;
-  if (!body.trimStart().startsWith("{")) return false;
+  // On 403 Codex checks detail.code, then error.code, then the auth header.
+  const headerDenial =
+    forbidden !== null &&
+    reason.endsWith(", auth error code: access_program_not_enabled");
+  if (!body.trimStart().startsWith("{")) return headerDenial;
   try {
-    const code = asRecord(asRecord(JSON.parse(body))?.error)?.code;
+    const payload = asRecord(JSON.parse(body));
+    const detail = forbidden && asRecord(payload?.detail)?.code;
+    const code =
+      typeof detail === "string" ? detail : asRecord(payload?.error)?.code;
+    if (typeof code !== "string") return headerDenial;
     return (
       code === "access_program_not_enabled" ||
       code === "invalid_access_program" ||
       code === "unsupported_access_program"
     );
   } catch {
-    return false;
+    return headerDenial;
   }
 }
 
