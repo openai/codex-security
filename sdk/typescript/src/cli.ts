@@ -2349,6 +2349,7 @@ function isPatchStartupOverride(name: string): boolean {
     // also restore interpreter overrides in a wrapper's children.
     /^BUNDLER?_/iu.test(name) ||
     /^(?:RHOME$|R_)/iu.test(name) ||
+    /^(?:AWKPATH|AWKLIBPATH|GAWK_PERSIST_FILE)$/iu.test(name) ||
     /^(?:NODE_(?:OPTIONS|PATH)|BUN_OPTIONS|PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEM_(?:HOME|PATH)|BASH_ENV|ENV|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
       name,
     ) ||
@@ -2606,6 +2607,8 @@ export async function runRepositoryCommand(
     // Unset user selectors make R search the checkout for .Renviron and .Rprofile.
     environment["R_ENVIRON_USER"] = devNull;
     environment["R_PROFILE_USER"] = devNull;
+    // Gawk searches the working directory if AWKPATH is empty or unset.
+    environment["AWKPATH"] = devNull;
     await restrictRepositoryLoader(
       environment,
       protectedRoots,
