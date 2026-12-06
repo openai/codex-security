@@ -72,9 +72,10 @@ function isAccessProgramDenial(reason: string): boolean {
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
+  if (isAccessProgramDenial(reason))
+    return new DeepScanNonRetryableError(message);
   if (
     CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
-    isAccessProgramDenial(reason) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")
