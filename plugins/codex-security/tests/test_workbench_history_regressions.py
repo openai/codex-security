@@ -1045,17 +1045,24 @@ def test_migrated_sealed_comparisons_keep_legacy_ownership(history, identity):
 
 def test_scan_history_fixture_does_not_require_python_test_extras(history):
     state, root, repository = history
-    script = "\n".join(
-        [
-            "import sys",
-            "from pathlib import Path",
-            "sys.path.insert(0, sys.argv[1])",
-            "from workbench_test_support import create_cli_scan, run_workbench",
-            "state, root, repository = map(Path, sys.argv[2:])",
-            "scan = create_cli_scan(state, root, repository)",
-            "assert run_workbench(state, 'get-scan', '--scan-id', scan['scanId'])['scan']['findings']",
-        ]
-    )
+    runtime_packages = []
+    if sys.version_info < (3, 11):
+        import tomli
+
+        runtime_packages.append(str(Path(tomli.__file__).resolve().parent.parent))
+    script = """
+import sys
+from pathlib import Path
+if sys.version_info < (3, 11):
+    sys.path.insert(0, sys.argv.pop())
+    import tomli
+    sys.path.pop(0)
+sys.path.insert(0, sys.argv[1])
+from workbench_test_support import create_cli_scan, run_workbench
+state, root, repository = map(Path, sys.argv[2:])
+scan = create_cli_scan(state, root, repository)
+assert run_workbench(state, 'get-scan', '--scan-id', scan['scanId'])['scan']['findings']
+"""
     subprocess.run(
         [
             sys.executable,
@@ -1067,6 +1074,7 @@ def test_scan_history_fixture_does_not_require_python_test_extras(history):
             str(state),
             str(root),
             str(repository),
+            *runtime_packages,
         ],
         check=True,
     )
