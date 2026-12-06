@@ -573,7 +573,7 @@ def _inspect_repository_target(
                     try:
                         require_scan_target_identity(scan, target_path=target_path)
                     except (OSError, SystemExit):
-                        malformed_owner = True
+                        mismatch = True
                         strict_owner_matches = False
                     continue
                 if not stored_filesystem_identity_matches(device, metadata.st_dev):
