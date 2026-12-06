@@ -921,6 +921,7 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
     if staged is None:
         raise SystemExit("Could not inspect Git submodules in the selected working tree.")
     entries = []
+    linked_prefixes: dict[str, bool] = {}
     for record in (item for item in staged.split(b"\0") if item):
         try:
             metadata, raw_path = record.split(b"\t", 1)
@@ -936,6 +937,10 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
         # A file replacing the gitlink belongs to that listing and must be replayed.
         submodule = target / relative_path
         try:
+            if _directory_link_boundary(target, submodule, linked_prefixes) != submodule:
+                continue
+            if _is_directory_link(submodule.lstat()):
+                continue
             with os.scandir(submodule) as children:
                 if next(children, None) is None:
                     continue
@@ -986,6 +991,12 @@ def clean_worktree_content_digest() -> str:
     return f"codex-security-snapshot/v1:sha256:{digest.hexdigest()}"
 
 
+def _is_directory_link(metadata: os.stat_result) -> bool:
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_reparse_tag", 0) & 0x20000000
+    )
+
+
 def _directory_link_boundary(target: Path, path: Path, linked_prefixes: dict[str, bool]) -> Path:
     # The index can retain descendants of a directory replaced by a link.
     # Keep the link's identity in snapshots without following its contents.
@@ -994,11 +1005,7 @@ def _directory_link_boundary(target: Path, path: Path, linked_prefixes: dict[str
         prefix /= component
         key = str(prefix)
         if key not in linked_prefixes:
-            metadata = prefix.lstat()
-            linked_prefixes[key] = bool(
-                stat.S_ISLNK(metadata.st_mode)
-                or getattr(metadata, "st_reparse_tag", 0) & 0x20000000
-            )
+            linked_prefixes[key] = _is_directory_link(prefix.lstat())
         if linked_prefixes[key]:
             return prefix
     return path

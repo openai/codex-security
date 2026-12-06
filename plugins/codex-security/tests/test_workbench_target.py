@@ -509,10 +509,13 @@ def test_reviewed_patch_does_not_copy_through_indexed_directory_links(
     (link / "file.txt").write_text("indexed child\n")
     (source / "app.txt").write_text("before\n")
     git_in(repository, "add", "component")
+    add_submodule_gitlink(repository, revision, link.relative_to(repository).as_posix())
     shutil.rmtree(link)
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "file.txt").write_text("original outside contents\n")
+    (outside / "submodule").mkdir()
+    (outside / "submodule" / "file.txt").touch()
     if link_kind == "junction":
         subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True)
     else:
