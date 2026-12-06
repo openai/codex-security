@@ -222,20 +222,22 @@ export async function runWorkflow(
       return 0;
     },
     ...fixtures,
-    onWorkbench: async (...args) => {
-      const response = await fixtures.onWorkbench?.(...args);
-      const scan = response?.["scan"] as JsonObject | undefined;
-      if (
-        typeof scan?.["scanId"] === "string" &&
-        Array.isArray(scan["findings"])
-      ) {
-        savedFindings.set(
-          scan["scanId"],
-          scan["findings"] as unknown as Finding[],
-        );
-      }
-      return response ?? { scans: [] };
-    },
+    onWorkbench:
+      fixtures.onWorkbench &&
+      (async (...args) => {
+        const response = await fixtures.onWorkbench!(...args);
+        const scan = response?.["scan"] as JsonObject | undefined;
+        if (
+          typeof scan?.["scanId"] === "string" &&
+          Array.isArray(scan["findings"])
+        ) {
+          savedFindings.set(
+            scan["scanId"],
+            scan["findings"] as unknown as Finding[],
+          );
+        }
+        return response;
+      }),
     readSavedFindings:
       fixtures.readSavedFindings ??
       (async (scanId) =>

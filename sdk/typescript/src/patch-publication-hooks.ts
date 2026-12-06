@@ -1,3 +1,4 @@
+import { snapshotConfigBytes } from "./windows-git-config.js";
 import { spawnSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -115,10 +116,48 @@ export function withoutUrlCredentials(value: string): string {
 export interface WindowsGitConfig {
   selector?: { file: string; number: number };
   prefix: string;
-  binding: string;
+  python: string;
+  server: string;
   coordinator: string;
   bindings?: Record<string, string>;
   config: import("./patch-git-controls.js").PatchSnapshotConfig;
+}
+
+// The Node bridge consumes the first frame. On Windows the config server
+// consumes the next frame, leaving Git and hooks their original input handle.
+export function gitEnvironmentFrame(
+  settings: Record<string, unknown>,
+  windows?: WindowsGitConfig,
+  render = snapshotConfigBytes,
+) {
+  if (!windows) {
+    const input = Buffer.from(JSON.stringify(settings));
+    return { input, length: input.length };
+  }
+  const { prefix, coordinator, python, server, selector, config } = windows;
+  const bindings = { ...windows.bindings };
+  if (config.global !== undefined)
+    bindings["GIT_CONFIG_GLOBAL"] = prefix + config.global;
+  if (config.system !== undefined)
+    bindings["GIT_CONFIG_SYSTEM"] = prefix + config.system;
+  const projection = Buffer.from(
+    JSON.stringify({
+      prefix,
+      coordinator,
+      selector,
+      bindings,
+      files: render(config.files, prefix).map((bytes) =>
+        bytes.toString("base64"),
+      ),
+    }),
+  );
+  const header = Buffer.from(
+    JSON.stringify({
+      ...settings,
+      windowsConfig: { python, server, length: projection.length },
+    }),
+  );
+  return { input: Buffer.concat([header, projection]), length: header.length };
 }
 
 export function gitConfigPipePrefix(id: string): string {
@@ -314,14 +353,11 @@ const bindings = Object.entries(environment).filter(([name]) =>
     name,
   ),
 );
-const header = Buffer.from(
-  JSON.stringify({
-    bindings,
-    windowsConfig,
-    credentialNames: plan.credentialNames,
-    stripAwsCredentials: plan.stripAwsCredentials,
-  }),
-);
+const header = (${gitEnvironmentFrame})({
+  bindings,
+  credentialNames: plan.credentialNames,
+  stripAwsCredentials: plan.stripAwsCredentials,
+}, windowsConfig, ${snapshotConfigBytes});
 const inputEvent = [
   "pre-push",
   "reference-transaction",
@@ -409,16 +445,17 @@ function readEditedMessage(file) {
 function runWindowsMessageHook() {
   const file = process.argv[1];
   stageMessage();
-  const [binding, runner, ...args] = process.argv.slice(1);
+  const [runner, ...args] = process.argv.slice(1);
   const result = require("node:child_process").spawnSync(
     process.execPath, ["-e", runner, "--", ...args], { stdio: [0, 2, 2] },
   );
   if (result.error) throw result.error;
   const fs = require("node:fs");
   if (result.status === 0 || fs.lstatSync(file, { throwIfNoEntry: false })) {
-    const bytes = require(binding).readWindowsHookMessage(
-      Buffer.from(require("node:path").toNamespacedPath(file), "utf16le"),
-    );
+    const path = require("node:path");
+    if (path.relative(path.resolve(file), fs.realpathSync.native(file)))
+      throw new Error("The hook's private commit-message path was redirected.");
+    const bytes = readEditedMessage(file);
     const size = Buffer.alloc(8);
     size.writeBigUInt64BE(BigInt(bytes.length));
     for (const part of [size, bytes])
@@ -535,10 +572,12 @@ try {
       ...args,
     ];
   }
-  const windowsMessage = original && plan.windowsMessageBinding;
+  const windowsMessage = original && process.platform === "win32";
   const runner = windowsMessage
     ? [
-        stageMessage, "(" + runWindowsMessageHook + ")();",
+        'const fs = require("node:fs");',
+        stageMessage, matchesMessagePath, openMessage, unchanged, readMessage,
+        readEditedMessage, "(" + runWindowsMessageHook + ")();",
       ].join("\n")
     : original ? "(" + stageMessage + ")();\n" + plan.runner : plan.runner;
   const permissionProfile = messageEvent ? plan.profile + "_" + event : plan.profile;
@@ -560,7 +599,7 @@ try {
       runner,
       "--",
       ...(original ? [privateMessage, String(originalBytes.length)] : []),
-      ...(windowsMessage ? [plan.windowsMessageBinding, plan.runner] : []),
+      ...(windowsMessage ? [plan.runner] : []),
       String(header.length),
       plan.git,
       "-C",
@@ -569,7 +608,7 @@ try {
     ],
     {
       env: environment,
-      input: original ? Buffer.concat([originalBytes, header]) : header,
+      input: original ? Buffer.concat([originalBytes, header.input]) : header.input,
       stdio: ["pipe", windowsMessage ? "pipe" : "inherit", "inherit"],
       maxBuffer: Infinity,
       windowsHide: true,
@@ -632,7 +671,6 @@ export async function writePublicationHooks(
     data: string;
     message?: string;
     messageDirectories: Record<string, string>;
-    windowsMessageBinding?: string;
     windowsConfig?: WindowsGitConfig;
     runner: string;
     credentialNames: string[];

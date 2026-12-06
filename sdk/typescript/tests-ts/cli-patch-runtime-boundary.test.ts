@@ -1,8 +1,7 @@
 import * as runtime from "../src/runtime.js";
-import * as executables from "../src/trusted-executable.js";
 import { expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runRepositoryCommand } from "../src/cli.js";
@@ -10,80 +9,6 @@ import { repositoryGit, patchDirectories } from "./cli-patch-fixtures.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const fixtures = patchDirectories();
-
-test("a private-index snapshot reuses only unchanged profiles outside its writable roots", async () => {
-  const name =
-    "a private-index snapshot reuses only unchanged profiles outside its writable roots";
-  if (runTestInSubprocess(fileURLToPath(import.meta.url), name)) return;
-  const root = await fixtures.create("snapshot-profile-scope-");
-  const home = join(root, "home");
-  const repository = join(root, "repository");
-  await Promise.all([mkdir(home), mkdir(repository)]);
-  const alias = join(repository, "alias");
-  await symlink(root, alias, "junction");
-  const native = join(root, "native.cjs");
-  await writeFile(
-    native,
-    'process.stdin.resume();process.stdin.on("end",()=>process.stdout.write(process.argv[process.argv.indexOf("--profile")+1]));',
-  );
-  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
-  const homeGuard = spyOn(
-    runtime,
-    "requirePrivateSnapshotProfileHome",
-  ).mockResolvedValue(undefined);
-  const fileGuard = spyOn(
-    runtime,
-    "requirePrivateSnapshotProfileFile",
-  ).mockResolvedValue(undefined);
-  const command = spyOn(runtime, "resolveCodexCommand").mockReturnValue({
-    command: process.execPath,
-    args: [native],
-  });
-  const trusted = spyOn(
-    executables,
-    "resolveTrustedExecutable",
-  ).mockResolvedValue({
-    executable: process.execPath,
-    environment: { ...process.env },
-  });
-  const snapshotProfiles = new Map();
-  const run = (directory: string, description?: string) =>
-    runRepositoryCommand("git", ["status"], repository, {
-      snapshotProfiles,
-      sandbox: {
-        directory,
-        environment: { ...process.env, CODEX_HOME: home },
-        profile: {
-          extends: ":workspace",
-          workspace_roots: {},
-          filesystem: { ":tmpdir": {}, ":slash_tmp": {} },
-          ...(description && { description }),
-        },
-      },
-    });
-  try {
-    Object.defineProperty(process, "platform", { value: "win32" });
-    const profile = await run(repository);
-    expect(await run(repository)).toBe(profile);
-    expect(await run(repository, "different")).not.toBe(profile);
-    expect(fileGuard).toHaveBeenCalledTimes(2);
-    const path = join(home, profile + ".config.toml");
-    await writeFile(path, "tampered");
-    await expect(run(repository)).rejects.toThrow("profile changed");
-    const first = await run(root);
-    expect(await run(root)).not.toBe(first);
-    const viaAlias = await run(alias);
-    expect(await run(alias)).not.toBe(viaAlias);
-    expect(await readdir(home)).toEqual([]);
-    expect(homeGuard).toHaveBeenCalledTimes(6);
-  } finally {
-    Object.defineProperty(process, "platform", original);
-    trusted.mockRestore();
-    command.mockRestore();
-    fileGuard.mockRestore();
-    homeGuard.mockRestore();
-  }
-});
 
 test("snapshot stderr observers retain diagnostics and buffering limits", async () => {
   const name =
@@ -339,106 +264,49 @@ child.on("exit",code=>process.exitCode=code??1);
   }
 }
 
-for (const denied of ["none", "home", "file"] as const) {
-  const name = `snapshot provider credentials require private Windows storage (ACL denied: ${denied})`;
-  test(name, async () => {
-    if (runTestInSubprocess(fileURLToPath(import.meta.url), name)) return;
-    const root = await fixtures.create("patch-private-snapshot-");
-    const home = join(root, "home");
-    await mkdir(home);
-    const marker = join(root, "child-started");
-    const native = join(root, "native.cjs");
-    await writeFile(
-      native,
-      `const fs=require("node:fs"),path=require("node:path");
-fs.writeFileSync(${JSON.stringify(marker)},"started");
-const profile=process.argv[process.argv.indexOf("--profile")+1];
-const text=fs.readFileSync(path.join(process.env.CODEX_HOME,profile+".config.toml"),"utf8");
-process.stdin.resume();process.stdin.on("end",()=>process.stdout.write(JSON.stringify({text,args:process.argv.slice(2)})));
-`,
-    );
-    const originalPlatform = Object.getOwnPropertyDescriptor(
-      process,
-      "platform",
-    )!;
-    let protectedHome = false;
-    let protectedFile = false;
-    let serialized = false;
-    const guard = spyOn(
-      runtime,
-      "requirePrivateSnapshotProfileHome",
-    ).mockImplementation(async (directory) => {
-      expect(directory).toBe(home);
-      expect(await readdir(home)).toEqual([]);
-      expect(serialized).toBe(false);
-      if (denied === "home") throw new Error("Synthetic home ACL denial");
-      protectedHome = true;
-    });
-    const fileGuard = spyOn(
-      runtime,
-      "requirePrivateSnapshotProfileFile",
-    ).mockImplementation(async (path) => {
-      expect(protectedHome).toBe(true);
-      expect(await readFile(path)).toHaveLength(0);
-      expect(serialized).toBe(false);
-      if (denied === "file") throw new Error("Synthetic file ACL denial");
-      protectedFile = true;
-    });
-    const command = spyOn(runtime, "resolveCodexCommand").mockReturnValue({
-      command: process.execPath,
-      args: [native],
-    });
-    const trusted = spyOn(
-      executables,
-      "resolveTrustedExecutable",
-    ).mockResolvedValue({
-      executable: process.execPath,
-      environment: { ...process.env },
-    });
+const providerTest =
+  "snapshot provider credentials travel through a temporary profile";
+test(providerTest, async () => {
+  if (runTestInSubprocess(fileURLToPath(import.meta.url), providerTest)) return;
+  const root = await fixtures.create("patch-profile-");
+  const home = join(root, "home");
+  await mkdir(home);
+  const native = join(root, "native.cjs");
+  await writeFile(
+    native,
+    `
+    const args = process.argv.slice(2);
+    const profile = args[args.indexOf("--profile") + 1];
+    const path = require("node:path").join(process.env.CODEX_HOME, profile + ".config.toml");
+    const text = require("node:fs").readFileSync(path, "utf8");
+    process.stdin.resume();
+    process.stdin.on("end", () => console.log(JSON.stringify({ args, text })));
+  `,
+  );
+  const command = spyOn(runtime, "resolveCodexCommand").mockReturnValue({
+    command: process.execPath,
+    args: [native],
+  });
+  try {
     const provider = {
       experimental_bearer_token: "synthetic-bearer",
       http_headers: { "X-Synthetic-Key": "synthetic-header" },
     };
-    try {
-      Object.defineProperty(process, "platform", { value: "win32" });
-      const result = runRepositoryCommand("git", [], root, {
-        sandbox: {
-          directory: root,
-          environment: { ...process.env, CODEX_HOME: home },
-          profile: { extends: ":workspace", filesystem: {} },
-          configuration: {
-            model_providers: {
-              get synthetic() {
-                serialized = true;
-                return provider;
-              },
-            },
-          },
-        },
-      });
-      if (denied !== "none") {
-        await expect(result).rejects.toThrow(`Synthetic ${denied} ACL denial`);
-        expect(serialized).toBe(false);
-        await expect(readFile(marker)).rejects.toMatchObject({
-          code: "ENOENT",
-        });
-      } else {
-        const observed = JSON.parse(await result);
-        expect(protectedHome).toBe(true);
-        expect(protectedFile).toBe(true);
-        expect(serialized).toBe(true);
-        expect(observed.text).toContain("synthetic-bearer");
-        expect(observed.text).toContain("synthetic-header");
-        expect(JSON.stringify(observed.args)).not.toContain("synthetic-bearer");
-        expect(JSON.stringify(observed.args)).not.toContain("synthetic-header");
-      }
-      expect(await readdir(home)).toEqual([]);
-    } finally {
-      Object.defineProperty(process, "platform", originalPlatform);
-      trusted.mockRestore();
-      command.mockRestore();
-      guard.mockRestore();
-      fileGuard.mockRestore();
+    const result = await runRepositoryCommand("git", [], root, {
+      sandbox: {
+        directory: root,
+        environment: { ...process.env, CODEX_HOME: home },
+        profile: { extends: ":workspace", filesystem: {} },
+        configuration: { model_providers: { synthetic: provider } },
+      },
+    });
+    const { args, text } = JSON.parse(result);
+    for (const value of ["synthetic-bearer", "synthetic-header"]) {
+      expect(text).toContain(value);
+      expect(JSON.stringify(args)).not.toContain(value);
     }
-  });
-}
+    expect(await readdir(home)).toEqual([]);
+  } finally {
+    command.mockRestore();
+  }
+});

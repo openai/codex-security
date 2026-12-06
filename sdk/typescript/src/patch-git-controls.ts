@@ -106,19 +106,29 @@ type RunIndexGit = (
   options?: PatchGitCommandOptions,
 ) => Promise<string>;
 
+export async function withPrivatePatchIndex<T>(
+  inspect: (indexFile: string) => Promise<T>,
+): Promise<T> {
+  const directory = await mkdtemp(
+    join(await realpath(tmpdir()), "codex-security-patch-tree-"),
+  );
+  const indexFile = join(directory, "index");
+  try {
+    return await inspect(indexFile);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
 export async function withPatchGitIndex<T>(
   run: RunIndexGit,
   inspect: (run: RunIndexGit, indexFile: string) => Promise<T>,
   files?: readonly string[] | { readonly treeKeys: readonly string[] },
   sourcePathspecs?: readonly string[],
 ): Promise<T> {
-  const directory = await mkdtemp(
-    join(await realpath(tmpdir()), "codex-security-patch-tree-"),
-  );
-  const indexFile = join(directory, "index");
-  const indexed: RunIndexGit = (args, options) =>
-    run(args, { ...options, indexFile });
-  try {
+  return withPrivatePatchIndex(async (indexFile) => {
+    const indexed: RunIndexGit = (args, options) =>
+      run(args, { ...options, indexFile });
     let head: string | undefined;
     try {
       head = (
@@ -177,19 +187,23 @@ export async function withPatchGitIndex<T>(
     ).toString("latin1");
     // ls-files accepts only text argv pathspecs. Filter whole-index records
     // by their original bytes when a requested path cannot round-trip as text.
-    const selectedEntries =
-      files && "treeKeys" in files
-        ? entries
-            .split("\0")
-            .filter((entry) => {
-              const path = entry.slice(entry.indexOf("\t") + 1);
-              return files.treeKeys.some(
-                (key) => path === key || path.startsWith(key + "/"),
-              );
-            })
-            .map((entry) => entry + "\0")
-            .join("")
-        : entries;
+    const keys =
+      files && "treeKeys" in files ? new Set(files.treeKeys) : undefined;
+    const selectedEntries = keys
+      ? entries
+          .split("\0")
+          .filter((entry) => {
+            let path = entry.slice(entry.indexOf("\t") + 1);
+            while (!keys.has(path)) {
+              const separator = path.lastIndexOf("/");
+              if (separator < 0) return false;
+              path = path.slice(0, separator);
+            }
+            return true;
+          })
+          .map((entry) => entry + "\0")
+          .join("")
+      : entries;
     await indexed(
       ["-c", "core.ignorestat=false", "update-index", "-z", "--index-info"],
       {
@@ -204,9 +218,7 @@ export async function withPatchGitIndex<T>(
       },
     );
     return await inspect(indexed, indexFile);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 }
 
 export interface PatchGitControls {
@@ -409,14 +421,7 @@ export interface PatchSnapshotConfig {
   commands: Record<string, number>;
 }
 
-// Embedded in the sandbox bridge, where each invocation has its own endpoints.
-export function snapshotConfigBytes(files: string[], prefix: string): Buffer[] {
-  // A blank line keeps the writer connected until Git finishes probing the
-  // pipe's attributes or reading the otherwise empty configuration.
-  return files.map((text) =>
-    Buffer.from(text.replaceAll("\0", prefix) || "\n", "latin1"),
-  );
-}
+export { snapshotConfigBytes } from "./windows-git-config.js";
 
 const includeSetting = /^include(?:if\..*)?\.path$/u;
 
