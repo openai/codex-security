@@ -79,6 +79,7 @@ test("native profiles route the selected Hugging Face provider while replay keep
     const profile = parse(
       await readFile(native.path, "utf8"),
     ) as typeof selection;
+    expect(profile).toMatchObject({ features: { incremental_tools: false } });
     const routing = profile.model_providers.huggingface.base_url;
     expect(routing).toMatch(/^http:\/\/127\.0\.0\.1:/);
     expect((await fetch(routing)).status).toBe(404);

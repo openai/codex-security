@@ -2170,6 +2170,7 @@ async function runCodexSkillProcess(
         };
         adapter = await startHuggingFaceAdapter(definition, selected);
         if (adapter) {
+          args = [...args, "--config", "features.incremental_tools=false"];
           definition["base_url"] = adapter.baseUrl;
           selected = {
             ...selected,

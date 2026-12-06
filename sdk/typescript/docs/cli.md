@@ -426,10 +426,9 @@ to a custom gateway, set `env_key = "HF_TOKEN"` in its provider table.
 
 Selecting the hosted HTTP router starts a private loopback adapter. It uses the
 scan’s proxy and bypass settings and trusts the CA bundle from
-`CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` for upstream requests. If your
-model catalog enables Responses Lite, start the scan with
-`--codex 'features.incremental_tools=false'` to send the complete tool catalog
-on each turn. Custom
+`CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` for upstream requests. The private
+profile sets `features.incremental_tools=false` so Responses Lite sends the
+complete tool catalog on each turn. Custom
 gateways and explicit WebSocket profiles use their native Responses route.
 Standard scans and Deep Scan workers on the hosted router send Codex
 requests to HF's Chat Completions endpoint. The adapter translates namespaced
