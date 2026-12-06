@@ -639,8 +639,10 @@ export class TenzaiValidationProvider implements ValidationProvider {
 
 export function tenzaiProviderFromConfig(
   config: Record<string, unknown>,
+  token?: string,
 ): TenzaiValidationProvider {
   return new TenzaiValidationProvider({
+    token,
     targetUrl: text(config["target_url"]) ?? "",
     applicationId: text(config["application_id"]) ?? "",
     consoleBaseUrl: text(config["console_base_url"]),

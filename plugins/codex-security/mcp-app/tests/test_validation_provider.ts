@@ -1,3 +1,4 @@
+import { takeTenzaiToken } from "../src/tenzai-host.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -16,6 +17,16 @@ import { finding as draftFinding } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type * as Host from "../src/validation-provider.js";
+
+test("the validation host retains its credential outside the worker environment", () => {
+  const environment = {
+    TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
+    Tenzai_Service_Account_Token: "duplicate",
+    OPENAI_API_KEY: "model",
+  };
+  assert.equal(takeTenzaiToken(environment), "synthetic");
+  assert.deepEqual(environment, { OPENAI_API_KEY: "model" });
+});
 
 const plugin = join(import.meta.dirname, "../..");
 const runtime = join(import.meta.dirname, "../../../../sdk/typescript");

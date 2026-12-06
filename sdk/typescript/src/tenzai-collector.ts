@@ -1,3 +1,4 @@
+import { TENZAI_TOKEN_ENV } from "./tenzai-environment.js";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import {
@@ -110,8 +111,7 @@ export function tenzaiConnection(
     "Tenzai API origin",
   );
   const token = requiredText(
-    suppliedToken ??
-      scannerEnvironmentValue(environment, "TENZAI_SERVICE_ACCOUNT_TOKEN"),
+    suppliedToken ?? scannerEnvironmentValue(environment, TENZAI_TOKEN_ENV),
     "Tenzai access token (TENZAI_SERVICE_ACCOUNT_TOKEN)",
   );
   if (/[\0\r\n]/u.test(token))

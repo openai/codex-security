@@ -603,11 +603,15 @@ describe("CodexSecurity orchestration", () => {
           CODEX_HOME: "~/ambient-codex-home",
           CODEX_SECURITY_STATE_DIR: stateDirectory,
           OPENAI_API_KEY: "synthetic-transient-key",
+          TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-service-token",
         },
         resolvePluginPython: async () => "/managed/python",
         prepareOutputDir: async () => scanDir,
         repositoryRevision: async () => "deadbeef",
         createCodex: (options: CodexOptions) => {
+          expect(options.env).not.toHaveProperty(
+            "TENZAI_SERVICE_ACCOUNT_TOKEN",
+          );
           runs.push({
             home: options.env?.["CODEX_HOME"] ?? "",
             ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
