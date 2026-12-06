@@ -83,6 +83,7 @@ function workbenchTimeout(args: string[]): number {
     "get-workspace",
     "inspect-setup",
     "list-findings",
+    "prepare-scan-draft",
     "preserve-scan-results",
     "recover-scan-results",
     "request-finding-remediation",
