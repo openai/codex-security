@@ -317,7 +317,7 @@ def test_scan_root_filter_matches_windows_path_aliases(
     assert {scan["scanId"] for scan in scans} == {SCAN_IDS[0], SCAN_IDS[2]}
 
 
-def test_non_git_list_and_worktree_comparison_stop_after_one_probe(
+def test_non_git_lookups_probe_each_target_once_per_request(
     workbench_api, indexed_collections, monkeypatch
 ):
     import workbench_target as target_module
@@ -339,11 +339,10 @@ def test_non_git_list_and_worktree_comparison_stop_after_one_probe(
     assert all(target == targets[0] for target, _ in probes)
 
     identities = history.RepositoryIdentityCache(connection)
-    before, after = [identities.for_path(str(target)) for target in targets[:2]]
     probes.clear()
+    before, after = [identities.for_path(str(target)) for target in targets[:2]]
     assert not identities.matches_repository(before, after)
-    assert len(probes) <= 1
-    assert all(target == targets[0] for target, _ in probes)
+    assert [target for target, _ in probes] == list(targets[:2])
 
 
 @pytest.mark.parametrize(

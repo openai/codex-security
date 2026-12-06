@@ -337,13 +337,13 @@ def test_persisted_reviews_remain_visible_to_a_fresh_worktree_after_replacement(
     add_detached_worktree(repository, clone)
     changes = db.total_changes
     probes = []
-    identity = state._repository_identity_details
+    inspect_location = state._repository_worktree_location
 
     def probe(path):
         probes.append(Path(path))
-        return identity(path)
+        return inspect_location(path)
 
-    monkeypatch.setattr(state, "_repository_identity_details", probe)
+    monkeypatch.setattr(state, "_repository_worktree_location", probe)
     assert listed(db, repository) == sorted([local, current, peer])
     assert probes == [repository]
     probes.clear()
@@ -473,14 +473,14 @@ def test_late_workspace_binding_only_probes_the_selected_unscanned_target(
     with db:
         db.execute("UPDATE scans SET repository_generation=NULL")
         db.execute("UPDATE security_targets SET repository_identity=NULL")
-    inspect = state._repository_identity_details
+    inspect = state._repository_worktree_location
     probes = []
 
     def probe(target):
         probes.append(Path(target))
         return inspect(target)
 
-    monkeypatch.setattr(state, "_repository_identity_details", probe)
+    monkeypatch.setattr(state, "_repository_worktree_location", probe)
     workbench_api["apply_migrations"](db)
     assert probes == []
     assert state.ensure_security_target(db, str(linked)) == peer
@@ -490,7 +490,7 @@ def test_late_workspace_binding_only_probes_the_selected_unscanned_target(
         str(linked): saved["repository_generation"],
         str(clone): None,
     }
-    legacy = inspect(repository)
+    legacy = state._repository_identity_details(repository)
     with db:
         db.execute(
             "UPDATE security_targets SET repository_identity=? WHERE id=?",

@@ -247,7 +247,12 @@ def _repository_worktree_location(target: Path) -> tuple[Path | None, str] | Non
 
 def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | None:
     target = Path(target)
-    location = _repository_worktree_location(target)
+    return _identity_at_location(target, _repository_worktree_location(target))
+
+
+def _identity_at_location(
+    target: Path, location: tuple[Path | None, str] | None
+) -> GitRepositoryIdentity | None:
     if location is None or location[0] is None:
         return None
     common_directory, relative = location
@@ -359,11 +364,7 @@ class RepositoryTargetState:
     has_historical_scans: bool = False
     missing: bool = False
     previous_generation: str | None = None
-
-    def worktree_location(self) -> tuple[Path | None, str] | None:
-        if self.repository is not None:
-            return Path(self.repository.common_directory), self.repository.relative_path
-        return _repository_worktree_location(Path(self.target_path))
+    worktree_location: tuple[Path | None, str] | None = None
 
     @property
     def live_identity(self) -> str | None:
@@ -424,7 +425,8 @@ def _inspect_repository_target(
         return RepositoryTargetState(
             target_id, target_path, stored_identity, resolved_path=resolved_path
         )
-    repository = _repository_identity_details(target)
+    location = _repository_worktree_location(target)
+    repository = _identity_at_location(target, location)
     if scan_columns is None:
         scan_columns = {row["name"] for row in connection.execute("PRAGMA table_info(scans)")}
     historical_scan = False
@@ -559,6 +561,7 @@ def _inspect_repository_target(
         generation_predates_history,
         historical_scan,
         previous_generation=previous_generation,
+        worktree_location=location,
     )
 
 
@@ -750,11 +753,9 @@ class RepositoryIdentityCache:
     ) -> bool:
         if before.live_identity is not None and before.live_identity == after.live_identity:
             return True
-        first = before.worktree_location()
-        if first is None:
-            return False
-        second = after.worktree_location()
-        if second is None or first[1] != second[1]:
+        first = before.worktree_location
+        second = after.worktree_location
+        if first is None or second is None or first[1] != second[1]:
             return False
         if before.repository is None or after.repository is None:
             if _same_existing_path(first[0], second[0]):

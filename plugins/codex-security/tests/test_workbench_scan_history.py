@@ -2377,7 +2377,7 @@ def test_repository_generation_migration_preserves_null_history(
             def unexpected_probe(*args, **kwargs):
                 raise AssertionError("A completed migration reprobed repository identity")
 
-            no_probes.setattr(target_state, "_repository_identity_details", unexpected_probe)
+            no_probes.setattr(target_state, "_repository_worktree_location", unexpected_probe)
             workbench.apply_migrations(connection)
         if binding == "authenticated":
             registration = target_state.register_security_target(connection, str(repository))
