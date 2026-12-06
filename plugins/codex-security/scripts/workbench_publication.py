@@ -400,11 +400,11 @@ def write_csv_export(
         values["path"] = row["relative_path"]
         values["candidate_id"] = candidate_ids_by_occurrence.get(row["occurrence_id"])
         writer.writerow(csv_cell(values[column]) for column in columns)
-    destination = scan_dir / "exports" / "findings.csv"
+    relative = "exports/findings.csv"
     try:
         write_export_output(
             scan_dir,
-            destination,
+            scan_dir / relative,
             "csv",
             output.getvalue().encode("utf-8"),
         )
@@ -414,10 +414,7 @@ def write_csv_export(
         raise SystemExit(
             "exports: expected a regular directory inside the scan directory."
         ) from exc
-    path = db.available_artifact_path(scan_dir, destination)
-    if path is None:
-        raise SystemExit("findings.csv: expected a regular file inside the scan directory.")
-    return path
+    return db.artifact_path(scan_dir, relative, required=True)
 
 
 def finding_export_rows(connection: sqlite3.Connection, scan_id: str) -> sqlite3.Cursor:
