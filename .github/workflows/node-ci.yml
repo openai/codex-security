@@ -544,7 +544,7 @@ jobs:
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
-        run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
+        run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts tests/test_artifact_discovery.ts
       - name: Test MCP app with long saved patch paths on Windows
         if: matrix.shard == 4
         working-directory: plugins/codex-security/mcp-app
