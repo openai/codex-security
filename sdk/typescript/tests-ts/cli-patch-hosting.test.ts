@@ -156,10 +156,13 @@ describe("patch change tracking", () => {
           command,
         );
       if (source === "operator" || source === "none") {
-        // Git matches the first applicable domain, including the explicit port.
-        addProxy(otherProxy + " for 127.0.0.1");
-        addProxy((source === "none" ? "none" : externalProxy) + " for 0.1:1");
-        addProxy(otherProxy);
+        // The temporary path itself can contain Git's literal " for " separator.
+        environment["PATH"] = [external, process.env["PATH"]].join(delimiter);
+        addProxy("unmatched proxy for 127.0.0.1");
+        addProxy(
+          (source === "none" ? "none" : "operator proxy") + " for 0.1:1",
+        );
+        addProxy("unmatched proxy");
       } else if (source === "relative configuration") {
         addProxy("./checkout-proxy");
       } else if (source === "included checkout") {

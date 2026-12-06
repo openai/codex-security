@@ -104,6 +104,8 @@ import { scanLogsJson } from "./cli-scan-logs-json.js";
 import {
   activePatchPublicationHooks,
   capturePatchGitControls,
+  directoryLinks,
+  expandGitConfigurationPath,
   publicationConfigSelector,
   defaultSshConfigs,
   githubConfigDirectory,
@@ -11972,6 +11974,135 @@ async function patchPreflightRemoteSettings(
   return settings;
 }
 
+async function requirePatchDestinationSources(
+  repository: string,
+  dependencies: CliDependencies,
+) {
+  const entries = await patchScopedConfig(
+    "^(remote\\..*\\.url|remote\\.origin\\.pushurl|url\\..*\\.(insteadof|pushinsteadof)|include(if\\..*)?\\.path)$",
+    repository,
+    dependencies,
+  );
+  const records: { key: string; value: string; origin: string }[] = [];
+  let fetchUrl = "";
+  for (let i = 0; i + 2 < entries.length; i += 3) {
+    const entry = entries[i + 2]!;
+    const key = entry.split("\n", 1)[0]!;
+    const value = entry.slice(key.length + 1);
+    const origin = entries[i + 1]!;
+    if (key === "remote.origin.url") fetchUrl = value;
+    records.push({ key, value, origin });
+  }
+  const files = new Set<string>();
+  // Without a fetch URL Git can read a legacy remote or rewrite 'origin' itself.
+  if (!fetchUrl) {
+    for (const name of ["remotes/origin", "branches/origin"]) {
+      const spelling = await patchGitOutput(
+        repository,
+        ["rev-parse", "--git-path", name],
+        dependencies,
+      );
+      if (!spelling) continue;
+      const path = resolveGitControlPath(repository, spelling);
+      if (existsSync(path)) files.add(path);
+    }
+  }
+  if (!files.size && !records.some(({ origin }) => origin.startsWith("file:")))
+    return;
+  const { protectedRoots, directory } = await publicationToolDirectories(
+    repository,
+    dependencies,
+    true,
+  );
+  const host = await trustedHostPathResolver(directory, [
+    ...protectedRoots,
+    ...(dependencies.patchTransportAccess?.writable ?? []),
+  ]);
+  const inputs: string[] = [];
+  const remoteSources = new Set<string>();
+  const rewrites: { key: string; value: string; file: string | undefined }[] =
+    [];
+  const parents = new Map<string, Set<string>>();
+  const urlConditions = new Set<string>();
+  for (const [i, { key, value, origin }] of records.entries()) {
+    const file = origin.startsWith("file:")
+      ? resolveGitControlPath(directory, origin.slice(5))
+      : undefined;
+    if (key.startsWith("remote.")) {
+      if (file && key.endsWith(".url")) remoteSources.add(file);
+      if (key === "remote.origin.url" || key === "remote.origin.pushurl") {
+        if (file) files.add(file);
+        inputs.push(value);
+      }
+    } else if (key.startsWith("url.")) {
+      rewrites.push({ key, value, file });
+    } else {
+      // --show-origin reports the leaf. Record edges so a tracked intermediate
+      // include cannot activate a destination stored in an external file.
+      // Git emits an active child's records immediately after its directive.
+      const next = records[i + 1]?.origin;
+      if (!next?.startsWith("file:") || next === origin) continue;
+      const path = /^(?:~|%\(prefix\))/u.test(value)
+        ? await expandGitConfigurationPath(value, (args) =>
+            dependencies.runRepositoryCommand("git", args, repository, {
+              trim: false,
+              environment: { LC_ALL: "C" },
+            }),
+          )
+        : value;
+      if (!path) continue;
+      const base = file ? dirname(file) : directory;
+      const child = await realpath(resolveGitControlPath(base, path)).catch(
+        () => undefined,
+      );
+      if (
+        !child ||
+        child !==
+          (await realpath(resolveGitControlPath(directory, next.slice(5))))
+      )
+        continue;
+      if (key.startsWith("includeif.hasconfig:remote.*.url:"))
+        urlConditions.add(child);
+      if (file) {
+        if (!parents.has(child)) parents.set(child, new Set());
+        parents.get(child)!.add(file);
+      }
+    }
+  }
+  // Git applies rewrites once, to a raw URL. Rules for the same replacement
+  // share a slot in Git's search order, including ties between bases.
+  const relevant = new Set(
+    rewrites
+      .filter(({ value }) => inputs.some((url) => url.startsWith(value)))
+      .map(({ key }) => key),
+  );
+  for (const { key, file } of rewrites)
+    if (file && (!fetchUrl || relevant.has(key))) files.add(file);
+  const administration = [
+    ...(await patchGitDirectories(repository, dependencies)),
+  ];
+  const inAdministration = (path: string) =>
+    administration.some((dir) => !isOutsidePath(relative(dir, path)));
+  const protectedFile = (path: string) =>
+    inAdministration(path) || !!host(path);
+  for (const file of files) {
+    const physical = await realpath(file);
+    for (const parent of parents.get(physical) ?? []) files.add(parent);
+    if (urlConditions.has(physical))
+      for (const source of remoteSources) files.add(source);
+    if (host(file)) continue;
+    if (
+      (inAdministration(file) || inAdministration(physical)) &&
+      protectedFile(physical) &&
+      (await directoryLinks(file)).every((link) => protectedFile(dirname(link)))
+    )
+      continue;
+    throw new CodexSecurityError(
+      "Patch publication cannot use a checkout-selected destination. Configure origin URLs and their rewrite rules in protected Git configuration.",
+    );
+  }
+}
+
 async function requireOperatorPatchMirrors(
   pushRemotes: readonly string[],
   repository: string,
@@ -12019,6 +12150,7 @@ async function patchPublicationDestination(
       environment && { environment },
     );
   const settings = await patchPreflightRemoteSettings(repository, dependencies);
+  await requirePatchDestinationSources(repository, dependencies);
   const pushRemotes = (
     await patchGitOutput(
       repository,
