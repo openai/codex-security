@@ -26,6 +26,7 @@ from finalize_scan_contract import (
     write_scan_local_bytes,
 )
 from review_state import review_state, uses_legacy_review
+from workbench import saved_sources
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.saved_sources import (
     _read_saved_result,
@@ -2400,7 +2401,7 @@ def finish_deep_scan_locked(
         ):
             if selected_publication:
                 # Verify the protected parent before folding in an interrupted worker's evidence.
-                saved_results.require_selected_publication(
+                saved_sources.require_selected_publication(
                     dependencies(), connection, scan, prepare_deadline_publication(connection, scan)
                 )
             deadline_publication = saved_results.preserve_deep_deadline_draft(

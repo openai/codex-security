@@ -5208,27 +5208,29 @@ export class CodexSecurity {
       sessionConfig,
     } = session;
     const commandAuth = hasCommandAuth(sessionConfig);
-    const environment: ProcessEnvironment = {
-      ...environmentWithGit(
-        pluginExecutionEnvironment(
-          python,
-          withoutCodexHome(
-            selectedScanEnvironment(
-              commandAuth
-                ? withoutOpenAiApiKeys(runtime.environment)
-                : runtime.environment,
-              auth,
-              modelProvider,
-              providerEnvKey,
+    const environment = bindRuntimeEnvironment(
+      {
+        ...environmentWithGit(
+          pluginExecutionEnvironment(
+            python,
+            withoutCodexHome(
+              selectedScanEnvironment(
+                commandAuth
+                  ? withoutOpenAiApiKeys(runtime.environment)
+                  : runtime.environment,
+                auth,
+                modelProvider,
+                providerEnvKey,
+              ),
             ),
           ),
+          git,
         ),
-        git,
-      ),
-      ...(providerEnvKey === undefined ? {} : { [providerEnvKey]: apiKey! }),
-      CODEX_HOME: runtime.codexHome,
-      ...runtimePaths,
-    };
+        ...(providerEnvKey === undefined ? {} : { [providerEnvKey]: apiKey! }),
+        CODEX_HOME: runtime.codexHome,
+      },
+      runtimePaths,
+    );
     for (const name of Object.keys(environment)) {
       if (name.toUpperCase() === SAFETY_IDENTIFIER_ENV)
         delete environment[name];
@@ -6043,6 +6045,7 @@ export class CodexSecurity {
           "The workbench returned an invalid mock scan registration.",
         );
       }
+      activeScan = { id: scanId, options: workbenchOptions };
       notifyScanLifecycle(options, registration);
       notifyObserver(
         options,

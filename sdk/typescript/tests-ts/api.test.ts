@@ -908,7 +908,9 @@ describe("CodexSecurity orchestration", () => {
     });
     expect(onCost.mock.lastCall?.[0]).toEqual(result.cost);
     expect(savedCost).toEqual(result.cost!);
-    expect(savedRecipe).toMatchObject({ config: codexOverrides });
+    expect(savedRecipe).toMatchObject({
+      config: { ...codexOverrides, model_provider: "amazon-bedrock" },
+    });
   });
 
   test.each([
@@ -2746,8 +2748,7 @@ if __name__ == "__main__":
         prepareRuntime: runtimePreparer(codexHome, () => ({ environment })),
         resolveCodexCommand: () => ({ command: process.execPath }),
         runWorkbench: async (_options, args, input): Promise<JsonObject> => {
-          if (args[0] === "get-scan") {
-            expect(args).toContain("--progress-only");
+          if (args[0] === "get-scan" && args.includes("--progress-only")) {
             return {
               scan: {
                 progress: {

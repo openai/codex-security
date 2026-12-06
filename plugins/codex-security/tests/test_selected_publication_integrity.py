@@ -251,14 +251,14 @@ def test_budget_completion_uses_one_accepted_snapshot(
         replaced.append(True)
 
     if cut == "selected-validation":
-        original_check = api["saved_results"].require_selected_publication
+        original_check = api["saved_sources"].require_selected_publication
 
         def check(*args, **kwargs):
             value = original_check(*args, **kwargs)
             replace_canonical()
             return value
 
-        monkeypatch.setattr(api["saved_results"], "require_selected_publication", check)
+        monkeypatch.setattr(api["saved_sources"], "require_selected_publication", check)
     elif cut != "none":
         namespace = api["complete_budget_exhausted_scan"].__globals__
         key = "budget_exhausted_draft" if cut == "projection" else "complete_scan_locked"

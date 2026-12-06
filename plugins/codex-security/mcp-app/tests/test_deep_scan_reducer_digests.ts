@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
-import type { DeepScanStore } from "../src/deep-scan/types.js";
 import {
   DeepScanCoordinator,
   FakeExecutor,

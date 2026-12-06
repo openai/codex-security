@@ -75,7 +75,6 @@ from workbench.saved_sources import (
 from workbench.saved_sources import (
     _digest as _digest,
 )
-from workbench.saved_sources import require_selected_publication as require_selected_publication
 from workbench.storage import saved_deep_workers
 from workbench_constants import PHASES
 from workbench_coverage_receipts import (

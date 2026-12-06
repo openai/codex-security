@@ -472,7 +472,7 @@ lifecycle(
       [turnMetadata]: before,
       "codex/turn-service-tier": "default",
     });
-    const launches = await fixture.workers(2);
+    await fixture.workers(2);
     const partial = await fixture.deep(scanId);
     assert.ok(
       partial.workers.some(

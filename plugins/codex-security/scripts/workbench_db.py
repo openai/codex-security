@@ -57,7 +57,7 @@ from finalize_scan_contract import (
 from finding_preview import bounded_finding_details
 from review_state import review_state, uses_legacy_review
 from windows_scan_local_files import pin_replay_metadata
-from workbench import handoff, scan_binding
+from workbench import handoff, saved_sources, scan_binding
 from workbench.storage import (
     create_private_directory,
     resolve_scan_root,
@@ -1118,7 +1118,7 @@ def complete_budget_exhausted_scan(
                         draft_documents=None if sealed else draft_documents,
                         accepted_findings=accepted_findings,
                     )
-                    saved_results.require_selected_publication(
+                    saved_sources.require_selected_publication(
                         _WORKBENCH_DB_CONTEXT, connection, scan, validated
                     )
                     sealed_replay = validated.was_sealed
@@ -1153,7 +1153,7 @@ def complete_budget_exhausted_scan(
                 if selection is not None:
                     if sealed_replay:
                         # Bind replay to the validated snapshot, even if disk lost its seal.
-                        saved_results.require_selected_publication(
+                        saved_sources.require_selected_publication(
                             _WORKBENCH_DB_CONTEXT, connection, scan, prepared
                         )
                     else:
@@ -1360,7 +1360,7 @@ def complete_scan_locked(
                 )
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)
         add_warning()
-        saved_results.require_selected_publication(
+        saved_sources.require_selected_publication(
             _WORKBENCH_DB_CONTEXT, connection, scan, prepared, sealing_warnings=warnings
         )
         with connection:

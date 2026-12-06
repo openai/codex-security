@@ -56,7 +56,7 @@ def test_sealed_budget_replay_keeps_accepted_projection(
         workbench_db.execute("SELECT finalization_input_json FROM deep_scan_runs").fetchone()[0]
     )
     assert selected_before["publicationSha256"]
-    saved = workbench_api["saved_results"]
+    saved = workbench_api["saved_sources"]
     actual_check = saved.require_selected_publication
     injected = []
     writer = """

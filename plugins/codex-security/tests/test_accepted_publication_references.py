@@ -342,7 +342,9 @@ def test_publication_uses_committed_finalization_selection(
             expected_coverage_mode=db.expected_coverage_mode(current_scan),
             completion_binding=db.workbench_completion_binding(current_scan, db.now()),
         )
-        saved.require_selected_publication(db, workbench_db, current_scan, prepared)
+        workbench_api["saved_sources"].require_selected_publication(
+            db, workbench_db, current_scan, prepared
+        )
     assert current == selection
 
 
