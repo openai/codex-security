@@ -33,7 +33,11 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { formatDeepScanReviews } from "./scan-progress.js";
+import {
+  formatComponentSummary,
+  formatDeepScanReviews,
+  formatItemCount,
+} from "./scan-progress.js";
 import type { ScanActivity } from "./scan-activity.js";
 import {
   ACCOUNT_LIMITS_UNAVAILABLE,
@@ -158,7 +162,7 @@ export class ScanDashboard {
   #components: ComponentView[] = [];
   #selectedComponent = 0;
   #showComponent = false;
-  #componentResult: ComponentScanResult | null = null;
+  #componentSummary: string | null = null;
   readonly #activities: TimedScanActivity[] = [];
   readonly #activityCache = new WeakMap<
     TimedScanActivity,
@@ -499,7 +503,7 @@ export class ScanDashboard {
         dashboard.setStage(status);
         dashboard.note(
           receipt.error ??
-            `${status} · ${receipt.findingCount ?? 0} findings before deduplication`,
+            `${status} · ${formatItemCount(receipt.findingCount ?? 0, "finding")} before deduplication`,
         );
       }
     }
@@ -569,7 +573,7 @@ export class ScanDashboard {
   }
 
   public finishComponents(result: ComponentScanResult): void {
-    this.#componentResult = result;
+    this.#componentSummary = formatComponentSummary(result);
     this.showComponents(
       result.failed || result.deduplication?.status === "failed"
         ? "Finished with errors"
@@ -1039,9 +1043,8 @@ export class ScanDashboard {
       0,
     );
     const findings =
-      this.#componentResult === null
-        ? `${rawFindings} findings before deduplication`
-        : `${this.#componentResult.sourceFindingCount} findings → ${this.#componentResult.findingCount} groups${this.#componentResult.deduplication?.status === "failed" ? " · matching failed" : ""}`;
+      this.#componentSummary ??
+      `${formatItemCount(rawFindings, "finding")} before deduplication`;
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
