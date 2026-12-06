@@ -936,10 +936,11 @@ the saved files:
 | `findings.json`      | Reported findings, source locations and supporting evidence.                                                                                                                                             |
 | `report.md`          | A readable summary of the scope and findings.                                                                                                                                                            |
 
-For a Standard scan, `scans show` displays a file review receipt count when
-the scan has recorded reviews for individual files. In JSON,
-`progress.coverage.filesReviewed` counts distinct in-scope files with a saved
-review receipt. The other counts show completed review rows and files in scope.
+For Standard scans, `scans show` displays **Files reviewed** once a reviewer
+records a file review. The JSON field `progress.coverage.filesReviewed` counts
+each in-scope path once. The source file count (`filesTotal`) comes from a
+separate inventory and may be an estimate. Avoid using these two counts to
+calculate a completion percentage.
 
 When a checkpoint is retained, `checkpoint-head.json` identifies the file in
 `checkpoints/`. In a retained draft or checkpoint, `reviewState.deferred` lists

@@ -337,7 +337,7 @@ const draft_coverage = z.looseObject({
   reviewedFiles: z
     .array(z.string().min(1))
     .describe(
-      "For a Standard parent draft, list the exact repository-relative inventory paths whose current contents have been fully reviewed in this batch.",
+      "In a Standard parent draft, list the repository-relative paths of in-scope files you finished reviewing in this batch.",
     )
     .optional(),
   surfaces: z.array(draft_surface),

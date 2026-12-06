@@ -6,7 +6,7 @@ For a scan with bound progress and context tools, persist user-requested context
 
 At the first usable threat model, call `record_codex_security_scan_draft` with the scan ID, handoff token when required, `complete: false`, the model, and empty findings if none are validated yet. The workbench writes the canonical artifacts and derives target metadata and finding identities. If the SDK supplied the scan and no draft tool is bound, follow the [SDK file handoff](sdk-files.md) through completion instead. Other hosts require the draft tool.
 
-A bound Standard draft may include `reviewState.reviewedFiles`. List the exact repository-relative paths of files fully reviewed in this batch, including paths that returning reviewers confirm they fully reviewed. Put partially reviewed paths and their remaining questions in `reviewState.deferred`. The draft records file reviews without separate receipt files.
+In a Standard parent draft, use `reviewState.reviewedFiles` to list the repository-relative paths of in-scope files you or a returning reviewer finished reviewing in this batch. Put partially reviewed paths and remaining questions in `reviewState.deferred`. For an unversioned directory, submit paths together because each batch rechecks the entire directory.
 
 Omit `reviewedFiles` if the Git checkout was dirty at scan start. Git receipts cover the reviewed checkout bytes, including CRLF, when Git maps them to the registered blob. If a declaration fails validation, the workbench saves the draft with a warning and skips the entire receipt batch. Include eligible paths in a later draft to record those reviews.
 
