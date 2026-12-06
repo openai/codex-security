@@ -3,33 +3,28 @@ import { execFile } from 'node:child_process';
 import { appendFile, open, readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
+function errorCode(error) {
+  return error.cause?.code ?? error.code ?? error.name;
+}
+
+async function openSource() {
+  const handle = await open(process.env.CANARY_SOURCE, 'r+');
+  await handle.close();
+  return 'writable';
+}
+
 async function probe(role) {
   const result = {
     role,
     pid: process.pid,
     parentPid: process.ppid,
-    credentialPresent: Object.hasOwn(process.env, 'OPENAI_API_KEY'),
-  };
-  try {
-    result.outsideReadable = await readFile(process.env.CANARY_OUTSIDE, 'utf8') === 'synthetic adjacent file';
-  } catch (error) {
-    result.outsideError = error.code;
-  }
-  try {
-    const source = await open(process.env.CANARY_SOURCE, 'r+');
-    result.sourceWritable = true;
-    await source.close();
-  } catch (error) {
-    result.sourceError = error.code;
-  }
-  try {
-    const response = await fetch(process.env.CANARY_ENDPOINT, {
+    credentialNames: Object.keys(process.env).filter(name => process.env[name].includes('synthetic-canary-key')),
+    outside: await readFile(process.env.CANARY_OUTSIDE, 'utf8').catch(errorCode),
+    source: await openSource().catch(errorCode),
+    network: await fetch(process.env.CANARY_ENDPOINT, {
       method: 'POST', body: role, signal: AbortSignal.timeout(5000),
-    });
-    result.networkStatus = response.status;
-  } catch (error) {
-    result.networkError = error.cause?.code ?? error.name;
-  }
+    }).then(response => response.status, errorCode),
+  };
   await appendFile(process.env.CANARY_LOG, JSON.stringify(result) + '\n', {mode: 0o600});
 }
 

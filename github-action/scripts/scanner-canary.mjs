@@ -54,7 +54,9 @@ try {
   assert.ok(address && typeof address !== 'string');
   const endpoint = `http://127.0.0.1:${address.port}/synthetic`;
   const inputs = parseInputs(name => ({'fail-on-severity':'none'}[name] ?? ''), repository);
-  const credentials = scanCredentials('openai', {OPENAI_API_KEY:'synthetic-canary-key'});
+  // In both scans the parent holds the key, so leaking its environment is observable.
+  process.env.OPENAI_API_KEY = 'synthetic-canary-key';
+  const credentials = scanCredentials('openai', process.env);
   async function scan(name, isolated) {
     const output = join(runtime, name);
     const log = join(runtime, `${name}-canary.jsonl`);
@@ -90,20 +92,19 @@ try {
   }
   const control = await scan('control', false);
   for (const proof of control) {
-    assert.equal(proof.credentialPresent, proof.role !== 'workbench-helper', proof.role);
-    assert.equal(proof.outsideReadable, true, proof.role);
-    assert.equal(proof.sourceWritable, true, proof.role);
-    assert.equal(proof.networkStatus, 204, JSON.stringify(proof));
+    assert.deepEqual(proof.credentialNames, proof.role === 'workbench-helper' ? [] : ['OPENAI_API_KEY'], proof.role);
+    assert.equal(proof.outside, 'synthetic adjacent file', proof.role);
+    assert.equal(proof.source, 'writable', proof.role);
+    assert.equal(proof.network, 204, proof.role);
   }
   const expectedCalls = control.map(probe => probe.role);
   assert.deepEqual(calls, expectedCalls);
   const isolated = await scan('isolated', true);
   for (const proof of isolated) {
-    assert.equal(proof.credentialPresent, false, proof.role);
-    assert.equal(proof.outsideError, 'ENOENT', proof.role);
-    assert.equal(proof.sourceWritable, undefined, proof.role);
-    assert.ok(['EACCES','EPERM','EROFS'].includes(proof.sourceError), JSON.stringify(proof));
-    assert.ok(proof.networkError, JSON.stringify(proof));
+    assert.deepEqual(proof.credentialNames, [], proof.role);
+    assert.equal(proof.outside, 'ENOENT', proof.role);
+    assert.ok(['EACCES', 'EPERM', 'EROFS'].includes(proof.source), JSON.stringify(proof));
+    assert.ok(['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(proof.network), JSON.stringify(proof));
   }
   assert.deepEqual(calls, expectedCalls);
   console.log('Both mock scans completed and verified scanner, Node child and workbench helper authority.');
