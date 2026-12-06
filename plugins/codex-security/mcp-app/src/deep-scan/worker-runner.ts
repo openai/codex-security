@@ -8,8 +8,8 @@ import type { DeepScanArtifacts } from "./artifacts.js";
 import {
   deepScanErrorMessage,
   classifyCodexWorkerError as asError,
-  DeepScanNonRetryableError,
   DraftSubmissionLimitError,
+  DeepScanNonRetryableError,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";

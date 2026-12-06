@@ -18,9 +18,6 @@ const CYBERSECURITY_POLICY_REFUSAL_MESSAGES = new Set([
   "This request was blocked due to a misalignment policy violation.",
 ]);
 
-/** Rejected submissions stopped the turn. A prior complete draft may still be valid. */
-export class DraftSubmissionLimitError extends Error {}
-
 /** A confirmed terminal worker failure that stops the scan without retries. */
 export class DeepScanNonRetryableError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -51,6 +48,9 @@ export function codexWorkerTurnError(message: string): Error {
   }
   return new Error(message);
 }
+
+/** Rejected submissions stopped the turn. A prior complete draft may still be valid. */
+export class DraftSubmissionLimitError extends Error {}
 
 /** A store read confirmed that this coordinator no longer owns the scan. */
 export class DeepScanOwnershipChangedError extends Error {
