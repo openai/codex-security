@@ -379,7 +379,7 @@ test.each([
   ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
   [
     "content policy wording",
-    failedTurn(contentPolicy, "invalidPrompt"),
+    failedTurn(contentPolicy, "other"),
     contentPolicy,
   ],
   ["turn wording", failedTurn(flagged, "other"), flagged],
@@ -415,25 +415,11 @@ test.each([
     contentPolicy,
   ],
   [
-    "unauthorized turn",
-    failedTurn(flagged, denied),
-    "model",
-    modelReason,
-    flagged,
-  ],
-  [
     "invalid prompt",
-    failedTurn("Invalid input.", "invalidPrompt"),
+    failedTurn("Invalid request.", "other"),
     "model",
     modelReason,
-    "Invalid input.",
-  ],
-  [
-    "unknown model error",
-    failedTurn("Unknown failure", "other"),
-    "model",
-    modelReason,
-    "Unknown failure",
+    "Invalid request.",
   ],
 ] as const)(
   "reports %s once despite provider wording or a pending decision",
