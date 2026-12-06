@@ -1,5 +1,4 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { connectMcpClient } from "./support/mcp-client.ts";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { importModule } from "./import-module.ts";
@@ -49,14 +48,7 @@ export async function connect(
   t: TestContext,
   server = createCodexSecurityServer(),
 ) {
-  const client = new Client({ name: "deep-scan-fixture", version: "1" });
-  const [left, right] = InMemoryTransport.createLinkedPair();
-  await server.connect(right);
-  await client.connect(left);
-  t.after(async () => {
-    await client.close();
-    await server.close();
-  });
+  const client = await connectMcpClient(t, server);
   const call = (name: string, args: Record<string, unknown>) =>
     client.callTool({
       name,

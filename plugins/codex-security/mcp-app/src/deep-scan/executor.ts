@@ -19,11 +19,7 @@ import {
   sep,
   win32,
 } from "node:path";
-import {
-  Codex,
-  type CyberAccessProgram,
-  type ThreadEvent,
-} from "@openai/codex-sdk";
+import type { CyberAccessProgram, ThreadEvent } from "@openai/codex-sdk";
 import { readCodexSessionTurn } from "../../../scripts/codex_session.mjs";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import {
@@ -42,6 +38,7 @@ import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
   codexWorkerTurnError,
+  DraftSubmissionLimitError,
   DeepScanNonRetryableError,
 } from "./errors.js";
 import {
@@ -449,26 +446,16 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.kind === "compare"
           ? request.prompt
           : await fs.readFile(request.promptPath, "utf8");
-      const codexOptions = {
+      const codex = createCodexProfileClient<ThreadEvent>({
+        profileName: runtimeSettings.nativeProfile,
         codexPathOverride: executablePathForSpawn(executable.path),
         env: childEnv,
-        // Codex exec reads CODEX_API_KEY; the SDK maps apiKey to that variable.
+        // Codex exec reads CODEX_API_KEY; the adapter maps apiKey to that variable.
         // Keep native credentials unless the worker has no configured account.
         ...(useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
         // Raw overrides preserve literal filesystem and MCP keys.
         configOverrides,
-      };
-      const codex =
-        runtimeSettings.nativeProfile === undefined
-          ? new Codex(codexOptions)
-          : createCodexProfileClient<ThreadEvent>({
-              ...codexOptions,
-              profileName: runtimeSettings.nativeProfile,
-            });
-      // The pinned SDK defaults missing cache writes to zero; native profiles
-      // preserve field presence before defaulting in our profile adapter.
-      const readUsage = (value: unknown) =>
-        workerTokenUsage(value, runtimeSettings.nativeProfile === undefined);
+      });
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -506,6 +493,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             parentProgram ?? runtimeSettings.cyberAccessProgram,
         });
         const diagnostics: CodexWorkerDiagnostic[] = [];
+        let failedSubmissions = 0;
+        const submissionErrorLimit = discovery
+          ? this.modelSettings.deepScanConfig?.stopAfterConsecutiveErrors
+          : undefined;
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
           thread,
@@ -521,7 +512,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               turnId = event.turn_id;
             if (event.type === "turn.completed") {
               try {
-                await request.onUsage?.(readUsage(event.usage), turnId);
+                await request.onUsage?.(workerTokenUsage(event.usage), turnId);
               } catch {
                 // Retaining optional usage must not change turn acceptance.
               }
@@ -539,7 +530,26 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             if (event.type === "thread.started") {
               await request.onThreadStarted?.(event.thread_id);
             } else if (event.type === "item.completed") {
-              appendItemDiagnostic(diagnostics, event.item);
+              const item = event.item;
+              if (
+                submissionErrorLimit !== undefined &&
+                item.type === "mcp_tool_call" &&
+                item.server === "cs_artifacts" &&
+                item.tool === "record_codex_security_scan_draft"
+              ) {
+                // The stream also reports schema errors rejected before the writer runs.
+                if (item.status === "completed") failedSubmissions = 0;
+                if (item.status === "failed") failedSubmissions++;
+                if (failedSubmissions >= submissionErrorLimit) {
+                  const error = new DraftSubmissionLimitError(
+                    `Deep Scan worker stopped after ${failedSubmissions} consecutive failed draft submissions: ${artifactFailureMessages(item).join(" ")}`,
+                  );
+                  // Stop this attempt even if turn.completed is already buffered.
+                  controller.abort(error);
+                  throw error;
+                }
+              }
+              appendItemDiagnostic(diagnostics, item);
             } else if (event.type === "turn.completed") {
               request.signal.removeEventListener("abort", forwardAbort);
             } else if (event.type === "turn.failed") {
@@ -565,7 +575,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           finalResponse: turn.finalResponse,
           threadId: turn.threadId ?? thread.id ?? undefined,
           ...(turnId === undefined ? {} : { turnId }),
-          usage: readUsage(turn.usage),
+          usage: workerTokenUsage(turn.usage),
           ...(diagnostics.length > 0 ? { diagnostics } : {}),
         };
       } finally {
@@ -761,31 +771,35 @@ function appendItemDiagnostic(
       item.server === "codex_security_artifacts") &&
     typeof item.tool === "string"
   ) {
-    const messages = [
-      ...(isRecord(item.error) ? [item.error.message] : []),
-      ...(isRecord(item.result) && Array.isArray(item.result.content)
-        ? item.result.content.flatMap((content) =>
-            isRecord(content) && content.type === "text" ? [content.text] : [],
-          )
-        : []),
-    ].filter(
-      (message): message is string =>
-        typeof message === "string" && message.length > 0,
-    );
-    const reason = isRecord(item.result)
-      ? "returned an error"
-      : isRecord(item.error)
-        ? "transport failed"
-        : "failed";
-    for (const message of messages.length > 0
-      ? messages
-      : [`Codex worker artifact tool ${item.tool} ${reason}.`]) {
+    for (const message of artifactFailureMessages(item)) {
       appendUniqueDiagnostic(diagnostics, {
         code: "artifact_tool_failed",
         message,
       });
     }
   }
+}
+
+function artifactFailureMessages(item: Record<string, unknown>): string[] {
+  const messages = [
+    ...(isRecord(item.error) ? [item.error.message] : []),
+    ...(isRecord(item.result) && Array.isArray(item.result.content)
+      ? item.result.content.flatMap((content) =>
+          isRecord(content) && content.type === "text" ? [content.text] : [],
+        )
+      : []),
+  ].filter(
+    (message): message is string =>
+      typeof message === "string" && message.length > 0,
+  );
+  const reason = isRecord(item.result)
+    ? "returned an error"
+    : isRecord(item.error)
+      ? "transport failed"
+      : "failed";
+  return messages.length
+    ? [...new Set(messages)]
+    : [`Codex worker artifact tool ${item.tool} ${reason}.`];
 }
 
 function isCodeModeFrameError(message: string): boolean {

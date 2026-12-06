@@ -123,11 +123,13 @@ async function fixture(mode = "success") {
       process.stdout.write("synthetic malformed token=fixture-secret\n");
       process.exit(0);
     }
+    const stubborn = process.env.PROFILE_TEST_MODE === "stubborn";
+    if (stubborn) process.on("SIGTERM", () => setTimeout(() => process.exit(1), 4000));
     emit({ type: "thread.started", thread_id: args.includes("resume") ? args[args.indexOf("resume") + 1] : "fixture-thread", native_field: "preserved" });
     if (process.env.PROFILE_TEST_MODE === "turn_failed") {
       emit({ type: "turn.failed", error: { message: "synthetic token=fixture-secret: upstream turn failure" } });
       process.exit(0);
-    } else if (process.env.PROFILE_TEST_MODE === "wait") {
+    } else if (stubborn || process.env.PROFILE_TEST_MODE === "wait") {
       setInterval(() => {}, 1000);
       await new Promise(() => {});
     } else if (process.env.PROFILE_TEST_MODE.startsWith("fallback_")) {
@@ -346,7 +348,7 @@ test("native profile failures preserve upstream diagnostics and remove schema fi
 });
 
 function captureChildClose() {
-  let closed: Promise<void> | undefined;
+  let closed: Promise<NodeJS.Signals | null> | undefined;
   const originalSpawn = childProcess.spawn;
   const spawnSpy = mock.method(
     childProcess,
@@ -354,7 +356,9 @@ function captureChildClose() {
     (command: string, args: readonly string[], options: SpawnOptions) => {
       assert.equal(options.windowsHide, true);
       const child = originalSpawn(command, args, options);
-      closed = new Promise((resolve) => child.once("close", () => resolve()));
+      closed = new Promise((resolve) =>
+        child.once("close", (_, signal) => resolve(signal)),
+      );
       return child;
     },
   );
@@ -373,7 +377,7 @@ function captureChildClose() {
 
 test("native profile abort and abandoned streams close the actual child", async () => {
   for (const abort of [true, false]) {
-    const f = await fixture("wait");
+    const f = await fixture(abort ? "stubborn" : "wait");
     const childClose = captureChildClose();
     try {
       const controller = new AbortController();
@@ -389,7 +393,9 @@ test("native profile abort and abandoned streams close the actual child", async 
       } else {
         await events.return(undefined);
       }
-      await childClose.wait();
+      const signal = await childClose.wait();
+      if (abort && process.platform !== "win32")
+        assert.equal(signal, "SIGKILL");
       assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
     } finally {
       childClose.restore();

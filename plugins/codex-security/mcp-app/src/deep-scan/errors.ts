@@ -49,6 +49,9 @@ export function codexWorkerTurnError(message: string): Error {
   return new Error(message);
 }
 
+/** Rejected submissions stopped the turn. A prior complete draft may still be valid. */
+export class DraftSubmissionLimitError extends Error {}
+
 /** A store read confirmed that this coordinator no longer owns the scan. */
 export class DeepScanOwnershipChangedError extends Error {
   constructor(

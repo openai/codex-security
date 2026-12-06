@@ -424,6 +424,16 @@ Counts retain their existing bounds; zero subagents is valid, and discovery time
 cannot exceed 96 hours. `stop_after_no_new` counts consecutive discovery runs
 without new findings and resets when new findings appear.
 
+`stop_after_consecutive_errors` (default 3) stops discovery after that many
+consecutive unsuccessful workers. Within a worker attempt, the same limit
+counts consecutive failed top-level `record_codex_security_scan_draft` calls
+reported by Codex, including schema, handler and transport errors. Only a
+successful draft resets the count. At the limit, the host interrupts the
+attempt and validates its saved result. A valid complete draft finishes the
+review. An unfinished review uses the normal retry policy with saved
+checkpoints and a fresh count. Setting the limit to 1 interrupts on the first
+rejected draft.
+
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and
 maximum: 5760 minutes). See [investigation time](../sdk/typescript/docs/cli.md#set-investigation-time)
