@@ -81,17 +81,20 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
   };
   const verifyTag = () => {
     const live = resolveReleaseTag(run, base, tag);
-    if (!live || live !== sha) {
+    if (live !== sha) {
       console.error(
         "GitHub release tag must still point to the verified commit.",
       );
       throw { status: 1 };
     }
   };
-  const { resource: existing } = githubResource(
+  const missingRelease = ({ status }) =>
+    status === undefined || status === 404 || status === "404";
+  const existing = githubResource(
     run,
     `${base}/releases/tags/${tag}`,
     "Unable to resolve the existing GitHub Release.",
+    missingRelease,
   );
   if (existing !== undefined) {
     const assetName = basename(archive);
@@ -154,10 +157,11 @@ export function publishGitHubRelease(env, workspace, run = runCommand) {
   const notesFile = join(workspace, "published-notes.md");
   writeFileSync(notesFile, notes);
   if (existing !== undefined) {
-    const { resource: latest } = githubResource(
+    const latest = githubResource(
       run,
       `${base}/releases/latest`,
       "Unable to resolve the current Latest GitHub Release.",
+      missingRelease,
     );
     if (
       latest !== undefined &&

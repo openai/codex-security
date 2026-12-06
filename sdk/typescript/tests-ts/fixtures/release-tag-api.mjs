@@ -1,19 +1,28 @@
 import childProcess from "node:child_process";
-import { appendFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 
-const responses = JSON.parse(process.env.MOCK_TAG_RESPONSES);
-childProcess.spawnSync = (program, args, options) => {
-  const request = [program, ...args].join(" ");
-  if (process.env.MOCK_GH_LOG)
-    appendFileSync(process.env.MOCK_GH_LOG, request + "\n");
-  if (!Object.hasOwn(responses, request))
-    throw new Error(`Unexpected command: ${request}`);
-  const reply = responses[request];
-  if (options.stdio[2] === "inherit" && reply.stderr) {
-    process.stderr.write(reply.stderr);
-    return { ...reply, stderr: null };
+const responses = JSON.parse(process.env.RESPONSES);
+childProcess.spawnSync = (program, [api, include, endpoint]) => {
+  if (
+    program !== "gh" ||
+    api !== "api" ||
+    include !== "--include" ||
+    !Object.hasOwn(responses, endpoint)
+  )
+    throw new Error(
+      `Unexpected command: ${program} ${api} ${include} ${endpoint}`,
+    );
+  const body = responses[endpoint];
+  if (!body || process.env.LOOKUP_FAILURE) {
+    return {
+      status: 1,
+      stdout:
+        process.env.LOOKUP_FAILURE ||
+        'HTTP/2.0 404 Not Found\r\n\r\n{"status":"404"}',
+      stderr: "gh: lookup refused\n",
+    };
   }
-  return reply;
+  return {
+    status: 0,
+    stdout: "HTTP/2.0 200 OK\r\n\r\n" + JSON.stringify(body),
+  };
 };
-syncBuiltinESMExports();

@@ -74,7 +74,7 @@ jobs:
           fi
 
           resolver=.github/actions/revalidate-release-tag/resolve-release-tag.cjs
-          if ! release_sha="$(node "$resolver" "$release_tag")" || [[ "$release_sha" == missing ]]; then
+          if ! release_sha="$(node "$resolver" "$release_tag")"; then
             echo "GitHub releases require an existing stable npm-vX.Y.Z tag." >&2
             exit 1
           fi

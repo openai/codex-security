@@ -20,7 +20,7 @@ runs:
         fi
 
         tag_commit="$(node "$GITHUB_ACTION_PATH/resolve-release-tag.cjs" "$GITHUB_REF_NAME")" || invalid_tag
-        if [[ "$tag_commit" == missing || "$tag_commit" != "$GITHUB_SHA" ]]; then
+        if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
           invalid_tag
         fi
         echo "Protected npm release tag matches the verified commit."

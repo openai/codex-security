@@ -8,8 +8,8 @@ function runCommand(program, args, stderr = "inherit", stdout = "pipe") {
   });
 }
 
-function githubResource(run, endpoint, failureMessage, stderr = "pipe") {
-  const result = run("gh", ["api", "--include", endpoint], stderr);
+function githubResource(run, endpoint, failureMessage, acceptMissing) {
+  const result = run("gh", ["api", "--include", endpoint], "pipe");
   const fail = () => {
     if (result.stderr) process.stderr.write(result.stderr);
     throw new Error(failureMessage, { cause: result.error });
@@ -26,10 +26,10 @@ function githubResource(run, endpoint, failureMessage, stderr = "pipe") {
   } catch {
     fail();
   }
-  if (body === null || typeof body !== "object") fail();
-  if (result.status === 0 && status[1].startsWith("2"))
-    return { resource: body };
-  if (result.status > 0 && status[1] === "404") return { missing: body };
+  if (body === null || typeof body !== "object" || Array.isArray(body)) fail();
+  if (result.status === 0 && status[1].startsWith("2")) return body;
+  if (result.status === 1 && status[1] === "404" && acceptMissing?.(body))
+    return;
   fail();
 }
 
@@ -39,25 +39,20 @@ function isOid(value) {
 
 function resolveReleaseTag(run, base, tag, allowMissing = false) {
   const failure = `Unable to query release tag ${tag}.`;
-  const { resource, missing } = githubResource(
+  const resource = githubResource(
     run,
     `${base}/git/ref/tags/${tag}`,
     failure,
-    allowMissing ? "pipe" : "inherit",
+    ({ status }) => allowMissing && (status === 404 || status === "404"),
   );
-  if (missing) {
-    if (missing.status === 404 || missing.status === "404") return;
-    throw new Error(failure);
-  }
+  if (!resource) return;
   let object = resource.object;
   if (object?.type === "tag" && isOid(object.sha)) {
-    const peeled = githubResource(
+    object = githubResource(
       run,
       `${base}/git/tags/${object.sha}`,
       failure,
-      "inherit",
-    );
-    object = peeled.resource?.object;
+    ).object;
   }
   if (object?.type !== "commit" || !isOid(object.sha)) {
     throw new Error(`Release tag ${tag} does not identify a valid commit.`);
