@@ -237,6 +237,14 @@ test("long finding text is truncated to Tenzai's field limits", () => {
 
   expect(lead.title).toHaveLength(200);
   expect(lead.description).toHaveLength(4000);
+
+  const title = "a".repeat(198) + "🔐";
+  expect(findingToTenzaiLead({ ...finding(), title }, target).title).toBe(
+    title,
+  );
+  expect(
+    findingToTenzaiLead({ ...finding(), title: title + "!" }, target).title,
+  ).toBe("a".repeat(198) + "…");
 });
 
 test.each([

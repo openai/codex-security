@@ -15,6 +15,7 @@ import {
 import { nullIfMissingFile } from "./targets.js";
 import {
   tenzaiConnection,
+  tenzaiConsoleId,
   tenzaiOrigin,
   tenzaiTest,
   tenzaiId,
@@ -85,7 +86,9 @@ function text(value: unknown): string | undefined {
 }
 
 function clip(value: string, limit: number): string {
-  return value.length <= limit ? value : `${value.slice(0, limit - 1)}…`;
+  if (value.length <= limit) return value;
+  const prefix = value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "");
+  return prefix + "…";
 }
 
 function lines(label: string, value: unknown): string[] {
@@ -171,21 +174,6 @@ export function findingToTenzaiLead(finding: AnyFinding, targetUrl: string) {
       supportingEvidence: clip(supportingEvidence, LIMITS.supportingEvidence),
     }),
   };
-}
-
-const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-/** Tenzai console links carry UUIDs as 22 base62 characters. */
-function base62(uuid: string): string | undefined {
-  const hex = uuid.replaceAll("-", "");
-  if (!/^[0-9a-f]{32}$/iu.test(hex)) return undefined;
-  let value = BigInt(`0x${hex}`);
-  let encoded = "";
-  while (value > 0n) {
-    encoded = BASE62[Number(value % 62n)] + encoded;
-    value /= 62n;
-  }
-  return encoded.padStart(22, "0");
 }
 
 /** The console is served beside the API: `api.` becomes `app.`, `x.api.` becomes `x.`. */
@@ -285,6 +273,27 @@ const deployment = "Deployment revision unverified.";
 const restart =
   "Resolve the blocker, then use codex-security validate --scan with this occurrence ID to authorize a new paid Tenzai test.";
 
+function tenzaiTargetUrl(target: unknown): string {
+  const url = typeof target === "string" ? URL.parse(target) : null;
+  if (!url || !/^https?:$/u.test(url.protocol) || url.username || url.password)
+    throw new Error(
+      "Tenzai target_url must be an HTTP(S) URL without embedded credentials.",
+    );
+  return url.href;
+}
+
+export function sameTenzaiDestination(
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+): boolean {
+  return (
+    tenzaiTargetUrl(left["target_url"]) ===
+      tenzaiTargetUrl(right["target_url"]) &&
+    tenzaiId(left["application_id"], "Tenzai application_id") ===
+      tenzaiId(right["application_id"], "Tenzai application_id")
+  );
+}
+
 export class TenzaiValidationProvider implements ValidationProvider {
   readonly name = "tenzai";
   readonly version = "1";
@@ -292,17 +301,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
   readonly #console?: string;
   readonly #options: TenzaiValidationOptions;
   constructor(options: TenzaiValidationOptions) {
-    const url = URL.parse(options.targetUrl);
-    if (
-      !url ||
-      !/^https?:$/u.test(url.protocol) ||
-      url.username ||
-      url.password
-    )
-      throw new Error(
-        "Tenzai target_url must be an HTTP(S) URL without embedded credentials.",
-      );
-    this.#target = url.href;
+    this.#target = tenzaiTargetUrl(options.targetUrl);
     this.#options = {
       ...options,
       applicationId: tenzaiId(options.applicationId, "Tenzai application_id"),
@@ -628,10 +627,10 @@ export class TenzaiValidationProvider implements ValidationProvider {
       closed,
     );
     const base = this.#console ?? consoleOrigin(api.origin);
-    const key = base62(text(found?.["applicationFindingId"]) ?? "");
+    const key = tenzaiConsoleId(text(found?.["applicationFindingId"]) ?? "");
     const issueUrl =
       base &&
-      `${base}/apps/${base62(applicationId)}/${key ? `findings/${key}` : `tests/${base62(testId)}`}`;
+      `${base}/apps/${tenzaiConsoleId(applicationId)}/${key ? `findings/${key}` : `tests/${tenzaiConsoleId(testId)}`}`;
     const severity = severityLevel(item) ?? "unknown";
     return {
       disposition,

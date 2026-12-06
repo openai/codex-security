@@ -36,7 +36,10 @@ function unavailable(): never {
   );
 }
 
-export const tenzaiId: (input: unknown, label: string) => string = unavailable;
+export const sameTenzaiDestination: (
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+) => boolean = unavailable;
 export const validationProviderFromConfiguration: (
   configuration: ValidationProviderConfiguration,
 ) => unknown = unavailable;

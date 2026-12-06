@@ -407,7 +407,10 @@ test("a conflicting rejoin blocks automatic upload by the original caller", asyn
       await bindValidationProviderConfiguration(scan.scanId, enabled, true);
       await select(
         enabled === tenzai
-          ? selected({ application_id: app.application_id.toUpperCase() })
+          ? selected({
+              application_id: app.application_id.toUpperCase(),
+              target_url: "https://STAGING.example.test:443",
+            })
           : enabled === consoleConfig
             ? selected({
                 application_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",

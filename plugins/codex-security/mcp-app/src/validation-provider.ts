@@ -8,7 +8,7 @@ import { loadSealedContract } from "./sealed-contract.js";
 import {
   codexSecurityStateDirectory,
   validationProviderFromConfiguration,
-  tenzaiId,
+  sameTenzaiDestination,
   assessPluginFindings,
   continuumAssessmentVersion,
   savedContinuumAssessments,
@@ -112,9 +112,7 @@ export async function bindValidationProviderConfiguration(
       ) {
         confirmed =
           name === "tenzai"
-            ? candidate.target_url === saved.target_url &&
-              tenzaiId(candidate.application_id, "Tenzai application_id") ===
-                tenzaiId(saved.application_id, "Tenzai application_id")
+            ? sameTenzaiDestination(candidate, saved)
             : candidate.include_local_validation === true &&
               candidate.environment_id === saved.environment_id &&
               candidate.aws_region === saved.aws_region &&

@@ -43,6 +43,19 @@ export function tenzaiId(input: unknown, label: string): string {
   );
 }
 
+/** Tenzai console links carry UUIDs as 22 base62 characters. */
+export function tenzaiConsoleId(uuid: string): string | undefined {
+  const hex = uuid.replaceAll("-", "");
+  if (!/^[0-9a-f]{32}$/iu.test(hex)) return undefined;
+  let value = BigInt(`0x${hex}`);
+  let encoded = "";
+  while (value > 0n) {
+    encoded = BASE62[Number(value % 62n)] + encoded;
+    value /= 62n;
+  }
+  return encoded.padStart(22, "0");
+}
+
 export interface TenzaiCollectionOptions {
   /** Tenzai Test whose findings are collected, by UUID or console link ID. */
   testId: string;
