@@ -156,10 +156,12 @@ restore its `main` base to resume. Both drafts and ready proposals receive
 updates, and marking a draft ready does not pause them.
 
 Edits beyond the version in a package file, citation, or standalone example also
-pause the updater, as do proposal edits to other files. The updater rechecks
-before advancing the branch and returns `action: "held"` without failing the
-workflow. Preserve or merge the additional changes, then rerun it. If `main` has
-advanced, review the current head before merging.
+pause the updater, as do edits to files outside the release proposal. The notes
+and ownership-state files are part of the proposal and can be edited as described
+below. Before advancing the branch, the updater rechecks these conditions and
+returns `action: "held"` without failing the workflow. Preserve or merge the
+additional changes, then rerun it. If `main` has advanced, review the current
+head before merging.
 
 ### Editing the release notes
 

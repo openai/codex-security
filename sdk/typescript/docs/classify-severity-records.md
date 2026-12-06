@@ -47,9 +47,9 @@ usage. The result includes the built-in revision and SHA-256 of its exact
 Markdown. A custom rubric replaces the default and keeps the revision and hash
 you supplied.
 
-Cache results only for the same rubric hash. Save the default snapshot from the
-review prompt with its returned revision and hash. A default revision refers to
-the bundled policy, not a workspace rubric revision.
+Do not reuse cached results across different rubric hashes. Save the default
+snapshot from the review prompt with its returned revision and hash. A default
+revision refers to the bundled policy, not a workspace rubric revision.
 
 `findingJson` is the exact JSON text of an object with nonblank `findingId`,
 `title`, and `summary`. `findingId` must equal the canonical `id`. Optional

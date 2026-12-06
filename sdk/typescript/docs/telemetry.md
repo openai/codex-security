@@ -36,8 +36,8 @@ attribution, durable attempt tracking, and usage reporting for
 `runHostedRemediation`.
 
 Local operation receipts are saved under `telemetry/` in the Codex Security
-state directory; they are not uploaded as analytics. Deleting that directory
-also deletes the receipts and their resume bindings. Receipts are never written
+state directory; they are not uploaded as analytics. Deleting `telemetry/`
+removes the receipts and their resume bindings. Receipts are never written
 inside the protected repository. A journal failure produces a warning without
 overriding the main operation.
 

@@ -1,7 +1,7 @@
 # Findings storage and deduplication
 
-Codex Security can search for duplicate findings in a local database or a shared
-findings endpoint:
+Choose where Codex Security searches for duplicate candidates and stores reviewed
+groups:
 
 - **Local workbench.** The CLI stores saved scans and findings in SQLite.
   Use this default to search the current checkout's stored findings. New

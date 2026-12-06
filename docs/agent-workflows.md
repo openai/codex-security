@@ -46,8 +46,8 @@ to list the records saved for that checkout. Give the relevant record to
 `$resolve-dependency-alert` to check installed versions and upgrade options.
 To bring in an alert from your scanner, use the [scanner import guides](scanner-imports/README.md).
 
-A scan or triage request produces findings. To get a patch, ask Codex to fix a
-specific finding. You can then verify the fix; the result is `fixed`,
+A scan can discover findings; triage assesses findings you supply. To get a patch,
+ask Codex to fix a specific finding. You can then verify the fix; the result is `fixed`,
 `still_vulnerable`, or `inconclusive`, with supporting evidence.
 
 For a Standard or diff scan in Codex, you can request a time allowance, such as

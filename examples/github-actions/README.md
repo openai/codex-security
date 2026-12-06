@@ -78,10 +78,11 @@ exclusions and deferred investigations do not fail the scan or bypass the
 findings policy. Full and diff scans use separate SARIF categories so a diff
 does not replace the full-repository baseline.
 
-The workflow saves result JSON, report, coverage, findings, and SARIF files as
-seven-day artifacts, including after scan or upload failures. Canceled jobs may
-not save them. Reports can contain source snippets and vulnerability details;
-review repository access and retention.
+The workflow uploads only available files: `codex-security-result.json`,
+`codex-security.sarif`, `report.md`, `scan-manifest.json`, and `findings.json`.
+It retains them as seven-day artifacts, including after scan or upload failures.
+Canceled jobs may not save them. Reports can contain source snippets and
+vulnerability details; review repository access and retention.
 
 ## Trust boundary
 

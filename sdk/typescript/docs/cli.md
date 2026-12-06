@@ -52,9 +52,10 @@ The legacy `cs --update` spelling also works. Invoke the updater or the stdio
 server (`cs --mcp`) on its own.
 
 For a project dependency, `cs update` prints the package-manager command to run
-in the declaring project. Other global installations receive the corresponding
-command and installation location. With npx, run `npx @openai/codex-security@latest`
-next time; for a standalone installation, download and extract the latest release.
+in the declaring project. For other global installations, `cs update` prints
+the corresponding package-manager command and installation location. With npx,
+run `npx @openai/codex-security@latest` next time; for a standalone installation,
+download and extract the latest release.
 
 Interactive update notices use the same installation detection. Set
 `CODEX_SECURITY_NO_UPDATE_NOTICE=1` to disable these notices. Explicit updates

@@ -1,6 +1,6 @@
 # Import with Codex and publish from the workbench
 
-[Enable the Codex Security plugin](../agent-workflows.md#get-started), make its matching `@openai/codex-security` SDK available, and open the target checkout in Codex. Ask for the findings you want, naming the repository or upstream project and any ref or finding IDs. Codex can collect the findings and save them in your local workbench. To review the findings without saving them, ask Codex for a preview only.
+[Enable the Codex Security plugin](../agent-workflows.md#get-started) and install a compatible `@openai/codex-security` package in the environment where Codex runs. Follow the [CLI quick start](../../README.md#quick-start) or [SDK installation instructions](../../README.md#typescript-sdk), then open the target checkout in Codex. Ask for the findings you want, naming the repository or upstream project and any ref or finding IDs. Codex can collect the findings and save them in your local workbench. To review the findings without saving them, ask Codex for a preview only.
 
 ```mermaid
 flowchart LR

@@ -1,8 +1,8 @@
 # Project configuration
 
 Save reusable scan settings in a YAML or JSON file. Select it with `-c FILE`
-(or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, or `info`, and
-pass the repository separately.
+(or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, or `info`.
+Scan commands still take their own target arguments; `info` needs no target.
 
 For [experimental dependency investigations](../sdk/typescript/docs/cli.md#experimental-dependency-investigations),
 `cs exploitability check CVE-2099-0001 --config FILE` runs each analyzer with

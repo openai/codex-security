@@ -1,10 +1,10 @@
 # Import external scanner findings
 
 Preview a report from another scanner, then save its findings locally or publish
-them to Codex Security Cloud. Use the CLI directly, or
+supported findings to Codex Security Cloud. Use the CLI directly, or
 [ask Codex to collect and import findings](workbench.md) through an available
-CLI, API, or MCP connection. You can also publish locally saved findings later
-using their stored IDs and versions.
+CLI, API, or MCP connection. Cloud-eligible findings saved locally can be
+published later using their stored IDs and versions.
 
 ## Choose your input
 
