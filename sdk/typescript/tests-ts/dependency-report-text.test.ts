@@ -5,6 +5,7 @@ import {
 } from "../src/exploitability/report/text.js";
 import { prepareDependencyReport } from "../src/exploitability/report/model.js";
 import {
+  partialSearch,
   variantReport,
   repositoryReport,
   report,
@@ -37,17 +38,16 @@ test("Markdown retains repository and stack searches separately from report limi
   const raw = repositoryReport({ ...report([]), limitations: [limitation] });
   const issue = raw.vulnerabilities[0]!;
   const coverage = issue.analyses[0]!.coverage!;
-  const search = {
+  const startedAt = "2099-02-01T00:30:00Z";
+  const search = partialSearch({
     source: "Checkout trace graph",
     tool: "trace_codex_security_code",
     scope: ["searched=lib/__init__.py", "C:\\sample\\trace`copy.ts"],
-    startedAt: "2099-02-01T00:30:00Z",
+    startedAt,
     finishedAt: "2099-02-01T01:00:00Z",
-    result: "unknown" as const,
-    completeness: "partial" as const,
     details: [detail],
     evidenceReferences: ["receipt:lookup", "", "<span>`ref"],
-  };
+  });
   coverage.searches.push(search);
   const stackDetail = "No scheduled-job stack was captured.";
   issue.analyses.push({
@@ -80,7 +80,7 @@ test("Markdown retains repository and stack searches separately from report limi
   expect(searches).toContain("`searched=lib/__init__.py`");
   expect(searches).toContain("``C:\\sample\\trace`copy.ts``");
   expect(searches).toContain('`receipt:lookup`, `""`, ``<span>`ref``');
-  expect(searches).toContain(search.startedAt);
+  expect(searches).toContain(startedAt);
   expect(searches).toContain(search.finishedAt);
   expect(searches).toContain(search.result);
   expect(searches).toContain(search.completeness);
