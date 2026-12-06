@@ -357,50 +357,66 @@ describe("Cloud publication", () => {
     ).not.toHaveProperty("sealedAt");
   });
 
-  test("uses the shared Cloud API base while preserving the publication URL override", async () => {
+  test("sends to the validated override and falls back to the shared base", async () => {
     const { scan, environment } = await fixture();
-    const cloudBase = "https://cloud.example.test/pilot/backend-api/aardvark";
-    const urls: string[] = [];
-    const fetch = async (url: string | URL | Request) => {
-      urls.push(String(url));
-      return Response.json(receipt);
-    };
-    const publishUrl = "https://other-cloud.example.test/publish";
-    for (const settings of [
-      { CODEX_SECURITY_CLOUD_BASE_URL: `${cloudBase}/` },
-      { CODEX_SECURITY_CLOUD_PUBLISH_URL: publishUrl },
-      {
-        CODEX_SECURITY_CLOUD_BASE_URL: cloudBase,
-        CODEX_SECURITY_CLOUD_PUBLISH_URL: publishUrl,
-      },
-    ]) {
-      await publishScanToCloud(scan, {
-        environment: { ...environment, ...settings },
-        fetch,
-      });
+    const base = "https://cloud.example.test/pilot/backend-api/aardvark";
+    const fallback = `${base}/cli/findings`;
+    const cases = [
+      [undefined, fallback],
+      ["   ", fallback],
+      [
+        " https://OTHER.example.test:443/%23a%3Fb ",
+        "https://other.example.test/%23a%3Fb",
+      ],
+    ];
+    for (const host of ["localhost", "127.1.2.3", "[::1]"]) {
+      const url = `http://${host}:8080/publish`;
+      cases.push([url, url]);
     }
-    expect(urls).toEqual([`${cloudBase}/cli/findings`, publishUrl, publishUrl]);
-  });
-
-  test("rejects a remote HTTP Cloud base before reading credentials or sending a scan", async () => {
-    const { scan, home, environment } = await fixture();
-    await rm(join(home, "auth.json"));
-    let requests = 0;
-    await expect(
-      publishScanToCloud(scan, {
+    for (const [override, endpoint] of cases) {
+      const fetch = mock(receiptResponse);
+      await publishScanToCloud(scan, {
         environment: {
           ...environment,
-          CODEX_SECURITY_CLOUD_BASE_URL:
-            "http://cloud.example.test/backend-api/aardvark",
+          CODEX_SECURITY_CLOUD_BASE_URL: `${base}/`,
+          CODEX_SECURITY_CLOUD_PUBLISH_URL: override,
         },
-        fetch: async () => {
-          requests++;
-          return Response.json(receipt);
-        },
-      }),
-    ).rejects.toThrow("requires HTTPS");
-    expect(requests).toBe(0);
+        fetch,
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledWith(endpoint, expect.anything());
+    }
   });
+
+  test.each([
+    "CODEX_SECURITY_CLOUD_BASE_URL",
+    "CODEX_SECURITY_CLOUD_PUBLISH_URL",
+  ])(
+    "rejects unsafe %s before reading credentials or sending a scan",
+    async (variable) => {
+      const { scan, home, environment } = await fixture();
+      await rm(join(home, "auth.json"));
+      const fetch = mock(receiptResponse);
+      for (const url of [
+        "http://cloud.example.test/publish",
+        "https://user:secret@cloud.example.test/publish",
+        "https://cloud.example.test/publish?token=1",
+        "https://cloud.example.test/publish#fragment",
+        "https://cloud.example.test/publish?",
+        "https://cloud.example.test/publish#",
+        "ftp://cloud.example.test/publish",
+        "not a url",
+      ]) {
+        await expect(
+          publishScanToCloud(scan, {
+            environment: { ...environment, [variable]: url },
+            fetch,
+          }),
+        ).rejects.toThrow(variable);
+      }
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   test("reuses the dedicated Codex Security login and honors an explicit logout", async () => {
     const { scan, environment } = await fixture();

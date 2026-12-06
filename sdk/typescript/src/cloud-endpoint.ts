@@ -36,27 +36,21 @@ export function cloudFindingsUrl(
   return url.href;
 }
 
-/** Resolve the deployment once so discovery, writes, and retries share a host. */
-export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
-  const configured = environment["CODEX_SECURITY_CLOUD_BASE_URL"];
-  if (configured === undefined) return DEFAULT_CLOUD_BASE_URL;
-  let url: URL;
-  try {
-    url = new URL(configured.trim());
-  } catch {
+function parseCloudApiUrl(value: string, variable: string): string {
+  const url = URL.parse(value.trim());
+  if (!url) {
     throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_BASE_URL must be an absolute HTTP(S) Cloud API base URL.",
+      `${variable} must be an absolute HTTP(S) Cloud API URL.`,
     );
   }
   if (
     !["https:", "http:"].includes(url.protocol) ||
     url.username ||
     url.password ||
-    url.search ||
-    url.hash
+    /[?#]/u.test(url.href)
   )
     throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_BASE_URL must be an HTTP(S) Cloud API base URL without credentials, a query, or a fragment.",
+      `${variable} must be an HTTP(S) Cloud API URL without credentials, a query, or a fragment.`,
     );
   if (
     url.protocol === "http:" &&
@@ -65,7 +59,25 @@ export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
     !(isIP(url.hostname) === 4 && url.hostname.startsWith("127."))
   )
     throw new CodexSecurityError(
-      "CODEX_SECURITY_CLOUD_BASE_URL requires HTTPS for remote Cloud APIs; HTTP is supported only for loopback development.",
+      `${variable} requires HTTPS for remote Cloud APIs; HTTP is supported only for loopback development.`,
     );
-  return url.href.replace(/\/+$/u, "");
+  return url.href;
+}
+
+/** Resolve the deployment once so discovery, writes, and retries share a host. */
+export function cloudBaseUrl(environment: NodeJS.ProcessEnv): string {
+  const configured = environment["CODEX_SECURITY_CLOUD_BASE_URL"];
+  if (configured === undefined) return DEFAULT_CLOUD_BASE_URL;
+  return parseCloudApiUrl(configured, "CODEX_SECURITY_CLOUD_BASE_URL").replace(
+    /\/+$/u,
+    "",
+  );
+}
+
+/** Native scan publishing; the legacy publish URL must satisfy the same transport rules. */
+export function cloudPublishUrl(environment: NodeJS.ProcessEnv): string {
+  const configured = environment["CODEX_SECURITY_CLOUD_PUBLISH_URL"]?.trim();
+  if (configured)
+    return parseCloudApiUrl(configured, "CODEX_SECURITY_CLOUD_PUBLISH_URL");
+  return `${cloudBaseUrl(environment)}/cli/findings`;
 }
