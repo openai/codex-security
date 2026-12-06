@@ -4,7 +4,6 @@ import {
   link,
   mkdir,
   readFile,
-  realpath,
   symlink,
   unlink,
   writeFile,
@@ -49,16 +48,31 @@ test.each(["compiled exec directory", "config separator in executable path"])(
         "core.gitProxy",
         name + " for " + host,
       );
-    let selected: string | undefined;
+    let capabilities: string | undefined;
     const result = await runSavedPublication(
       directory,
       {
         environment,
 
-        onRepositoryCommand: (tool, args, cwd, options) => {
+        onRepositoryCommand: async (tool, args, cwd, options) => {
           if (tool !== "git") return "";
           if (compiled && args.includes("ls-remote")) {
-            selected = options?.environment?.["GIT_PROXY_COMMAND"];
+            // The installed git-remote-http answers this request locally.
+            // The shadow in the operator's PATH records an invocation instead.
+            capabilities = await runGitRepositoryCommand(
+              tool,
+              [
+                "-c",
+                'alias.probe-proxy=!"$GIT_PROXY_COMMAND" origin https://example.invalid',
+                "probe-proxy",
+              ],
+              cwd,
+              {
+                ...options,
+                input: "capabilities\n\n",
+                environment: { ...environment, ...options?.environment },
+              },
+            );
             throw new Error("Fixture stopped the transport");
           }
           return runGitRepositoryCommand(tool, args, cwd, {
@@ -71,10 +85,10 @@ test.each(["compiled exec directory", "config separator in executable path"])(
     );
     expect(result.exitCode).toBe(2);
     if (compiled) {
-      const executable = name + (process.platform === "win32" ? ".exe" : "");
-      expect(selected).toBe(
-        await realpath(join(git("--exec-path"), executable)),
-      );
+      expect(capabilities?.split(/\r?\n/u), result.stderr).toContain("fetch");
+      await expect(readFile(file + ".invoked")).rejects.toMatchObject({
+        code: "ENOENT",
+      });
     } else {
       expect(
         await readFile(file + ".invoked", "utf8").catch(() => undefined),

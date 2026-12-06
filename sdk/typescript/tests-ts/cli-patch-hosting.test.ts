@@ -67,7 +67,7 @@ describe("patch change tracking", () => {
         const output = marker.replaceAll("\\", "/").replaceAll("'", "'\\''");
         await writeFile(
           program,
-          `#!/bin/sh\nprintf '%s %s %s\\n' ${label} "$1" "$2" >> '${output}'\nexit 1\n`,
+          `#!/bin/sh\nlabel=${label}\nif test -e checkout-proxy; then label=checkout-cwd; fi\nprintf '%s %s %s\\n' "$label" "$1" "$2" >> '${output}'\nexit 1\n`,
           { mode: 0o755 },
         );
       };
@@ -574,7 +574,10 @@ if (action === "get") process.stdout.write(${JSON.stringify(`username=${username
       const included = join(external, "branch.gitconfig");
       const helper = async (name: string) => {
         const path = join(external, name + ".sh");
-        await writeFile(path, `#!/bin/sh\necho ${name}\n`, { mode: 0o755 });
+        const checkCwd = name === "SSH" ? "" : "test ! -e .git || exit 1\n";
+        await writeFile(path, `#!/bin/sh\n${checkCwd}echo ${name}\n`, {
+          mode: 0o755,
+        });
         return path;
       };
       const ordinary = await helper("ordinary");

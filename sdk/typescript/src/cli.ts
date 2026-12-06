@@ -51,7 +51,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { isIP } from "node:net";
-import { devNull, tmpdir } from "node:os";
+import { devNull, homedir, tmpdir } from "node:os";
 import {
   basename,
   delimiter,
@@ -13219,6 +13219,117 @@ async function inspectPatchGitExecutable(
   return result;
 }
 
+async function patchTransportHelperDirectory(roots: string[]) {
+  // A pre-push hook may run before the prompt or the next proxy connection.
+  // If its grants cover the temporary directory, use private storage in home.
+  const resolveHostPath = await trustedHostPathResolver(process.cwd(), roots);
+  for (const parent of [tmpdir(), homedir()]) {
+    const physical = resolveHostPath(parent);
+    if (!physical) continue;
+    const prefix = join(physical, "codex-security-git-helper-");
+    await requireSecureOutputAncestry(prefix);
+    return mkdtemp(prefix);
+  }
+  throw new CodexSecurityError(
+    "Patch publication needs a directory outside patch-writable paths for Git prompt and proxy launchers.",
+  );
+}
+
+function externalPatchCommand(
+  executable: string,
+  args: readonly string[] = [],
+) {
+  const volume = parse(executable).root;
+  const cwd =
+    process.platform === "win32" ? volume.replaceAll("\\", "/") : volume;
+  return (
+    "cd " +
+    quoteGitArgument(cwd) +
+    " && exec " +
+    [executable, ...args].map(quoteGitArgument).join(" ")
+  );
+}
+
+async function selectPatchProxy(
+  repository: string,
+  dependencies: CliDependencies,
+  transportBindings: PatchTransportBindings,
+  {
+    protectedRoots,
+    directory,
+  }: Awaited<ReturnType<typeof patchTransportDirectories>>,
+) {
+  const override = environmentEntry(
+    dependencies.environment,
+    "GIT_PROXY_COMMAND",
+  );
+  if (override === "") return "";
+  const entries =
+    override === undefined
+      ? await patchScopedConfig("^core\\.gitproxy$", repository, dependencies)
+      : [];
+  if (override === undefined && entries.length < 3) return "";
+  const pin = async (command: string): Promise<string | null> => {
+    if (!transportBindings.proxy.has(command)) {
+      const result = await inspectPatchGitExecutable(
+        command,
+        repository,
+        dependencies,
+        protectedRoots,
+        directory,
+      );
+      transportBindings.proxy.set(command, result.executable);
+    }
+    return transportBindings.proxy.get(command)!;
+  };
+  if (override !== undefined) {
+    const executable = await pin(override);
+    if (executable === null)
+      throw new CodexSecurityError(
+        "Patch publication cannot use the selected GIT_PROXY_COMMAND. Select an executable outside the checkout.",
+      );
+    return executable;
+  }
+  const rules: {
+    suffix: string;
+    executable: string | null;
+  }[] = [];
+  for (let i = 0; i + 2 < entries.length; i += 3) {
+    const rule = entries[i + 2]!.slice("core.gitproxy\n".length);
+    const separator = rule.indexOf(" for ");
+    const command = separator < 0 ? rule : rule.slice(0, separator);
+    const suffix = separator < 0 ? "" : rule.slice(separator);
+    if (command === "" || command === "none") {
+      rules.push({ suffix, executable: command });
+    } else {
+      if (
+        !(await operatorPatchConfig(entries[i]!, entries[i + 1]!, {
+          protectedRoots,
+          directory,
+        }))
+      ) {
+        throw new CodexSecurityError(
+          "Patch publication cannot run checkout-selected core.gitProxy. Select the Git proxy through your user Git configuration or GIT_PROXY_COMMAND.",
+        );
+      }
+      rules.push({ suffix, executable: await pin(command) });
+    }
+  }
+  if (
+    rules.every(({ executable }) => executable === "" || executable === "none")
+  )
+    return "";
+  const first = rules[0]!;
+  if (first.suffix === "") {
+    if (first.executable === null)
+      throw new CodexSecurityError(
+        "Patch publication cannot use the selected core.gitProxy. Select an executable outside the checkout.",
+      );
+    return first.executable === "none" ? "" : first.executable;
+  }
+  return rules;
+}
+
 async function runPatchTransport(
   args: string[],
   remotes: readonly string[],
@@ -13249,10 +13360,8 @@ async function runPatchTransport(
         ...args,
       ]
     : args;
-  const { protectedRoots, directory } = await patchTransportDirectories(
-    repository,
-    dependencies,
-  );
+  const directories = await patchTransportDirectories(repository, dependencies);
+  const { protectedRoots, directory } = directories;
   const transport = {
     ...dependencies,
     environment: { ...dependencies.environment, ...environment },
@@ -13319,97 +13428,45 @@ async function runPatchTransport(
     }
     return result;
   };
-  if (!remotes.some((remote) => remote.startsWith("git://"))) return run();
-  const override = environmentEntry(
-    dependencies.environment,
-    "GIT_PROXY_COMMAND",
-  );
-  if (override === "") return run({ GIT_PROXY_COMMAND: "" });
-  const entries =
-    override === undefined
-      ? await patchScopedConfig("^core\\.gitproxy$", repository, dependencies)
-      : [];
-  if (override === undefined && entries.length < 3)
-    return run({ GIT_PROXY_COMMAND: "" });
-  const pin = async (command: string): Promise<string | null> => {
-    if (!transportBindings.proxy.has(command)) {
-      const result = await inspectPatchGitExecutable(
-        command,
+  const proxy = remotes.some((remote) => remote.startsWith("git://"))
+    ? await selectPatchProxy(
         repository,
         dependencies,
-        protectedRoots,
-        directory,
-      );
-      transportBindings.proxy.set(command, result.executable);
-    }
-    return transportBindings.proxy.get(command)!;
-  };
-  if (override !== undefined) {
-    const executable = await pin(override);
-    if (executable === null)
-      throw new CodexSecurityError(
-        "Patch publication cannot use the selected GIT_PROXY_COMMAND. Select an executable outside the checkout.",
-      );
-    return run({ GIT_PROXY_COMMAND: executable });
-  }
-  const rules: {
-    command: string;
-    suffix: string;
-    executable: string | null;
-  }[] = [];
-  for (let i = 0; i + 2 < entries.length; i += 3) {
-    const rule = entries[i + 2]!.slice("core.gitproxy\n".length);
-    const separator = rule.indexOf(" for ");
-    const command = separator < 0 ? rule : rule.slice(0, separator);
-    const suffix = separator < 0 ? "" : rule.slice(separator);
-    if (command === "" || command === "none") {
-      rules.push({ command, suffix, executable: command });
-    } else {
-      if (
-        !(await operatorPatchConfig(entries[i]!, entries[i + 1]!, {
-          protectedRoots,
-          directory,
-        }))
-      ) {
-        throw new CodexSecurityError(
-          "Patch publication cannot run checkout-selected core.gitProxy. Select the Git proxy through your user Git configuration or GIT_PROXY_COMMAND.",
-        );
-      }
-      rules.push({ command, suffix, executable: await pin(command) });
-    }
-  }
-  if (rules.every(({ command }) => command === "" || command === "none"))
-    return run({ GIT_PROXY_COMMAND: "" });
-  if (rules.every(({ command, executable }) => command === executable))
-    return run();
-  const first = rules[0]!;
-  if (first.suffix === "") {
-    if (first.executable === null)
-      throw new CodexSecurityError(
-        "Patch publication cannot use the selected core.gitProxy. Select an executable outside the checkout.",
-      );
-    return run({
-      GIT_PROXY_COMMAND: first.command === "none" ? "" : first.executable,
-    });
-  }
+        transportBindings,
+        directories,
+      )
+    : undefined;
+  const askPass = environment["GIT_ASKPASS"];
+  if (proxy === "") environment["GIT_PROXY_COMMAND"] = "";
+  if (!askPass && !proxy) return run();
 
-  // The first matching rule wins, including 'none'. A single override cannot
-  // preserve different routes for multiple push URLs. Prepend bound rules to
-  // Git's configuration and leave matching, ports and host spelling to Git.
-  const temp = await realpath(tmpdir());
-  if (
-    protectedRoots.some(
-      (protectedRoot) => !isOutsidePath(relative(protectedRoot, temp)),
-    )
-  ) {
-    throw new CodexSecurityError(
-      "Patch publication needs a temporary directory outside the checkout to bind Git proxy rules.",
+  // Git execs askpass and gitProxy by filename. Only the selected helper
+  // changes cwd, preserving Git's hook and submodule checks in the worktree.
+  const privateDirectory = await patchTransportHelperDirectory([
+    ...protectedRoots,
+    ...(dependencies.patchTransportAccess?.writable ?? []),
+  ]);
+  const wrap = async (executable: string) => {
+    const path = join(
+      privateDirectory,
+      "codex-security-helper-" + randomUUID(),
     );
-  }
-  const privateDirectory = await mkdtemp(
-    join(temp, "codex-security-git-proxy-"),
-  );
+    await writeFile(
+      path,
+      "#!/bin/sh\n" + externalPatchCommand(executable) + ' "$@"\n',
+      { mode: 0o700, flag: "wx" },
+    );
+    return path;
+  };
   try {
+    if (askPass) environment["GIT_ASKPASS"] = await wrap(askPass);
+    if (!Array.isArray(proxy)) {
+      if (proxy) environment["GIT_PROXY_COMMAND"] = await wrap(proxy);
+      return await run();
+    }
+    // The first matching rule wins, including 'none'. A single override cannot
+    // preserve different routes for multiple push URLs. Prepend bound rules to
+    // Git's configuration and leave matching, ports and host spelling to Git.
     const config = join(privateDirectory, "gitconfig");
     const quote = (value: string) =>
       '"' +
@@ -13421,34 +13478,26 @@ async function runPatchTransport(
       '"';
     const lines = ["[core]"];
     let wrapperPath: string | undefined;
-    for (const { executable, suffix } of rules) {
+    for (const { executable, suffix } of proxy) {
       // An unavailable rule must fail only if Git selects it. The private
       // nonexistent path cannot be supplied by the checkout after preflight.
       let program = executable ?? join(privateDirectory, "unavailable-proxy");
+      if (program && program !== "none") program = await wrap(program);
       if (program.includes(" for ")) {
-        // Git interprets this literal separator even within a quoted config
-        // value. Keep a PATH alias for physical paths containing it.
-        const name = "codex-security-git-proxy-" + randomUUID();
-        const literal = "'" + program.replaceAll("'", "'\\''") + "'";
-        await writeFile(
-          join(privateDirectory, name),
-          "#!/bin/sh\nexec " + literal + ' "$@"\n',
-          { mode: 0o700, flag: "wx" },
-        );
+        // Git interprets this literal separator even within a quoted config value.
+        const hostPath =
+          environmentEntry(dependencies.environment, "PATH") ??
+          process.env["PATH"];
         const trusted = await inspectTrustedExecutable(
           "git",
-          {
-            PATH:
-              environmentEntry(dependencies.environment, "PATH") ??
-              process.env["PATH"],
-          },
+          { PATH: hostPath },
           protectedRoots,
           { gitTransportDirectory: directory },
         );
         wrapperPath = [privateDirectory, trusted.environment["PATH"]]
           .filter(Boolean)
           .join(delimiter);
-        program = name;
+        program = basename(program);
       }
       lines.push("gitProxy = " + quote(program + suffix));
     }
@@ -14110,11 +14159,6 @@ async function pinPublicationCommand(
     if (args.slice(1).some((arg) => !/^[a-zA-Z0-9_-]+$/u.test(arg)))
       throw unsupported();
   }
-  // A trusted wrapper can launch further commands. Only its process leaves
-  // the checkout; Git keeps its normal repository cwd.
-  const cwd =
-    process.platform === "win32" ? volume.replaceAll("\\", "/") : volume;
-
   const sshEnvironment: NodeJS.ProcessEnv = {};
   if (kind === "ssh") {
     for (const name of [
@@ -14146,7 +14190,7 @@ async function pinPublicationCommand(
         repository,
         dependencies,
         protectedRoots,
-        barePatchExecutable(launcher) ? directory : cwd,
+        barePatchExecutable(launcher) ? directory : volume,
         { afterHook: true },
       );
       sshEnvironment[name] = helper.executable ?? "";
@@ -14154,11 +14198,7 @@ async function pinPublicationCommand(
   }
 
   return {
-    command:
-      "cd " +
-      quoteGitArgument(cwd) +
-      " && exec " +
-      [executable, ...args].map(quoteGitArgument).join(" "),
+    command: externalPatchCommand(executable, args),
     async environment() {
       // Later turns can grant writes to a previously safe search directory.
       const writers = [...(dependencies.patchTransportAccess?.writable ?? [])];
