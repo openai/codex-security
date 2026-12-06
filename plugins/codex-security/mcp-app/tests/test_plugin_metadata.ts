@@ -9,7 +9,17 @@ import { readJson, readText } from "./support/json.ts";
 
 const root = join(import.meta.dirname, "../..");
 const skills = join(root, "skills");
-const yaml = (source: string) => parse(source, { version: "1.1" });
+
+function yaml(source: string) {
+  // The native skill loader enforces YAML's printable character set.
+  assert.doesNotMatch(
+    source,
+    /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f\ufffe\uffff]/u,
+    "YAML contains a non-printable character",
+  );
+  return parse(source, { version: "1.1" });
+}
+
 const nonBlank = z.string().refine(hasRequiredFindingText);
 const texts = z.array(nonBlank).min(1);
 const https = z.string().startsWith("https://");

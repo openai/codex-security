@@ -33,12 +33,12 @@ importers:
       '@types/node':
         specifier: ^26.6.6
         version: 26.6.6
-      ajv-formats:
-        specifier: 3.0.1
-        version: 3.0.1(ajv@8.20.0)
       esbuild:
         specifier: ^0.28.2
         version: 0.28.2
+      ajv-formats:
+        specifier: 3.0.1
+        version: 3.0.1(ajv@8.20.0)
       prettier:
         specifier: 3.10.1
         version: 3.10.1
