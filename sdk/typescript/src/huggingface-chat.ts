@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isRecord } from "./record.js";
+import { parseJson } from "./value.js";
 
 /** Map the text/function subset used by the scanner to HF's chat endpoint. */
 export function huggingFaceChatRequest(request: Record<string, unknown>) {
@@ -214,8 +215,13 @@ export function huggingFaceChatResponse() {
           status: "completed",
           content: [{ type: "output_text", text, annotations: [] }],
         });
+      const ids = new Set<string>();
       for (const [, call] of [...calls].sort(([a], [b]) => a - b)) {
         if (!call.id || !call.name) throw new Error("Incomplete HF tool call.");
+        if (ids.has(call.id)) throw new Error("Duplicate HF tool-call ID.");
+        ids.add(call.id);
+        if (!isRecord(parseJson(() => call.arguments)))
+          throw new Error("HF tool-call arguments must form a JSON object.");
         output.push({
           type: "function_call",
           id: `fc_${randomUUID()}`,

@@ -252,3 +252,30 @@ test("a missing tool call cannot turn a progress update into a successful comple
   });
   expect(() => response.finish()).toThrow("returned no tool calls");
 });
+
+test.each([
+  ["first", "{}", "Duplicate HF tool-call ID"],
+  ["second", "{", "JSON object"],
+  ["second", "null", "JSON object"],
+])("rejects a batch with invalid second call %s(%s)", (id, args, error) => {
+  const response = huggingFaceChatResponse();
+  response.add({
+    choices: [
+      {
+        index: 0,
+        finish_reason: "tool_calls",
+        delta: {
+          tool_calls: [
+            {
+              index: 0,
+              id: "first",
+              function: { name: "inspect", arguments: "{}" },
+            },
+            { index: 1, id, function: { name: "finish", arguments: args } },
+          ],
+        },
+      },
+    ],
+  });
+  expect(() => response.finish()).toThrow(error);
+});
