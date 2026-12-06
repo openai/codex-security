@@ -592,10 +592,18 @@ def test_projection_preserves_emphasis_and_trailing_underscores_in_web_links() -
     assert f"Keep snake\\_case and `{url}`." in markdown
 
 
-def test_projection_distinguishes_parentheses_in_links_from_surrounding_prose() -> None:
-    url = "https://example.com/wiki/Help_(foo_(bar_baz))"
-    markdown = report_with_finding(summary=f"See ({url}).")
-    assert f"](<{url}>))." in markdown
+@pytest.mark.parametrize(
+    ("prefix", "url", "suffix"),
+    [
+        ("(", "https://example.com/wiki/Help_(foo_(bar_baz))", ")."),
+        ("'", "https://example.com/O'Reilly/__init__.py", "',"),
+        ("'", "www.example.com/_end_", "'."),
+    ],
+)
+def test_projection_distinguishes_link_punctuation_from_prose(prefix, url, suffix) -> None:
+    markdown = report_with_finding(summary=f"See {prefix}{url}{suffix}")
+    target = "http://" + url if url.startswith("www.") else url
+    assert f"](<{target}>){suffix}" in markdown
 
 
 @pytest.mark.parametrize("status", ["completed", "interrupted"])

@@ -38,9 +38,7 @@ URL_TOKEN_RE = (
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
 # Match complete, plain web links without consuming Markdown syntax or parenthetical wrappers.
-WEB_LINK_RE = (
-    r'(?ai:(?<![a-z])https?://|(?<![^\s("])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+(?=$|[\s"])'
-)
+WEB_LINK_RE = r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+(?=$|[\s"])'
 WORD_UNDERSCORE_RE = r"(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])"
 MARKDOWN_RE = re.compile(
     rf"(?P<code>{INLINE_CODE_RE})|(?P<link>{WEB_LINK_RE})|(?P<word>{WORD_UNDERSCORE_RE})"
@@ -79,6 +77,8 @@ def _escape_markdown(value: str, *, link_label: bool = False) -> str:
             while token[end - 1] in ".,:;!?" or (token[end - 1] == ")" and extra > 0):
                 if token[end - 1] == ")":
                     extra -= 1
+                end -= 1
+            if match.start() and value[match.start() - 1] == "'" and token[end - 1] == "'":
                 end -= 1
             url = token[:end]
             # Bare links can lose a final underscore or turn __names__ into emphasis.

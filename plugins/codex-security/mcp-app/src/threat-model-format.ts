@@ -15,7 +15,7 @@ function collapse(value: string): string {
 const urlTokens =
   /(?<![^ <>])(?:[^ <>]*\/\/|[^./ <>]*\.[^ <>]*[/?#])[^ <>]*|(?<![^ *_~(])www\.[^ <>]+/giu;
 const webLink =
-  /(?:(?<![a-z])https?:\/\/|(?<![^ ("])www\.)[a-z0-9.:-]+[/?#][^ <>\\`*\[\]|"]+(?=$|[ "])/i;
+  /(?:(?<![a-z])https?:\/\/|(?<![^ ("'])www\.)[a-z0-9.:-]+[/?#][^ <>\\`*\[\]|"]+(?=$|[ "])/i;
 const wordUnderscore = /(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])/gu;
 const inlineCode = /(?<!`)`[^`\n]+`(?!`)/u;
 const punctuation = /[\\`*_\[\]<>]/u;
@@ -48,6 +48,7 @@ function escapeMarkdown(value: string): string {
         if (match[end - 1] === ")") extra--;
         end--;
       }
+      if (value[offset - 1] === "'" && match[end - 1] === "'") end--;
       const url = match.slice(0, end);
       const label = url.replace(/[:.]/u, "\\$&").replace(linkLabel, "\\$&");
       const target = /^www\./iu.test(url) ? "http://" + url : url;
