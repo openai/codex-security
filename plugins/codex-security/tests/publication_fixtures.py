@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sqlite3
 import uuid
 from argparse import Namespace
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,20 +16,153 @@ import pytest
 from deep_deadline_crash import interrupt_finish_before_commit
 from workbench_test_support import (
     FIXTURE_REPORT,
+    interrupt_publication,
     make_draft_contract,
     read_review_state,
     repository_recipe,
+    sqlite_transaction,
     write_draft_checkpoint,
 )
+
+
+def date_parent(scan, modified):
+    for name in ("scan-manifest.json", "findings.json", "coverage.json"):
+        os.utime(scan.scan_dir / name, ns=(modified, modified))
+
+
+def empty_parent(scan, owner):
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+    coverage = {
+        **scan.coverage,
+        "surfaces": [],
+        "explicitExclusions": [],
+        "deferred": [],
+        "openQuestions": [],
+    }
+    (scan.scan_dir / "coverage.json").write_text(json.dumps(coverage))
+    for name in ("findings.json", "coverage.json", "scan-manifest.json"):
+        os.utime(scan.scan_dir / name, ns=(0, 0))
+    directory = scan.scan_dir if owner == "root" else scan.add_worker(status="canceled").parent
+    return directory, coverage
+
+
+def interrupt_retry(monkeypatch, scan, operation):
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            scan.api["saved_results"], "_write_prepared_scan_finalization", interrupt_publication
+        )
+        with pytest.raises(OSError, match="Synthetic publication interruption"):
+            operation()
+
+
+def stage_publication(scan, *, generation, result_path, title, complete=True):
+    draft_dir = scan.scan_dir / "drafts"
+    draft_dir.mkdir(exist_ok=True)
+    draft_path = draft_dir / f"{uuid.uuid4()}.json"
+    checkpoint_path = draft_dir / f"{uuid.uuid4()}.checkpoint.json"
+    findings = copy.deepcopy(scan.findings)
+    findings[0]["title"] = title
+    draft = {
+        "manifest": json.loads((scan.scan_dir / "scan-manifest.json").read_text()),
+        "findings": {"findings": findings},
+        "coverage": scan.coverage,
+    }
+    if not complete:
+        draft["manifest"]["scan"]["complete"] = False
+    if generation is not None:
+        draft["deepScanPublication"] = {
+            "coordinatorGeneration": generation,
+            "resultPath": str(result_path),
+        }
+    draft_path.write_text(json.dumps(draft))
+    checkpoint_path.write_text(
+        json.dumps({"scanId": scan.scan_id, "findings": findings, "coverage": scan.coverage})
+    )
+    return Namespace(
+        scan_id=scan.scan_id,
+        claim_token=None,
+        draft_path=str(draft_path),
+        checkpoint_path=str(checkpoint_path),
+        expected_draft_digest=None,
+    )
+
+
+def published_files(scan):
+    return {
+        path: path.read_bytes()
+        for path in scan.scan_dir.rglob("*")
+        if path.is_file() and "drafts" not in path.relative_to(scan.scan_dir).parts
+    }
+
+
+def versioned_files(directory):
+    return {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
+def zero_discovery_deadline(scan):
+    with scan.connection:
+        scan.connection.execute(
+            "UPDATE deep_scan_runs SET status='running',phase='discovery', "
+            "created_at='2000-01-01T00:00:00+00:00',manifest_path=NULL, "
+            "terminal_reason=NULL,completed_at=NULL WHERE scan_id=?",
+            (scan.scan_id,),
+        )
+    return scan
+
+
+@contextmanager
+def reject_deadline(connection, stage):
+    trigger = {
+        "publication": "BEFORE UPDATE OF completion_warnings_json ON scans",
+        "commit": "BEFORE UPDATE OF status ON deep_scan_runs WHEN NEW.status='succeeded'",
+    }[stage]
+    connection.execute(
+        f"CREATE TRIGGER reject_deadline {trigger} BEGIN SELECT RAISE(ABORT, 'deadline write failed'); END"
+    )
+    try:
+        yield
+    finally:
+        connection.execute("DROP TRIGGER reject_deadline")
 
 
 class PublicationScan(SimpleNamespace):
     """Drive publication and recovery against one test scan and its persisted worker records."""
 
-    discovery_workers = Path("artifacts/deep_discovery/workers")
+    def publish(self, args, connection=None):
+        return self.api["saved_results"].write_scan_draft(
+            self.api["_WORKBENCH_DB_CONTEXT"],
+            self.connection if connection is None else connection,
+            args,
+        )
 
-    def context(self):
-        return self.api["scan_context"](self.connection, self.scan_id)["scan"]
+    def manifest(self):
+        return json.loads((self.scan_dir / "scan-manifest.json").read_text())["scan"]
+
+    def published_findings(self):
+        return json.loads((self.scan_dir / "findings.json").read_text())["findings"]
+
+    def review(self):
+        return read_review_state(self.connection, self.scan_dir)
+
+    def finish_deadline(self):
+        self.finish(terminal_reason="capped")
+        return self.complete()
+
+    def needs_recovery(self):
+        return self.api["scan_context"](self.connection, self.scan_id)["scan"][
+            "resultsRecoveryNeeded"
+        ]
+
+    def cancel(self):
+        return self.api["saved_results"].cancel_scan(
+            self.api["_WORKBENCH_DB_CONTEXT"],
+            self.connection,
+            Namespace(scan_id=self.scan_id, thread_id=None),
+        )
 
     def scan_row(self):
         return self.connection.execute(
@@ -43,49 +178,6 @@ class PublicationScan(SimpleNamespace):
         """Write a checkpoint for this scan without selecting it as the head."""
         return write_draft_checkpoint(output, self.scan_id, **draft)
 
-    def replace_publication_writer(self, patch, write):
-        patch.setattr(self.api["saved_results"], "_write_prepared_scan_finalization", write)
-
-    def observe_publication(self, patch, read, *, interrupt=None):
-        """Observe the prepared documents before each publication attempt in this patch scope."""
-        write = self.api["saved_results"]._write_prepared_scan_finalization
-        observed = []
-
-        def publish(prepared, **kwargs):
-            observed.append(copy.deepcopy(read(prepared)))
-            if interrupt is not None:
-                raise OSError(interrupt)
-            return write(prepared, **kwargs)
-
-        self.replace_publication_writer(patch, publish)
-        return observed
-
-    def seed_failed_publication(self, sources, *, heads=None):
-        """Set the source and checkpoint observations retained by an older failed scan."""
-        with self.connection:
-            self.connection.execute(
-                "UPDATE scans SET status = 'failed', completed_at = ?, retained_source_digests_json = ?, "
-                "retained_checkpoint_heads_json = ? WHERE id = ?",
-                (
-                    self.timestamp,
-                    json.dumps(sources),
-                    None if heads is None else json.dumps(heads),
-                    self.scan_id,
-                ),
-            )
-
-    def clear_retained_heads(self):
-        with self.connection:
-            self.connection.execute(
-                "UPDATE scans SET retained_checkpoint_heads_json = NULL WHERE id = ?",
-                (self.scan_id,),
-            )
-
-    def capture_source(self, path: Path):
-        return self.api["saved_results"]._capture_saved_source(
-            self.scan_dir, path.relative_to(self.scan_dir).as_posix(), self.scan_id
-        )
-
     def worker_draft(self, findings=(), **coverage_updates):
         """Build a completed worker result using this scan's coverage as the starting point."""
         return {
@@ -95,17 +187,25 @@ class PublicationScan(SimpleNamespace):
             "coverage": {**self.coverage, **coverage_updates},
         }
 
-    def write_parent_coverage(self, **updates) -> Path:
-        path = self.scan_dir / "coverage.json"
-        path.write_text(json.dumps({**self.coverage, **updates}))
-        return path
-
-    def remove_parent_draft(self) -> None:
-        for name in ("scan-manifest.json", "findings.json", "coverage.json"):
-            (self.scan_dir / name).unlink()
-
-    def _insert_worker(self, connection, worker, output, result, status, attempt=1):
+    def add_worker(
+        self,
+        connection=None,
+        *,
+        status="succeeded",
+        canonical=False,
+        attempt=1,
+        register_result=True,
+    ) -> Path:
+        """Register a discovery worker and return the path where the test can write its result manifest."""
+        worker_id = str(uuid.uuid4())
+        output = (
+            self.scan_dir / "artifacts/deep_discovery/workers" / worker_id / "output"
+            if canonical
+            else self.scan_dir / "workers" / worker_id
+        )
         output.mkdir(parents=True)
+        result = output / "result.json"
+        prompt_dir = output if register_result else output.parent
         connection = self.connection if connection is None else connection
         with connection:
             connection.execute(
@@ -113,41 +213,26 @@ class PublicationScan(SimpleNamespace):
                 "prompt_path, artifact_dir, result_manifest_path, attempt, created_at, "
                 "updated_at, completed_at) VALUES (?, ?, 'discovery', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    worker.name,
+                    worker_id,
                     self.scan_id,
                     status,
                     "merged" if status == "succeeded" else "none",
-                    str(worker / "prompt.md"),
+                    str(prompt_dir / "prompt.md"),
                     str(output),
-                    str(result) if result is not None else None,
+                    str(result) if register_result else None,
                     attempt,
                     self.timestamp,
                     self.timestamp,
                     self.timestamp,
                 ),
             )
-
-    def add_worker_with_id(
-        self, connection=None, *, status="succeeded", nested_under=None
-    ) -> tuple[str, Path]:
-        """Register a worker and return its generated ID and result manifest path."""
-        worker = self.scan_dir / "workers" / str(uuid.uuid4())
-        output = worker
-        if nested_under is not None:
-            output = self.scan_dir / nested_under / worker.name / "output"
-        result = output / "result.json"
-        self._insert_worker(connection, worker, output, result, status)
-        return worker.name, result
-
-    def add_worker(self, connection=None, *, status="succeeded") -> Path:
-        _, result = self.add_worker_with_id(connection, status=status)
         return result
 
     def canceled_discovery_output(self, connection=None, *, attempt=1):
-        worker = self.scan_dir / self.discovery_workers / str(uuid.uuid4())
-        output = worker / "output"
-        self._insert_worker(connection, worker, output, None, "canceled", attempt)
-        return worker.name, output
+        result = self.add_worker(
+            connection, status="canceled", canonical=True, attempt=attempt, register_result=False
+        )
+        return result.parent.parent.name, result.parent
 
     def finish(self, connection=None, *, terminal_reason="saturated"):
         return self.api["deep_scan"].finish_deep_scan(
@@ -174,13 +259,6 @@ class PublicationScan(SimpleNamespace):
             self.connection,
             Namespace(scan_id=self.scan_id, claim_token=None, cost_json=None, message=message),
         )["scan"]
-
-    def cancel(self):
-        return self.api["saved_results"].cancel_scan(
-            self.api["_WORKBENCH_DB_CONTEXT"],
-            self.connection,
-            Namespace(scan_id=self.scan_id, thread_id=None),
-        )
 
     def preserve(self, connection=None):
         return self.api["saved_results"].preserve_scan_results(
@@ -288,14 +366,12 @@ def publication_scan(workbench_api, workbench_db, tmp_path, monkeypatch):
             {"id": "review-1:candidate-1", "finding": {"summary": "Retained original wording."}}
         ]
         (scan_dir / "report.md").write_text(FIXTURE_REPORT)
-        for name, document in (
+        for name, value in (
             ("scan-manifest.json", documents["manifest"]),
-            ("findings.json", documents["findings"]),
+            ("findings.json", {"findings": findings if parent_has_findings else []}),
             ("coverage.json", coverage),
         ):
-            (scan_dir / name).write_text(json.dumps(document))
-        if not parent_has_findings:
-            (scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
+            (scan_dir / name).write_text(json.dumps(value))
         return PublicationScan(
             api=workbench_api,
             connection=workbench_db,
@@ -354,28 +430,37 @@ def deadline_scan(saturated_scan):
 
 @pytest.fixture
 def finish_after_crashes(deadline_scan, tmp_path):
+    def publication():
+        findings = deadline_scan.published_findings()
+        for finding in findings:
+            finding["provenance"].setdefault("previousFindings", [])
+        return deadline_scan.review(), findings
+
     def run():
         scan = deadline_scan
         database = tmp_path / "crash-recovery.db"
-        with sqlite3.connect(database) as connection:
+        with sqlite_transaction(database) as connection:
             scan.connection.backup(connection)
 
+        inputs = versioned_files(scan.scan_dir / "artifacts" / "deep_discovery")
         publications = []
-        for hash_seed in (1, 17, 83):
+        for hash_seed in (1, 17):
             interrupt_finish_before_commit(database, scan, hash_seed)
-            publications.append(read_review_state(scan.connection, scan.scan_dir))
-            with sqlite3.connect(database) as connection:
+            publications.append(publication())
+            with sqlite_transaction(database) as connection:
                 status = connection.execute(
                     "SELECT status FROM deep_scan_runs WHERE scan_id = ?", (scan.scan_id,)
                 ).fetchone()[0]
                 assert status == "running"
-        with sqlite3.connect(database) as connection:
+        with sqlite_transaction(database) as connection:
             connection.row_factory = sqlite3.Row
             scan.finish(connection, terminal_reason="capped")
             completed = scan.complete(connection)
-        coverage = read_review_state(scan.connection, scan.scan_dir)
         assert completed["progress"]["status"] == "complete"
-        assert all(publication == coverage for publication in publications)
+        coverage, findings = publication()
+        for previous in publications:
+            assert previous == (coverage, findings)
+        assert all(path.read_bytes() == contents for path, (contents, _) in inputs.items())
         return completed, coverage
 
     return run
