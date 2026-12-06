@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { unzipSync } from "fflate";
-import { SaxesParser } from "saxes";
+import { SaxesParser, type SaxesTagNS } from "saxes";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { checkDocumentPath, type DocumentRootSource } from "./prompt-files.js";
 import { expandHome } from "./runtime.js";
@@ -343,7 +343,12 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       result: string[];
     }[] = [];
     const stories: { text: string[]; fields: typeof fields }[] = [];
-    const parser = new SaxesParser();
+    // Keep accepting fragment-style input with undeclared prefixes. Only a
+    // declared Word namespace can make a run hidden.
+    const parser = new SaxesParser({
+      xmlns: true,
+      resolvePrefix: (prefix) => prefix,
+    });
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
       [
@@ -360,12 +365,6 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
       "http://purl.oclc.org/ooxml/wordprocessingml/main",
     ]);
-    const declarations = new Map<string, string[]>();
-    const namespace = (name: string) => {
-      const colon = name.indexOf(":");
-      const key = colon < 0 ? "xmlns" : "xmlns:" + name.slice(0, colon);
-      return declarations.get(key)?.at(-1) ?? "";
-    };
     const elements: { wordName?: string; layout: boolean; hidden?: boolean }[] =
       [];
     let documentElement = false;
@@ -375,20 +374,20 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     let tabStops = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
+    type Attributes = SaxesTagNS["attributes"];
     const wordAttribute = (
-      attributes: Record<string, string>,
+      attributes: Attributes,
       localName: string,
       wordOnly = false,
-    ) =>
-      decodeXml(
-        Object.entries(attributes).find(
-          ([key]) =>
-            key.split(":").at(-1) === localName &&
-            (!wordOnly ||
-              (key.includes(":") && wordNamespaces.has(namespace(key)))),
-        )?.[1] ?? "",
+    ) => {
+      const attribute = Object.values(attributes).find(
+        ({ local, uri }) =>
+          local === localName &&
+          (!wordOnly || wordNamespaces.has(decodeXml(uri))),
       );
-    const enabled = (attributes: Record<string, string>, wordOnly = false) =>
+      return decodeXml(attribute?.value ?? "");
+    };
+    const enabled = (attributes: Attributes, wordOnly = false) =>
       !["0", "false", "off"].includes(
         wordAttribute(attributes, "val", wordOnly).trim(),
       );
@@ -406,15 +405,8 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         append((closed ? "" : field.literal.join("")) + field.result.join(""));
       }
     };
-    parser.on("attribute", ({ name, value }) => {
-      if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
-      const bindings = declarations.get(name) ?? [];
-      bindings.push(decodeXml(value));
-      declarations.set(name, bindings);
-    });
-    parser.on("opentag", ({ name, attributes }) => {
-      const localName = name.split(":").at(-1)!;
-      const uri = namespace(name);
+    parser.on("opentag", ({ local: localName, uri: ns, attributes }) => {
+      const uri = decodeXml(ns);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
       elements.push({
@@ -464,15 +456,8 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       else if (localName === "tab" && !tabStops) append("\t");
       else if (localName === "noBreakHyphen") append("-");
     });
-    parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
+    parser.on("closetag", ({ local: localName, isSelfClosing }) => {
       elements.pop();
-      for (const key of Object.keys(attributes)) {
-        const bindings = declarations.get(key);
-        if (!bindings) continue;
-        bindings.pop();
-        if (!bindings.length) declarations.delete(key);
-      }
-      const localName = name.split(":").at(-1);
       if (ignoredDepth > 0) {
         ignoredDepth--;
         return;
