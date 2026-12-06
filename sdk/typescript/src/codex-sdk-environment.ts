@@ -5,6 +5,8 @@ import { PluginBootstrapError } from "./errors.js";
 import { campaignExecutable } from "./trusted-executable.js";
 
 const MODEL_CREDENTIAL_VARIABLES = new Set([
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "STANDARD_COMPUTE_API_KEY",
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
