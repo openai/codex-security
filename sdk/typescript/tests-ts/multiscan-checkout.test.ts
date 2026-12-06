@@ -71,9 +71,14 @@ const executable = (path: string, script: string) =>
 const linkDirectory = (target: string, path: string) =>
   symlink(target, path, process.platform === "win32" ? "junction" : "dir");
 
-// Simulate distinct Windows file IDs that round to the same Number.
 const alreadyRunning = "A multiscan supervisor is already running.";
 const deadPid = 999_999_999;
+async function replaceSupervisor(lock: string, owner: string) {
+  await rename(lock, lock + ".stale");
+  await mkdir(lock, { mode: 0o700 });
+  await writeFile(join(lock, "owner.json"), owner, { mode: 0o600 });
+}
+
 const expire = (path: string) => {
   const old = new Date(performance.timeOrigin - 120_000);
   return utimes(path, old, old);
@@ -354,9 +359,7 @@ describe("multiscan", () => {
       await expect(
         runMultiscan(options(paths, client(completeRun))),
       ).rejects.toThrow(alreadyRunning);
-      await rename(lock, join(paths.output, ".lock.stale-interrupted"));
-      await mkdir(lock);
-      await writeFile(ownerPath, JSON.stringify(replacement));
+      await replaceSupervisor(lock, JSON.stringify(replacement));
       scan?.onWarning?.("Late worker warning");
       aborted = scan?.signal?.aborted === true;
       return completeRun(checkout, scan);
@@ -409,11 +412,7 @@ describe("multiscan", () => {
       const before = recover ? await readFile(ledger, "utf8") : undefined;
       const lock = join(paths.output, ".lock");
       const owner = join(lock, "owner.json");
-      const takeOver = async () => {
-        await rename(lock, join(paths.output, ".stale"));
-        await mkdir(lock, { mode: 0o700 });
-        await writeFile(owner, "replacement", { mode: 0o600 });
-      };
+      const takeOver = () => replaceSupervisor(lock, "replacement");
       const open = filesystem.open;
       using _open = spyOn(filesystem, "open").mockImplementation(
         async (...args) => {
@@ -507,9 +506,7 @@ describe("multiscan", () => {
       );
       await utimes(owner, 1, 1);
       try {
-        await expect(runMultiscan(settings)).rejects.toThrow(
-          "A multiscan supervisor is already running.",
-        );
+        await expect(runMultiscan(settings)).rejects.toThrow(alreadyRunning);
         checked.push(operation);
       } finally {
         contending = false;

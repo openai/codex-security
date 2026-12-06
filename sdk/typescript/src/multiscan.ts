@@ -1,4 +1,5 @@
-import { notify } from "./value.js";
+import { notify, parseJson } from "./value.js";
+import { asRecord } from "./record.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
@@ -71,6 +72,7 @@ const execFile = promisify(execFileCallback);
 const CHECKOUT_MARKER = ".git/codex-security-campaign-attempt";
 const REQUIRED_ARTIFACTS = ["scan-manifest.json", "findings.json", "report.md"];
 const LOCK_LEASE_MS = 30_000;
+const LOCK_BUSY_MESSAGE = "A multiscan supervisor is already running.";
 const LOCK_HEARTBEAT_MS = 5_000;
 const WINDOWS_DEVICE_PATH_NAME =
   /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
@@ -990,7 +992,7 @@ async function claimSupervisor(output: string, path: string, owner: string) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     const existing = await inspectLock(path);
     if (!existing.stale) {
-      throw new Error("A multiscan supervisor is already running.");
+      throw new Error(LOCK_BUSY_MESSAGE);
     }
     const stale = await recoverLock(output, path, existing.owner);
     await rm(stale, { recursive: true, force: true });
@@ -1043,7 +1045,7 @@ async function acquireLock(
   // A contender for a live lease must not block the owner's next write.
   const current = await lstat(path).catch(undefinedIfMissingFile);
   if (current && (!current.isDirectory() || !(await inspectLock(path)).stale))
-    throw new Error("A multiscan supervisor is already running.");
+    throw new Error(LOCK_BUSY_MESSAGE);
   const guard = await mutationGuard(output);
   try {
     guard.exec("PRAGMA busy_timeout = 0");
@@ -1054,8 +1056,7 @@ async function acquireLock(
     guard.exec("ROLLBACK");
   } catch (error) {
     guard.close();
-    if (sqliteBusy(error))
-      throw new Error("A multiscan supervisor is already running.");
+    if (sqliteBusy(error)) throw new Error(LOCK_BUSY_MESSAGE);
     throw error;
   }
   activeSupervisors.add(owner);
@@ -1147,40 +1148,24 @@ async function inspectLock(
     };
   }
 
-  let identity: {
-    pid?: number;
-    ownerId?: string;
-    hostname?: string;
-    processStartedAt?: number;
-  };
-  try {
-    identity = (JSON.parse(owner) ?? {}) as typeof identity;
-  } catch {
-    return { owner, stale: Date.now() - modifiedAt > LOCK_LEASE_MS };
-  }
-
+  if (activeSupervisors.has(owner)) return { owner, stale: false };
+  const { pid, ownerId, hostname, processStartedAt } =
+    asRecord(parseJson(() => owner)) ?? {};
+  const hasLeaseIdentity =
+    typeof ownerId === "string" &&
+    typeof hostname === "string" &&
+    typeof processStartedAt === "number";
+  // Only legacy owners rely on process liveness in place of the lease timestamp.
   if (
-    typeof identity.ownerId === "string" &&
-    typeof identity.hostname === "string" &&
-    typeof identity.processStartedAt === "number"
-  ) {
-    return {
-      owner,
-      stale:
-        !activeSupervisors.has(owner) &&
-        Date.now() - modifiedAt > LOCK_LEASE_MS,
-    };
-  }
-
-  if (
-    identity.pid === undefined ||
-    !Number.isSafeInteger(identity.pid) ||
-    identity.pid < 1
+    hasLeaseIdentity ||
+    typeof pid !== "number" ||
+    !Number.isSafeInteger(pid) ||
+    pid < 1
   ) {
     return { owner, stale: Date.now() - modifiedAt > LOCK_LEASE_MS };
   }
   try {
-    process.kill(identity.pid, 0);
+    process.kill(pid, 0);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ESRCH") {
       return { owner, stale: true };
@@ -1192,9 +1177,7 @@ async function inspectLock(
   }
   return {
     owner,
-    stale:
-      identity.pid === process.pid &&
-      modifiedAt + 1_000 < performance.timeOrigin,
+    stale: pid === process.pid && modifiedAt + 1_000 < performance.timeOrigin,
   };
 }
 
@@ -1213,7 +1196,7 @@ async function recoverLock(
         await rm(recoveryPath, { force: true });
         return await recoverLock(output, path, expectedOwner);
       }
-      throw new Error("A multiscan supervisor is already running.");
+      throw new Error(LOCK_BUSY_MESSAGE);
     }
     throw error;
   }
@@ -1226,7 +1209,7 @@ async function recoverLock(
       current.owner !== expectedOwner ||
       (expectedOwner !== undefined && !current.stale)
     ) {
-      throw new Error("A multiscan supervisor is already running.");
+      throw new Error(LOCK_BUSY_MESSAGE);
     }
     const stale = join(output, `.lock.stale-${randomUUID()}`);
     await rename(path, stale);
