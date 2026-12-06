@@ -241,11 +241,17 @@ test.each(["info", "scan"])(
     await mkdir(environment.CODEX_HOME);
     const deps = input.dependencies({ environment });
     deps.createSecurity = (config) =>
-      new CodexSecurity(config, {
-        environment,
-        createCodex: throwing("Unexpected inference during preflight"),
-        prepareRuntime: rejecting("Unexpected runtime setup during preflight"),
-      });
+      new CodexSecurity(
+        config,
+        {
+          environment,
+          createCodex: throwing("Unexpected inference during preflight"),
+          prepareRuntime: rejecting(
+            "Unexpected runtime setup during preflight",
+          ),
+        },
+        { surface: "cli" },
+      );
     const args = command === "info" ? ["info"] : ["scan", "--dry-run"];
     const { runCli, stdout, stderr } = createCliTest(main);
     expect(await runCli([...args, "-c", input.config, "--json"], deps)).toBe(0);
