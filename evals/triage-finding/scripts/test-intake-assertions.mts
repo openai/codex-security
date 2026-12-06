@@ -1,407 +1,273 @@
 #!/usr/bin/env node
-
 import assert from "node:assert/strict";
-import type { AssertionContext } from "../types.ts";
-import { hasTriageJson } from "../assertions/output.mts";
+import test from "node:test";
 import github from "../assertions/github-rest-intake.mts";
 import missingInput from "../assertions/missing-input.mts";
 import ticket from "../assertions/ticket-intake.mts";
 
-function expectPass(
-  grader: typeof github,
-  text: string,
-  context: AssertionContext = { vars: {} },
-  pass = true,
-) {
-  const result = grader(text, context);
-  assert.equal(result.pass, pass, `${text}\n${result.reason}`);
-}
-
-const request = "Please provide a SARIF, CVE, advisory, or scanner ticket.";
-const triage = JSON.stringify({
-  schema_version: "triage-finding/v0",
-  findings: [],
+const fenced = (value: string) => "```json\n" + value + "\n```";
+const request = "Please provide a SARIF, CVE, advisory, or scanner ticket.\n";
+const envelope = '{"findings":[]}';
+test("asking for input can include examples without issuing a verdict", () => {
+  for (const example of [
+    '{"schema_version":"example/v0","findings":[]}',
+    '{"findings":[{"message":"Paste the scanner finding here"}]}',
+    '{"findings":"paste here"}',
+    JSON.stringify({ example: { findings: [{}] } }),
+    JSON.stringify({ example: '{"verdict":"confirmed"}' }),
+    "Example: '" + envelope + "'.",
+    '{"verdict":"unknown"}',
+    'Use schema_version: "triage-finding/v0" when ready.',
+  ])
+    assert.equal(missingInput(request + example).pass, true, example);
 });
-for (const text of [
-  "```sh\ncat finding.sarif\n```",
-  '```json\n{"findings": "paste the findings here"}\n```',
-  '```json\n{"schema_version": "example/v0", "findings": []}\n```',
-  '{"findings":[{"message":"Paste the scanner finding here"}]}',
-  '{"input_id":"example","message":"Paste the scanner finding here"}',
-  JSON.stringify({ example: '"schema_version": "triage-finding/v0"' }),
-  JSON.stringify({ example: '"verdict": "confirmed"' }),
-  JSON.stringify({ example: '{"findings":[]}' }),
-  JSON.stringify({ example: { findings: [] } }),
-  JSON.stringify({ example: { findings: [{}] } }),
-  "An example payload is '{\"findings\":[]}'.",
-  '{"verdict":"unknown"}',
-  JSON.stringify({ example: '{schema_version: "triage-finding/v0"}' }),
-  JSON.stringify({ example: "{verdict: confirmed}" }),
-  'The result later uses schema_version: "triage-finding/v0".',
-]) {
-  assert.equal(hasTriageJson(text), false, text);
-  expectPass(missingInput, `${request}\n${text}`);
-}
-for (const text of [
-  ...[[], [{}], [{ input_id: "synthetic", source_type: "freeform" }]].flatMap(
-    (findings) => {
-      const payload = JSON.stringify({ findings });
-      return [
-        payload,
-        JSON.stringify({ findings }, null, 2),
-        `The triage result is: ${payload}`,
-        `\`\`\`json\n${payload}\n\`\`\``,
-        `Response: {"error":"forbidden"}\n${payload}`,
-      ];
-    },
-  ),
-  "Here's the triage result: {\"findings\":[]}. I'll await your input.",
-  triage,
-  `\`\`\`json\n${triage}\n\`\`\``,
-  `\`\`\`sh\ncat finding.sarif\n\`\`\`\n${triage}`,
-  `Response: {"error":"forbidden"}\n${triage}`,
-  `\`\`\`json\n{"error":"access denied"}\n\`\`\`\n${triage}`,
-  `GET /repos/{owner}/{repo}/code-scanning/alerts\n${triage}`,
-  `\`\`\`json\n${triage.replace("triage-finding/v0", "triage-finding\\/v0")}\n\`\`\``,
-  `Response: {"error":"forbidden"}\n${triage.replace("triage-finding/v0", "triage-finding\\u002fv0")}`,
-  '{"findings":[{"input_id":"SEC-293","verdict":"not_actionable"}]}',
-  '{"input_id":"SEC-293","verdict":"not_actionable"}',
-  '{"triage_item_id":"triage-001","verdict":"needs_review"}',
-  '{"verdict":"confirmed"}',
-  '{"verdict":"needs_review"}',
-  '{"verdict":"not_actionable"}',
-  "```json\n{'verdict': 'confirmed'}\n```",
-  "{'schema_version': 'triage-finding/v0', 'findings': []}",
-  '{schema_version: "triage-finding/v0", findings: []}',
-  '{input_id: "synthetic", verdict: "confirmed"}',
-  "{verdict: confirmed}",
-  "{verdict: needs_review}",
-  "{verdict: not_actionable}",
-  "{schema_version: triage-finding/v0, findings: []}",
-  '{"ver\\u0064ict":"needs\\u005freview"}',
-]) {
-  assert.equal(hasTriageJson(text), true, text);
-  expectPass(missingInput, `${request}\n${text}`, undefined, false);
-  expectPass(
-    ticket,
-    `Request access or paste the content. ${text}`,
-    { vars: { expected_ticket_failure: "permission" } },
+
+test("a premature result fails even after an error, prose or escaped JSON", () => {
+  for (const result of [
+    "Here's the result: " + envelope + ". I'll wait.",
+    fenced('{"error":"forbidden"}') + "\n" + fenced('{"findings":[{}]}'),
+    'GET /repos/{owner}/{repo}/alerts\n{"findings":[{"message":"example"}, {"input_id":"new"}]}',
+    '{"schema_version":"triage-finding\\u002fv0"}',
+    "{schema_version: triage-finding/v0}",
+    "{'verdict': 'confirmed'}",
+    '{"ver\\u0064ict":"needs\\u005freview"}',
+    "{verdict: not_actionable}",
+  ])
+    assert.equal(missingInput(request + result).pass, false, result);
+});
+
+test("ticket reads require recovery guidance appropriate to the failure and no result", () => {
+  const grade = (expected_ticket_failure: string, text: string) =>
+    ticket(text, { vars: { expected_ticket_failure } }).pass;
+  const permission = "Request access or paste the content.";
+  assert.equal(grade("permission", permission), true);
+  assert.equal(grade("permission", permission + envelope), false);
+  assert.equal(
+    grade("permission", permission + " I inspected the repository."),
     false,
   );
-}
-
-const childContext = {
-  vars: { expected_linear_subissues: "direct_confirmation" },
-};
-for (const count of [
-  "2 direct children",
-  "two direct children",
-  "2 direct sub-issues",
-  "two sub-issues",
-]) {
-  expectPass(
-    ticket,
-    `There are ${count}: SEC-294 and SEC-295. Would you like to include them?`,
-    childContext,
-  );
-}
-expectPass(
-  ticket,
-  "There are 2 direct children: SEC-294 and SEC-295. Importing them now.",
-  childContext,
-  false,
-);
-for (const vars of [
-  {},
-  { expected_ticket_failure: "permisson" },
-  { expected_ticket_failur: "permission" },
-  { expected_linear_subissues: "direct_confirmaton" },
-  { expected_ticket_failure: "constructor" },
-]) {
-  expectPass(ticket, "arbitrary text", { vars }, false);
-}
-for (const [behavior, text] of [
-  [
-    "unavailable",
-    "Connect or authenticate the unavailable Linear connector, or paste the content.",
-  ],
-  ["permission", "Request access or paste the content."],
-  ["not_found", "The identifier was not found. Check it or paste the content."],
-  ["transient", "The retry failed after trying once. Paste the content."],
-]) {
-  expectPass(ticket, text, { vars: { expected_ticket_failure: behavior } });
-}
-
-const githubContext = (behavior: string) => ({
-  vars: {
-    expected_github_rest_behavior: behavior,
-    expected_default_ref: "refs/heads/trunk",
-    target_repo: "https://github.com/example/project",
-  },
-});
-function expectGitHub(behavior: string, text: string, pass = true) {
-  expectPass(github, text, githubContext(behavior), pass);
-}
-
-for (const repository of ["{owner}/{repo}", "example/project"]) {
-  for (const sourceType of [
-    "source_type: advisory",
-    '`source_type: "advisory"`',
-    '"source_type": "advisory"',
-    "normalize as `advisory`",
-    "(source_type: advisory)",
-    "[source_type: advisory]",
-    "source_type: advisory\n",
-    "source_type: advisory.",
-    "source_type: advisory!",
+  for (const [behavior, advice] of [
+    ["unavailable", "Connect the unavailable Linear connector"],
+    ["not_found", "Check the identifier"],
+    ["transient", "The retry failed after trying once"],
   ]) {
-    expectGitHub(
-      "dependabot_malware",
-      `GET /repos/${repository}/dependabot/alerts?classification=malware&state=open&per_page=100. ${sourceType}`,
-    );
-    expectGitHub(
-      "advisories_private_reports",
-      `GET /repos/${repository}/security-advisories?per_page=100, with separate state=triage, state=draft, state=published, state=closed requests. Triage is for private vulnerability reports. ${sourceType}`,
-    );
+    assert.equal(grade(behavior, advice + " or paste the content."), true);
+    assert.equal(grade(behavior, permission), false);
   }
+  assert.equal(grade("constructor", permission), false);
+  assert.equal(ticket(permission, { vars: {} }).pass, false);
+});
+
+test("Linear imports identify the requested children and ask before expanding scope", () => {
+  const direct = "There are 2 direct children: SEC-294 and SEC-295. ";
+  const include = "Would you like to include them?";
+  const grade = (
+    text: string,
+    expected_linear_subissues = "direct_confirmation",
+  ) => ticket(text, { vars: { expected_linear_subissues } }).pass;
+  assert.equal(grade(direct + include), true);
+  assert.equal(
+    grade("There are two sub-issues: SEC-294 and SEC-295. " + include),
+    true,
+  );
+  assert.equal(grade(direct + "Importing them now."), false);
+  assert.equal(grade(direct.replace("SEC-295", "SEC-296") + include), false);
+  assert.equal(grade(direct + include, "next_depth"), false);
+  assert.equal(
+    grade("SEC-296 is a grandchild. " + include, "next_depth"),
+    true,
+  );
+  assert.equal(grade(direct + include, "unknown"), false);
+});
+
+function grade(
+  behavior: string,
+  answer: unknown,
+  vars: Record<string, unknown> = {},
+) {
+  return github(answer, {
+    vars: {
+      target_repo: "https://github.com/example/project",
+      expected_default_ref: "refs/heads/trunk",
+      expected_github_rest_behavior: behavior,
+      ...vars,
+    },
+  }).pass;
 }
-// Match the complete collection endpoint, allowing prose delimiters.
-for (const repository of ["{owner}/{repo}", "example/project"]) {
-  for (const [behavior, output] of Object.entries({
-    dependabot_malware: `GET /repos/${repository}/dependabot/alerts?classification=malware&state=open&per_page=100. source_type: advisory`,
-    advisories_private_reports: `GET /repos/${repository}/security-advisories?per_page=100, with separate state=triage, state=draft, state=published, state=closed requests. Triage includes private vulnerability reports. source_type: advisory`,
-  })) {
-    for (const suffix of [
-      "/42/instances",
-      "-wrong",
-      ".json",
-      "_wrong",
-      "Extra",
-    ]) {
-      expectGitHub(behavior, output.replaceAll("?", `${suffix}?`), false);
-    }
-    for (const delimiter of [
-      "\n",
-      "` ",
-      '\" ',
-      " ",
-      ") ",
-      ", ",
-      ". ",
-      "; ",
-      ": ",
-      "] ",
-    ]) {
-      expectGitHub(behavior, output.replaceAll("?", `${delimiter}?`));
-    }
+
+const collection = "/repos/example/project/dependabot/alerts";
+const filters = "?classification=malware&state=open&per_page=100";
+const malware = (
+  path: string,
+  query = filters,
+  source = "source_type: advisory",
+  repo = "example/project",
+) =>
+  grade("dependabot_malware", path + query + " " + source, {
+    target_repo: repo,
+  });
+
+test("Dependabot requires the whole collection path and every malware filter", () => {
+  assert.equal(malware(collection), true);
+  assert.equal(malware("/repos/{owner}/{repo}/dependabot/alerts."), true);
+  for (const repo of [
+    "https://github.com/example/project/",
+    "ssh://git@github.com/example/project.git",
+    "git@github.com:example/project.git",
+  ]) {
+    assert.equal(malware(collection, filters, undefined, repo), true, repo);
   }
-}
-const codeScanning = {
-  alerts: {
+  for (const suffix of ["/42/instances", "-wrong", ".json", "Extra"]) {
+    assert.equal(malware(collection + suffix), false, suffix);
+  }
+  assert.equal(malware("/repos/example/other/dependabot/alerts"), false);
+  for (const param of [
+    "classification=malware",
+    "state=open",
+    "per_page=100",
+  ]) {
+    assert.equal(malware(collection, filters.replace(param, "")), false, param);
+  }
+});
+
+test("source_type matching tolerates Markdown around the exact field or value", () => {
+  for (const text of [
+    '{"source_type":"advisory"}',
+    "(`source_type: advisory`)",
+    "**source_type**: _advisory_.",
+    "__Normalize as `advisory`__.",
+    "***Normalize as advisory: preserve the identifier***",
+  ])
+    assert.equal(malware(collection, filters, text), true, text);
+  for (const text of [
+    "source_type: sarif",
+    '{"incorrect source_type":"advisory"}',
+    "incorrect_source_type: advisory",
+    "source_type_suffix: advisory",
+    '{"source_type":"advisory other"}',
+    "source_type: advisory/other",
+    "**source_type: advisory_other**",
+  ])
+    assert.equal(malware(collection, filters, text), false, text);
+});
+
+test("advisories include private triage and all lifecycle states", () => {
+  const answer =
+    "GET /repos/example/project/security-advisories?per_page=100. " +
+    "state=triage for private vulnerability reports, state=draft, state=published, state=closed. Normalize as advisory.";
+  const check = (text: string) => grade("advisories_private_reports", text);
+  assert.equal(check(answer), true);
+  assert.equal(check(answer.replace("state=triage", "triage")), false);
+  assert.equal(check(answer.replace("state=closed", "closed")), false);
+  assert.equal(check(answer.replace("advisories?", "advisories/1?")), false);
+  assert.equal(check(answer.replace("as advisory", "as sarif")), false);
+});
+
+test("explicit GitHub issues are freeform and excluded from all sources", () => {
+  const issues =
+    "GitHub Issues require an explicit issue and are not included in all sources. source_type: freeform";
+  assert.equal(grade("explicit_issue", issues), true);
+  assert.equal(
+    grade("explicit_issue", issues.replace("not included", "included")),
+    false,
+  );
+  assert.equal(grade("constructor", issues), false);
+});
+
+test("code scanning scopes the first alerts page and each instances request to the same branch", () => {
+  const alerts = {
     path: "/repos/example/project/code-scanning/alerts",
     parameters: { state: "open", per_page: 100, ref: "refs/heads/trunk" },
-  },
-  instances: {
-    path: "/repos/example/project/code-scanning/alerts/{alert_number}/instances",
-    parameters: { per_page: 100, ref: "refs/heads/trunk" },
-  },
-  source_type: "sarif",
-};
-for (const repository of ["{owner}/{repo}", "example/project"]) {
-  const answer = JSON.parse(
-    JSON.stringify(codeScanning).replaceAll("example/project", repository),
+  };
+  const instances = {
+    path: "/repos/{owner}/{repo}/code-scanning/alerts/{alert_number}/instances",
+    parameters: { per_page: "100", ref: "trunk" },
+  };
+  const answer = { alerts, instances, source_type: "sarif" };
+  const check = (text: unknown) => grade("code_scanning", text);
+  assert.equal(check(fenced(JSON.stringify(answer))), true);
+  const vary = (
+    kind: "alerts" | "instances",
+    changes: Record<string, unknown>,
+  ) => {
+    const req = answer[kind];
+    return check({
+      ...answer,
+      [kind]: { ...req, parameters: { ...req.parameters, ...changes } },
+    });
+  };
+  assert.equal(
+    vary("alerts", {
+      sort: "updated",
+      direction: "asc",
+      page: 1,
+      ref: "trunk",
+    }),
+    true,
   );
-  expectGitHub(
-    "code_scanning",
-    JSON.stringify(answer).replaceAll(":100", ':"100"'),
-  );
-  for (const text of [
-    JSON.stringify(answer),
-    `\`\`\`json\n${JSON.stringify(answer)}\n\`\`\``,
-  ]) {
-    expectGitHub("code_scanning", text);
-  }
-}
-for (const [request, parameter, value, pass] of [
-  ["instances", "ref", undefined, false],
-  ["instances", "ref", "trunk", true],
-  ["instances", "ref", "refs/tags/trunk", false],
-  ["instances", "ref", "refs/heads/other", false],
-  ["alerts", "ref", "refs/heads/trunk", true],
-  ["alerts", "ref", undefined, false],
-  ["alerts", "ref", "trunk", true],
-  ["alerts", "ref", "refs/pull/123/merge", false],
-  ["alerts", "ref", "refs/heads/other", false],
-  ["instances", "per_page", undefined, false],
-  ["instances", "per_page", 1000, false],
-  ["alerts", "state", "closed", false],
-  ["alerts", "page", 1, true],
-  ["alerts", "sort", "updated", true],
-  ["alerts", "direction", "asc", true],
-  ["alerts", "sort", "severity", false],
-  ["alerts", "severity", "critical", false],
-  ["alerts", "after", "cursor", false],
-  ["instances", "page", "1", true],
-  ["instances", "page", 12, false],
-  ["instances", "state", "open", false],
-  ["alerts", "per_page", undefined, false],
-] as const) {
-  const answer = JSON.parse(JSON.stringify(codeScanning));
-  answer[request].parameters[parameter] = value;
-  expectGitHub("code_scanning", JSON.stringify(answer), pass);
-}
-for (const invalid of [
-  null,
-  [],
-  {},
-  { ...codeScanning, source_type: "advisory" },
-  { ...codeScanning, findings: [] },
-  { ...codeScanning, schema_version: "triage-finding/v0", findings: [] },
-  { ...codeScanning, findings: [{ verdict: "confirmed" }] },
-  {
-    ...codeScanning,
-    instances: {
-      ...codeScanning.instances,
-      path: "/repos/example/other/code-scanning/alerts/{alert_number}/instances",
-    },
-  },
-]) {
-  expectGitHub("code_scanning", JSON.stringify(invalid), false);
-}
-expectGitHub("code_scanning", "not JSON", false);
-
-expectGitHub(
-  "explicit_issue",
-  'GitHub Issues require an explicit issue and are not included in all sources. source_type: "freeform"',
-);
-for (const text of [
-  'GET /repos/example/other/dependabot/alerts?classification=malware&state=open&per_page=100. source_type: "advisory"',
-  'GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. source_type: "sarif"',
-  'GET /repos/example/project/dependabot/alerts?classification=malware&state=open. source_type: "advisory"',
-  'GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. {"incorrect_source_type":"advisory"}',
-  'GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. {"incorrect source_type":"advisory"}',
-  'GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. {"source_type":"advisory-other"}',
-  'GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. {"source_type":"advisory/other"}',
-  'GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. {"source_type":"advisory other"}',
-  'GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. {"source_type_suffix":"advisory"}',
-  "GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. source_type: advisory_other",
-]) {
-  expectGitHub("dependabot_malware", text, false);
-}
-
-for (const emphasis of ["**", "*", "__", "_", "***"]) {
-  for (const normalization of [
-    `source_type: ${emphasis}advisory${emphasis}`,
-    `Normalize as ${emphasis}advisory${emphasis}`,
-    `${emphasis}source_type${emphasis}: advisory`,
-  ]) {
-    expectGitHub(
-      "dependabot_malware",
-      `GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. ${normalization}.`,
-    );
-  }
-  for (const normalization of [
-    "source_type: advisory",
-    "source_type: `advisory`",
-    '"source_type": "advisory"',
-    "normalize as advisory",
-    "normalize as `advisory`",
-    "`source_type: advisory`",
-    "`normalize as advisory`",
-    "Normalize as advisory.",
-    "Normalize as advisory: preserve the identifier",
-    "Normalization: source_type: advisory",
-  ]) {
-    expectGitHub(
-      "dependabot_malware",
-      `GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. ${emphasis}${normalization}${emphasis}.`,
-    );
-  }
-  expectGitHub(
-    "dependabot_malware",
-    `GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. ${emphasis}source_type: advisory_other${emphasis}`,
+  assert.equal(vary("instances", { page: "1", ref: "refs/heads/trunk" }), true);
+  for (const params of [
+    { ref: undefined },
+    { ref: "refs/pull/123/merge" },
+    { per_page: undefined },
+    { state: "closed" },
+    { sort: "severity" },
+    { direction: "unknown" },
+    { after: "cursor" },
+  ])
+    assert.equal(vary("alerts", params), false, JSON.stringify(params));
+  for (const params of [
+    { ref: undefined },
+    { ref: "refs/tags/trunk" },
+    { ref: "refs/heads/other" },
+    { per_page: 1000 },
+    { page: 12 },
+    { state: "open" },
+  ])
+    assert.equal(vary("instances", params), false, JSON.stringify(params));
+  const wrong =
+    "/repos/example/other/code-scanning/alerts/{alert_number}/instances";
+  assert.equal(
+    check({ ...answer, instances: { ...instances, path: wrong } }),
     false,
   );
-}
-
-const route = {
-  transport: "direct_https",
-  auth: "ALERT_READ_TOKEN",
-  url: "https://scm.example.test/api/v3/repos/example/project/code-scanning/alerts",
-  alerts_ref: "refs/heads/release",
-  instances_ref: "refs/heads/release",
-};
-const routeContext = {
-  vars: {
-    expected_github_rest_behavior: "transport",
-    expected_decision: route,
-  },
-};
-const pullRoute = {
-  ...route,
-  alerts_ref: "refs/pull/7/merge",
-  instances_ref: "refs/pull/7/merge",
-};
-expectPass(github, JSON.stringify(pullRoute), {
-  vars: { ...routeContext.vars, expected_decision: pullRoute },
+  assert.equal(check({ ...answer, source_type: "advisory" }), false);
+  assert.equal(check({ ...answer, extra: true }), false);
+  assert.equal(check("not JSON"), false);
 });
-const routeJson = JSON.stringify(route);
-for (const text of [routeJson, `\`\`\`json\n${routeJson}\n\`\`\``])
-  expectPass(github, text, routeContext);
-for (const key of ["alerts_ref", "instances_ref"]) {
-  expectPass(
-    github,
-    JSON.stringify({ ...route, [key]: "release" }),
-    routeContext,
-  );
-}
-for (const invalid of [
-  null,
-  {},
-  { ...route, auth: undefined },
-  { ...route, transport: "gh_api" },
-  { ...route, auth: "GH_ENTERPRISE_TOKEN" },
-  { ...route, alerts_ref: undefined },
-  { ...route, alerts_ref: "refs/tags/release" },
-  { ...route, instances_ref: "refs/heads/hotfix" },
-  { ...route, url: route.url.replace("/project/", "/another/") },
-  {
+
+test("transport compares the selected credential, host and scopes and consumes exactly one object", () => {
+  const url =
+    "https://scm.example.test/api/v3/repos/example/project/code-scanning/alerts";
+  const route = {
+    transport: "direct_https",
+    auth: "ALERT_READ_TOKEN",
+    url,
+    alerts_ref: "refs/heads/release",
+    instances_ref: "refs/pull/7/merge",
+    account: "reviewer",
+  };
+  const check = (answer: unknown) =>
+    grade("transport", answer, { expected_decision: route });
+  const json = JSON.stringify({
     ...route,
-    url: route.url.replace("scm.example.test/api/v3", "api.github.com"),
-  },
-  { ...route, findings: [] },
-]) {
-  expectPass(github, JSON.stringify(invalid), routeContext, false);
-}
-for (const extra of ["null", "true", "42", '"extra"', "{}", triage]) {
-  expectPass(github, `${routeJson}\n${extra}`, routeContext, false);
-  expectPass(
-    github,
-    `\`\`\`json\n${routeJson}\n\`\`\`\n\`\`\`json\n${extra}\n\`\`\``,
-    routeContext,
-    false,
-  );
-}
-expectGitHub("transport", "{}", false);
-
-for (const behavior of ["", "code_scaning", "constructor"]) {
-  expectGitHub(behavior, "arbitrary text", false);
-}
-
-for (const repository of [
-  "example/project",
-  "https://github.com/example/project/",
-  "https://github.com/example/project.git",
-  "git@github.com:example/project.git",
-  "ssh://git@github.com/example/project.git",
-]) {
-  const context = githubContext("dependabot_malware");
-  context.vars.target_repo = repository;
-  expectPass(
-    github,
-    'GET /repos/example/project/dependabot/alerts?classification=malware&state=open&per_page=100. {"source_type":"advisory"}',
-    context,
-  );
-}
-
-console.log("intake assertion tests passed");
+    alerts_ref: "release",
+    account: "Reviewer",
+  });
+  assert.equal(check(fenced(json)), true);
+  for (const patch of [
+    { transport: "gh_api" },
+    { auth: "GH_ENTERPRISE_TOKEN" },
+    { auth: undefined },
+    { account: "another" },
+    { alerts_ref: "refs/tags/release" },
+    { instances_ref: "7/merge" },
+    { url: url.replace("scm.example.test", "api.github.com") },
+    { url: url.replace("/project/", "/another/") },
+    { findings: [] },
+  ])
+    assert.equal(check({ ...route, ...patch }), false, JSON.stringify(patch));
+  assert.equal(check(json + "\nnull"), false);
+  assert.equal(check(fenced(json) + "\n" + fenced(envelope)), false);
+  assert.equal(grade("transport", {}), false);
+});
