@@ -111,6 +111,17 @@ def test_projection_keeps_marker_only_paragraphs_visible(marker: str) -> None:
         assert f"#### {section}\n\nText: {marker}\n" in markdown
 
 
+def test_projection_distinguishes_structured_markers_from_authored_markdown() -> None:
+    manifest, findings, coverage = canonical_documents()
+    model = manifest["scan"]["threatModel"] = {"summary": "#", "assets": ["1."]}
+    structured = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert "Text: #" in structured
+    assert "- Text: 1." in structured
+    model.update(format="markdown", content="---")
+    authored = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert "\n---\n" in authored
+
+
 def test_projection_keeps_trailing_heading_hashes_visible() -> None:
     manifest, findings, coverage = canonical_documents()
     manifest["scan"]["target"]["displayName"] = "C# ##"
