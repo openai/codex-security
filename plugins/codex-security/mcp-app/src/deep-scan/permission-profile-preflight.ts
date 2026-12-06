@@ -192,13 +192,22 @@ async function readParentRollout(
   let refusal: string | undefined;
   let pending: Promise<void> | undefined;
 
-  async function refresh() {
+  async function refresh(initial = false) {
     const input = createReadStream(path, { start: position, encoding: "utf8" });
     const lines = createInterface({ input, crlfDelay: Infinity });
     try {
+      let incomplete = false;
       for await (const line of lines) {
+        incomplete = false;
         if (!line.trim()) continue;
-        const entry = record(JSON.parse(line));
+        let entry;
+        try {
+          entry = record(JSON.parse(line));
+        } catch (error) {
+          if (initial && !foundContext) throw error;
+          incomplete = true;
+          continue;
+        }
         const payload = record(entry?.payload);
         if (payload?.turn_id !== turnId) continue;
         if (entry?.type === "turn_context" && !foundContext) {
@@ -224,32 +233,26 @@ async function readParentRollout(
                 isNativePolicyRefusal(message)))
           )
             refusal = message;
-          finished = true;
-          return;
-        }
-        if (payload.type === "turn_aborted") {
-          finished = true;
-          return;
-        }
+        } else if (payload.type !== "turn_aborted") continue;
+        finished = true;
+        return;
       }
-      // Advance only after parsing to EOF. A partial append is retried on the next read.
-      position += input.bytesRead;
+      // Retry a partial tail, but keep inspecting complete records after a damaged line.
+      if (!incomplete) position += input.bytesRead;
+    } catch (error) {
+      if (initial && !foundContext) throw error;
     } finally {
       lines.close();
       input.destroy();
     }
   }
-  await refresh().catch((error: unknown) => {
-    if (!foundContext) throw error;
-  });
+  await refresh(true);
   async function readRefusal() {
     if (!finished) {
       // Unavailable or partially written history cannot establish a terminal failure.
-      pending ??= refresh()
-        .catch(() => {})
-        .finally(() => {
-          pending = undefined;
-        });
+      pending ??= refresh().finally(() => {
+        pending = undefined;
+      });
       await pending;
     }
     return refusal;

@@ -820,6 +820,7 @@ test("only a terminal policy failure in the watched turn stops discovery", async
       await appendFile(
         rollout,
         event("response_item", "current") +
+          "{interrupted\n" +
           event("event_msg", "other") +
           failure.slice(0, 32),
       );
