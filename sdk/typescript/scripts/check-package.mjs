@@ -111,6 +111,7 @@ function validatePackagePaths(entries) {
     "package/docs/cli.md",
     "package/docs/dependency-exploitability.md",
     "package/docs/dependency-exploitability/SKILL.md",
+    "package/docs/dependency-repository/SKILL.md",
     "package/docs/sdk.md",
     "package/docs/findings-service.md",
     "package/docs/dedupe-records.md",

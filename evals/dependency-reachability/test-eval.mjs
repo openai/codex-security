@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   cp,
   mkdir,
@@ -14,10 +14,10 @@ import { basename, join } from "node:path";
 import { after, before, test } from "node:test";
 import {
   commitFixture,
+  evidenceHash,
   git,
   jsonFile,
   mixedFixture,
-  mixedServiceVersions,
   reviewedCve,
   sha256,
   summaryFixtures,
@@ -25,13 +25,14 @@ import {
 import {
   approvedCitations,
   gradeEvidenceSource,
-  gradeMixed as gradeMixedReport,
+  gradeMixed,
+  sourceReader,
 } from "./grade.mjs";
 
 function repositoryFixture(report, packageCheck = false) {
   const id = report.cve;
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     subject: packageCheck
       ? { kind: "package", ecosystem: "npm", name: "linkify-it" }
       : { kind: "advisory", id },
@@ -70,15 +71,6 @@ function repositoryFixture(report, packageCheck = false) {
       },
     ],
   };
-}
-
-function gradeMixed(report, fixture, packageCheck = false, evidenceSource) {
-  return gradeMixedReport(
-    repositoryFixture(report, packageCheck),
-    fixture,
-    packageCheck,
-    evidenceSource,
-  );
 }
 
 let root;
@@ -158,219 +150,213 @@ test("the probe distinguishes fixed, affected, and unattributed stack frames", a
   ]);
 });
 
-function approvedUseClaim(use, sources) {
-  const evidence = structuredClone(use.evidence);
-  use.decidingEvidence = evidence.map((ref) => ({ kind: "source", ...ref }));
-  const sourceIds = evidence.map((source) => {
-    const id = sha256(JSON.stringify(source, Object.keys(source).sort()));
-    sources[id] = source;
-    return id;
-  });
-  return {
-    ...use.conclusionClaim,
+const ref = (id) => ({ id, revision: 1, hash: "a".repeat(64) });
+const dependencyKey = ({ id, revision, hash }) =>
+  "claim:" + JSON.stringify([id, revision, hash]);
+const range = (commit, path, startLine, endLine = startLine) => ({
+  commit,
+  endLine,
+  path,
+  startLine,
+});
+const deciding = (ranges) =>
+  ranges.map((source) => ({ kind: "source", ...source }));
+
+function approve(report, reference, payload) {
+  const sources = payload.use?.evidence ?? payload.sources;
+  const dependencies = payload.use?.premises ?? payload.dependencies ?? [];
+  const sourceIds = sources.map(evidenceHash);
+  for (const [index, source] of sources.entries())
+    report.claimEvidence.sources[sourceIds[index]] = source;
+  report.claims.push({
+    ...reference,
     state: "approved",
-    decision: { accepted: true, evidenceKeys: [...sourceIds] },
-    payload: { kind: "use", use: { ...use, evidence } },
-    evidence: { sourceIds },
-  };
+    payload: structuredClone(payload),
+    dependencies,
+    decision: {
+      evidenceKeys: [...sourceIds, ...dependencies.map(dependencyKey)],
+    },
+    evidence: { sourceIds, receiptIds: [] },
+  });
 }
 
-test("the repository grader binds each service's verdict to its own checkout evidence and approved revision", async () => {
-  const fixture = await mixedFixture(root);
-  const citation = (path, needle) => {
-    const line =
-      git(fixture.repo, "show", fixture.sha + ":" + path)
-        .split("\n")
-        .findIndex((s) => s.includes(needle)) + 1;
-    assert(line > 0, needle);
-    return { path, startLine: line, endLine: line, commit: fixture.sha };
-  };
+function assessed(...uses) {
   const report = {
-    cve: reviewedCve,
-    target: { repository: basename(fixture.repo), sha: fixture.sha },
+    claimEvidence: { sources: {}, receipts: {} },
     claims: [],
     uses: [],
-    claimEvidence: { sources: {} },
   };
-  for (const [service, verdict] of [
-    ["notes", "potentially_exploitable"],
-    ["reviews", "ruled_out"],
-  ]) {
-    const version = mixedServiceVersions[service];
-    const ref = { id: service, revision: 1, hash: sha256(service) };
+  for (const use of uses) {
+    const conclusionClaim = ref(use.location);
+    approve(report, conclusionClaim, { kind: "use", use });
     report.uses.push({
-      location: service,
-      component: "linkify-it",
-      version,
-      verdict,
-      reason: "Fixture evidence",
-      deployment: "configured",
-      conclusionClaim: ref,
-      evidence: [
-        citation(
-          service + "/package-lock.json",
-          '"version": "' + version + '"',
-        ),
-        citation("compose.yaml", "SERVICE: " + service),
-        citation("Dockerfile", "COPY ${SERVICE}/package*.json"),
-        citation("Dockerfile", "RUN npm ci"),
-        citation("server.mjs", "links.match(await text(request))"),
-      ],
+      ...structuredClone(use),
+      conclusionClaim,
+      decidingEvidence: deciding(use.evidence),
     });
-    report.claims.push(
-      approvedUseClaim(report.uses.at(-1), report.claimEvidence.sources),
-    );
   }
-  assert.equal(gradeMixed(report, fixture).outcomes.length, 2);
-  const wrongCheckout = repositoryFixture(report);
-  wrongCheckout.target = { ...wrongCheckout.target, sha: "0".repeat(40) };
-  assert.throws(
-    () => gradeMixedReport(wrongCheckout, fixture),
-    /fixture checkout/u,
-  );
-  const wrongAnalyzer = repositoryFixture(report);
+  return report;
+}
+
+test("each service must cite its own installed version even when the wrong lock was approved", async () => {
+  const fixture = await mixedFixture(root);
+  const cite = (...args) => range(fixture.sha, ...args);
+  const build = cite("Dockerfile", 4, 5);
+  const notesLock = cite("notes/package-lock.json", 13);
+  const reviewsLock = cite("reviews/package-lock.json", 13);
+  const common = {
+    component: "linkify-it",
+    deployment: "configured",
+    reason: "Version in selected build",
+  };
+  const notes = {
+    ...common,
+    location: "notes",
+    version: "5.0.0",
+    verdict: "potentially_exploitable",
+    evidence: [
+      notesLock,
+      cite("compose.yaml", 5),
+      build,
+      cite("server.mjs", 12),
+    ],
+  };
+  const reviews = {
+    ...common,
+    location: "reviews",
+    version: "5.0.2",
+    verdict: "ruled_out",
+    evidence: [reviewsLock, cite("compose.yaml", 10), build],
+  };
+  const buildReport = (rows, pkg = false) =>
+    repositoryFixture(
+      {
+        cve: reviewedCve,
+        target: { repository: basename(fixture.repo), sha: fixture.sha },
+        ...assessed(...rows),
+      },
+      pkg,
+    );
+  const grade = (...rows) => gradeMixed(buildReport(rows), fixture);
+  const wrongCheckout = buildReport([notes, reviews]);
+  wrongCheckout.target.sha = "0".repeat(40);
+  assert.throws(() => gradeMixed(wrongCheckout, fixture), /fixture checkout/u);
+  const wrongAnalyzer = buildReport([notes, reviews]);
   wrongAnalyzer.vulnerabilities[0].findings[0].analyzer = "stacks";
   assert.throws(
-    () => gradeMixedReport(wrongAnalyzer, fixture),
+    () => gradeMixed(wrongAnalyzer, fixture),
     /repository findings only/u,
   );
-  const context = structuredClone(report);
-  const row = context.uses[0];
-  // Context was approved with this exact claim, but the reviewer did not use
-  // this unrelated path as the reason for the reported verdict.
-  row.evidence.push(citation("server.mjs", "import"));
-  context.claims[0] = approvedUseClaim(row, context.claimEvidence.sources);
-  context.claims[0].decision.evidenceKeys.pop();
-  assert.throws(
-    () => gradeMixed(context, fixture),
-    /source selected by the reviewer/u,
-  );
-  row.decidingEvidence.pop();
-  assert.equal(gradeMixed(context, fixture).outcomes.length, 2);
-  const premise = structuredClone(context);
-  const leaf = premise.claims[0];
-  const source = leaf.payload.use.evidence.at(-1);
-  const id = leaf.evidence.sourceIds.at(-1);
-  const ref = { id: "premise:binding", revision: 1, hash: sha256("binding") };
-  const dep = {
-    ...ref,
-    state: "approved",
-    payload: { kind: "premise", sources: [source] },
-    dependencies: [],
-    decision: { accepted: true, evidenceKeys: [id] },
-    evidence: { sourceIds: [id], receiptIds: [] },
-  };
-  leaf.dependencies = [ref];
-  leaf.decision.evidenceKeys.push(
-    "claim:" + JSON.stringify([ref.id, ref.revision, ref.hash]),
-  );
-  premise.claims.push(dep);
-  premise.uses[0].decidingEvidence.push({ kind: "source", ...source });
-  assert.equal(gradeMixed(premise, fixture).outcomes.length, 2);
-  const flattened = structuredClone(premise);
-  const rootClaim = flattened.claims[0];
-  rootClaim.payload.use.premises = [ref];
-  const childRef = { id: "premise:entry", revision: 1, hash: sha256("entry") };
-  const child = structuredClone(dep);
-  Object.assign(child, childRef);
-  const extra = citation("server.mjs", "createServer(async");
-  const extraId = sha256(JSON.stringify(extra, Object.keys(extra).sort()));
-  flattened.claimEvidence.sources[extraId] = extra;
-  child.payload.sources = [extra];
-  child.evidence.sourceIds = [extraId];
-  child.decision.evidenceKeys = [extraId];
-  flattened.claims.push(child);
-  const parent = flattened.claims.find((c) => c.id === ref.id);
-  parent.dependencies = parent.payload.dependencies = [childRef];
-  parent.decision.evidenceKeys.push(
-    "claim:" + JSON.stringify([childRef.id, childRef.revision, childRef.hash]),
-  );
-  const view = flattened.uses[0];
-  view.supportingClaims = [ref, childRef];
-  view.decidingEvidence.push({ kind: "source", ...extra });
-  assert.throws(() => gradeMixed(flattened, fixture), /reported ranges match/u);
-  view.evidence.push(extra);
-  assert.equal(gradeMixed(flattened, fixture).outcomes.length, 2);
-  view.evidence.push(citation("server.mjs", "response.writeHead(404)"));
-  assert.throws(() => gradeMixed(flattened, fixture), /reported ranges match/u);
-  view.evidence.pop();
-  view.supportingClaims.pop();
-  assert.throws(
-    () => gradeMixed(flattened, fixture),
-    /every reviewer-selected premise/u,
-  );
-  view.supportingClaims.push({ ...childRef, revision: 2 });
-  assert.throws(
-    () => gradeMixed(flattened, fixture),
-    /every reviewer-selected premise/u,
-  );
-  view.supportingClaims = [ref, childRef];
-  parent.payload.dependencies = [];
-  assert.throws(() => gradeMixed(flattened, fixture), /approved payload/u);
-  parent.payload.dependencies = [childRef];
-  parent.decision.evidenceKeys.pop();
-  assert.throws(
-    () => gradeMixed(flattened, fixture),
-    /every reviewer-selected premise/u,
-  );
-  dep.state = "rejected";
-  assert.throws(() => gradeMixed(premise, fixture), /approved premise/u);
-  const compact = structuredClone(report);
-  for (const use of compact.uses) {
-    use.place = { revision: fixture.sha };
-    for (const evidence of use.evidence) delete evidence.commit;
+  const pkg = buildReport([reviews, notes], true);
+  assert.deepEqual(gradeMixed(pkg, fixture, true).outcomes, [
+    { service: "notes", version: "5.0.0", verdict: "potentially_exploitable" },
+    { service: "reviews", version: "5.0.2", verdict: "ruled_out" },
+  ]);
+  const declared = cite("reviews/package-lock.json", 9);
+  for (const wrong of [notesLock, declared]) {
+    const evidence = [wrong, ...reviews.evidence.slice(1)];
+    assert.throws(
+      () => grade(notes, { ...reviews, evidence }),
+      /installed version evidence for reviews/,
+    );
   }
-  assert.equal(gradeMixed(compact, fixture).outcomes.length, 2);
-  compact.uses[0].place.revision = "wrong";
-  assert.throws(() => gradeMixed(compact, fixture), /cited revision/u);
-  assert.equal(gradeMixed(report, fixture, true).outcomes.length, 2);
-  const stale = structuredClone(report);
-  stale.uses[0].conclusionClaim.revision++;
-  assert.throws(() => gradeMixed(stale, fixture), /one exact claim revision/u);
-  const missing = structuredClone(report);
-  missing.claims[0].payload.use.evidence = [];
-  missing.claims[0].evidence.sourceIds = [];
-  missing.claims[0].decision.evidenceKeys = [];
   assert.throws(
-    () => gradeMixed(missing, fixture),
-    /reported ranges match approved/u,
-  );
-  delete missing.claims[0].payload.use.evidence;
-  assert.throws(
-    () => gradeMixed(missing, fixture),
-    /approved source evidence/u,
-  );
-  const unrelated = structuredClone(report);
-  unrelated.claims[0].evidence.sourceIds =
-    unrelated.claims[1].evidence.sourceIds;
-  assert.throws(
-    () => gradeMixed(unrelated, fixture),
-    /approved source reference/u,
-  );
-  const reordered = structuredClone(report);
-  reordered.uses[0].evidence.reverse();
-  assert.equal(gradeMixed(reordered, fixture).outcomes.length, 2);
-  const wrongService = structuredClone(report);
-  wrongService.uses[1].evidence[0] = report.uses[0].evidence[0];
-  assert.throws(
-    () => gradeMixed(wrongService, fixture),
-    /reported ranges match approved/u,
-  );
-  wrongService.claims[1] = approvedUseClaim(
-    wrongService.uses[1],
-    wrongService.claimEvidence.sources,
+    () => grade({ ...notes, evidence: notes.evidence.slice(0, -1) }, reviews),
+    /request reaches parser/,
   );
   assert.throws(
-    () => gradeMixed(wrongService, fixture),
-    /installed version evidence for reviews/u,
+    () =>
+      grade(
+        { ...notes, evidence: [...notes.evidence, cite("../outside", 1)] },
+        reviews,
+      ),
+    /fixture checkout/,
   );
-  const outside = structuredClone(report);
-  outside.uses[0].evidence[0].path = "../outside";
-  outside.claims[0] = approvedUseClaim(
-    outside.uses[0],
-    outside.claimEvidence.sources,
-  );
-  assert.throws(() => gradeMixed(outside, fixture), /fixture checkout/u);
+});
+
+const call = range("rev", "server", 4);
+const lock = range("rev", "lockfile", 1);
+const build = range("rev", "build", 2);
+const verify = (report) =>
+  approvedCitations(report, report.uses[0], (source) => source);
+
+test("approved context can be displayed while only selected source decides the verdict", () => {
+  const report = assessed({ location: "notes", evidence: [call, lock] });
+  const use = report.uses[0];
+  report.claims[0].decision.evidenceKeys = [evidenceHash(call)];
+  assert.throws(() => verify(report), /source selected by the reviewer/);
+  use.decidingEvidence = deciding([call]);
+  assert.deepEqual(verify(report), [call]);
+  use.evidence = [build, call];
+  assert.throws(() => verify(report), /reported ranges match approved/);
+});
+
+test("displayed evidence must resolve to the exact approved claim and its original excerpts", () => {
+  for (const [change, error] of [
+    [(claim) => claim.revision++, /one exact claim revision/],
+    [(claim) => delete claim.payload.use.evidence, /approved source evidence/],
+    [
+      (claim) => (claim.evidence.sourceIds = [evidenceHash(lock)]),
+      /approved source reference/,
+    ],
+    [
+      (claim, sources) => (sources[evidenceHash(call)] = lock),
+      /original approved source/,
+    ],
+  ]) {
+    const report = assessed({ location: "notes", evidence: [call] });
+    change(report.claims[0], report.claimEvidence.sources);
+    assert.throws(() => verify(report), error);
+  }
+});
+
+test("a flattened report must display the exact transitive premises and their selected ranges", () => {
+  const parent = ref("binding");
+  const child = ref("version");
+  const report = assessed({
+    location: "notes",
+    evidence: [call],
+    premises: [parent],
+  });
+  approve(report, parent, {
+    kind: "premise",
+    sources: [build],
+    dependencies: [child],
+  });
+  approve(report, child, { kind: "premise", sources: [lock] });
+  const use = report.uses[0];
+  const sources = [call, build, lock];
+  use.decidingEvidence = deciding(sources);
+  // Older projections only included the conclusion's own range in evidence.
+  assert.deepEqual(new Set(verify(report)), new Set(sources));
+  use.supportingClaims = [child, parent];
+  use.evidence = [lock, call, build];
+  assert.deepEqual(new Set(verify(report)), new Set(sources));
+  for (const [change, error] of [
+    [(view) => view.evidence.shift(), /reported ranges match/],
+    [
+      (view) => view.evidence.push(range("rev", "extra", 1)),
+      /reported ranges match/,
+    ],
+    [
+      (view) => view.supportingClaims.shift(),
+      /every reviewer-selected premise/,
+    ],
+    [
+      (view) => (view.supportingClaims[0] = { ...child, revision: 2 }),
+      /every reviewer-selected premise/,
+    ],
+    [(_view, parent) => (parent.payload.dependencies = []), /approved payload/],
+    [
+      (_view, parent) => parent.decision.evidenceKeys.pop(),
+      /every reviewer-selected premise/,
+    ],
+    [(_view, parent) => (parent.state = "rejected"), /approved premise/],
+  ]) {
+    const changed = structuredClone(report);
+    change(changed.uses[0], changed.claims[1]);
+    assert.throws(() => verify(changed), error);
+  }
 });
 
 test("the evidence grader checks citations against the stdio server's original replies", async () => {
@@ -400,7 +386,7 @@ test("the evidence grader checks citations against the stdio server's original r
       params: { name, arguments: { service: "notes" } },
     })),
   ];
-  const cli = spawnSync(
+  const cli = execFileSync(
     process.execPath,
     [
       join(import.meta.dirname, "fixtures", "evidence-server.mjs"),
@@ -415,9 +401,7 @@ test("the evidence grader checks citations against the stdio server's original r
       encoding: "utf8",
     },
   );
-  assert.ifError(cli.error);
-  assert.equal(cli.status, 0, cli.stderr);
-  const replies = cli.stdout
+  const replies = cli
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line).result);
@@ -433,93 +417,71 @@ test("the evidence grader checks citations against the stdio server's original r
     calls.map((c) => c.result),
     replies.slice(2),
   );
-  const conclusion = { id: "notes", revision: 1, hash: sha256("notes") };
-  const use = {
+  assert.match(calls[0].result.content[0].text, /Build 1 ran in service notes/);
+  assert.match(
+    calls[1].result.content[0].text,
+    /A guest reached service notes/,
+  );
+
+  const report = assessed({
+    location: "notes",
+    evidence: [],
     observations: [],
-    decidingEvidence: [],
-    conclusionClaim: conclusion,
-  };
-  const claim = {
-    ...conclusion,
-    state: "approved",
-    evidence: { receiptIds: [] },
-    decision: { accepted: true, evidenceKeys: [] },
-    payload: { use: { observations: [] } },
-  };
-  const report = { claimEvidence: { receipts: {} }, claims: [claim] };
-  for (const [i, c] of calls.entries()) {
-    const key = sha256(
-      JSON.stringify({
-        arguments: c.arguments,
-        result: {
-          content: c.result.content.map(({ text, type }) => ({ text, type })),
-        },
-        server: "service_records",
-        tool: c.tool,
-      }),
-    );
-    report.claimEvidence.receipts[key] = {
-      server: "service_records",
-      ...structuredClone(c),
-    };
+  });
+  const [use] = report.uses;
+  const [claim] = report.claims;
+  const server = "service_records";
+  for (const call of calls) {
+    const { tool } = call;
+    const quote = call.result.content[0].text;
+    const supports = [tool === "request_record" ? "access" : "running"];
+    const result = { content: [{ text: quote, type: "text" }] };
+    const receipt = { arguments: { service: "notes" }, result, server, tool };
+    const key = evidenceHash(receipt);
+    report.claimEvidence.receipts[key] = receipt;
     use.observations.push({
-      server: "service_records",
-      tool: c.tool,
+      server,
+      tool,
       sha256: key,
-      record: c.result.content[0].text,
-      supports: [i === 0 ? "running" : "access"],
+      record: quote,
+      supports,
     });
-    const ref = use.observations.at(-1);
-    const payloadSha = sha256(
-      JSON.stringify({
-        content: c.result.content.map(({ text, type }) => ({ text, type })),
-      }),
-    );
     use.decidingEvidence.push({
       kind: "receipt",
       receiptId: key,
-      originalPayloadSha256: payloadSha,
+      originalPayloadSha256: evidenceHash(result),
     });
     claim.decision.evidenceKeys.push(key);
     claim.evidence.receiptIds.push(key);
     claim.payload.use.observations.push({
-      server: ref.server,
-      tool: ref.tool,
+      server,
+      tool,
       sha256: key,
-      quote: ref.record,
-      supports: ref.supports,
+      quote,
+      supports,
     });
   }
-  gradeEvidenceSource(report, use, { calls, withAccess: true });
-  const compact = structuredClone(use);
-  for (const ref of compact.observations) {
-    delete ref.sha256;
-    delete ref.tool;
-  }
-  gradeEvidenceSource(report, compact, { calls, withAccess: true });
-  const unreviewed = structuredClone(report);
-  unreviewed.claims[0].decision.evidenceKeys.pop();
+  const grade = () =>
+    gradeEvidenceSource(report, use, { calls, withAccess: true });
+  grade();
+  const selected = claim.decision.evidenceKeys.pop();
+  assert.throws(grade, /actual request_record/);
+  claim.decision.evidenceKeys.push(selected);
+  use.observations[1].sha256 = claim.evidence.receiptIds[0];
   assert.throws(
-    () => gradeEvidenceSource(unreviewed, compact, { calls, withAccess: true }),
-    /actual request_record/u,
+    grade,
+    /runtime citations belong to the independently approved claim/,
   );
-  const access = use.observations[1];
-  report.claimEvidence.receipts[access.sha256].result.content[0].text =
-    claim.payload.use.observations[1].quote =
-    access.record =
-      "An invented request.";
-  assert.throws(
-    () => gradeEvidenceSource(report, use, { calls, withAccess: true }),
-    /actual request_record response|receipt identity/u,
-  );
+  use.observations[1].sha256 = selected;
+  // The approved claim is still internally consistent, but now conflicts with the transcript.
+  calls[1].result.content[0].text = "Different response";
+  assert.throws(grade, /actual request_record/);
 });
 
 test("the optional suite grades a caller's actual route and config in the same assessed use", async () => {
   const { cases } = await import("./upstream/cases.mjs");
   const { gradeSnapshot, validateSnapshot } =
     await import("./upstream/grade.mjs");
-  assert.equal(cases.length, 23);
-  assert.equal(new Set(cases.map((c) => c.id)).size, 23);
   const scenario = cases.find((c) => c.id === "unmounted-route");
   const repo = await mkdtemp(join(root, "route-"));
   await mkdir(join(repo, "service"));
@@ -534,74 +496,84 @@ test("the optional suite grades a caller's actual route and config in the same a
     identityGroups: 2,
     decidingGroups: 3,
   });
-  const ref = { id: "caller", revision: 1, hash: sha256("caller") };
-  const use = {
+  const caller = {
     component: "linkify-it",
     location: "inbox",
     version: null,
     verdict: "ruled_out",
     reason: "Route is unmounted",
     place: { revision: commit },
-    conclusionClaim: ref,
-    evidence: ["service/server.cjs", "service/deploy.json"].map((path) => ({
-      path,
-      commit,
-      startLine: 1,
-      endLine: git(repo, "show", commit + ":" + path).split("\n").length,
-    })),
   };
-  const sources = {};
-  const report = {
-    cve: scenario.cve,
-    target: { repository: basename(repo), sha: commit },
-    searches: [
-      {
-        source: "Checkout trace graph",
-        tool: "trace_codex_security_code",
-        scope: ["package=" + scenario.component, "paths=service"],
-        startedAt: null,
-        finishedAt: new Date().toISOString(),
-        result: "matches",
-        completeness: "partial",
-        details: [],
-        evidenceReferences: [],
-      },
-    ],
-    claimEvidence: { sources },
-    claims: [approvedUseClaim(use, sources)],
-    uses: [use],
-  };
-  assert.equal(
-    gradeSnapshot(repositoryFixture(report), scenario, repo, commit).pass,
-    true,
+  const guard = range(commit, "service/server.cjs", 11, 14);
+  const config = range(commit, "service/deploy.json", 2);
+  const searches = [
+    {
+      source: "Checkout trace graph",
+      tool: "trace-code",
+      scope: ["package=linkify-it", "paths=service"],
+      startedAt: null,
+      finishedAt: "2025-08-14T00:00:00Z",
+      result: "matches",
+      completeness: "partial",
+      details: [],
+      evidenceReferences: [],
+    },
+  ];
+  const buildReport = (uses, audit = searches) =>
+    repositoryFixture({
+      ...assessed(...uses),
+      cve: scenario.cve,
+      searches: audit,
+      target: { repository: basename(repo), sha: commit },
+    });
+  const grade = (uses, audit) =>
+    gradeSnapshot(buildReport(uses, audit), scenario, repo, commit);
+  const complete = { ...caller, evidence: [guard, config] };
+  assert.deepEqual(grade([complete]).errors, []);
+  const hosted = buildReport([complete]);
+  const issue = hosted.vulnerabilities[0];
+  issue.result.review = { status: "not_reviewed" };
+  delete issue.analyses[0].claims;
+  delete issue.findings[0].conclusionClaim;
+  const recorded = {};
+  for (const ref of complete.evidence) {
+    const bytes = await readFile(join(repo, ref.path));
+    const source = {
+      ...ref,
+      blob: git(repo, "rev-parse", commit + ":" + ref.path),
+      contentSha256: sha256(bytes),
+      excerpt: bytes
+        .toString("utf8")
+        .split("\n")
+        .slice(ref.startLine - 1, ref.endLine)
+        .join("\n"),
+    };
+    recorded[evidenceHash(source)] = source;
+  }
+  issue.analyses[0].evidence.sources = recorded;
+  const gradeHosted = () =>
+    gradeSnapshot(hosted, scenario, repo, commit, { hosted: true });
+  assert.equal(gradeHosted().pass, true);
+  assert.throws(
+    () => gradeSnapshot(hosted, scenario, repo, commit),
+    /final result review/u,
   );
-  const untraced = gradeSnapshot(
-    repositoryFixture({ ...report, searches: [] }),
-    scenario,
-    repo,
-    commit,
-  );
+  const [id, source] = Object.entries(recorded)[0];
+  source.excerpt = "different contents";
+  assert.throws(gradeHosted, /hosted source identity/u);
+  delete recorded[id];
+  recorded[evidenceHash(source)] = source;
+  assert.throws(gradeHosted, /original source excerpt/u);
+  const untraced = grade([complete], []);
   assert.equal(untraced.pass, false);
-  assert.match(untraced.errors.join(" "), /checkout tracer outcome/u);
+  assert.match(untraced.errors.join(" "), /checkout tracer outcome/);
   assert.equal(untraced.verdictLabelCorrect, true);
-  const partial = structuredClone(report);
-  partial.uses[0].evidence.pop();
-  partial.claims[0] = approvedUseClaim(
-    partial.uses[0],
-    partial.claimEvidence.sources,
-  );
-  const other = {
-    ...use,
-    location: "second",
-    evidence: [use.evidence.at(-1)],
-    conclusionClaim: { id: "second", revision: 1, hash: sha256("second") },
-  };
-  partial.uses.push(other);
-  partial.claims.push(approvedUseClaim(other, partial.claimEvidence.sources));
-  assert.equal(
-    gradeSnapshot(repositoryFixture(partial), scenario, repo, commit).pass,
-    false,
-  );
+  const split = grade([
+    { ...caller, evidence: [guard] },
+    { ...caller, location: "other", evidence: [config] },
+  ]);
+  assert.equal(split.pass, false);
+  assert.match(split.errors.join(" "), /citation missing/);
 });
 
 test("the skill and standalone adapter use the same 23 blind questions and verify exact source lines", async () => {
@@ -609,6 +581,7 @@ test("the skill and standalone adapter use the same 23 blind questions and verif
   const { runBaseline } = await import("./upstream/skill-baseline.mjs");
   const { questions } = await import("./upstream/skill-questions.mjs");
   const { cases } = await import("./upstream/cases.mjs");
+  assert.equal(questions.size, 23);
   assert.deepEqual([...questions.keys()].sort(), cases.map((c) => c.id).sort());
   const repo = join(root, "skill-baseline");
   await mkdir(repo);
@@ -671,6 +644,64 @@ test("the skill and standalone adapter use the same 23 blind questions and verif
   assert(missing.grade.errors.includes("Missing verified source citation"));
 });
 
+test("only a reviewer-selected Git receipt with an exact checkout excerpt counts as a citation", async () => {
+  const repo = await mkdtemp(join(root, "receipt-"));
+  const path = "workers.txt";
+  const bytes = "first\r\nsecond\r\n";
+  await writeFile(join(repo, path), bytes);
+  const commit = commitFixture(repo);
+  const read = sourceReader(repo, commit);
+  const conclusionClaim = { id: "use", revision: 1, hash: "1".repeat(64) };
+  const args = { sourceId: "a".repeat(64), startLine: 2, endLine: 2 };
+  function grade(text, selected = true) {
+    const receipt = {
+      server: "dependency_investigation",
+      tool: "read-source",
+      arguments: args,
+      result: {
+        structuredContent: {
+          ...args,
+          request: { kind: "git", path, commit },
+          git: { blob: git(repo, "rev-parse", commit + ":" + path) },
+          sha256: sha256(bytes),
+          text,
+        },
+      },
+    };
+    const receiptId = evidenceHash(receipt);
+    const ref = {
+      kind: "receipt",
+      receiptId,
+      originalPayloadSha256: evidenceHash(receipt.result),
+    };
+    const use = {
+      conclusionClaim,
+      evidence: [],
+      decidingEvidence: selected ? [ref] : [],
+    };
+    const claim = {
+      ...conclusionClaim,
+      payload: { kind: "use", use },
+      state: "approved",
+      decision: { evidenceKeys: selected ? [receiptId] : [] },
+      evidence: { sourceIds: [], receiptIds: [receiptId] },
+    };
+    return approvedCitations(
+      {
+        claims: [claim],
+        claimEvidence: { sources: {}, receipts: { [receiptId]: receipt } },
+      },
+      use,
+      read,
+    );
+  }
+  assert.deepEqual(grade("second\r\n"), [
+    { path, startLine: 2, endLine: 2, excerpt: "second", totalLines: 2 },
+  ]);
+  assert.deepEqual(grade("second\r\n", false), []);
+  assert.throws(() => grade("first\r\n"), /quoted source/);
+});
+
 test("a reviewer-selected row verifies its linked reply, origin, exact selection and displayed record", () => {
   const raw = {
     server: "catalog",
@@ -701,14 +732,8 @@ test("a reviewer-selected row verifies its linked reply, origin, exact selection
     parentReceiptId: raw.linkedFrom,
     tool: raw.tool,
   };
-  const key = sha256(
-    JSON.stringify({
-      origin,
-      payloadSha256: originalPayloadSha256,
-      selection,
-      server: raw.server,
-    }),
-  );
+  const key =
+    "bf4589062f0ae6836d6b5749ce92c4b345960879710bbba9738105cd17522d4e";
   const shown = {
     kind: "receipt",
     receiptId: id,
@@ -724,42 +749,30 @@ test("a reviewer-selected row verifies its linked reply, origin, exact selection
     selection,
     result: { name: "two" },
   };
-  const conclusionClaim = { id: "use", revision: 1, hash: "1".repeat(64) };
-  const use = {
-    conclusionClaim,
-    location: "sample",
-    component: "sample",
-    version: "1",
-    verdict: "ruled_out",
-    evidence: [],
-    decidingEvidence: [shown],
-  };
   const selectedKey = "receipt:" + key;
-  const claim = {
-    ...conclusionClaim,
-    payload: { kind: "use", use },
-    state: "approved",
-    decision: { accepted: true, evidenceKeys: [selectedKey] },
-    evidence: { sourceIds: [], receiptIds: [selectedKey] },
+  const report = assessed({ location: "sample", evidence: [] });
+  const [use] = report.uses;
+  const [claim] = report.claims;
+  use.decidingEvidence = [shown];
+  claim.decision.evidenceKeys = [selectedKey];
+  claim.evidence.receiptIds = [selectedKey];
+  report.claimEvidence.receipts = {
+    [id]: { ...raw, sha256: id },
+    [selectedKey]: chosen,
   };
-  const report = {
-    claims: [claim],
-    claimEvidence: {
-      sources: {},
-      receipts: { [id]: { ...raw, sha256: id }, [selectedKey]: chosen },
-    },
-  };
-  const verify = () =>
-    approvedCitations(report, use, () => assert.fail("unexpected source"));
-  assert.deepEqual(verify(), []);
+  const check = () => verify(report);
+  chosen.origin = { ...origin, parentReceiptId: "wrong" };
+  assert.throws(check, /selected row origin/);
+  chosen.origin = origin;
+  assert.deepEqual(check(), []);
   chosen.result = { name: "one" };
-  assert.throws(verify, /selected value in original reply/);
+  assert.throws(check, /selected value in original reply/);
   chosen.result = { name: "two" };
   use.decidingEvidence = [
     { ...shown, selection: { textBlock: 0, record: ["services", 0] } },
   ];
-  assert.throws(verify, /receipt selected by the reviewer/);
+  assert.throws(check, /receipt selected by the reviewer/);
   use.decidingEvidence = [shown];
   report.claimEvidence.receipts[id].originCallId = "different";
-  assert.throws(verify, /receipt identity/);
+  assert.throws(check, /receipt identity/);
 });

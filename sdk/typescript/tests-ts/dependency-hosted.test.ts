@@ -1,8 +1,15 @@
+import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
+import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
+import { hash } from "node:crypto";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import {
+  investigationSkill,
+  repositorySkill,
+} from "../src/exploitability/instructions.js";
 import { main } from "../src/cli.js";
 import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
 import { dependencies } from "./cli-fixtures.js";
@@ -44,6 +51,14 @@ const handler = {
   observations: [],
   remainingQuestions: ["Can an external caller reach the handler?"],
 };
+
+function selectFrames(receiptId: string, indices = [0]) {
+  return indices.map((index) => ({
+    receiptId,
+    textBlock: null,
+    record: ["stack", "frames", index],
+  }));
+}
 
 async function fixture(root: string) {
   const repo = join(root, "repo");
@@ -87,6 +102,13 @@ async function fixture(root: string) {
   return { repo, run, state: join(root, "run.sqlite") };
 }
 
+test("the hosted skill includes self-review but omits repository-only roles", () => {
+  const skill = investigationSkill();
+  expect(skill).toContain(investigationSkill("Review"));
+  expect(skill).not.toContain(repositorySkill("Split work"));
+  expect(skill).not.toContain(repositorySkill("Repository review"));
+});
+
 test("a hosted CVE investigation can assess a caller without a stack or a second agent", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-check-");
   const { repo, run } = await fixture(dir.path);
@@ -113,7 +135,7 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
     witnesses_found: 0,
     observed_calls_found: 0,
   });
-  const { report, attributions } = await run(["finalize", "--json"]);
+  const { report } = await run(["finalize", "--json"]);
   const [issue] = exploitabilityReportSchema.parse(report).vulnerabilities;
   expect(issue).toMatchObject({
     id: cve,
@@ -126,7 +148,13 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
     ],
     result: { review: { status: "not_reviewed" } },
   });
-  expect(attributions).toEqual([]);
+  expect(issue?.analyses[0]?.coverage?.searches).toMatchObject([
+    {
+      tool: "trace-code",
+      source: "Checkout trace graph",
+      scope: expect.arrayContaining(["package=sample-codec"]),
+    },
+  ]);
   expect(lookup).toHaveBeenCalledTimes(1);
 });
 
@@ -211,6 +239,28 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   });
   expect((await run(init, scope)).observations).toEqual(state.observations);
   expect((await run(["next"])).observations).toEqual(state.observations);
+  const [{ id, receiptId }] = state.observations;
+  const use = {
+    ...handler,
+    verdict: "exploitable",
+    receiptSelections: selectFrames(receiptId),
+    proof: {
+      ...handler.proof,
+      conditions: [
+        {
+          label: "Attacker controls decoder input",
+          status: "met",
+          explanation: handler.reason,
+          citations: [handler.proof.sink.callSite],
+        },
+      ],
+    },
+  };
+  await expect(
+    run(["record-assessments"], {
+      items: [{ id: "handler", observationId: id, use }],
+    }),
+  ).rejects.toThrow(new RegExp(`proof\\.conditions.*${condition}.*missing`));
   expect(lookup).toHaveBeenCalledTimes(1);
 });
 
@@ -243,11 +293,17 @@ test("hosted assessments cite their own observations even when submitted in reve
     repo,
     "--analyzer-input",
     `stacks=${stacksPath}`,
+    "--sinks",
+    "decode",
   ];
   const { graph } = await run(init);
   expect(graph).toMatchObject({ witnesses_found: 2, observed_calls_found: 2 });
   const { observations } = await run(["next"]);
-  expect(observations).toHaveLength(2);
+  expect(observations).toMatchObject(
+    [2, 3].map((line) => ({
+      leads: [{ sinkId: "decode", rawIndex: 0, caller: { path, line } }],
+    })),
+  );
   const observed = (caller: string) =>
     observations.find(
       (o: { labels: { caller: string } }) => o.labels.caller === caller,
@@ -283,16 +339,11 @@ test("hosted assessments cite their own observations even when submitted in reve
     observations: [],
     remainingQuestions: ["Which plugin does the job load?"],
   };
-  function assess(use: typeof handler | typeof job) {
+  function assess(use: typeof handler | typeof job, indices = [0]) {
     const { id, receiptId } = observed(use.location);
     return {
       id: use.location,
-      use: {
-        ...use,
-        receiptSelections: [
-          { receiptId, textBlock: null, record: ["stack", "frames", 0] },
-        ],
-      },
+      use: { ...use, receiptSelections: selectFrames(receiptId, indices) },
       observationId: id,
     };
   }
@@ -313,13 +364,12 @@ test("hosted assessments cite their own observations even when submitted in reve
         },
       },
     ]),
-  ).rejects.toThrow(/frame|caller/i);
+  ).rejects.toThrow(/Frame 0: .*cite app\.js:3/i);
   await submit([worker]);
   expect((await run(["next"])).assessments).toMatchObject([
     {
       id: worker.id,
-      verdict: "unknown",
-      remainingQuestions: job.remainingQuestions,
+      use: { verdict: "unknown", remainingQuestions: job.remainingQuestions },
     },
   ]);
   await expect(submit([{ ...worker, id: "duplicate" }])).rejects.toThrow(
@@ -327,8 +377,11 @@ test("hosted assessments cite their own observations even when submitted in reve
   );
   await expect(run(["finalize"])).rejects.toThrow(/missing observations/i);
   expect((await run(init)).graph).toEqual(graph);
-  await submit([request]);
-  const { report, attributions } = await run(["finalize", "--json"]);
+  await expect(submit([assess(handler, [1])])).rejects.toThrow(
+    /Frame 1: .*proof\.sink\.function.*handler/i,
+  );
+  await submit([assess(handler, [1, 0])]);
+  const { report } = await run(["finalize", "--json"]);
   const detail = await run(["query-graph"], {
     witness: sample.id,
     node: frames[1],
@@ -339,16 +392,15 @@ test("hosted assessments cite their own observations even when submitted in reve
   await expect(run(["update-graph"], {})).rejects.toThrow(/finalized/i);
   const [issue] = exploitabilityReportSchema.parse(report).vulnerabilities;
   expect(issue?.result?.review.status).toBe("not_reviewed");
-  expect(attributions).toHaveLength(2);
+  expect(issue?.analyses[0]?.coverage?.observations).toEqual({
+    ids: observations.map((o: { id: string }) => o.id),
+    observed: 2,
+    noMatch: 0,
+    noCoverage: 0,
+  });
   for (const use of [handler, job]) {
-    const attribution = attributions.find(
-      (a: { observationId: string }) =>
-        a.observationId === observed(use.location).id,
-    );
     const finding = issue!.findings.find(
-      (f) =>
-        f.analyzer === "stacks" &&
-        f.conclusionClaim?.id === attribution.assessmentId,
+      (f) => f.observationId === observed(use.location).id,
     );
     expect(finding).toMatchObject({
       verdict: use.verdict,
@@ -358,6 +410,68 @@ test("hosted assessments cite their own observations even when submitted in reve
   }
   expect(lookup).toHaveBeenCalledTimes(1);
 });
+
+test.each([
+  { ecosystem: undefined, catalog: "Sample_Codec", frame: "Sample.Codec" },
+  { ecosystem: "npm", catalog: "sample-codec", frame: "sample-codec" },
+])(
+  "checks the PyPI advisory against catalog package $catalog",
+  async ({ ecosystem, catalog, frame }) => {
+    await using dir = await scopedTemporaryDirectory("hosted-pypi-");
+    const { repo, run } = await fixture(dir.path);
+    const pypi = structuredClone(advisory);
+    pypi.affected[0]!.package.ecosystem = "PyPI";
+    using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json(pypi),
+    );
+    const sink = {
+      id: "decoder",
+      function: "decode",
+      ecosystem,
+      package: catalog,
+      versionScheme: "pep440",
+      affectedVersions: ["==1.0.0"],
+      preconditions: [],
+    };
+    await run(["init", cve, "--repo", repo], { sinks: [sink] });
+    await run(["record-trigger-analysis"], {
+      triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
+    });
+    const pkg = { name: frame, version: handler.version, provenance: "stack" };
+    const frames = [
+      { name: sink.function, package: pkg },
+      {
+        name: "handler",
+        location: path,
+        line: 2,
+        sourceRevision: git(repo, "rev-parse", "HEAD"),
+      },
+    ];
+    await run(["record-observations"], {
+      format: "codex-security.stacks/v2",
+      captures: [{ stacks: [{ frames }] }],
+    });
+    const [{ id, receiptId, sinkMatches }] = (await run(["next"])).observations;
+    const match = { sinkId: sink.id, rawIndex: 0 };
+    expect(sinkMatches).toEqual([{ ...match, caller: { path, line: 2 } }]);
+    const receipt = await run(["read-evidence"], { id: receiptId });
+    expect(receipt.result.structuredContent.sinkMatches).toEqual([match]);
+    const use = { ...handler, receiptSelections: selectFrames(receiptId) };
+    const record = run(["record-assessments"], {
+      items: [{ id: "handler", observationId: id, use }],
+    });
+    if (ecosystem === "npm") {
+      await expect(record).rejects.toThrow(/expected ecosystem npm, got PyPI/i);
+      return;
+    }
+    await record;
+    const { report } = await run(["finalize"]);
+    expect(report.vulnerabilities[0].findings).toMatchObject([
+      { observationId: id, verdict: handler.verdict },
+    ]);
+    expect(lookup).toHaveBeenCalledTimes(1);
+  },
+);
 
 const hypothesis = [
   "npm:sample-codec",
@@ -380,11 +494,11 @@ test("init requires exactly one subject and accepts an initial capture for a pac
     new Error("Unexpected lookup"),
   );
   await expect(run(["init", "--repo", repo])).rejects.toThrow(
-    /CVE or a package hypothesis/,
+    /subject|CVE|required|usage/i,
   );
   await expect(
     run(["init", ...hypothesis, "--repo", repo], { cve }),
-  ).rejects.toThrow(/CVE or a package hypothesis/);
+  ).rejects.toThrow(/cve|unrecognized/i);
   const initial = await run([
     "init",
     ...hypothesis,
@@ -425,7 +539,6 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
     append({ ...pasted, captures: [...pasted.captures, { stacks: [] }] }),
   ).rejects.toThrow(/empty capture/i);
   const request = {
-    kind: "runtime",
     server: "debugger",
     tool: "inspect",
     arguments: { process: "job" },
@@ -472,16 +585,7 @@ test("draft exports stay editable and finalization seals the reviewed revision",
   await run(["init", ...hypothesis, "--repo", repo]);
   await run(["record-observations"], document("handler"));
   const [sample] = (await run(["next"])).observations;
-  const use = {
-    ...handler,
-    receiptSelections: [
-      {
-        receiptId: sample.receiptId,
-        textBlock: null,
-        record: ["stack", "frames", 0],
-      },
-    ],
-  };
+  const use = { ...handler, receiptSelections: selectFrames(sample.receiptId) };
   const submit = (reason: string, expectedRevision: number) =>
     run(["record-assessments"], {
       items: [
@@ -497,16 +601,19 @@ test("draft exports stay editable and finalization seals the reviewed revision",
   const reportPath = join(dir.path, "draft.json");
   const draft = await run(["draft", "--json", "--report-file", reportPath]);
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(draft.report);
-  expect(
-    draft.report.vulnerabilities[0].analyses[0].coverage.observations,
-  ).toMatchObject([
-    {
-      observationId: sample.id,
-      assessmentId: "one",
-      capturedFrameCount: 2,
-      frames: [{ rawIndex: 0, frame: { name: "decode" } }],
-    },
-  ]);
+  const issue = draft.report.vulnerabilities[0];
+  expect(issue.findings[0]).toMatchObject({
+    observationId: sample.id,
+    conclusionClaim: { id: "one" },
+  });
+  expect(issue.analyses[0].coverage.observations).toEqual({
+    ids: [sample.id],
+    observed: 1,
+    noMatch: 0,
+    noCoverage: 0,
+  });
+  expect(renderDependencyReport(draft.report)).toContain("decode");
+  expect(renderDependencyReportMarkdown(draft.report)).toContain(sample.id);
   const storedFinal = () => {
     const store = new DependencyAttemptStore(state, { create: false });
     try {
@@ -550,7 +657,6 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
   await run(["init", ...hypothesis, "--repo", repo], { sinks: [sink] });
   const recordQuery = (result: unknown) =>
     run(["record-evidence"], {
-      kind: "runtime",
       server: "profiler",
       tool: "inspect",
       result,
@@ -701,15 +807,41 @@ test("empty searches stay in coverage and require current evidence at export", a
   const revised = await premise(1, reason);
   await expect(run(["draft"])).rejects.toThrow(/stale supporting premise/);
   await assess(1, revised);
-  const { report, attributions } = await run(["finalize"]);
-  expect(attributions).toEqual([
-    { observationId: id, assessmentId: "gap", reason },
-  ]);
+  const { report } = await run(["finalize"]);
   const [issue] = report.vulnerabilities;
   expect(issue.findings).toEqual([]);
   expect(issue.result.verdict).toBe("unknown");
   expect(issue.analyses[0].coverage).toMatchObject({
-    observations: [{ observationId: id, status: "no_coverage", frames: [] }],
-    dispositions: [{ kind: "unresolved", reason, supportingClaims: revised }],
+    observations: { ids: [id], observed: 0, noMatch: 0, noCoverage: 1 },
+    dispositions: [
+      {
+        observationId: id,
+        kind: "unresolved",
+        reason,
+        supportingClaims: revised,
+      },
+    ],
   });
+});
+
+test("a file receipt must match the supplied digest and cannot impersonate a host capture", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-resource-");
+  const { repo, run } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  const path = join(dir.path, "debugger.json");
+  const bytes = JSON.stringify(document("handler"));
+  await writeFile(path, bytes);
+  const request = {
+    server: "debugger",
+    tool: "inspect",
+    resource: { path, sha256: hash("sha256", bytes) },
+  };
+  const { receiptId } = await run(["record-evidence"], request);
+  await run(["record-observations"], { receiptId });
+  expect((await run(["next"])).observations).toHaveLength(1);
+  await writeFile(path, "changed");
+  await expect(run(["record-evidence"], request)).rejects.toThrow(/SHA-256/i);
+  await expect(
+    run(["record-evidence"], { ...request, server: "stack-packet" }),
+  ).rejects.toThrow(/host capture server/i);
 });

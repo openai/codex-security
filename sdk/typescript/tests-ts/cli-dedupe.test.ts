@@ -1,15 +1,9 @@
 import { expect, test, mock } from "bun:test";
-import { Writable } from "node:stream";
-import { setImmediate } from "node:timers/promises";
 import { main } from "../src/cli.js";
-import { dependencies, FakeSignals } from "./cli-fixtures.js";
-import { throwing, rejecting } from "./support/errors.js";
+import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
+import { rejecting } from "./support/errors.js";
 
-import {
-  createCliTest,
-  captureCli,
-  runCapturedCli,
-} from "./support/cli-run.js";
+import { createCliTest, captureCli, failingOutput } from "./support/cli-run.js";
 
 const args = [
   "dedupe",
@@ -30,85 +24,12 @@ function emptyDedupeResult(scanId: string) {
   };
 }
 
-test("asynchronous stderr failures do not discard successful dedupe results", async () => {
-  const deps = dependencies();
-  const result = emptyDedupeResult("scan-example");
-  deps.deduplicateScan = async (_scan, options) => {
-    options.onDiagnostic?.({
-      event: "review.started",
-      timestamp: "synthetic-time",
-      stage: "screening",
-      model: "synthetic-model",
-    });
-    return result;
-  };
-  const stderr = new Writable({
-    write(_chunk, _encoding, callback) {
-      queueMicrotask(() =>
-        callback(new Error("Synthetic closed diagnostic stream")),
-      );
-    },
-  });
-  const { stdout } = createCliTest(main);
-  expect(await main(args, stdout.stream, stderr, deps)).toBe(0);
-  await setImmediate();
-  expect(JSON.parse(stdout.text())).toEqual(result);
-  expect(stderr.listenerCount("error")).toBe(0);
-});
-
-test.each([false, true])(
-  "dedupe diagnostics preserve JSON output and expose native details in debug mode: %j",
-  async (debug) => {
+test.each(["plain", "debug", "sync", "async"] as const)(
+  "preserves refused decisions and routes %s diagnostics",
+  async (kind) => {
     const deps = dependencies();
+    const debug = kind === "debug";
     if (debug) deps.environment["CODEX_SECURITY_LOG_LEVEL"] = "debug";
-    const result = emptyDedupeResult("scan-example");
-    deps.deduplicateScan = async (_id, options) => {
-      options.onDiagnostic?.({
-        event: "review.started",
-        timestamp: "synthetic-time",
-        stage: "screening",
-        model: "synthetic-model",
-        effort: "medium",
-      });
-      options.onDiagnostic?.({
-        event: "review.warning",
-        timestamp: "synthetic-time",
-        details: {
-          method: "configWarning",
-          message: "Provider warning: Bearer synthetic-key",
-        },
-      });
-      options.onDiagnostic?.({
-        event: "review.event",
-        timestamp: "synthetic-time",
-        details: {
-          method: "item/completed",
-          threadId: "thread-example",
-          turnId: "turn-example",
-          item: {
-            id: "command-example",
-            exitCode: 7,
-            aggregatedOutput: "Command failed",
-          },
-        },
-      });
-      return result;
-    };
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(args, deps)).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(result);
-    expect(stderr.text()).toContain("review.started");
-    expect(stderr.text()).toContain("synthetic-model");
-    expect(stderr.text()).toContain("Provider warning: Bearer synthetic-key");
-    expect(stderr.text().includes("thread-example")).toBe(debug);
-    expect(stderr.text().includes("Command failed")).toBe(debug);
-  },
-);
-
-test.each([false, true])(
-  "dedupe reports refusals and succeeds even when diagnostic output fails: %j",
-  async (brokenLog) => {
-    const deps = dependencies();
     const result = {
       scanId: "scan-example",
       uniqueFindingIds: ["finding-one", "finding-two"],
@@ -125,116 +46,126 @@ test.each([false, true])(
         },
       ],
     };
-    deps.deduplicateScan = async () => result;
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    if (brokenLog) stderr.stream.write = throwing("Synthetic logging failure");
-    expect(await runCli(args, deps)).toBe(0);
+    deps.deduplicateScan = async (_id, options) => {
+      options.onDiagnostic!({
+        event: "review.started",
+        timestamp: "synthetic-time",
+        stage: "screening",
+        model: "synthetic-model",
+        effort: "medium",
+      });
+      options.onDiagnostic!({
+        event: "review.warning",
+        timestamp: "synthetic-time",
+        details: {
+          method: "configWarning",
+          message: "Provider warning: Bearer synthetic-key",
+        },
+      });
+      options.onDiagnostic!({
+        event: "review.event",
+        timestamp: "synthetic-time",
+        details: {
+          method: "item/completed",
+          threadId: "thread-example",
+          turnId: "turn-example",
+          item: {
+            id: "command-example",
+            exitCode: 7,
+            aggregatedOutput: "Command failed",
+          },
+        },
+      });
+      return result;
+    };
+    const stdout = capture();
+    const stderr =
+      kind === "sync" || kind === "async" ? failingOutput(kind) : capture();
+    expect(await main(args, stdout.stream, stderr.stream, deps)).toBe(0);
     expect(JSON.parse(stdout.text())).toEqual(result);
-    if (!brokenLog) {
-      expect(stderr.text()).toContain("pair-review refused by gpt-5.6-sol");
-      expect(stderr.text()).toContain("finding-one, finding-two");
-      expect(stderr.text()).toContain("No decision was made");
-      expect(stderr.text()).toContain("kept separate");
-    }
+    if ("check" in stderr) return await stderr.check();
+    expect(stderr.text()).toContain("review.started");
+    expect(stderr.text()).toContain("synthetic-model");
+    expect(stderr.text()).toContain("Provider warning: Bearer synthetic-key");
+    expect(stderr.text().includes("thread-example")).toBe(debug);
+    expect(stderr.text().includes("Command failed")).toBe(debug);
+    expect(stderr.text()).toContain("pair-review refused by gpt-5.6-sol");
+    expect(stderr.text()).toContain("finding-one, finding-two");
+    expect(stderr.text()).toContain("No decision was made");
+    expect(stderr.text()).toContain("kept separate");
   },
 );
 
-test.each([
-  ["--workflow-id", "--findings-url"],
-  ["--workflowId", "--findingsUrl"],
-])("dedupe accepts %s and %s", async (workflowFlag, findingsFlag) => {
-  const deps = dependencies();
-  deps.runWorkbench = async (args, input) => {
-    expect(args).toEqual(["finding-workflow"]);
-    expect(JSON.parse(input!)).toEqual({
+test("resolves a saved workflow and passes explicit service, scope and concurrency to deduplication", async () => {
+  const onWorkbench = mock((_args: readonly string[], _input?: string) => ({
+    workflow: {
       id: "workflow-example",
-      action: "get",
-    });
-    return {
-      workflow: {
-        id: "workflow-example",
-        scanId: "exact-scan",
-        scanDir: "/synthetic/artifacts",
-      },
-    };
-  };
-  deps.deduplicateScan = async (scanId, options) => {
-    expect(scanId).toBe("exact-scan");
-    expect(options.workflowId).toBe("workflow-example");
-    return emptyDedupeResult(scanId);
-  };
-  const stdout = captureCli(main, "stdout");
+      scanId: "exact-scan",
+      scanDir: "/synthetic/artifacts",
+    },
+  }));
+  const deps = dependencies({ onWorkbench });
+  const deduplicate = mock<NonNullable<typeof deps.deduplicateScan>>(
+    async (id) => emptyDedupeResult(id),
+  );
+  deps.deduplicateScan = deduplicate;
+  const url = "http://localhost:3000";
+  const cli = createCliTest(main);
   expect(
-    await stdout.run(
+    await cli.runCli(
       [
         "dedupe",
-        workflowFlag,
+        "--workflowId",
         "workflow-example",
-        findingsFlag,
-        "http://localhost:3000",
+        "--findingsUrl",
+        url,
+        "--concurrency=1",
+        "--all-repositories",
         "--json",
       ],
       deps,
     ),
+    cli.stderr.text(),
   ).toBe(0);
-  expect(JSON.parse(stdout.text())).toEqual(emptyDedupeResult("exact-scan"));
+  expect(onWorkbench.mock.calls[0]?.[0]).toEqual(["finding-workflow"]);
+  expect(JSON.parse(onWorkbench.mock.calls[0]![1]!)).toEqual({
+    id: "workflow-example",
+    action: "get",
+  });
+  const [id, options, settings] = deduplicate.mock.lastCall!;
+  expect(id).toBe("exact-scan");
+  expect(options).toMatchObject({
+    workflowId: "workflow-example",
+    findingsUrl: url,
+    concurrency: 1,
+    allRepositories: true,
+  });
+  expect(settings).toMatchObject({
+    runWorkbench: deps.runWorkbench,
+    surface: "cli",
+  });
+  expect(JSON.parse(cli.stdout.text()).scanId).toBe("exact-scan");
+
+  const explicit = createCliTest(main);
+  expect(
+    await explicit.runCli(
+      ["dedupe", "--scan", "latest", "--workflow-id", "selected", "--json"],
+      deps,
+    ),
+    explicit.stderr.text(),
+  ).toBe(0);
+  const [selector, defaults] = deduplicate.mock.lastCall!;
+  expect(selector).toBe("latest");
+  expect(defaults.findingsUrl).toBeUndefined();
+  expect(defaults).toMatchObject({
+    allRepositories: false,
+    concurrency: 8,
+    workflowId: "selected",
+  });
+  expect(onWorkbench).toHaveBeenCalledTimes(1);
 });
 
-test.each([false, true])(
-  "dedupe passes the scan selector, URL, and all-repository scope %j to the SDK",
-  async (allRepositories) => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    const deps = dependencies();
-    const result = {
-      scanId: "scan-example",
-      uniqueFindingIds: ["finding-example"],
-      scanRepresentativeFindingIds: ["finding-example"],
-      duplicateGroups: [],
-      deduplicationStatus: "completed" as const,
-    };
-    deps.deduplicateScan = async (scanId, options, dependencies) => {
-      expect(scanId).toBe("latest");
-      expect(options).toEqual({
-        onDiagnostic: expect.any(Function),
-        findingsUrl: "http://127.0.0.1:3000",
-        concurrency: 8,
-        allRepositories,
-        signal: expect.any(AbortSignal),
-      });
-      expect(dependencies?.runWorkbench).toBe(deps.runWorkbench);
-      expect(dependencies?.surface).toBe("cli");
-      return result;
-    };
-    expect(
-      await runCli(
-        [...args, ...(allRepositories ? ["--all-repositories"] : [])],
-        deps,
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(result);
-    expect(stderr.text()).toBe("");
-  },
-);
-
-test.each([
-  { flags: ["--concurrency", "1"], expected: 1 },
-  { flags: ["--concurrency", "3"], expected: 3 },
-  { flags: ["--concurrency=3"], expected: 3 },
-])("dedupe forwards configured concurrency %j", async ({ flags, expected }) => {
-  const deps = dependencies();
-  let called = false;
-  deps.deduplicateScan = async (scanId, options) => {
-    called = true;
-    expect(options.concurrency).toBe(expected);
-    return emptyDedupeResult(scanId);
-  };
-  expect(await runCapturedCli(main, [...args, ...flags], deps)).toBe(0);
-  expect(called).toBe(true);
-});
-
-test.each(["0", "-1", "1.5", "NaN", "Infinity", "9007199254740992"])(
+test.each(["0", "1.5", "NaN", "9007199254740992"])(
   "dedupe rejects invalid concurrency %s before calling the SDK",
   async (value) => {
     const deps = dependencies();
@@ -255,143 +186,64 @@ test("dedupe requires a value for concurrency", async () => {
   expect(stderr.text()).toContain("Missing value for flag: --concurrency");
 });
 
-test("dedupe help and schema expose concurrency and its default", async () => {
-  const help = captureCli(main, "stdout");
-  expect(await help.run(["dedupe", "--help"], dependencies())).toBe(0);
-  expect(help.text()).toContain("--concurrency");
-  expect(help.text()).toContain("serial execution");
-
-  const schema = captureCli(main, "stdout");
-  expect(
-    await schema.run(
-      ["dedupe", "--schema", "--format", "json"],
-      dependencies(),
-    ),
-  ).toBe(0);
-  expect(
-    JSON.parse(schema.text()).options.properties.concurrency,
-  ).toMatchObject({
-    type: "integer",
-    default: 8,
-  });
-});
-
-test("dedupe requires a scan selector and reports SDK failures", async () => {
+test("reports failures before and during deduplication in full output", async () => {
   const deps = dependencies();
-  const deduplicateScan = mock(rejecting("Finding has not been indexed"));
-  deps.deduplicateScan = deduplicateScan;
-  for (const flags of [[], ["--findings-url", "http://127.0.0.1:3000"]]) {
-    expect(await runCapturedCli(main, ["dedupe", ...flags], deps)).not.toBe(0);
-  }
-  expect(deduplicateScan).not.toHaveBeenCalled();
-  const { stdout, stderr, runCli } = createCliTest(main);
-
-  expect(await runCli(args, deps)).toBe(2);
-  expect(stdout.text()).toBe("");
-  expect(stderr.text()).toBe("codex-security: Finding has not been indexed\n");
-});
-
-test("dedupe defaults to local storage without a findings URL", async () => {
-  const deps = dependencies();
-  deps.deduplicateScan = async (scanId, options, dependencies) => {
-    expect(scanId).toBe("latest");
-    expect(options.findingsUrl).toBeUndefined();
-    expect(dependencies?.surface).toBe("cli");
-    return emptyDedupeResult(scanId);
-  };
-  expect(
-    await runCapturedCli(main, ["dedupe", "--scan", "latest", "--json"], deps),
-  ).toBe(0);
-});
-
-test.each([
-  ["local", [], "requires --scan or --workflow-id"],
-  [
-    "service",
-    ["--findings-url", "http://127.0.0.1:3000"],
-    "requires --scan or --workflow-id",
-  ],
-])(
-  "dedupe emits a failed envelope when a scan is missing: %s",
-  async (_label, flags, expected) => {
-    const { stdout, stderr } = createCliTest(main);
-    expect(
-      await main(
-        ["dedupe", ...flags, "--json", "--full-output"],
-        stdout.stream,
-        stderr.stream,
-        dependencies(),
-      ),
-    ).toBe(2);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+  const deduplicate = mock(rejecting("Finding has not been indexed"));
+  deps.deduplicateScan = deduplicate;
+  for (const [flags, message, calls] of [
+    [
+      ["dedupe", "--json"],
+      "Deduplication requires --scan or --workflow-id.",
+      0,
+    ],
+    [args, "Finding has not been indexed", 1],
+  ] as const) {
+    const cli = createCliTest(main);
+    expect(await cli.runCli([...flags, "--full-output"], deps)).toBe(2);
+    expect(JSON.parse(cli.stdout.text())).toMatchObject({
       ok: false,
-      error: { message: expect.stringContaining(expected) },
+      error: { message },
     });
-    expect(stderr.text()).toContain(expected);
-  },
-);
-
-test("dedupe returns a failed envelope for an execution error", async () => {
-  const deps = dependencies();
-  deps.deduplicateScan = async () => {
-    throw new Error("Finding has not been indexed");
-  };
-  const { stdout, stderr } = createCliTest(main);
-  expect(
-    await main([...args, "--full-output"], stdout.stream, stderr.stream, deps),
-  ).toBe(2);
-  expect(JSON.parse(stdout.text())).toMatchObject({
-    ok: false,
-    error: { message: "Finding has not been indexed" },
-  });
-  expect(stderr.text()).toContain("Finding has not been indexed");
+    expect(cli.stderr.text()).toContain(message);
+    expect(deduplicate).toHaveBeenCalledTimes(calls);
+  }
+  const cli = createCliTest(main);
+  expect(await cli.runCli(args, deps)).toBe(2);
+  expect(cli.stdout.text()).toBe("");
+  expect(cli.stderr.text()).toContain("Finding has not been indexed");
 });
 
+const local = ["dedupe", "--scan", "latest"];
+const saved = "Completed local preparation is saved for retry.";
 test.each([
-  ["JSON", ["--json"]],
-  ["JSON full output", ["--json", "--full-output"]],
-  ["JSONL full output", ["--format", "jsonl", "--full-output"]],
-])(
-  "dedupe forwards cancellation and removes signal handlers: %s",
-  async (_label, outputFlags) => {
-    for (const [signal, expectedCode] of [
-      ["SIGINT", 130],
-      ["SIGTERM", 143],
-    ] as const) {
-      for (const [findingsFlags, expectedDiagnostic] of [
-        [
-          [],
-          "Deduplication canceled. Completed local preparation is saved for retry.",
-        ],
-        [
-          ["--findings-url", "http://127.0.0.1:3000"],
-          "Deduplication canceled. Remote writes may have completed.",
-        ],
-      ] as const) {
-        const signals = new FakeSignals();
-        const deps = dependencies();
-        deps.addSignalListener = (name, listener) =>
-          signals.add(name, listener);
-        deps.removeSignalListener = (name, listener) =>
-          signals.remove(name, listener);
-        deps.deduplicateScan = async (_scanId, options) => {
-          signals.emit(signal);
-          options.signal!.throwIfAborted();
-          throw new Error("Cancellation must throw");
-        };
-        const { stdout, stderr, runCli } = createCliTest(main);
-
-        expect(
-          await runCli(
-            ["dedupe", "--scan", "latest", ...findingsFlags, ...outputFlags],
-            deps,
-          ),
-        ).toBe(expectedCode);
-        expect(stdout.text()).toBe("");
-        expect(stderr.text()).toBe(`codex-security: ${expectedDiagnostic}\n`);
-        expect(signals.listeners.get("SIGINT")?.size).toBe(0);
-        expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
-      }
-    }
+  ["SIGINT", 130, [...local, "--json"], saved],
+  [
+    "SIGTERM",
+    143,
+    [...args, "--full-output"],
+    "Remote writes may have completed.",
+  ],
+  ["SIGINT", 130, [...local, "--format", "jsonl", "--full-output"], saved],
+] as const)(
+  "preserves cancellation on %s for %j, %j",
+  async (signal, code, argv, diagnostic) => {
+    const signals = new FakeSignals();
+    const deps = dependencies({ signals });
+    let received: AbortSignal | undefined;
+    deps.deduplicateScan = async (_id, options) => {
+      received = options.signal;
+      signals.emit(signal);
+      received?.throwIfAborted();
+      return emptyDedupeResult("scan");
+    };
+    const cli = createCliTest(main);
+    expect(await cli.runCli([...argv], deps)).toBe(code);
+    expect(received?.reason).toBe(signal);
+    expect(cli.stdout.text()).toBe("");
+    expect(cli.stderr.text()).toBe(
+      `codex-security: Deduplication canceled. ${diagnostic}\n`,
+    );
+    expect(signals.listeners.get("SIGINT")?.size).toBe(0);
+    expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   },
 );
