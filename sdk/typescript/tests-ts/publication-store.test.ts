@@ -29,7 +29,7 @@ import {
   copyPublicationScan,
   seedPublicationScan,
 } from "./support/publication-history.js";
-import { execNodePython } from "./support/python-probe.js";
+import { createLegacyWorkbench } from "./support/workbench-fixtures.js";
 import { reseal } from "./support/sealed-scan.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -87,25 +87,7 @@ async function fixture(settings?: Parameters<typeof publicationHistory>[2]) {
 
 async function legacyFixture(version: number) {
   const history = await fixture({ createDatabase: false });
-  await mkdir(history.stateDirectory, { mode: 0o700 });
-  execNodePython(
-    history.python,
-    [
-      "-c",
-      `import sqlite3, sys
-sys.path.insert(0, sys.argv[1])
-from workbench_schema import MIGRATIONS, apply_migrations
-db = sqlite3.connect(sys.argv[2])
-db.row_factory = sqlite3.Row
-versions = [m for m in MIGRATIONS if m[0] <= int(sys.argv[3])]
-apply_migrations(db, versions, lambda: '2026-08-01T00:00:00Z', lambda _: None)
-db.close()`,
-      join(PLUGIN_ROOT, "scripts"),
-      history.databasePath,
-      String(version),
-    ],
-    history.environment,
-  );
+  await createLegacyWorkbench(history.stateDirectory, version);
   await seedPublicationScan(history.databasePath, history.scanDirectory);
   return history;
 }

@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { mkdir } from "node:fs/promises";
 import { scanRegistrationArguments } from "./workbench-command.js";
 import { join } from "node:path";
@@ -5,6 +6,41 @@ import type { JsonObject } from "../../src/config.js";
 import { readJson, writeJson } from "./json.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
 import { runCommand } from "./shell.js";
+
+export async function createLegacyWorkbench(
+  state: string,
+  version: number,
+  copyScansFrom?: string,
+) {
+  const { applyMigrations, migrations } = await import(
+    new URL(
+      "../../../../plugins/codex-security/mcp-app/src/workbench/migrations.ts",
+      import.meta.url,
+    ).href
+  );
+  await mkdir(state, { mode: 0o700 });
+  using db = new DatabaseSync(join(state, "workbench.sqlite3"));
+  const selected = migrations.filter(
+    (item: { version: number }) => item.version <= version,
+  );
+  applyMigrations(db, selected);
+  if (copyScansFrom === undefined) return;
+
+  db.prepare("ATTACH DATABASE ? AS source").run(copyScansFrom);
+  const columns = db.prepare(
+    "SELECT group_concat(name) AS names FROM pragma_table_info(?, 'main')",
+  );
+  db.exec("BEGIN; PRAGMA defer_foreign_keys = ON");
+  const tables = ["security_targets", "workspaces", "scans", "scan_progress"];
+  for (const table of tables) {
+    const names = columns.get(table)!["names"];
+    if (names)
+      db.exec(
+        `INSERT INTO main.${table} (${names}) SELECT ${names} FROM source.${table}`,
+      );
+  }
+  db.exec("COMMIT");
+}
 
 const setupProgram = String.raw`
 import contextlib, io, json, runpy, sys
