@@ -2417,6 +2417,18 @@ export class ScanCostTracker {
     return this.#snapshot;
   }
 
+  public fallbackSnapshot<T>(usage: T) {
+    const { measurement } = this.#snapshot;
+    if (measurement.warnings?.includes("token_usage_overflow"))
+      return this.#snapshot;
+    const { model, pricingContext } = this.#options;
+    return {
+      usage,
+      cost: estimateScanCost(model, usage, pricingContext),
+      measurement,
+    };
+  }
+
   async #readSessions(): Promise<void> {
     if (this.#threadId === null) return;
     const observeUsage = this.#options.onUsageObservation !== undefined;
