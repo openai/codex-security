@@ -14,7 +14,7 @@ overrides:
   "@inquirer/external-editor": 3.0.7
   "@inquirer/figures": 2.0.10
   "@inquirer/select": 5.2.8
-  "glob@13": 14.0.3
+  "glob@13": 14.0.6
   "minimatch@10": 11.0.9
   "minimatch@11": 11.0.9
   "ws@8": 8.23.0
