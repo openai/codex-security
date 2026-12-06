@@ -1,4 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
+import { isNativePolicyRefusal } from "./native-policy-refusals.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
@@ -3747,12 +3748,22 @@ export class CodexSecurity {
         model,
         pricingContext,
         onTurnStatus: (status, message) => {
+          // The stream can close on a refusal before emitting turn.failed.
+          if (
+            !hosted &&
+            mode === "standard" &&
+            isNativePolicyRefusal(message)
+          ) {
+            runPostScan = null;
+            status = "failed";
+          }
+          if (status === "error") return;
           scanTurnStatus = status;
           // A later caller abort during iterator cleanup cannot undo a reported failure.
           if (
             status === "failed" &&
+            !hosted &&
             !directDeepScan &&
-            !this.#dependencies.hostedScan &&
             !signal.aborted
           ) {
             nativeTurnFailure = message;
@@ -6107,7 +6118,10 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
   model?: string;
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
-  onTurnStatus?: (status: "completed" | "failed", message?: string) => void;
+  onTurnStatus?: (
+    status: "completed" | "failed" | "error",
+    message?: string,
+  ) => void;
   onThreadStarted?: (threadId: string) => Promise<void> | void;
   onScanStarted?: () => void;
   onTrustedAccessStatus?: (status: ScanTrustedAccessStatus) => void;
@@ -6135,6 +6149,8 @@ export async function runScanEvents(
           options.onTurnStatus?.("completed");
         if (event.type === "turn.failed")
           options.onTurnStatus?.("failed", turnFailureMessage(event["error"]));
+        if (event.type === "error" && typeof event["message"] === "string")
+          options.onTurnStatus?.("error", event["message"]);
         if (
           !tacStatusReported &&
           options.modelProvider !== "amazon-bedrock" &&

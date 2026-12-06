@@ -24,11 +24,13 @@ test(function testNativeTurnFailureClassification() {
   for (const message of [
     "Request blocked by cyberPolicy.",
     "Request blocked by a safety policy violation.",
+    "This content was flagged for possible biological risk.",
     "This content was flagged for possible cybersecurity risk.",
     "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber",
     "This content was flagged for potentially high-risk cyber activity.",
     "This request has been flagged for possible cybersecurity risk.",
     "This request has been flagged for potentially high-risk cyber activity.",
+    "The input was rejected by the content policy.",
     "This request was blocked due to a misalignment policy violation.",
     "Quota exceeded. Check your plan and billing details.",
     "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
@@ -46,8 +48,10 @@ test(function testNativeTurnFailureClassification() {
   }
   for (const message of [
     "Command failed: Request blocked by cyberPolicy.",
+    "Command failed: The input was rejected by the content policy.",
     "Error running remote compact task: Request blocked by cyberPolicy.",
     "Request blocked by cyberPolicy. See the fixture.",
+    "Command failed: This content was flagged for possible biological risk.",
     " Request blocked by cyberPolicy.",
     "429 Too Many Requests",
     "Command failed: Quota exceeded. Check your plan and billing details.",

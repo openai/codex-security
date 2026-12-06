@@ -1528,7 +1528,7 @@ the manifest's `scan.scope.limitations` record that validation was deferred.
 Reaching a configured limit with a valid finalized report returns `0` by default,
 or `1` if findings meet a configured failure threshold.
 
-When a worker turn fails with a known cybersecurity policy refusal or an
+When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
 siblings, and retains completed worker artifacts. A capability check can succeed
 before a later request is refused. Use `scans show SCAN_ID` to inspect the failed
@@ -1662,8 +1662,9 @@ overrides them with a path scope. `--output-dir` requires CSV input.
 
 Use `-c FILE` for shared settings; CSV mode/scope override file values.
 `--scan-prompt-file` adds shared instructions before each row's prompt.
-`--post-scan-prompt-file` runs a follow-up even after failure, but not after
-cancellation or a cost stop.
+`--post-scan-prompt-file` runs a follow-up after ordinary failures. Cancellation,
+a cost stop, or a recognized policy refusal from the primary local Standard
+turn skips the follow-up.
 
 By default, `bulk-scan` runs up to four repositories concurrently and tries each
 unfinished CSV row once per run. With `--max-attempts 2`, a row that fails
