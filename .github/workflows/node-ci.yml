@@ -272,38 +272,17 @@ jobs:
         run: node scripts/check-package.mjs ../../dist/*.tgz
 
       - name: Check Action against the release candidate
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: &check-action-candidate matrix.os == 'ubuntu-latest' && matrix.node == '24'
         uses: ./.github/actions/check-action-candidate
 
       - name: Set up pnpm for the headless Action candidate
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: *check-action-candidate
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: package.json
       - name: Check Action against the headless SDK candidate
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
-        shell: bash
-        run: |
-          set -euo pipefail
-          candidate="$(mktemp -d "$RUNNER_TEMP/action-headless.XXXXXX")"
-          trap 'rm -rf "$candidate"' EXIT
-          node github-action/scripts/stage-headless-runtime.mjs ./dist/*.tgz "$candidate"
-          pnpm --dir "$candidate" install --prod --frozen-lockfile --ignore-scripts
-          node - "$candidate" <<'NODE'
-          const assert = require('node:assert/strict');
-          const {readdirSync} = require('node:fs');
-          const {createRequire} = require('node:module');
-          const resolve = createRequire(`${process.argv[2]}/package.json`).resolve;
-          const inventory = readdirSync(`${process.argv[2]}/node_modules/.pnpm`);
-          resolve('pdfjs-dist/legacy/build/pdf.mjs');
-          resolve('@openai/codex/package.json');
-          for (const name of ['ink', 'react', 'add-mcp']) {
-            assert.throws(() => resolve(name), {code: 'MODULE_NOT_FOUND'});
-            assert.ok(!inventory.some(entry => entry.startsWith(`${name}@`)));
-          }
-          NODE
-          version="$(node -p 'require("./sdk/typescript/package.json").version')"
-          npm --prefix github-action run test:cli -- "$candidate" "$version"
+        if: *check-action-candidate
+        run: node github-action/scripts/check-headless-runtime.mjs ./dist/*.tgz
 
   mcp:
     if: fromJSON(needs.classify-changes.outputs.required).mcp
