@@ -9,19 +9,15 @@ const {
 } = await importSource("src/deep-scan/errors.ts");
 
 test("an inference hook denial is a permanent worker failure", () => {
-  const denial = "Your workspace inference hook blocked this request.";
-  for (const message of [
-    denial,
-    `Error running remote compact task: ${denial}`,
-  ]) {
-    const error = codexWorkerTurnError(message);
-    assert.equal(error.constructor, DeepScanNonRetryableError);
-    assert.equal(error.message, message);
+  for (const [prefix, Expected] of [
+    ["", DeepScanNonRetryableError],
+    ["Error running remote compact task: ", DeepScanNonRetryableError],
+    ["Command failed: ", Error],
+  ] as const) {
+    const message =
+      prefix + "Your workspace inference hook blocked this request.";
+    assert.deepEqual(codexWorkerTurnError(message), new Expected(message));
   }
-  assert.equal(
-    codexWorkerTurnError(`Command failed: ${denial}`).constructor,
-    Error,
-  );
 });
 
 test("only an explicit terminal classification survives a worker exception", () => {
