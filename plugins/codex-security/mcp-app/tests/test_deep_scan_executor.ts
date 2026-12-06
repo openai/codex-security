@@ -2106,7 +2106,7 @@ async function testExternalProviderCredentialsReachWorker() {
         const executor = new CodexSdkWorkerExecutor({
           parentSandbox: trustedParentSandbox,
         });
-        for (const turn of ["fresh", "compare"]) {
+        for (const turn of ["fresh", "resumed", "compare"]) {
           process.env[key] = "changed-ambient-key";
           process.env[headerKey] = "changed-ambient-header";
           if (turn === "compare") {
@@ -2117,7 +2117,11 @@ async function testExternalProviderCredentialsReachWorker() {
               { type: "object" },
             );
           } else {
-            await executor.run(workerRequest(promptPath, workingDirectory));
+            await executor.run(
+              workerRequest(promptPath, workingDirectory, {
+                resumeThreadId: turn === "resumed" ? "prior" : undefined,
+              }),
+            );
           }
           const invocation = await readJson(fixture.markerPath);
           assert.equal(

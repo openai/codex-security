@@ -1,6 +1,7 @@
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
@@ -97,25 +98,34 @@ test("trace scopes stay inside the checkout and avoid large files", async (t) =>
   await assert.rejects(provider.run(file, AbortSignal.abort()));
 });
 
-test(
-  "dependency trace searches omit the MiniMax key",
-  { skip: process.platform === "win32" },
-  async (t) => {
-    const dirs = traceDirectories(t);
-    const root = await dirs.create("trace-target-");
-    const bin = await dirs.create("trace-tools-");
-    await writeFile(
-      join(bin, "rg"),
-      '#!/bin/sh\n[ -z "${MINIMAX_API_KEY+x}" ] || exit 2\nexit 1\n',
-      { mode: 0o700 },
+test("local manifest tracing omits the MiniMax key from Git and search tools", async (t) => {
+  if (!rg || !(await available("git"))) return t.skip("rg and git required");
+  const root = await traceDirectories(t).create("trace-git-");
+  await promisify(execFile)("git", ["-C", root, "init", "-q"]);
+  await writeSources(root, { "sub/package.json": "image_lib" });
+  const key = "MiniMax_API_Key";
+  t.after(replaceEnvironment({ [key]: "synthetic-key" }));
+  const spawn = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+  t.after(() => {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const result = await localProvider(root).run(
+    { kind: "manifests", package: "image_lib", path: "sub" },
+    signal,
+  );
+  assert.equal(result.complete, true, result.reason ?? "incomplete");
+  const calls = spawn.mock.calls.map((call) => call.arguments);
+  assert.ok(calls.some(([, args]) => args?.includes("check-ignore")));
+  for (const [, , opts] of calls) {
+    assert.ok(opts?.env);
+    assert.ok(
+      !Object.keys(opts.env).some((k) => k.toUpperCase() === "MINIMAX_API_KEY"),
     );
-    t.after(
-      replaceEnvironment({ PATH: bin, MINIMAX_API_KEY: "synthetic-key" }),
-    );
-    const result = await localProvider(root).run(search, signal);
-    assert.equal(result.complete, true, result.reason ?? "incomplete scope");
-  },
-);
+  }
+  assert.equal(process.env[key], "synthetic-key");
+});
 
 test("literal discovery recurses in scope and observes dirty and added files", async (t) => {
   if (!rg) return t.skip("rg required");

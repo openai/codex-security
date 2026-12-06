@@ -143,6 +143,10 @@ starting the scan. To use `--auth chatgpt`, select a provider configured for
 account authentication. A custom provider that requires its own key cannot
 honor that combination.
 
+When a native provider selects `MINIMAX_API_KEY`, the model worker receives
+it. Local Python workbench, inventory, dependency tracing, and Git target
+inspection helpers omit that variable from their child environments.
+
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
 `$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep this private home
@@ -411,17 +415,6 @@ implementation accepts `function` and remote `mcp` tool declarations. A named
 Hugging Face scan provider is deferred until the scanner and router can exchange
 the tools a complete scan requires. [Hugging Face's implementation notes](https://huggingface.co/docs/inference-providers/en/guides/gpt-oss#responses-api)
 and [request schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232).
-
-### MiniMax compatibility
-
-In compatibility testing with Codex 0.166.0, the default plugin-backed scan
-sent namespaced tools even with web search disabled. MiniMax's optional
-`code_mode_only` setup also sent a custom tool. MiniMax's global Responses
-schema lists only function tools.
-A named scan preset is deferred until plugin-backed scans are verified on both
-regional services. [MiniMax Codex setup guide](https://platform.minimax.io/docs/m-plan/codex),
-[global Responses reference](https://platform.minimax.io/docs/api-reference/responses-create),
-and [China Responses reference](https://platform.minimax.cn/docs/api-reference/responses-create).
 
 ### Amazon Bedrock
 
