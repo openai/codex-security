@@ -1,3 +1,7 @@
+import {
+  nativeRequest,
+  nativeTestTimeoutMs,
+} from "./support/native-request.js";
 import { codexFactory, completedEvents } from "./support/api-events.js";
 import { afterEach, expect, mock, test } from "bun:test";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
@@ -12,13 +16,9 @@ import { selectedScanEnvironment } from "../src/api.js";
 import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
-import { executablePathForSpawn, resolveCodexCommand } from "../src/runtime.js";
 import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
 import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
@@ -37,88 +37,8 @@ const { workerRuntimeSettings } = (await import(workerExecutorUrl)) as {
   }>;
 };
 
-const nativeTestTimeoutMs = Number(
-  process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? 30_000,
-);
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
-
-async function nativeRequest(
-  environment: Record<string, string>,
-  cwd: string,
-  args: string[],
-  method: string,
-  params: unknown,
-) {
-  const child = spawn(
-    executablePathForSpawn(resolveCodexCommand({}).command),
-    [...args, "app-server", "--stdio"],
-    {
-      cwd,
-      env: { PATH: process.env["PATH"], ...environment },
-      windowsHide: true,
-    },
-  );
-  const closed = once(child, "close");
-  const lines = createInterface({ input: child.stdout });
-  let stderr = "";
-  child.stderr.on("data", (chunk) => (stderr += chunk));
-  // Keep the child deadline inside the CI runner's per-test budget.
-  const probeTimeoutMs = nativeTestTimeoutMs / 2;
-  let timedOut = false;
-  let reply;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    // A descendant may retain stdout, so EOF cannot be the signal to stop reading.
-    lines.close();
-    child.kill("SIGKILL");
-  }, probeTimeoutMs);
-  const send = (message: unknown) =>
-    child.stdin.write(JSON.stringify(message) + "\n");
-  try {
-    send({
-      id: 1,
-      method: "initialize",
-      params: {
-        clientInfo: { name: "synthetic_provider_test", version: "1" },
-        capabilities: { experimentalApi: true },
-      },
-    });
-    for await (const line of lines) {
-      const response = JSON.parse(line);
-      if (response.error) throw new Error(JSON.stringify(response.error));
-      if (response.id === 1) {
-        send({ method: "initialized", params: {} });
-        send({ id: 2, method, params });
-      }
-      if (response.id === 2) {
-        reply = response;
-        break;
-      }
-    }
-  } finally {
-    lines.close();
-    // EOF lets the app-server shut down its workers before fixture cleanup.
-    child.stdin.end();
-    // Bun on Windows can keep these pipes open after the app-server process exits.
-    child.stdout.destroy();
-    child.stderr.destroy();
-    try {
-      await closed;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  if (timedOut) {
-    const phase = reply ? "shutdown" : "response";
-    throw new Error(
-      `Native ${method} probe timed out after ${probeTimeoutMs}ms waiting for ${phase}: ${stderr}`,
-    );
-  }
-  if (!reply)
-    throw new Error(`Native ${method} probe closed before replying: ${stderr}`);
-  return reply.result;
-}
 
 async function readProviderProfile(home: string, name: string) {
   return parseToml(await readFile(join(home, `${name}.config.toml`), "utf8"));
@@ -907,6 +827,7 @@ for (const mode of ["standard", "deep"] as const) {
           ? { [inactiveKey]: "synthetic-inactive-key" }
           : {};
       const inheritedEnvironment: Record<string, string> = {
+        CHEAPER_INFERENCE_API_KEY: "synthetic-retired-key",
         ...(_selection === "custom Codex key" ||
         _selection === "other external key" ||
         gatewayHeader
@@ -1060,9 +981,11 @@ for (const mode of ["standard", "deep"] as const) {
                     expect(status.data[0].tools).toHaveProperty(
                       "synthetic_environment",
                     );
+                    const child = JSON.parse(await readFile(report, "utf8"));
                     expect(
-                      JSON.parse(await readFile(report, "utf8")).recovered,
-                    ).toEqual(expectedWorkerEnvironment);
+                      child.inherited.CHEAPER_INFERENCE_API_KEY,
+                    ).toBeNull();
+                    expect(child.recovered).toEqual(expectedWorkerEnvironment);
                     const snapshot =
                       environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]!;
                     if (process.platform !== "win32")
@@ -1463,7 +1386,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     await writeFile(process.argv[2], JSON.stringify({
       inherited: Object.fromEntries([
         "SYNTHETIC_CUSTOM_API_KEY", "SYNTHETIC_CUSTOM_HEADER",
-        "SYNTHETIC_REQUIRED_KEY", "SYNTHETIC_UNUSED_KEY", "HF_TOKEN",
+        "SYNTHETIC_REQUIRED_KEY", "SYNTHETIC_UNUSED_KEY",
+        "CHEAPER_INFERENCE_API_KEY", "HF_TOKEN",
       ].map((name) => [name, process.env[name] ?? null])),
       recovered: settings.environment,
     }));
@@ -1604,6 +1528,7 @@ test.each([
                   SYNTHETIC_CUSTOM_HEADER: null,
                   SYNTHETIC_REQUIRED_KEY: null,
                   SYNTHETIC_UNUSED_KEY: null,
+                  CHEAPER_INFERENCE_API_KEY: null,
                   HF_TOKEN: null,
                 },
                 recovered: {
