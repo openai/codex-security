@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 from test_workbench_deep_scan import (
     DeepScan,
+    Worker,
     begin_target_scan,
     worker_paths,
 )
@@ -103,16 +104,11 @@ def test_native_usage_keeps_replaced_failed_canceled_attempts_and_descendants(
     target.mkdir()
     run = begin_target_scan(state, home, target, tmp_path / "scans")["deepScan"]
     worker_id = str(uuid.uuid4())
-    prompt, artifacts, _ = worker_paths(Path(run["scanDir"]), "discovery-1")
+    prompt, artifacts, result = worker_paths(Path(run["scanDir"]), "discovery-1")
     deep = DeepScan(state, home, run["scanId"], Path(run["scanDir"]))
-    mutation = dict(
-        worker_id=worker_id,
-        kind="discovery",
-        prompt_path=prompt,
-        artifact_dir=artifacts,
-    )
-    deep.upsert_worker(**mutation, status="running", attempt=3, thread_id="replacement")
-    deep.upsert_worker(**mutation, status="canceled", attempt=3, thread_id="replacement")
+    worker = Worker(worker_id, prompt, artifacts, result)
+    deep.upsert_worker(worker, status="running", attempt=3, thread_id="replacement")
+    deep.upsert_worker(worker, status="canceled", attempt=3, thread_id="replacement")
     # The writer release recorded these prior attempts and observed sessions.
     with sqlite3.connect(state / "workbench.sqlite3") as connection:
         connection.execute("PRAGMA foreign_keys = ON")
@@ -211,14 +207,8 @@ def test_acceptance_rejects_mutable_result_behind_checkpoint_head(tmp_path: Path
     worker_id = str(uuid.uuid4())
     prompt, artifacts, result = worker_paths(Path(run["scanDir"]), "discovery")
     deep = DeepScan(state, home, run["scanId"], Path(run["scanDir"]))
-    mutation = dict(
-        worker_id=worker_id,
-        kind="discovery",
-        prompt_path=prompt,
-        artifact_dir=artifacts,
-        attempt=1,
-    )
-    deep.upsert_worker(**mutation, status="running")
+    worker = Worker(worker_id, prompt, artifacts, result)
+    deep.upsert_worker(worker, status="running")
     draft = {"scanId": run["scanId"], "findings": [], "coverage": {"deferred": ["unresolved"]}}
     content = json.dumps(draft).encode()
     checkpoint = artifacts / "checkpoints" / f"{hashlib.sha256(content).hexdigest()}.json"
@@ -227,7 +217,7 @@ def test_acceptance_rejects_mutable_result_behind_checkpoint_head(tmp_path: Path
     (artifacts / "checkpoint-head.json").write_text(json.dumps({"checkpoint": checkpoint.name}))
     result.write_text(json.dumps({**draft, "coverage": {}}))
     with pytest.raises(subprocess.CalledProcessError) as failure:
-        deep.upsert_worker(**mutation, status="succeeded", result_path=result)
+        deep.upsert_worker(worker, status="succeeded", result_path=result)
     assert "does not match its current checkpoint head" in failure.value.stderr
     assert checkpoint.read_bytes() == content
 

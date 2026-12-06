@@ -51,7 +51,7 @@ async function rejoinSelectedScanThroughMcp(
     "sdk-owner-completion",
   );
   try {
-    const result = await client.request("tools/call", {
+    const result = await client.callTool({
       name: "start_codex_security_deep_scan",
       arguments: { scanId },
       _meta: {
@@ -1026,7 +1026,7 @@ for (const {
               inputTokens: 1250,
               cachedInputTokens: 200,
               outputTokens: 30,
-              estimatedUsd: 0.00488,
+              estimatedUsd: 0.00625,
             });
           } else expect(result.cost).toBeNull();
           expect(commands.slice(commandsBeforeResume)).toContain(

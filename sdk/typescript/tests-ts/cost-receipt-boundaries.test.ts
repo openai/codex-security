@@ -1,8 +1,8 @@
+import { costTracker } from "./support/usage-rollout.js";
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { ScanCostTracker } from "../src/cost.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "scan-receipt-window-",
@@ -14,6 +14,7 @@ function tokens(input: number) {
 test.each([
   "reset-gap",
   "no-reset",
+  "foreign-reset",
   "legacy-baseline",
   "receipt-baseline",
 ] as const)(
@@ -30,12 +31,13 @@ test.each([
       cumulative: number,
       id: string,
       timestamp = at,
+      turn = "owned-turn",
     ) => ({
       type: "token_usage_record",
       timestamp,
       payload: {
         thread_id: "owner",
-        turn_id: "owned-turn",
+        turn_id: turn,
         response_id: id,
         model: "gpt-5.6-sol",
         usage: tokens(usage),
@@ -61,6 +63,9 @@ test.each([
             },
           ]
         : []),
+      ...(scenario === "foreign-reset"
+        ? [receipt(50, 100, "prior", at, "other-turn")]
+        : []),
       ...(scenario === "receipt-baseline"
         ? [receipt(900, 900, "before", before)]
         : []),
@@ -80,9 +85,7 @@ test.each([
       path,
       records.map((x) => JSON.stringify(x) + "\n").join(""),
     );
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
+    const tracker = costTracker(home, {
       maxCostUsd: 0.003,
     });
     tracker.setAttributionReader(async () => ({
@@ -189,10 +192,7 @@ test.each([false, true])(
       path,
       records.map((x) => JSON.stringify(x) + "\n").join(""),
     );
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
-    });
+    const tracker = costTracker(home);
     tracker.setAttributionReader(async () => ({
       formatVersion: 1,
       executionThreadIds: ["worker"],
@@ -263,10 +263,7 @@ test.each([false, true])(
       second = join(home, "sessions", "z-second.jsonl");
     await writeFile(first, prefixFirst ? prefix : complete);
     await writeFile(second, prefixFirst ? complete : prefix);
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-5.6-sol",
-    });
+    const tracker = costTracker(home);
     tracker.start("owner");
     const python = spawnSync(
       Bun.which("python3") ?? "python",

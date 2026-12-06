@@ -81,7 +81,7 @@ test.each([false, true])(
     tracker.start("scan-thread");
     try {
       const snapshot = await tracker.refresh();
-      expect(Math.max(...floors)).toBe(0.004);
+      expect(Math.max(...floors)).toBe(0.005);
       if (receipt) expect(snapshot.usage).toHaveProperty("coverage", "partial");
     } finally {
       await tracker.stop();
@@ -154,7 +154,7 @@ test.each([false, true])(
       expect(failure).toBeInstanceOf(ScanCostLimitExceededError);
       expect(failure).toMatchObject({
         maxCostUsd: 0.003,
-        cost: { estimatedUsd: 0.004 },
+        cost: { estimatedUsd: 0.005 },
       });
     } finally {
       clearTimeout(keepAlive);

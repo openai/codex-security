@@ -103,6 +103,8 @@ def test_original_usage_turn_survives_join_and_coordinator_recovery(tmp_path: Pa
     other = run_workbench(
         state,
         "begin-deep-scan",
+        "--confirmed-concurrent-scan-id",
+        begun["scanId"],
         "--thread-id",
         "shared-parent",
         "--target-path",

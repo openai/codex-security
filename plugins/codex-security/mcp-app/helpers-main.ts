@@ -1,5 +1,12 @@
-import { fileURLToPath } from "node:url";
+export { resumeSelectedDeepScan } from "./src/deep-scan/finalization.js";
+export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+export {
+  parseCanonicalScanDraft,
+  readScanAuditDraft,
+  parseCurrentFindings,
+} from "./src/artifact-scan-draft.js";
 export {
   loadSealedContract,
   readSealedScanFile,
@@ -24,7 +31,6 @@ import { parseArgs } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveSecurityMdCommand } from "./src/helpers/resolve-security-md";
 import { decodePosixBytes } from "./src/helpers/posix-path";
-import { windowsBinding } from "./src/native";
 import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
@@ -39,13 +45,6 @@ import {
   stringifyJson,
 } from "./src/helpers/json";
 import { decodeUtf8 } from "./src/helpers/utf8";
-
-export {
-  parseCanonicalScanDraft,
-  readScanAuditDraft,
-  parseCurrentFindings,
-} from "./src/artifact-scan-draft.js";
-export { resumeSelectedDeepScan } from "./src/deep-scan/finalization.js";
 
 // Importing the bundled parser does not invoke its CLI adapter.
 const entryPath = import.meta.url.startsWith("file:")
@@ -63,12 +62,6 @@ if (
 
 function runHelper(): void {
   let commandLine = process.argv.slice(2);
-  if (process.platform === "win32") {
-    const original = windowsBinding().windowsArguments();
-    commandLine = original
-      .slice(original.length - commandLine.length)
-      .map((argument) => argument.toString("utf16le"));
-  }
   let posixHome = process.env.HOME;
   if (commandLine[0] === "--helper") {
     if (process.platform === "win32") {

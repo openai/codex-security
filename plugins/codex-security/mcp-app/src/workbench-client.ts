@@ -33,6 +33,7 @@ export async function scanRoot(): Promise<string> {
 interface WorkbenchOptions {
   isolatedPython?: boolean;
   withExecutionSettings?: boolean;
+  signal?: AbortSignal;
 }
 
 export async function runWorkbench(
@@ -83,6 +84,7 @@ function workbenchTimeout(args: string[]): number {
     "get-workspace",
     "inspect-setup",
     "list-findings",
+    "prepare-scan-draft",
     "preserve-scan-results",
     "recover-scan-results",
     "request-finding-remediation",
@@ -126,6 +128,7 @@ async function executeWorkbench(
       encoding: "utf8" as const,
       maxBuffer: Infinity,
       timeout,
+      signal: options.signal,
     },
   );
   execution.child.stdin!.on("error", () => {

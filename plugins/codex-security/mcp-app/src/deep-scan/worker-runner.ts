@@ -11,11 +11,15 @@ import {
   DeepScanNonRetryableError,
   confirmedOwnershipChange,
 } from "./errors.js";
-import { renderDiscoveryPrompt } from "./templates.js";
+import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
 import {
   writeWorkerUsageReceipt,
   type WorkerUsageReceipt,
 } from "./usage-receipt.js";
+import {
+  isMissingWorkerResult,
+  standardScanCompletionContinuation,
+} from "./worker-recovery.js";
 import type {
   CodexWorkerExecutor,
   CodexWorkerDiagnostic,
@@ -62,6 +66,7 @@ type FinalAttemptStatus = "succeeded" | "failed" | "canceled";
 type WorkerAttemptOutcome =
   | {
       status: "validated";
+      result: ScanDraftInput;
       attempt: number;
       threadId?: string;
       finish: (status: FinalAttemptStatus) => Promise<void>;
@@ -73,7 +78,7 @@ type WorkerAttemptOutcome =
       threadId?: string;
       replaceableFailureKind?: DeepScanReplaceableFailureKind;
     }
-  | { status: "canceled" };
+  | { status: "canceled"; validated: boolean };
 
 /** Owns prompt rendering, retries, validation, and persistence for each worker. */
 export class DeepScanWorkerRunner {
@@ -88,7 +93,6 @@ export class DeepScanWorkerRunner {
     const workerRoot = join(artifacts.workersRoot, workerLabel);
     const artifactDir = join(workerRoot, "output");
     const promptPath = join(workerRoot, "prompt.md");
-    const promptRoot = join(workerRoot, "prompts");
     const resultPath = join(artifactDir, "result.json");
     await fs.mkdir(artifactDir, { recursive: true });
     const feedbackPath = join(
@@ -118,7 +122,7 @@ export class DeepScanWorkerRunner {
       feedback,
     );
     await writePrivateFile(promptPath, basePrompt);
-    await this.options.store.updateWorker({
+    const worker: DeepScanWorkerMutation = {
       id: workerId,
       scanId: run.scanId,
       kind: "discovery",
@@ -126,31 +130,22 @@ export class DeepScanWorkerRunner {
       promptPath,
       artifactDir,
       attempt: 1,
-    });
-    let discoveryResult: ScanDraftInput | undefined;
-    const outcome = await this.runWorkerWithRetries({
-      workerId,
+    };
+    await this.options.store.updateWorker(worker);
+    const outcome = await this.runAttempts(
+      worker,
       workerLabel,
-      promptPath,
-      promptRoot,
-      artifactDir,
-      validate: async () => {
-        discoveryResult = await validateDiscoveryArtifacts(
-          artifacts,
-          resultPath,
-          run.scanId,
-          run,
-        );
-      },
-    });
-    if (!discoveryResult) {
-      await fs.rm(resultPath, { force: true });
-    }
-    if (outcome.status === "failed") {
-      return { ...outcome, workerId };
-    }
-    if (outcome.status === "canceled") {
-      return { status: "canceled", workerId };
+      resultPath,
+      feedback,
+    );
+    if (outcome.status !== "validated") {
+      // Cancellation can arrive after validation. Preserve that completed artifact.
+      if (outcome.status === "failed" || !outcome.validated) {
+        await fs.rm(resultPath, { force: true });
+      }
+      return outcome.status === "failed"
+        ? { ...outcome, workerId }
+        : { status: "canceled", workerId };
     }
 
     let finalStatus: FinalAttemptStatus = "failed";
@@ -158,20 +153,12 @@ export class DeepScanWorkerRunner {
     try {
       if (this.options.signal.aborted) {
         finalStatus = "canceled";
-        await this.cancelAttempt(
-          { workerId, promptPath, artifactDir },
-          outcome.attempt,
-          outcome.threadId,
-        );
+        await this.cancelAttempt(worker, outcome.attempt, outcome.threadId);
         return { status: "canceled", workerId };
       }
       persisted = await this.options.store.updateWorker({
-        id: workerId,
-        scanId: run.scanId,
-        kind: "discovery",
+        ...worker,
         status: "succeeded",
-        promptPath,
-        artifactDir,
         attempt: outcome.attempt,
         threadId: outcome.threadId,
         resultManifestPath: resultPath,
@@ -211,41 +198,41 @@ export class DeepScanWorkerRunner {
         id: workerId,
         artifactDir,
         resultPath: persisted.acceptedResultPath ?? resultPath,
-        result: discoveryResult!,
+        result: outcome.result,
         attempt: persisted.attempt,
       },
     };
   }
 
-  private async runWorkerWithRetries(input: {
-    workerId: string;
-    workerLabel: string;
-    promptPath: string;
-    promptRoot: string;
-    artifactDir: string;
-    validate: () => Promise<void>;
-  }): Promise<WorkerAttemptOutcome> {
-    const { run, signal } = this.options;
+  private async runAttempts(
+    worker: DeepScanWorkerMutation,
+    workerLabel: string,
+    resultPath: string,
+    feedbackPath?: string,
+  ): Promise<WorkerAttemptOutcome> {
+    const { artifacts, run, signal } = this.options;
+    const { id: workerId, scanId, kind, artifactDir, promptPath } = worker;
+    const identity = { scanId, workerId, kind };
     const maximumAttempts = this.options.retryDelaysMs.length + 1;
     let resumableThreadId: string | undefined;
     let continuationPrompt: string | undefined;
     let lastThreadId: string | undefined;
-    let executionPromptPath = input.promptPath;
+    let executionPromptPath = promptPath;
     for (let attempt = 1; ; attempt += 1) {
-      if (signal.aborted) {
-        return await this.cancelAttempt(input, attempt, lastThreadId);
-      }
+      let outcome: WorkerAttemptOutcome["status"] = "failed";
+      let draft: ScanDraftInput | undefined;
+      const cancel = async (threadId: string | undefined) => {
+        outcome = "canceled";
+        await this.cancelAttempt(worker, attempt, threadId);
+        return { status: "canceled", validated: Boolean(draft) } as const;
+      };
+      if (signal.aborted) return await cancel(lastThreadId);
       let validationStarted = false;
-      let validationCompleted = false;
       let activeThreadId = resumableThreadId;
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
       const baseMutation: DeepScanWorkerMutation = {
-        id: input.workerId,
-        scanId: run.scanId,
-        kind: "discovery",
+        ...worker,
         status: "running",
-        promptPath: input.promptPath,
-        artifactDir: input.artifactDir,
         attempt,
         threadId: resumableThreadId,
       };
@@ -255,14 +242,11 @@ export class DeepScanWorkerRunner {
       let attribution: WorkerAttribution = { attemptId };
       let startLogged = false;
       let finishedAt: number | undefined;
-      let outcome: "validated" | "failed" | "canceled" = "failed";
       const receipt: WorkerUsageReceipt = {
         schemaVersion: 1,
         source: "codex_sdk",
         usageScope: "thread_cumulative",
-        scanId: run.scanId,
-        workerId: input.workerId,
-        kind: "discovery",
+        ...identity,
         attemptId,
         attempt,
         resumed: resumableThreadId !== undefined,
@@ -277,9 +261,7 @@ export class DeepScanWorkerRunner {
         startLogged = true;
         this.log({
           event: "worker_started",
-          scanId: run.scanId,
-          workerId: input.workerId,
-          kind: "discovery",
+          ...identity,
           attempt,
           ...attribution,
           timestamp: receipt.startedAt,
@@ -300,9 +282,7 @@ export class DeepScanWorkerRunner {
         } catch (error) {
           this.log({
             event: "worker_usage_unavailable",
-            scanId: run.scanId,
-            workerId: input.workerId,
-            kind: "discovery",
+            ...identity,
             attempt,
             ...attribution,
             reason: `Could not retain worker usage: ${error instanceof Error ? error.message : String(error)}`,
@@ -319,9 +299,7 @@ export class DeepScanWorkerRunner {
         const finished = finishedAt ?? this.options.clock.now();
         this.log({
           event: "worker_finished",
-          scanId: run.scanId,
-          workerId: input.workerId,
-          kind: "discovery",
+          ...identity,
           attempt,
           ...attribution,
           ...(activeThreadId ? { threadId: activeThreadId } : {}),
@@ -343,7 +321,7 @@ export class DeepScanWorkerRunner {
           workerUsageDirectory: run.workerUsageDirectory,
           kind: "discovery",
           promptPath: executionPromptPath,
-          workingDirectory: input.artifactDir,
+          workingDirectory: artifactDir,
           subagents: run.config.subagents,
           signal,
           onNonRetryableError: (error) => {
@@ -363,15 +341,20 @@ export class DeepScanWorkerRunner {
           },
           resumeThreadId: resumableThreadId,
           continuationPrompt:
-            resumePrompt && run.severityRubric
-              ? `${resumePrompt}\nApply the saved rubric when assigning severity.\n${JSON.stringify({ severityRubric: run.severityRubric })}`
-              : resumePrompt,
+            resumePrompt &&
+            [
+              resumePrompt,
+              reviewInstructions(run.severityRubric, feedbackPath),
+              ...(run.severityRubric
+                ? [JSON.stringify({ severityRubric: run.severityRubric })]
+                : []),
+            ].join("\n"),
           artifactContext: {
-            root: input.artifactDir,
+            root: artifactDir,
             layout: "worker",
             discoveryBoard: {
-              root: this.options.artifacts.peerNotesRoot,
-              author: input.workerLabel,
+              root: artifacts.peerNotesRoot,
+              author: workerLabel,
             },
           },
           onAttribution: (value) => {
@@ -395,9 +378,7 @@ export class DeepScanWorkerRunner {
             await persistUsage();
             this.log({
               event: "worker_thread_started",
-              scanId: run.scanId,
-              workerId: input.workerId,
-              kind: "discovery",
+              ...identity,
               attempt,
               threadId,
             });
@@ -411,29 +392,30 @@ export class DeepScanWorkerRunner {
         await persistUsage();
         signal.throwIfAborted();
         validationStarted = true;
-        try {
-          await input.validate();
-        } catch (validationError) {
+        // Keep the validation promise boundary so a pending abort can precede acceptance.
+        draft = await validateDiscoveryArtifacts(
+          artifacts,
+          resultPath,
+          scanId,
+          run,
+        ).catch((validationError) => {
           throw withWorkerDiagnostics(validationError, result.diagnostics);
-        }
-        validationCompleted = true;
+        });
         signal.throwIfAborted();
         if (terminalFailure) return terminalFailure;
         outcome = "validated";
         return {
           status: "validated",
+          result: draft,
           finish: finishAttempt,
           attempt,
-          threadId: result.threadId ?? activeThreadId,
+          threadId: activeThreadId,
         };
       } catch (error) {
         finishedAt = this.options.clock.now();
         if (confirmedOwnershipChange(error, run.scanId)) throw error;
         if (terminalFailure) return terminalFailure;
-        if (signal.aborted) {
-          outcome = "canceled";
-          return await this.cancelAttempt(input, attempt, activeThreadId);
-        }
+        if (signal.aborted) return await cancel(activeThreadId);
         const normalized = asError(error);
         const retryable = !(normalized instanceof DeepScanNonRetryableError);
         if (!retryable || attempt === maximumAttempts) {
@@ -471,9 +453,9 @@ export class DeepScanWorkerRunner {
         });
         if (
           validationStarted &&
-          !validationCompleted &&
+          !draft &&
           activeThreadId &&
-          isMissingWorkerResult(normalized, input.artifactDir)
+          isMissingWorkerResult(normalized, artifactDir)
         ) {
           // A missing result does not establish whether source review finished.
           // Resume the conversation to finish review or save blocked progress.
@@ -485,12 +467,13 @@ export class DeepScanWorkerRunner {
         } else {
           resumableThreadId = undefined;
           continuationPrompt = undefined;
-          await this.archiveWorkerAttempt(input.artifactDir, attempt);
-          if (validationStarted && !validationCompleted) {
+          await this.archiveWorkerAttempt(artifactDir, attempt);
+          if (validationStarted && !draft) {
             executionPromptPath = await writeValidationRetryPrompt({
-              basePromptPath: input.promptPath,
+              basePromptPath: promptPath,
               destinationPath: join(
-                input.promptRoot,
+                dirname(promptPath),
+                "prompts",
                 `attempt-${String(attempt + 1).padStart(2, "0")}.md`,
               ),
               failedAttempt: attempt,
@@ -505,9 +488,7 @@ export class DeepScanWorkerRunner {
         );
         this.log({
           event: "worker_retry_scheduled",
-          scanId: run.scanId,
-          workerId: input.workerId,
-          kind: "discovery",
+          ...identity,
           attempt,
           count: delayMs,
           reason: deepScanErrorMessage(normalized),
@@ -515,9 +496,7 @@ export class DeepScanWorkerRunner {
         try {
           await this.options.clock.sleep(delayMs, signal);
         } catch (sleepError) {
-          if (signal.aborted) {
-            return await this.cancelAttempt(input, attempt, activeThreadId);
-          }
+          if (signal.aborted) return await cancel(activeThreadId);
           throw sleepError;
         }
       } finally {
@@ -545,30 +524,22 @@ export class DeepScanWorkerRunner {
     );
   }
 
-  private async cancelAttempt(
-    input: Pick<
-      Parameters<DeepScanWorkerRunner["runWorkerWithRetries"]>[0],
-      "workerId" | "promptPath" | "artifactDir"
-    >,
+  private cancelAttempt(
+    worker: DeepScanWorkerMutation,
     attempt: number,
     threadId: string | undefined,
-  ): Promise<WorkerAttemptOutcome> {
+  ) {
     const coordinatorShutdown =
       this.options.signal.reason === "mcp_transport_closed";
-    await this.options.store.updateWorker({
-      id: input.workerId,
-      scanId: this.options.run.scanId,
-      kind: "discovery",
+    return this.options.store.updateWorker({
+      ...worker,
       status: "canceled",
-      promptPath: input.promptPath,
-      artifactDir: input.artifactDir,
       attempt,
       threadId,
       ...(coordinatorShutdown
         ? { error: "coordinator_shutdown: mcp_transport_closed" }
         : {}),
     });
-    return { status: "canceled" };
   }
 }
 
@@ -603,31 +574,6 @@ function withWorkerDiagnostics(
     writable: false,
   });
   return combined;
-}
-
-function isMissingWorkerResult(error: Error, artifactDir: string): boolean {
-  const diagnosed = error as NodeJS.ErrnoException;
-  const original =
-    (diagnosed.code === "artifact_tool_failed" ||
-      diagnosed.code === "worker_error") &&
-    error.cause instanceof Error
-      ? (error.cause as NodeJS.ErrnoException)
-      : diagnosed;
-  return (
-    original.code === "ENOENT" &&
-    original.path === join(artifactDir, "result.json")
-  );
-}
-
-function standardScanCompletionContinuation(attempt: number): string {
-  return [
-    `Continue the existing Standard security scan after attempt ${attempt} ended without its semantic result.`,
-    "Preserve completed source analysis and finish any remaining review before submitting complete:true with",
-    "record_codex_security_scan_draft({ scanId, complete, scope?, threatModel?, findings, reviewState }).",
-    "If source access or execution blocks the audit, save complete:false with the blocker in reviewState.deferred and stop.",
-    "If the tool rejects the arguments, correct them and retry the same submission until it succeeds.",
-    "Return immediately after the submission succeeds.",
-  ].join("\n");
 }
 
 function transientExecutionContinuation(attempt: number): string {

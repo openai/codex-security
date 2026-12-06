@@ -1,24 +1,22 @@
 """Check released Deep Scan histories retain their saved work during upgrades."""
 
-from contextlib import closing
-
 import pytest
 from test_workbench_setup_and_migrations import (
     EXPECTED_MIGRATIONS,
     SCHEMA,
     apply_historical_migrations,
-    create_historical_database,
+    historical_database,
     insert_historical_row,
     insert_legacy_scan,
 )
+from workbench_db import apply_migrations
 
 
-@pytest.mark.parametrize("version", [48, 50, 77])
+@pytest.mark.parametrize("version", [48, 50, 77, 86])
 def test_reader_relocates_writer_context_before_repairing_its_own_history(version: int) -> None:
     name = "preserve original deep scan discovery context"
     timestamp = "2026-10-01T00:00:00Z"
-    db, migrate = create_historical_database(min(version, 73))
-    with closing(db):
+    with historical_database(min(version, 73)) as db:
         apply_historical_migrations(
             db,
             (
@@ -31,16 +29,16 @@ def test_reader_relocates_writer_context_before_repairing_its_own_history(versio
             timestamp,
         )
         for _ in range(2):
-            migrate(db)
+            apply_migrations(db)
             assert [
                 tuple(row)
                 for row in db.execute(
                     "SELECT version, name FROM schema_migrations ORDER BY version"
                 )
-            ] == [*EXPECTED_MIGRATIONS, (86, name)]
+            ] == [*EXPECTED_MIGRATIONS, (88, name)]
             assert (
                 db.execute(
-                    "SELECT applied_at FROM schema_migrations WHERE version = 86"
+                    "SELECT applied_at FROM schema_migrations WHERE version = 88"
                 ).fetchone()[0]
                 == timestamp
             )
@@ -48,17 +46,28 @@ def test_reader_relocates_writer_context_before_repairing_its_own_history(versio
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("first_preview", [63, 64, 67, 73])
+@pytest.mark.parametrize("first_preview", [63, 64, 67, 73, 82])
 def test_durable_recovery_preview_preserves_receipts_and_saved_input(first_preview: int) -> None:
     preview = tuple(
-        (version - 82 + first_preview, name, sql)
+        (version - 83 + first_preview, name, sql)
         for version, name, sql in SCHEMA.MIGRATIONS
-        if 82 <= version <= 85
+        if 83 <= version <= 86
     )
-    db, migrate = create_historical_database(first_preview)
-    with closing(db):
+    with historical_database(first_preview) as db:
         timestamp = "2026-10-01T00:00:00Z"
         apply_historical_migrations(db, preview, timestamp)
+        if first_preview == 82:
+            apply_historical_migrations(
+                db,
+                [
+                    (
+                        86,
+                        "preserve original deep scan discovery context",
+                        "ALTER TABLE deep_scan_runs ADD COLUMN discovery_user_context TEXT;",
+                    )
+                ],
+                timestamp,
+            )
         insert_historical_row(db, "workspaces", timestamp, id="legacy-workspace")
         insert_legacy_scan(db, timestamp, mode="deep")
         db.execute(
@@ -72,13 +81,20 @@ def test_durable_recovery_preview_preserves_receipts_and_saved_input(first_previ
         )
         db.execute("UPDATE schema_migrations SET applied_at = ? WHERE version >= 63", (timestamp,))
         for _ in range(2):
-            migrate(db)
+            apply_migrations(db)
             assert [
                 tuple(row)
                 for row in db.execute(
-                    "SELECT version, name, applied_at FROM schema_migrations WHERE version BETWEEN 82 AND 85 ORDER BY version"
+                    "SELECT version, name, applied_at FROM schema_migrations WHERE version BETWEEN 83 AND 86 ORDER BY version"
                 )
-            ] == [(version + 82 - first_preview, name, timestamp) for version, name, _ in preview]
+            ] == [(version + 83 - first_preview, name, timestamp) for version, name, _ in preview]
+            if first_preview == 82:
+                assert (
+                    db.execute(
+                        "SELECT applied_at FROM schema_migrations WHERE version = 88"
+                    ).fetchone()[0]
+                    == timestamp
+                )
             assert tuple(
                 db.execute(
                     "SELECT finalization_input_json, usage_owner_json, execution_settings_json, worker_usage_gap "
@@ -126,49 +142,51 @@ def test_local_cache_upgrade_preserves_deep_scan_migration_history(
         for version, name in enumerate(previous_migrations, 54)
         if published or historical_version(version) <= legacy_version
     )
-    connection, apply_migrations = create_historical_database(1, historical)
-    connection.execute(
-        "INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at) "
-        "VALUES ('finding', 'fingerprint', 'rule', 'anchor', 'created', 'updated')"
-    )
-    connection.execute(
-        "INSERT INTO finding_embeddings (finding_id, model, vector_json) "
-        "VALUES ('finding', 'service-model', '[1, 0]')"
-    )
-    recorded = {
-        row["name"]: row["applied_at"]
-        for row in connection.execute("SELECT name, applied_at FROM schema_migrations")
-    }
-    original_tables = {
-        name: [tuple(column)[1:] for column in connection.execute(f"PRAGMA table_info({name})")]
-        for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        if name.startswith("deep_scan_")
-    }
-    connection.commit()
-    for _ in range(2):
-        apply_migrations(connection)
-        assert [
-            tuple(row) for row in connection.execute("SELECT version, name FROM schema_migrations")
-        ] == EXPECTED_MIGRATIONS
-        for row in connection.execute("SELECT name, applied_at FROM schema_migrations"):
-            if row["name"] in recorded:
-                assert row["applied_at"] == recorded[row["name"]]
-        for name, columns in original_tables.items():
-            upgraded_columns = [
-                tuple(column)[1:] for column in connection.execute(f"PRAGMA table_info({name})")
-            ]
-            assert all(column in upgraded_columns for column in columns)
-        assert any(
-            row["name"] == "execution_settings_json" and row["type"] == "TEXT"
-            for row in connection.execute("PRAGMA table_info(deep_scan_runs)")
+    with historical_database(1, historical) as connection:
+        connection.execute(
+            "INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at) "
+            "VALUES ('finding', 'fingerprint', 'rule', 'anchor', 'created', 'updated')"
         )
-        assert dict(connection.execute("SELECT * FROM finding_embeddings").fetchone()) == {
-            "finding_id": "finding",
-            "model": "service-model",
-            "vector_json": "[1, 0]",
-            "cache_key": None,
+        connection.execute(
+            "INSERT INTO finding_embeddings (finding_id, model, vector_json) "
+            "VALUES ('finding', 'service-model', '[1, 0]')"
+        )
+        recorded = {
+            row["name"]: row["applied_at"]
+            for row in connection.execute("SELECT name, applied_at FROM schema_migrations")
         }
-        assert (
-            connection.execute("SELECT COUNT(*) FROM local_finding_embeddings").fetchone()[0] == 0
-        )
-        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        original_tables = {
+            name: [tuple(column)[1:] for column in connection.execute(f"PRAGMA table_info({name})")]
+            for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            if name.startswith("deep_scan_")
+        }
+        connection.commit()
+        for _ in range(2):
+            apply_migrations(connection)
+            assert [
+                tuple(row)
+                for row in connection.execute("SELECT version, name FROM schema_migrations")
+            ] == EXPECTED_MIGRATIONS
+            for row in connection.execute("SELECT name, applied_at FROM schema_migrations"):
+                if row["name"] in recorded:
+                    assert row["applied_at"] == recorded[row["name"]]
+            for name, columns in original_tables.items():
+                upgraded_columns = [
+                    tuple(column)[1:] for column in connection.execute(f"PRAGMA table_info({name})")
+                ]
+                assert all(column in upgraded_columns for column in columns)
+            assert any(
+                row["name"] == "execution_settings_json" and row["type"] == "TEXT"
+                for row in connection.execute("PRAGMA table_info(deep_scan_runs)")
+            )
+            assert dict(connection.execute("SELECT * FROM finding_embeddings").fetchone()) == {
+                "finding_id": "finding",
+                "model": "service-model",
+                "vector_json": "[1, 0]",
+                "cache_key": None,
+            }
+            assert (
+                connection.execute("SELECT COUNT(*) FROM local_finding_embeddings").fetchone()[0]
+                == 0
+            )
+            assert connection.execute("PRAGMA foreign_key_check").fetchall() == []

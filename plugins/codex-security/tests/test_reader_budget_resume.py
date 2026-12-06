@@ -148,7 +148,7 @@ def test_reader_budget_cost_preserves_unknown_totals(reader_command, tmp_path, c
         assert public["cost"] == BUDGET_COST
         assert saved["cost"] == BUDGET_COST
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["sealedAt"]
+    assert manifest["scan"]["artifacts"]
 
 
 @pytest.mark.parametrize(
@@ -192,7 +192,7 @@ api["main"]()
     assert cut.returncode == 86, cut.stderr
     manifest_path = scan_dir / "scan-manifest.json"
     manifest = json.loads(manifest_path.read_text())
-    assert manifest["scan"]["sealedAt"]
+    assert manifest["scan"]["artifacts"]
     assert manifest["scan"]["artifacts"]
     database = state_dir / "workbench.sqlite3"
     with sqlite3.connect(database) as connection:
@@ -273,7 +273,7 @@ def test_normal_seal_cannot_be_committed_as_budget_completion(
     if budget_seal:
         workbench_api["complete_budget_exhausted_scan"](workbench_db, args)
         assert workbench_db.execute("SELECT status FROM scans").fetchone()[0] == "complete"
-        coverage = json.loads((scan.scan_dir / "coverage.json").read_text())
+        coverage = workbench_test_support.read_review_state(workbench_db, scan.scan_dir)
         assert "completeness" not in coverage
         assert any(item["id"] == "scan-cost-limit" for item in coverage["deferred"])
     else:

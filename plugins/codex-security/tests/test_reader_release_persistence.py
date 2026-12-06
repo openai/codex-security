@@ -84,37 +84,27 @@ def test_legacy_execution_defers_new_persistence(tmp_path: Path, version: str) -
     stages = {"begin": introduced_metadata(state, scan_dir)}
     workers = []
     for index in range(2):
-        worker, prompt, artifacts, result = deep.dispatch_discovery_worker(
+        worker = deep.dispatch_discovery_worker(
             name=f"discovery-{index}",
             succeed=False,
         )
         deep.upsert_worker(
-            worker_id=worker,
-            kind="discovery",
+            worker,
             status="running",
-            prompt_path=prompt,
-            artifact_dir=artifacts,
             attempt=2,
             thread_id=f"replacement-{index}",
         )
-        result.write_text("{}\n")
+        worker.result.write_text("{}\n")
         deep.upsert_worker(
-            worker_id=worker,
-            kind="discovery",
+            worker,
             status="succeeded",
-            prompt_path=prompt,
-            artifact_dir=artifacts,
             attempt=2,
             thread_id=f"replacement-{index}",
-            result_path=result,
+            result_path=worker.result,
         )
-        workers.append(worker)
+        workers.append(worker.id)
     stages["discovery"] = introduced_metadata(state, scan_dir)
-    committed = deep.record_iteration(
-        name="dedup-1",
-        input_worker_ids=workers,
-        new_findings_count=0,
-    )
+    committed = deep.record_iteration(workers, no_new_streak=2)["deepScan"]
     stages["merge"] = introduced_metadata(state, scan_dir)
     assert committed["noNewStreak"] == 2
     assert [item["discoveryWorkerId"] for item in committed["dedupInputs"]] == workers
@@ -153,7 +143,7 @@ def test_upgraded_context_schema_rejects_creation_before_mutation(tmp_path: Path
     next_target.mkdir()
     scan_root = tmp_path / "scans"
     environment = {"CODEX_HOME": str(tmp_path / "home")}
-    run_workbench(
+    existing = run_workbench(
         state,
         "begin-deep-scan",
         "--thread-id",
@@ -172,6 +162,8 @@ def test_upgraded_context_schema_rejects_creation_before_mutation(tmp_path: Path
     rejected = run_workbench(
         state,
         "begin-deep-scan",
+        "--confirmed-concurrent-scan-id",
+        existing["deepScan"]["scanId"],
         "--thread-id",
         "reader-owner",
         "--target-path",

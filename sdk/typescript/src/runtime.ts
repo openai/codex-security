@@ -17,7 +17,12 @@ import {
   PLUGIN_PYTHON_READY,
 } from "./plugin-python-probe.js";
 import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
-import { abortable, gitProtectionRoots, resolveTargetPath } from "./targets.js";
+import {
+  abortable,
+  gitProtectionRoots,
+  pathAncestors,
+  resolveTargetPath,
+} from "./targets.js";
 import type { AbsolutePath } from "./config-path.js";
 import { isNonEmptyString, notify } from "./value.js";
 import {
@@ -99,7 +104,7 @@ import {
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import {
   campaignExecutable,
   inspectTrustedExecutable,
@@ -159,6 +164,7 @@ const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
   "FIREWORKS_API_KEY",
+  // Existing installations may still export the retired provider's key.
   "CHEAPER_INFERENCE_API_KEY",
   "HF_TOKEN",
 ]);
@@ -192,8 +198,6 @@ try:
 except (module["ContractError"], OSError) as error:
     raise SystemExit(str(error))
 `.trim();
-const WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX = "CODEX_SECURITY_ACL_COMPLETE:";
-const WINDOWS_CREDENTIAL_DESCENDANTS_CHANGED_EXIT_CODE = 2;
 
 export interface PluginInstall {
   pluginRoot: string;
@@ -341,24 +345,14 @@ export async function prepareCodexSecurityCredentialHome(
   }
 }
 
-/**
- * Re-verify the credential home before every use.
- *
- * Durable cross-process `(st_dev, st_ino)` pins are deferred: there is no
- * workbench row for credential homes, and path+mode+trusted-ancestry checks on
- * each use already close the cross-user rename/replace class. Lock acquisition
- * still pins identity for the duration of a single lock session.
- */
+/** Check the selected home and preserve its identity during lock operations. */
 export async function requireSecureCredentialHome(
   path: string,
-  options: Parameters<typeof requirePrivateDirectory>[3] & {
+  options: {
     metadata?: BigIntStats;
-    expectedDevice?: bigint;
-    expectedInode?: bigint;
-    validateWindowsAcl?: boolean;
+    expected?: BigIntStats;
   } = {},
 ): Promise<BigIntStats> {
-  const platform = options.platform ?? process.platform;
   let metadata = options.metadata;
   if (metadata === undefined) {
     try {
@@ -378,10 +372,7 @@ export async function requireSecureCredentialHome(
   const canonical = await realpath(path);
   requireModelSafeOutputDir(canonical);
   const canonicalMetadata = await lstat(canonical, { bigint: true });
-  if (
-    canonicalMetadata.dev !== metadata.dev ||
-    canonicalMetadata.ino !== metadata.ino
-  ) {
+  if (!sameInode(canonicalMetadata, metadata)) {
     throw new OutputDirectoryError(
       `Codex Security credential home was replaced: ${canonical}`,
     );
@@ -392,930 +383,23 @@ export async function requireSecureCredentialHome(
       `Codex Security credential home is not a directory: ${path}`,
     );
   }
-  if (
-    options.expectedDevice !== undefined &&
-    options.expectedInode !== undefined &&
-    (metadata.dev !== options.expectedDevice ||
-      metadata.ino !== options.expectedInode)
-  ) {
+  if (options.expected && !sameInode(metadata, options.expected)) {
     throw new OutputDirectoryError(
       `Codex Security credential home was replaced: ${canonical}`,
     );
   }
-  if (platform !== "win32" || options.validateWindowsAcl !== false) {
-    await requirePrivateCredentialHome(
-      { mode: Number(metadata.mode), uid: Number(metadata.uid) },
-      canonical,
-      {
-        platform,
-        secureWindowsHome: options.secureWindowsHome,
-      },
-    );
-  }
-  if (platform !== "win32") {
-    await requireSecureOutputAncestry(canonical);
-  }
+  requirePrivateOutputDirectory(
+    { mode: Number(metadata.mode), uid: Number(metadata.uid) },
+    canonical,
+  );
+  await requireSecureOutputAncestry(canonical);
   return metadata;
-}
-
-export async function requirePrivateCredentialHome(
-  metadata: Pick<Stats, "mode" | "uid">,
-  path: string,
-  options: Parameters<typeof requirePrivateDirectory>[3] = {},
-): Promise<void> {
-  await requirePrivateDirectory(metadata, path, "credential home", options);
 }
 
 export async function preparePolicyOutputDirectory(
   path: string,
-  options: Parameters<typeof requirePrivateDirectory>[3] = {},
 ): Promise<void> {
-  const metadata = await lstat(path);
-  if ((options.platform ?? process.platform) !== "win32") {
-    requireOutputDirectoryOwnership(metadata, path);
-    return;
-  }
-  await requirePrivateDirectory(
-    metadata,
-    path,
-    "policy output directory",
-    options,
-  );
-}
-
-export async function requirePrivateDirectory(
-  metadata: Pick<Stats, "mode" | "uid">,
-  path: string,
-  description: string,
-  options: {
-    platform?: NodeJS.Platform;
-    secureWindowsHome?: (path: string) => Promise<void>;
-  } = {},
-): Promise<void> {
-  if ((options.platform ?? process.platform) !== "win32") {
-    requirePrivateOutputDirectory(metadata, path);
-    return;
-  }
-
-  try {
-    await (options.secureWindowsHome ?? secureWindowsCredentialHome)(path);
-  } catch (error) {
-    const detail = windowsCredentialAclFailure(error);
-    throw new OutputDirectoryError(
-      `Unable to create a private Windows ${description}: ${path}${detail}`,
-      { cause: error },
-    );
-  }
-}
-
-function windowsCredentialAclFailure(error: unknown): string {
-  const stderr =
-    typeof error === "object" && error !== null && "stderr" in error
-      ? error.stderr
-      : undefined;
-  const detail =
-    typeof stderr === "string" && stderr.trim() !== ""
-      ? stderr
-      : errorMessage(error);
-  const normalized = errorMessage(detail).replace(/\s+/gu, " ").trim();
-  return normalized === "" ? "" : `. ${normalized}`;
-}
-
-const WINDOWS_SYSTEM_SID = "S-1-5-18";
-const WINDOWS_ADMINISTRATORS_SID = "S-1-5-32-544";
-const WINDOWS_TRUSTED_INSTALLER_SID =
-  "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-const WINDOWS_LOCAL_SERVICE_SID = "S-1-5-19";
-const WINDOWS_NETWORK_SERVICE_SID = "S-1-5-20";
-const WINDOWS_EVERYONE_SID = "S-1-1-0";
-const WINDOWS_AUTHENTICATED_USERS_SID = "S-1-5-11";
-const WINDOWS_USERS_SID = "S-1-5-32-545";
-const WINDOWS_CREATOR_OWNER_SID = "S-1-3-0";
-const WINDOWS_CREATOR_GROUP_SID = "S-1-3-1";
-const WINDOWS_OWNER_RIGHTS_SID = "S-1-3-4";
-const WINDOWS_ALL_APPLICATION_PACKAGES_SID = "S-1-15-2-1";
-const WINDOWS_PRINCIPAL_ALIASES: Readonly<Record<string, string>> = {
-  SY: WINDOWS_SYSTEM_SID,
-  BA: WINDOWS_ADMINISTRATORS_SID,
-  LS: WINDOWS_LOCAL_SERVICE_SID,
-  NS: WINDOWS_NETWORK_SERVICE_SID,
-  WD: WINDOWS_EVERYONE_SID,
-  AU: WINDOWS_AUTHENTICATED_USERS_SID,
-  BU: WINDOWS_USERS_SID,
-  CO: WINDOWS_CREATOR_OWNER_SID,
-  CG: WINDOWS_CREATOR_GROUP_SID,
-  OW: WINDOWS_OWNER_RIGHTS_SID,
-  AC: WINDOWS_ALL_APPLICATION_PACKAGES_SID,
-  AN: "S-1-5-7",
-  IU: "S-1-5-4",
-  NU: "S-1-5-2",
-  SU: "S-1-5-6",
-  RC: "S-1-5-12",
-  ED: "S-1-5-9",
-  BG: "S-1-5-32-546",
-  PU: "S-1-5-32-547",
-  AO: "S-1-5-32-548",
-  SO: "S-1-5-32-549",
-  PO: "S-1-5-32-550",
-  BO: "S-1-5-32-551",
-  RE: "S-1-5-32-552",
-  RU: "S-1-5-32-554",
-  RD: "S-1-5-32-555",
-  NO: "S-1-5-32-556",
-  MU: "S-1-5-32-558",
-  LU: "S-1-5-32-559",
-  IS: "S-1-5-32-568",
-  CY: "S-1-5-32-569",
-  ER: "S-1-5-32-573",
-  CD: "S-1-5-32-574",
-  RA: "S-1-5-32-575",
-  ES: "S-1-5-32-576",
-  HA: "S-1-5-32-578",
-  AA: "S-1-5-32-579",
-};
-const WINDOWS_ACCOUNT_SID = /^S-1-5-21-(?:\d+-){3}\d+$/u;
-const WINDOWS_SID = /^S-1-(?:\d+-)*\d+$/u;
-const WINDOWS_GUID =
-  /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/iu;
-const WINDOWS_SDDL_SID = "(?:S-1-(?:\\d+-)*\\d+|[A-Z]{2})";
-const WINDOWS_SECURITY_DESCRIPTOR = new RegExp(
-  `^O:(${WINDOWS_SDDL_SID})(?:G:${WINDOWS_SDDL_SID})?D:([A-Z_]*)(.*)$`,
-  "u",
-);
-
-export interface WindowsCredentialAcl {
-  owner: string;
-  protected: boolean;
-  grantsCurrentUserAccess: boolean;
-  untrustedPrincipals: string[];
-  deniedPrincipals: string[];
-}
-
-class UntrustedWindowsCredentialOwnerError extends Error {
-  public constructor(owner: string) {
-    super(`Windows credential ACL owner is not a trusted principal: ${owner}`);
-  }
-}
-
-class RepairableWindowsCredentialAclError extends Error {
-  public constructor(cause: unknown) {
-    super("Windows credential ACL requires repair", { cause });
-  }
-}
-
-class RepairableWindowsCredentialOwnerError extends Error {
-  public constructor(cause: UntrustedWindowsCredentialOwnerError) {
-    super(cause.message, { cause });
-  }
-}
-
-class WindowsCredentialDescendantsChangedError extends Error {}
-
-/** Inspect a Windows DACL without translating locale-specific account names. */
-export function inspectWindowsCredentialAcl(
-  descriptor: string,
-  currentUserSid: string,
-  options: {
-    resolvedAliases?: Readonly<Record<string, string>>;
-    currentGroupSids?: ReadonlySet<string>;
-    scope?: "directory" | "file" | "ancestor";
-  } = {},
-): WindowsCredentialAcl {
-  if (!WINDOWS_SID.test(currentUserSid)) {
-    throw new Error("Unable to identify the current Windows user SID");
-  }
-  const match = WINDOWS_SECURITY_DESCRIPTOR.exec(descriptor.trim());
-  if (match === null) {
-    throw new Error("Windows credential ACL has no owner or DACL");
-  }
-
-  const principalAliases: Readonly<Record<string, string>> = {
-    ...WINDOWS_PRINCIPAL_ALIASES,
-    ...options.resolvedAliases,
-  };
-  const trustedPrincipals = new Set([
-    currentUserSid,
-    WINDOWS_SYSTEM_SID,
-    WINDOWS_ADMINISTRATORS_SID,
-    principalAliases["LA"] ?? "LA",
-  ]);
-  if (options.scope === "ancestor") {
-    trustedPrincipals.add(WINDOWS_TRUSTED_INSTALLER_SID);
-  }
-  const normalizePrincipal = (principal: string): string =>
-    principalAliases[principal] ?? principal;
-  const trustedPrincipal = (principal: string): boolean =>
-    trustedPrincipals.has(principal);
-  const owner = normalizePrincipal(match[1]!);
-  if (!trustedPrincipal(owner)) {
-    throw new UntrustedWindowsCredentialOwnerError(owner);
-  }
-  const flags = match[2]!;
-  if (flags.includes("NO_ACCESS_CONTROL")) {
-    throw new Error("Windows credential ACL grants unrestricted access");
-  }
-
-  let remaining = match[3]!;
-  let grantsCurrentDirectoryAccess = false;
-  let grantsCurrentFileAccess = false;
-  let grantsCurrentContainerAccess = false;
-  let hasAccessRules = false;
-  const untrustedPrincipals = new Set<string>();
-  const deniedPrincipals = new Set<string>();
-  while (remaining.startsWith("(")) {
-    const { rule, rest } = windowsSecurityDescriptorRule(remaining);
-    const fields = rule.split(";");
-    const callback = ["XA", "XD", "ZA"].includes(fields[0]!);
-    if ((callback && fields.length < 7) || (!callback && fields.length !== 6)) {
-      throw new Error("Windows credential ACL has a malformed access rule");
-    }
-    const [
-      type,
-      inheritance,
-      rights,
-      objectGuid,
-      inheritObjectGuid,
-      rawPrincipal,
-    ] = fields;
-    if (!["A", "OA", "D", "OD", "XA", "XD", "ZA"].includes(type!)) {
-      throw new Error("Windows credential ACL has an unsupported access rule");
-    }
-    if (rawPrincipal === "" || rights === "") {
-      throw new Error("Windows credential ACL has an incomplete access rule");
-    }
-    const objectRule = type === "OA" || type === "OD" || type === "ZA";
-    for (const guid of [objectGuid!, inheritObjectGuid!]) {
-      if (guid !== "" && (!objectRule || !WINDOWS_GUID.test(guid))) {
-        throw new Error("Windows credential ACL has a malformed object rule");
-      }
-    }
-    const inheritanceFlags = windowsAceFlags(inheritance!);
-    hasAccessRules = true;
-    const principal = normalizePrincipal(rawPrincipal!);
-    if (type === "A" || type === "OA" || type === "XA" || type === "ZA") {
-      if (!trustedPrincipal(principal)) {
-        if (
-          options.scope !== "ancestor" ||
-          // OWNER RIGHTS applies to the owner already verified above. Every
-          // descendant is inspected with its own security descriptor.
-          (principal !== WINDOWS_OWNER_RIGHTS_SID &&
-            windowsAceAllowsAncestorReplacement(rights!, inheritanceFlags))
-        ) {
-          untrustedPrincipals.add(principal);
-        }
-      } else if (
-        !callback &&
-        objectGuid === "" &&
-        inheritObjectGuid === "" &&
-        principal === currentUserSid &&
-        windowsAceGrantsFullControl(rights!)
-      ) {
-        if (!inheritanceFlags.has("IO")) {
-          grantsCurrentDirectoryAccess = true;
-        }
-        if (inheritanceFlags.has("OI") && !inheritanceFlags.has("NP")) {
-          grantsCurrentFileAccess = true;
-        }
-        if (inheritanceFlags.has("CI") && !inheritanceFlags.has("NP")) {
-          grantsCurrentContainerAccess = true;
-        }
-      }
-    } else if (
-      principal === currentUserSid ||
-      !WINDOWS_ACCOUNT_SID.test(principal) ||
-      (options.currentGroupSids?.has(principal) ?? true)
-    ) {
-      deniedPrincipals.add(principal);
-    }
-    remaining = rest;
-  }
-  if (!hasAccessRules || (remaining !== "" && !remaining.startsWith("S:"))) {
-    throw new Error("Windows credential ACL has an invalid access-rule list");
-  }
-
-  return {
-    owner,
-    protected: flags.includes("P"),
-    grantsCurrentUserAccess:
-      grantsCurrentDirectoryAccess &&
-      (options.scope === "file" ||
-        (grantsCurrentFileAccess && grantsCurrentContainerAccess)) &&
-      deniedPrincipals.size === 0,
-    untrustedPrincipals: [...untrustedPrincipals],
-    deniedPrincipals: [...deniedPrincipals],
-  };
-}
-
-function windowsSecurityDescriptorRule(value: string) {
-  let depth = 0;
-  let quoted = false;
-  let escaped = false;
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index]!;
-    if (quoted) {
-      if (!escaped && character === '"') quoted = false;
-      escaped = character === "\\" && !escaped;
-      continue;
-    }
-    if (character === '"') {
-      quoted = true;
-    } else if (character === "(") {
-      depth += 1;
-    } else if (character === ")") {
-      depth -= 1;
-      if (depth === 0) {
-        return { rule: value.slice(1, index), rest: value.slice(index + 1) };
-      }
-    }
-  }
-  throw new Error("Windows credential ACL has a malformed rule");
-}
-
-function windowsAceFlags(value: string): ReadonlySet<string> {
-  if (value.length % 2 !== 0) {
-    throw new Error("Windows credential ACL has malformed inheritance flags");
-  }
-  const flags = new Set<string>();
-  for (let offset = 0; offset < value.length; offset += 2) {
-    const flag = value.slice(offset, offset + 2);
-    if (!["OI", "CI", "NP", "IO", "ID"].includes(flag)) {
-      throw new Error(
-        "Windows credential ACL has unsupported inheritance flags",
-      );
-    }
-    flags.add(flag);
-  }
-  return flags;
-}
-
-function windowsAceGrantsFullControl(rights: string): boolean {
-  if (rights === "FA" || rights === "GA") return true;
-  if (!/^0x[\da-f]+$/iu.test(rights)) return false;
-  const mask = BigInt(rights);
-  return (mask & 0x1f01ffn) === 0x1f01ffn || (mask & 0x10000000n) !== 0n;
-}
-
-function windowsAceAllowsAncestorReplacement(
-  rights: string,
-  inheritanceFlags: ReadonlySet<string>,
-): boolean {
-  if (inheritanceFlags.has("IO")) return false;
-  if (/^0x[\da-f]+$/iu.test(rights)) {
-    return (BigInt(rights) & 0x100d0040n) !== 0n;
-  }
-  // Rights tokens stay aligned to pairs of UTF-16 code units.
-  for (const [right] of rights.matchAll(/[\s\S]{2}/g)) {
-    if (["FA", "GA", "FW", "GW", "SD", "WD", "WO", "DC", "DT"].includes(right))
-      return true;
-  }
-  return false;
-}
-
-export async function streamWindowsCredentialAclDescriptors(
-  command: string,
-  args: readonly string[],
-  inspectDescriptor: (descriptor: string) => Promise<void>,
-  options: { environment?: NodeJS.ProcessEnv } = {},
-): Promise<void> {
-  const child = spawn(command, [...args], {
-    env: options.environment,
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  let stderr = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-
-  let descendantsChanged = false;
-  const completion = new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code, signal) => {
-      if (code === 0) {
-        resolve();
-        return;
-      }
-      if (code === WINDOWS_CREDENTIAL_DESCENDANTS_CHANGED_EXIT_CODE) {
-        descendantsChanged = true;
-        resolve();
-        return;
-      }
-      const reason = signal === null ? `exit code ${code}` : `signal ${signal}`;
-      reject(
-        Object.assign(
-          new Error(`Windows credential ACL inspection failed with ${reason}`),
-          { code, signal, stderr },
-        ),
-      );
-    });
-  });
-
-  try {
-    await Promise.all([
-      completion,
-      (async () => {
-        // Consume chunks directly: readline can resume its queued-line
-        // iterator after EOF and throw instead of draining the last lines.
-        child.stdout.setEncoding("utf8");
-        let pending = "";
-        for await (const chunk of child.stdout) {
-          const lines = (pending + chunk).split(/[\r\n]/u);
-          pending = lines.pop()!;
-          for (const descriptor of lines) {
-            if (descriptor === "") continue;
-            await inspectDescriptor(descriptor);
-          }
-        }
-        if (pending !== "") {
-          await inspectDescriptor(pending);
-        }
-      })(),
-    ]);
-  } catch (error) {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    throw error;
-  }
-
-  if (descendantsChanged) {
-    // Finish descriptor callbacks before allowing another snapshot attempt.
-    throw new WindowsCredentialDescendantsChangedError(
-      "Windows credential descendants changed during ACL inspection",
-    );
-  }
-}
-
-// win32.parse stops at the UNC marker for extended-length share paths.
-const WINDOWS_CREDENTIAL_UNC_ROOT =
-  /^[\\/]{2}[?.][\\/]UNC[\\/][^\\/]+[\\/][^\\/]+[\\/]?/iu;
-
-function windowsCredentialRootLength(path: string): number {
-  const root =
-    WINDOWS_CREDENTIAL_UNC_ROOT.exec(path)?.[0] ?? win32.parse(path).root;
-  if (win32.isAbsolute(path) && win32.relative(root, path) === "") {
-    throw new Error(
-      "A private Windows directory must be below a volume or share root",
-    );
-  }
-  return root.length;
-}
-
-export function windowsCredentialAncestorAclScript(path: string): string {
-  const rootLength = windowsCredentialRootLength(path);
-  return [
-    "$path = $env:CODEX_SECURITY_CREDENTIAL_ACL_PATH",
-    // Stop at the drive or UNC share root, then inspect the outermost ancestor first.
-    `$ancestors = @(while ($path.Length -gt ${rootLength}) { $parent = Microsoft.PowerShell.Management\\Split-Path -Path $path -Parent; if (-not $parent -or $parent -eq $path) { break }; $parent; $path = $parent })`,
-    "for ($i = $ancestors.Count - 1; $i -ge 0; $i--) { Write-CredentialAcl $ancestors[$i] }",
-  ].join("\n");
-}
-
-export async function inspectWindowsCredentialAclSnapshot(
-  path: string,
-  currentUserSid: string,
-  options: {
-    command: string;
-    args: readonly string[];
-    environment?: NodeJS.ProcessEnv;
-    resolvedAliases?: Readonly<Record<string, string>>;
-    resolveDescriptorAliases?: (descriptor: string) => Promise<void>;
-    currentGroupSids?: ReadonlySet<string>;
-  },
-): Promise<{
-  home: WindowsCredentialAcl;
-  descendantsArePrivate: boolean;
-}> {
-  const rootLength = windowsCredentialRootLength(path);
-  const ancestors: string[] = [];
-  let ancestor = win32.dirname(path);
-  while (true) {
-    ancestors.push(ancestor);
-    const parent = win32.dirname(ancestor);
-    if (ancestor.length <= rootLength || ancestor === parent) break;
-    ancestor = parent;
-  }
-  ancestors.reverse();
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    let home: WindowsCredentialAcl | undefined;
-    let descendantsArePrivate = true;
-    let inspected = 0;
-    let completed = false;
-    try {
-      await streamWindowsCredentialAclDescriptors(
-        options.command,
-        options.args,
-        async (descriptor) => {
-          if (completed) {
-            throw new Error(
-              "Windows credential ACL inspection continued after completion",
-            );
-          }
-          if (descriptor.startsWith(WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX)) {
-            if (
-              descriptor !==
-              `${WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX}${inspected}`
-            ) {
-              throw new Error(
-                "Windows credential descendants could not be verified",
-              );
-            }
-            completed = true;
-            return;
-          }
-          const index = inspected;
-          inspected += 1;
-          await options.resolveDescriptorAliases?.(descriptor);
-
-          if (index < ancestors.length) {
-            const ancestorPath = ancestors[index]!;
-            try {
-              const ancestor = inspectWindowsCredentialAcl(
-                descriptor,
-                currentUserSid,
-                {
-                  currentGroupSids: options.currentGroupSids,
-                  resolvedAliases: options.resolvedAliases,
-                  scope: "ancestor",
-                },
-              );
-              if (ancestor.untrustedPrincipals.length !== 0) {
-                throw new Error(
-                  "Windows credential-home ancestor allows another identity to replace the directory",
-                );
-              }
-            } catch (error) {
-              let guidance =
-                "Choose a location outside this ancestor with trusted ownership and permissions.";
-              if (index === 0) {
-                guidance = WINDOWS_CREDENTIAL_UNC_ROOT.test(
-                  win32.toNamespacedPath(ancestorPath),
-                )
-                  ? "This share root is unsupported. Choose a location outside this share with trusted ownership and permissions."
-                  : "This volume root is unsupported. Choose a location on a volume with trusted ancestry; another directory on the same volume will not resolve this.";
-              }
-              throw new Error(
-                `Windows private-directory ancestor could not be trusted: ${ancestorPath}. ${errorMessage(error)}. ${guidance}`,
-                { cause: error },
-              );
-            }
-            return;
-          }
-
-          if (index === ancestors.length) {
-            try {
-              home = inspectWindowsCredentialAcl(descriptor, currentUserSid, {
-                currentGroupSids: options.currentGroupSids,
-                resolvedAliases: options.resolvedAliases,
-              });
-            } catch (error) {
-              if (error instanceof UntrustedWindowsCredentialOwnerError) {
-                throw new RepairableWindowsCredentialOwnerError(error);
-              }
-              throw new RepairableWindowsCredentialAclError(error);
-            }
-            return;
-          }
-
-          const descendant = inspectWindowsCredentialAcl(
-            descriptor,
-            currentUserSid,
-            {
-              currentGroupSids: options.currentGroupSids,
-              resolvedAliases: options.resolvedAliases,
-              scope: "file",
-            },
-          );
-          if (
-            !descendant.grantsCurrentUserAccess ||
-            descendant.untrustedPrincipals.length !== 0
-          ) {
-            descendantsArePrivate = false;
-          }
-        },
-        { environment: options.environment },
-      );
-    } catch (error) {
-      if (error instanceof WindowsCredentialDescendantsChangedError) continue;
-      throw error;
-    }
-    if (inspected <= ancestors.length) {
-      throw new Error("Windows credential-home ancestry could not be verified");
-    }
-    if (!completed) {
-      throw new Error("Windows credential descendants could not be verified");
-    }
-    if (home === undefined) {
-      throw new Error("Windows credential ACL could not be verified");
-    }
-    return { home, descendantsArePrivate };
-  }
-  throw new Error("Windows credential descendants could not be verified");
-}
-
-/** A file server may add its own groups to the client's token. */
-export async function isLocalWindowsCredentialVolume(
-  path: string,
-  readDriveType: (drive: string) => Promise<string>,
-): Promise<boolean> {
-  const drive = /^\\\\[?.]\\([A-Z]:)\\/iu.exec(
-    win32.toNamespacedPath(path),
-  )?.[1];
-  if (!drive) return false;
-  // Win32_LogicalDisk reports removable, local disk, and RAM disk as 2, 3, 6.
-  return ["2", "3", "6"].includes((await readDriveType(drive)).trim());
-}
-
-/** Keep every token group, including groups used only for deny ACEs. */
-export function parseWindowsTokenGroupSids(output: string): Set<string> {
-  const groups = new Set<string>();
-  for (const row of output.trim().split(/\r?\n/u)) {
-    const sid =
-      /^"(?:[^"]|"")*","(?:[^"]|"")*","(S-1-(?:\d+-)*\d+)","(?:[^"]|"")*"$/u.exec(
-        row,
-      )?.[1];
-    if (!sid) throw new Error("Unable to identify Windows token group SIDs");
-    groups.add(sid);
-  }
-  return groups;
-}
-
-async function secureWindowsCredentialHome(path: string): Promise<void> {
-  const ancestorAclScript = windowsCredentialAncestorAclScript(path);
-  const treePath = win32.toNamespacedPath(path);
-  const systemRoot = process.env["SystemRoot"] ?? "C:\\Windows";
-  const systemDirectory = join(systemRoot, "System32");
-  const powershellDirectory = join(
-    systemDirectory,
-    "WindowsPowerShell",
-    "v1.0",
-  );
-  const powershell = join(powershellDirectory, "powershell.exe");
-  const powershellArgs = [
-    "-NoLogo",
-    "-NoProfile",
-    "-NonInteractive",
-    "-Command",
-  ];
-  const inheritedEnvironment = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([name]) => name.toUpperCase() !== "PSMODULEPATH",
-    ),
-  );
-  const processOptions = {
-    env: {
-      ...inheritedEnvironment,
-      CODEX_SECURITY_CREDENTIAL_ACL_PATH: path,
-      CODEX_SECURITY_CREDENTIAL_TREE_PATH: treePath,
-      PSModulePath: join(powershellDirectory, "Modules"),
-    },
-    encoding: "utf8" as const,
-    windowsHide: true,
-    maxBuffer: 1024 * 1024,
-  };
-  const identity = await execFile(
-    join(systemDirectory, "whoami.exe"),
-    ["/user", "/fo", "csv", "/nh"],
-    processOptions,
-  );
-  const sid = /^"(?:[^"]|"")*","(S-1-(?:\d+-)*\d+)"$/u.exec(
-    identity.stdout.trim(),
-  )?.[1];
-  if (sid === undefined) {
-    throw new Error("Unable to identify the current Windows user SID");
-  }
-
-  // Signed built-in cmdlets remain available under ConstrainedLanguage;
-  // arbitrary .NET constructors, static methods, and SID translation do not.
-  // Enumerate and count ACLs in the same process: parallel startup can create
-  // or remove private cache and lock files while this traversal is running.
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    "$script:descriptorCount = 0",
-    "function Write-CredentialAcl($path) {",
-    "  $descriptors = @(Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $path | Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty Sddl)",
-    "  if ($descriptors.Count -ne @($path).Count) { throw 'Windows credential ACL could not be verified' }",
-    "  foreach ($descriptor in $descriptors) { if (-not $descriptor) { throw 'Windows credential ACL could not be verified' }; $script:descriptorCount += 1; $descriptor }",
-    "}",
-    "function Read-CredentialDescendants($path) {",
-    "  try { $entries = @(Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath $path -Force) } catch {",
-    // A child can disappear while an existing directory is being enumerated.
-    // Retry that incomplete listing before accepting a vanished descendant.
-    `    if ($_.FullyQualifiedErrorId -eq 'System.IO.FileNotFoundException,Microsoft.PowerShell.Commands.GetChildItemCommand') { exit ${WINDOWS_CREDENTIAL_DESCENDANTS_CHANGED_EXIT_CODE} }`,
-    "    if ($path -ne $env:CODEX_SECURITY_CREDENTIAL_TREE_PATH -and $_.CategoryInfo.Category -eq 'ObjectNotFound') { return }",
-    "    throw",
-    "  }",
-    "  $children = @(foreach ($entry in $entries) {",
-    "    if (($entry.Attributes -band 1024) -and ($entry.LinkType -in @('SymbolicLink', 'Junction'))) { throw 'Windows credential home contains a symbolic link or junction' }",
-    "    if ($entry.PSObject.TypeNames -notcontains 'System.IO.DirectoryInfo' -and $entry.PSObject.TypeNames -notcontains 'System.IO.FileInfo') { throw 'Windows credential home contains an unsafe entry' }",
-    // Keep the extended-length path when Windows PowerShell returns child names.
-    '    "$path\\$($entry.Name)"',
-    "  })",
-    "  if ($children.Count -eq 0) { return }",
-    "  try { Write-CredentialAcl $children } catch {",
-    // A vanished path is the only reason to retry the batch one child at a time.
-    "    if ($_.FullyQualifiedErrorId -notlike 'GetAcl_PathNotFound,*') { throw }",
-    "    for ($i = 0; $i -lt $children.Count; $i++) {",
-    "      try { Write-CredentialAcl $children[$i] } catch {",
-    "        if ($_.FullyQualifiedErrorId -notlike 'GetAcl_PathNotFound,*') { throw }",
-    "        $children[$i] = $null",
-    "      }",
-    "    }",
-    "  }",
-    "  for ($i = 0; $i -lt $children.Count; $i++) {",
-    "    if ($children[$i] -and $entries[$i].PSIsContainer) { Read-CredentialDescendants $children[$i] }",
-    "  }",
-    "}",
-    ancestorAclScript,
-    "Write-CredentialAcl $env:CODEX_SECURITY_CREDENTIAL_ACL_PATH",
-    "try { Read-CredentialDescendants $env:CODEX_SECURITY_CREDENTIAL_TREE_PATH } catch {",
-    // Either a batch or a single-child Get-Acl may report an incomplete listing.
-    `  if ($_.FullyQualifiedErrorId -in @('System.IO.FileNotFoundException,Microsoft.PowerShell.Commands.GetAclCommand', 'GetAcl_PathNotFound_Exception,Microsoft.PowerShell.Commands.GetAclCommand')) { exit ${WINDOWS_CREDENTIAL_DESCENDANTS_CHANGED_EXIT_CODE} }`,
-    "  throw",
-    "}",
-    `"${WINDOWS_CREDENTIAL_ACL_COMPLETE_PREFIX}$script:descriptorCount"`,
-  ].join("\n");
-  const resolvePrincipalScript = [
-    "$ErrorActionPreference = 'Stop'",
-    "$descriptor = 'O:' + $env:CODEX_SECURITY_CREDENTIAL_PRINCIPAL + 'G:SYD:(A;;GA;;;SY)'",
-    "Microsoft.PowerShell.Utility\\ConvertFrom-SddlString -Sddl $descriptor | Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty RawDescriptor | Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty Owner | Microsoft.PowerShell.Utility\\Select-Object -ExpandProperty Value",
-  ].join("; ");
-  const resolvedAliases: Record<string, string> = {};
-  function requireNumericSid(value: string): string {
-    if (!WINDOWS_SID.test(value))
-      throw new Error(
-        "Windows credential ACL contains an unresolvable identity",
-      );
-    return value;
-  }
-  const resolvePrincipal = async (principal: string): Promise<void> => {
-    if (
-      !/^[A-Z]{2}$/u.test(principal) ||
-      WINDOWS_PRINCIPAL_ALIASES[principal] !== undefined ||
-      resolvedAliases[principal] !== undefined
-    ) {
-      return;
-    }
-    const resolved = await execFile(
-      powershell,
-      [...powershellArgs, resolvePrincipalScript],
-      {
-        ...processOptions,
-        env: {
-          ...processOptions.env,
-          CODEX_SECURITY_CREDENTIAL_PRINCIPAL: principal,
-        },
-      },
-    );
-    resolvedAliases[principal] = requireNumericSid(resolved.stdout.trim());
-  };
-  const loadLocalGroupSids = async (): Promise<Set<string> | null> => {
-    const local = await isLocalWindowsCredentialVolume(
-      treePath,
-      async (drive) => {
-        const volume = await execFile(
-          powershell,
-          [
-            ...powershellArgs,
-            `$ErrorActionPreference = 'Stop'; (CimCmdlets\\Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID = '${drive}'").DriveType`,
-          ],
-          processOptions,
-        );
-        return volume.stdout;
-      },
-    );
-    if (!local) return null;
-    const groups = await execFile(
-      join(systemDirectory, "whoami.exe"),
-      ["/groups", "/fo", "csv", "/nh"],
-      processOptions,
-    );
-    return parseWindowsTokenGroupSids(groups.stdout);
-  };
-  let currentGroupSids: Set<string> | null | undefined;
-  const resolveDescriptorAliases = async (
-    descriptor: string,
-  ): Promise<void> => {
-    const header = WINDOWS_SECURITY_DESCRIPTOR.exec(descriptor.trim());
-    if (header === null) return;
-    await resolvePrincipal(header[1]!);
-    let remaining = header[3]!;
-    while (remaining.startsWith("(")) {
-      const { rule, rest } = windowsSecurityDescriptorRule(remaining);
-      const fields = rule.split(";");
-      const principal = fields[5];
-      if (principal !== undefined) {
-        await resolvePrincipal(principal);
-        const trustee = resolvedAliases[principal] ?? principal;
-        if (
-          currentGroupSids === undefined &&
-          ["D", "OD", "XD"].includes(fields[0]!) &&
-          trustee !== sid &&
-          WINDOWS_ACCOUNT_SID.test(trustee)
-        ) {
-          currentGroupSids = await loadLocalGroupSids();
-        }
-      }
-      remaining = rest;
-    }
-  };
-  let descendantsArePrivate = true;
-  const readAcl = async (): Promise<WindowsCredentialAcl> => {
-    const snapshot = await inspectWindowsCredentialAclSnapshot(path, sid, {
-      command: powershell,
-      args: [...powershellArgs, script],
-      environment: processOptions.env,
-      get currentGroupSids() {
-        return currentGroupSids ?? undefined;
-      },
-      resolvedAliases,
-      resolveDescriptorAliases,
-    });
-    descendantsArePrivate = snapshot.descendantsArePrivate;
-    return snapshot.home;
-  };
-
-  const icacls = (target: string, ...args: string[]) =>
-    execFile(
-      join(systemDirectory, "icacls.exe"),
-      [target, ...args],
-      processOptions,
-    );
-  const installTrustedAcl = () =>
-    icacls(
-      path,
-      "/inheritance:r",
-      "/grant:r",
-      `*${sid}:(OI)(CI)F`,
-      `*${WINDOWS_SYSTEM_SID}:(OI)(CI)F`,
-      `*${WINDOWS_ADMINISTRATORS_SID}:(OI)(CI)F`,
-    );
-  let existing: WindowsCredentialAcl | undefined;
-  for (let attempt = 0; existing === undefined && attempt < 3; attempt += 1) {
-    try {
-      existing = await readAcl();
-    } catch (error) {
-      if (error instanceof RepairableWindowsCredentialOwnerError) {
-        await icacls(path, "/setowner", `*${sid}`);
-      } else if (error instanceof RepairableWindowsCredentialAclError) {
-        await installTrustedAcl();
-      } else {
-        throw error;
-      }
-    }
-  }
-  if (existing === undefined) {
-    throw new Error("Windows credential ACL could not be repaired");
-  }
-  if (
-    existing.grantsCurrentUserAccess &&
-    existing.untrustedPrincipals.length === 0 &&
-    !existing.protected
-  ) {
-    await icacls(path, "/inheritance:d");
-    existing = await readAcl();
-  }
-
-  let verified = existing;
-  if (
-    !verified.protected ||
-    !verified.grantsCurrentUserAccess ||
-    verified.untrustedPrincipals.length !== 0
-  ) {
-    await installTrustedAcl();
-    verified = await readAcl();
-    for (const [remove, principals] of [
-      ["/remove:g", verified.untrustedPrincipals],
-      ["/remove:d", verified.deniedPrincipals],
-    ] as const) {
-      for (const principal of principals)
-        await icacls(path, remove, `*${requireNumericSid(principal)}`);
-    }
-    if (
-      verified.untrustedPrincipals.length !== 0 ||
-      verified.deniedPrincipals.length !== 0
-    ) {
-      verified = await readAcl();
-    }
-  }
-  if (!verified.protected) {
-    throw new Error("Windows credential ACL still inherits access rules");
-  }
-  if (!verified.grantsCurrentUserAccess) {
-    throw new Error(
-      "Windows credential ACL does not grant the current user access",
-    );
-  }
-  if (verified.untrustedPrincipals.length !== 0) {
-    throw new Error("Windows credential ACL grants access to another identity");
-  }
-  if (!descendantsArePrivate) {
-    await icacls(join(treePath, "*"), "/reset", "/t", "/q");
-    await readAcl();
-    if (!descendantsArePrivate) {
-      throw new Error("Windows credential descendants remain accessible");
-    }
-  }
+  requireOutputDirectoryOwnership(await lstat(path), path);
 }
 
 export interface RuntimeDatabase {
@@ -1367,7 +451,7 @@ export async function acquireScanExecutionLock(
 ): Promise<() => void> {
   const directory = join(stateDirectory, "scan-locks");
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  await requirePrivateDirectory(await stat(directory), directory, "scan locks");
+  requirePrivateOutputDirectory(await stat(directory), directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
   const path = join(directory, `${identity}.sqlite3`);
   const database = sqliteDatabaseOpener()(path);
@@ -1406,15 +490,15 @@ export async function withCredentialHomeLock<T>(
 export async function acquireCodexSecurityCredentialHomeLock(
   codexHome: string,
   signal?: AbortSignal,
-  securityOptions: Parameters<typeof requirePrivateDirectory>[3] = {},
 ): Promise<() => Promise<void>> {
   throwIfSignalAborted(signal);
-  const homeMetadata = await requireSecureCredentialHome(
-    codexHome,
-    securityOptions,
-  );
-  const expectedDevice = homeMetadata.dev;
-  const expectedInode = homeMetadata.ino;
+  const homeMetadata = await requireSecureCredentialHome(codexHome);
+  const checkHome = () =>
+    requireSecureCredentialHome(codexHome, { expected: homeMetadata });
+  const poll = () =>
+    delay(CREDENTIAL_LOCK_POLL_MILLISECONDS, undefined, {
+      signal,
+    });
   const lock = join(codexHome, CREDENTIAL_LOCK_NAME);
   const ownerPath = join(lock, "owner.json");
   const token = randomUUID();
@@ -1430,7 +514,6 @@ export async function acquireCodexSecurityCredentialHomeLock(
   // another connection acquires its process-owned POSIX lock. Keep the guard
   // across releases so every contender locks the same inode.
   const database = openDatabase(databasePath);
-  let databaseLocked = false;
 
   try {
     // SQLite creates new databases with the process umask. Tighten or repair
@@ -1442,8 +525,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
     requireCredentialLockDatabaseFile(databaseMetadata, databasePath);
     if (
       existingDatabaseMetadata !== null &&
-      (databaseMetadata.dev !== existingDatabaseMetadata.dev ||
-        databaseMetadata.ino !== existingDatabaseMetadata.ino)
+      !sameInode(databaseMetadata, existingDatabaseMetadata)
     ) {
       throw new OutputDirectoryError(
         `Codex Security credential-home lock changed while opening it: ${databasePath}`,
@@ -1454,97 +536,75 @@ export async function acquireCodexSecurityCredentialHomeLock(
     database.exec("PRAGMA busy_timeout = 0");
     while (true) {
       throwIfSignalAborted(signal);
-      await requireSecureCredentialHome(codexHome, {
-        ...securityOptions,
-        expectedDevice,
-        expectedInode,
-        validateWindowsAcl: false,
-      });
-      if (!databaseLocked) {
+      await checkHome();
+      try {
+        database.exec("BEGIN EXCLUSIVE");
+        break;
+      } catch (error) {
+        if (!sqliteBusy(error)) throw error;
+        await poll();
+      }
+    }
+    if (!sameInode(await lstat(databasePath), databaseMetadata))
+      throw new OutputDirectoryError(
+        `Codex Security credential-home lock changed while acquiring it: ${databasePath}`,
+      );
+
+    // Hold the SQLite transaction while acquiring the directory lease used by older clients.
+    while (true) {
+      if ((await lstat(lock).catch(nullIfMissingFileError)) === null) {
+        await checkHome();
         try {
-          database.exec("BEGIN EXCLUSIVE");
+          await mkdir(lock, { mode: 0o700 });
+          break;
         } catch (error) {
-          if (!sqliteBusy(error)) {
-            throw error;
-          }
-          await delay(CREDENTIAL_LOCK_POLL_MILLISECONDS, undefined, { signal });
-          continue;
+          if (nodeErrorCode(error) !== "EEXIST") throw error;
         }
-        const currentDatabase = await lstat(databasePath);
-        if (
-          currentDatabase.dev !== databaseMetadata.dev ||
-          currentDatabase.ino !== databaseMetadata.ino
-        ) {
-          throw new OutputDirectoryError(
-            `Codex Security credential-home lock changed while acquiring it: ${databasePath}`,
+      }
+      if (!(await recoverStaleCredentialHomeLock(lock))) await poll();
+      throwIfSignalAborted(signal);
+      await checkHome();
+    }
+
+    try {
+      await writeFile(
+        ownerPath,
+        `${JSON.stringify({ pid: process.pid, token, protocol: "sqlite" })}\n`,
+        { encoding: "utf8", flag: "wx", mode: 0o600 },
+      );
+    } catch (error) {
+      await rm(lock, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+
+    const heartbeat = setInterval(async () => {
+      try {
+        const now = new Date();
+        await utimes(lock, now, now);
+      } catch {}
+    }, CREDENTIAL_LOCK_HEARTBEAT_MILLISECONDS);
+    heartbeat.unref();
+
+    let released = false;
+    return async () => {
+      if (released) return;
+      released = true;
+      try {
+        await checkHome();
+        const owner = JSON.parse(await readFile(ownerPath, "utf8")) as {
+          token?: unknown;
+        };
+        if (owner.token !== token) {
+          throw new PluginBootstrapError(
+            "The Codex Security credential-home lock is no longer owned by this scan.",
           );
         }
-        databaseLocked = true;
+        await rm(lock, { recursive: true, force: true });
+      } finally {
+        clearInterval(heartbeat);
+        database.close();
       }
-      if ((await lstat(lock).catch(nullIfMissingFileError)) !== null) {
-        if (await recoverStaleCredentialHomeLock(lock)) continue;
-        await delay(CREDENTIAL_LOCK_POLL_MILLISECONDS, undefined, { signal });
-        continue;
-      }
-      await requireSecureCredentialHome(codexHome, {
-        ...securityOptions,
-        expectedDevice,
-        expectedInode,
-      });
-      try {
-        await mkdir(lock, { mode: 0o700 });
-      } catch (error) {
-        if (nodeErrorCode(error) !== "EEXIST") throw error;
-        if (await recoverStaleCredentialHomeLock(lock)) continue;
-        await delay(CREDENTIAL_LOCK_POLL_MILLISECONDS, undefined, { signal });
-        continue;
-      }
-
-      try {
-        await writeFile(
-          ownerPath,
-          `${JSON.stringify({ pid: process.pid, token, protocol: "sqlite" })}\n`,
-          { encoding: "utf8", flag: "wx", mode: 0o600 },
-        );
-      } catch (error) {
-        await rm(lock, { recursive: true, force: true }).catch(() => undefined);
-        throw error;
-      }
-
-      // Released clients use the directory heartbeat instead of the SQLite lock.
-      const heartbeat = setInterval(async () => {
-        try {
-          const now = new Date();
-          await utimes(lock, now, now);
-        } catch {}
-      }, CREDENTIAL_LOCK_HEARTBEAT_MILLISECONDS);
-      heartbeat.unref();
-
-      let released = false;
-      return async () => {
-        if (released) return;
-        released = true;
-        try {
-          await requireSecureCredentialHome(codexHome, {
-            ...securityOptions,
-            expectedDevice,
-            expectedInode,
-          });
-          const owner = JSON.parse(await readFile(ownerPath, "utf8")) as {
-            token?: unknown;
-          };
-          if (owner.token !== token) {
-            throw new PluginBootstrapError(
-              "The Codex Security credential-home lock is no longer owned by this scan.",
-            );
-          }
-          await rm(lock, { recursive: true, force: true });
-        } finally {
-          clearInterval(heartbeat);
-          database.close();
-        }
-      };
-    }
+    };
   } catch (error) {
     database.close();
     throw error;
@@ -1618,7 +678,10 @@ async function recoverStaleCredentialHomeLock(lock: string): Promise<boolean> {
   return true;
 }
 
-function sameInode(left: BigIntStats, right: BigIntStats): boolean {
+function sameInode(
+  left: Stats | BigIntStats,
+  right: Stats | BigIntStats,
+): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
@@ -1824,17 +887,16 @@ export async function codexSecurityCredentialAllowsAmbientImport(
   codexHome: string,
 ): Promise<boolean> {
   await requireSecureCredentialHome(codexHome);
-  try {
-    if (!(await lstat(join(codexHome, CREDENTIAL_LOGOUT_MARKER))).isFile()) {
-      throw new OutputDirectoryError(
-        `Codex Security logout marker is not a regular file: ${codexHome}`,
-      );
-    }
-    return false;
-  } catch (error) {
-    if (nodeErrorCode(error) === "ENOENT") return true;
-    throw error;
+  const marker = await lstat(join(codexHome, CREDENTIAL_LOGOUT_MARKER)).catch(
+    nullIfMissingFileError,
+  );
+  if (marker === null) return true;
+  if (!marker.isFile()) {
+    throw new OutputDirectoryError(
+      `Codex Security logout marker is not a regular file: ${codexHome}`,
+    );
   }
+  return false;
 }
 
 export async function codexSecurityHasStoredFileCredentials(
@@ -1842,13 +904,8 @@ export async function codexSecurityHasStoredFileCredentials(
 ): Promise<boolean> {
   await requireSecureCredentialHome(codexHome);
   const path = join(codexHome, "auth.json");
-  let metadata: Stats;
-  try {
-    metadata = await lstat(path);
-  } catch (error) {
-    if (nodeErrorCode(error) === "ENOENT") return false;
-    throw error;
-  }
+  const metadata = await lstat(path).catch(nullIfMissingFileError);
+  if (metadata === null) return false;
   if (!metadata.isFile()) {
     throw new OutputDirectoryError(
       `Codex Security stored authentication is not a regular file: ${path}`,
@@ -2261,18 +1318,12 @@ export async function validateOutputDir(
         throw new OutputDirectoryNotEmptyError(path);
       }
       requireOutputDirectoryOwnership(metadata, path);
-      const writableLeaf =
-        !archiveExisting ||
-        (process.platform === "win32" && (await readdir(path)).length === 0);
-      const canonical = await checkedOutputPath(path, writableLeaf).catch(
-        rethrowOutputPathValidationError,
-      );
+      const canonical = await checkedOutputPath(path);
       requireModelSafeOutputDir(canonical);
       return canonical;
     }
 
-    let parent = dirname(path);
-    while (true) {
+    for (const parent of pathAncestors(dirname(path))) {
       try {
         if ((await stat(parent)).isDirectory()) {
           const canonical = resolve(
@@ -2280,17 +1331,12 @@ export async function validateOutputDir(
             relative(parent, path),
           );
           requireModelSafeOutputDir(canonical);
-          await requireSecureOutputAncestry(canonical).catch(
-            rethrowOutputPathValidationError,
-          );
+          await requireSecureOutputAncestry(canonical);
           return canonical;
         }
         break;
       } catch (error) {
         if (nodeErrorCode(error) !== "ENOENT") throw error;
-        const next = dirname(parent);
-        if (next === parent) break;
-        parent = next;
       }
     }
     throw new OutputDirectoryError(
@@ -2336,25 +1382,6 @@ export async function validateDirectoryLinks(
       directory = dirname(directory);
     }
   }
-}
-
-function rethrowOutputPathValidationError(error: unknown): never {
-  if (
-    process.platform !== "win32" ||
-    nodeErrorCode(error) !== "ERR_DLOPEN_FAILED"
-  )
-    throw error;
-  const blocked =
-    error instanceof Error &&
-    /^(?:LoadLibrary failed: )?An Application Control policy has blocked this file\.(?:\s|$)/u.test(
-      error.message,
-    );
-  throw new OutputDirectoryError(
-    blocked
-      ? "Windows Application Control blocked the bundled Codex Security filesystem module (windows.node). Check the CodeIntegrity Operational log in Event Viewer."
-      : "Could not load the bundled Codex Security filesystem module (windows.node) on Windows.",
-    { cause: error },
-  );
 }
 
 export async function prepareScanArtifactRestorer(
@@ -2515,29 +1542,27 @@ export async function canonicalizeModelSafePath(
   return canonical;
 }
 
-export async function canonicalConfigPath(
+async function nearestRealpath(
   path: string,
-  { verifyIdentity = false }: { verifyIdentity?: boolean } = {},
-): Promise<string> {
-  let existing = resolve(path);
+  failure?: (path: string, cause: unknown) => Error,
+) {
   const missing: string[] = [];
-  while (true) {
+  for (;;) {
     try {
-      const canonical = await realpath(existing);
-      if (verifyIdentity && !(await sameFile(existing, canonical)))
-        throw new InvalidTargetError(`Repository path changed: ${existing}`);
-      return join(canonical, ...missing);
+      return { canonical: await realpath(path), missing };
     } catch (error) {
-      const parent = dirname(existing);
-      if (
-        (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-        parent === existing
-      )
-        throw error;
-      missing.unshift(basename(existing));
-      existing = parent;
+      const parent = dirname(path);
+      if (nodeErrorCode(error) !== "ENOENT" || parent === path)
+        throw failure?.(path, error) ?? error;
+      missing.push(basename(path));
+      path = parent;
     }
   }
+}
+
+export async function canonicalConfigPath(path: string): Promise<string> {
+  const { canonical, missing } = await nearestRealpath(resolve(path));
+  return join(canonical, ...missing.reverse());
 }
 
 export async function prepareOutputDir(
@@ -2604,7 +1629,7 @@ async function prepareOutputDirectory(
         canonicalRoot,
         `${prefix.slice(0, prefixLength)}${suffix}`,
       );
-      await createWindowsOutputDirectory(created, false);
+      await mkdir(created);
     } else {
       try {
         created = await mkdtemp(join(canonicalRoot, `${prefix}-`));
@@ -2635,21 +1660,13 @@ async function prepareOutputDirectory(
       }
     }
     if (existing === null) {
-      createdRoot =
-        process.platform === "win32"
-          ? await createWindowsOutputDirectory(path, true)
-          : await mkdir(path, { recursive: true, mode: 0o700 });
+      createdRoot = await mkdir(path, { recursive: true, mode: 0o700 });
       if ((process.umask() & 0o700) !== 0) await chmod(path, 0o700);
     }
-    // Registration retains a populated scan for archival. An empty Windows
-    // directory must still satisfy the checks for a writable scan output.
-    const preserveContents =
-      existingOutput === "preserve" &&
-      (process.platform !== "win32" || (await readdir(path)).length !== 0);
     return await validatePreparedOutputDir(
       path,
       validateLocation,
-      preserveContents,
+      existingOutput === "preserve",
     );
   } catch (error) {
     if (createdRoot !== undefined) {
@@ -2665,75 +1682,6 @@ async function prepareOutputDirectory(
   }
 }
 
-async function windowsOutputBinding() {
-  return createRequire(import.meta.url)(
-    join(
-      await bundledPluginRoot(),
-      "mcp",
-      "native",
-      `win32-${process.arch}`,
-      "windows.node",
-    ),
-  ) as {
-    createPrivateWindowsDirectory(path: Buffer, checkOutput: boolean): number;
-    validateWindowsOutputPath(
-      path: Buffer,
-      writableLeaf?: boolean,
-      retainedDirectory?: string,
-    ): number;
-  };
-}
-
-export async function requireWindowsOutputPath(
-  path: string,
-  writableLeaf?: boolean,
-  retainedDirectory?: string,
-): Promise<void> {
-  const native = await windowsOutputBinding();
-  const error = native.validateWindowsOutputPath(
-    Buffer.from(win32.toNamespacedPath(path), "utf16le"),
-    writableLeaf,
-    retainedDirectory,
-  );
-  if (error !== 0)
-    throw new OutputDirectoryError(
-      `Scan output directory or its parent could not be trusted (Windows error ${error}): ${path}`,
-    );
-}
-
-export async function createWindowsOutputDirectory(
-  path: string,
-  recursive: boolean,
-): Promise<string | undefined> {
-  const native = await windowsOutputBinding();
-  const create = async (target: string): Promise<string | undefined> => {
-    const createOne = () =>
-      native.createPrivateWindowsDirectory(
-        Buffer.from(win32.toNamespacedPath(target), "utf16le"),
-        true,
-      );
-    let error = createOne();
-    let firstCreated: string | undefined;
-    if (
-      recursive &&
-      (error === 2 || error === 3) &&
-      dirname(target) !== target
-    ) {
-      firstCreated = await create(dirname(target));
-      error = createOne();
-    }
-    if (error === 0) return firstCreated ?? target;
-    if (recursive && error === 183 && (await stat(target)).isDirectory()) {
-      await requireWindowsOutputPath(target, target === path);
-      return firstCreated;
-    }
-    throw new OutputDirectoryError(
-      `Unable to create private Windows output directory (Windows error ${error}): ${target}`,
-    );
-  };
-  return create(path);
-}
-
 export async function validatePreparedOutputDir(
   path: string,
   validateLocation?: (path: string) => void,
@@ -2743,7 +1691,7 @@ export async function validatePreparedOutputDir(
   if (!metadata.isDirectory()) {
     throw new OutputDirectoryError(`Scan output is not a directory: ${path}`);
   }
-  const canonical = await checkedOutputPath(path, !allowNonempty);
+  const canonical = await checkedOutputPath(path);
   requireModelSafeOutputDir(canonical);
   validateLocation?.(canonical);
   if (!allowNonempty && (await readdir(canonical)).length !== 0) {
@@ -2755,33 +1703,7 @@ export async function validatePreparedOutputDir(
   return canonical;
 }
 
-async function checkedOutputPath(
-  path: string,
-  writableLeaf: boolean,
-): Promise<string> {
-  if (process.platform === "win32") {
-    // Keep the selected leaf for the no-follow check, including across an
-    // in-place directory change between lstat and canonicalization.
-    const directory = dirname(path);
-    const parent = await realpath(directory);
-    const selected = join(parent, relative(directory, path));
-    await requireWindowsOutputPath(selected, writableLeaf);
-    const canonical = await realpath(selected);
-    if (canonical === selected) return selected;
-    // Accept a canonical leaf spelling (case or short name) within the checked parent.
-    if (dirname(canonical) === parent) {
-      const [leaf, resolved] = await Promise.all([
-        lstat(selected, { bigint: true }),
-        lstat(canonical, { bigint: true }),
-      ]);
-      if (leaf.isDirectory() && leaf.ino !== 0n && sameInode(leaf, resolved)) {
-        return canonical;
-      }
-    }
-    throw new OutputDirectoryError(
-      `Scan output directory changed during preparation: ${path}`,
-    );
-  }
+async function checkedOutputPath(path: string): Promise<string> {
   await requireSecureOutputAncestry(path);
   const canonical = await realpath(path);
   if (canonical !== path) await requireSecureOutputAncestry(canonical);
@@ -2820,38 +1742,19 @@ export async function requireSecureOutputAncestry(
   path: string,
   effectiveUid = process.geteuid?.(),
 ): Promise<void> {
-  if (process.platform === "win32") return requireWindowsOutputPath(path);
-  let current = dirname(resolve(path));
-  while (true) {
-    try {
-      current = await realpath(current);
-      break;
-    } catch (error) {
-      if (nodeErrorCode(error) !== "ENOENT") {
-        throw new OutputDirectoryError(
-          `Unable to inspect scan output parent directory: ${current}`,
-          { cause: error },
-        );
-      }
-      const parent = dirname(current);
-      if (parent === current) {
-        throw new OutputDirectoryError(
-          `Unable to inspect scan output parent directory: ${current}`,
-          { cause: error },
-        );
-      }
-      current = parent;
-    }
-  }
-  while (true) {
+  if (process.platform === "win32") return;
+  const failure = (directory: string, cause: unknown) =>
+    new OutputDirectoryError(
+      `Unable to inspect scan output parent directory: ${directory}`,
+      { cause },
+    );
+  const { canonical } = await nearestRealpath(dirname(resolve(path)), failure);
+  for (const current of pathAncestors(canonical)) {
     let metadata: Stats;
     try {
       metadata = await lstat(current);
     } catch (error) {
-      throw new OutputDirectoryError(
-        `Unable to inspect scan output parent directory: ${current}`,
-        { cause: error },
-      );
+      throw failure(current, error);
     }
     if (!metadata.isDirectory()) {
       throw new OutputDirectoryError(
@@ -2859,9 +1762,6 @@ export async function requireSecureOutputAncestry(
       );
     }
     requireTrustedOutputAncestor(metadata, current, effectiveUid);
-    const parent = dirname(current);
-    if (parent === current) return;
-    current = parent;
   }
 }
 
@@ -2891,15 +1791,13 @@ async function removeEmptyDirectories(
   path: string,
   root: string,
 ): Promise<void> {
-  let current = path;
-  while (true) {
+  for (const current of pathAncestors(path)) {
     try {
       await rmdir(current);
     } catch {
       return;
     }
     if (current === root) return;
-    current = dirname(current);
   }
 }
 
@@ -2912,7 +1810,9 @@ export async function createIsolatedHome(
   );
   try {
     if ((process.umask() & 0o700) !== 0) await chmod(path, 0o700);
-    return await validatePreparedOutputDir(path, validateLocation);
+    const home = await validatePreparedOutputDir(path, validateLocation);
+    requirePrivateOutputDirectory(await lstat(home), home);
+    return home;
   } catch (error) {
     await rmdir(path).catch(() => undefined);
     throw error;
@@ -3316,16 +2216,20 @@ export async function prepareWindowsScanPluginZip(
       const canonical = candidate.value;
       if (protectedPath(canonical) || isWithin(scanDirectory, canonical))
         continue;
-      // Host-side plugin helpers may execute from this copy. A sibling keeps it
-      // outside the writable scan, and the native creator verifies its parents.
+      // Host-side helpers execute from this copy, so treat it like the runtime home.
       workspace = await prepareOutputDir(
         undefined,
         "plugin-input",
         canonical,
         validateLocation,
       );
+      requirePrivateOutputDirectory(await lstat(workspace), workspace);
       break;
     } catch (error) {
+      if (workspace !== undefined) {
+        await rmdir(workspace).catch(() => undefined);
+        workspace = undefined;
+      }
       if (
         !(error instanceof OutputDirectoryError) &&
         !["EACCES", "EPERM", "ENOENT"].includes(nodeErrorCode(error) ?? "")
@@ -3385,7 +2289,7 @@ export async function createMarketplace(
     const pluginDestination = join(marketplace, "plugins", PLUGIN_NAME);
     await copyPluginTree(root, pluginDestination, signal);
     const projection = await pluginRuntimeProjection(pluginDestination, signal);
-    for (const [path, file] of projection?.files ?? []) {
+    for (const [path, file] of projection) {
       const destination = join(pluginDestination, path);
       await mkdir(dirname(destination), { recursive: true });
       await writeFile(destination, file.contents, { mode: file.mode, signal });
@@ -3434,10 +2338,7 @@ async function writeMarketplaceManifest(
   }
 }
 
-type PluginRuntimeProjection = {
-  root: string;
-  files: Map<string, { contents: Buffer; mode?: number }>;
-};
+type ProjectedFile = { contents: Buffer; mode?: number };
 
 // Private handoff to the staged SDK launcher and shell-invoked helpers.
 export const SDK_NODE_SEARCH_PATH = "_CODEX_SECURITY_SDK_NODE_SEARCH_PATH";
@@ -3466,38 +2367,36 @@ export async function sdkNodeSearchPath(
 async function pluginRuntimeProjection(
   root: string,
   signal?: AbortSignal,
-): Promise<PluginRuntimeProjection | undefined> {
+): Promise<Map<string, ProjectedFile>> {
+  const files = new Map<string, ProjectedFile>();
   const path = join(root, ".mcp.json");
   // Keep the source link checks ahead of any configuration read.
-  if (!(await lstat(path).catch(nullIfMissingFileError))?.isFile()) return;
+  if (!(await lstat(path).catch(nullIfMissingFileError))?.isFile())
+    return files;
   const configuration: unknown = JSON.parse(
     await readFile(path, { encoding: "utf8", signal }),
   );
-  const servers = isRecord(configuration)
-    ? configuration["mcpServers"]
-    : undefined;
-  const server = isRecord(servers) ? servers[PLUGIN_NAME] : undefined;
+  const servers = asRecord(configuration)?.["mcpServers"];
+  const server = asRecord(servers)?.[PLUGIN_NAME];
   if (
     !isRecord(server) ||
     (server["command"] !== "./scripts/launch_codex_security_mcp" &&
       server["command"] !== "./scripts/launch_codex_security_mcp.cmd")
   ) {
-    return;
+    return files;
   }
+  const launcher = "launch_codex_security_mcp_sdk";
   const environment = server["env_vars"];
-  if (environment !== undefined && !Array.isArray(environment)) return;
+  if (environment !== undefined && !Array.isArray(environment)) return files;
   server["env_vars"] = [
     ...(environment ?? []),
     ...["CODEX_SECURITY_PLUGIN_ROOT", "CODEX_SECURITY_REPOSITORY"].filter(
       (name) => !environment?.includes(name),
     ),
   ];
-  const files: PluginRuntimeProjection["files"] = new Map();
-  server["command"] =
-    server["command"] === "./scripts/launch_codex_security_mcp.cmd"
-      ? "./scripts/launch_codex_security_mcp_sdk.cmd"
-      : "./scripts/launch_codex_security_mcp_sdk";
-  files.set("scripts/launch_codex_security_mcp_sdk", {
+  const extension = server["command"].endsWith(".cmd") ? ".cmd" : "";
+  server["command"] = "./scripts/" + launcher + extension;
+  files.set(join("scripts", launcher), {
     contents: Buffer.from(
       "#!/bin/sh\n" +
         'if [ -n "${CODEX_SECURITY_PLUGIN_ROOT:-}" ]; then\n' +
@@ -3507,7 +2406,7 @@ async function pluginRuntimeProjection(
     ),
     mode: 0o755,
   });
-  files.set("scripts/launch_codex_security_mcp_sdk.cmd", {
+  files.set(join("scripts", launcher + ".cmd"), {
     contents: Buffer.from(
       "@echo off\r\nsetlocal DisableDelayedExpansion\r\n" +
         "if not defined CODEX_SECURITY_PLUGIN_ROOT goto codex_security_sdk_original\r\n" +
@@ -3520,7 +2419,7 @@ async function pluginRuntimeProjection(
   files.set(".mcp.json", {
     contents: Buffer.from(`${JSON.stringify(configuration, null, 2)}\n`),
   });
-  return { root, files };
+  return files;
 }
 
 export function resolveCodexCommand(
@@ -3621,26 +2520,13 @@ export async function bootstrapPlugin(
     );
   }
 
+  const stagedRoot = join(marketplace, "plugins", PLUGIN_NAME);
   const staged =
     existing === null
       ? null
-      : await pluginMetadata(join(marketplace, "plugins", PLUGIN_NAME)).catch(
-          () => null,
-        );
-  const stagedRoot = join(marketplace, "plugins", PLUGIN_NAME);
-  const matchesSelected = (
-    destination: string,
-    allowExtraFiles = false,
-    generatedDirectory?: string,
-  ) =>
-    pluginContentsMatch(
-      root,
-      destination,
-      options.signal,
-      allowExtraFiles,
-      projection,
-      generatedDirectory,
-    );
+      : await pluginMetadata(stagedRoot).catch(() => null);
+  const matchesSelected = (destination: string, policy?: PluginMatchPolicy) =>
+    pluginContentsMatch(root, destination, projection, policy, options.signal);
   const stagedMatches =
     staged?.version === version && (await matchesSelected(stagedRoot));
   const matchesNativeInstall = async (
@@ -3650,12 +2536,9 @@ export async function bootstrapPlugin(
     (await matchesSelected(stagedRoot)) &&
     // Ordinary reuse permits runtime files when all selected bytes are present.
     // The native receipt still verifies the complete generated command output.
-    ((allowRuntimeFiles && (await matchesSelected(installedRoot, true))) ||
-      (await matchesSelected(
-        installedRoot,
-        false,
-        migratedCommands(installedRoot),
-      )));
+    ((allowRuntimeFiles &&
+      (await matchesSelected(installedRoot, "allowRuntimeFiles"))) ||
+      (await matchesSelected(installedRoot, "regeneratedCommands")));
   const nativeMigration = (installedRoot: string, allowRuntimeFiles = false) =>
     verifiedCommandMigration(
       installedRoot,
@@ -3670,7 +2553,7 @@ export async function bootstrapPlugin(
     ) {
       return (await nativeMigration(installedRoot, true)) === migration;
     }
-    return matchesSelected(installedRoot, true);
+    return matchesSelected(installedRoot, "allowRuntimeFiles");
   };
 
   if (!stagedMatches) {
@@ -3688,17 +2571,12 @@ export async function bootstrapPlugin(
   }
 
   const config = await readFile(join(codexHome, "config.toml"), "utf8").catch(
-    (error: unknown) => {
-      if (nodeErrorCode(error) === "ENOENT") return "";
-      throw error;
-    },
+    nullIfMissingFileError,
   );
-  const configuration = parse(config);
-  const marketplaces = configuration["marketplaces"];
-  const registration = isRecord(marketplaces)
-    ? marketplaces[MARKETPLACE_NAME]
-    : undefined;
-
+  const configuration = parse(config ?? "");
+  const registration = asRecord(configuration["marketplaces"])?.[
+    MARKETPLACE_NAME
+  ];
   const registered =
     isRecord(registration) &&
     registration["source_type"] === "local" &&
@@ -3714,9 +2592,30 @@ export async function bootstrapPlugin(
     );
   }
 
+  const installation = (installedRoot: string): PluginInstall => ({
+    pluginRoot: root,
+    marketplaceRoot: marketplace,
+    installedRoot,
+    marketplaceName: MARKETPLACE_NAME,
+    name,
+    version,
+  });
+  function parseReceipt(raw: string) {
+    const data = asRecord(JSON.parse(raw));
+    const path = data?.["installedPath"];
+    if (
+      data?.["version"] !== version ||
+      typeof path !== "string" ||
+      !path ||
+      path.includes("\0")
+    )
+      return null;
+    return { path, migration: data["nativeCommandMigration"] };
+  }
+
   const installRecord = join(marketplace, "installed-plugin.json");
-  const previous: unknown = await readFile(installRecord, "utf8")
-    .then((value) => JSON.parse(value) as unknown)
+  const previous = await readFile(installRecord, "utf8")
+    .then(parseReceipt)
     .catch((error: unknown) => {
       const code = nodeErrorCode(error);
       if (code === "ENOENT" || error instanceof SyntaxError) {
@@ -3735,10 +2634,8 @@ export async function bootstrapPlugin(
       throw error;
     });
 
-  const plugins = configuration["plugins"];
-  const plugin = isRecord(plugins)
-    ? plugins[`${PLUGIN_NAME}@${MARKETPLACE_NAME}`]
-    : undefined;
+  const identifier = `${PLUGIN_NAME}@${MARKETPLACE_NAME}`;
+  const plugin = asRecord(configuration["plugins"])?.[identifier];
 
   // Codex replaces the shared install even at the same version. Reuse it so
   // workers from an earlier scan can keep using their plugin files.
@@ -3747,28 +2644,15 @@ export async function bootstrapPlugin(
     registered &&
     isRecord(plugin) &&
     plugin["enabled"] === true &&
-    isRecord(previous) &&
-    typeof previous["installedPath"] === "string" &&
-    previous["version"] === version &&
-    (await matchesReceipt(
-      previous["installedPath"],
-      previous["nativeCommandMigration"],
-    ))
-  ) {
-    return {
-      pluginRoot: root,
-      marketplaceRoot: marketplace,
-      installedRoot: previous["installedPath"],
-      marketplaceName: MARKETPLACE_NAME,
-      name,
-      version,
-    };
-  }
+    previous &&
+    (await matchesReceipt(previous.path, previous.migration))
+  )
+    return installation(previous.path);
 
   const addPlugin = () =>
     run(
       command,
-      ["plugin", "add", "--json", `${PLUGIN_NAME}@${MARKETPLACE_NAME}`],
+      ["plugin", "add", "--json", identifier],
       environment,
       options.signal,
     );
@@ -3800,9 +2684,9 @@ export async function bootstrapPlugin(
     }
   }
 
-  let installed: unknown;
+  let installedRoot: string | undefined;
   try {
-    installed = JSON.parse(output);
+    installedRoot = parseReceipt(output)?.path;
   } catch (error) {
     throw new PluginBootstrapError(
       "Codex plugin install did not return a valid JSON result.",
@@ -3810,11 +2694,7 @@ export async function bootstrapPlugin(
     );
   }
 
-  if (
-    !isRecord(installed) ||
-    typeof installed["installedPath"] !== "string" ||
-    installed["version"] !== version
-  ) {
+  if (installedRoot === undefined) {
     throw new PluginBootstrapError(
       "Codex plugin install did not return the selected plugin path and version.",
     );
@@ -3831,13 +2711,13 @@ export async function bootstrapPlugin(
       await lstat(migratedCommands(root)).catch(nullIfMissingFileError)
     )?.isDirectory() === true;
   const nativeCommandMigration = hasSourceMigration
-    ? await nativeMigration(installed["installedPath"])
+    ? await nativeMigration(installedRoot)
     : undefined;
   if (
     retried &&
     !(hasSourceMigration
       ? nativeCommandMigration !== undefined
-      : await matchesNativeInstall(installed["installedPath"]))
+      : await matchesNativeInstall(installedRoot))
   ) {
     throw new PluginBootstrapError(
       "The retried Codex plugin install did not install the selected plugin contents.",
@@ -3847,21 +2727,14 @@ export async function bootstrapPlugin(
   await writeFile(
     installRecord,
     JSON.stringify({
-      installedPath: installed["installedPath"],
+      installedPath: installedRoot,
       version,
-      ...(nativeCommandMigration ? { nativeCommandMigration } : {}),
+      nativeCommandMigration,
     }),
     { mode: 0o600, signal: options.signal },
   );
 
-  return {
-    pluginRoot: root,
-    marketplaceRoot: marketplace,
-    installedRoot: installed["installedPath"],
-    marketplaceName: MARKETPLACE_NAME,
-    name,
-    version,
-  };
+  return installation(installedRoot);
 }
 
 async function isBundledPluginInstaller(
@@ -3969,122 +2842,98 @@ async function verifiedCommandMigration(
   }
 }
 
-async function pluginContentsMatch(
-  source: string,
-  destination: string,
+type PluginMatchPolicy = "exact" | "allowRuntimeFiles" | "regeneratedCommands";
+
+function pluginContentsMatch(
+  root: string,
+  installedRoot: string,
+  files: ReadonlyMap<string, ProjectedFile>,
+  policy: PluginMatchPolicy = "exact",
   signal?: AbortSignal,
-  allowExtraFiles = false,
-  projection?: PluginRuntimeProjection,
-  generatedDirectory?: string,
 ): Promise<boolean> {
-  throwIfSignalAborted(signal);
-
-  const sourceMetadata = await lstat(source);
-  const destinationMetadata = await lstat(destination).catch(
-    (error: unknown) => {
-      if (["ENOENT", "ENOTDIR"].includes(nodeErrorCode(error) ?? "")) {
-        return null;
-      }
-      throw error;
-    },
-  );
-
-  if (destinationMetadata === null) return false;
-
-  if (sourceMetadata.isFile() && destinationMetadata.isFile()) {
-    const projected = projection?.files.get(
-      relative(projection.root, source).split(sep).join("/"),
-    );
-    if (
-      (projected === undefined &&
-        sourceMetadata.size !== destinationMetadata.size) ||
-      ((projected?.mode === undefined || process.platform !== "win32") &&
-        ((projected?.mode ?? sourceMetadata.mode) & 0o111) !==
-          (destinationMetadata.mode & 0o111))
-    ) {
-      return false;
+  const children = new Map<string, Set<string>>();
+  for (let path of files.keys()) {
+    while (path !== ".") {
+      const parent = dirname(path);
+      const names = children.get(parent) ?? new Set<string>();
+      names.add(basename(path));
+      children.set(parent, names);
+      path = parent;
     }
-    const [sourceBytes, destinationBytes] = await Promise.all([
-      readFile(source, { signal }),
-      readFile(destination, { signal }),
-    ]);
-    return (projected?.contents ?? sourceBytes).equals(destinationBytes);
   }
+  const commandDirectory = migratedCommands(installedRoot);
+  const commandParent = dirname(commandDirectory);
 
-  if (!sourceMetadata.isDirectory() || !destinationMetadata.isDirectory()) {
-    return false;
-  }
+  async function visit(path: string, fromSource: boolean): Promise<boolean> {
+    const source = path === "." ? root : join(root, path);
+    const destination =
+      path === "." ? installedRoot : join(installedRoot, path);
 
-  let entries = await readdir(source);
-  let nativeOutputs = 0;
-  if (generatedDirectory) {
-    const parent = dirname(generatedDirectory);
+    throwIfSignalAborted(signal);
+    const metadata = fromSource ? await lstat(source) : undefined;
+    const installed = await lstat(destination).catch((error: unknown) => {
+      const code = nodeErrorCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") return null;
+      throw error;
+    });
+    if (!installed) return false;
+    const projected = files.get(path);
+    if (projected || metadata?.isFile()) {
+      if ((metadata && !metadata.isFile()) || !installed.isFile()) return false;
+      if (!projected && metadata?.size !== installed.size) return false;
+      const mode = projected?.mode ?? metadata?.mode ?? 0o644;
+      const checkMode =
+        process.platform !== "win32" ||
+        (fromSource && projected?.mode === undefined);
+      if (checkMode && (mode & 0o111) !== (installed.mode & 0o111))
+        return false;
+      const [selected, actual] = await Promise.all([
+        fromSource ? readFile(source, { signal }) : projected!.contents,
+        readFile(destination, { signal }),
+      ]);
+      return (projected?.contents ?? selected).equals(actual);
+    }
+    if ((metadata && !metadata.isDirectory()) || !installed.isDirectory())
+      return false;
+
+    const entries = new Set(fromSource ? await readdir(source) : []);
+    let nativeOutputs = 0;
     if (
-      parent === destination ||
-      (relative(parent, destination) === "" &&
-        (await sameFile(parent, destination)))
+      policy === "regeneratedCommands" &&
+      (commandParent === destination ||
+        (relative(commandParent, destination) === "" &&
+          (await sameFile(commandParent, destination))))
     ) {
       // The installer removes old command output before regenerating it. Resolve
       // its source spelling on volumes that preserve case but ignore it on lookup.
-      const path = join(source, basename(generatedDirectory));
-      const original = await lstat(path).catch(nullIfMissingFileError);
+      const commandsPath = join(source, basename(commandDirectory));
+      const original = await lstat(commandsPath).catch(nullIfMissingFileError);
       if (original?.isSymbolicLink()) return false;
       if (original) {
-        const name = basename(await realpath(path));
-        entries = entries.filter((entry) => entry !== name);
+        entries.delete(basename(await realpath(commandsPath)));
       }
-      const installed = await lstat(generatedDirectory).catch(
+      const commands = await lstat(commandDirectory).catch(
         nullIfMissingFileError,
       );
-      if (installed) {
-        if (!installed.isDirectory()) return false;
-        nativeOutputs = 1;
-      }
+      if (commands && !commands.isDirectory()) return false;
+      nativeOutputs = commands ? 1 : 0;
     }
-  }
-  const projectedDirectory =
-    projection === undefined
-      ? undefined
-      : relative(projection.root, source).split(sep).join("/") || ".";
-  const generated = [...(projection?.files ?? [])].filter(
-    ([path]) =>
-      dirname(path) === projectedDirectory && !entries.includes(basename(path)),
-  );
-  if (
-    !allowExtraFiles &&
-    entries.length + generated.length + nativeOutputs !==
-      (await readdir(destination)).length
-  )
-    return false;
-  for (const [path, file] of generated) {
-    const generatedPath = join(destination, basename(path));
-    const metadata = await lstat(generatedPath).catch(nullIfMissingFileError);
-    if (
-      !metadata?.isFile() ||
-      (process.platform !== "win32" &&
-        (metadata.mode & 0o111) !== ((file.mode ?? 0o644) & 0o111)) ||
-      !file.contents.equals(await readFile(generatedPath, { signal }))
-    ) {
-      return false;
-    }
-  }
 
-  for (const entry of entries) {
+    const projectedChildren = children.get(path);
+    const expected = projectedChildren
+      ? entries.union(projectedChildren)
+      : entries;
     if (
-      !(await pluginContentsMatch(
-        join(source, entry),
-        join(destination, entry),
-        signal,
-        allowExtraFiles,
-        projection,
-        generatedDirectory,
-      ))
-    ) {
+      policy !== "allowRuntimeFiles" &&
+      expected.size + nativeOutputs !== (await readdir(destination)).length
+    )
       return false;
+    for (const entry of expected) {
+      if (!(await visit(join(path, entry), entries.has(entry)))) return false;
     }
+    return true;
   }
-
-  return true;
+  return visit(".", true);
 }
 
 export async function pluginMetadata(

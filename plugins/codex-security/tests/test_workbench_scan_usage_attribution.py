@@ -14,7 +14,6 @@ from typing import Any
 import pytest
 from test_workbench_scan_usage import (
     ScanFixture,
-    _complete_scan,
     _event,
     _rollout,
     _start_scan,
@@ -121,7 +120,7 @@ def test_completion_persists_direct_control_zero_without_hiding_missing_workers(
         **({"missingThreadCount": 1, "warnings": missing_warnings} if missing_warnings else {}),
     }
 
-    completed = _complete_scan(fixture)["scan"]
+    completed = fixture.complete()["scan"]
 
     assert completed["usage"].items() >= usage.items()
     usage = completed["usage"]
@@ -180,7 +179,7 @@ def test_completion_persists_zero_usage_for_dedicated_owner(
         [],
     )
 
-    completed = _complete_scan(fixture)["scan"]
+    completed = fixture.complete()["scan"]
 
     usage = completed["usage"]
     assert (
@@ -240,7 +239,7 @@ def test_direct_control_resumed_model_turn_requires_a_usage_receipt(
         [("scan-parent", "scan-worker")],
     )
 
-    usage = _complete_scan(fixture)["scan"]["usage"]
+    usage = fixture.complete()["scan"]["usage"]
 
     expected = {
         "coverage": "complete" if turn_start == "post_scan" else "partial",
@@ -270,7 +269,7 @@ def test_metadata_only_deep_owner_requires_direct_control_originator(
     fixture = _start_scan(tmp_path, mode="deep")
     fixture.write_parent_rollout([], originator=originator)
 
-    assert _complete_scan(fixture)["scan"]["usage"] == {
+    assert fixture.complete()["scan"]["usage"] == {
         "coverage": "unavailable",
         "source": "codex_rollout",
         "threadCount": 0,
@@ -293,7 +292,7 @@ def test_completion_distinguishes_missing_token_records_from_zero(
         )
     parent = _rollout(tmp_path, "scan-parent", events)
     _state_graph(fixture.environment, {"scan-parent": parent}, [])
-    usage = _complete_scan(fixture)["scan"]["usage"]
+    usage = fixture.complete()["scan"]["usage"]
     if reported == "explicit-zero":
         assert usage["coverage"] == "complete"
         assert usage["totalTokens"] == 0
@@ -387,7 +386,7 @@ def test_completion_counts_deep_sdk_workers_and_descendants(tmp_path: Path) -> N
         },
         [("sdk-worker", "sdk-child")],
     )
-    usage = _complete_scan(fixture)["scan"]["usage"]
+    usage = fixture.complete()["scan"]["usage"]
     assert (
         usage.items()
         >= {
@@ -729,7 +728,10 @@ def test_completion_keeps_owner_and_workers_in_their_recorded_homes(
                         "INSERT INTO thread_spawn_edges VALUES (?, ?)", (first_id, child_id)
                     )
                     worker_threads[child_id].unlink()
-        result = _complete_scan(fixture)["scan"]["usage"]
+        fixture.write_completed_draft()
+        result = run_workbench(
+            fixture.state_dir, "complete-scan", "--scan-id", scan_id, environment=environment
+        )["scan"]["usage"]
         assert (snapshot.read_bytes() if snapshot.exists() else None) == original_bytes
         with sqlite3.connect(fixture.state_dir / "workbench.sqlite3") as connection:
             assert connection.execute(
@@ -971,7 +973,7 @@ def test_completion_handles_no_usage_counter_without_hiding_incomplete_receipts(
         with parent.open("a") as stream:
             stream.write('{"type":"token_usage_record"')
     _state_graph(fixture.environment, {"scan-parent": parent}, [])
-    usage = _complete_scan(fixture)["scan"]["usage"]
+    usage = fixture.complete()["scan"]["usage"]
     assert usage["totalTokens"] == 110
     assert usage["modelUsage"] == [{"model": "gpt-5.6-sol", **_counts(100, 20, 10)}]
     assert usage["coverage"] == ("partial" if expected_warning else "complete")
@@ -1179,7 +1181,7 @@ def test_completion_usage_matches_its_admitted_window_and_model_partition(tmp_pa
         fixture.environment, {"scan-parent": _rollout(tmp_path, "scan-parent", events)}, []
     )
     # Exercise complete-scan's public usage validation, not just the private reader.
-    usage = _complete_scan(fixture)["scan"]["usage"]
+    usage = fixture.complete()["scan"]["usage"]
     assert all(usage[key] == value for key, value in expected.items()), usage
     assert usage["coverage"] == ("partial" if partial else "complete")
     assert usage.get("warnings", []) == (["token_receipts_incomplete"] if partial else [])

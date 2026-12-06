@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import os
 from collections.abc import Callable, Iterator, Sequence
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from finalize_scan_contract import (
@@ -15,8 +15,8 @@ from finalize_scan_contract import (
     _require_str,
     _schema_values_equal,
     _validate_schema_node,
+    finding_within_scope,
     open_scan_local_file_descriptor,
-    path_within_scope,
 )
 from workbench.saved_coverage import _project_worker_coverage_row, _saved_coverage_id
 
@@ -72,19 +72,7 @@ def _worker_checkpoint_payloads(
         "findings": [
             finding
             for finding in checkpoint["findings"]
-            if isinstance(finding, dict)
-            and isinstance(finding.get("locations"), list)
-            and any(
-                isinstance(location, dict)
-                and isinstance(location.get("path"), str)
-                and any(
-                    PurePosixPath(location["path"]) == PurePosixPath(path)
-                    if is_file
-                    else path_within_scope(location["path"], path)
-                    for path, is_file in scope
-                )
-                for location in finding["locations"]
-            )
+            if isinstance(finding, dict) and finding_within_scope(finding, scope)
         ],
     }
 
@@ -104,19 +92,15 @@ def matches_worker_checkpoint(
 def retain_recorded_receipt_ownership(
     sources: list[tuple[str, dict[str, Any], str | None]],
     digest: Callable[[Any], str],
-    include_paths: Sequence[str],
-    finding_scope: Sequence[tuple[str, bool]] | None = None,
+    finding_scope: Sequence[tuple[str, bool]],
 ) -> None:
-    scope = (
-        finding_scope if finding_scope is not None else [(path, False) for path in include_paths]
-    )
     recorded: dict[Path, set[str]] = {}
     for relative, draft, worker_id in sources:
         directory = Path(relative).parent
         if worker_id is not None and directory.name == "checkpoints":
             payloads = recorded.setdefault(directory.parent, set())
             payloads.update(
-                digest(payload) for payload in _worker_checkpoint_payloads(draft, scope)
+                digest(payload) for payload in _worker_checkpoint_payloads(draft, finding_scope)
             )
     for relative, draft, worker_id in sources:
         directory = Path(relative).parent
