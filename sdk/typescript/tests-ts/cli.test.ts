@@ -3822,7 +3822,7 @@ command="synthetic-auth"`,
     const onRun = mock();
     expect(
       await runCli(
-        ["scan", "repo", "--mode", mode, "--dry-run"],
+        ["scan", "repo", "--dry-run"],
         dependencies({
           onRun,
           preflight: { ...fakePreflight("repo"), mode },
@@ -3832,7 +3832,7 @@ command="synthetic-auth"`,
     expect(onRun).not.toHaveBeenCalled();
     if (mode === "standard")
       expect(stdout.text()).toMatch(
-        /checkpointNote: .*first incomplete draft.*usable threat model.*before it validates a finding/u,
+        /checkpointNote: .*first incomplete draft.*usable threat model.*zero validated findings/u,
       );
     else expect(stdout.text()).not.toContain("checkpointNote");
     expect(stdout.text()).toContain("dryRun: true");

@@ -641,9 +641,9 @@ codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
 
-Standard mode runs discovery and validation for the selected scope. Its default
-dry-run preview explains when the scan can first save an incomplete draft. The
-draft can hold a usable threat model before any findings have been validated.
+Standard mode runs discovery and validation for the selected scope. The default
+dry-run preview explains that a usable threat model is enough to save the
+first incomplete draft, even with zero validated findings.
 
 Deep mode uses repeated discovery workers, then combines and validates their
 findings. Deep scans support repository and path targets.
