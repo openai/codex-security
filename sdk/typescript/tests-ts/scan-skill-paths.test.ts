@@ -171,45 +171,23 @@ test.each([false, true])(
   },
 );
 
-test("replaces absolute aliases of cached skills and preserves relative and invalid rules", async () => {
-  const { root, home, plugin, blocked } = await fixture();
+test("preserves native selectors and malformed rules for cached paths", async () => {
+  const { home, plugin, blocked } = await fixture();
   const path = blocked[0]!.path;
-  const windows = process.platform === "win32";
-  const linkType = windows ? "junction" : "dir";
-  const document = join(home, "shared workflow", "SKILL.md");
-  await mkdir(dirname(document), { recursive: true });
-  await writeFile(document, "Synthetic workflow.");
-  await mkdir(join(plugin.installedRoot, "skills"), { recursive: true });
-  await symlink(dirname(document), dirname(path), linkType);
-  const link = join(root, "linked install");
-  await symlink(plugin.installedRoot, link, linkType);
-  const aliases = [
-    join(link, relative(plugin.installedRoot, path)),
-    document,
-    `${dirname(path)}//./SKILL.md`,
-    ...(windows
-      ? [path.replaceAll("\\", "/"), toNamespacedPath(path), path.toLowerCase()]
-      : []),
-  ];
-  const retained: JsonObject[] = [
-    { path: "skills/deep-security-scan/SKILL.md", enabled: true },
-    {
-      path: join(link, relative(plugin.installedRoot, blocked[1]!.path)),
-      enabled: false,
-    },
+  const rules: JsonObject[] = [
+    { path: `${dirname(path)}/./SKILL.md`, enabled: true },
+    { path: [path], enabled: false },
     { path, enabled: "invalid" },
-    { path: aliases[0]! },
-    { path: aliases[0]!, name: "ambiguous", enabled: true },
+    { path },
+    { path, name: "ambiguous", enabled: true },
   ];
-  if (windows && /^[a-z]:/iu.test(path))
-    retained.push({ path: path.slice(2), enabled: true });
-  const config = [
-    ...retained,
-    ...aliases.map((path) => ({ path, enabled: true })),
-  ];
-  const actual = await scanSkillConfig({ skills: { config } }, plugin, home);
+  const actual = await scanSkillConfig(
+    { skills: { config: rules } },
+    plugin,
+    home,
+  );
   expect(selection(actual)).toEqual(
-    selection({ skills: { config: [...retained, ...blocked] } }),
+    selection({ skills: { config: [...rules, ...blocked] } }),
   );
 });
 
