@@ -162,6 +162,8 @@ const started = (service: ReturnType<typeof tenzai>) =>
 test("a confirmed test is reportable and keeps the Codex severity", async () => {
   const service = tenzai();
   const { stateDirectory, context, validate } = await fixture(service, {
+    environment: {},
+    token: "synthetic",
     applicationId: "5C2goB0vVRsXMguFbVunOA",
   });
 
