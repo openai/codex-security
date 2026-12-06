@@ -617,7 +617,7 @@ describe("CodexSecurity orchestration", () => {
       [{}, { mode: "deep", workers: 1.5 }, "integer"],
       [{}, { mode: "deep", maxTimeHours: 96.5 }, "no greater than 96"],
     ];
-    for (const limit of [0, -1, 1.5])
+    for (const limit of [0, -1, 1.5, { value: 3 }])
       invalid.push([
         {
           features: {

@@ -145,12 +145,14 @@ export function scanModelConfiguration(
 // splits on the first equals sign and trims Unicode White_Space in each segment.
 function* nativeOverridePaths(
   config: JsonObject,
+  setting: string,
   prefix = "",
 ): Generator<string> {
   for (const [key, value] of Object.entries(config)) {
     const name = prefix + key;
-    if (isObject(value) && Object.keys(value).length > 0) {
-      yield* nativeOverridePaths(value, name + ".");
+    // Count the setting itself once, even when its value is an invalid table.
+    if (name !== setting && isObject(value) && Object.keys(value).length > 0) {
+      yield* nativeOverridePaths(value, setting, name + ".");
     } else {
       yield name
         .split("=", 1)[0]!
@@ -175,7 +177,7 @@ export function configuredParentSessionThreadLimit(
   if (capacity === undefined) return undefined;
   const setting = `features.multi_agent_v2.${key}`;
   let matches = 0;
-  for (const path of nativeOverridePaths(resolved)) {
+  for (const path of nativeOverridePaths(resolved, setting)) {
     if (path === setting && ++matches > 1) return undefined;
     if (setting.startsWith(path + ".") || path.startsWith(setting + "."))
       return undefined;
