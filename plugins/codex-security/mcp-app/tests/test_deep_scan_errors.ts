@@ -6,6 +6,7 @@ const {
   classifyCodexWorkerError,
   codexWorkerTurnError,
   DeepScanNonRetryableError,
+  exceedsContext,
 } = await importSource("src/deep-scan/errors.ts");
 
 test("only an explicit terminal classification survives a worker exception", () => {
@@ -56,5 +57,28 @@ test(function testNativeTurnFailureClassification() {
     const error = codexWorkerTurnError(message);
     assert.ok(!(error instanceof DeepScanNonRetryableError), message);
     assert.equal(error.message, message);
+  }
+});
+
+test("context limits include token and character caps with complete error codes", () => {
+  for (const message of [
+    "Your input exceeds the context window of this model.",
+    "This model's maximum context length is 128000 tokens.",
+    "compaction service context window exceeded",
+    "The request exceeded the model's context window.",
+    "Context length exceeded",
+    "Input exceeds the maximum length of 128,000 characters.",
+    "Input exceeds the maximum length of 128000 characters.",
+  ]) {
+    assert.equal(exceedsContext(message), true, message);
+  }
+  for (const message of [
+    "Keep the context window small when writing prompts.",
+    "Input exceeds the maximum length of 128,00 characters.",
+    "Input exceeds the maximum length of 128000 bytes.",
+    "unknown_context_length_exceeded",
+    "context_length_exceeded_status",
+  ]) {
+    assert.equal(exceedsContext(message), false, message);
   }
 });
