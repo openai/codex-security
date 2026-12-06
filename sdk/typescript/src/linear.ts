@@ -1,11 +1,6 @@
 import { parseJson } from "./value.js";
 import type { webcrypto } from "node:crypto";
-import {
-  AuthenticationLinearError,
-  ForbiddenLinearError,
-  LinearClient,
-  RatelimitedLinearError,
-} from "@linear/sdk";
+import type { LinearClient } from "@linear/sdk";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 
@@ -36,12 +31,14 @@ export function resolveLinearApiKey(
   );
 }
 
-export function createLinearClient<Method extends keyof LinearClient>(
+export async function createLinearClient<Method extends keyof LinearClient>(
   options: ConstructorParameters<typeof LinearClient>[0],
   factory?: LinearClientFactory<Method>,
-): Pick<LinearClient, Method> {
+): Promise<Pick<LinearClient, Method>> {
   const configuration = { ...options, redirect: "error" as const };
-  return factory ? factory(configuration) : new LinearClient(configuration);
+  if (factory) return factory(configuration);
+  const { LinearClient: Client } = await import("@linear/sdk");
+  return new Client(configuration);
 }
 
 export interface ImportedIssue {
@@ -70,7 +67,12 @@ export async function importLinearIssues(options: {
     );
   }
 
-  const client = createLinearClient(
+  const {
+    AuthenticationLinearError,
+    ForbiddenLinearError,
+    RatelimitedLinearError,
+  } = await import("@linear/sdk");
+  const client = await createLinearClient(
     apiKey ? { apiKey } : { accessToken },
     options.linearClient,
   );
