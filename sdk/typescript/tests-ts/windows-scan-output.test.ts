@@ -3,6 +3,7 @@ import {
   cp,
   lstat,
   mkdir,
+  readdir,
   readFile,
   realpath,
   symlink,
@@ -251,6 +252,32 @@ windowsTest(
       true,
     );
     expect(await descriptor(auth)).toBe(initial);
+  },
+);
+
+windowsTest(
+  "stored credentials stay accessible when the plugin cache cannot be listed",
+  async () => {
+    const environment = {
+      CODEX_SECURITY_STATE_DIR: await temporaryDirectory(),
+    };
+    const home = await runtime.prepareCodexSecurityCredentialHome(environment);
+    await writeFile(join(home, "auth.json"), '{"token":"synthetic"}\n');
+    const cache = join(home, "plugins", "cache");
+    await mkdir(cache, { recursive: true });
+    await writeFile(join(cache, "entry"), "cached\n");
+    await icacls(cache, "/deny", "*S-1-1-0:(RD)");
+    try {
+      await expect(readdir(cache)).rejects.toThrow();
+      expect(
+        await runtime.prepareCodexSecurityCredentialHome(environment),
+      ).toBe(home);
+      expect(await runtime.codexSecurityHasStoredFileCredentials(home)).toBe(
+        true,
+      );
+    } finally {
+      await icacls(cache, "/remove:d", "*S-1-1-0");
+    }
   },
 );
 
