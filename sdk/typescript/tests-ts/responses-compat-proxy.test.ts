@@ -94,6 +94,7 @@ async function readEvents(response: Response) {
   return (await response.text())
     .trim()
     .split("\n\n")
+    .filter((frame) => frame.startsWith("data: "))
     .map((item) => JSON.parse(item.slice(6)));
 }
 
@@ -140,6 +141,7 @@ test("unfinished calls cannot dispatch or mask the reason a response stopped", a
     const terminal = { type: `response.${response.status}`, response };
     await using proxy = await fixture(() =>
       stream([
+        { type: "response.output_item.done", item: flat[1] },
         {
           type: "response.output_item.done",
           item: { ...flat[0], status: "incomplete" },
@@ -175,18 +177,19 @@ test("completed responses keep finished parallel calls and omit unfinished ones"
   ]);
 });
 
-test("unknown tools fail the stream", async () => {
-  await using proxy = await fixture(() =>
-    stream([
-      {
-        type: "response.output_item.done",
-        item: { ...flat[0], name: "undeclared" },
-      },
-    ]),
-  );
-  expect(await readEvents(await proxy.post())).toMatchObject([
-    { type: "response.failed" },
-  ]);
+test("broken parallel calls cannot dispatch a valid call before cancellation", async () => {
+  const type = "response.output_item.done";
+  for (const tail of [
+    [],
+    [{ type, item: { ...flat[0], name: "undeclared" } }],
+  ]) {
+    await using proxy = await fixture(() =>
+      stream([{ type, item: flat[1] }, ...tail]),
+    );
+    expect(await readEvents(await proxy.post())).toMatchObject([
+      { type: "response.failed" },
+    ]);
+  }
 });
 
 test("invalid routes and bodies fail locally and upstream errors remain intact", async () => {

@@ -25,16 +25,41 @@ async function* translateEvents(
   frames: AsyncIterable<Item>,
   restore: RestoreTool,
 ) {
+  // Codex launches a tool as soon as its done event arrives. After the
+  // first call, preserve event order while validating the full generation.
+  const pending: Item[] = [];
   for await (const event of frames) {
     const { type, item } = event;
     if (isRecord(item)) {
       event["item"] = restore(item, type === "response.output_item.done");
       if (!event["item"]) continue;
     }
-    if (type === "response.completed")
-      restoreOutput(event["response"], restore);
-    yield event;
+    if (type === "response.completed") {
+      if (unfinished(restoreOutput(event["response"], restore)))
+        throw new Error("Invalid xAI completion status.");
+      yield* pending;
+      yield event;
+      return;
+    }
+    if (
+      type === "response.failed" ||
+      type === "response.incomplete" ||
+      type === "error"
+    ) {
+      yield event;
+      return;
+    }
+    if (
+      pending.length ||
+      (type === "response.output_item.done" &&
+        isRecord(item) &&
+        item["type"] === "function_call")
+    ) {
+      pending.push(event);
+      yield null;
+    } else yield event;
   }
+  if (pending.length) throw new Error("Incomplete xAI response.");
 }
 
 /** Gate the adapter on the selected endpoint and transport, regardless of provider ID. */
