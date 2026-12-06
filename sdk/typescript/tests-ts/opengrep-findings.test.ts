@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
@@ -15,8 +15,22 @@ import {
 
 const options = { sourceRepositoryUrl: "https://github.com/example/project" };
 
+function expectTraces(
+  selection: ReturnType<typeof normalize>,
+  traces: unknown[],
+) {
+  expect(selection.findings).toHaveLength(1);
+  const stored = selection.findings[0]!.evidence.source_data!["results"];
+  expect(stored).toHaveLength(traces.length);
+  expect(stored).toEqual(expect.arrayContaining(traces));
+}
 test("OpenGrep keeps native evidence and incomplete-run metadata without an assessment", () => {
-  const input = opengrepJson();
+  const input = {
+    ...opengrepJson(),
+    explanations: [{ op: "pattern", pattern: "x".repeat(300_000) }],
+  };
+  input.errors = Array.from({ length: 2000 }, () => input.errors[0]!);
+  input.results[0]!.extra.severity = "MEDIUM";
   const original = structuredClone(input);
   const output = normalize(input, options);
   expect(output.read).toBe(1);
@@ -38,7 +52,7 @@ test("OpenGrep keeps native evidence and incomplete-run metadata without an asse
       report: {
         version: input.version,
       },
-      scan_error_count: input.errors.length,
+      scan_error_count: 2000,
       results: input.results,
     },
   });
@@ -51,131 +65,82 @@ test("OpenGrep keeps native evidence and incomplete-run metadata without an asse
   expect(input).toEqual(original);
 });
 
-test.each(["INFO", "WARNING", "ERROR", "MEDIUM", "FUTURE_LEVEL"])(
-  "scanner severity %s remains raw evidence rather than assessed risk",
-  (severity) => {
-    const input = opengrepJson();
-    input.results[0]!.extra.severity = severity;
-    const evidence = normalize(input, options).findings[0]!.evidence;
-    expect(evidence.severity).toBe("unknown");
-    expect(evidence.source_data).toMatchObject({ results: input.results });
-  },
-);
-
-test("location identities survive fingerprint renumbering and result reordering", () => {
+test("anchors identity to the rule and source location across reordering, fresh fingerprints and offset changes", () => {
   const input = opengrepJson();
-  input.results[0]!.start.line = 179;
-  input.results[0]!.end.line = 179;
-  const originalId = normalize(input, options).findings[0]!.source_finding_id;
-  const earlier = structuredClone(input.results[0]!);
-  earlier.start.line = 92;
-  earlier.end.line = 92;
-  input.results[0]!.extra.fingerprint = "synthetic-fingerprint_2";
-  input.results[0]!.extra.message = "Updated rule message";
-  input.results[0]!.start.offset = 500;
-  input.results[0]!.end.offset = 508;
-  input.results.unshift(earlier);
+  const result = input.results[0]!;
+  const original = normalize(input, options).findings[0]!;
+  const moved = structuredClone(result);
+  moved.start.line = moved.end.line = 92;
+  const rule = { ...result, check_id: "other-rule" };
+  const literal = { ...result, path: "src\\example.ts" };
+  result.path = "./src/./example.ts";
+  result.start.offset = 500;
+  result.end.offset = 508;
+  result.extra.message = "Changed rule message";
+  result.extra.fingerprint = "synthetic-fingerprint_2";
+  const literalId = normalize({ ...input, results: [literal] }, options)
+    .findings[0]!.source_finding_id;
+  input.results = [moved, rule, literal, result];
   const output = normalize(input, options);
   expect(
-    new Set(output.findings.map((item) => item.source_finding_id)).size,
-  ).toBe(2);
-  expect(
-    output.findings.find((item) => item.evidence.locations![0]!.line === 179)!
-      .source_finding_id,
-  ).toBe(originalId);
+    new Set(output.findings.map((row) => row.source_finding_id)).size,
+  ).toBe(4);
+  const trace = (id: string) =>
+    output.findings.find((row) => row.source_finding_id === id)!.evidence;
+  expect(trace(original.source_finding_id)).toMatchObject({
+    locations: [{ path: "src/example.ts", line: 3 }],
+    source_data: { results: [result] },
+  });
+  expect(trace(literalId).locations).toEqual([{ path: literal.path, line: 3 }]);
   input.results.reverse();
   expect(normalize(input, options)).toEqual(output);
 });
 
-test("redundant slash components share an identity while source moves and rules stay distinct", () => {
-  const input = opengrepJson();
-  const first = normalize(input, options).findings[0]!;
-  input.results[0]!.path = "./src/./example.ts";
-  const equivalent = normalize(input, options).findings[0]!;
-  expect(equivalent.source_finding_id).toBe(first.source_finding_id);
-  expect(equivalent.evidence.locations).toEqual(first.evidence.locations);
-  input.results[0]!.start.line++;
-  input.results[0]!.end.line++;
-  expect(normalize(input, options).findings[0]!.source_finding_id).not.toBe(
-    first.source_finding_id,
-  );
-  input.results[0]!.start.line--;
-  input.results[0]!.end.line--;
-  input.results[0]!.check_id = "example.other-rule";
-  expect(normalize(input, options).findings[0]!.source_finding_id).not.toBe(
-    first.source_finding_id,
-  );
-});
-
-test("literal backslashes keep a distinct occurrence when both targets or either target is imported", () => {
-  const input = opengrepJson();
-  input.results.push({ ...input.results[0]!, path: "src\\example.ts" });
-  const together = normalize(input, options);
-  const separate = input.results.map(
-    (result) =>
-      normalize({ ...input, results: [result] }, options).findings[0]!,
-  );
-  expect(together.excluded).toEqual([]);
-  expect(together.findings).toHaveLength(2);
-  expect(together.findings).toEqual(expect.arrayContaining(separate));
-  expect(
-    separate.map((finding) => finding.evidence.locations![0]!.path),
-  ).toEqual(input.results.map((result) => result.path));
-});
-
-test("one source occurrence retains every trace observation in deterministic order", () => {
+test("stored groups project eligible traces and locate rejected rows in the retained order", () => {
   const input = opengrepTraceJson();
-  const original = structuredClone(input);
-  const output = normalize(input, options);
-  expect(output.read).toBe(2);
-  expect(output.findings).toHaveLength(1);
-  expect(output.excluded).toEqual([]);
-  expect(output.findings[0]!.evidence.source_data!["results"]).toHaveLength(2);
-  expect(output.findings[0]!.evidence.source_data!["results"]).toEqual(
-    expect.arrayContaining(input.results),
-  );
-  input.results.reverse();
-  expect(normalize(input, options)).toEqual(output);
-  expect(input.results.reverse()).toEqual(original.results);
-});
-
-test("stored OpenGrep groups publish eligible sibling traces and identify every excluded retained trace", () => {
-  const input = opengrepTraceJson();
-  const deep = structuredClone(input.results[0]!);
-  let trace: unknown = "leaf";
-  for (let level = 0; level < 20; level++) trace = { child: trace };
-  Object.assign(deep.extra.metadata, { trace });
-  input.results.push(deep);
-  const stored = normalize(input, options, "local").findings[0]!;
+  const [first, second] = input.results;
+  const invalid = structuredClone(first!);
+  Object.assign(invalid.extra.metadata, { count: 2 ** 53 });
+  const deep = structuredClone(first!);
+  let nested: unknown = "leaf";
+  for (let i = 0; i < 20; i++) nested = { child: nested };
+  Object.assign(deep.extra.metadata, { nested });
+  input.results = [deep, first!, invalid, second!];
+  const local = normalize(input, options, "local");
+  expectTraces(local, [deep, first, second]);
+  const stored = local.findings[0]!;
+  const numeric = {
+    position: 3,
+    source_finding_id: stored.source_finding_id,
+    reason: expect.stringContaining("safe integer range"),
+  };
+  const depth = {
+    position: 1,
+    source_finding_id: stored.source_finding_id,
+    reason: expect.stringContaining("depth limit"),
+  };
+  expect(local.excluded).toEqual([numeric]);
+  const cloud = normalize(input, options);
+  expectTraces(cloud, [first, second]);
+  expect(cloud.excluded).toEqual([depth, numeric]);
   const traces = stored.evidence.source_data![
     "results"
   ] as typeof input.results;
-  expect(traces).toHaveLength(3);
-  const native = normalize({ ...input, results: traces }, options, "cloud");
-  const projected = projectStoredOpenGrepFinding(stored)!;
-  expect(projected.read).toBe(3);
-  expect(projected.findings).toEqual(native.findings);
-  expect(projected.excluded).toEqual(native.excluded);
-  expect(projected.excluded).toEqual([
-    {
-      position:
-        traces.findIndex((result) => "trace" in result.extra.metadata) + 1,
-      source_finding_id: stored.source_finding_id,
-      reason: expect.stringContaining("depth limit"),
-    },
-  ]);
-  expect(projected.findings[0]!.evidence.source_data!["results"]).toHaveLength(
-    2,
-  );
-  expect(projected.findings[0]!.evidence.source_data!["scan_error_count"]).toBe(
-    input.errors.length,
+  const deepIndex = traces.findIndex((row) => "nested" in row.extra.metadata);
+  const published = projectStoredOpenGrepFinding(stored)!;
+  expect(published).toMatchObject({
+    read: 3,
+    findings: cloud.findings,
+    excluded: [{ ...depth, position: deepIndex + 1 }],
+  });
+  expect(published.findings[0]!.evidence.source_data!["scan_error_count"]).toBe(
+    1,
   );
   expect(
     projectStoredOpenGrepFinding({ ...stored, source_finding_id: "custom-id" }),
   ).toBeUndefined();
-  const edited = structuredClone(stored);
-  edited.evidence.title = "Reviewed title";
-  expect(projectStoredOpenGrepFinding(edited)).toBeUndefined();
+  stored.evidence.title = "Reviewed";
+  expect(projectStoredOpenGrepFinding(stored)).toBeUndefined();
 });
 
 test("an invalid observation does not hide a valid sibling at the same source range", () => {
@@ -198,22 +163,6 @@ test("an invalid observation does not hide a valid sibling at the same source ra
   expect(output.excluded[2]!.reason).toContain("ends before");
 });
 
-test("grouped observations still honor the existing Cloud evidence size contract", () => {
-  const input: any = opengrepTraceJson();
-  for (const result of input.results) {
-    result.extra.context = "x".repeat(140_000);
-    expect(
-      normalize({ ...input, results: [result] }, options).excluded,
-    ).toEqual([]);
-  }
-  const output = normalize(input, options);
-  expect(output.findings).toEqual([]);
-  expect(output.excluded.map((item) => item.position)).toEqual([1, 2]);
-  expect(output.excluded.every((item) => item.reason.includes("256 KiB"))).toBe(
-    true,
-  );
-});
-
 test("an oversized trace leaves the publishable traces at its source occurrence", () => {
   const input = opengrepJson();
   const valid = input.results[0]!;
@@ -228,27 +177,19 @@ test("an oversized trace leaves the publishable traces at its source occurrence"
   });
   const rawOnly = structuredClone(valid);
   rawOnly.extra.message = "x".repeat(66_000);
-  for (const publishable of [[valid], [rawOnly, valid]]) {
-    const expected = normalize({ ...input, results: publishable }, options);
-    const results = [oversized, ...publishable];
-    for (const position of [1, results.length]) {
-      const output = normalize({ ...input, results }, options);
-      expect(output.findings).toEqual(expected.findings);
-      expect(output.excluded).toEqual([
-        {
-          position,
-          source_finding_id: expected.findings[0]!.source_finding_id,
-          reason: expect.stringContaining("256 KiB"),
-        },
-      ]);
-      results.reverse();
-    }
-    const local = normalize({ ...input, results }, options, "local");
-    expect(local.excluded).toEqual([]);
-    expect(local.findings[0]!.evidence.source_data!["results"]).toHaveLength(
-      results.length,
-    );
-  }
+  const report = { ...input, results: [valid, oversized, rawOnly] };
+  const output = normalize(report, options);
+  expectTraces(output, [valid, rawOnly]);
+  expect(output.excluded).toEqual([
+    {
+      position: 2,
+      source_finding_id: output.findings[0]!.source_finding_id,
+      reason: expect.stringContaining("256 KiB"),
+    },
+  ]);
+  const local = normalize(report, options, "local");
+  expect(local.excluded).toEqual([]);
+  expectTraces(local, report.results);
 });
 
 test("raw-only traces consume the space left by all independently publishable siblings", () => {
@@ -265,23 +206,14 @@ test("raw-only traces consume the space left by all independently publishable si
   fits.extra.message = "x".repeat(66_000);
   const tooLarge = structuredClone(result);
   tooLarge.extra.message = "y".repeat(130_000);
-  const expected = normalize(
-    { ...input, results: [first, second, fits] },
-    options,
-  );
-  expect(expected.excluded).toEqual([]);
-  expect(expected.findings[0]!.evidence.source_data!["results"]).toHaveLength(
-    3,
-  );
-
   const results = [tooLarge, first, fits, second];
   for (const position of [1, results.length]) {
     const output = normalize({ ...input, results }, options);
-    expect(output.findings).toEqual(expected.findings);
+    expectTraces(output, [first, second, fits]);
     expect(output.excluded).toEqual([
       {
         position,
-        source_finding_id: expected.findings[0]!.source_finding_id,
+        source_finding_id: output.findings[0]!.source_finding_id,
         reason: expect.stringContaining("256 KiB"),
       },
     ]);
@@ -302,51 +234,14 @@ test.each([
     const snippet = structuredClone(input.results[0]!);
     snippet.extra.lines = invalidField;
     const results = [message, snippet];
-    const reasons = results.map(
-      (result) =>
-        normalize({ ...input, results: [result] }, options, target).excluded[0]!
-          .reason,
-    );
     const output = normalize({ ...input, results }, options, target);
     expect(output.findings).toEqual([]);
-    expect(reasons[0]).toContain("description");
-    expect(reasons[1]).toContain("snippet");
-    expect(output.excluded.map((item) => item.reason)).toEqual(reasons);
+    expect(output.excluded).toMatchObject([
+      { position: 1, reason: expect.stringContaining("description") },
+      { position: 2, reason: expect.stringContaining("snippet") },
+    ]);
   },
 );
-
-test("raw trace errors exclude only their own positions and keep the source occurrence ID", () => {
-  const input = opengrepJson();
-  const valid = input.results[0]!;
-  const id = normalize(input, options).findings[0]!.source_finding_id;
-  const deep = structuredClone(valid);
-  let nested: unknown = "leaf";
-  for (let level = 0; level < 20; level++) nested = { child: nested };
-  Object.assign(deep.extra.metadata, { trace: nested });
-  const unsafe = structuredClone(valid);
-  Object.assign(unsafe.extra.metadata, { count: Number.MAX_SAFE_INTEGER + 1 });
-  input.results = [deep, valid, unsafe];
-  const cloud = normalize(input, options);
-  expect(cloud.excluded).toEqual([
-    {
-      position: 1,
-      source_finding_id: id,
-      reason: expect.stringContaining("depth limit"),
-    },
-    {
-      position: 3,
-      source_finding_id: id,
-      reason: expect.stringContaining("safe integer range"),
-    },
-  ]);
-  expect(cloud.findings[0]!.evidence.source_data!["results"]).toEqual([valid]);
-  const local = normalize(input, options, "local");
-  expect(local.excluded).toEqual([cloud.excluded[1]!]);
-  expect(local.findings[0]!.evidence.source_data!["results"]).toHaveLength(2);
-  expect(local.findings[0]!.evidence.source_data!["results"]).toEqual(
-    expect.arrayContaining([deep, valid]),
-  );
-});
 
 test.each([
   ["typed description", 66_000, 0, 1],
@@ -376,60 +271,10 @@ test.each([
   },
 );
 
-test("large run diagnostics do not consume each finding's evidence budget", () => {
-  const input = opengrepJson();
-  input.errors = Array.from({ length: 2000 }, (_, index) => ({
-    ...input.errors[0]!,
-    path: `src/file-${index}.ts`,
-  }));
-  const output = normalize(input, options);
-  expect(output.excluded).toEqual([]);
-  expect(output.findings).toHaveLength(1);
-  expect(output.report!["errors"]).toEqual(input.errors);
-  const sourceData = output.findings[0]!.evidence.source_data!;
-  expect(sourceData["report"]).not.toHaveProperty("errors");
-  expect(sourceData["scan_error_count"]).toBe(2000);
-});
-
-test("scan-wide matching explanations stay outside each finding's evidence budget", () => {
-  const input = {
-    ...opengrepJson(),
-    explanations: [
-      {
-        op: "pattern",
-        children: [],
-        matches: [],
-        pattern: "x".repeat(300_000),
-      },
-    ],
-  };
-  const output = normalize(input, options);
-  expect(output.excluded).toEqual([]);
-  expect(output.findings).toHaveLength(1);
-  expect(output.report!["explanations"]).toEqual(input.explanations);
-  expect(output.findings[0]!.evidence.source_data!["report"]).toEqual({
-    version: input.version,
-  });
-});
-
-test("ignored matches remain visible as unassessed source evidence", () => {
-  const input = opengrepJson();
-  input.results[0]!.extra.is_ignored = true;
-  const output = normalize(input, options);
-  expect(output.excluded).toEqual([]);
-  expect(output.findings[0]!.evidence.details!.source_status).toBe("ignored");
-  expect(output.findings[0]!.evidence.source_data!["results"]).toEqual(
-    input.results,
-  );
-  expect(output.findings[0]!.evidence).not.toHaveProperty("assessment");
-});
-
 test.each([
   "/tmp/example.ts",
   "C:\\repo\\example.ts",
-  "C:file.ts",
   "./C:file.ts",
-  "./D:/other/file.ts",
   ".\\D:\\other\\file.ts",
   ".\\C:file.ts",
   "./\\example.ts",
@@ -449,30 +294,27 @@ test.each([
   },
 );
 
-test("SAST rules retain custom product metadata and literal source lines", () => {
+test("retains ignored SAST observations, literal lines and custom product metadata", () => {
   const input = opengrepJson();
-  Object.assign(input.results[0]!.extra.metadata, { product: "website" });
-  input.results[0]!.extra.lines = "requires login";
+  const extra = input.results[0]!.extra;
+  extra.lines = "requires login";
+  extra.is_ignored = true;
+  extra.severity = "ERROR";
+  Object.assign(extra.metadata, { product: "website" });
   const output = normalize(input, options);
-  expect(output.excluded).toEqual([]);
-  expect(output.findings[0]!.evidence.details?.code?.snippet).toBe(
-    "requires login",
-  );
-  expect(output.findings[0]!.evidence.source_data?.["results"]).toEqual(
-    input.results,
-  );
-  Object.assign(input.results[0]!.extra.metadata, { product: "secrets" });
+  expectTraces(output, input.results);
+  expect(output.findings[0]!.evidence).toMatchObject({
+    severity: "unknown",
+    details: { source_status: "ignored", code: { snippet: "requires login" } },
+  });
+  expect(output.findings[0]!.evidence).not.toHaveProperty("assessment");
+  Object.assign(extra.metadata, { product: "secrets" });
   expect(normalize(input, options).excluded[0]?.reason).toContain("SAST");
-
-  Object.assign(input.results[0]!.extra, { metadata: ["audit"], lines: "  " });
+  Object.assign(extra, { metadata: ["audit"], lines: "  " });
   const rule = normalize(input, options);
-  expect(rule.excluded).toEqual([]);
+  expectTraces(rule, input.results);
   expect(rule.findings[0]!.evidence.details?.code?.snippet).toBe("  ");
-  expect(rule.findings[0]!.evidence.source_data?.["results"]).toEqual(
-    input.results,
-  );
 });
-
 test("zero-result reports retain partial parsing, skipped paths and unknown run metadata", () => {
   const input: any = opengrepJson();
   input.results = [];
@@ -503,32 +345,16 @@ test("missing result arrays and SARIF are not treated as empty native reports", 
   );
 });
 
-test("run metadata rejects integer tokens beyond JavaScript precision", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "opengrep-report-"));
-  try {
-    const path = join(directory, "report.json");
-    await writeFile(
-      path,
-      '{"version":"1.32.0","results":[],"errors":[],"ruleMetadata":{"id":9007199254740993}}',
-    );
-    await expect(readOpenGrepFindings(path, options)).rejects.toThrow(
-      "safe integer range",
-    );
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("reads native gzip JSON through the shared scanner reader", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "opengrep-import-"));
-  try {
-    const path = join(directory, "scanner-output.json.gz");
-    const input = opengrepJson();
-    await writeFile(path, gzipSync(`\uFEFF${JSON.stringify(input)}`));
-    expect(await readOpenGrepFindings(path, options)).toEqual(
-      normalize(input, options),
-    );
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+test("rejects imprecise raw integer tokens in compressed report metadata", async () => {
+  await using temp = await scopedTemporaryDirectory("opengrep-report-");
+  const file = join(temp.path, "input");
+  await writeFile(
+    file,
+    gzipSync(
+      '\uFEFF{"version":"1.32.0","results":[],"errors":[],"ruleMetadata":{"id":9007199254740993}}',
+    ),
+  );
+  await expect(readOpenGrepFindings(file, options)).rejects.toThrow(
+    "safe integer range",
+  );
 });

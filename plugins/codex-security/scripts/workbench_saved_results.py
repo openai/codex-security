@@ -67,9 +67,6 @@ from workbench.saved_sources import (
     _source_digests,
 )
 from workbench.saved_sources import (
-    _checkpoint_paths as _checkpoint_paths,
-)
-from workbench.saved_sources import (
     _digest as _digest,
 )
 from workbench.storage import saved_deep_workers

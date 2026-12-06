@@ -17,7 +17,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -1317,18 +1317,15 @@ def complete_scan_locked(
                 f"{', '.join(missing_drafts)}. Check that the scan agent can run shell "
                 "commands and write to the scan directory before retrying."
             )
-    merge_parent_draft = (
-        scan["mode"] != "deep" and current_manifest_path is not None and not already_sealed
-    )
     wrote = False
     try:
-        with (
-            saved_results.discard_rejected_checkpoints(scan_dir)
-            if merge_parent_draft
-            else nullcontext()
-        ) as created_paths:
-            draft_documents = (
-                saved_results.merge_saved_results(
+        with ExitStack() as preparation:
+            draft_documents = None
+            if scan["mode"] != "deep" and current_manifest_path is not None and not already_sealed:
+                created_paths = preparation.enter_context(
+                    saved_results.discard_rejected_checkpoints(scan_dir)
+                )
+                draft_documents = saved_results.merge_saved_results(
                     scan_dir,
                     scan["id"],
                     completion_binding,
@@ -1339,9 +1336,6 @@ def complete_scan_locked(
                     reason="",
                     created_paths=created_paths,
                 )
-                if merge_parent_draft
-                else None
-            )
             completion_manifest = draft_documents[0] if draft_documents else current_manifest
             if (
                 completion_manifest is not None
