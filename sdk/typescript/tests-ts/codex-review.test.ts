@@ -407,11 +407,11 @@ test.each([
     contentPolicy,
   ],
   [
-    "invalid prompt",
-    failedTurn("Invalid request.", "other"),
+    "unknown model error",
+    failedTurn("Unknown failure", "other"),
     "model",
     modelReason,
-    "Invalid request.",
+    "Unknown failure",
   ],
 ] as const)(
   "reports %s once despite provider wording or a pending decision",
