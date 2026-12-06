@@ -7,6 +7,12 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import {
+  applyMigrations,
+  migrations,
+  migrationsThrough,
+  openRaw,
+} from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
@@ -18,9 +24,6 @@ const { openWorkbenchDatabase, databaseInfo } = (await importSource(
     define: bundledMcpDefine("server"),
   },
 )) as typeof Database;
-const { applyMigrations, migrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 // Frozen from 7fa0980411d89d7d1f2aafd5b2cbae941f539724, before severity migration 43.
 const historicalRepositoryMigrations: readonly Migrations.Migration[] =
   JSON.parse(
@@ -36,14 +39,9 @@ const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
 
 function memory(t: TestContext, version?: number) {
-  const database = new DatabaseSync(":memory:");
-  t.after(() => database.close());
-  database.exec("PRAGMA foreign_keys = ON");
+  const database = openRaw(t);
   if (version !== undefined)
-    applyMigrations(
-      database,
-      migrations.filter((item) => item.version <= version),
-    );
+    applyMigrations(database, migrationsThrough(version));
   return database;
 }
 
@@ -616,7 +614,7 @@ for (const version of [43, 50]) {
 test("preview index history does not skip findings, embedding or checkpoint migrations", (t) => {
   const database = memory(t);
   applyMigrations(database, [
-    ...migrations.filter((item) => item.version <= 32),
+    ...migrationsThrough(32),
     { ...migrations.find((item) => item.version === 40)!, version: 33 },
   ]);
   database.exec(
@@ -748,10 +746,7 @@ test("repairs pre-release numbering and shadowed migrations without repeating da
   database.exec(
     "INSERT INTO schema_migrations VALUES (5, 'scan target snapshot digests', 'original')",
   );
-  applyMigrations(
-    database,
-    migrations.filter((item) => item.version <= 22),
-  );
+  applyMigrations(database, migrationsThrough(22));
   insertScan(database);
   database.exec(`UPDATE scans SET handoff_status = 'delivered', handoff_claimed_at = 'old', handoff_claim_token = 'old';
     UPDATE schema_migrations SET name = 'scan target summaries' WHERE version = 18;
@@ -1214,10 +1209,7 @@ test("Node initialization leaves repository migration semantics to the Python co
     );
     const databasePath = join(directory, "workbench.sqlite3");
     const database = new DatabaseSync(databasePath);
-    applyMigrations(
-      database,
-      migrations.filter((item) => item.version <= publishedVersion),
-    );
+    applyMigrations(database, migrationsThrough(publishedVersion));
     insertScan(database);
     database.exec(`INSERT INTO security_targets (id,current_path,display_name,created_at,updated_at)
         VALUES ('target','/synthetic/repository','Synthetic repository','created','updated');
@@ -1406,10 +1398,7 @@ test("Node database-info preserves a linked repository's stored43 history for Py
   const repository = join(directory, "repository");
   const linked = join(directory, "linked");
   const database = new DatabaseSync(databasePath);
-  applyMigrations(
-    database,
-    migrations.filter((item) => item.version <= 42),
-  );
+  applyMigrations(database, migrationsThrough(42));
   insertScan(database, repository);
   database.exec(
     "INSERT INTO scan_progress (scan_id,updated_at) VALUES ('scan','updated')",
