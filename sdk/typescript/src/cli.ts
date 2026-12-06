@@ -1400,6 +1400,7 @@ const scanPreflightOutput = z.looseObject({
   maxTimeMinutes: ScanSettingsSchema.shape.maxTimeMinutes,
   maxCostUsd: ScanSettingsSchema.shape.maxCostUsd,
   costLimitNote: z.string().optional(),
+  timeLimitNote: z.string().optional(),
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
@@ -13278,6 +13279,12 @@ async function executeScan(
               costLimitNote:
                 "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.",
             }),
+        ...(effectivePreflight.maxTimeMinutes !== undefined && {
+          timeLimitNote:
+            effectivePreflight.mode === "deep"
+              ? "Deep Scan stops discovery at the deadline. It can continue merging completed results and preparing the report."
+              : "Standard Scan's source investigation budget is advisory. It may finish early. At the deadline it should stop opening investigations and finish its report.",
+        }),
         ...(arguments_.projectConfig === undefined
           ? {}
           : {

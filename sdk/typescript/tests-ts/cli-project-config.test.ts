@@ -1302,6 +1302,9 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     maxDiscoveryRuns: 40,
     maxTimeHours: 96,
     maxTimeMinutes: 5760,
+    timeLimitNote: expect.stringMatching(
+      /stops discovery.*merging completed results/,
+    ),
     projectConfig: {
       path: input.config,
       sources: {
@@ -1322,10 +1325,15 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
 
 test("reports a fractional standard time limit only when provided", async () => {
   const input = await fixture({});
-  expect(await dryRun(input)).not.toHaveProperty("maxTimeMinutes");
+  const plan = await dryRun(input);
+  expect(plan).not.toHaveProperty("maxTimeMinutes");
+  expect(plan).not.toHaveProperty("timeLimitNote");
   expect(await dryRun(input, ["--max-time", "2.5"])).toMatchObject({
     mode: "standard",
     maxTimeMinutes: 2.5,
+    timeLimitNote: expect.stringMatching(
+      /advisory.*stop opening investigations/,
+    ),
   });
 });
 
