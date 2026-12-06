@@ -29,6 +29,11 @@ export async function scan(repository: string, file: string) {
       event.kind satisfies "observed";
       event.worker satisfies number;
     },
+    onWorkerSpawn(event: sdk.ScanWorkerSpawnEvent) {
+      event.attempt satisfies number;
+      if (event.kind === "failed") event.reason satisfies string;
+      else event.kind satisfies "dispatch";
+    },
   };
   const result: sdk.ScanResult = await client.run(repository, selected);
   if (options.failureSeverity)

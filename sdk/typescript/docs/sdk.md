@@ -468,6 +468,30 @@ or planned counts, and cannot act as a pre-dispatch gate. Use `maxCostUsd` or
 `signal` for cancellation. Observer failures go to `onObserverError` without
 stopping the scan.
 
+Use the optional `onWorkerSpawn` callback to track native `spawn_agent`
+attempts visible on the parent scan's event stream. Each distinct call gets an
+`attempt` number in the order the SDK first sees it. The number identifies the
+call across its notifications.
+
+```ts
+await security.run(repository, {
+  onWorkerSpawn(event) {
+    if (event.kind === "failed") {
+      console.error(`Spawn attempt ${event.attempt} failed: ${event.reason}`);
+    } else {
+      console.log(`Spawn attempt ${event.attempt} dispatched`);
+    }
+  },
+});
+```
+
+The SDK reports `dispatch` on the start item or, if the start was missed, on
+successful completion. Failed completion produces `failed` even when the start
+was missed. Notifications run asynchronously and cannot gate worker dispatch.
+A dispatch establishes an attempt. Child acceptance, review phase and planned
+counts require other signals. Multi-agent v1 exposes these items, while v2 can
+start or reject a child without emitting one.
+
 `onWorkerStatus` reports **best-effort** phase dispatch counts from model-emitted
 text markers. A missing dispatch status does not mean delegation was skipped.
 For retired progress hooks, see [older progress integrations](#older-progress-integrations).
