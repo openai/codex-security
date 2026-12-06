@@ -23,29 +23,41 @@ from finalize_scan_contract import (
     write_scan_local_bytes,
 )
 from review_state import uses_legacy_review
-from workbench.retained_records import (
+from workbench.finding_identity import (
     _append_previous_finding,
+    _finding_key,
+    _historical_content,
+    _legacy_identity_key,
+    _retained_findings,
+    _retained_source_findings,
+    bind_saved_candidate_identities,
+    distinct_finding_groups,
+    index_candidate_reports,
+    resolve_finding_identity_collisions,
+    same_raw_finding,
+    unambiguous_finding_owner,
+)
+from workbench.finding_identity import (
+    same_published_finding as matches_published_finding,
+)
+from workbench.retained_records import (
     _competing_rejection_receipts,
     _conflicting_outcome_receipts,
     _ensure_finding_identities,
     _ensure_finding_identity,
     _finding_content,
     _finding_identity,
-    _finding_key,
     _identity_candidate,
     _recover_preserved_worker_coverage,
     _recover_preserved_worker_source,
-    _retained_findings,
+    _report_ids,
     _saved_candidate_outcomes,
     _semantic_identity_key,
     _worker_candidate_key,
     contains_raw_value,
-    distinct_reports,
-    identifiers,
     raw_owner,
     raw_scope,
     same_raw_content,
-    same_raw_finding,
     same_raw_value,
 )
 from workbench.saved_coverage import (
@@ -499,6 +511,7 @@ def merge_saved_results(
     # Keep frozen source digests over the original data, before discarding markers
     # that never passed through the worker draft writer.
     include_paths = binding["scope"]["includePaths"]
+    scoped_recovery = finding_scope is not None
     if finding_scope is None:
         finding_scope = [(path, False) for path in include_paths]
     retain_recorded_receipt_ownership(sources, _digest, include_paths, finding_scope)
@@ -732,7 +745,19 @@ def merge_saved_results(
             elif modified == parent_modified and _parent_observation_content(
                 draft
             ) != _parent_observation_content(parent):
-                parent = _merge_tied_parent_observations(parent, draft)
+                merged = _merge_tied_parent_observations(parent, draft)
+                if parent_is_canonical and not stopped:
+                    # Strict completion must still see duplicates in the submitted parent.
+                    identities = [
+                        _semantic_identity_key(finding)
+                        for finding in parent["findings"]
+                        if isinstance(finding, dict) and isinstance(finding.get("identity"), dict)
+                    ]
+                    if len(identities) != len(set(identities)):
+                        merged["findings"] = parent["findings"]
+                        parent = merged
+                        continue
+                parent = merged
                 parent_is_canonical = False
     # A reducer supplies findings but cannot supersede saved parent coverage.
     saved_parent = parent
@@ -1166,11 +1191,13 @@ def merge_saved_results(
                     retained_surface_rows.update(id(original) for original in originals)
 
     findings: list[dict[str, Any]] = []
+    candidate_observations = {}
+    published_identity_positions = set()
     finding_positions: dict[str, tuple[int, dict[str, Any] | None]] = {}
     canonical_finding_keys: set[str] = set()
-    represented: dict[str, str | None] = {}
+    represented: dict[tuple[str | None, str], str | None] = {}
     represented_candidates: dict[tuple[str, str, Any, Any, Any], str | None] = {}
-    represented_history: dict[str, set[str]] = {}
+    represented_history: dict[tuple[str | None, str], set[str]] = {}
     represented_candidate_history: dict[tuple[str, str, Any, Any, Any], set[str]] = {}
     rejected_history: dict[tuple[str, str], list[dict[str, Any]]] = {}
     stopped_parent_seal = bool(
@@ -1181,28 +1208,13 @@ def merge_saved_results(
     legacy_identities: dict[str, dict[str, Any] | None] = {}
     legacy_identity_sources: set[str] = set()
 
-    def legacy_identity_key(finding: dict[str, Any], owner: str | None) -> str:
-        content = _finding_content(finding)
-        locations = content.get("locations")
-        if isinstance(locations, list):
-            content["locations"] = sorted(
-                [
-                    {**row, "endLine": row.get("endLine", row.get("startLine"))}
-                    if isinstance(row, dict)
-                    else row
-                    for row in locations
-                ],
-                key=_encoded,
-            )
-        return _digest([owner, _identity_candidate(finding), content])
-
     def restore_legacy_identity(
         finding: Any, normalized: Any = None, *, allow_synthesis: bool = True
     ) -> None:
         if isinstance(finding, dict) and "identity" not in finding:
             provenance = finding.get("provenance")
             owner = provenance.get("workerId") if isinstance(provenance, dict) else None
-            key = legacy_identity_key(finding, owner)
+            key = _legacy_identity_key(finding, owner)
             identity = legacy_identities.get(key)
             if identity is not None:
                 finding["identity"] = copy.deepcopy(identity)
@@ -1213,6 +1225,11 @@ def merge_saved_results(
             finding.setdefault("identity", normalized["identity"])
         else:
             _ensure_finding_identity(finding)
+
+    def retained_finding_scope(relative: str, finding: dict[str, Any]) -> bool:
+        return (
+            relative == "parent" and parent_is_canonical and not scoped_recovery
+        ) or finding_within_scope(finding, finding_scope)
 
     valid_findings: dict[bytes, bool] = {}
 
@@ -1246,7 +1263,7 @@ def merge_saved_results(
                 saved_owner = (
                     provenance.get("workerId", owner) if isinstance(provenance, dict) else owner
                 )
-                key = legacy_identity_key(saved, saved_owner)
+                key = _legacy_identity_key(saved, saved_owner)
                 if "identity" in saved:
                     legacy_identity_sources.add(key)
                 if not isinstance(identity, dict) or not valid_finding(saved):
@@ -1621,19 +1638,27 @@ def merge_saved_results(
         return resolved, selected_by_source
 
     resolved, selected_by_source = select_outcomes(set())
+
+    def history_key(value, owner, digest):
+        key = _finding_key(value)
+        return (owner, key) if digest in represented_history.get((owner, key), ()) else (None, key)
+
     # Only the current parent may claim that another worker finding was absorbed.
     # A superseded checkpoint must not suppress a newer independent result.
     if parent:
         for finding in parent["findings"]:
-            if valid_finding(finding):
+            if valid_finding(finding) and retained_finding_scope("parent", finding):
                 canonical = copy.deepcopy(finding)
                 restore_legacy_identity(canonical)
                 canonical_key = _finding_key(canonical)
-                for retained in _retained_findings(finding):
-                    retained_key = _finding_key(retained)
+                for retained, owner in _retained_source_findings(finding, workers_by_id):
+                    retained_key = (
+                        owner if finding_candidate_id(retained) else None,
+                        _finding_key(retained),
+                    )
                     if retained is not finding:
                         represented_history.setdefault(retained_key, set()).add(
-                            _digest(_finding_content(retained))
+                            _historical_content(retained)
                         )
                     if represented.setdefault(retained_key, canonical_key) != canonical_key:
                         # Ambiguous history cannot suppress an independent source.
@@ -1656,7 +1681,7 @@ def merge_saved_results(
                             if owner_key != canonical_key:
                                 represented_candidates[candidate_key] = None
                             represented_candidate_history.setdefault(candidate_key, set()).add(
-                                _digest(_finding_content(original["finding"]))
+                                _historical_content(original["finding"])
                             )
     selected_terminal_orders: dict[str | None, tuple[int, int]] = {}
     terminal_worker_orders: dict[str | None, tuple[int, int]] = {}
@@ -1737,28 +1762,7 @@ def merge_saved_results(
     }
     projected_parents = [draft for relative, draft, _ in all_sources if relative in projected_paths]
 
-    def same_published_finding(left: dict[str, Any], right: dict[str, Any]) -> bool:
-        if not valid_finding(left) or not valid_finding(right):
-            return False
-        return (
-            same_raw_value(_finding_content(left), _finding_content(right))
-            and (
-                "identity" not in left
-                or same_raw_value(_finding_identity(left), _finding_identity(right))
-            )
-            and same_raw_value(
-                {
-                    key: value
-                    for key, value in left.get("provenance", {}).items()
-                    if key not in ("previousFindings", "preservedIdentity")
-                },
-                {
-                    key: value
-                    for key, value in right.get("provenance", {}).items()
-                    if key not in ("previousFindings", "preservedIdentity")
-                },
-            )
-        )
+    same_published_finding = partial(matches_published_finding, valid_finding=valid_finding)
 
     def represented_by_parent(values: list[dict[str, Any]], draft: dict[str, Any]) -> bool:
         remaining = [row for row in draft["findings"] if isinstance(row, dict)]
@@ -1900,6 +1904,13 @@ def merge_saved_results(
     finding_sources = [
         source for source in all_sources if not precedes_terminal_parent(source[0], source[2])
     ]
+    candidate_reports, ambiguous_scoped_identities = index_candidate_reports(
+        finding_sources,
+        scoped_recovery=scoped_recovery,
+        valid_finding=valid_finding,
+        retained_finding_scope=retained_finding_scope,
+    )
+
     # Publication chronology spans workers; attempt numbers only order one worker's revisions.
     for source in sorted(finding_sources, key=lambda item: finding_source_order(item)[2:]):
         relative, draft, source_owner = source
@@ -1908,10 +1919,7 @@ def merge_saved_results(
             for sibling in draft["findings"]
             if isinstance(sibling, dict)
             and isinstance(sibling.get("identity"), dict)
-            and (
-                (relative == "parent" and parent_is_canonical)
-                or finding_within_scope(sibling, finding_scope)
-            )
+            and retained_finding_scope(relative, sibling)
         )
         pending = []
         for index, value in enumerate(draft["findings"]):
@@ -1919,16 +1927,29 @@ def merge_saved_results(
                 not isinstance(value, dict)
                 or replaced_parent_finding(relative, source_owner, value)
                 or not valid_finding(value)
-                or (
-                    not (relative == "parent" and parent_is_canonical)
-                    and not finding_within_scope(value, finding_scope)
-                )
+                or not retained_finding_scope(relative, value)
             ):
                 continue
             owner = raw_owner(value, source_owner)
             scope = raw_scope(value)
             candidate = finding_candidate_id(value)
-            scopes = [scope, (scope[0], candidate)] if candidate else [scope]
+            scopes = [scope]
+            authored_identity = _finding_identity(value)
+            identity = _semantic_identity_key(value, authored_identity)
+            report_ids = _report_ids(value)
+            unqualified_worker_anchor = False
+            scoped_identity = owner, identity, _identity_candidate(value), report_ids
+            if scoped_identity not in ambiguous_scoped_identities:
+                if candidate:
+                    scopes.append((scope[0], candidate))
+                elif (
+                    isinstance(value.get("identity"), dict)
+                    and explicit_identity_counts[identity] == 1
+                ):
+                    scopes.append((owner, identity, report_ids))
+                    unqualified_worker_anchor = (
+                        source_owner is not None and not authored_identity.get("instance")
+                    )
             publication_identity = (
                 _finding_identity(
                     value if "identity" in value else terminal_findings[relative][index]
@@ -1942,8 +1963,14 @@ def merge_saved_results(
                     key: group
                     for saved_scope in scopes
                     for key, group in logical_rows.get(saved_scope, {}).items()
+                    # Two worker checkpoints can reuse a bare anchor at different sites.
+                    # A parent or reducer observation can still tie them to a reviewed finding.
+                    if not unqualified_worker_anchor
+                    or saved_scope == scope
+                    or None in group["observations"]
                 }.values()
                 if same_owner(owner, group["owner"])
+                and unambiguous_finding_owner(value, owner, group, candidate_reports)
                 and (
                     publication_identity is None
                     or group["identity"] is None
@@ -1957,7 +1984,16 @@ def merge_saved_results(
                     or _semantic_identity_key(value, group["identity"])
                     == _semantic_identity_key(value, _finding_identity(value))
                 )
-                and all(same_raw_finding(value, previous) for previous in group["rows"])
+                and all(
+                    same_raw_finding(
+                        value,
+                        previous,
+                        allow_relabel=owner == group["owner"]
+                        and explicit_identity_counts[identity] == 1
+                        and source_order[relative] > source_order[group["latest_source"][0]],
+                    )
+                    for previous in group["rows"]
+                )
             ]
             ranked = []
             for group in matches:
@@ -1977,7 +2013,7 @@ def merge_saved_results(
                     owner == group["owner"]
                     and same_raw_content(value, latest)
                     and _identity_candidate(value) == _identity_candidate(latest)
-                    and identifiers(value) == identifiers(latest)
+                    and _report_ids(value) == _report_ids(latest)
                 ):
                     rank = 3
                 elif any(same_raw_content(value, previous) for previous in group["rows"]):
@@ -1988,7 +2024,7 @@ def merge_saved_results(
                     and all(
                         previous is None or current == previous
                         for current, previous in zip(
-                            identifiers(value), identifiers(latest), strict=True
+                            _report_ids(value), _report_ids(latest), strict=True
                         )
                     )
                 ):
@@ -2068,13 +2104,13 @@ def merge_saved_results(
                 _finding_strength(previous[1]),
             ):
                 observations[source_owner] = (source, value)
-                match["latest"] = max(
+                match["latest_source"], match["latest"] = max(
                     observations.values(),
                     key=lambda observation: (
                         finding_source_order(observation[0]),
                         _finding_strength(observation[1]),
                     ),
-                )[1]
+                )
             if relative in terminal_findings:
                 match["identity"] = copy.deepcopy(
                     _finding_identity(
@@ -2127,17 +2163,21 @@ def merge_saved_results(
     for groups in logical_rows.values():
         for group in groups.values():
             destinations = set()
+            historical = set()
             for value in group["rows"]:
-                history_key = _finding_key(value)
-                content_digest = _digest(_finding_content(value))
-                if content_digest in represented_history.get(history_key, ()):
-                    destinations.add(represented.get(history_key))
+                digest = _historical_content(value)
+                recorded = history_key(value, group["owner"], digest)
+                if digest in represented_history.get(recorded, ()):
+                    destinations.add(represented.get(recorded))
+                    historical.add(digest)
                 elif group["owner"] and (candidate_id := finding_candidate_id(value)):
                     candidate_key = _worker_candidate_key(group["owner"], candidate_id, value)
-                    if content_digest in represented_candidate_history.get(candidate_key, ()):
+                    if digest in represented_candidate_history.get(candidate_key, ()):
                         destinations.add(represented_candidates[candidate_key])
+                        historical.add(digest)
             if len(destinations) == 1 and None not in destinations:
                 group["parent_key"] = destinations.pop()
+                group["parent_history"] = historical
 
     generated_worker_findings: list[dict[str, Any]] = []
 
@@ -2324,6 +2364,8 @@ def merge_saved_results(
             ):
                 continue
             if relative == "parent" and parent_is_canonical:
+                if valid_finding(value) and not retained_finding_scope(relative, value):
+                    continue
                 finding = copy.deepcopy(value)
                 group = row_groups.get((relative, index))
                 restore_legacy_identity(
@@ -2345,9 +2387,14 @@ def merge_saved_results(
                     rejected_history.setdefault((owner, candidate_id), []).append(finding)
                     continue
                 if valid_finding(finding):
+                    if "identity" in value:
+                        published_identity_positions.add(len(findings))
+                    if stopped:
+                        candidate_observations[len(findings)] = (relative, value, None)
                     key = _finding_key(finding)
                     if group is not None:
                         key = group.setdefault("merge_key", key)
+                        key = group.get("parent_key", key)
                     finding_positions.setdefault(key, (len(findings), group))
                     if preserve_canonical_parent:
                         canonical_finding_keys.add(key)
@@ -2356,7 +2403,28 @@ def merge_saved_results(
             if (
                 relative != "parent"
                 and parent
-                and value in parent["findings"]
+                and (
+                    value in parent["findings"]
+                    or (
+                        relative in parent_sources
+                        and any(
+                            same_published_finding(value, saved)
+                            and (
+                                (alias := _finding_identity(value)) is None
+                                or same_raw_value(alias, _finding_identity(saved))
+                            )
+                            and isinstance(
+                                earlier := value["provenance"].get("previousFindings", []), list
+                            )
+                            and isinstance(
+                                history := saved["provenance"].get("previousFindings"), list
+                            )
+                            and history
+                            and all(entry in history for entry in earlier)
+                            for saved in parent["findings"]
+                        )
+                    )
+                )
                 and not precedes_terminal_parent("parent", None)
                 and not replaced_parent_finding("parent", None, value)
             ):
@@ -2429,20 +2497,25 @@ def merge_saved_results(
             if group is not None:
                 key = group.setdefault("merge_key", key)
                 # Distinct reconciled reports may share an anchor and source location.
-                if key in finding_positions and distinct_reports(group, finding_positions[key][1]):
+                if key in finding_positions and distinct_finding_groups(
+                    group, finding_positions[key][1]
+                ):
                     key = group["merge_key"] = group["key"]
                 key = group.get("parent_key", key)
             represented_by_parent = False
             if relative != "parent":
-                history_key = _finding_key(value)
+                digest = _historical_content(value)
+                represented_by_parent = group is not None and digest in group.get(
+                    "parent_history", ()
+                )
+                recorded = history_key(value, worker_id, digest)
                 # A singleton key is not evidence that a new batch sibling was
                 # absorbed. Only recorded content may reuse that historical edge.
-                content_digest = _digest(_finding_content(value))
-                if content_digest not in represented_history.get(history_key, ()):
-                    history_key = key
-                if history_key in represented:
-                    mapped_key = represented[history_key]
-                    historical_contents = represented_history.get(history_key, ())
+                if digest not in represented_history.get(recorded, ()):
+                    recorded = (None, key)
+                if recorded in represented:
+                    mapped_key = represented[recorded]
+                    historical_contents = represented_history.get(recorded, ())
                 elif worker_id and candidate_id:
                     candidate_key = _worker_candidate_key(worker_id, candidate_id, finding)
                     mapped_key = represented_candidates.get(candidate_key)
@@ -2452,7 +2525,7 @@ def merge_saved_results(
                     historical_contents = ()
                 if mapped_key is not None:
                     key = mapped_key
-                    represented_by_parent = content_digest in historical_contents
+                    represented_by_parent |= digest in historical_contents
             if key in finding_positions:
                 position, retained_group = finding_positions[key]
                 retained = findings[position]
@@ -3029,48 +3102,32 @@ def merge_saved_results(
     ]
     _ensure_finding_identities(identity_order)
 
-    identities: dict[bytes, list[tuple[str, dict[str, Any] | None, str | None]]] = {}
-    retained_groups = {
-        position: group for position, group in finding_positions.values() if group is not None
-    }
-    reserved_identities = {_semantic_identity_key(finding) for finding in identity_order}
-    for position, finding in enumerate(findings):
-        if not valid_finding(finding):
-            continue
-        identity = finding.get("identity")
-        if not isinstance(identity, dict):
-            continue
-        key = _semantic_identity_key(finding)
-        variant = _finding_key(finding)
-        group = retained_groups.get(position)
-        previous = next(
-            (
-                entry
-                for entry in identities.get(key, [])
-                if entry[0] == variant and not distinct_reports(group, entry[1])
-            ),
-            None,
-        )
-        if previous is not None and previous[2] is not None:
-            if identity.get("instance") != previous[2]:
-                finding.setdefault("provenance", {}).setdefault(
-                    "preservedIdentity", copy.deepcopy(identity)
-                )
-                identity["instance"] = previous[2]
-        elif previous is None and key in identities:
-            finding.setdefault("provenance", {}).setdefault(
-                "preservedIdentity", copy.deepcopy(identity)
-            )
-            base_instance = identity.get("instance", "saved")
-            suffix = 2
-            while True:
-                identity["instance"] = f"{base_instance}-{suffix}"
-                distinct = _semantic_identity_key(finding)
-                if distinct not in reserved_identities:
-                    reserved_identities.add(distinct)
-                    break
-                suffix += 1
-        identities.setdefault(key, []).append((variant, group, identity.get("instance")))
+    bound_owners = {}
+    if stopped:
+        for position, group in finding_positions.values():
+            if group is not None and position not in candidate_observations:
+                relative, _, worker_id = group["latest_source"]
+                # A selected worker checkpoint preserves the batch's separate finding rows.
+                if worker_id not in headed_workers and not (
+                    scan_mode == "deep" and relative in terminal_findings
+                ):
+                    candidate_observations[position] = (relative, group["latest"], group["owner"])
+        for pos, (source, raw, owner) in candidate_observations.items():
+            if "identity" not in raw:
+                key = _legacy_identity_key(raw, raw["provenance"].get("workerId", owner))
+                if (identity := legacy_identities.get(key)) is not None:
+                    candidate_observations[pos] = (source, {**raw, "identity": identity}, owner)
+        bound_owners = bind_saved_candidate_identities(findings, candidate_observations)
+
+    resolve_finding_identity_collisions(
+        findings,
+        identity_order,
+        {position: group for position, group in finding_positions.values() if group is not None},
+        published_identity_positions,
+        bound_owners,
+        stopped=stopped,
+        valid_finding=valid_finding,
+    )
     coverage.pop("completeness", None)
     if stopped:
         if not isinstance(coverage.get("deferred"), list):

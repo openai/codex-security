@@ -88,7 +88,9 @@ def save_worker(
     return saved_discovery_worker(output, worker_id)
 
 
-def recover(root: Path, workers, frozen=None, *, preserve_reduction=False, stopped=True):
+def recover(
+    root: Path, workers, frozen=None, *, preserve_reduction=False, stopped=True, exact_file=None
+):
     binding = saved_binding("deep_repository")
     binding["target"].update(targetId="synthetic", displayName="test")
     return merge_interrupted(
@@ -102,17 +104,18 @@ def recover(root: Path, workers, frozen=None, *, preserve_reduction=False, stopp
         preserve_canonical_parent=preserve_reduction,
         current_contract=preserve_reduction,
         scan_mode="deep" if preserve_reduction else None,
+        finding_scope=[(exact_file, True)] if exact_file else None,
     )
 
 
-def replayed(root, workers, *, preserve_reduction=False):
+def replayed(root, workers, **options):
     originals = {path: path.read_bytes() for path in root.rglob("*.json")}
-    documents = recover(root, workers, preserve_reduction=preserve_reduction)
+    documents = recover(root, workers, **options)
     replay = recover(
         root,
         workers,
         documents[0]["scan"]["preservedSources"],
-        preserve_reduction=preserve_reduction,
+        **options,
     )
     assert documents[1:] == replay[1:]
     assert all(path.read_bytes() == original for path, original in originals.items())
@@ -835,6 +838,73 @@ def test_worker_local_candidates_remain_distinct_on_frozen_recovery(tmp_path):
     assert len({json.dumps(row["identity"], sort_keys=True) for row in rows}) == 2
 
 
+@pytest.mark.parametrize("owned", [False, True], ids=["unowned-parent", "worker-revision"])
+def test_published_anchor_stays_with_its_observation(tmp_path, saved_report, owned):
+    parent = {**saved_report, "identity": {"anchor": "published"}}
+    first = {
+        **parent,
+        "title": "First worker",
+        "locations": [{"path": "src/one.py", "startLine": 2}],
+    }
+    second = {
+        **parent,
+        "title": "Second worker",
+        "locations": [{"path": "src/two.py", "startLine": 3}],
+    }
+    if owned:
+        parent["provenance"] = {**parent["provenance"], "workerId": "first", "candidateId": "one"}
+        first["provenance"] = {**first["provenance"], "candidateId": "one"}
+        first.pop("identity")
+        second["provenance"] = {**second["provenance"], "candidateId": "two"}
+    write_saved_parent(tmp_path, saved_draft("identity-scan", findings=[parent]), 100)
+    workers = [
+        save_worker(tmp_path, owner, [], saved_draft("identity-scan", findings=[row]))
+        for owner, row in [("first", first), ("second", second)]
+    ]
+    rows = replayed(tmp_path, workers)[1]["findings"]
+    assigned = {row["title"]: row["identity"] for row in rows}
+    assert len(rows) == len(assigned) == (2 if owned else 3)
+    assert assigned[first["title"] if owned else parent["title"]] == parent["identity"]
+    assert len({json.dumps(identity, sort_keys=True) for identity in assigned.values()}) == len(
+        rows
+    )
+
+
+@pytest.mark.parametrize("excluded_report", ["other", "selected", None])
+def test_scoped_worker_revision_uses_its_report_identity(tmp_path, saved_report, excluded_report):
+    path = "src/example.py"
+    parent = {
+        **saved_report,
+        "identity": {"anchor": "shared"},
+        "extensions": {"reportId": "selected"},
+        "provenance": {**saved_report["provenance"], "workerId": "first", "candidateId": "shared"},
+    }
+    current = {
+        **parent,
+        "title": "Revised work",
+        "locations": [{"path": path, "startLine": 2}],
+        "provenance": {**saved_report["provenance"], "candidateId": "shared"},
+    }
+    excluded = {
+        **current,
+        "title": "Excluded work",
+        "locations": [{"path": "elsewhere.py", "startLine": 1}],
+        "extensions": {"reportId": excluded_report} if excluded_report else {},
+    }
+    write_saved_parent(tmp_path, saved_draft("identity-scan", findings=[parent]), 100)
+    worker = save_worker(
+        tmp_path,
+        "first",
+        [],
+        saved_draft("identity-scan", findings=[current, excluded]),
+    )
+    rows = replayed(tmp_path, [worker], exact_file=path)[1]["findings"]
+    titles = [row["title"] for row in rows]
+    assert titles == (
+        [current["title"]] if excluded_report == "other" else [parent["title"], current["title"]]
+    )
+
+
 @pytest.mark.cross_platform
 def test_recovery_finalization_coalesces_repeated_authored_reports(tmp_path):
 
@@ -1139,3 +1209,8 @@ def test_latest_eligible_worker_revision_survives_out_of_scope_result(
             assert documents == original
         original = documents
         frozen = documents[0]["scan"]["preservedSources"]
+
+
+@pytest.fixture
+def saved_report():
+    return saved_finding("First review", summary="Retain the saved result.")

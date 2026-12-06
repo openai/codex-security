@@ -124,7 +124,10 @@ export function createWorkbenchRunner(
   return async (args: string[], input?: string | Buffer) => {
     const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.py");
     const command = [workbenchPath, ...args];
-    if (interruptFinalization && args[0] === "fail-scan") {
+    if (
+      interruptFinalization &&
+      (args[0] === "fail-scan" || args[0] === "fail-deep-scan")
+    ) {
       command.unshift(
         "-c",
         `
