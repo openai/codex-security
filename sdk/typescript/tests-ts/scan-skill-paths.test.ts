@@ -171,7 +171,7 @@ test.each([false, true])(
   },
 );
 
-test("replaces absolute aliases of cached skills and preserves relative rules", async () => {
+test("replaces absolute aliases of cached skills and preserves relative and invalid rules", async () => {
   const { root, home, plugin, blocked } = await fixture();
   const path = blocked[0]!.path;
   await mkdir(dirname(path), { recursive: true });
@@ -186,42 +186,25 @@ test("replaces absolute aliases of cached skills and preserves relative rules", 
       ? [path.replaceAll("\\", "/"), toNamespacedPath(path), path.toLowerCase()]
       : []),
   ];
-  const keep = { path: "skills/deep-security-scan/SKILL.md", enabled: true };
-  const rootRelative =
-    windows && /^[a-z]:/iu.test(path)
-      ? [{ path: path.slice(2), enabled: true }]
-      : [];
-  const missing = {
-    path: join(link, relative(plugin.installedRoot, blocked[1]!.path)),
-    enabled: false,
-  };
+  const retained: JsonObject[] = [
+    { path: "skills/deep-security-scan/SKILL.md", enabled: true },
+    {
+      path: join(link, relative(plugin.installedRoot, blocked[1]!.path)),
+      enabled: false,
+    },
+    { path, enabled: "invalid" },
+    { path: aliases[0]! },
+    { path: aliases[0]!, name: "ambiguous", enabled: true },
+  ];
+  if (windows && /^[a-z]:/iu.test(path))
+    retained.push({ path: path.slice(2), enabled: true });
   const config = [
-    keep,
-    ...rootRelative,
-    missing,
+    ...retained,
     ...aliases.map((path) => ({ path, enabled: true })),
   ];
   const actual = await scanSkillConfig({ skills: { config } }, plugin, home);
   expect(selection(actual)).toEqual(
-    selection({
-      skills: { config: [keep, ...rootRelative, missing, ...blocked] },
-    }),
-  );
-});
-
-test("preserves invalid cached skill rules for Codex to diagnose", async () => {
-  const { home, plugin, blocked } = await fixture();
-  const path = blocked[0]!.path;
-  const alias = `${dirname(path)}//./SKILL.md`;
-  const rules: JsonObject[] = [
-    { path, enabled: "invalid" },
-    { path: alias },
-    { path: alias, name: "ambiguous", enabled: true },
-  ];
-  const config = { skills: { config: rules } };
-  const actual = await scanSkillConfig(config, plugin, home);
-  expect(selection(resolveCodexProfile(actual))).toEqual(
-    selection({ skills: { config: [...rules, ...blocked] } }),
+    selection({ skills: { config: [...retained, ...blocked] } }),
   );
 });
 
