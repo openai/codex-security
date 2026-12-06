@@ -139,6 +139,18 @@ export async function requireScanFile(
   );
 }
 
+export async function digestScanFiles(
+  scanDirectory: string,
+  relativePaths: readonly string[],
+): Promise<{ path: string; sha256: string; bytes: number }[]> {
+  return translateContractError(async () =>
+    (await contractHelper()).digestSealedScanFiles(
+      scanDirectory,
+      relativePaths,
+    ),
+  );
+}
+
 export async function readScanFile(
   scanDirectory: string,
   relativePath: string,

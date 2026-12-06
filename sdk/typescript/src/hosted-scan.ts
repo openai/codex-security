@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  readScanFile,
+  digestScanFiles,
   safeScopePath,
   validatedFileDigests,
 } from "./contract.js";
@@ -408,17 +408,7 @@ export async function runHostedScanInternal(
     ]);
     if (result.ownerSuggestionsPath !== undefined)
       names.add("owner-suggestions.json");
-    const artifacts = await Promise.all(
-      [...names].sort().map(async (path) => {
-        const contents = await readScanFile(outputDirectory, path, path);
-        return {
-          path,
-          sha256: hash("sha256", contents),
-          bytes: contents.byteLength,
-        };
-      }),
-    );
-    // Report a seal mismatch after the concurrent reads have closed their files.
+    const artifacts = await digestScanFiles(outputDirectory, [...names].sort());
     for (const { path, sha256 } of artifacts) {
       const expected = sealedDigests.get(path);
       if (expected !== undefined && expected !== sha256) {
