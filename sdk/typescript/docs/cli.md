@@ -1675,8 +1675,9 @@ existing checkout before an ordinary retry.
 If checkout cleanup previously failed, the next invocation removes it only when
 its marker still identifies the same directory and scan attempt. Older or
 replacement checkouts without a matching marker are preserved.
-Bulk scans keep a `.lock.sqlite3` file in the output directory. The filesystem
-must support SQLite locks. A supervisor can take over an expired lease between
+Bulk scans keep `.supervisor/lock.sqlite3` in the output directory. On Unix,
+the `.supervisor` directory must be private to its owner (mode 0700). The
+filesystem must support SQLite locks. A supervisor can take over an expired lease between
 writes. Once the old supervisor detects the change, it signals its active scans
 to stop and preserves the replacement owner’s files. If cancellation interrupts a wait for another writer, retry after the
 remaining lease expires. Leave this file in place while any supervisor is running.

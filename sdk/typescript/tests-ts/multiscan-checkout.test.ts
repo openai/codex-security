@@ -454,9 +454,10 @@ describe("multiscan", () => {
 
   test("preserves unrelated lock files and SQLite journals", async () => {
     const { paths } = await repositoryFixture("occupied");
-    await mkdir(paths.output, { mode: 0o700 });
+    const directory = join(paths.output, ".supervisor");
+    await mkdir(directory, { mode: 0o700, recursive: true });
     for (const suffix of ["", "-journal"]) {
-      const file = join(paths.output, ".lock.sqlite3" + suffix);
+      const file = join(directory, "lock.sqlite3" + suffix);
       await writeFile(file, "keep");
       await expect(
         runMultiscan(options(paths, client(completeRun))),
@@ -477,8 +478,9 @@ describe("multiscan", () => {
 
   test("cancellation unwinds a contended guard and leaves the lease recoverable", async () => {
     const { paths } = await repositoryFixture("canceled");
-    await mkdir(paths.output, { mode: 0o700 });
-    using contender = new Database(join(paths.output, ".lock.sqlite3"));
+    const directory = join(paths.output, ".supervisor");
+    await mkdir(directory, { mode: 0o700, recursive: true });
+    using contender = new Database(join(directory, "lock.sqlite3"));
     const controller = new AbortController();
     const reason = new Error(
       "Canceled while another supervisor holds the guard",
@@ -623,7 +625,7 @@ describe("multiscan", () => {
         (await readdir(paths.output)).filter((name) =>
           name.startsWith(".lock"),
         ),
-      ).toEqual([".lock.sqlite3"]);
+      ).toEqual([]);
     },
   );
 
@@ -1030,6 +1032,17 @@ describe("multiscan", () => {
         completed: 1,
         failed: 0,
       });
+      const directory = join(paths.output, ".supervisor");
+      const guard = join(directory, "lock.sqlite3");
+      expect((await lstat(directory)).mode & 0o077).toBe(0);
+      expect((await lstat(guard)).isFile()).toBe(true);
+
+      await rm(guard);
+      await chmod(directory, 0o755);
+      await expect(runMultiscan(options(paths, security))).rejects.toThrow(
+        "must not be accessible to other users",
+      );
+      expect(await readdir(directory)).toEqual([]);
       expect(security.run.mock.calls.length).toBe(1);
     },
   );

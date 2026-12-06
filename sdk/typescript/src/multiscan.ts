@@ -50,6 +50,7 @@ import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
   sqliteBusy,
   sqliteDatabaseOpener,
+  requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
   resolvePluginPath,
   validateOutputDir,
@@ -983,7 +984,11 @@ interface SupervisorLock {
 // Keep one inode across supervisor changes. SQLite releases the transaction on
 // process death. Workers share it only while changing campaign files.
 async function mutationGuard(output: string) {
-  const path = join(output, ".lock.sqlite3");
+  // SQLite creates its own file. Restrict access before even a read-only
+  // connection can open it and contend with a supervisor on a shared host.
+  const directory = await ensureOutputDirectory(join(output, ".supervisor"));
+  requirePrivateOutputDirectory(await lstat(directory), directory);
+  const path = join(directory, "lock.sqlite3");
   // Opening a foreign SQLite database can rewrite its journal and shared memory.
   for (const suffix of ["", "-journal", "-wal", "-shm"]) {
     const file = await lstat(path + suffix).catch(undefinedIfMissingFile);
