@@ -40,6 +40,12 @@
 - bump hono and node-server in triage evals ([#3013](https://github.com/openai/codex-security/pull/3013))
 - price GPT-6 Daybreak scans on Mantle ([#2916](https://github.com/openai/codex-security/pull/2916))
 - update Codex to 0.174.0 ([#3015](https://github.com/openai/codex-security/pull/3015))
+- ship fast-xml-parser 5.12.1 in the GitHub Action ([#2929](https://github.com/openai/codex-security/pull/2929))
+- update backports.zstd to 1.8.1 for plugin tests ([#2933](https://github.com/openai/codex-security/pull/2933))
+- bump ruff from 0.17.5 to 0.17.6 in /plugins/codex-security ([#2863](https://github.com/openai/codex-security/pull/2863))
+- refresh the Node 26.13 Docker image digest ([#2911](https://github.com/openai/codex-security/pull/2911))
+- bump pyyaml from 6.0.3 to 6.0.4 in /plugins/codex-security ([#2870](https://github.com/openai/codex-security/pull/2870))
+- bump packaging from 26.3 to 26.4 in /plugins/codex-security ([#2897](https://github.com/openai/codex-security/pull/2897))
 
 </details>
 
