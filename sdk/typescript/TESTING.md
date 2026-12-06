@@ -10,7 +10,7 @@ pnpm install --frozen-lockfile
 pnpm --dir ../../plugins/codex-security/mcp-app install --frozen-lockfile
 ```
 
-The commands below run from `sdk/typescript` unless a different directory is named. For a test that builds or loads the bundled plugin, first [download the universal native payload](../../plugins/codex-security/native/README.md#package-inputs). The SDK’s `test`, `test:ci`, `test:mcp` and `prepack` scripts all build that bundle.
+The commands below run from `sdk/typescript` unless a different directory is named. The SDK’s `test`, `test:ci`, `test:mcp` and `prepack` scripts all build the bundled plugin.
 
 ## Run the CLI from your checkout
 
@@ -28,7 +28,7 @@ node sdk/typescript/bin/codex-security.mjs scan --help
 node sdk/typescript/bin/codex-security.mjs scan . --dry-run --json
 ```
 
-Saved history, exports, and commands that run the bundled plugin also need the native payload described above and `pnpm --dir sdk/typescript run build:plugin`. The `build:ci` script compiles the repository’s CI helpers.
+Saved history, exports, and commands that run the bundled plugin also need `pnpm --dir sdk/typescript run build:plugin`. The `build:ci` script compiles the repository’s CI helpers.
 
 ## Run a focused test
 
@@ -53,7 +53,7 @@ on a hosted runner. The PowerShell machine-policy test has its own
 
 ## Check the package
 
-Run static checks, the MCP suite and the SDK suite after installing the dependencies and native payload:
+Run static checks, the MCP suite and the SDK suite after installing the dependencies.
 
 ```sh
 pnpm run check:plugin-source
@@ -117,10 +117,6 @@ credential and document checks. `test:ci` writes `reports/junit.xml` and
 JavaScript and TypeScript, not the Python helpers or child processes. It is
 diagnostic for now. Use several successful CI runs to establish a baseline
 before proposing a coverage floor.
-
-## Native artifacts in fresh development environments
-
-Before running the full SDK tests or Ona’s **Run tests** task in a fresh checkout, [download the verified native package inputs](../../plugins/codex-security/native/README.md#package-inputs) for that checkout. Refresh them whenever the native source or build toolchain changes.
 
 ## Python test dependencies
 
@@ -196,7 +192,7 @@ a strict NodeNext TypeScript consumer, the actual CLI, credential locking, and a
 nested Codex worker. The installed Deep Scan smoke exercises a real retry on
 one runtime per OS for PRs and main pushes, and on every scheduled or manual
 qualification lane. All selected runtimes still complete direct and detached scans.
-Native plugin-build tests remain in the shared Bun suite. Each supported OS
+Plugin build tests remain in the shared Bun suite. Each supported OS
 exercises the maintainer release preview, Git branch and commit updates,
 concurrent ref conflicts, and preservation of maintainer edits.
 Typechecking and formatting run once in an independent required job, so package

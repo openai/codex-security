@@ -27,6 +27,13 @@ bugs through [GitHub issues](https://github.com/openai/codex-security/issues) wi
 Codex Security runs under your local account. Scan only repositories you trust
 and have permission to assess.
 
+On Windows, the CLI and SDK trust the local machine and its storage. Files
+and folders created through Node inherit the permissions of their parent.
+This includes login credentials, staged plugin code, reports and publication
+checkpoints. We accept the access granted by those permissions. Anyone with
+read access may be able to read stored tokens and findings. Anyone with
+write access may be able to replace plugin code or modify saved results.
+
 Deep-scan workers use read-only execution to prevent concurrent workspace
 writes. This does not make the worker an isolated, offline environment or
 disable inherited MCP servers. Workers must stay within the parent session's
