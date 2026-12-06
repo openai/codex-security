@@ -668,6 +668,12 @@ const overflowed = {
   measurement: { coverage: "unavailable", warnings: ["token_usage_overflow"] },
 };
 
+test("an overflowed fallback is reported before a thread ID is available", async () => {
+  const tracker = costTracker(await codexHome());
+  expect(await tracker.stop(inexact)).toMatchObject(overflowed);
+  expect(await tracker.stop(maximum)).toMatchObject(overflowed);
+});
+
 test.each([
   ["legacy snapshot", [legacyUsageRecord(inexact)]],
   ["native response", [nativeUsageRecord(scanThreadId, "a", inexact)]],
