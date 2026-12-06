@@ -2097,7 +2097,7 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
       workflow_run: { workflows: ["Validate PR Title"], types: ["completed"] },
     });
     const { categorize } = releaseLabelsWorkflow.jobs;
-    expect(categorize.permissions).toEqual({ "pull-requests": "write" });
+    expect(categorize?.permissions).toEqual({ "pull-requests": "write" });
     expect(categorize).toMatchObject({
       concurrency: {
         group:
