@@ -43,7 +43,7 @@ export function patchCredentialKind(
   )
     return "file";
   const secret =
-    /(?:^|_)(?:TOKEN|PAT|PASSWORD|SECRET|CREDENTIALS?|AUTHORIZATION|(?:API|ACCESS|SECRET|PRIVATE|SOPS_AGE)_KEY|AUTH_SOCK|DOCKER_AUTH_CONFIG)(_FILE)?$/iu.exec(
+    /(?:^|_)(?:TOKEN|PAT|PASSWORD|SECRET|CREDENTIALS?|AUTH(?:ORIZATION|_SOCK)?|(?:API|ACCESS|SECRET|PRIVATE|SOPS_AGE)_KEY|DOCKER_AUTH_CONFIG)(_FILE)?$/iu.exec(
       name,
     );
   if (secret) return secret[1] ? "file" : "value";
@@ -54,13 +54,13 @@ export function patchCredentialKind(
     /^(?:AWS_BEARER_TOKEN_|POETRY_PYPI_TOKEN_|TF_TOKEN_|NuGetPackageSourceCredentials_)/iu.test(
       name,
     ) ||
-    /^(?:COMPOSER_AUTH|DENO_AUTH_TOKENS|YARN_NPM_AUTH_IDENT|(?:P?NPM_CONFIG|YARN)_(?:\/\/.*:)?(?:_AUTH(?:TOKEN)?|CERT|KEY))$/isu.test(
+    /^(?:DENO_AUTH_TOKENS|YARN_NPM_AUTH_IDENT|(?:P?NPM_CONFIG|YARN)_(?:\/\/.*:)?(?:_AUTH(?:TOKEN)?|CERT|KEY))$/isu.test(
       name,
     ) ||
     /^(?:BINSTAR_CONFIG_DIR|ANACONDA_SITES(?:__.*)?|ANACONDA_(?:AUTH|CLOUD)_(?:KEYRING|EXTRA_HEADERS)(?:__.*)?)$/iu.test(
       name,
     ) ||
-    /^(?:POETRY_CONFIG_DIR|UV_CREDENTIALS_DIR|HATCH_INDEX_(?:AUTH|USER)|DEVPI_CLIENTDIR)$/iu.test(
+    /^(?:POETRY_CONFIG_DIR|UV_CREDENTIALS_DIR|HATCH_INDEX_USER|DEVPI_CLIENTDIR)$/iu.test(
       name,
     ) ||
     /^(?:POETRY_HTTP_BASIC_.+|UV_(?:INDEX_.+|PUBLISH)|PDM_(?:PYPI|PUBLISH)|TWINE|FLIT)_USERNAME$/iu.test(
