@@ -62,10 +62,12 @@ function library(item: unknown, licenseDeclared: string, purl?: string) {
 }
 
 function archiveChecksum(integrity: string) {
-  const data = integrity.replace(/^sha512-/, "");
-  const digest = Buffer.from(data, "base64");
-  if (digest.toString("base64") !== data)
-    throw new Error("Invalid base64 in npm integrity");
+  const digest = Buffer.from(integrity.slice("sha512-".length), "base64");
+  if (
+    digest.length !== 64 ||
+    integrity !== `sha512-${digest.toString("base64")}`
+  )
+    throw new Error("Missing or invalid integrity");
   return { algorithm: "SHA512", checksumValue: digest.toString("hex") };
 }
 
@@ -125,6 +127,8 @@ function enrich(sbom: Sbom, components: Components) {
 
   for (const [i, item] of components.bundled_native.entries()) {
     requireFields(item, "path", "source", "sha256");
+    if (!/^[a-f0-9]{64}$/i.test(item.sha256))
+      throw new Error("Missing or invalid sha256");
     // The closest installed package owns the file, including nested packages.
     let parent = dirname(item.path);
     while (!npmIds.has(parent) && parent !== dirname(parent))
