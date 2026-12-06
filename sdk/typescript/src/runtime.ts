@@ -31,6 +31,7 @@ import {
   type ChildProcessWithoutNullStreams,
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { shortArchivePrefix } from "./scan-archive-path.js";
 import {
@@ -1098,6 +1099,22 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
+export async function bundledWorkbenchStateDirectory(
+  options: Omit<WorkbenchCommandOptions, "python">,
+): Promise<string | undefined> {
+  if (process.versions["bun"]) return undefined;
+  if (!(await sameFile(options.pluginRoot, await bundledPluginRoot())))
+    return undefined;
+  const state =
+    options.stateDirectory ?? codexSecurityStateDirectory(options.environment);
+  const path = await realpath(state, { encoding: "buffer" }).catch(
+    nullIfMissingFileError,
+  );
+  if (path === null) return state;
+  // Python can open state directories whose resolved POSIX names contain raw bytes.
+  return isUtf8(path) ? path.toString() : undefined;
+}
+
 export async function runWorkbench(
   options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
   args: readonly string[],
@@ -1120,6 +1137,7 @@ export async function runWorkbench(
         "database-info",
         "store-findings",
         "list-stored-findings",
+        "finding-workflow-review",
         "store-external-findings",
         "read-external-findings",
         "list-external-imports",

@@ -8,6 +8,7 @@ import { findingsBaseUrl } from "./findings-client.js";
 import type { FindingSearchScope } from "./finding-retrieval.js";
 import {
   bundledPluginRoot,
+  bundledWorkbenchStateDirectory,
   canonicalizeModelSafePath,
   codexSecurityStateDirectory,
   workbenchEnvironment,
@@ -162,7 +163,10 @@ export class FindingWorkflow {
   }
 
   async registeredScan(scanId: string) {
-    const { scan, recipe } = await this.call(["get-scan", "--scan-id", scanId]);
+    const { scan, recipe } = await this.workbench(
+      await this.workbenchOptions(),
+      ["get-scan", "--scan-id", scanId],
+    );
     return { scan: scan as JsonObject, recipe };
   }
 
@@ -223,22 +227,32 @@ export class FindingWorkflow {
     });
   }
 
-  private async command(payload: object): Promise<WorkflowState | null> {
+  private async command(
+    payload: Record<string, unknown>,
+  ): Promise<WorkflowState | null> {
     const result = await this.request(payload);
     return result["workflow"] as unknown as WorkflowState | null;
   }
 
-  private async request(payload: object): Promise<JsonObject> {
-    return await this.call(
-      ["finding-workflow"],
-      JSON.stringify({ id: this.id, ...payload }),
-    );
+  private async request(payload: Record<string, unknown>): Promise<JsonObject> {
+    const input = JSON.stringify({ id: this.id, ...payload });
+    const options = await this.workbenchOptions();
+    if (
+      payload["action"] === "get-review" ||
+      payload["action"] === "save-review"
+    ) {
+      const stateDirectory = await bundledWorkbenchStateDirectory(options);
+      if (stateDirectory !== undefined)
+        return this.workbench(
+          { ...options, stateDirectory },
+          ["finding-workflow-review"],
+          input,
+        );
+    }
+    return this.workbench(options, ["finding-workflow"], input);
   }
 
-  private async call(
-    args: readonly string[],
-    input?: string,
-  ): Promise<JsonObject> {
+  private workbenchOptions(): Promise<WorkbenchCommandOptions> {
     this.options ??= (async () => ({
       pluginRoot: await bundledPluginRoot(),
       python: await resolvePluginPython({
@@ -249,6 +263,6 @@ export class FindingWorkflow {
       environment: workbenchEnvironment(this.environment),
       failureMessage: "Could not save or resume the findings workflow",
     }))();
-    return await this.workbench(await this.options, args, input);
+    return this.options;
   }
 }
