@@ -532,40 +532,31 @@ for code scanning availability and permissions.
 
 ### Publish SARIF from a separate job
 
-The [split SARIF publishing workflow](examples/split-sarif.yml) is a reference
-for trusted pushes to the repository's default branch. Copy it into
-`.github/workflows`, replace the Action distribution commit as described in
-[Quick start](#quick-start), and configure `CODEX_SECURITY_API_KEY`. The scan
-job checks out the triggering SHA without persisted Git credentials, receives
-the inference key, and has only `contents: read`. When the Action marks SARIF
-publishable, it transfers that file alone, unarchived, with a one-day
-retention period. SARIF can contain source and vulnerability details; restrict
-artifact access accordingly.
+For trusted default-branch pushes, copy the [split SARIF workflow](examples/split-sarif.yml)
+into `.github/workflows`, pin a reviewed Action distribution commit as in
+[Quick start](#quick-start), and configure `CODEX_SECURITY_API_KEY`.
 
-The publisher runs on a fresh hosted runner without checking out the repository
-or receiving the inference key. It checks the Action's scan SHA and ref against
-the push event, downloads the exact immutable artifact ID from the current
-workflow run, fails on a digest mismatch, requires exactly one regular file,
-and uploads using the event SHA and ref. If you rerun only the publisher,
-it uses the artifact from the original scan attempt while that artifact
-is retained. After expiry, rerun the full workflow. If a configured severity threshold
-fails the scan, eligible SARIF is still published while the scan job and overall
-workflow remain failed. Only the publisher receives
-`security-events: write` and the read permissions needed for private repository
-uploads. The CLI exports stable fingerprints and source-line hashes when it can
-safely read the source. Without a checkout, the uploader cannot add missing
-source-line hashes, but it can publish using the explicit SHA and ref. The artifact service binds
-the transfer to the run; it does not prove
-that a compromised scanner produced truthful findings, and the publisher still
-parses scanner-controlled SARIF. A separate job also does not remove the scan
-job's own inference credential or artifact-service capabilities.
+The scan job checks out the triggering SHA with `contents: read` and receives the
+inference key. It stages eligible SARIF as one unarchived file with one-day
+retention. A severity threshold can fail the scan and the overall workflow while
+still allowing publication. SARIF can contain source and vulnerability details,
+so restrict artifact access.
 
-Do not add a pull-request trigger to this example without defining a separate
-trust and freshness policy. Use the [PR workflow's](examples/pull-request.yml)
-same-repository and current head/base checks, decide how forks and scan secrets
-are handled, bind the upload to the verified PR head/ref, and preserve the
-required-review gate. Never use `pull_request_target` to check out and execute
-untrusted PR code with publishing or scan credentials.
+Only the publisher has `security-events: write`. It runs on a fresh hosted
+runner without a checkout or inference key. It checks the scan SHA and ref
+against the push, downloads the immutable artifact by ID from the same run,
+verifies its digest and requires exactly one regular file from the producing
+attempt. You can retry the publisher until the artifact expires, then rerun the
+full workflow. Without source, the uploader relies on the CLI for fingerprints
+and source-line hashes. The publisher still parses scanner-controlled SARIF.
+A compromised scanner can falsify findings and use its inference key and
+artifact-service credentials.
+
+For pull requests, use the [PR workflow's](examples/pull-request.yml)
+same-repository and current head/base checks, define how to handle forks and
+secrets, bind uploads to the verified PR head/ref, and preserve the required
+review gate. Never execute untrusted PR code with scan or publishing credentials
+under `pull_request_target`.
 
 ## Runtime
 

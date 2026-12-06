@@ -18,7 +18,6 @@ jobs:
       artifact-id: ${{ steps.sarif.outputs.artifact-id }}
       scan-attempt: ${{ github.run_attempt }}
       transfer-outcome: ${{ steps.sarif.outcome }}
-      sarif-upload-ready: ${{ steps.security.outputs.sarif-upload-ready }}
       scanned-sha: ${{ steps.security.outputs.scanned-sha }}
       analysis-ref: ${{ steps.security.outputs.analysis-ref }}
     steps:
@@ -49,7 +48,7 @@ jobs:
         run: cp -- "$SARIF_PATH" "$RUNNER_TEMP/codex-security-sarif-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.sarif"
       - name: Transfer only validated SARIF
         id: sarif
-        if: ${{ !cancelled() && steps.security.outputs.sarif-upload-ready == 'true' && steps.stage.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ runner.temp }}/codex-security-sarif-${{ github.run_id }}-${{ github.run_attempt }}.sarif
@@ -59,7 +58,7 @@ jobs:
 
   publish:
     needs: scan
-    if: ${{ !cancelled() && needs.scan.outputs.sarif-upload-ready == 'true' && needs.scan.outputs.transfer-outcome == 'success' }}
+    if: ${{ !cancelled() && needs.scan.outputs.transfer-outcome == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
