@@ -51,6 +51,22 @@ test("scan writes reject unsafe names and host-owned documents before dispatch",
     await assert.rejects(write(name), /canonical artifacts/, name);
 });
 
+test("a separately selected workbench resolves canonical standalone targets", async () => {
+  const root = await fs.realpath(applicationRoot);
+  const { standaloneArtifactContext: selected } = await importSource(
+    "src/artifact-storage.ts",
+    {
+      define: {
+        __dirname: JSON.stringify(root),
+        "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root),
+      },
+    },
+  );
+  const resolveTarget = async () => ({ targetPath: path.dirname(root) });
+  const context = await selected(root, resolveTarget, false, root, "temporary");
+  assert.equal(context.repoRoot, path.dirname(root));
+});
+
 test("a repository can store persistent artifacts in a sibling, including one sharing its name prefix", async (t) => {
   const dirs = createTemporaryDirectories(true);
   t.after(() => dirs.cleanup());
