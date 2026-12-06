@@ -488,8 +488,12 @@ export async function withCredentialHomeLock<T>(
 export async function acquireCodexSecurityCredentialHomeLock(
   codexHome: string,
   signal?: AbortSignal,
+  options: { allowImmediateAcquisitionOnAbort?: boolean } = {},
 ): Promise<() => Promise<void>> {
-  throwIfSignalAborted(signal);
+  const acquisitionSignal = options.allowImmediateAcquisitionOnAbort
+    ? undefined
+    : signal;
+  throwIfSignalAborted(acquisitionSignal);
   const homeMetadata = await requireSecureCredentialHome(codexHome);
   const checkHome = () =>
     requireSecureCredentialHome(codexHome, { expected: homeMetadata });
@@ -533,7 +537,7 @@ export async function acquireCodexSecurityCredentialHomeLock(
 
     database.exec("PRAGMA busy_timeout = 0");
     while (true) {
-      throwIfSignalAborted(signal);
+      throwIfSignalAborted(acquisitionSignal);
       await checkHome();
       try {
         database.exec("BEGIN EXCLUSIVE");
@@ -1781,6 +1785,19 @@ export function requireTrustedOutputAncestor(
       `Scan output parent must not be group- or world-writable without the sticky bit: ${path}`,
     );
   }
+}
+
+export function requireTrustedRolloutArtifacts(
+  scan: Stats,
+  artifacts: Stats,
+  path: string,
+): void {
+  if (process.platform === "win32") return;
+  requireTrustedOutputAncestor(scan, dirname(path));
+  // Deep scans create artifacts with the caller's umask. An owner-private
+  // scan prevents other accounts from traversing to its owned artifacts.
+  if ((scan.mode & 0o077) === 0 && scan.uid === artifacts.uid) return;
+  requireTrustedOutputAncestor(artifacts, path);
 }
 
 async function removeEmptyDirectories(

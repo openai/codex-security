@@ -314,6 +314,12 @@ async function runInstalledSdk(pluginRoot, executable) {
     join(pluginRoot, ".codex-plugin/plugin.json"),
   );
   const owner = "package-sdk-owner";
+  const sessions = join(f.home, "sessions");
+  await mkdir(sessions, { recursive: true });
+  await writeFile(
+    join(sessions, "rollout.jsonl"),
+    JSON.stringify({ type: "session_meta", payload: { id: owner } }) + "\n",
+  );
   let scanId;
   const client = new sdk.CodexSecurity(
     { pythonPath: f.env.PYTHON },
@@ -364,6 +370,11 @@ async function runInstalledSdk(pluginRoot, executable) {
       snapshotDigest,
     });
     assert.equal(result.threadId, owner);
+    const index = await sdk.readRolloutSessionIndex(
+      join(f.directory, "output"),
+      scanId,
+    );
+    assert.ok(index?.sessions.some((session) => session.threadId === owner));
     assert.equal(result.manifest.scan.status, "completed");
     assert.ok(result.manifest.scan.artifacts.length);
     assert.equal(result.manifest.scan.id, scanId);

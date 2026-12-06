@@ -2503,6 +2503,31 @@ History lives in `$CODEX_SECURITY_STATE_DIR/workbench.sqlite3`, or
 writable, and outside the target repository. Session logs may contain sensitive
 data even though scan recipes do not store credentials.
 
+For registered local scans, the SDK writes a private index of the available
+coordinator and worker sessions to `artifacts/rollout-sessions/index.json` in
+the scan directory. It records thread relationships and survives removal of the
+native logs. Sessions recorded by the scan or a worker receipt have
+`attribution: "recorded"`. A descendant discovered only from a parent thread
+and time window has `attribution: "inferred"` and may belong to another turn.
+Older index entries can lack attribution. The index can also be available after a failed scan. Look for
+`rolloutSessionIndexPath` in `scans show SCAN_ID --json`, scan JSON, or
+`--json --full-output` on failure. Older or interrupted scans may lack an index.
+
+Pass `--retain-rollout-sessions` to `scan` or `bulk-scan` to save private JSONL
+files of attributable scan events alongside the index. These files may include
+prompts, source code, and tool output. The exporter omits compaction checkpoints,
+marked summaries, and inherited messages. From host response metadata it
+keeps only the sequence number, excluding original images and sender context. Sessions with ambiguous turn ownership
+can appear in the index without an event file. An opted-in discovery worker
+tags its prompt with an attempt ID and records the input digest in its receipt.
+The exporter uses the native turn ID when the receipt includes it. If that ID
+is missing, a unique native user item matching the digest, thread, turn and
+attempt window identifies the worker’s subsequent events. Retries with
+ambiguous ownership retain only metadata.
+The exporter omits submitted worker input from these event files. To retain events on a later invocation,
+pass the flag again to `scans rerun`, `scans resume`, or `bulk-scan --recover`.
+A retention failure leaves the original scan outcome intact.
+
 Keep the same state directory across linked worktrees. Changing it selects
 separate history, artifacts, and a dedicated Codex sign-in. `--scan-root`
 filters recorded artifact paths; it does not import another directory's scans.

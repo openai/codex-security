@@ -416,7 +416,7 @@ test.each(["failed", "canceled", "running"] as const)(
   },
 );
 
-test("a deep workflow ignores ambient and shipped default changes when checking the requested settings", async () => {
+test("a deep workflow ignores ambient, shipped default and retention changes when checking the requested settings", async () => {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   const codexHome = join(root, "codex-home");
@@ -451,9 +451,9 @@ test("a deep workflow ignores ambient and shipped default changes when checking 
     );
     await writeFile(source, "[deep_scan]\nsubagents = 2\n");
     defaults.workers = originalWorkers + 1;
-    await expect(client.run(repository, request)).rejects.toThrow(
-      "Synthetic stop before scan",
-    );
+    await expect(
+      client.run(repository, { ...request, retainRolloutSessions: true }),
+    ).rejects.toThrow("Synthetic stop before scan");
     await expect(
       client.run(repository, { ...request, workers: 2 }),
     ).rejects.toThrow("already bound to a different");
