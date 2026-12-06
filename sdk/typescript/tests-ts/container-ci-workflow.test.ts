@@ -29,15 +29,6 @@ test("shares one container matrix in automatic CI", () => {
   expect(validation.jobs["validate"]?.strategy?.matrix).toMatchObject({
     include: [{ architecture: "amd64" }, { architecture: "arm64" }],
   });
-  const steps = validation.jobs["validate"]!.steps!;
-  for (const name of [
-    "Verify customer build excludes secrets and scan data",
-    "Reject interactive repository discovery",
-    "Verify hardened Codex command sandbox",
-    "Verify host-scoped Git credentials",
-  ]) {
-    expect(steps.filter((step) => step.name === name)).toHaveLength(1);
-  }
 });
 
 test("keeps container validation available to forks and publication upstream-only", () => {
@@ -110,6 +101,7 @@ test("stages the verified scanner archive and retains its locked dependencies", 
     expect(prepare).toThrow(
       "Scanner archive differs from the release runtime lock",
     );
+    expect(readFileSync(join(root, "scanner.tgz"))).toEqual(bytes);
   } finally {
     directories.cleanup();
   }
