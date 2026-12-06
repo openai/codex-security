@@ -1472,12 +1472,42 @@ async function testComparisonStopCondition(
   assert.equal(store.iterations[0].workerIds.length, 2);
   assert.equal(
     terminal?.status,
-    mode === "quota" ? "failed" : "succeeded",
+    mode === "quota" ? "interrupted" : "succeeded",
     terminal?.error,
   );
   const checkpoint = await readJson(store.iterations[0].resultPath);
   assert.equal(checkpoint.findings.length, mode === "quota" ? 2 : 1);
-  if (mode === "quota") assert.match(terminal.error ?? "", /Quota exceeded/);
+  if (mode === "quota") {
+    assert.match(terminal.error ?? "", /Quota exceeded/);
+    assert.equal(store.finishCalls.length, 0);
+    await assertNoPublishedCandidates(fixture.run.scanDir);
+    const saved = await readFile(store.iterations[0].resultPath, "utf8");
+    // The workbench reactivates the same run and fences the old coordinator.
+    Object.assign(store.run, {
+      status: "running",
+      error: null,
+      cancelRequested: false,
+      coordinatorGeneration: 3,
+      resumeAvailable: undefined,
+    });
+    const replacement = new FakeExecutor();
+    const { drafts, onComplete } = captureDrafts();
+    const continued = await runCoordinator(fixture, store, replacement, {
+      onComplete,
+      run: await store.get(),
+    });
+    assert.equal(continued?.status, "succeeded", continued?.error);
+    assert.equal(continued.scanId, terminal.scanId);
+    assert.ok(replacement.discoveryCalls > 0);
+    assert.ok(
+      replacement.attempts.every(
+        ({ label }) => label !== "discovery-0001" && label !== "discovery-0002",
+      ),
+    );
+    assert.equal(await readFile(store.iterations[0].resultPath, "utf8"), saved);
+    const [manifest] = drafts;
+    assert.equal(manifest.findings.length, 2);
+  }
 }
 
 test("a result committed just before the deadline is included even when acceptance returns after it", async (t) => {
@@ -1583,7 +1613,15 @@ test("a sub-millisecond limit can expire before the first dispatch", async () =>
   assert.equal(store.workers.size, 0);
 });
 
-async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
+async function assertNoPublishedCandidates(scanDir: string) {
+  await assert.rejects(readFile(path.join(scanDir, "scan-manifest.json")), {
+    code: "ENOENT",
+  });
+}
+
+async function testTerminalFailureStopsDispatchBeforeWorkerShutdown(
+  resumed: boolean,
+) {
   const { fixture, store } = await coordinatorFixture({
     workers: 2,
     stopAfterNoNew: 10,
@@ -1598,8 +1636,11 @@ async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
   const shutdown = Promise.withResolvers<void>();
   const signals: AbortSignal[] = [];
   const sleeps: number[] = [];
-  const message = "Request blocked by cyberPolicy.";
+  const message = resumed
+    ? "Request blocked by cyberPolicy."
+    : "Quota exceeded. Check your plan and billing details.";
   const attempts: (string | undefined)[] = [];
+  let lateQuotaReported = false;
   const terminal = runCoordinator(
     fixture,
     store,
@@ -1610,7 +1651,7 @@ async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
         if (signals.length >= 4) {
           attempts.push(request.resumeThreadId);
           await request.onThreadStarted?.("fixture-terminal-thread");
-          if (attempts.length === 1)
+          if (resumed && attempts.length === 1)
             throw new Error("transient worker failure");
           const error = codexWorkerTurnError(message);
           request.onNonRetryableError?.(error);
@@ -1618,7 +1659,20 @@ async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
           await shutdown.promise;
           throw new Error("later cleanup failure");
         }
-        return normal.run(request);
+        try {
+          return await normal.run(request);
+        } catch (error) {
+          if (!resumed && request.signal.aborted) {
+            // A late sibling quota signal must not replace the first cause.
+            lateQuotaReported = true;
+            request.onNonRetryableError?.(
+              codexWorkerTurnError(
+                "You’ve hit your usage limit. Try again later.",
+              ),
+            );
+          }
+          throw error;
+        }
       },
     },
     { clock: recordingClock(sleeps), retryDelaysMs: [1], random: () => 0 },
@@ -1639,24 +1693,41 @@ async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
     );
     assert.equal(source?.error, message);
     assert.equal(source.threadId, "fixture-terminal-thread");
-    assert.equal(source.attempt, 2);
-    assert.deepEqual(attempts, [undefined, "fixture-terminal-thread"]);
+    assert.equal(source.attempt, resumed ? 2 : 1);
+    assert.deepEqual(
+      attempts,
+      resumed ? [undefined, "fixture-terminal-thread"] : [undefined],
+    );
 
+    // An adopting coordinator observes the persisted cause before dispatch.
+    const status = resumed ? "failed" : "interrupted";
     const snapshot = await store.get();
     assert.equal(snapshot.error, message);
     const replacement = new FakeExecutor();
+    let published = false;
     const adopted = await runCoordinator(fixture, store, replacement, {
       run: snapshot,
+      onStopped: async () => {
+        published = true;
+      },
     });
-    assert.equal(adopted?.status, "failed");
+    assert.equal(adopted?.status, status);
     assert.equal(adopted.error, message);
     assert.equal(replacement.discoveryCalls, 0);
+    if (status === "interrupted") {
+      assert.equal(published, false);
+      await assertNoPublishedCandidates(fixture.run.scanDir);
+    }
+
     shutdown.resolve();
     const result = await terminal;
-    assert.equal(result?.status, "failed");
+    assert.equal(result?.status, status);
     assert.equal(result?.error, message);
     assert.equal(signals.length, callsAtFailure);
-    assert.equal(store.workers.get(source.id)?.status, "failed");
+    assert.equal(
+      store.workers.get(source.id)?.status,
+      resumed ? "failed" : "canceled",
+    );
     assert.deepEqual(
       store.workerUpdates.filter((update) => update.terminalFailure),
       [source],
@@ -1668,7 +1739,8 @@ async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
     );
     assert.equal(store.finishCalls.length, 0);
     assert.equal(await readFile(checkpoint, "utf8"), committed);
-    assert.deepEqual(sleeps, [1]);
+    assert.deepEqual(sleeps, resumed ? [1] : []);
+    assert.equal(lateQuotaReported, !resumed);
   } finally {
     shutdown.resolve();
     await terminal;
@@ -1702,4 +1774,6 @@ test(testCoordinatorHeartbeatsStopAfterOwnershipChanges);
 test(testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead);
 test(testStaleMutationObservesReplacement);
 test(testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence);
-test(testTerminalFailureStopsDispatchBeforeWorkerShutdown);
+for (const resumed of [false, true])
+  test(`terminal ${resumed ? "policy" : "quota"} failure stops dispatch before worker shutdown`, () =>
+    testTerminalFailureStopsDispatchBeforeWorkerShutdown(resumed));

@@ -7,8 +7,10 @@ import { archiveDirectory, writePrivateFile } from "./artifacts.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
 import {
   deepScanErrorMessage,
+  errorMessage,
   classifyCodexWorkerError as asError,
   DeepScanNonRetryableError,
+  DeepScanUsageLimitError,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
@@ -522,16 +524,18 @@ export class DeepScanWorkerRunner {
     attempt: number,
     threadId: string | undefined,
   ) {
-    const coordinatorShutdown =
-      this.options.signal.reason === "mcp_transport_closed";
+    const { reason } = this.options.signal;
+    const resumable =
+      reason instanceof DeepScanUsageLimitError ||
+      reason === "mcp_transport_closed";
     return this.options.store.updateWorker({
       ...worker,
       status: "canceled",
       attempt,
       threadId,
-      ...(coordinatorShutdown
-        ? { error: "coordinator_shutdown: mcp_transport_closed" }
-        : {}),
+      ...(resumable && {
+        error: `coordinator_shutdown: ${errorMessage(reason)}`,
+      }),
     });
   }
 }

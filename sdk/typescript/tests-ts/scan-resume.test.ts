@@ -399,6 +399,74 @@ const resumeTurn = (f: Scan, run: TestThread["runStreamed"]) =>
 const noLaunch = (f: Scan) =>
   resumeDependencies(f, () => fail("Unexpected Codex launch"));
 
+const quota = "You’ve hit your usage limit. Try again later.";
+function pause(f: Scan, ...args: string[]) {
+  return f.scanCommand(
+    "fail-deep-scan",
+    "--deep-status",
+    "usage_limit",
+    "--message",
+    quota,
+    ...args,
+  );
+}
+
+test("usage-limit pauses retain the original CLI resume context", async () => {
+  const f = await interruptedScan({ mode: "deep" });
+  await pause(f);
+  const paused = await f.scanCommand(
+    "get-deep-scan",
+    "--thread-id",
+    f.threadId,
+  );
+  expect(paused["deepScan"]).toMatchObject({
+    status: "interrupted",
+    resumeAvailable: true,
+  });
+  const resumed = await f.scanCommand("get-cli-scan-resume");
+  const { canPreserveDeepInterruption, ...context } = f.registration;
+  expect(canPreserveDeepInterruption).toBe(true);
+  expect(resumed).toMatchObject({
+    ...context,
+    recipe: f.recipe,
+    threadId: f.threadId,
+  });
+});
+
+test.each([quota, "Could not connect to the provider."])(
+  "Deep resume reports the current owner failure while discovery is paused (%s)",
+  async (ownerError) => {
+    const f = await interruptedScan({ mode: "deep" });
+    await pause(f);
+    const { stdout, runCli } = createCliTest(main);
+    const code = await runCli(
+      ["scans", "resume", f.scanId, "--json"],
+      resumeTurn(f, async () => {
+        if (ownerError === quota) {
+          const joined = await f.scanCommand(
+            "begin-deep-scan",
+            "--thread-id",
+            f.threadId,
+          );
+          const run = joined["deepScan"] as JsonObject;
+          await pause(
+            f,
+            "--coordinator-generation",
+            String(run["coordinatorGeneration"]),
+          );
+        }
+        return { events: failedEvents(ownerError) };
+      }),
+    );
+    expect(code).toBe(2);
+    const error = JSON.parse(stdout.text());
+    expect(error.status).toBe("failed");
+    expect(error.message).toContain(ownerError);
+    expect(error.message.split(quota)).toHaveLength(2);
+    expect(error.message).toContain(`scans resume ${f.scanId}`);
+  },
+);
+
 test.skipIf(process.platform !== "win32").each(["deep", "standard"] as const)(
   "CLI resumes the original Windows %s session before its first output checkpoint",
   async (mode) => {
