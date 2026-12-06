@@ -1,5 +1,7 @@
 import Ajv2020 from "ajv/dist/2020.js";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fixturePython } from "./support/python.ts";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -1053,4 +1055,43 @@ test("only the live continuation can read and update a deep scan's saved invento
     await tools.reject(name, args, /owned by a different continuation/);
   assert.equal(await readFile(ledger, "utf8"), saved);
   assert.equal(await readFile(inventory, "utf8"), originalInventory);
+});
+
+test("closed findings remain visible after a scan without findings", async (t) => {
+  const { repo, state, root, connect } = await artifactFixture(t);
+  const occurrenceId = execFileSync(
+    fixturePython,
+    [
+      "-c",
+      `import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from workbench_test_support import create_cli_scan, run_workbench
+state, root, repository = map(Path, sys.argv[2:])
+scan = create_cli_scan(state, root, repository)
+occurrence = run_workbench(state, "get-scan", "--scan-id", scan["scanId"])["scan"]["findings"][0]["occurrenceId"]
+run_workbench(state, "set-finding-triage", "--occurrence-id", occurrence, "--status", "closed", "--close-reason", "false_positive", "--note", "Synthetic closed history")
+create_cli_scan(state, root, repository, finding=False)
+print(occurrence)
+`,
+      path.resolve(import.meta.dirname, "../../tests"),
+      state,
+      root,
+      repo,
+    ],
+    { encoding: "utf8" },
+  ).trim();
+  const tools = await connect();
+  const list = (status: string) =>
+    tools.call<{ findings: { occurrenceId: string; status: string }[] }>(
+      "list_codex_security_global_findings",
+      { status },
+      null,
+    );
+  const { findings } = await list("closed");
+  assert.deepEqual(
+    findings.map(({ occurrenceId, status }) => [occurrenceId, status]),
+    [[occurrenceId, "closed"]],
+  );
+  assert.deepEqual((await list("open")).findings, []);
 });

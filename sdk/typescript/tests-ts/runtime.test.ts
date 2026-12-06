@@ -3343,3 +3343,94 @@ print(json.dumps({"focus":getattr(args, "after_scan_id", None)}))
     .map((line) => JSON.parse(line));
   expect(attempts).toEqual([args, args, args.slice(0, -2), args]);
 });
+
+test("keeps an explicitly selected staged plugin intact", async () => {
+  const root = await temporaryDirectory();
+  const source = await plugin(root);
+  const home = join(root, "home");
+  const marketplace = await createMarketplace(home, source);
+  const staged = join(marketplace, "plugins", "codex-security");
+  const helper = await readFile(join(staged, "scripts", "helper.py"));
+
+  const installed = await bootstrapPlugin(home, staged, {
+    codexCommand: { command: "/codex" },
+    runCodex: async () =>
+      JSON.stringify({
+        installedPath: join(home, "installed"),
+        version: "1.2.3",
+      }),
+  });
+
+  expect(installed.pluginRoot).toBe(await realpath(staged));
+  expect(await readFile(join(staged, "scripts", "helper.py"))).toEqual(helper);
+});
+
+test.each([{ parent: [] }, { parent: ["plugins", "codex-security"] }])(
+  "rejects a nested plugin source before replacing the marketplace: %j",
+  async ({ parent }) => {
+    const root = await temporaryDirectory();
+    const source = await plugin(root);
+    const home = join(root, "home");
+    const marketplace = await createMarketplace(home, source);
+    const nested = await plugin(join(marketplace, ...parent, "selected"));
+    const helper = join(nested, "scripts", "helper.py");
+    await writeFile(helper, "# selected plugin differs from staged source\n");
+    const original = await readFile(helper);
+    const calls: Array<readonly string[]> = [];
+
+    await expect(
+      bootstrapPlugin(home, nested, {
+        codexCommand: { command: "/codex" },
+        runCodex: async (_command, args) => {
+          calls.push(args);
+          return "";
+        },
+      }),
+    ).rejects.toThrow("Copy the selected plugin outside this directory");
+
+    expect(await readFile(helper)).toEqual(original);
+    expect(
+      await readFile(
+        join(marketplace, "plugins", "codex-security", "scripts", "helper.py"),
+      ),
+    ).toEqual(await readFile(join(source, "scripts", "helper.py")));
+    expect(calls).toEqual([]);
+  },
+);
+
+test("refreshes same-version history helpers in both staged and installed plugins", async () => {
+  const root = await temporaryDirectory();
+  const home = join(root, "home");
+  const previous = await plugin(join(root, "previous"), BUNDLED_PLUGIN_VERSION);
+  const source = join("scripts", "workbench_scan_history.py");
+  const stale = "# Previous history reader\n";
+  await writeFile(join(previous, source), stale);
+  const options = {
+    codexCommand: resolveCodexCommand(),
+    environment: { ...process.env, CODEX_HOME: home },
+  };
+  const installed = await bootstrapPlugin(home, previous, options);
+  expect(await readFile(join(installed.installedRoot, source), "utf8")).toBe(
+    stale,
+  );
+  const upgraded = await bootstrapPlugin(home, PLUGIN_ROOT, options);
+  expect(upgraded.version).toBe(installed.version);
+  for (const pluginRoot of [
+    join(home, "sdk-marketplace", "plugins", "codex-security"),
+    upgraded.installedRoot,
+  ]) {
+    for (const script of [
+      "workbench_target.py",
+      "finalize_scan_contract.py",
+      "workbench_scan_history.py",
+      "workbench_db.py",
+      "workbench_finding_results.py",
+      "workbench_native_indexes.py",
+      "workbench_scan_usage.py",
+    ]) {
+      expect(await readFile(join(pluginRoot, "scripts", script))).toEqual(
+        await readFile(join(PLUGIN_ROOT, "scripts", script)),
+      );
+    }
+  }
+});

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { codexWithRun } from "./support/codex.js";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -6,6 +7,8 @@ import { describe, expect, test, mock } from "bun:test";
 import type { CodexSecurityConfig, JsonObject } from "../src/index.js";
 import { DiffTarget, type ScanOptions } from "../src/index.js";
 import { main } from "../src/cli.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { resolvePluginPython } from "../src/runtime.js";
 import { normalizeTarget } from "../src/targets.js";
 import { matchScanFindings } from "../src/scan-comparison.js";
 import {
@@ -148,8 +151,8 @@ describe("CLI workbench", () => {
       { findings: [row("First")], nextOffset: 7 },
       { findings: [], projectionAvailable: false },
     );
-    const cli = createCliTest(main);
-    expect(await cli.runCli(["findings", "list", "--json"], deps)).toBe(2);
+    const cli = createCliTest(main, { stdout: true });
+    expect(await cli.runCli(["findings"], deps)).toBe(2);
     expect(cli.stderr.text()).toContain("findings are unavailable");
     expect(cli.stdout.text()).toBe("");
   });
@@ -175,7 +178,10 @@ describe("CLI workbench", () => {
       );
       const json = captureCli(main, "stdout");
       expect(await json.run(["findings", "list", "--json"], deps)).toBe(0);
-      expect(JSON.parse(json.text())).toEqual({ repository, findings: [] });
+      expect(JSON.parse(json.text())).toMatchObject({
+        repository,
+        findings: [],
+      });
       expect(historyQueries).toEqual([
         ["list-scans", "--repository", repository, "--limit", "1"],
       ]);
@@ -722,4 +728,52 @@ describe("CLI workbench", () => {
       expect(result.config).toEqual({ approval_policy: "never" });
     }
   });
+});
+
+test("preserves dash-prefixed finding queries through Python argparse", async () => {
+  const python = await resolvePluginPython();
+  const program = [
+    "import json, sys",
+    "sys.path.insert(0, sys.argv.pop(1))",
+    "from workbench_cli import parse_args",
+    "args = parse_args('Synthetic history query')",
+    "print(json.dumps({'query': args.query}))",
+  ].join("\n");
+  for (const options of [
+    [],
+    ["--all-repositories"],
+    ["--scan", "synthetic-scan"],
+  ]) {
+    for (const query of ["ordinary", "--unsafe"]) {
+      const parsed: string[] = [];
+      const stdout = captureCli(main, "stdout");
+      expect(
+        await stdout.run(
+          ["findings", "list", ...options, `--query=${query}`, "--format=json"],
+          dependencies({
+            onWorkbench: (args) => {
+              const result = spawnSync(
+                python,
+                [
+                  "-I",
+                  "-B",
+                  "-c",
+                  program,
+                  join(PLUGIN_ROOT, "scripts"),
+                  ...args,
+                ],
+                { encoding: "utf8" },
+              );
+              expect(result.status, result.stderr).toBe(0);
+              parsed.push(
+                (JSON.parse(result.stdout) as { query: string }).query,
+              );
+              return { findings: [], nextOffset: null };
+            },
+          }),
+        ),
+      ).toBe(0);
+      expect(parsed).toEqual([query]);
+    }
+  }
 });

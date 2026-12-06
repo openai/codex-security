@@ -565,15 +565,30 @@ posix(
     await rename(join(f.repository, ".git"), join(f.root, "previous-metadata"));
     git(component, "init", "-q");
     const marker = await probe(join(f.repository, "node"));
-    const { embedding, reviewer } = models();
-    const environment = {
-      ...f.environment,
-      PYTHON: f.python,
-      PATH: f.repository + delimiter + f.environment.PATH,
+    const dedupe = async () => {
+      const bootstrap = await savedScanWorkbench(scanId, {
+        environment: {
+          ...f.environment,
+          PYTHON: f.python,
+          PATH: [f.repository, f.environment.PATH].join(delimiter),
+          TEST_NODE_PROBE: marker,
+        },
+        pluginRoot: PLUGIN_ROOT,
+        currentDirectory: f.root,
+      });
+      const local = new LocalDeduplication(
+        bootstrap.environment,
+        { allRepositories: true },
+        component,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        bootstrap.nodeDiscovery,
+      );
+      await local.storeDedupeGroups([]);
     };
-    const dedupe = () =>
-      deduplicateScanInternal(scanId, { embedding }, { environment, reviewer });
-    expect((await dedupe()).deduplicationStatus).toBe("completed");
+    await dedupe();
     using db = f.open();
     db.query(
       "UPDATE security_targets SET git_checkout_root=NULL WHERE current_path=?",
@@ -775,7 +790,7 @@ posix(
         PATH,
         PYTHON: "python3",
       });
-      return workbench(["get-scan", "--scan-id", scanId]);
+      return workbench(["get-scan", "--scan-id", scanId, "--metadata-only"]);
     };
     expect(await latest()).toBe(main);
     expect((await getById())["scan"]).toMatchObject({ scanId });
@@ -1417,4 +1432,30 @@ test("generation-bound history survives removal and replacement of a linked work
   expect(await f.select("latest")).toBe(other!.scanId);
   git(linked, "init", "-q");
   expect(await f.select("latest")).toBe(other!.scanId);
+});
+
+test("saved-scan dedupe rejects a replacement checkout while its artifacts remain readable", async () => {
+  const f = await pair(true);
+  await rename(f.repository, join(f.root, "previous-checkout"));
+  await mkdir(f.repository);
+  git(f.repository, "init", "-q");
+  const environment = { ...f.environment, PYTHON: f.python };
+  const workbench = await savedScanWorkbench(f.first, {
+    environment,
+    pluginRoot: PLUGIN_ROOT,
+    currentDirectory: f.repository,
+  });
+  const scan = await resolveCompletedScan(f.first, {
+    currentDirectory: () => f.repository,
+    runWorkbench: workbench,
+  });
+  expect(scan).toMatchObject({ scanId: f.first, remediationAvailable: false });
+  await expect(
+    deduplicateScanInternal(
+      f.first,
+      { embedding: f.embedding },
+      { environment, reviewer: f.reviewer },
+    ),
+  ).rejects.toThrow("current checkout owner");
+  expect(f.embed).not.toHaveBeenCalled();
 });

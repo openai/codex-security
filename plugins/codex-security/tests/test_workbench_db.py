@@ -792,6 +792,7 @@ def test_filesystem_identity_reads_saved_windows_hex_and_legacy_integer_values()
 
 def test_completed_scan_disables_remediation_after_checkout_revision_changes(
     tmp_path: Path,
+    workbench_api,
 ) -> None:
     state_dir = tmp_path / "state"
     target = tmp_path / "target"
@@ -845,6 +846,11 @@ def test_completed_scan_disables_remediation_after_checkout_path_is_replaced(
         target.symlink_to(original, target_is_directory=True)
     else:
         shutil.copytree(original, target)
+        reject("checkout owner", get_scan, state_dir, scan_id)
+        reject(
+            "checkout owner", RemediationRequest(state_dir, occurrence_id).start, str(uuid.uuid4())
+        )
+        return
 
     refreshed = get_scan(state_dir, scan_id)["scan"]
     assert refreshed["remediationAvailable"] is False
@@ -1795,7 +1801,9 @@ def test_source_excerpt_counts_only_cr_lf_and_crlf_as_lines(
     target = tmp_path / "target"
     revision = commit_source_fixture(target, source.encode())
     scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
-    excerpt = partial(workbench_api["finding_source_excerpt"], scan, target, scopes=["."])
+    excerpt = partial(
+        workbench_api["finding_results"].finding_source_excerpt, scan, target, scopes=["."]
+    )
     assert excerpt([{"path": "README.md", "startLine": last}]) == expected
     assert excerpt([{"path": "README.md", "startLine": last + 1}]) is None
 

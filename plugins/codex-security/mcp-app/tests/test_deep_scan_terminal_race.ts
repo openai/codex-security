@@ -223,7 +223,7 @@ for (const [stage, status] of [
         await scan.parent("fail-scan", "--message", failureMessage);
       else await scan.parent("cancel-scan");
       const read = Promise.withResolvers<void>();
-      scan.after["get-scan"] = async () => read.resolve();
+      scan.after["get-deep-scan"] = async () => read.resolve();
       const cancel = scan.cancel();
       await read.promise;
       await setImmediate();
@@ -285,7 +285,7 @@ for (const timing of ["before", "during"]) {
     async (t) => {
       const scan = await scanAt(t, "cleanup");
       const read = scan.gate();
-      scan.after["get-scan"] = read.pause;
+      scan.after["get-deep-scan"] = read.pause;
       if (timing === "before") await scan.parent("complete-scan");
       const cancel = scan.cancel();
       await read.entered;

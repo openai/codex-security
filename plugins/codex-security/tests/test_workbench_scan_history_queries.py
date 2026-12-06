@@ -132,6 +132,7 @@ def test_legacy_matching_inputs_only_include_prior_links_from_the_selected_check
         db,
         Namespace(before_scan_id="selected-two", after_scan_id="selected-three"),
         require_scan=workbench_api["require_scan"],
+        finding_triage=workbench_api["scan_finding_triage"],
         read_coverage=lambda _: {},
         include_matching_inputs=True,
     )
@@ -230,6 +231,7 @@ def test_invalid_comparison_preserves_saved_groups_and_related_pairs(
             ),
             now=lambda: NOW,
             require_scan=workbench_api["require_scan"],
+            finding_triage=workbench_api["scan_finding_triage"],
             read_coverage=lambda _: {
                 "includePaths": ["src"],
                 "excludePaths": [],
@@ -324,6 +326,7 @@ def test_cached_group_status_follows_coverage_uncertainty_and_confirmed_links(
             db,
             Namespace(before_scan_id="scan-before", after_scan_id="scan-after"),
             require_scan=workbench_api["require_scan"],
+            finding_triage=workbench_api["scan_finding_triage"],
             read_coverage=lambda _: coverage,
             require_matches=True,
         )
@@ -357,6 +360,13 @@ def test_cached_group_status_follows_coverage_uncertainty_and_confirmed_links(
         "INSERT INTO finding_triage (occurrence_id, status, close_reason, updated_at) VALUES ('a1', 'closed', 'already_fixed', ?)",
         (NOW,),
     )
+    db.execute(
+        "INSERT INTO finding_decisions (id, occurrence_id, status, close_reason, created_at, admission_sequence) "
+        "SELECT 'decision', 'a1', 'closed', 'already_fixed', ?, sequence FROM scan_admissions WHERE scan_id='scan-before'",
+        (NOW,),
+    )
+    unlinked_after_decision = compare()
+    assert counts(unlinked_after_decision) == {"new": 1, "resolved": 1}
     link(db, "c1", "d1")
     link(db, "c2", "d1")
     linked = compare()
@@ -373,7 +383,7 @@ def test_cached_group_status_follows_coverage_uncertainty_and_confirmed_links(
     assert json.loads(stored) == payload
 
     db.execute("DELETE FROM scan_comparison_matches WHERE after_scan_id='scan-latest'")
-    assert compare() == unlinked
+    assert compare() == unlinked_after_decision
 
 
 def test_matching_reuses_repository_membership_for_repeated_scans(
@@ -596,7 +606,7 @@ def test_relations_follow_confirmed_identities_and_read_a_page_in_bulk(
     assert set(scoped) == {"left-0"}
     (relation,) = scoped["left-0"]
     assert (relation["occurrenceId"], relation["scanId"]) == ("right-0", "two")
-    assert len(queries) <= 3
+    single_query_count = len(queries)
     queries.clear()
     assert history.finding_relations(db, "one", []) == {}
     assert queries == []
@@ -627,7 +637,7 @@ def test_relations_follow_confirmed_identities_and_read_a_page_in_bulk(
     assert {
         left: [relation["occurrenceId"] for relation in rows] for left, rows in page.items()
     } == {f"left-{i}": [f"right-{i}"] for i in range(1, 11)}
-    assert len(queries) <= 3
+    assert len(queries) == single_query_count
 
 
 def test_confirmed_history_follows_recurring_ids_and_reverts_after_unlink(
@@ -645,13 +655,17 @@ def test_confirmed_history_follows_recurring_ids_and_reverts_after_unlink(
     link(db, "b", "c")
 
     def history(scan):
-        return workbench_api["scan_history"].finding_matches(db, scan, scan, times[scan])
+        row = db.execute("SELECT * FROM scans WHERE id=?", (scan,)).fetchone()
+        index = workbench_api["indexed_scan_findings"](db, row)
+        return workbench_api["scan_history"].finding_matches(
+            db, scan, index[scan]["occurrence_ids"]
+        )
 
     matches, first, bounds = history("d")
     assert [(m["scanId"], m["occurrenceId"]) for m in matches] == [
         (s, s) for s in ("a", "b", "c", "e")
     ]
-    assert (first, bounds) == (times["a"], ["a", "e"])
+    assert (first, bounds) == (times["a"], list("abcde"))
     assert all(m["reason"] for m in matches)
     matches, _, _ = history("a")
     assert matches[0]["reason"] == "First confirmed link."
@@ -660,3 +674,42 @@ def test_confirmed_history_follows_recurring_ids_and_reverts_after_unlink(
     assert [m["scanId"] for m in matches] == ["c"]
     assert (first, bounds) == (times["c"], ["c", "e"])
     assert history("b") == ([], times["b"], ["b"])
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_targetless_legacy_comparisons_require_unclaimed_paths(
+    workbench_api, workbench_db, tmp_path, claimed
+):
+    history = workbench_api["scan_history"]
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    for scan_id in ("legacy-before", "legacy-after"):
+        add_scan(workbench_db, scan_id, repository)
+    if claimed:
+        add_scan(workbench_db, "current", repository, target_id="current")
+
+    # A CLI process can migrate these rows before querying. Exercise the same saved
+    # records in both readers, while the pre-target rows still have their original IDs.
+    plan = history.list_unmatched_scan_pairs(
+        workbench_db,
+        Namespace(repository=str(repository), force=False),
+        backfill_finding_details=lambda *_: None,
+        read_coverage=lambda _: {},
+    )
+    assert plan["scanCount"] == (1 if claimed else 2)
+    assert len(plan["batches"]) == (0 if claimed else 1)
+
+    def compare():
+        return history.compare_scans(
+            workbench_db,
+            Namespace(before_scan_id="legacy-before", after_scan_id="legacy-after"),
+            require_scan=workbench_api["require_scan"],
+            finding_triage=lambda *_: {},
+            read_coverage=lambda _: {},
+        )
+
+    if claimed:
+        with pytest.raises(SystemExit, match="repository"):
+            compare()
+    else:
+        assert compare()["afterScanId"] == "legacy-after"
