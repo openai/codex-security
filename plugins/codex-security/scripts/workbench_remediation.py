@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -61,76 +61,21 @@ def patch_artifact_preview(
         return None, None
     digest = hashlib.sha256()
     preview = bytearray()
-    additions = 0
-    deletions = 0
-    file_count = 0
-    old_headers = 0
-    new_headers = 0
-    mail = pending_mail_header = signature = False
-    mail_separator = None
-    hunk_lines = 0
-    expect_hunk = False
-    # Older saved previews can contain a bare Git header followed directly by changes.
-    bare_git_diff = False
-    at_line_start = True
+
+    def lines(patch: BinaryIO) -> Iterator[bytes]:
+        # Hash every byte, retaining only the preview and the start of each line.
+        at_start = True
+        while chunk := patch.readline(1024 * 1024):
+            digest.update(chunk)
+            if len(preview) <= PATCH_PREVIEW_BYTES:
+                preview.extend(chunk[: PATCH_PREVIEW_BYTES + 1 - len(preview)])
+            if at_start:
+                yield chunk
+            at_start = chunk.endswith(b"\n")
+
     try:
         with open_scan_file(scan_dir, relative_path) as patch:
-            while chunk := patch.readline(1024 * 1024):
-                digest.update(chunk)
-                if not preview:
-                    mail = _FORMAT_PATCH_FROM.fullmatch(chunk) is not None
-                if len(preview) <= PATCH_PREVIEW_BYTES:
-                    preview.extend(chunk[: PATCH_PREVIEW_BYTES + 1 - len(preview)])
-                if at_line_start and mail:
-                    line = chunk.rstrip(b"\r\n")
-                    # A quoted patch can include a signature or an unfinished hunk.
-                    # Git can list file creations, modes and renames after the diffstat total.
-                    if line == b"---":
-                        mail_separator = "diffstat"
-                    elif mail_separator in ("diffstat", "summary") and line.startswith(b" "):
-                        if re.match(rb" [0-9]+ files? changed(?:,|$)", line):
-                            mail_separator = "summary"
-                    elif mail_separator == "summary" and not line:
-                        mail_separator = "patch"
-                    else:
-                        if mail_separator == "patch" and line.startswith(b"diff --git "):
-                            file_count = additions = deletions = old_headers = new_headers = 0
-                            hunk_lines = 0
-                            expect_hunk = signature = pending_mail_header = False
-                        mail_separator = None
-                    if not (hunk_lines or signature):
-                        if pending_mail_header and re.match(_GIT_FILE_METADATA, chunk):
-                            file_count += 1
-                        pending_mail_header = chunk.startswith(b"diff --git ")
-                        if file_count and line == b"-- ":
-                            signature = True
-                if at_line_start and not signature and (not mail or file_count):
-                    if hunk_lines:
-                        # Both sides count a context line; neither counts a no-newline marker.
-                        if not chunk.startswith(b"\\"):
-                            additions += chunk.startswith(b"+")
-                            deletions += chunk.startswith(b"-")
-                            hunk_lines -= 1 if chunk.startswith((b"+", b"-")) else 2
-                    elif expect_hunk and (hunk := _HUNK_HEADER.match(chunk)):
-                        try:
-                            hunk_lines = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
-                        except ValueError:
-                            # Malformed counts must not prevent displaying the saved patch.
-                            expect_hunk = False
-                    elif not chunk.startswith(b"\\"):
-                        expect_hunk = chunk.startswith(b"+++ ")
-                        if chunk.startswith(b"diff --git ") and not mail:
-                            file_count += 1
-                            bare_git_diff = True
-                        elif chunk.startswith(b"--- "):
-                            old_headers += 1
-                            bare_git_diff = False
-                        elif expect_hunk:
-                            new_headers += 1
-                        elif bare_git_diff:
-                            additions += chunk.startswith(b"+")
-                            deletions += chunk.startswith(b"-")
-                at_line_start = chunk.endswith(b"\n")
+            stats = _patch_stats(lines(patch))
     except SystemExit:
         return None, None
     if f"sha256:{digest.hexdigest()}" != expected_digest:
@@ -139,12 +84,70 @@ def patch_artifact_preview(
     preview_text = preview[:PATCH_PREVIEW_BYTES].decode("utf-8", errors="replace")
     if preview_truncated:
         preview_text = f"{preview_text}\n... patch preview truncated ..."
-    return preview_text, {
-        "additions": additions,
-        "deletions": deletions,
-        "fileCount": file_count or min(old_headers, new_headers),
-        "previewTruncated": preview_truncated,
-    }
+    return preview_text, {**stats, "previewTruncated": preview_truncated}
+
+
+def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
+    additions = deletions = files = remaining = 0
+    mail = signature = False
+    separator = None
+    git_header = old_header = bare_git_diff = False
+    for index, raw in enumerate(lines):
+        if index == 0:
+            mail = _FORMAT_PATCH_FROM.fullmatch(raw) is not None
+        line = raw.rstrip(b"\r\n")
+        starts_file = line.startswith(b"diff --git ")
+        if mail:
+            # The generated diffstat ends the commit message, which can quote a patch.
+            if line == b"---":
+                separator = "stat"
+            elif separator in ("stat", "summary") and line.startswith(b" "):
+                if re.match(rb" [0-9]+ files? changed(?:,|$)", line):
+                    separator = "summary"
+            elif separator == "summary" and not line:
+                separator = "body"
+            else:
+                if separator == "body" and starts_file:
+                    additions = deletions = files = remaining = 0
+                    signature = False
+                separator = None
+        if signature:
+            continue
+        if starts_file:
+            remaining = 0
+            files += not mail
+            git_header = True
+            bare_git_diff = not mail
+            old_header = False
+            continue
+        if mail and git_header and re.match(_GIT_FILE_METADATA, line):
+            files += 1
+        git_header = False
+        if mail and not files:
+            continue
+        if hunk := _HUNK_HEADER.match(line):
+            remaining = 0
+            with suppress(ValueError):
+                remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
+            continue
+        if remaining > 0:
+            if not line.startswith(b"\\"):
+                additions += line.startswith(b"+")
+                deletions += line.startswith(b"-")
+                remaining -= 1 if line.startswith((b"+", b"-")) else 2
+        elif mail and line == b"-- ":
+            signature = True
+        elif line.startswith(b"--- "):
+            old_header = not (mail or bare_git_diff)
+            bare_git_diff = False
+        elif line.startswith(b"+++ "):
+            files += old_header
+            old_header = False
+        elif bare_git_diff:
+            # Legacy previews can contain changes immediately after a bare Git header.
+            additions += line.startswith(b"+")
+            deletions += line.startswith(b"-")
+    return {"additions": additions, "deletions": deletions, "fileCount": files}
 
 
 def reverse_reviewed_patch(

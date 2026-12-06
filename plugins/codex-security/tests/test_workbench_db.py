@@ -1924,6 +1924,22 @@ def test_patch_preview_counts_hunk_lines_that_look_like_file_headers(tmp_path: P
 
 
 @pytest.mark.cross_platform
+def test_patch_preview_resumes_counting_at_next_file_after_short_hunk(tmp_path):
+    remediation = load_script("workbench_remediation")
+    patch = (
+        b"diff --git a/first b/first\n--- a/first\n+++ b/first\n"
+        b"@@ -1,9 +1,9 @@\n-old\n+new\n"
+        b"diff --git a/next b/next\n--- a/next\n+++ b/next\n"
+        b"@@ -1 +1 @@\n-old\n+new\n"
+    )
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    _, stats = remediation.patch_artifact_preview(
+        tmp_path, "remediation.patch", digest, lambda *_: io.BytesIO(patch)
+    )
+    assert stats == {"fileCount": 2, "deletions": 2, "additions": 2, "previewTruncated": False}
+
+
+@pytest.mark.cross_platform
 def test_patch_preview_keeps_displaying_malformed_hunk_counts(tmp_path: Path) -> None:
     remediation = load_script("workbench_remediation")
     patch = b"--- a/file\n+++ b/file\n@@ -1," + b"9" * 5000 + b" +1 @@\n-old\n+new\n"
