@@ -310,3 +310,9 @@ def test_non_string_receipt_values_are_rejected(
     scan_dir, validated = source
     with pytest.raises(SystemExit, match=message):
         issues(scan_dir, "record", receipts=[receipt_for(validated, **receipt_fields)])
+
+
+def test_non_string_action_is_rejected_before_creating_state(tmp_path, issues) -> None:
+    with pytest.raises(SystemExit, match="require inspect, prepare, or record action"):
+        issues(tmp_path / "scan", {"action": "record"})
+    assert not (tmp_path / "state").exists()

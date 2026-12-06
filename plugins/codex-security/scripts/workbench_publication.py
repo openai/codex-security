@@ -172,11 +172,11 @@ def validate_issue_receipts(receipts: Any, selected: dict[str, str]) -> list[dic
 
 
 def finding_issues(db: Any, payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict) or payload.get("action") not in {
+    if not isinstance(payload, dict) or payload.get("action") not in (
         "inspect",
         "prepare",
         "record",
-    }:
+    ):
         raise SystemExit("Finding issues require inspect, prepare, or record action.")
     if not isinstance(payload.get("scanDirectory"), str):
         raise SystemExit("Finding issues require a sealed scan directory.")
