@@ -177,6 +177,8 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
     REDISCLI_AUTH: "synthetic-cache-password",
     NATS_URL: "nats://synthetic@queue.example.test",
     MYSQL_PWD: "synthetic-database-password",
+    RABBITMQ_ERLANG_COOKIE: "synthetic-erlang-cookie",
+    RELEASE_COOKIE: "synthetic-release-cookie",
     SQLCMDPASSWORD: "synthetic-sqlcmd-password",
     OSQLPASSWORD: "synthetic-osql-password",
     AWS_BEARER_TOKEN_BEDROCK: "synthetic-service-token",

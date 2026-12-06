@@ -1275,8 +1275,11 @@ async function collectCredentialPointers(
     selectGh(join(home, ".config", "gh"));
     selectComposer(relativeFile(home, ".composer"));
     selectComposer(relativeFile(home, ".config/composer"));
-    if (process.platform === "win32")
+    if (process.platform === "win32") {
       selectComposer(relativeFile(home, "AppData/Roaming/Composer"));
+      // Erlang falls back here when APPDATA is empty.
+      selectFile(home, join("Roaming", "erlang", ".erlang.cookie"));
+    }
     for (const file of [
       ".databrickscfg",
       join(".databricks", "token-cache.json"),
@@ -1290,6 +1293,7 @@ async function collectCredentialPointers(
       ".yarnrc.yml",
       ".condarc",
       ".pypirc",
+      ".erlang.cookie",
       ".vault-token",
       ".vault-token.tmp",
       join(".gcm", "msal.cache"),
@@ -1362,6 +1366,7 @@ async function collectCredentialPointers(
       if (dir && /^WIN_PD_OVERRIDE_(?:(?:LOCAL|COMMON)_)?APPDATA$/u.test(name))
         roots.add(dir);
   for (const root of roots) {
+    selectFile(root, join("erlang", ".erlang.cookie"));
     selectFile(root, join("pypoetry", "auth.toml"));
     selectFile(root, join("pypoetry", "config.toml"));
     selectFile(root, join("hatch", "config.toml"));

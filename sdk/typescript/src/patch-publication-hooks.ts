@@ -108,6 +108,7 @@ export function patchCredentialKind(
     /(?:^|_)(?:(?:API|ACCESS|SECRET|PRIVATE|SSH|TLS|SOPS_AGE)_?KEYS?|KEY_CONTENT)$/iu.test(
       base,
     ) ||
+    /(?:^|_)(?:ERLANG|RELEASE)_COOKIE$/iu.test(base) ||
     /^AZURE_STORAGE_(?:KEY|CONNECTION_STRING)$/iu.test(base)
   )
     return name === withoutFile ? "value" : "file";
