@@ -73,43 +73,9 @@ jobs:
             exit 1
           fi
 
-          if ! tag_ref="$(
-            gh api \
-              "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" \
-              --jq '[.object.type, .object.sha] | @tsv'
-          )"; then
+          resolver=.github/actions/revalidate-release-tag/resolve-release-tag.cjs
+          if ! release_sha="$(node "$resolver" "$release_tag")"; then
             echo "GitHub releases require an existing stable npm-vX.Y.Z tag." >&2
-            exit 1
-          fi
-
-          IFS=$'\t' read -r tag_type tag_object <<< "$tag_ref"
-          if [[ ! "$tag_object" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "GitHub releases require a valid Git tag object." >&2
-            exit 1
-          fi
-
-          case "$tag_type" in
-            commit)
-              release_sha="$tag_object"
-              ;;
-            tag)
-              if ! release_sha="$(
-                gh api \
-                  "repos/$GITHUB_REPOSITORY/git/tags/$tag_object" \
-                  --jq 'if .object.type == "commit" then .object.sha else empty end'
-              )"; then
-                echo "GitHub releases require a tag pointing to a commit." >&2
-                exit 1
-              fi
-              ;;
-            *)
-              echo "GitHub releases require a tag pointing to a commit." >&2
-              exit 1
-              ;;
-          esac
-
-          if [[ ! "$release_sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "GitHub releases require a tag pointing to a commit." >&2
             exit 1
           fi
 
@@ -264,17 +230,14 @@ jobs:
               --include-attestations
           )"
 
-          if verified_provenance="$(
+          verified_provenance="$(
             printf '%s\n' "$signature_report" |
               node sdk/typescript/scripts/release-automation.mjs \
-                verify-provenance \
-                "$archive" \
-                "$RELEASE_VERSION" \
-                "$RELEASE_SHA" \
-                "$GITHUB_REPOSITORY" \
-                "$RELEASE_RUN_ID"
-          )"; then
-            verified_run_id="$RELEASE_RUN_ID"
+                verify-recovered-provenance "$archive" "$RELEASE_VERSION" "$RELEASE_SHA" "$GITHUB_REPOSITORY"
+          )"
+          verified_run_id="$(jq -er '.runId' <<< "$verified_provenance")"
+
+          if [[ "$verified_run_id" == "$RELEASE_RUN_ID" ]]; then
             printf '%s\n' "$verified_provenance"
             echo "Verified npm provenance for the resolved release run."
           else
@@ -288,29 +251,9 @@ jobs:
               exit 1
             fi
 
-            verified_provenance="$(
-              printf '%s\n' "$signature_report" |
-                node sdk/typescript/scripts/release-automation.mjs \
-                  verify-recovered-provenance \
-                  "$archive" \
-                  "$RELEASE_VERSION" \
-                  "$RELEASE_SHA" \
-                  "$GITHUB_REPOSITORY"
-            )"
-            original_run_id="$(
-              printf '%s\n' "$verified_provenance" |
-                node --input-type=module --eval '
-                  import { readFileSync } from "node:fs";
-                  const provenance = JSON.parse(readFileSync(0, "utf8"));
-                  if (!/^[1-9][0-9]*$/.test(provenance.runId)) {
-                    throw new Error("The signing run must be a valid workflow run.");
-                  }
-                  process.stdout.write(provenance.runId);
-                '
-            )"
             original_run_fields="$(
               gh api \
-                "repos/$GITHUB_REPOSITORY/actions/runs/$original_run_id" \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$verified_run_id" \
                 --jq '[.path, .status, .head_sha, .head_branch] | @tsv'
             )"
             IFS=$'\t' read -r original_path original_status original_sha original_tag <<< "$original_run_fields"
@@ -322,7 +265,6 @@ jobs:
               exit 1
             fi
 
-            verified_run_id="$original_run_id"
             printf '%s\n' "$verified_provenance"
             echo "Verified protected recovery provenance from its original signing run."
           fi

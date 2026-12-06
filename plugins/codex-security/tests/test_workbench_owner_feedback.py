@@ -15,6 +15,7 @@ from test_workbench_scan_history import (
     save_scan_matches,
 )
 from workbench_test_support import (
+    add_detached_worktree,
     close_finding,
     finding_detail,
     initialize_git_repository,
@@ -113,15 +114,23 @@ def test_replacement_checkout_does_not_receive_previous_owner_feedback(tmp_path)
     assert feedback["falsePositives"] == []
 
 
-@pytest.mark.parametrize("replaced", [False, True])
-def test_related_findings_respect_the_current_owner_of_both_scans(
-    tmp_path, replaced, workbench_api
-):
+@pytest.mark.parametrize("linked", [False, True])
+def test_related_findings_respect_the_current_owner_of_both_scans(tmp_path, linked, workbench_api):
     state, root, repository = tmp_path / "state", tmp_path / "scans", tmp_path / "repository"
-    repository.mkdir()
-    before = create_cli_scan(state, root, repository, identity_anchor="before")
+    current = repository
+    revision = None
+    if linked:
+        revision = initialize_git_repository(repository)
+        current = tmp_path / "linked"
+        add_detached_worktree(repository, current)
+        current, repository = repository, current
+    else:
+        repository.mkdir()
+    before = create_cli_scan(
+        state, root, repository, identity_anchor="before", target_revision=revision
+    )
     old_finding = scan_finding(state, before)
-    after = create_cli_scan(state, root, repository, identity_anchor="after")
+    after = create_cli_scan(state, root, current, identity_anchor="after", target_revision=revision)
     current_finding = scan_finding(state, after)
     # A persisted comparison may survive a later checkout replacement.
     run_workbench(
@@ -146,9 +155,11 @@ def test_related_findings_respect_the_current_owner_of_both_scans(
             }
         ),
     )
-    if replaced:
-        repository.rename(tmp_path / "previous-checkout")
-        repository.mkdir()
+    [related] = finding_detail(state, current_finding["occurrenceId"])["related"]
+    assert related["occurrenceId"] == old_finding["occurrenceId"]
+    repository.rename(tmp_path / "previous-checkout")
+    repository.mkdir()
+    if not linked:
         # A saved database from before registration enforced checkout ownership can
         # contain a scan from each owner. Keep the selected occurrence on the live one.
         identity = workbench_api["scan_history"]._stat_identity(repository.stat())
@@ -158,7 +169,7 @@ def test_related_findings_respect_the_current_owner_of_both_scans(
                 (*identity, after["scanId"]),
             )
     detail = finding_detail(state, current_finding["occurrenceId"])
-    assert len(detail.get("related", [])) == (0 if replaced else 1)
+    assert detail.get("related", []) == []
 
 
 def test_finding_artifacts_include_all_safe_files_and_directories(tmp_path):

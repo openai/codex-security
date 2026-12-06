@@ -1526,6 +1526,10 @@ def finding_relations(
             connection.execute("SELECT * FROM scans WHERE id = ?", (comparison[key],)).fetchone()
             for key in ("before_scan_id", "after_scan_id")
         ]
+        # A sealed comparison remains readable by its explicit scan IDs. When
+        # projecting it into a finding, check both live owners before sharing details.
+        if not all(scan_has_current_owner(connection, row, identities) for row in compared_scans):
+            continue
         if not _same_registered_repository(connection, *compared_scans, identities=identities):
             continue
         side = "before" if comparison["before_scan_id"] == scan_id else "after"
