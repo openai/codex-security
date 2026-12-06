@@ -451,6 +451,15 @@ def test_assessment_citations_use_exact_byte_lines_and_digest(model):
         builder.validate(model, data)
 
 
+@pytest.mark.parametrize("field", ["startLine", "endLine"])
+def test_boolean_line_number_cannot_cite_the_first_line(model, field):
+    citation = model["evidence"][0]
+    citation.update(startLine=1, endLine=1)
+    validate(model)
+    citation[field] = True
+    reject(model, "invalid assessment line range")
+
+
 def inputs(tmp_path, model, assessment=None):
     base = tmp_path / "model.json"
     source = tmp_path / "assessment.md"
