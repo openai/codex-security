@@ -1111,8 +1111,11 @@ describe("CodexSecurity orchestration", () => {
       scenario === "feed error" || scenario === "malformed feed";
     const progress = mock<NonNullable<ScanOptions["onProgress"]>>();
     const deepProgress = mock();
-    const finding = mock();
-    const warning = mock();
+    const observed = Promise.withResolvers<void>();
+    const finding = mock(() => observed.resolve());
+    const warning = mock((message: string) => {
+      if (message.includes("finding updates")) observed.resolve();
+    });
     const reads: string[] = [];
     const scan = {
       progress: {
@@ -1151,6 +1154,7 @@ describe("CodexSecurity orchestration", () => {
         return mockWorkbench(args, input);
       },
       createCodex: codexFactory(async () => {
+        await observed.promise;
         expect(finding).toHaveBeenCalledTimes(feedError ? 0 : 1);
         throw new Error("Synthetic scan ended");
       }),
