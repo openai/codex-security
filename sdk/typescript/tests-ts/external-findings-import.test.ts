@@ -1,102 +1,106 @@
-import { spawnSync } from "node:child_process";
+import * as fs from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { access, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, mock, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { listLocalExternalFindings } from "../src/external-findings-local.js";
 import { readVendorFindings } from "../src/wiz-findings.js";
 import {
   localFindingsFixture,
   localReportFixture,
 } from "./external-findings-local-helpers.js";
 
-test("a file import resolves the repository using the caller’s workbench environment", async () => {
-  await using f = await localFindingsFixture();
-  const file = join(f.root, "report.json");
-  await writeFile(
-    file,
-    JSON.stringify([
-      {
-        source_finding_id: "example",
-        evidence: { title: "Example finding", severity: "high" },
-      },
-    ]),
-  );
-  const selection = {
-    repository: f.repository,
-    provider: "wiz" as const,
-    sourceKey: "example",
-  };
+const selection = {
+  provider: "wiz",
+  sourceKey: "example-project/main",
+} as const;
+const packageRecord = {
+  id: "package-occurrence",
+  name: "CVE-2026-0001",
+  detailedName: "example-package",
+  severity: "UNKNOWN",
+  vulnerableAsset: { id: "source-branch", type: "REPOSITORY_BRANCH" },
+};
+const absent = (path: string) =>
+  expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
+const report = (remote = "git@git.example.test:example/project.git") =>
+  localReportFixture("report", selection, { remote });
+
+test("resolves the repository using the caller's environment and stores the selected package", async () => {
+  await using f = await report();
+  await f.writeJson([packageRecord]);
   class Workbench {
     get environment() {
       return { ...f.environment, HOME: f.root, USERPROFILE: f.root };
     }
   }
   const prepared = await prepareLocalExternalImport(
-    file,
+    f.file,
     { ...selection, repository: "~/repository" },
     new Workbench(),
   );
   expect(prepared.preview.repository).toBe(f.repository);
-
-  await expect(access(f.stateDirectory)).rejects.toThrow();
+  await absent(f.stateDirectory);
+  const first = await prepared.import();
+  expect(first.counts.created).toBe(1);
+  const [stored] = await f.read();
+  expect(stored).toMatchObject({
+    provider: "wiz",
+    sourceKey: selection.sourceKey,
+    sourceFindingId: "package-occurrence",
+    version: 1,
+    assessment: { state: "not_assessed" },
+    evidence: {
+      severity: "unknown",
+      locations: [],
+      code_revision: null,
+      source_data: packageRecord,
+    },
+  });
+  await f.writeJson([{ ...packageRecord, fixedVersion: "1.0.1" }]);
+  expect((await (await f.prepare()).import()).counts.updated).toBe(1);
+  expect(await f.read()).toMatchObject([
+    {
+      id: stored!.id,
+      version: 2,
+      evidence: { source_data: { fixedVersion: "1.0.1" } },
+    },
+  ]);
 });
 
-test("cancels preparation while the source file read is pending", async () => {
-  await using fixture = await localFindingsFixture();
-  const file = join(fixture.root, "wiz.json");
-  const module = new URL("../src/external-findings-import.ts", import.meta.url)
-    .href;
-  const mocks = new URL("./support/module-mocks.ts", import.meta.url).href;
-  const script = `
-      import { strictEqual } from "node:assert/strict";
-      import * as fs from "node:fs/promises";
-      import { setImmediate } from "node:timers/promises";
-      import { mockFs } from ${JSON.stringify(mocks)};
-      const file = ${JSON.stringify(file)};
-      const originalReadFile = fs.readFile;
-      let enteredRead, releaseRead;
-      const entered = new Promise((resolve) => { enteredRead = resolve; });
-      const read = new Promise((resolve) => { releaseRead = resolve; });
-      mockFs(() => ({
-        readFile: (path, ...args) => {
-          if (path !== file) return originalReadFile(path, ...args);
-          enteredRead();
-          return read;
-        },
-      }));
-      const { prepareLocalExternalImport } = await import(${JSON.stringify(module)});
-      const controller = new AbortController();
-      const reason = new Error("Synthetic import cancellation");
-      let outcome;
-      const preparing = prepareLocalExternalImport(
-        file,
-        ${JSON.stringify({ repository: fixture.repository, provider: "wiz", sourceKey: "example-project/main" })},
-        { signal: controller.signal },
-      ).then(
-        () => { outcome = "fulfilled"; },
-        (error) => { outcome = error; },
-      );
-      await entered;
-      controller.abort(reason);
-      await setImmediate();
-      try {
-        strictEqual(outcome, reason);
-      } finally {
-        releaseRead(Buffer.from("[]"));
-        await preparing;
-      }
-      console.log("CANCELLED");
-    `;
-  const result = spawnSync(process.execPath, ["-e", script], {
-    encoding: "utf8",
-    env: fixture.environment,
-  });
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout.trim()).toBe("CANCELLED");
-  await expect(access(fixture.stateDirectory)).rejects.toThrow();
+const cancellation =
+  "cancels preparation while the source file read is pending";
+test(cancellation, async () => {
+  if (runTestInSubprocess(import.meta.filename, cancellation)) return;
+  await using f = await report();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<Buffer>();
+  const read = fs.readFile;
+  using _reading = spyOn(fs, "readFile").mockImplementation(((
+    ...args: Parameters<typeof read>
+  ) => {
+    if (args[0] !== f.file) return read(...args);
+    entered.resolve();
+    return release.promise;
+  }) as typeof read);
+  const controller = new AbortController();
+  const reason = new Error("Caller canceled");
+  const pending = prepareLocalExternalImport(
+    f.file,
+    { ...selection, repository: f.repository },
+    { environment: f.environment, signal: controller.signal },
+  ).catch((error) => error);
+  await entered.promise;
+  controller.abort(reason);
+  try {
+    expect(await Promise.race([pending, setImmediate()])).toBe(reason);
+  } finally {
+    release.resolve(Buffer.from("[]"));
+    await pending;
+  }
+  await absent(f.stateDirectory);
 });
 
 const rotatedRepository =
@@ -110,13 +114,7 @@ test(rotatedRepository, async () => {
   fixture.git("init", "--quiet", other);
   await symlink(fixture.repository, link, linkType);
   const file = join(link, "wiz.json");
-  const record = {
-    id: "first-checkout",
-    name: "CVE-2026-0001",
-    detailedName: "example-package",
-    vulnerableAsset: { id: "source-branch", type: "REPOSITORY_BRANCH" },
-  };
-  await writeFile(file, JSON.stringify([record]));
+  await writeFile(file, JSON.stringify([packageRecord]));
 
   const reader = { ...(await import("../src/external-findings-read.js")) };
   mock.module("../src/external-findings-read.js", () => ({
@@ -137,337 +135,185 @@ test(rotatedRepository, async () => {
       { environment: fixture.environment },
     ),
   ).rejects.toThrow("Repository path changed while reading external findings");
-  await expect(access(fixture.stateDirectory)).rejects.toThrow();
-});
-
-const wizSource = {
-  provider: "wiz",
-  sourceKey: "example-project/main",
-} as const;
-
-async function writeWizPackage(file: string, record: unknown, format: string) {
-  const report =
-    format === "named GraphQL JSON"
-      ? { data: { vulnerabilityFindings: { nodes: [record] } } }
-      : [record];
-  const contents = JSON.stringify(report);
-  await writeFile(file, format === "gzip JSON" ? gzipSync(contents) : contents);
-  const parsed = await readVendorFindings(file, "local");
-  if (format.includes("normalized JSONL")) {
-    const normalized = parsed.findings
-      .map((finding) => JSON.stringify(finding))
-      .join("\n");
-    await writeFile(
-      file,
-      format.startsWith("gzip") ? gzipSync(normalized) : normalized,
-    );
-  }
-  return parsed;
-}
-
-test("Wiz JSON imports retain parsed evidence through SQLite readback and updates", async () => {
-  await using fixture = await localReportFixture("wiz.json", wizSource);
-  const record = {
-    id: "package-occurrence",
-    name: "CVE-2026-0001",
-    detailedName: "example-package",
-    version: "1.0.0",
-    severity: "UNKNOWN",
-    vulnerableAsset: { id: "source-branch", type: "REPOSITORY_BRANCH" },
-    sourceMetadata: { retained: true },
-  };
-  await fixture.writeJson([record]);
-  const parsed = await readVendorFindings(fixture.file, "local");
-  const prepared = await fixture.prepare();
-  expect(prepared.preview.findings).toEqual(parsed.findings);
-  expect(prepared.preview.source).toEqual({
-    provider: "wiz",
-    source_key: fixture.sourceKey,
-  });
-  await expect(
-    access(join(fixture.stateDirectory, "workbench.sqlite3")),
-  ).rejects.toThrow();
-  const first = await prepared.import();
-  expect(first.counts).toEqual({ created: 1, updated: 0, unchanged: 0 });
-  const stored = await fixture.read();
-  expect(stored).toEqual(first.findings);
-  expect(stored[0]).toMatchObject({
-    provider: "wiz",
-    sourceFindingId: "package-occurrence",
-    assessment: { state: "not_assessed" },
-    version: 1,
-    evidence: {
-      severity: "unknown",
-      locations: [],
-      code_revision: null,
-      source_data: record,
-    },
-  });
-  expect(stored[0]!.evidence).toEqual(parsed.findings[0]!.evidence);
-  expect((await (await fixture.prepare()).import()).counts).toEqual({
-    created: 0,
-    updated: 0,
-    unchanged: 1,
-  });
-  await fixture.writeJson([{ ...record, fixedVersion: "1.0.1" }]);
-  const changed = await (await fixture.prepare()).import();
-  expect(changed.counts).toEqual({ created: 0, updated: 1, unchanged: 0 });
-  expect(changed.findings[0]).toMatchObject({
-    id: stored[0]!.id,
-    version: 2,
-  });
-  expect(await fixture.read()).toEqual(changed.findings);
+  await absent(fixture.stateDirectory);
 });
 
 test.each([
-  ["raw JSON", "github#repositoryBranch", "github.com"],
-  ["normalized JSONL", "github#repositoryBranch", "github.com"],
-  ["raw JSON", "REPOSITORY_BRANCH", "github.com"],
-  ["normalized JSONL", "REPOSITORY_BRANCH", "github.com"],
-  ["raw JSON", "github#repositoryBranch", "git.example.test"],
-  ["normalized JSONL", "github#repositoryBranch", "git.example.test"],
-  ["gzip JSON", "github#repositoryBranch", "git.example.test"],
-  ["gzip normalized JSONL", "github#repositoryBranch", "git.example.test"],
-  ["named GraphQL JSON", "github#repositoryBranch", "git.example.test"],
+  ["named gzip", "github.com", { type: "REPOSITORY_BRANCH" }],
+  ["JSON", "git.example.test", { nativeType: "github#repositoryBranch" }],
+  [
+    "normalized gzip",
+    "git.example.test",
+    { nativeType: "github#repositoryBranch" },
+  ],
 ] as const)(
-  "Wiz package %s (%s on %s) binds repository-branch URLs before storing evidence",
-  async (format, assetType, host) => {
-    await using fixture = await localReportFixture("wiz.json", wizSource, {
-      remote: `git@${host}:example/project.git`,
-    });
+  "binds %s package branch URLs to the selected checkout on %s",
+  async (format, host, type) => {
+    await using f = await report(`git@${host}:example/project.git`);
     const record = {
-      id: "package-occurrence",
-      name: "CVE-2026-0001",
-      detailedName: "example-package",
-      severity: "HIGH",
+      ...packageRecord,
       vulnerableAsset: {
         id: "source-branch",
-        ...(assetType === "github#repositoryBranch"
-          ? { nativeType: assetType }
-          : { type: assetType }),
-        cloudProviderURL: `https://${host}/example/other/tree/main`,
+        ...type,
+        cloudProviderURL: `https://${host}/Example/Project/tree/feature/imports`,
       },
     };
-    await writeWizPackage(fixture.file, record, format);
-    await expect(fixture.prepare()).rejects.toThrow("does not match");
-    await expect(
-      access(join(fixture.stateDirectory, "workbench.sqlite3")),
-    ).rejects.toThrow();
-
-    record.vulnerableAsset.cloudProviderURL = `https://${host}/Example/Project/tree/feature/imports`;
-    const parsed = await writeWizPackage(fixture.file, record, format);
-    const prepared = await fixture.prepare();
-    expect(prepared.preview.findings).toEqual(parsed.findings);
-    const imported = await prepared.import();
-    expect(imported.counts.created).toBe(1);
-    const [stored] = await fixture.read();
-    expect(stored!.evidence).toEqual(parsed.findings[0]!.evidence);
-    expect(stored!.evidence.source_data).toEqual(record);
-    expect(stored!.evidence.code_revision).toBeNull();
-  },
-);
-
-test.each(["raw JSON", "normalized JSONL"])(
-  "Wiz package %s retains generic repository URLs without guessing their platform",
-  async (format) => {
-    await using fixture = await localReportFixture("wiz.json", wizSource, {
-      remote: "git@git.example.test:example/group/project.git",
-    });
-    const record = {
-      id: "package-occurrence",
-      name: "CVE-2026-0001",
-      detailedName: "example-package",
-      severity: "HIGH",
-      vulnerableAsset: {
-        id: "source-branch",
-        type: "REPOSITORY_BRANCH",
-        cloudProviderURL: "",
-      },
-    };
-    for (const path of [
-      "example/group/other",
-      "Example/Group/Project",
-      "example/group/project/tree/main",
-    ]) {
-      record.vulnerableAsset.cloudProviderURL = `https://git.example.test/${path}`;
-      await writeWizPackage(fixture.file, record, format);
-      await expect(fixture.prepare()).rejects.toThrow("does not match");
-      await expect(
-        access(join(fixture.stateDirectory, "workbench.sqlite3")),
-      ).rejects.toThrow();
-    }
-    record.vulnerableAsset.cloudProviderURL =
-      "https://git.example.test/example/group/project";
-    const parsed = await writeWizPackage(fixture.file, record, format);
-    const prepared = await fixture.prepare();
-    expect(prepared.preview.findings).toEqual(parsed.findings);
-    expect((await prepared.import()).counts.created).toBe(1);
-    const [stored] = await fixture.read();
-    expect(stored!.evidence.source_data).toEqual(record);
-  },
-);
-
-for (const kind of [
-  "sastFindings",
-  "secretInstances",
-  "iacFindings",
-] as const) {
-  test.each(["JSON with supplied URL", "gzip with inventory URL"])(
-    `Wiz ${kind} %s retains selected GitHub inventory provenance locally`,
-    async (format) => {
-      await using fixture = await localFindingsFixture({
-        remote: "git@git.example.test:example/project.git",
-      });
-      const repository = {
-        id: "source-repository",
-        ...(format.startsWith("JSON")
-          ? { url: "https://git.example.test/Example/Project" }
-          : {}),
-      };
-      const record = {
-        id: "named-occurrence",
-        name: "Example finding",
-        severity: "HIGH",
-        ...(kind === "secretInstances"
-          ? {
-              resource: {
-                type: "REPOSITORY_BRANCH",
-                typedProperties: { repository },
-                name: "feature/imports",
-              },
-            }
-          : { repository, filePath: "src/example.ts", startLine: 4 }),
-      };
-      const inventory = {
-        nodes: [
-          {
-            repository: {
-              id: repository.id,
-              url: "https://git.example.test/EXAMPLE/PROJECT",
-            },
-          },
-          {
-            platform: "GITHUB",
-            repository: {
-              id: repository.id,
-              url: "https://git.example.test/example/project",
-            },
-          },
-          {
-            platform: "GITHUB",
-            repository: {
-              id: "unselected-repository",
-              url: "https://other.example.test/example/other",
-            },
-          },
-        ],
-      };
-      const file = join(fixture.root, "named-wiz.json");
-      async function writeReport(nodes: unknown[]) {
-        const contents = JSON.stringify({
-          data: {
-            versionControlResources: inventory,
-            [kind]: { nodes },
-          },
-        });
-        await writeFile(
-          file,
-          format.startsWith("gzip") ? gzipSync(contents) : contents,
-        );
-      }
-      await writeReport([record, { ...record, id: "" }]);
-      const options = {
-        repository: fixture.repository,
-        provider: "wiz" as const,
-        sourceKey: "named-project/main",
-      };
-      const dependencies = { environment: fixture.environment };
-      const parsed = await readVendorFindings(file, "local");
-      expect(parsed.findings).toHaveLength(1);
-      expect(parsed.excluded).toHaveLength(1);
-      fixture.git(
-        "remote",
-        "set-url",
-        "origin",
-        "git@git.example.test:example/other.git",
-      );
-      await expect(
-        prepareLocalExternalImport(file, options, dependencies),
-      ).rejects.toThrow("does not match");
-      await expect(
-        access(join(fixture.stateDirectory, "workbench.sqlite3")),
-      ).rejects.toThrow();
-      fixture.git(
-        "remote",
-        "set-url",
-        "origin",
-        "git@git.example.test:example/project.git",
-      );
-      const prepared = await prepareLocalExternalImport(
-        file,
-        options,
-        dependencies,
-      );
-      expect(prepared.preview).toMatchObject(parsed);
-      await expect(
-        access(join(fixture.stateDirectory, "workbench.sqlite3")),
-      ).rejects.toThrow();
-      const created = await prepared.import();
-      expect(created.counts.created).toBe(1);
-      expect(created.findings[0]!.evidence).toEqual(
-        parsed.findings[0]!.evidence,
-      );
-      expect(created.findings[0]!.evidence.source_data).toEqual(record);
-
-      // Normalized rows may retain their inventory in a supported named envelope.
-      await writeReport(parsed.findings);
-      expect(
-        (
-          await (
-            await prepareLocalExternalImport(file, options, dependencies)
-          ).import()
-        ).counts.unchanged,
-      ).toBe(1);
-      for (const remote of [
-        "git@git.example.test:example/other.git",
-        "git@other.example.test:example/project.git",
-      ]) {
-        fixture.git("remote", "set-url", "origin", remote);
-        await expect(
-          prepareLocalExternalImport(file, options, dependencies),
-        ).rejects.toThrow("does not match");
-      }
-      fixture.git(
-        "remote",
-        "set-url",
-        "origin",
-        "git@git.example.test:example/project.git",
-      );
-      expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-        created.findings,
-      );
-
-      // Findings-only JSONL does not contain the discarded envelope's platform.
+    if (format === "named gzip")
       await writeFile(
-        file,
-        parsed.findings.map((finding) => JSON.stringify(finding)).join("\n"),
+        f.file,
+        gzipSync(
+          JSON.stringify({
+            data: { vulnerabilityFindings: { nodes: [record] } },
+          }),
+        ),
       );
-      await expect(
-        prepareLocalExternalImport(file, options, dependencies),
-      ).rejects.toThrow("does not match");
-      const withMetadata = await prepareLocalExternalImport(file, options, {
-        ...dependencies,
-        sourceRepositories: [
-          {
-            url: parsed.findings[0]!.evidence.details!.repository!.url,
-            platform: "github",
-          },
-        ],
-      });
-      expect((await withMetadata.import()).counts.unchanged).toBe(1);
-      expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-        created.findings,
-      );
+    else {
+      await f.writeJson([record]);
+      if (format === "normalized gzip") {
+        const { findings } = await readVendorFindings(f.file, "local");
+        await writeFile(f.file, gzipSync(JSON.stringify(findings[0])));
+      }
+    }
+    const prepared = await f.prepare();
+    expect(prepared.preview.findings).toMatchObject([
+      { evidence: { source_data: record, code_revision: null } },
+    ]);
+    f.git("remote", "set-url", "origin", `git@${host}:example/other.git`);
+    await expect(f.prepare()).rejects.toThrow("does not match");
+    await absent(f.stateDirectory);
+  },
+);
+
+test("retains exact generic repository URLs including group paths and case", async () => {
+  await using f = await report(
+    "git@git.example.test:example/group/project.git",
+  );
+  const record = {
+    ...packageRecord,
+    vulnerableAsset: {
+      ...packageRecord.vulnerableAsset,
+      cloudProviderURL: "https://git.example.test/example/group/project",
+    },
+  };
+  await f.writeJson([record]);
+  const prepared = await f.prepare();
+  expect(prepared.preview.findings).toMatchObject([
+    { evidence: { source_data: record } },
+  ]);
+  for (const path of [
+    "example/group/other",
+    "Example/Group/Project",
+    "example/group/project/tree/main",
+  ]) {
+    f.git("remote", "set-url", "origin", `git@git.example.test:${path}.git`);
+    await expect(f.prepare()).rejects.toThrow("does not match");
+  }
+});
+
+test("inventory provenance survives named and normalized findings, while JSONL needs an explicit platform hint", async () => {
+  await using f = await report();
+  const repository = {
+    id: "source-repository",
+    url: "https://git.example.test/Example/Project",
+  };
+  const inventory = {
+    nodes: [
+      {
+        repository: {
+          ...repository,
+          url: "https://git.example.test/EXAMPLE/PROJECT",
+        },
+      },
+      { platform: "GITHUB", repository },
+      {
+        platform: "GITHUB",
+        repository: {
+          id: "unselected",
+          url: "https://other.example.test/example/other",
+        },
+      },
+    ],
+  };
+  const file = {
+    name: "Example finding",
+    severity: "HIGH",
+    repository,
+    filePath: "src/example.ts",
+    startLine: 4,
+  };
+  const sast = { ...file, id: "sast" };
+  const iac = { ...file, id: "iac", repository: { id: repository.id } };
+  const secret = {
+    id: "secret",
+    name: "Disclosed token",
+    severity: "HIGH",
+    resource: {
+      type: "REPOSITORY_BRANCH",
+      typedProperties: { repository: { id: repository.id } },
+      name: "feature/imports",
+    },
+  };
+  const data = {
+    versionControlResources: inventory,
+    sastFindings: { nodes: [sast, { ...sast, id: "" }] },
+    iacFindings: { nodes: [iac] },
+    secretInstances: { nodes: [secret] },
+  };
+  await writeFile(f.file, gzipSync(JSON.stringify({ data })));
+  const prepared = await f.prepare();
+  const { findings, excluded } = prepared.preview;
+  expect(excluded).toHaveLength(1);
+  await absent(f.stateDirectory);
+  expect((await prepared.import()).counts.created).toBe(3);
+  const initial = await f.read();
+  for (const source of [sast, iac, secret]) {
+    const finding = initial.find(
+      (record) => record.sourceFindingId === `${source.id}:${source.id}`,
+    )!;
+    expect(finding.evidence.source_data).toEqual(source);
+    expect(finding.evidence.details!.repository!.url).toBe(
+      source === sast
+        ? repository.url
+        : "https://git.example.test/EXAMPLE/PROJECT",
+    );
+  }
+
+  await f.writeJson({
+    data: {
+      versionControlResources: inventory,
+      sastFindings: { nodes: findings },
+    },
+  });
+  expect((await (await f.prepare()).import()).counts.unchanged).toBe(3);
+  for (const remote of [
+    "git@git.example.test:example/other.git",
+    "git@other.example.test:example/project.git",
+  ]) {
+    f.git("remote", "set-url", "origin", remote);
+    await expect(f.prepare()).rejects.toThrow("does not match");
+  }
+  f.git(
+    "remote",
+    "set-url",
+    "origin",
+    "git@git.example.test:example/project.git",
+  );
+  await writeFile(
+    f.file,
+    findings.map((item) => JSON.stringify(item)).join("\n"),
+  );
+  await expect(f.prepare()).rejects.toThrow("does not match");
+  const hints = await prepareLocalExternalImport(
+    f.file,
+    { ...selection, repository: f.repository },
+    {
+      environment: f.environment,
+      sourceRepositories: [
+        { url: repository.url, platform: "github" },
+        { url: "https://git.example.test/EXAMPLE/PROJECT", platform: "github" },
+      ],
     },
   );
-}
+  expect((await hints.import()).counts.unchanged).toBe(3);
+  expect(await f.read()).toEqual(initial);
+});

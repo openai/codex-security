@@ -2978,6 +2978,7 @@ def merge_saved_results(
             _digest,
             preserve_canonical_parent=preserve_canonical_parent,
             all_sources=all_sources,
+            source_owners=source_owners,
             source_order=source_order,
             coverage_sources=coverage_sources,
             surface_ids_by_source=surface_ids_by_source,

@@ -64,7 +64,8 @@ def _project_worker_coverage_row(item: Any, worker_id: str | None, field: str) -
         return row
     # Reconcile raw checkpoint identities first. Anonymous output rows use the
     # existing content identity, never their position in an earlier snapshot.
-    row.setdefault("id", _saved_coverage_id(row))
+    if "id" not in row:
+        row["id"] = _saved_coverage_id(row)
     if isinstance(row.get("id"), str):
         row["id"] = f"{worker_id}/{row['id']}"
     if field == "deferred" and isinstance(row.get("surfaceIds"), list):
@@ -278,9 +279,12 @@ class SavedCoverageProjection:
             if qualified or not self.project_worker_coverage
             else _project_worker_coverage_row(item, owner, field)
         )
-        if retained not in output:
+        for existing in output:
+            if existing == retained:
+                retained = existing
+                break
+        else:
             output.append(retained)
-        retained = output[output.index(retained)]
         if isinstance(retained, dict) and original is not None:
             self.legacy_source_outputs[id(original)] = retained
         self.record_coverage_owner(
@@ -416,6 +420,7 @@ class SavedCoverageProjection:
         *,
         preserve_canonical_parent,
         all_sources,
+        source_owners,
         source_order,
         coverage_sources,
         surface_ids_by_source,
@@ -423,11 +428,7 @@ class SavedCoverageProjection:
         resolved,
     ):
 
-        source_owners = {}
-        sources_by_owner = {}
-        for relative, _, owner in all_sources:
-            source_owners[relative] = owner
-            sources_by_owner.setdefault(owner, set()).add(relative)
+        recovered_worker_ids = set(source_owners.values())
         surface_positions: dict[str, int] = {}
         historical_sources = {}
         resolved_surface_targets = {}
@@ -463,13 +464,15 @@ class SavedCoverageProjection:
                     # Only deferred links need history. By now all surface IDs are final.
                     if not historical_sources:
                         for path, identity in surface_ids_by_source:
-                            historical_sources.setdefault(identity, []).append(path)
-                    siblings = sources_by_owner[source_owners[relative]]
+                            historical_sources.setdefault(
+                                (source_owners[path], identity), []
+                            ).append(path)
                     sources.update(
                         historical
-                        for historical in historical_sources.get(local_id, ())
-                        if historical in siblings
-                        and source_order[historical] <= source_order[relative]
+                        for historical in historical_sources.get(
+                            (source_owners[relative], local_id), ()
+                        )
+                        if source_order[historical] <= source_order[relative]
                     )
             # No declaration preserves an unknown link. An empty target list drops it.
             if not sources:
@@ -527,7 +530,7 @@ class SavedCoverageProjection:
                         _, links = links_by_task.setdefault(id(task), (task, {}))
                         links.setdefault(identity, surface)
         for field in ("surfaces", "explicitExclusions", "deferred"):
-            used: set[str] = set()
+            used: dict[str, list[dict[str, Any]]] = {}
             items = coverage.setdefault(field, [])
             reserved = {
                 row["id"]
@@ -541,11 +544,12 @@ class SavedCoverageProjection:
                     continue
                 if id(item) in canonical_rows:
                     if isinstance(item.get("id"), str):
-                        used.add(item["id"])
+                        used.setdefault(item["id"], []).append(item)
                         if field == "surfaces":
                             remember_surface_id(item, item["id"])
                     continue
-                item.setdefault("id", _saved_coverage_id(item))
+                if "id" not in item:
+                    item["id"] = _saved_coverage_id(item)
                 if not isinstance(item["id"], str):
                     # Preserve malformed rows for per-record recovery, including frozen replay.
                     continue
@@ -553,7 +557,7 @@ class SavedCoverageProjection:
                 scoped = (
                     preserve_canonical_parent
                     and isinstance(worker_id := item.get("workerId"), str)
-                    and worker_id in sources_by_owner
+                    and worker_id in recovered_worker_ids
                 )
                 if scoped:
                     # Resolve worker-local candidate/deferred history before scoping IDs.
@@ -576,9 +580,7 @@ class SavedCoverageProjection:
                             )
                     item["surfaceIds"] = links
                 # A previous finish may have published this scoped row before its DB commit.
-                collision = item["id"] in used
-                replayed = collision and scoped and item in normalized_items[:-1]
-                if collision and not replayed:
+                if item["id"] in used and not (scoped and item in used[item["id"]]):
                     if self.project_worker_coverage:
                         base = item["id"]
                         suffix = 2
@@ -587,12 +589,12 @@ class SavedCoverageProjection:
                             suffix += 1
                     else:
                         item["id"] = f"{item['id']}-{digest(item)[:16]}"
-                if replayed or (preserve_canonical_parent and item in normalized_items[:-1]):
+                if preserve_canonical_parent and item in used.get(item["id"], ()):
                     if field == "surfaces":
                         remember_surface_id(item, local_id)
                     normalized_items.pop()
                     continue
-                used.add(item["id"])
+                used.setdefault(item["id"], []).append(item)
                 if field == "surfaces":
                     item.setdefault("receiptRefs", [])
                     remember_surface_id(item, local_id)
