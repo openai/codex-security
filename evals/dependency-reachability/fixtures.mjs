@@ -254,7 +254,7 @@ async function packet(root, repo, capture, variant) {
       format: "codex-security.sinks/v2",
       cve: summaryCve,
       advisory,
-      advisoryDetails: [{ ...detail, sha256: evidenceHash(detail) }],
+      advisoryDetails: [detail],
       sinks: [sink],
     },
     stacks: {

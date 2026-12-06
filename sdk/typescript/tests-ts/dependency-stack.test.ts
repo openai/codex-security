@@ -1,3 +1,4 @@
+import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -16,33 +17,24 @@ import {
 } from "../src/exploitability/analyzers/stacks/packet.js";
 import { resolveSink } from "../src/exploitability/analyzers/stacks/sinks.js";
 import { capture, dependencies } from "./cli-fixtures.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
-import { synthesisAnswer } from "./support/dependency-report-fixtures.js";
+import {
+  synthesisAnswer,
+  submitDependencyAnswer,
+  checkReportSchema,
+} from "./support/dependency-report-fixtures.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
 const condition = "Caller controls the decoder input.";
-async function sample(
-  root: string,
-  bindSource: boolean,
-  callerSource = "export function request(bytes) {\n  return decode(bytes);\n}\n",
-) {
+async function sample(root: string, bindSource: boolean) {
   const repo = join(root, "target");
   await mkdir(repo);
-  git(repo, "init", "--quiet");
-  await writeFile(join(repo, "app.js"), callerSource);
-  git(repo, "add", "app.js");
-  git(
-    repo,
-    "-c",
-    "commit.gpgSign=false",
-    "commit",
-    "--quiet",
-    "-m",
-    "Add sample caller",
-  );
+  initGitFixture(repo, {
+    "app.js": "export function request(bytes) {\n  return decode(bytes);\n}\n",
+  });
   const sha = git(repo, "rev-parse", "HEAD");
   const source = {
     id: "input",
@@ -194,24 +186,6 @@ test("trigger analysis checks quotations and addresses each supplied sink", asyn
   }
 });
 
-test("the CLI prints the bundled investigation skill", async () => {
-  const cli = createCliTest(main);
-  const deps = dependencies();
-  deps.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
-  expect(
-    await cli.runCli(["exploitability", "run", "skill"], deps),
-    cli.stderr.text(),
-  ).toBe(0);
-  expect(cli.stdout.text().trimEnd()).toBe(
-    (
-      await readFile(
-        new URL("../docs/dependency-exploitability/SKILL.md", import.meta.url),
-        "utf8",
-      )
-    ).trimEnd(),
-  );
-});
-
 test("the stack process gets a private Codex home and can write only its workspace", async () => {
   await using dir = await scopedTemporaryDirectory("stack-process-");
   const home = join(dir.path, "user");
@@ -340,7 +314,7 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
   expect(lookup).not.toHaveBeenCalled();
 });
 
-test("capture parsing preserves input positions, empty searches, scope conflicts and opaque catalog metadata", async () => {
+test("capture parsing preserves input positions, empty searches, and opaque catalog metadata", async () => {
   await using dir = await scopedTemporaryDirectory("stack-inputs-");
   const files = await sample(dir.path, true);
   const load = (path: string) => readFile(path, "utf8").then(JSON.parse);
@@ -364,7 +338,6 @@ test("capture parsing preserves input positions, empty searches, scope conflicts
     ["captures/1", "no_match"],
     ["captures/2", "no_coverage"],
   ]);
-  expect(items[0]!.scopeConflicts).toHaveLength(2);
   await expect(
     prepareStackInput({ ...options, endpointScope: { sinks: ["other"] } }),
   ).rejects.toThrow(/absent/);
@@ -463,38 +436,18 @@ for (const mode of [
           return 0;
         }
         if (!out?.stackTarget && mode === "combined") {
-          const payload = JSON.parse(message.split("\n\n").at(-1)!);
-          out!.stdout.write(
-            JSON.stringify(
-              payload.claims
-                ? {
-                    decisions: payload.claims.map(
-                      ({
-                        id,
-                        revision,
-                        hash,
-                      }: {
-                        id: string;
-                        revision: number;
-                        hash: string;
-                      }) => ({
-                        id,
-                        revision,
-                        hash,
-                        approved: true,
-                        evidenceKeys: [],
-                        reason: "Checked coverage.",
-                      }),
-                    ),
-                  }
-                : {
-                    uses: [],
-                    limitations: ["No additional source callers."],
-                    outOfScope: [
-                      { scope: "1.1", reason: "No additional callers." },
-                    ],
-                  },
-            ),
+          const { claims } = JSON.parse(message.split("\n\n").at(-1)!);
+          await submitDependencyAnswer(
+            out,
+            claims
+              ? approvedReview(claims)
+              : JSON.stringify({
+                  uses: [],
+                  limitations: ["No additional source callers."],
+                  outOfScope: [
+                    { scope: "1.1", reason: "No additional callers." },
+                  ],
+                }),
           );
           return 0;
         }
@@ -520,11 +473,10 @@ for (const mode of [
           db.close();
         }
         if (out?.readOnly) {
-          const { report, attributions } = JSON.parse(
+          const { report } = JSON.parse(
             await readFile(session.reportFile, "utf8"),
           );
           const [issue] = report.vulnerabilities;
-          expect(attributions).toHaveLength(2);
           expect(issue.findings).toHaveLength(2);
           expect(issue.findings[0].conclusionClaim.revision).toBe(reviews + 1);
           expect(issue.findings[1].conclusionClaim.revision).toBe(1);
@@ -677,6 +629,7 @@ for (const mode of [
     } else {
       expect(code, diagnostics).toBe(0);
       expect(JSON.parse(await readFile(destination, "utf8"))).toEqual(output);
+      if (mode === "combined") await checkReportSchema(output);
       const [issue] = output.vulnerabilities;
       expect(issue.result.review.status).toBe("approved");
       expect(

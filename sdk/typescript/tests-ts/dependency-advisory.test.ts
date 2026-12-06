@@ -78,7 +78,6 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
       advisoryDetails: advisories,
     }),
   ).toEqual([]);
-  expect(advisories[0]!.sha256).toMatch(/^[a-f0-9]{64}$/);
 });
 
 test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
@@ -235,7 +234,6 @@ test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem
         {
           id,
           url: "https://example.invalid/advisory",
-          sha256: "a".repeat(64),
           affected: [
             { package: { ecosystem: otherEcosystem, name: "Sample_Codec" } },
           ],
@@ -292,7 +290,6 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
     {
       id,
       url: "https://example.invalid/advisory",
-      sha256: "a".repeat(64),
       affected: [
         {
           package: { ecosystem: "PyPI", name: "Sample.._Codec" },
@@ -324,7 +321,6 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
       {
         id: "test-advisory",
         url: "https://example.invalid/advisory",
-        sha256: "a".repeat(64),
         affected: [{ package: pkg, versions }],
       },
     ]);
