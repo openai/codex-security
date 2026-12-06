@@ -12,10 +12,12 @@ import type {
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
+  profileProxyExclusions,
   providerPreflightCommand,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
+import { routeXaiProvider } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -1947,6 +1949,7 @@ async function runCodexSkillProcess(
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let stackHome: string | undefined;
+  let adapter: Awaited<ReturnType<typeof routeXaiProvider>>;
   try {
     let apiKey: string | undefined;
     let authentication: ScanAuthentication | null = null;
@@ -2149,6 +2152,19 @@ async function runCodexSkillProcess(
       }
       if (output.appServer === undefined && !output.stackTarget)
         await releaseCredentialHome?.();
+      adapter = await routeXaiProvider(providerConfiguration, selected);
+      if (adapter && typeof provider === "string") {
+        // Include only explicit CLI settings. Native Codex loads ambient
+        // credentials from its home and merges this endpoint over them.
+        const overrides = mergeCodexOverrides(resolved.overrides, {
+          model_providers: { [provider]: { base_url: adapter.baseUrl } },
+        });
+        args = [...args, "--config", ...modelProviderConfigOverride(overrides)];
+        selected = {
+          ...selected,
+          ...profileProxyExclusions({ loopback: true }, selected),
+        };
+      }
       processEnvironment = selected;
     }
     const configuredHome =
@@ -2417,8 +2433,12 @@ async function runCodexSkillProcess(
       }
     }
   } finally {
-    await releaseCredentialHome?.();
-    if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    try {
+      await adapter?.close();
+    } finally {
+      await releaseCredentialHome?.();
+      if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    }
   }
 }
 

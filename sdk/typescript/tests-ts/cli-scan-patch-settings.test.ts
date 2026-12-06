@@ -18,6 +18,7 @@ try { homeConfig = readFileSync(join(process.env.CODEX_HOME, "config.toml"), "ut
 catch (error) { if (error.code !== "ENOENT") throw error; }
 const receipt = {
   argv: process.argv.slice(2),
+  noProxy: process.env.NO_PROXY,
   homeTier: homeConfig.match(/^service_tier\\s*=\\s*(.*)$/m)?.[1] ?? null,
   homeDaybreak: homeConfig.match(/^daybreak\\s*=\\s*(.*)$/m)?.[1] ?? null,
   providerKey: process.env.SYNTHETIC_PROVIDER_KEY ?? null,
@@ -63,6 +64,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 interface ChildReceipt {
   argv: string[];
+  noProxy?: string;
   homeTier: string | null;
   homeDaybreak: string | null;
   loginType: string;
@@ -195,6 +197,37 @@ describe("inline patch provider configuration", () => {
         .filter((value) => value.startsWith("model_providers="))
         .join("\n"),
     )["model_providers"];
+
+  test.each([false, true])(
+    "keeps the xAI adapter scoped to the patch child (standalone %s)",
+    async (standalone) => {
+      const xai = {
+        name: "xAI",
+        base_url: "https://api.x.ai/v1",
+        env_key: "SYNTHETIC_PROVIDER_KEY",
+        wire_api: "responses",
+      };
+      const child = await patchSettings(
+        [
+          "--codex",
+          'model_provider="xai"',
+          "--codex",
+          `model_providers.xai=${inlineToml(xai)}`,
+        ],
+        { standalone },
+      );
+      const table = child.argv
+        .filter((value) => value.startsWith("model_providers="))
+        .at(-1)!;
+      const providers = parse(table)["model_providers"] as { xai: typeof xai };
+      const url = providers.xai.base_url;
+      expect(new URL(url).hostname).toBe("127.0.0.1");
+      expect(providers.xai).toEqual({ ...xai, base_url: url });
+      expect(child.noProxy).toContain("127.0.0.1");
+      expect(child.providerKey).toBe("SYNTHETIC_PROVIDER_VALUE");
+      await expect(fetch(url)).rejects.toThrow();
+    },
+  );
 
   test.each([
     ["root definition", root, provider],

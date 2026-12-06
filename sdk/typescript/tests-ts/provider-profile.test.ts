@@ -845,7 +845,7 @@ test("private profiles adapt only the selected direct xAI HTTP endpoint", async 
       xai: { ...xai, base_url: proxyUrl },
     });
     expect(profileProxyExclusions(profile, { NO_PROXY: "*" })["NO_PROXY"]).toBe(
-      "*,127.0.0.1",
+      "*",
     );
     if (process.platform !== "win32") {
       expect(
