@@ -33,6 +33,7 @@ from workbench_source_scopes import (
     load_source_scopes,
     public_scan_recipe,
     requested_scan_paths,
+    resolve_tree_path,
     source_object_for_path,
 )
 from workbench_target import (
@@ -882,8 +883,21 @@ def compare_scans(
             source_object_for_path(repository, tree, target, path, scope) for scope in scopes
         )
 
+    @cache
+    def review_path(path: str) -> PurePosixPath:
+        # Compare the tree's spelling, using a filesystem witness for aliases.
+        binding = committed_scopes()
+        if binding is not None:
+            repository, tree, _, _ = binding
+            entry = resolve_tree_path(repository, tree, path) or resolve_tree_path(
+                repository, tree, path, target
+            )
+            if entry is not None:
+                return PurePosixPath(entry[0])
+        return PurePosixPath(path)
+
     deferred_paths = {
-        PurePosixPath(path)
+        review_path(path)
         for task in after_coverage.get("deferred", [])
         for path in task.get("paths") or ["."]
     }
@@ -964,9 +978,9 @@ def compare_scans(
         ):
             status = "unknown"
             item["reason"] = "The affected path was excluded or outside the later scope."
-        elif PurePosixPath(".") in deferred_paths or any(
+        elif deferred_paths and any(
             path in deferred_paths or not deferred_paths.isdisjoint(path.parents)
-            for path in map(PurePosixPath, paths)
+            for path in map(review_path, paths)
         ):
             status = "not_observed"
             item["reason"] = "Review of the affected path was deferred in the later scan."

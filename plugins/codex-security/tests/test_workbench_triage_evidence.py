@@ -265,6 +265,13 @@ def test_verified_revision_applies_only_to_covered_committed_contents(
     excluded = scan_revision(paths=["README.md"])
     deferred = scan_revision(follow_up=True, deferred_path="pages")
     pathless = scan_revision(follow_up=True, deferred_path=None)
+    aliases = [
+        (
+            scan_revision(follow_up=True, deferred_path=path),
+            "not_observed" if (repo / path).exists() else "resolved",
+        )
+        for path in ("readme.md", "PAGES")
+    ]
     unrelated = scan_revision(follow_up=True, deferred_path="pages/[id].ts")
     subprocess.run(["git", "replace", revision, original_revision], cwd=repo, check=True)
     subprocess.run(["git", "reset", "--hard", revision], cwd=repo, check=True)
@@ -282,6 +289,7 @@ def test_verified_revision_applies_only_to_covered_committed_contents(
         (corrected, "resolved"),
         (excluded, "unknown"),
         (deferred, "not_observed"),
+        *aliases,
         (pathless, "not_observed"),
         (unrelated, "resolved"),
         (replacement, "not_observed"),
