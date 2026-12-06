@@ -236,6 +236,7 @@ for examples.
 - [Imported finding identity and evidence](docs/scanner-imports/schema-guide.md)
 - [Project configuration](docs/project-configuration.md)
 - [Validation providers](docs/validation-providers.md)
+- [Tenzai validation](docs/tenzai-validation.md)
 - [Examples](examples/README.md)
 
 To report a vulnerability privately, follow the [security policy](SECURITY.md).
