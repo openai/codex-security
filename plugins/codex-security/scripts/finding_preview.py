@@ -24,6 +24,8 @@ from workbench_constants import (
     FINDING_VALIDATION_PREVIEW_BYTES,
 )
 
+_COMPACT_JSON = json.JSONEncoder(separators=(",", ":"))
+
 
 def bounded_finding_details(value: Any) -> dict[str, Any]:
     """Build the workbench preview of a stored finding, returning an empty dict for non-object input.
@@ -169,12 +171,7 @@ def bounded_finding_details(value: Any) -> dict[str, Any]:
     }
     projected_core = {}
     for selected_guidance in (complete_guidance, minimum_guidance):
-        # Keep raw guidance inline to preserve its JSON-encoding recursion boundary.
-        reserved = (
-            len(json.dumps(selected_guidance, separators=(",", ":"))) - 1
-            if selected_guidance
-            else 0
-        )
+        reserved = json_size(selected_guidance) - 1 if selected_guidance else 0
         if metadata:
             reserved += json_size(metadata) - 1
         if reserved >= FINDING_DETAILS_PREVIEW_BYTES:
@@ -270,8 +267,7 @@ def merged_bounded_code_evidence(value: dict[str, Any]) -> tuple[str | None, Any
 
 def json_size(value: Any) -> int:
     """Return the byte count of the compact, ASCII-escaped JSON representation."""
-    # ASCII output gives byte length; strings can use the cached default encoder.
-    return len(json.dumps(value, separators=None if isinstance(value, str) else (",", ":")))
+    return len(_COMPACT_JSON.encode(value))
 
 
 def bounded_json_value(
