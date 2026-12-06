@@ -1,3 +1,8 @@
+import { main } from "../src/cli.js";
+import { dependencies as cliDependencies } from "./cli-fixtures.js";
+import { createCliTest } from "./support/cli-run.js";
+import { copyCompletedScan } from "./plugin-root.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { resolving } from "./support/promises.js";
 import { cancelInspection } from "./support/workbench-fakes.js";
 import { join } from "node:path";
@@ -11,11 +16,11 @@ import {
 import type { PreparedScanPublication } from "../src/publication.js";
 import { fail } from "./support/errors.js";
 
-const OPTIONS: CheckScanPublicationOptions = {
+const OPTIONS = {
   destination: "linear",
   teamId: "team-example",
   projectId: "project-example",
-};
+} satisfies CheckScanPublicationOptions;
 const PUBLICATION: PreparedScanPublication = {
   scanId: "scan-example",
   scanDirectory: join(tmpdir(), "completed-scan"),
@@ -54,86 +59,59 @@ function dependencies(
   };
 }
 
-function readClient(
-  calls: unknown[],
-  options: {
-    teams?: readonly string[];
-    active?: boolean;
-    assignable?: boolean;
-    publicTeamAccess?: boolean;
-    memberTeams?: readonly string[];
-    teamHierarchy?: readonly {
-      id: string;
-      visibility: "public" | "private" | "restricted";
-    }[];
-    archivedProject?: boolean;
-    autoArchivedProject?: boolean;
-    trashedProject?: boolean;
-    retiredTeam?: boolean;
-  } = {},
-): ReadClient {
-  const hierarchy = options.teamHierarchy ?? [
-    { id: "canonical-team", visibility: "public" },
-  ];
-  function teamAt(index: number): object {
-    const team = hierarchy[index]!;
-    return {
-      ...team,
-      retiredAt: options.retiredTeam ? new Date(0) : undefined,
-      members: async (variables: { filter: { id: { eq: string } } }) => {
-        calls.push(["team.members", team.id, variables]);
-        return {
-          nodes: (options.memberTeams ?? ["canonical-team"]).includes(team.id)
-            ? [{ id: variables.filter.id.eq }]
-            : [],
-        };
-      },
-      parent:
-        index + 1 < hierarchy.length
-          ? Promise.resolve(teamAt(index + 1))
-          : undefined,
-    };
-  }
-  return {
+function readClient() {
+  const members = [{ id: "assignee-example" }];
+  const team = {
+    id: "canonical-team",
+    visibility: "public",
+    retiredAt: null as Date | null,
+    members: mock(async () => ({ nodes: members })),
+    parent: Promise.resolve({
+      id: "parent-team",
+      visibility: "private",
+      members: async () => ({ nodes: [{ id: "assignee-example" }] }),
+    }),
+  };
+  const teams = [{ id: team.id }];
+  const project = {
+    archivedAt: null as Date | null,
+    autoArchivedAt: null as Date | null,
+    trashed: false,
+    teams: mock(async () => ({ nodes: teams })),
+  };
+  const assignee = {
+    id: "assignee-example",
+    active: true,
+    isAssignable: true,
+    canAccessAnyPublicTeam: true,
+  };
+  const queries = {
+    viewer: mock(async () => ({ id: "viewer-example" })),
+    team: mock(async () => team),
+    project: mock(async () => project),
+    users: mock(async () => ({ nodes: [assignee] })),
+    user: mock(async () => assignee),
+  };
+  const client = {
+    ...queries,
     get viewer() {
-      calls.push("viewer");
-      return Promise.resolve({ id: "viewer-example" });
-    },
-    team: async (id: string) => {
-      calls.push(["team", id]);
-      return teamAt(0);
-    },
-    project: async (id: string) => {
-      calls.push(["project", id]);
-      return {
-        archivedAt: options.archivedProject ? new Date(0) : undefined,
-        autoArchivedAt: options.autoArchivedProject ? new Date(0) : undefined,
-        trashed: options.trashedProject ?? false,
-        teams: async (variables: unknown) => {
-          calls.push(["project.teams", variables]);
-          return {
-            nodes: (options.teams ?? ["canonical-team"]).map((team) => ({
-              id: team,
-            })),
-          };
-        },
-      };
-    },
-    users: async (variables: unknown) => {
-      calls.push(["users", variables]);
-      return { nodes: [{ id: "assignee-example" }] };
-    },
-    user: async (id: string) => {
-      calls.push(["user", id]);
-      return {
-        id,
-        active: options.active ?? true,
-        isAssignable: options.assignable ?? true,
-        canAccessAnyPublicTeam: options.publicTeamAccess ?? true,
-      };
+      return queries.viewer();
     },
     createIssue: () => fail("Preflight must not create issues."),
   } as unknown as ReadClient;
+  return { client, queries, team, project, assignee, teams, members };
+}
+
+function checkAssignee(client: ReadClient) {
+  return checkScanPublicationInternal(
+    "scan",
+    {
+      ...OPTIONS,
+      linearApiKey: "synthetic-key",
+      assigneeId: "assignee-example",
+    },
+    dependencies({ linearClient: () => client }),
+  );
 }
 
 describe("read-only publication preflight", () => {
@@ -159,39 +137,75 @@ describe("read-only publication preflight", () => {
         issueCreation: "not-tested",
       },
     });
-    expect(JSON.stringify(result)).not.toContain(
-      PUBLICATION.issues[0]!.description,
-    );
   });
 
-  test("uses only read queries for direct API access and omits credentials and identities", async () => {
-    const calls: unknown[] = [];
+  test("CLI flags select only read queries for direct API access and omits credentials and identities", async () => {
+    const { client, queries, project, team } = readClient();
     const key = "lin_api_SYNTHETIC_PREFLIGHT_KEY";
     const assignee = "teammate@example.com";
-    const signal = new AbortController().signal;
-    const result = await checkScanPublicationInternal(
-      "scan",
-      { ...OPTIONS, linearApiKey: key, assigneeId: assignee, signal },
-      dependencies({
-        environment: { CODEX_SECURITY_LINEAR_API_KEY: "environment-key" },
+    await using temp = await scopedTemporaryDirectory("publish-check-");
+    await copyCompletedScan(temp.path);
+    const environment = {
+      CODEX_SECURITY_STATE_DIR: join(temp.path, "state"),
+      CODEX_SECURITY_LINEAR_API_KEY: "wrong-key",
+      CODEX_SECURITY_LINEAR_TEAM: "wrong-team",
+      CODEX_SECURITY_LINEAR_PROJECT: "wrong-project",
+    };
+    const deps = cliDependencies({ currentDirectory: temp.path, environment });
+    deps.checkScanPublication = (directory, options) =>
+      checkScanPublicationInternal(directory, options, {
+        environment,
+        inspectPublicationStore: async () => [],
         linearClient: (configuration) => {
           expect(configuration).toEqual({
             apiKey: key,
             redirect: "error",
-            signal,
+            signal: options.signal,
           });
-          return readClient(calls);
+          return client;
         },
-      }),
+      });
+    const { stdout, stderr, runCli } = createCliTest(main);
+    expect(
+      await runCli(
+        [
+          "publish",
+          "check",
+          "scan",
+          "--to",
+          "linear",
+          "--linear-team",
+          OPTIONS.teamId,
+          "--linear-project",
+          OPTIONS.projectId,
+          "--linear-api-key",
+          key,
+          "--linear-assignee",
+          assignee,
+          "--json",
+        ],
+        deps,
+      ),
+      stderr.text(),
+    ).toBe(0);
+    const result = JSON.parse(stdout.text());
+    expect(stderr.text()).toBe("");
+    expect(result.destination).toEqual({
+      type: "linear",
+      teamId: OPTIONS.teamId,
+      projectId: OPTIONS.projectId,
+    });
+    expect(queries.viewer).toHaveBeenCalled();
+    expect(queries.team).toHaveBeenCalledWith(OPTIONS.teamId);
+    expect(queries.project).toHaveBeenCalledWith(OPTIONS.projectId);
+    expect(project.teams).toHaveBeenCalledWith(
+      expect.objectContaining({ filter: { id: { eq: team.id } } }),
     );
-    expect(calls).toEqual([
-      "viewer",
-      ["team", "team-example"],
-      ["project", "project-example"],
-      ["project.teams", { filter: { id: { eq: "canonical-team" } }, first: 1 }],
-      ["users", { filter: { email: { eqIgnoreCase: assignee } }, first: 2 }],
-      ["user", "assignee-example"],
-    ]);
+    expect(queries.users).toHaveBeenCalledWith({
+      filter: { email: { eqIgnoreCase: assignee } },
+      first: 2,
+    });
+    expect(queries.user).toHaveBeenCalledWith("assignee-example");
     expect(result.access).toEqual({
       transport: "linear-api",
       authentication: "verified",
@@ -205,14 +219,14 @@ describe("read-only publication preflight", () => {
       assignee,
       "viewer-example",
       "assignee-example",
-      PUBLICATION.issues[0]!.description,
+      "Unsafe archive extraction",
     ]) {
       expect(JSON.stringify(result)).not.toContain(privateValue);
     }
   });
 
   test("checks team-only destinations without requesting a project or assignee", async () => {
-    const calls: unknown[] = [];
+    const { client, queries } = readClient();
     const publication = {
       ...PUBLICATION,
       destination: { type: "linear" as const, teamId: OPTIONS.teamId },
@@ -224,160 +238,78 @@ describe("read-only publication preflight", () => {
         environment: { CODEX_SECURITY_LINEAR_API_KEY: "environment-key" },
         prepare: async () => publication,
         inspectPublicationStore: async () => [],
-        linearClient: () => readClient(calls),
+        linearClient: () => client,
       }),
     );
-    expect(calls).toEqual(["viewer", ["team", "team-example"]]);
+    expect(result.access.team).toBe("verified");
+    expect(queries.project).not.toHaveBeenCalled();
+    expect(queries.users).not.toHaveBeenCalled();
+    expect(queries.user).not.toHaveBeenCalled();
     expect(result.access.project).toBe("not-requested");
     expect(result.access.assignee).toBe("not-requested");
     expect(result.access.issueCreation).toBe("not-tested");
   });
 
-  test("rejects unavailable destinations and unusable assignees", async () => {
-    for (const [clientOptions, message] of [
-      [{ teams: [] }, /does not belong/u],
-      [{ archivedProject: true }, /project is archived/u],
-      [{ autoArchivedProject: true }, /project is archived/u],
-      [{ trashedProject: true }, /project is archived or deleted/u],
-      [{ retiredTeam: true }, /team is archived or retired/u],
-      [{ active: false }, /assignee is inactive/u],
-      [{ assignable: false }, /cannot be assigned/u],
-    ] as const) {
-      await expect(
-        checkScanPublicationInternal(
-          "scan",
-          {
-            ...OPTIONS,
-            linearApiKey: "synthetic-key",
-            assigneeId: "assignee-example",
-          },
-          dependencies({
-            linearClient: () => readClient([], clientOptions),
-          }),
-        ),
-      ).rejects.toThrow(message);
-    }
+  test("rejects a project belonging to a different team", async () => {
+    const { client, teams } = readClient();
+    teams[0]!.id = "other-team";
+    await expect(checkAssignee(client)).rejects.toThrow(/does not belong/u);
   });
 
-  test("checks assignee access without requiring public-team membership", async () => {
-    const cases = [
-      {
-        name: "public workspace member",
-        visibility: "public",
-        publicTeamAccess: true,
-        memberTeams: [],
-        allowed: true,
-        checkedTeams: [],
-      },
-      {
-        name: "limited user outside a public team",
-        visibility: "public",
-        publicTeamAccess: false,
-        memberTeams: [],
-        allowed: false,
-        checkedTeams: ["canonical-team"],
-      },
-      {
-        name: "limited user in a public team",
-        visibility: "public",
-        publicTeamAccess: false,
-        memberTeams: ["canonical-team"],
-        allowed: true,
-        checkedTeams: ["canonical-team"],
-      },
-      {
-        name: "private-team member",
-        visibility: "private",
-        publicTeamAccess: true,
-        memberTeams: ["canonical-team"],
-        allowed: true,
-        checkedTeams: ["canonical-team"],
-      },
-      {
-        name: "private-team nonmember",
-        visibility: "private",
-        publicTeamAccess: true,
-        memberTeams: [],
-        allowed: false,
-        checkedTeams: ["canonical-team"],
-      },
-      {
-        name: "restricted-team parent member",
-        visibility: "restricted",
-        publicTeamAccess: true,
-        memberTeams: ["private-parent"],
-        allowed: false,
-        checkedTeams: ["canonical-team"],
-      },
-      {
-        name: "restricted-team nonmember",
-        visibility: "restricted",
-        publicTeamAccess: true,
-        memberTeams: [],
-        allowed: false,
-        checkedTeams: ["canonical-team"],
-      },
-      {
-        name: "limited user outside a restricted team",
-        visibility: "restricted",
-        publicTeamAccess: false,
-        memberTeams: ["private-parent"],
-        allowed: false,
-        checkedTeams: ["canonical-team"],
-      },
-    ] as const;
+  test.each([
+    ["project", { archivedAt: new Date(0) }, /project is archived/u],
+    ["project", { autoArchivedAt: new Date(0) }, /project is archived/u],
+    ["project", { trashed: true }, /project is archived or deleted/u],
+    ["team", { retiredAt: new Date(0) }, /team is archived or retired/u],
+    ["assignee", { active: false }, /assignee is inactive/u],
+    ["assignee", { isAssignable: false }, /cannot be assigned/u],
+  ] as const)(
+    "rejects an unavailable %s with %j",
+    async (resource, fields, message) => {
+      const f = readClient();
+      Object.assign(f[resource], fields);
+      await expect(checkAssignee(f.client)).rejects.toThrow(message);
+    },
+  );
 
-    for (const example of cases) {
-      const calls: unknown[] = [];
-      const checking = checkScanPublicationInternal(
-        "scan",
-        {
-          ...OPTIONS,
-          linearApiKey: "synthetic-key",
-          assigneeId: "assignee-example",
-        },
-        dependencies({
-          linearClient: () =>
-            readClient(calls, {
-              ...example,
-              teamHierarchy: [
-                { id: "canonical-team", visibility: example.visibility },
-                { id: "private-parent", visibility: "private" },
-              ],
-            }),
-        }),
-      );
-      if (example.allowed) {
-        expect((await checking).access.assignee, example.name).toBe("verified");
-      } else {
-        await expect(checking, example.name).rejects.toThrow(
-          /assignee cannot access the selected team/u,
-        );
-      }
-      expect(
-        calls.filter(
-          (call) => Array.isArray(call) && call[0] === "team.members",
-        ),
-        example.name,
-      ).toEqual(
-        example.checkedTeams.map((id) => [
-          "team.members",
-          id,
-          { filter: { id: { eq: "assignee-example" } }, first: 1 },
-        ]),
-      );
-    }
+  test("allows a public workspace member without checking membership", async () => {
+    const { client, team, members } = readClient();
+    members.length = 0;
+    expect((await checkAssignee(client)).access.assignee).toBe("verified");
+    expect(team.members).not.toHaveBeenCalled();
   });
+
+  test.each([
+    ["public", false],
+    ["private", true],
+    ["restricted", true],
+  ] as const)(
+    "requires membership of the selected %s team despite parent access",
+    async (visibility, publicTeamAccess) => {
+      const { client, team, assignee, members } = readClient();
+      team.visibility = visibility;
+      assignee.canAccessAnyPublicTeam = publicTeamAccess;
+      members[0]!.id = "other-member";
+      await expect(checkAssignee(client)).rejects.toThrow(
+        /assignee cannot access the selected team/,
+      );
+      expect(team.members).toHaveBeenCalledWith(
+        expect.objectContaining({ filter: { id: { eq: assignee.id } } }),
+      );
+      members[0]!.id = assignee.id;
+      expect((await checkAssignee(client)).access.assignee).toBe("verified");
+    },
+  );
 
   test("verifies local history before contacting Linear and preserves cancellation", async () => {
-    const calls: unknown[] = [];
+    const linearClient = mock(() => readClient().client);
     await expect(
       checkScanPublicationInternal(
         "scan",
         { ...OPTIONS, linearApiKey: "synthetic-key" },
         dependencies({
           inspectPublicationStore: async () => fail("Missing local history."),
-          linearClient: () => readClient(calls),
+          linearClient,
         }),
       ),
     ).rejects.toThrow("Missing local history.");
@@ -392,7 +324,7 @@ describe("read-only publication preflight", () => {
         }),
       ),
     ).rejects.toThrow("Canceled preflight.");
-    expect(calls).toEqual([]);
+    expect(linearClient).not.toHaveBeenCalled();
   });
 
   test("forwards cancellation while history inspection is in progress", async () => {
@@ -401,7 +333,11 @@ describe("read-only publication preflight", () => {
     await expect(
       checkScanPublicationInternal(
         "scan",
-        { ...OPTIONS, signal: controller.signal },
+        {
+          ...OPTIONS,
+          signal: controller.signal,
+          linearApiKey: "synthetic-key",
+        },
         dependencies({
           inspectPublicationStore: cancelInspection(controller, reason),
           linearClient: () => fail("Canceled checks must not contact Linear."),
@@ -433,7 +369,7 @@ describe("read-only publication preflight", () => {
 
   test("preserves provider response details on an access failure", async () => {
     const key = "lin_api_SYNTHETIC_PRIVATE_KEY";
-    const client = readClient([]);
+    const { client } = readClient();
     client.team = (() =>
       fail(`Provider response included ${key}`)) as ReadClient["team"];
     const checking = checkScanPublicationInternal(

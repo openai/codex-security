@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { readJson } from "./support/json.ts";
 import { executor } from "./support/deep-scan-executor-module.ts";
 import { restoreEnv } from "./support/fake-codex-source.ts";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.ts";
 import {
   coordinatorFixture,
+  captureDrafts,
   createCoordinator,
   FakeExecutor,
   immediateClock,
@@ -142,6 +142,7 @@ for (const stage of ["batch", "retry"] as const) {
       entered = resolve;
     });
     t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { onComplete, drafts } = captureDrafts();
     const coordinator = createCoordinator(
       fixture,
       store,
@@ -165,7 +166,12 @@ for (const stage of ["batch", "retry"] as const) {
           throw new Error("transient connection failure");
         },
       },
-      { discoveryTimeoutMs: 500, retryDelaysMs: [1], clock: immediateClock },
+      {
+        onComplete,
+        discoveryTimeoutMs: 500,
+        retryDelaysMs: [1],
+        clock: immediateClock,
+      },
     );
     t.after(() => coordinator.cancel("fixture cleanup"));
     coordinator.start();
@@ -175,12 +181,10 @@ for (const stage of ["batch", "retry"] as const) {
     const terminal = await coordinator.wait(undefined, 5_000);
     assert.equal(terminal?.status, "succeeded", terminal?.error);
     assert.equal(terminal.terminalReason, "capped");
-    const manifest = await readJson(terminal.manifestPath);
+    const [manifest] = drafts;
+    assert.ok(manifest);
     assert.deepEqual(
-      manifest.findings.map(
-        (finding: { provenance: { candidateId: string } }) =>
-          finding.provenance.candidateId,
-      ),
+      manifest.findings.map((finding) => finding.provenance["candidateId"]),
       ["accepted"],
     );
     assert.equal(turns, stage === "batch" ? 1 : 2);

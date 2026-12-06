@@ -4,6 +4,7 @@ import json
 import shutil
 import sqlite3
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from workbench_test_support import (
@@ -12,7 +13,6 @@ from workbench_test_support import (
     mark_deep_coordinator_succeeded,
     run_workbench,
     scan_command,
-    windows_file_backend,
     write_completed_contract,
 )
 
@@ -35,7 +35,7 @@ def test_windows_preview_probe_distinguishes_missing_checkpoint_from_invalid_out
     scan = workbench_db.execute(
         "SELECT ? AS scan_dir, 'current' AS id", (str(directory),)
     ).fetchone()
-    backend = windows_file_backend()
+    backend = Mock(WindowsScanLocalFileError=windows_scan_local_files.WindowsScanLocalFileError)
     native_error = windows_scan_local_files.WindowsScanLocalFileError
     backend.open_read_fd.side_effect = native_error(error_code, "native checkpoint probe")
     if missing_root:
