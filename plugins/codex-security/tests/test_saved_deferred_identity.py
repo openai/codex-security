@@ -562,6 +562,8 @@ def test_new_work_survives_accepted_candidate_rejection(
     assert len(pending) == 1
     assert {key: value for key, value in pending[0].items() if key != "id"} == reopened
     assert isinstance(pending[0]["id"], str)
+    if layout == "worker":
+        rejection = {**rejection, "sourceWorkerId": "reviewer"}
     assert result[2]["surfaces"] == [rejection]
 
 
@@ -777,6 +779,8 @@ def test_unnamed_observation_does_not_replace_saved_context(
         }
     elif layout == "worker":
         expected = {**expected, "id": f"{worker_id}/{expected['id']}", "workerId": worker_id}
+    if layout == "worker" and "candidateId" in expected:
+        expected["sourceWorkerId"] = worker_id
     expected_raw = {**raw_row, "workerId": worker_id} if layout == "worker" else raw_row
     pending = [row for row in coverage["deferred"] if row["id"] != "scan-stopped"]
     assert expected in pending

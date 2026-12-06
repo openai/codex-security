@@ -2258,6 +2258,10 @@ def replayed_review(root, scan_id, workers=(), *, mode="repository", stopped=Tru
     return initial
 
 
+def worker_candidate(row):
+    return {**row, "sourceWorkerId": "worker"} if "candidateId" in row else row
+
+
 def candidate_review(identity):
     pending, closed = review_drafts(REVIEW_SCAN)
     candidate = pending["coverage"]["deferred"][0]
@@ -2625,7 +2629,7 @@ def test_worker_head_candidate_outcome_respects_newer_pending(
     write_selected_checkpoint(output, terminal, mtime_ns=150, head_mtime_ns=300)
     workers = [saved_discovery_worker(output, "worker", 1)]
     first = replayed_review(tmp_path, REVIEW_SCAN, workers)
-    assert (candidate in first[2]["deferred"]) is (pending_time >= 300)
+    assert (worker_candidate(candidate) in first[2]["deferred"]) is (pending_time >= 300)
 
 
 def test_frozen_parent_keeps_unrelated_candidate_outcome(tmp_path: Path) -> None:
@@ -2739,8 +2743,8 @@ def test_selected_candidate_outcome_keeps_its_evidence(
         parent["coverage"].pop("resolvedDeferred")
         write_saved_parent(tmp_path, parent, 100)
     _, findings, coverage = replayed_review(tmp_path, REVIEW_SCAN, workers, stopped=stopped)
-    assert candidate not in coverage["deferred"]
-    assert coverage["surfaces"] == [rejection, unrelated]
+    assert all(row.get("candidateId") != "review" for row in coverage["deferred"])
+    assert coverage["surfaces"] == [worker_candidate(rejection), unrelated]
     if outcome == "reported":
         assert {row["extensions"]["candidateId"] for row in findings["findings"]} == {
             "review",
@@ -2765,7 +2769,9 @@ def test_interrupted_worker_reopening_preserves_candidate_identity(
     select_checkpoint(output, checkpoint, mtime_ns=200)
     workers = [saved_discovery_worker(output, "worker", 1)]
     coverage = replayed_review(tmp_path, REVIEW_SCAN, workers)[2]
-    assert all(row in coverage["deferred"] for row in pending["coverage"]["deferred"])
+    assert all(
+        worker_candidate(row) in coverage["deferred"] for row in pending["coverage"]["deferred"]
+    )
 
 
 @pytest.mark.parametrize("valid_label", [False, True])

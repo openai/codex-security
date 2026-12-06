@@ -196,16 +196,17 @@ def unresolved_candidates(
     coverage: dict[str, Any], findings: list[dict[str, Any]] | None = None, *, sealed: bool = False
 ) -> list[dict[str, Any]]:
     """Select saved candidate identities without a finding or terminal disposition."""
-    candidates: dict[CandidateKey, dict[str, Any]] = {}
-    for item in unresolved_candidate_rows(coverage, findings, sealed=sealed):
-        candidates.setdefault(coverage_candidate_key(item), item)
-    return list(candidates.values())
+    return unresolved_candidate_rows(coverage, findings, sealed=sealed, unique_candidates=True)
 
 
 def unresolved_candidate_rows(
-    coverage: dict[str, Any], findings: list[dict[str, Any]] | None = None, *, sealed: bool = False
+    coverage: dict[str, Any],
+    findings: list[dict[str, Any]] | None = None,
+    *,
+    sealed: bool = False,
+    unique_candidates: bool = False,
 ) -> list[dict[str, Any]]:
-    """Keep each distinct saved proof gap while applying candidate resolutions."""
+    """Keep distinct saved proof gaps, or the first gap for each unresolved candidate."""
 
     def objects(value: Any) -> list[dict[str, Any]]:
         # Progress also reads incomplete, unsealed drafts before finalizer recovery.
@@ -237,7 +238,7 @@ def unresolved_candidate_rows(
     for item in objects(coverage.get("deferred")):
         key = coverage_candidate_key(item)
         if key is not None and key not in resolved:
-            row_key = _saved_row_key(item)
+            row_key = key if unique_candidates else _saved_row_key(item)
             if row_key not in seen:
                 seen.add(row_key)
                 candidates.append(item)
