@@ -42,7 +42,7 @@ describe("CLI output directory permissions", () => {
         ["scan", repository, "--dry-run", "--output-dir", requested],
         deps,
       ),
-    ).not.toBe(0);
+    ).toBe(2);
     expect(cli.stderr.text()).toContain(
       `Scan output parent is not a directory: ${output}\n`,
     );
