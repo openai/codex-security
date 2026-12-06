@@ -2,13 +2,15 @@ import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
-const name = "SDK startup defers GitHub and Linear clients until they are used";
+const name =
+  "SDK and CLI startup defer GitHub and Linear clients until they are used";
 test(name, async () => {
   if (runTestInSubprocess(import.meta.path, name)) return;
   const loaded = (id: string) =>
     require.cache[fileURLToPath(import.meta.resolve(id))] !== undefined;
 
   await import("../src/index.js");
+  await import("../src/cli.js");
   expect(loaded("@octokit/core")).toBe(false);
   expect(loaded("@linear/sdk")).toBe(false);
 
