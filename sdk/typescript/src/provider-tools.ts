@@ -13,9 +13,12 @@ function identity({ name, type, namespace }: Item) {
   )
     throw new Error("Invalid provider tool identity.");
   const custom = type === "custom" || type === "custom_tool_call";
-  const key = JSON.stringify([namespace ?? "", name, custom]);
+  const key = JSON.stringify([namespace ?? null, name, custom]);
   let alias = name;
-  if (custom || namespace != null || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+  // Reserve generated names even after the original tool leaves the catalog.
+  const plain =
+    /^[A-Za-z0-9_-]{1,64}$/.test(name) && !/_[a-f0-9]{12}$/.test(name);
+  if (custom || namespace != null || !plain) {
     // Keep names readable, unique and under the 64-character limit.
     const prefix = (namespace ? `${namespace}__${name}` : name)
       .replace(/[^a-zA-Z0-9_-]/g, "_")
