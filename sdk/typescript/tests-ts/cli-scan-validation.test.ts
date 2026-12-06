@@ -25,7 +25,7 @@ import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
-import { execNodePython } from "./support/python-probe.js";
+import { createPythonVenv, execNodePython } from "./support/python-probe.js";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
 
@@ -260,16 +260,11 @@ async function selectedInterpreter(
   python: string,
   gitPath: string,
 ) {
-  const venv = join(root, "python-runtime");
-  execNodePython(
-    python,
-    ["-m", "venv", "--without-pip", "--system-site-packages", venv],
-    process.env,
-  );
-  const bin = join(venv, process.platform === "win32" ? "Scripts" : "bin");
+  const executable = createPythonVenv(python, join(root, "python-runtime"));
+  const bin = dirname(executable);
   const suffix = process.platform === "win32" ? ".exe" : "";
   const selected = join(bin, "selected-python" + suffix);
-  await copyFile(join(bin, "python" + suffix), selected);
+  await copyFile(executable, selected);
   await symlink(gitPath, join(bin, "git" + suffix), "file");
   return selected;
 }
