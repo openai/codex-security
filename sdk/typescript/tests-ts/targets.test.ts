@@ -605,7 +605,7 @@ describe("scan target normalization", () => {
     expect(existsSync(leaked)).toBe(false);
   });
 
-  test("does not expose Git configuration to repository clean filters", async () => {
+  test("keeps Git and model credentials out of repository clean filters", async () => {
     const repo = await repository();
     const root = join(repo, "..");
     const filter = join(root, "clean-filter.js");
@@ -622,7 +622,7 @@ describe("scan target normalization", () => {
       [
         'import { readFileSync, writeFileSync } from "node:fs";',
         `writeFileSync(${JSON.stringify(executed)}, "executed");`,
-        `if (process.env.GIT_CONFIG_VALUE_0) writeFileSync(${JSON.stringify(leaked)}, process.env.GIT_CONFIG_VALUE_0);`,
+        `if (process.env.GIT_CONFIG_VALUE_0 || Object.values(process.env).includes("synthetic-model-key")) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
         "process.stdout.write(readFileSync(0));",
       ].join("\n"),
     );
@@ -634,9 +634,30 @@ describe("scan target normalization", () => {
     );
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
-    const result = validateCommittedDiffWithCredentialConfig(repo);
+    const modelKeys = {
+      MiniMax_API_Key: "synthetic-model-key",
+      OPENAI_API_KEY: "synthetic-model-key",
+      OPPER_API_KEY: "synthetic-model-key",
+      XAI_API_KEY: "synthetic-model-key",
+      HF_TOKEN: "synthetic-model-key",
+      MARTLLM_API_KEY: "synthetic-model-key",
+      MORSE_API_KEY: "synthetic-model-key",
+      GATEWAY_API_KEY: "synthetic-model-key",
+      STANDARD_COMPUTE_API_KEY: "synthetic-model-key",
+    };
 
+    const result = validateCommittedDiffWithCredentialConfig(repo, modelKeys);
     expect(result.status).toBe(0);
+    expect(existsSync(leaked)).toBe(false);
+    await rm(executed);
+    await writeFile(
+      join(repo, "src", "app.ts"),
+      "export const patched = true;\n",
+    );
+    const { runRepositoryCommand } = await import("../src/cli.js");
+    await runRepositoryCommand("git", ["add", "--all"], repo, {
+      environment: modelKeys,
+    });
     expect(existsSync(executed)).toBe(true);
     expect(existsSync(leaked)).toBe(false);
   });

@@ -136,6 +136,7 @@ async function invoke(
         "taskkill.exe",
       );
       const killer = spawn(taskkill, ["/T", "/F", "/PID", String(child.pid)], {
+        env: tool.environment,
         stdio: "ignore",
         windowsHide: true,
       });

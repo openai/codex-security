@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { withoutModelCredentials } from "./codex-sdk-environment.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -116,7 +117,6 @@ import {
   SCAN_AUTH_MODES,
   scanAuthentication,
   runtimeScanAuthentication,
-  selectedScanEnvironment,
   type DeepScanOptions,
   type ScanAuthMode,
   type ScanAuthentication,
@@ -250,8 +250,9 @@ import {
   scanModelProvider,
   scanProviderEnvKey,
   writeCodexConfig,
+  STANDARD_COMPUTE_CODEX_PROVIDER,
+  selectedProviderTable,
   type CodexSecurityConfig,
-  type ExternalModelProvider,
   type JsonObject,
   type JsonValue,
 } from "./config.js";
@@ -580,7 +581,13 @@ const POST_SCAN_PROMPT_OPTION = optionalValue(
 ).describe("Run FILE after each scan, including failures.");
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
-  .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
+  .enum([
+    "openai",
+    "openrouter",
+    "fireworks",
+    "standardcompute",
+    "amazon-bedrock",
+  ])
   .optional()
   .describe("Inference provider for scans.");
 const positiveInteger = z.number().int().positive();
@@ -1664,7 +1671,10 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     }
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: { ...executable.environment, ...options?.environment },
+      env: withoutModelCredentials({
+        ...executable.environment,
+        ...options?.environment,
+      }),
       windowsHide: true,
       maxBuffer: Infinity,
     });
@@ -2081,7 +2091,7 @@ async function runCodexSkillProcess(
         apiKey = environmentValue(selected, authentication.source)?.trim();
         // Match the SDK's key selection for native and nested plugin workers.
         selected = {
-          ...selectedScanEnvironment(selected, "chatgpt"),
+          ...withoutOpenAiApiKeys(selected),
           CODEX_API_KEY: apiKey,
         };
         if (output.appServer !== undefined) {
@@ -8007,9 +8017,8 @@ export async function main(
               dependencies.environment,
             ).filter(
               (name) =>
-                ["OPENAI_API_KEY", "CODEX_API_KEY"].includes(
-                  name.toUpperCase(),
-                ) && dependencies.environment[name]?.trim(),
+                isAccountApiKey(name.toUpperCase()) &&
+                dependencies.environment[name]?.trim(),
             );
             const loginWarning = options.withAccessToken
               ? `Access-token login succeeded, but noninteractive scans will use ${authentication.source}.\n`
@@ -12745,9 +12754,10 @@ async function executeScan(
           progress?.stage(
             `Authentication: API key from ${authentication.source}.`,
           );
-          progress?.stage(
-            "To use your ChatGPT sign-in, retry with --auth chatgpt.",
-          );
+          if (isAccountApiKey(authentication.source))
+            progress?.stage(
+              "To use your ChatGPT sign-in, retry with --auth chatgpt.",
+            );
         } else if (authentication.method === "aws_credentials") {
           progress?.stage(
             `Authentication: AWS credentials from ${authentication.source}.`,
@@ -13575,6 +13585,10 @@ function classifyScanFailure(error: unknown) {
   return classification;
 }
 
+function isAccountApiKey(name: string): boolean {
+  return name === "OPENAI_API_KEY" || name === "CODEX_API_KEY";
+}
+
 function authenticationFailureMessage(
   authentication: ScanAuthentication | null,
 ): string {
@@ -13599,8 +13613,7 @@ function authenticationFailureMessage(
   if (authentication?.method === "api_key") {
     return (
       `Authentication failed using ${authentication.source}. ` +
-      (authentication.source === "OPENAI_API_KEY" ||
-      authentication.source === "CODEX_API_KEY"
+      (isAccountApiKey(authentication.source)
         ? "Retry with '--auth chatgpt' or provide a valid API key."
         : `Provide a valid ${authentication.source} for the selected provider.`)
     );
@@ -13699,7 +13712,9 @@ function scanFailureMessage(
         return `${detail}The stored API key cannot access the configured model. Use an API key with model access.`;
       return authentication?.method === "api_key"
         ? `${detail}The API key from ${authentication.source} cannot access the configured model. ` +
-            "Retry with '--auth chatgpt' or use an API key with model access."
+            (isAccountApiKey(authentication.source)
+              ? "Retry with '--auth chatgpt' or use an API key with model access."
+              : "Use a provider API key with model access.")
         : `${detail}The stored ChatGPT credentials cannot access the configured model. ` +
             "Use an account or API key with model access.";
     case "rate_limited":
@@ -14242,6 +14257,7 @@ async function parseScanCodexOverrides(
   // model default. Validate providers selected by CLI or project settings.
   if (
     !isExternalModelProvider(selectedProvider) &&
+    provider !== "standardcompute" &&
     selectedProvider !== "amazon-bedrock"
   ) {
     return parseCodexOverrides(values, model, effort, provider, defaults);
@@ -14283,7 +14299,7 @@ export function parseCodexOverrides(
   values: readonly string[],
   model?: string,
   effort?: ModelCliOptions["effort"],
-  provider?: "openai" | "amazon-bedrock" | ExternalModelProvider,
+  provider?: z.infer<typeof PROVIDER_OPTION>,
   defaults?: JsonObject,
 ): JsonObject {
   const result = parseCodexOverrideValues(
@@ -14294,7 +14310,24 @@ export function parseCodexOverrides(
     defaults,
   );
   const effective = defaults ? mergeCodexOverrides(defaults, result) : result;
-  requireExternalProviderModel(effective, scanModelProvider(effective));
+  const usePreset =
+    provider === "standardcompute" &&
+    !selectedProviderTable(effective, provider);
+  requireExternalProviderModel(
+    effective,
+    scanModelProvider(effective),
+    undefined,
+    usePreset,
+  );
+  // Only an explicit preset selection may introduce its endpoint and key.
+  // Never combine either with an existing native provider table.
+  if (usePreset) {
+    return mergeCodexOverrides(
+      { model_providers: { [provider]: STANDARD_COMPUTE_CODEX_PROVIDER } },
+      result,
+    );
+  }
+
   return result;
 }
 
@@ -14302,7 +14335,7 @@ function parseCodexOverrideValues(
   values: readonly string[],
   model?: string,
   effort?: ModelCliOptions["effort"],
-  provider?: "openai" | "amazon-bedrock" | ExternalModelProvider,
+  provider?: z.infer<typeof PROVIDER_OPTION>,
   defaults?: JsonObject,
 ): JsonObject {
   const result = Object.create(null) as JsonObject;
@@ -14397,8 +14430,13 @@ function requireExternalProviderModel(
   config: JsonObject,
   provider: unknown,
   command?: "info",
+  requireModel = false,
 ): void {
-  if (isExternalModelProvider(provider) || provider === "amazon-bedrock") {
+  if (
+    isExternalModelProvider(provider) ||
+    provider === "amazon-bedrock" ||
+    requireModel
+  ) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {
       throw new CodexSecurityError(

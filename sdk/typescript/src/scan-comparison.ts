@@ -27,6 +27,7 @@ import {
   environmentEntry,
   readCodexHomeConfig,
   withoutOpenAiApiKeys,
+  scopedProviderEnvironment,
 } from "./auth.js";
 import {
   DEFAULT_CODEX_CONFIG,
@@ -34,6 +35,7 @@ import {
   hasCommandAuth,
   isExternalModelProvider,
   scanProviderEnvKey,
+  isStandardComputeKey,
   mergedCodexConfig,
   readCodexFileProfile,
   normalizeLegacyWindowsSandboxOverride,
@@ -178,21 +180,26 @@ interface ReadOnlyCodex {
   };
 }
 
-export interface ReadOnlyCodexOptions {
-  /** @internal Authentication already selected by the calling scan. */
-  auth?: ScanAuthMode;
+interface ScanInferenceOptions {
   /** @internal Cyber access program already selected by the calling scan. */
   cyberAccessProgram?: CyberAccessProgram;
   config?: CodexSecurityConfig;
   /** @internal Private native profile owned by the calling scan. */
   nativeProfile?: { name: string; path: string };
-  /** @internal */
-  codex?: ReadOnlyCodex;
+  /** @internal Declared provider credentials restored only at model launch. */
+  nativeProviderEnvironment?: Record<string, string>;
   environment?: NodeJS.ProcessEnv;
   model?: string;
+  signal?: AbortSignal;
+}
+
+export interface ReadOnlyCodexOptions extends ScanInferenceOptions {
+  /** @internal Authentication already selected by the calling scan. */
+  auth?: ScanAuthMode;
+  /** @internal */
+  codex?: ReadOnlyCodex;
   /** Passed through to Codex; support depends on the runtime, model, and provider. */
   reasoningEffort?: string;
-  signal?: AbortSignal;
   workingDirectory?: string;
 }
 
@@ -202,14 +209,7 @@ export interface ScanComparisonOptions extends ReadOnlyCodexOptions {
   onProgress?: (progress: ScanComparisonProgress) => void;
 }
 
-interface CompletedScanMatchingOptions extends Pick<
-  ScanComparisonOptions,
-  "config" | "environment" | "model" | "signal"
-> {
-  /** @internal Private native profile owned by the calling scan. */
-  nativeProfile?: ReadOnlyCodexOptions["nativeProfile"];
-  /** @internal Cyber access program already selected by the calling scan. */
-  cyberAccessProgram?: CyberAccessProgram;
+interface CompletedScanMatchingOptions extends ScanInferenceOptions {
   scanId: string;
   repository: string;
   previousFindings: readonly Record<string, unknown>[];
@@ -298,7 +298,6 @@ export async function matchScanFindingsInternal(
   runtimeOptions: {
     surface: CodexSecuritySurface;
     singleTurn?: boolean;
-    nativeProviderEnvironment?: Record<string, string>;
   },
 ): Promise<ScanComparisonResult> {
   options.signal?.throwIfAborted();
@@ -514,9 +513,7 @@ export async function matchScanFindingsInternal(
 
 async function startReadOnlyCodexThread(
   options: ReadOnlyCodexOptions,
-  runtimeOptions: Parameters<typeof runReadOnlyCodex>[3] & {
-    nativeProviderEnvironment?: Record<string, string>;
-  },
+  runtimeOptions: Parameters<typeof runReadOnlyCodex>[3],
 ): Promise<{
   thread: ReturnType<ReadOnlyCodex["startThread"]>;
   cleanup?: () => Promise<void>;
@@ -622,11 +619,15 @@ async function startReadOnlyCodexThread(
     nativeKey,
     options.auth,
   );
-  const command = resolveCodexCommand(environment);
+  const helperEnvironment = comparisonHelperEnvironment(
+    environment,
+    providerConfig,
+  );
+  const command = resolveCodexCommand(helperEnvironment);
   const codexOptions: CodexOptions = {
     configOverrides: [requestContext.configOverride],
     codexPathOverride: executablePathForSpawn(command.command),
-    env: environment,
+    env: helperEnvironment,
     // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
     apiKey:
       nativeKey !== undefined
@@ -640,7 +641,7 @@ async function startReadOnlyCodexThread(
       mcp_servers: await disabledMcpServers(
         await providerPreflightCommand(command, providerSettings),
         config,
-        environment,
+        helperEnvironment,
         options,
       ),
       allow_login_shell: false,
@@ -699,15 +700,7 @@ async function startReadOnlyCodexThread(
       codexOptions.configOverrides = permissions.configOverrides;
       requestedPermissionProfile = permissions.permissionProfileId;
     }
-    if (
-      nativeKey !== undefined &&
-      runtimeOptions.nativeProviderEnvironment !== undefined
-    ) {
-      codexOptions.env = {
-        ...runtimeOptions.nativeProviderEnvironment,
-        ...environment,
-      };
-    }
+    codexOptions.env = { ...options.nativeProviderEnvironment, ...environment };
     const codex =
       profile === undefined
         ? new Codex(codexOptions)
@@ -850,6 +843,7 @@ export async function matchCompletedScan(
     environment: options.environment,
     model: options.model,
     nativeProfile: options.nativeProfile,
+    nativeProviderEnvironment: options.nativeProviderEnvironment,
     signal: options.signal,
     workingDirectory: options.repository,
   });
@@ -1209,6 +1203,17 @@ function evidencePage(cursor: EvidenceCursor): string {
   return evidencePrompt(request, nextOffset, content);
 }
 
+/** Keep model credentials and mapped account headers out of local helpers. */
+export function comparisonHelperEnvironment(
+  environment: Record<string, string>,
+  config: JsonObject,
+) {
+  const helpers = scopedProviderEnvironment(environment);
+  return isStandardComputeKey(scanProviderEnvKey(config))
+    ? withoutOpenAiApiKeys(helpers)
+    : helpers;
+}
+
 export async function comparisonEnvironment(
   source: NodeJS.ProcessEnv = process.env,
   nativeAccountStatus: typeof accountStatus = accountStatus,
@@ -1219,10 +1224,12 @@ export async function comparisonEnvironment(
   auth: ScanAuthMode = "api-key",
 ): Promise<Record<string, string>> {
   signal?.throwIfAborted();
-  const environment = Object.fromEntries(
-    Object.entries(source).filter(
-      (entry): entry is [string, string] => entry[1] !== undefined,
-    ),
+  config ??= await readCodexHomeConfig(source, signal);
+  const selectedKey = scanProviderEnvKey(config);
+  if (!hasCommandAuth(config) && isStandardComputeKey(selectedKey))
+    nativeKey ??= selectedKey;
+  const environment = definedEnvironment(
+    scopedProviderEnvironment(source, config),
   );
   const home = configuredCodexHome(environment);
   for (const key of Object.keys(environment)) {
@@ -1231,16 +1238,14 @@ export async function comparisonEnvironment(
       environment[key] = home;
     }
   }
-  if (nativeKey !== undefined && config !== undefined) {
+  if (nativeKey !== undefined) {
     const provider = scanModelProvider(config);
     scanAuthentication(environment, auth, provider, false, false, nativeKey);
     return definedEnvironment(
       selectedScanEnvironment(environment, auth, provider, nativeKey, config),
     );
   }
-  if (
-    hasCommandAuth(config ?? (await readCodexHomeConfig(environment, signal)))
-  ) {
+  if (hasCommandAuth(config)) {
     return withoutOpenAiApiKeys(environment);
   }
   if (environmentEntry(environment, "CODEX_SECURITY_SCAN_ID") !== undefined) {
@@ -1267,8 +1272,8 @@ export async function comparisonEnvironment(
     }
     storedEnvironment["CODEX_HOME"] = canonicalCredentialHome;
     const status = await nativeAccountStatus(
-      await providerPreflightCommand(resolveCodexCommand(source), config ?? {}),
-      storedEnvironment,
+      await providerPreflightCommand(resolveCodexCommand(source), config),
+      scopedProviderEnvironment(storedEnvironment),
       signal,
     );
     if (status.authenticated) return storedEnvironment;

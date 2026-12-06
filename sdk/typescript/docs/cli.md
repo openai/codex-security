@@ -313,6 +313,37 @@ codex-security scan . --provider openrouter --model anthropic/claude-sonnet-4.5
 
 export FIREWORKS_API_KEY="<your-fireworks-api-key>"
 codex-security scan . --provider fireworks --model accounts/fireworks/models/qwen3-235b-a22b
+
+export STANDARD_COMPUTE_API_KEY="<your-standardcompute-api-key>"
+codex-security scan . --provider standardcompute --model standardcompute --codex 'web_search="disabled"'
+```
+
+The Standard Compute preset applies only to an explicit
+`--provider standardcompute` selection without an existing table of that name.
+The preset requires its API key. It cannot use ChatGPT authentication.
+The examples disable web search to match the [vendor's Codex launcher](https://docs.standardcompute.com/agents/codex).
+The preset leaves that setting to you. Use `standardcompute` for
+[smart routing](https://docs.standardcompute.com/models) or select an exact
+model ID. Live scan completion remains unverified.
+
+Existing native tables keep their endpoint and authentication settings.
+To configure the equivalent provider in the SDK, set the same environment
+variable and pass these `codexOverrides` to `CodexSecurity`.
+
+```json
+{
+  "model": "standardcompute",
+  "web_search": "disabled",
+  "model_provider": "standardcompute",
+  "model_providers": {
+    "standardcompute": {
+      "name": "Standard Compute",
+      "base_url": "https://api.stdcmpt.com/v1",
+      "wire_api": "responses",
+      "env_key": "STANDARD_COMPUTE_API_KEY"
+    }
+  }
+}
 ```
 
 When CLI or project settings select an external provider, supply its model
