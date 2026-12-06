@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { withoutModelCredentials } from "./codex-sdk-environment.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { severityRubricSchema } from "./severity-rubric.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -12,10 +13,12 @@ import type {
 import type { DependencyAgentRequest } from "./exploitability/cli.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
+  profileProxyExclusions,
   providerPreflightCommand,
   restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
+import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
 import { compareTimestamps } from "./timestamps.js";
 
@@ -1664,7 +1667,10 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     }
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: { ...executable.environment, ...options?.environment },
+      env: withoutModelCredentials({
+        ...executable.environment,
+        ...options?.environment,
+      }),
       windowsHide: true,
       maxBuffer: Infinity,
     });
@@ -1947,6 +1953,7 @@ async function runCodexSkillProcess(
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let stackHome: string | undefined;
+  let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
     let authentication: ScanAuthentication | null = null;
@@ -2149,6 +2156,27 @@ async function runCodexSkillProcess(
       }
       if (output.appServer === undefined && !output.stackTarget)
         await releaseCredentialHome?.();
+      adapter = await startXaiAdapter(providerConfiguration, selected);
+      if (adapter && typeof provider === "string") {
+        // Include only explicit CLI settings. Native Codex loads ambient
+        // credentials from its home and merges this endpoint over them.
+        const overrides = mergeCodexOverrides(resolved.overrides, {
+          model_providers: { [provider]: { base_url: adapter.baseUrl } },
+        });
+        const routed = modelProviderConfigOverride(overrides)[0]!;
+        const index = args.findLastIndex(
+          (arg, i) =>
+            args[i - 1] === "--config" && arg.startsWith("model_providers="),
+        );
+        args =
+          index === -1
+            ? [...args, "--config", routed]
+            : args.with(index, routed);
+        selected = {
+          ...selected,
+          ...profileProxyExclusions({ loopback: true }, selected),
+        };
+      }
       processEnvironment = selected;
     }
     const configuredHome =
@@ -2417,8 +2445,12 @@ async function runCodexSkillProcess(
       }
     }
   } finally {
-    await releaseCredentialHome?.();
-    if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    try {
+      await adapter?.close();
+    } finally {
+      await releaseCredentialHome?.();
+      if (stackHome) await rm(stackHome, { recursive: true, force: true });
+    }
   }
 }
 

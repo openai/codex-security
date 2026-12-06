@@ -52,6 +52,8 @@ import {
   createProfileCodex,
   createProviderProfile,
   preflightReadOnlyProfileCodex,
+  profileProxyExclusions,
+  type ProviderProfile,
   providerPreflightCommand,
 } from "./provider-profile.js";
 import {
@@ -185,7 +187,7 @@ export interface ReadOnlyCodexOptions {
   cyberAccessProgram?: CyberAccessProgram;
   config?: CodexSecurityConfig;
   /** @internal Private native profile owned by the calling scan. */
-  nativeProfile?: { name: string; path: string };
+  nativeProfile?: Omit<ProviderProfile, "cleanup">;
   /** @internal */
   codex?: ReadOnlyCodex;
   environment?: NodeJS.ProcessEnv;
@@ -675,6 +677,7 @@ async function startReadOnlyCodexThread(
       ? await createProviderProfile(
           configuredCodexHome(environment),
           providerSettings,
+          { environment },
         )
       : undefined;
   const profile = options.nativeProfile ?? ownProfile;
@@ -707,6 +710,10 @@ async function startReadOnlyCodexThread(
         ...runtimeOptions.nativeProviderEnvironment,
         ...environment,
       };
+    }
+    if (profile?.loopback) {
+      const env = codexOptions.env ?? environment;
+      codexOptions.env = { ...env, ...profileProxyExclusions(profile, env) };
     }
     const codex =
       profile === undefined

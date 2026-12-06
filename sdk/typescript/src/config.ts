@@ -344,7 +344,32 @@ export function resolveCodexProfile(config: JsonObject): JsonObject {
   const resolved = deepMerge(normalized, selectedScanProfile(normalized) ?? {});
   delete resolved["profile"];
   delete resolved["profiles"];
+  const providers = resolved["model_providers"];
+  const ids = isObject(providers) ? Object.keys(providers) : [];
+  if (ids.length) validateProviderPaths(resolved, ids);
   return resolved;
+}
+
+// The SDK flattens literal keys into CLI overrides that outrank private
+// provider tables. Compare the resulting paths using native Unicode trimming.
+function validateProviderPaths(config: JsonObject, ids: string[]) {
+  const trim = (s: string) =>
+    s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  for (const key of Object.keys(config)) {
+    if (key === "model_providers" || !key.includes("model_providers")) continue;
+    const [table, id] = key
+      .split("=", 1)[0]!
+      .split(".")
+      .map(trim)
+      .filter(Boolean);
+    if (
+      table === "model_providers" &&
+      (!id || ids.some((name) => trim(name) === id))
+    )
+      throw new ConfigurationError(
+        "Use a nested model_providers table so the provider endpoint and credentials resolve together.",
+      );
+  }
 }
 
 /** @internal */
