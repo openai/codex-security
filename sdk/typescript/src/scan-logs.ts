@@ -316,39 +316,13 @@ async function* ownSessionEvents(session: SessionLog, verify = false) {
     throw new CodexSecurityError("The selected rollout is unavailable.");
 }
 
-function rolloutInput(
-  type: unknown,
-  payload: Record<string, unknown>,
-): unknown {
-  if (type === "event_msg" && payload["type"] === "user_message")
-    return payload["message"];
-  if (
-    type === "response_item" &&
-    payload["type"] === "message" &&
-    payload["role"] === "user"
-  ) {
-    const content = payload["content"];
-    return Array.isArray(content) &&
-      content.length === 1 &&
-      isRecord(content[0]) &&
-      content[0]["type"] === "input_text"
-      ? content[0]["text"]
-      : null;
-  }
-  return undefined;
-}
-
-function nativeUserText(item: Record<string, unknown>): string | undefined {
-  const content = item["content"];
-  if (
-    !Array.isArray(content) ||
-    content.length !== 1 ||
-    !isRecord(content[0]) ||
-    content[0]["type"] !== "text" ||
-    typeof content[0]["text"] !== "string"
-  )
-    return;
-  return content[0]["text"];
+// null identifies user input that cannot be matched to a submitted text.
+function userText(content: unknown, type: string): string | null {
+  if (!Array.isArray(content) || content.length !== 1) return null;
+  const part = asRecord(content[0]);
+  return part?.["type"] === type && typeof part["text"] === "string"
+    ? part["text"]
+    : null;
 }
 
 function taggedWorkerInput(value: unknown): value is string {
@@ -358,8 +332,8 @@ function taggedWorkerInput(value: unknown): value is string {
   );
 }
 
-function workerInputProof(text: string | undefined, worker?: WorkerTurns) {
-  if (text === undefined || !worker?.inputs.size) return;
+function workerInputProof(text: unknown, worker?: WorkerTurns) {
+  if (typeof text !== "string" || !worker?.inputs.size) return;
   const proof = worker.inputs.get(
     createHash("sha256").update(text).digest("hex"),
   );
@@ -397,35 +371,30 @@ async function* retainedTurnEvents(
   match: TurnMatch,
   worker?: WorkerTurns,
 ) {
-  let eligible = false;
-  let active = false;
+  type Turn = {
+    id: string | undefined;
+    phase: "waiting" | "setup" | "active" | "receipt";
+    window: RolloutWindow;
+  };
+  let turn: Turn | undefined;
   let sawStart = false;
-  let workerResponded = false;
-  let turnStart: string | undefined;
-  let turnId: string | undefined;
-  let awaitingWorkerInput = false;
-  let workerInputWindow: RolloutWindow | undefined;
-  const begin = (startedAt: string, completedAt = window.completedAt) => {
-    const turnWindow = { startedAt, completedAt };
+  const begin = (selected: Turn, phase: Turn["phase"]) => {
+    selected.phase = phase;
     match.count++;
-    match.windows.set(turnId, turnWindow);
-    active = true;
-    return turnWindow;
+    match.windows.set(selected.id, selected.window);
   };
   const finish = (timestamp: unknown) => {
-    const childWindow = active && match.windows.get(turnId);
-    if (childWindow) {
+    if (turn && turn.phase !== "waiting") {
       // An undated boundary cannot tell us when a child was spawned.
       if (
         typeof timestamp !== "string" ||
         !Number.isFinite(Date.parse(timestamp))
       )
-        match.windows.set(turnId, undefined);
-      else if (compareTimestamps(timestamp, childWindow.completedAt) < 0)
-        childWindow.completedAt = timestamp;
+        match.windows.set(turn.id, undefined);
+      else if (compareTimestamps(timestamp, turn.window.completedAt) < 0)
+        turn.window.completedAt = timestamp;
     }
-    eligible = active = awaitingWorkerInput = false;
-    workerInputWindow = undefined;
+    turn = undefined;
   };
   for await (const event of ownSessionEvents(session, true)) {
     const payload = event["payload"];
@@ -433,36 +402,29 @@ async function* retainedTurnEvents(
     const type = event["type"];
     const timestamp = event["timestamp"];
     const task = type === "event_msg" ? payload["type"] : undefined;
-    if (type === "session_meta") {
-      finish(timestamp);
-      continue;
-    }
     if (task === "task_started") {
       finish(timestamp);
       sawStart = true;
-      workerResponded = false;
-      turnStart = typeof timestamp === "string" ? timestamp : undefined;
-      turnId =
-        typeof payload["turn_id"] === "string" && payload["turn_id"]
-          ? payload["turn_id"]
-          : undefined;
-      const recordedTurn =
-        turnId !== undefined && worker?.ids.has(turnId) === true;
-      awaitingWorkerInput = !!turnId && !recordedTurn && !!worker?.inputs.size;
-      eligible =
-        inRolloutWindow(turnStart, window) && (!worker || recordedTurn);
-      if (eligible && prompt === undefined) begin(turnStart!);
+      if (!inRolloutWindow(timestamp, window)) continue;
+      const id =
+        (typeof payload["turn_id"] === "string" && payload["turn_id"]) ||
+        undefined;
+      turn = {
+        id,
+        phase: "waiting",
+        window: { startedAt: timestamp, completedAt: window.completedAt },
+      };
+      if (prompt === undefined && (!worker || (id && worker.ids.has(id))))
+        begin(turn, "setup");
     }
     if (
+      type === "session_meta" ||
       task === "thread_rolled_back" ||
-      (turnId !== undefined &&
+      (turn?.id !== undefined &&
         "turn_id" in payload &&
-        payload["turn_id"] !== turnId) ||
-      ("thread_id" in payload && payload["thread_id"] !== session.threadId)
-    )
-      finish(timestamp);
-    if (
-      (workerInputWindow && !inRolloutWindow(timestamp, workerInputWindow)) ||
+        payload["turn_id"] !== turn.id) ||
+      ("thread_id" in payload && payload["thread_id"] !== session.threadId) ||
+      (turn?.phase === "receipt" && !inRolloutWindow(timestamp, turn.window)) ||
       (window.cutoffUnfinishedTurns &&
         startsAfterCompletion(timestamp, window.completedAt))
     )
@@ -475,7 +437,8 @@ async function* retainedTurnEvents(
       metadata?.["compaction_output"] === true ||
       metadata?.["inherited_user_message"] === true
     ) {
-      if (awaitingWorkerInput || workerInputWindow) finish(timestamp);
+      if (worker && (turn?.phase === "waiting" || turn?.phase === "receipt"))
+        finish(timestamp);
       continue;
     }
     // Host replay metadata can retain original images and other senders' input.
@@ -485,84 +448,87 @@ async function* retainedTurnEvents(
         event["metadata"] = { history_sequence: sequence };
       else delete event["metadata"];
     }
-    const input = rolloutInput(type, payload);
-    // This native record binds the submitted user input to both IDs, even when exec fails.
     const item =
-      type === "event_msg" &&
-      (task === "item_started" || task === "item_completed")
-        ? payload["item"]
+      task === "item_started" || task === "item_completed"
+        ? asRecord(payload["item"])
         : undefined;
-    const userItem =
-      isRecord(item) && item["type"] === "UserMessage" ? item : undefined;
-    const text = userItem && nativeUserText(userItem);
-    if (prompt === undefined && !worker && taggedWorkerInput(text ?? input)) {
-      // An opted-in worker whose receipt could not be written cannot use the legacy fallback.
-      match.count++;
-      finish(timestamp);
-    }
-    if (prompt === undefined && userItem) {
-      const proof = task === "item_completed" && workerInputProof(text, worker);
+    let input: unknown;
+    if (item?.["type"] === "UserMessage")
+      input = userText(item["content"], "text");
+    else if (task === "user_message") input = payload["message"] ?? null;
+    else if (type === "response_item" && payload["role"] === "user")
+      input = userText(payload["content"], "input_text");
+
+    if (input !== undefined && prompt === undefined) {
+      // Several user-role setup records can precede the native submitted
+      // item. Further input after that item (or a reply) is a steer.
+      if (turn?.phase === "active" || turn?.phase === "receipt")
+        finish(timestamp);
+      if (!worker && taggedWorkerInput(input)) {
+        // A missing receipt must not permit fallback to a tagged request.
+        match.windows.clear();
+        return;
+      }
+      const proof =
+        task === "item_completed" && workerInputProof(input, worker);
       if (proof) {
         // Reject a replay anywhere in this thread, even outside the receipt window.
-        if (match.inputs.has(proof.attemptId)) match.count++;
+        if (match.inputs.has(proof.attemptId)) {
+          match.windows.clear();
+          return;
+        }
         match.inputs.set(proof.attemptId, null);
         if (
-          awaitingWorkerInput &&
-          !active &&
-          turnId &&
+          turn?.phase === "waiting" &&
+          turn.id &&
           payload["thread_id"] === session.threadId &&
-          payload["turn_id"] === turnId &&
-          inRolloutWindow(turnStart, proof) &&
+          payload["turn_id"] === turn.id &&
+          inRolloutWindow(turn.window.startedAt, proof) &&
           inRolloutWindow(timestamp, proof) &&
-          inRolloutWindow(turnStart, window) &&
-          inRolloutWindow(timestamp, window) &&
-          compareTimestamps(timestamp, turnStart) >= 0
+          inRolloutWindow(timestamp, turn.window)
         ) {
-          match.inputs.set(proof.attemptId, turnId);
-          workerInputWindow = begin(
-            timestamp,
-            compareTimestamps(proof.completedAt, window.completedAt) < 0
-              ? proof.completedAt
-              : window.completedAt,
-          );
+          match.inputs.set(proof.attemptId, turn.id);
+          turn.window.startedAt = timestamp;
+          if (compareTimestamps(proof.completedAt, window.completedAt) < 0)
+            turn.window.completedAt = proof.completedAt;
+          begin(turn, "receipt");
         }
-      } else if (workerInputWindow) finish(timestamp);
-      if (task === "item_completed") awaitingWorkerInput = false;
-      // Never export the event's copy of the submitted worker prompt.
+      }
+      if (task === "item_completed" || task === "user_message") {
+        if (turn?.phase === "waiting") finish(timestamp);
+        else if (turn?.phase === "setup") turn.phase = "active";
+      }
+      // Never export the submitted worker prompt.
       continue;
     }
-    const workerOutput =
-      (type === "response_item" &&
-        payload["role"] !== "developer" &&
-        payload["role"] !== "system") ||
-      task === "agent_message" ||
-      task === "agent_reasoning";
-    if (awaitingWorkerInput && input === undefined && workerOutput)
-      awaitingWorkerInput = false;
     if (input !== undefined) {
-      if (prompt === undefined) {
-        // Backends can emit several user-role setup records before a worker's
-        // first reply. Its input is unknown; omit it and stop at subsequent input.
-        if (workerInputWindow || workerResponded) finish(timestamp);
-        continue;
-      }
-      if (active && input !== prompt) {
-        finish(timestamp);
-      } else if (!active && input === prompt) {
-        if (eligible && turnStart !== undefined) {
-          begin(inRolloutWindow(timestamp, window) ? timestamp : turnStart);
+      if (input === prompt) {
+        if (turn?.phase === "waiting") {
+          if (inRolloutWindow(timestamp, turn.window))
+            turn.window.startedAt = timestamp;
+          begin(turn, "active");
         } else if (!sawStart && inRolloutWindow(timestamp, window)) {
           // Direct Deep Scan injects one known user item without starting a model turn.
           match.count++;
           match.windows.set(undefined, undefined);
           yield event;
         }
-      }
+      } else if (turn?.phase === "active") finish(timestamp);
     }
-    if (active) {
-      if (workerOutput) workerResponded = true;
-      yield event;
+    if (!turn) continue;
+    const output =
+      (type === "response_item" &&
+        payload["role"] !== "developer" &&
+        payload["role"] !== "system") ||
+      task === "agent_message" ||
+      task === "agent_reasoning" ||
+      item?.["type"] === "AgentMessage";
+    if (output && worker && turn.phase === "waiting") {
+      finish(timestamp);
+      continue;
     }
+    if (output && turn.phase === "setup") turn.phase = "active";
+    if (turn.phase !== "waiting") yield event;
     if (task === "task_complete" || task === "turn_aborted") finish(timestamp);
   }
 }
@@ -708,7 +674,7 @@ export async function scanRolloutSessions(
         /* drain */
       }
       // Only worker receipts can identify several distinct turns in one thread.
-      return match.count > 0 &&
+      return match.windows.size > 0 &&
         match.count === (proofs ? match.windows.size : 1)
         ? { match, events }
         : null;

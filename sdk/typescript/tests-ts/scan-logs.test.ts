@@ -96,6 +96,24 @@ const user = (message: string, fraction: string) => ({
   timestamp: at(fraction),
   payload: { type: "user_message", message },
 });
+const nativeUser = (
+  text: string,
+  start: string,
+  thread: string,
+  turn: string,
+) => ({
+  type: "event_msg",
+  timestamp: at(start),
+  payload: {
+    type: "item_completed",
+    thread_id: thread,
+    turn_id: turn,
+    item: {
+      type: "UserMessage",
+      content: [{ type: "text", text, text_elements: [] }],
+    },
+  },
+});
 const injected = (text: string, fraction: string) => ({
   type: "response_item",
   timestamp: at(fraction),
@@ -324,11 +342,24 @@ describe("saved scan logs", () => {
       ],
       { parent: "root", timestamp: at("002") },
     );
-    await writeSession(home, "grandchild", [], {
-      parent: "worker",
-      parentField: "parent_thread_id",
-      timestamp: at("003"),
-    });
+    // A steer can arrive after the submitted user item and before the first reply.
+    await writeSession(
+      home,
+      "grandchild",
+      [
+        task("003", "task_started", "child-turn"),
+        injected("worker input", "003"),
+        nativeUser("worker input", "003", "grandchild", "child-turn"),
+        injected("private steer", "0031"),
+        nativeUser("private steer", "0031", "grandchild", "child-turn"),
+        commandEvent("private result", "steered", at("0032")),
+      ],
+      {
+        parent: "worker",
+        parentField: "parent_thread_id",
+        timestamp: at("003"),
+      },
+    );
     const sessions = await scanRolloutSessions({
       rootThreadId: "root",
       rootPrompt: " SDK request ",
@@ -678,22 +709,12 @@ describe("saved scan logs", () => {
         if (scenario === "late" && id === "first")
           events.push(commandEvent("other work", "earlier", at(start)));
         events.push(
-          {
-            type: "event_msg",
-            timestamp: at(start),
-            payload: {
-              type: "item_completed",
-              thread_id:
-                scenario === "wrong thread" && id === "first"
-                  ? "other"
-                  : "worker",
-              turn_id: id,
-              item: {
-                type: "UserMessage",
-                content: [{ type: "text", text, text_elements: [] }],
-              },
-            },
-          },
+          nativeUser(
+            text,
+            start,
+            scenario === "wrong thread" && id === "first" ? "other" : "worker",
+            id,
+          ),
           commandEvent("result", id, at(start)),
           task(end, "task_complete"),
         );
