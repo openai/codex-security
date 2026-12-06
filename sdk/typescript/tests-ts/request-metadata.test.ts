@@ -19,7 +19,6 @@ test.each([
   ["amazon-bedrock", "amazon-bedrock"],
   ["openrouter", "openrouter"],
   ["fireworks", "fireworks"],
-  ["standardcompute", "standardcompute"],
   ["ollama", "ollama"],
   ["lmstudio", "lmstudio"],
   ["synthetic.private-provider", "custom"],

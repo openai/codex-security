@@ -284,6 +284,13 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
+To check a native profile, run its scan command with `--dry-run --json`.
+Check `modelProvider`, `model` and the credential variable in
+`authentication.source` when using an environment key. This checks local
+selection. To exercise streaming and namespaced tools, use a small repository
+you can share with the provider, remove `--dry-run` and add `--full-output`.
+Check that `data.manifest.scan.status` is `completed` and open `data.reportPath`.
+
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -305,6 +312,27 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
+For Standard Compute, save this profile in `$CODEX_HOME/standardcompute.config.toml`
+(default `~/.codex/standardcompute.config.toml`).
+
+```toml
+model_provider = "standardcompute"
+model = "standardcompute"
+web_search = "disabled"
+
+[model_providers.standardcompute]
+name = "Standard Compute"
+base_url = "https://api.stdcmpt.com/v1"
+wire_api = "responses"
+env_key = "STANDARD_COMPUTE_API_KEY"
+```
+
+Set `STANDARD_COMPUTE_API_KEY` and run
+`codex-security scan . --codex 'profile="standardcompute"' --dry-run --json`.
+In the SDK, select the same file with `codexOverrides: { profile: "standardcompute" }`.
+This profile completed a Standard scan with a local Responses fixture.
+Live completion remains unverified. [Standard Compute setup](https://docs.standardcompute.com/agents/codex)
+
 For other providers, set their key and select a model the provider supports:
 
 ```bash
@@ -313,37 +341,6 @@ codex-security scan . --provider openrouter --model anthropic/claude-sonnet-4.5
 
 export FIREWORKS_API_KEY="<your-fireworks-api-key>"
 codex-security scan . --provider fireworks --model accounts/fireworks/models/qwen3-235b-a22b
-
-export STANDARD_COMPUTE_API_KEY="<your-standardcompute-api-key>"
-codex-security scan . --provider standardcompute --model standardcompute --codex 'web_search="disabled"'
-```
-
-The Standard Compute preset applies only to an explicit
-`--provider standardcompute` selection without an existing table of that name.
-The preset requires its API key. It cannot use ChatGPT authentication.
-The examples disable web search to match the [vendor's Codex launcher](https://docs.standardcompute.com/agents/codex).
-The preset leaves that setting to you. Use `standardcompute` for
-[smart routing](https://docs.standardcompute.com/models) or select an exact
-model ID. Live scan completion remains unverified.
-
-Existing native tables keep their endpoint and authentication settings.
-To configure the equivalent provider in the SDK, set the same environment
-variable and pass these `codexOverrides` to `CodexSecurity`.
-
-```json
-{
-  "model": "standardcompute",
-  "web_search": "disabled",
-  "model_provider": "standardcompute",
-  "model_providers": {
-    "standardcompute": {
-      "name": "Standard Compute",
-      "base_url": "https://api.stdcmpt.com/v1",
-      "wire_api": "responses",
-      "env_key": "STANDARD_COMPUTE_API_KEY"
-    }
-  }
-}
 ```
 
 When CLI or project settings select an external provider, supply its model

@@ -1014,26 +1014,3 @@ test.each([
 ])("does not turn other failures into refused reviews: %s", (message) => {
   expect(isReviewRefusal(message)).toBe(false);
 });
-
-test("keeps Standard Compute credentials on selected review runs without account login", async () => {
-  const server = await reviewServer();
-  server.env["STANDARD_COMPUTE_API_KEY"] = "fixture";
-  await server.run();
-  expect(server.sessions[0]!.env["STANDARD_COMPUTE_API_KEY"]).toBeUndefined();
-  await server.configure({
-    model_provider: "standardcompute",
-    model_providers: {
-      standardcompute: {
-        name: "Synthetic",
-        base_url: "https://provider.example.test/v1",
-        env_key: "STANDARD_COMPUTE_API_KEY",
-        env_http_headers: { "X-Billing": "OPENAI_API_KEY" },
-      },
-    },
-  });
-  await server.run();
-  const { env, messages } = server.sessions.at(-1)!;
-  expect(env["STANDARD_COMPUTE_API_KEY"]).toBe("fixture");
-  expect(env["OPENAI_API_KEY"]).toBe(apiKey);
-  expect(login(messages())).toBeUndefined();
-});

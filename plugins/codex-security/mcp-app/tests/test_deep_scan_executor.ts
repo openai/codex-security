@@ -2044,8 +2044,6 @@ async function testExternalProviderCredentialsReachWorker() {
   for (const [provider, key, headerKey] of [
     ["openrouter", "OPENROUTER_API_KEY", "CODEX_API_KEY"],
     ["fireworks", "FIREWORKS_API_KEY", "OPENAI_API_KEY"],
-    ["standardcompute", "STANDARD_COMPUTE_API_KEY", "CODEX_API_KEY"],
-    ["account-gateway", "CODEX_API_KEY", "OPENAI_API_KEY"],
   ] as const) {
     const verifyCredentials: Parameters<typeof withWorkerFixture>[0] = async (
       fixture,
@@ -2055,10 +2053,6 @@ async function testExternalProviderCredentialsReachWorker() {
       const configPath = path.join(fixture.root, "provider.toml");
       const deepPath = path.join(fixture.root, "workers.toml");
       const profile = `scan-${provider}`;
-      const parentProvider =
-        provider === "openrouter" || provider === "account-gateway"
-          ? "standardcompute"
-          : provider;
       const selectedKey = `synthetic-${provider}-scan-key`;
       const accountHeaders = { [headerKey]: "private-scan-header" };
       const settings = {
@@ -2066,26 +2060,13 @@ async function testExternalProviderCredentialsReachWorker() {
         native_profile: profile,
         environment: { [key]: selectedKey, ...accountHeaders },
       };
-      await writeFile(
-        configPath,
-        stringifyToml({ model_provider: parentProvider }),
-      );
+      await writeFile(configPath, stringifyToml({ model_provider: provider }));
       await writeFile(deepPath, stringifyToml({ worker_runtime: settings }));
       await writeFile(
         path.join(fixture.root, `${profile}.config.toml`),
         stringifyToml({
-          model_provider: parentProvider,
+          model_provider: provider,
           model_providers: {
-            ...(parentProvider !== provider
-              ? {
-                  [parentProvider]: {
-                    name: parentProvider,
-                    base_url: "https://parent.example.test/v1",
-                    wire_api: "responses",
-                    env_key: "STANDARD_COMPUTE_API_KEY",
-                  },
-                }
-              : {}),
             [provider]: {
               name: provider,
               base_url: `https://${provider}.example.test/v1`,
@@ -2109,7 +2090,6 @@ async function testExternalProviderCredentialsReachWorker() {
         CODEX_API_KEY: undefined,
         OPENROUTER_API_KEY: undefined,
         FIREWORKS_API_KEY: undefined,
-        STANDARD_COMPUTE_API_KEY: undefined,
         SYNTHETIC_GATEWAY_KEY: undefined,
       };
       const saved = Object.keys(environment).map(
@@ -2122,7 +2102,6 @@ async function testExternalProviderCredentialsReachWorker() {
           parentSandbox: trustedParentSandbox,
         });
         for (const turn of ["fresh", "compare"]) {
-          process.env.STANDARD_COMPUTE_API_KEY = "changed-ambient-key";
           process.env[key] = "changed-ambient-key";
           process.env[headerKey] = "changed-ambient-header";
           if (turn === "compare") {
@@ -2136,13 +2115,11 @@ async function testExternalProviderCredentialsReachWorker() {
             await executor.run(workerRequest(promptPath, workingDirectory));
           }
           const invocation = await readJson(fixture.markerPath);
-          const credentials = {
-            ...invocation.providerHeaders,
-            ...invocation.openaiAuthentication,
-          };
-          if (invocation.providerKey !== undefined)
-            credentials.SYNTHETIC_GATEWAY_KEY = invocation.providerKey;
-          assert.deepEqual(credentials, settings.environment);
+          assert.equal(
+            invocation.providerKey ?? invocation.providerHeaders[key],
+            selectedKey,
+          );
+          assert.deepEqual(invocation.openaiAuthentication, accountHeaders);
           assertFlagPair(invocation.argv, "--profile", profile);
           assertConfigOverrides(invocation.argv, {
             model_provider: provider,

@@ -48,8 +48,6 @@ import { scanPreflightCodexConfig } from "../src/api.js";
 import { CODEX_EXECUTABLE_VERSION, CODEX_SDK_VERSION } from "../src/version.js";
 import {
   FIREWORKS_CODEX_PROVIDER,
-  STANDARD_COMPUTE_CODEX_PROVIDER,
-  writeCodexConfig,
   OPENROUTER_CODEX_PROVIDER,
   mergedCodexConfig,
 } from "../src/config.js";
@@ -460,13 +458,7 @@ describe("CLI", () => {
             minLength: 1,
           },
           provider: {
-            enum: [
-              "openai",
-              "openrouter",
-              "fireworks",
-              "standardcompute",
-              "amazon-bedrock",
-            ],
+            enum: ["openai", "openrouter", "fireworks", "amazon-bedrock"],
           },
           failOnSeverity: { enum: ["critical", "high", "medium", "low"] },
           patch: { type: "boolean" },
@@ -2249,7 +2241,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
       "accounts/fireworks/models/gpt-oss-120b",
       FIREWORKS_CODEX_PROVIDER,
     ],
-    ["standardcompute", "standardcompute", STANDARD_COMPUTE_CODEX_PROVIDER],
     ["amazon-bedrock", "openai.gpt-5.6-luna", undefined],
   ] as const)("routes scans through %s", async (provider, model, custom) => {
     const onConfig = mock<(_config: CodexSecurityConfig) => void>();
@@ -2275,64 +2266,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
       model_provider: provider,
       ...(custom ? { model_providers: { [provider]: custom } } : {}),
     });
-  });
-
-  test("rejects a literal endpoint override that redirects the Standard Compute preset", () => {
-    expect(() =>
-      parseCodexOverrides([], "standardcompute", undefined, "standardcompute", {
-        "model_providers.standardcompute.base_url":
-          "https://gateway.example.test/v1",
-      }),
-    ).toThrow("nested model_providers table");
-  });
-
-  test("preserves native Standard Compute credentials from a profile or CLI table", async () => {
-    await using fixture = await scopedTemporaryDirectory(
-      "codex-security-standardcompute-profile-",
-    );
-    const home = fixture.path;
-    const gateway = {
-      name: "Native",
-      base_url: "https://gateway.example.test/v1",
-      env_http_headers: { "X-Gateway": "SYNTHETIC_GATEWAY_KEY" },
-    };
-    await writeCodexConfig(join(home, "review.config.toml"), {
-      model_providers: { standardcompute: gateway },
-    });
-    const { runCli, stderr } = createCliTest(main);
-    for (const [override, expected] of [
-      ['profile="review"', gateway],
-      [
-        'model_providers.standardcompute.env_key="OPENAI_API_KEY"',
-        { env_key: "OPENAI_API_KEY" },
-      ],
-    ] as const) {
-      let selected: CodexSecurityConfig | undefined;
-      const status = await runCli(
-        [
-          "scan",
-          ".",
-          "--provider=standardcompute",
-          "--auth=api-key",
-          "--codex",
-          override,
-        ],
-        dependencies({
-          environment: {
-            CODEX_HOME: home,
-            SYNTHETIC_GATEWAY_KEY: "synthetic-header",
-            OPENAI_API_KEY: "synthetic-account",
-            STANDARD_COMPUTE_API_KEY: "unused-credential",
-          },
-          onConfig: (config) => (selected = config),
-        }),
-      );
-      expect(status, stderr.text()).toBe(0);
-      const effective = await mergedCodexConfig(selected!, home);
-      expect(effective["model_providers"]).toEqual({
-        standardcompute: expected,
-      });
-    }
   });
 
   test("parses repeatable options and every scan target through Incur", async () => {

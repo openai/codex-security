@@ -9,8 +9,6 @@ import { environmentEntry } from "./auth.js";
 import {
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
-  isStandardComputeKey,
-  STANDARD_COMPUTE_CODEX_PROVIDER,
   isExternalModelProvider,
   modelProviderConfigOverride,
   scanModelProvider,
@@ -61,19 +59,7 @@ export function resolveSkillAuthentication(
       (explicitChatgpt && providerKeyConfigured));
   let authentication: ScanAuthentication;
   let configOverrides: string[] = [];
-  const requiredKey =
-    provider === "standardcompute" &&
-    providerConfiguration?.["base_url"] ===
-      STANDARD_COMPUTE_CODEX_PROVIDER.base_url &&
-    isStandardComputeKey(providerEnvKey)
-      ? providerEnvKey
-      : undefined;
-  if (
-    !requiredKey &&
-    providerEnvKey !== undefined &&
-    !commandAuth &&
-    !explicitChatgpt
-  ) {
+  if (providerEnvKey !== undefined && !commandAuth && !explicitChatgpt) {
     const key = environmentEntry(processEnvironment, providerEnvKey)?.trim();
     if (!key && options.auth === "api-key") {
       throw new AuthenticationRequiredError(
@@ -89,8 +75,6 @@ export function resolveSkillAuthentication(
       options.auth,
       provider,
       commandAuth,
-      false,
-      requiredKey,
     );
   }
   if (
@@ -106,8 +90,6 @@ export function resolveSkillAuthentication(
     processEnvironment,
     authentication.method === "command" ? "chatgpt" : options.auth,
     provider,
-    requiredKey,
-    config,
   );
   if (
     explicitChatgpt &&

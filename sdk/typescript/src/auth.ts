@@ -4,15 +4,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
-import { isRecord } from "./record.js";
-import {
-  STANDARD_COMPUTE_CODEX_PROVIDER,
-  CODEX_AUTH_CONFIG_KEYS,
-  scanModelProvider,
-  scanProviderEnvKey,
-  selectedProviderTable,
-  type JsonObject,
-} from "./config.js";
+import { CODEX_AUTH_CONFIG_KEYS, type JsonObject } from "./config.js";
 import {
   CodexSecurityError,
   PluginBootstrapError,
@@ -41,77 +33,6 @@ export function environmentEntry(
   return Object.entries(environment).find(
     ([name]) => name.toUpperCase() === upper,
   )?.[1];
-}
-
-export function withoutProviderKey<Value>(
-  environment: Record<string, Value>,
-  key: string | undefined,
-): Record<string, Value> {
-  if (key === undefined) return environment;
-  return Object.fromEntries(
-    Object.entries(environment).filter(
-      ([name]) => name.toUpperCase() !== key.toUpperCase(),
-    ),
-  );
-}
-
-function providerCredentialNames(
-  table: unknown,
-  commandKey?: string,
-): string[] {
-  if (!isRecord(table)) return [];
-  const headers = table["env_http_headers"];
-  return [
-    // Native auth commands can read the ambient key without declaring env_key.
-    table["auth"] != null ? commandKey : undefined,
-    table["env_key"],
-    ...(isRecord(headers) ? Object.values(headers) : []),
-  ].filter((name): name is string => typeof name === "string");
-}
-
-export function declaredProviderEnvironment(
-  providers: unknown,
-  environment: ProcessEnvironment,
-  commandKey?: string,
-): Record<string, string> {
-  if (!isRecord(providers)) return {};
-  const names = Object.values(providers).flatMap((table) =>
-    providerCredentialNames(table, commandKey),
-  );
-  // Node spawns with the first lexicographically sorted case variant on Windows.
-  const keys =
-    process.platform === "win32" ? Object.keys(environment).sort() : undefined;
-  return Object.fromEntries(
-    names.flatMap((name) => {
-      const key =
-        keys?.find((key) => key.toUpperCase() === name.toUpperCase()) ?? name;
-      const value = environment[key];
-      return value === undefined ? [] : [[name, value]];
-    }),
-  );
-}
-
-/** Restore a dedicated model credential only for a selected native consumer. */
-export function scopedProviderEnvironment<Value>(
-  environment: Record<string, Value>,
-  config?: JsonObject,
-  provider = config && scanModelProvider(config),
-  explicitKey?: string,
-) {
-  const key = STANDARD_COMPUTE_CODEX_PROVIDER.env_key;
-  const matches = (name?: string) => name?.toUpperCase() === key;
-  if (!Object.keys(environment).some(matches)) return environment;
-  if (
-    typeof provider === "string" &&
-    !["openai", "ollama", "lmstudio"].includes(provider)
-  ) {
-    const table = config && selectedProviderTable(config, provider);
-    const primary =
-      explicitKey ?? (config && scanProviderEnvKey(config, provider));
-    if (matches(primary) || providerCredentialNames(table, key).some(matches))
-      return environment;
-  }
-  return withoutProviderKey(environment, key);
 }
 
 /** @internal */

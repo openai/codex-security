@@ -69,9 +69,6 @@ import {
   accountStatus,
   configuredCodexHome,
   environmentEntry,
-  declaredProviderEnvironment,
-  withoutProviderKey,
-  scopedProviderEnvironment,
   CodexLoginHandle,
   loginApiKey as persistApiKey,
   prepareLoginConfig,
@@ -87,9 +84,6 @@ import {
 import {
   CODEX_AUTH_CONFIG_KEYS,
   EXTERNAL_CODEX_PROVIDERS,
-  isStandardComputeKey,
-  selectedProviderTable,
-  STANDARD_COMPUTE_CODEX_PROVIDER,
   inlineToml,
   isExternalModelProvider,
   hasCommandAuth,
@@ -2505,7 +2499,6 @@ export class CodexSecurity {
       checkOpen();
 
       const workerProviderEnvironment = {
-        ...session.nativeProviderEnvironment,
         ...withoutOpenAiApiKeys(
           selectedScanEnvironment(
             runtime.environment,
@@ -2526,6 +2519,7 @@ export class CodexSecurity {
           modelProvider,
           scanDir,
           workerProviderEnvironment,
+          session.nativeProviderEnvironment,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -4094,7 +4088,6 @@ export class CodexSecurity {
       if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
       const inferenceOptions = {
         environment,
-        nativeProviderEnvironment: session.nativeProviderEnvironment,
         nativeProfile: runtime.providerProfile,
         config: {
           codexOverrides: {
@@ -4160,6 +4153,7 @@ export class CodexSecurity {
                 {
                   surface: this.#surface,
                   singleTurn: options.maxCostUsd !== undefined,
+                  nativeProviderEnvironment: session.nativeProviderEnvironment,
                 },
               ),
             ...inferenceOptions,
@@ -5359,20 +5353,6 @@ export class CodexSecurity {
         signal,
       });
       checkOpen();
-      const credentials = declaredProviderEnvironment(
-        providers,
-        selectedScanEnvironment(
-          {
-            ...this.#dependencies.environment,
-            ...withoutOpenAiApiKeys(runtime.environment),
-          },
-          options.auth,
-          modelProvider,
-          providerEnvKey,
-          requestedConfig,
-        ),
-        STANDARD_COMPUTE_CODEX_PROVIDER.env_key,
-      );
       return {
         runtime,
         safetyIdentifier: options.safetyIdentifier,
@@ -5391,12 +5371,16 @@ export class CodexSecurity {
           providerEnvKey !== undefined &&
           apiKey !== null &&
           !isExternalModelProvider(modelProvider)
-            ? { ...credentials, [providerEnvKey]: apiKey }
-            : Object.fromEntries(
-                Object.entries(credentials).filter(([key]) =>
-                  isStandardComputeKey(key),
-                ),
-              ),
+            ? {
+                ...declaredProviderEnvironment(providers, {
+                  ...(options.auth === "chatgpt"
+                    ? withoutOpenAiApiKeys(this.#dependencies.environment)
+                    : this.#dependencies.environment),
+                  ...withoutOpenAiApiKeys(runtime.environment),
+                }),
+                [providerEnvKey]: apiKey,
+              }
+            : undefined,
         apiKey,
         scanEnvironment: helperEnvironment,
         authentication,
@@ -7027,6 +7011,19 @@ export async function runtimeScanAuthentication(
   return authentication;
 }
 
+/** Local helpers do not authenticate model requests. */
+function withoutProviderKey(
+  environment: ProcessEnvironment,
+  key: string | undefined,
+): ProcessEnvironment {
+  if (key === undefined) return environment;
+  const child = { ...environment };
+  for (const name of Object.keys(child)) {
+    if (name.toUpperCase() === key.toUpperCase()) delete child[name];
+  }
+  return child;
+}
+
 /** @internal */
 export function selectedScanEnvironment(
   environment: ProcessEnvironment,
@@ -7035,7 +7032,6 @@ export function selectedScanEnvironment(
   providerEnvKey?: string,
   config?: JsonObject,
 ): ProcessEnvironment {
-  environment = scopedProviderEnvironment(environment, config, modelProvider);
   const standardProviderKey = isExternalModelProvider(modelProvider)
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
     : null;
@@ -7077,12 +7073,8 @@ export function selectedScanEnvironment(
     Object.assign(
       selected,
       declaredProviderEnvironment(
-        // A preset must not import account keys from unrelated provider tables.
-        isStandardComputeKey(providerEnvKey)
-          ? { selected: selectedProviderTable(config, modelProvider) }
-          : resolveCodexProfile(config)["model_providers"],
+        resolveCodexProfile(config)["model_providers"],
         auth === "chatgpt" ? withoutOpenAiApiKeys(environment) : environment,
-        STANDARD_COMPUTE_CODEX_PROVIDER.env_key,
       ),
     );
   }
@@ -7702,22 +7694,53 @@ async function requireCurrentDeepScanPlugin(
   }
 }
 
+function declaredProviderEnvironment(
+  providers: unknown,
+  environment: ProcessEnvironment,
+): Record<string, string> {
+  const names = isRecord(providers)
+    ? Object.values(providers)
+        .flatMap((providerConfig) =>
+          isRecord(providerConfig)
+            ? [
+                providerConfig["env_key"],
+                ...(isRecord(providerConfig["env_http_headers"])
+                  ? Object.values(providerConfig["env_http_headers"])
+                  : []),
+              ]
+            : [],
+        )
+        .filter((name): name is string => typeof name === "string")
+    : [];
+  return Object.fromEntries(
+    names.flatMap((name) => {
+      const key =
+        process.platform === "win32"
+          ? Object.keys(environment)
+              .sort()
+              .find((key) => key.toUpperCase() === name.toUpperCase())
+          : name;
+      const value = key === undefined ? undefined : environment[key];
+      return value === undefined ? [] : [[name, value]];
+    }),
+  );
+}
+
 function selectedWorkerRuntimeConfig(
   config: JsonObject,
   selectedProvider: unknown,
   workingDirectory: string,
   environment: ProcessEnvironment,
+  nativeProviderEnvironment?: Record<string, string>,
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
   const resolved = resolveCodexProfile(config);
   resolveNestedConfigPaths(resolved, workingDirectory);
   const providers = resolved["model_providers"];
-  const providerEnvironment = declaredProviderEnvironment(
-    providers,
-    environment,
-    STANDARD_COMPUTE_CODEX_PROVIDER.env_key,
-  );
+  const providerEnvironment =
+    nativeProviderEnvironment ??
+    declaredProviderEnvironment(providers, environment);
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
     const file = resolved[key];

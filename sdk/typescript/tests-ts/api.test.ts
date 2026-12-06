@@ -6588,13 +6588,9 @@ if __name__ == "__main__":
       },
     );
 
-    test.each([
-      ["synthetic.gateway", "CODEX_API_KEY"],
-      ["synthetic.gateway", "OPENAI_API_KEY"],
-      ["openrouter", "STANDARD_COMPUTE_API_KEY"],
-    ] as const)(
-      "matches dismissed history using the original %s profile and declared %s header",
-      async (provider, header) => {
+    test.each(["CODEX_API_KEY", "OPENAI_API_KEY"])(
+      "matches dismissed history using the original private profile and declared %s header",
+      async (header) => {
         const f = await history();
         const credentials = {
           GATEWAY_TOKEN: "primary",
@@ -6602,8 +6598,8 @@ if __name__ == "__main__":
           OPENAI_API_KEY: "unrelated",
           [header]: " literal header ",
         };
-        const providers: JsonObject = {
-          [provider]: {
+        const providers = {
+          "synthetic.gateway": {
             name: "Gateway",
             wire_api: "responses",
             base_url: "https://gateway.example.test/v1",
@@ -6651,7 +6647,7 @@ if __name__ == "__main__":
           model,
           model_reasoning_effort: "medium",
           features,
-          model_provider: provider,
+          model_provider: "synthetic.gateway",
           windows: { sandbox: "unelevated" },
           ...telemetry,
           responses_api_metadata: metadata,
@@ -6726,7 +6722,7 @@ if __name__ == "__main__":
             config: {
               codexOverrides: {
                 ...telemetry,
-                model_provider: provider,
+                model_provider: "synthetic.gateway",
                 model_providers: providers,
                 features,
                 model_instructions_file: join(f.root, "instructions.md"),
@@ -6736,8 +6732,7 @@ if __name__ == "__main__":
                   ...metadata,
                   codex_security_command: "scan",
                   codex_security_scan_mode: "standard",
-                  codex_security_provider:
-                    provider === "openrouter" ? provider : "custom",
+                  codex_security_provider: "custom",
                 },
               },
             },
@@ -6746,14 +6741,13 @@ if __name__ == "__main__":
         }
         const [worker, name] = native.mock.lastCall!;
         expect(name).toBe(matching.nativeProfile!.name);
-        expect<unknown>(
+        expect(
           parseToml(await readFile(matching.nativeProfile!.path, "utf8")),
         ).toEqual({ model_providers: providers });
         expect(
           JSON.stringify([worker.config, worker.configOverrides]),
         ).not.toMatch(/literal header|managed-secret|gateway\.example\.test/);
         expect(preflightEnv).toHaveLength(1);
-        expect(preflightEnv[0]).not.toHaveProperty(header);
         expect(preflightEnv[0]).not.toHaveProperty("CODEX_API_KEY");
         expect(preflightEnv[0]).not.toHaveProperty("OPENAI_API_KEY");
         expect(worker.env).toMatchObject({
