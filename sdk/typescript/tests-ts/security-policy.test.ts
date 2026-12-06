@@ -626,6 +626,28 @@ test.each(["blocked", "threat_model_ready"])(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "a substituted output directory cannot receive the final policy checkpoint",
+  async () => {
+    const f = await fixture();
+    const archived = join(f.root, "archived");
+    const generation = f.generate({
+      run: async (stage) => {
+        if (stage === "policy") {
+          await rename(f.outputDir, archived);
+          await mkdir(f.outputDir);
+        }
+        return stageResult(stage);
+      },
+    });
+    await expect(generation).rejects.toThrow("Policy output directory changed");
+    expect(await readdir(f.outputDir)).toEqual([]);
+    expect(await policyCheckpoint({ outputDir: archived })).toMatchObject({
+      status: "threat_model_ready",
+    });
+  },
+);
+
 test("a failed model projection leaves a complete draft and a remedy for exporting it", async () => {
   const f = await fixture();
   await mkdir(projection(f));

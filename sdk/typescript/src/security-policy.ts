@@ -749,7 +749,7 @@ export async function resolveSecurityPolicyGuidance(
   return sections.join("\n\n");
 }
 
-export async function runSecurityPolicyStages(options: {
+interface PolicyStageOptions {
   target: SecurityPolicyTarget;
   snapshot: SecurityPolicySnapshot;
   policyPaths: readonly string[];
@@ -774,11 +774,53 @@ export async function runSecurityPolicyStages(options: {
     prompt: string,
   ): Promise<SecurityPolicyStageResult>;
   cost(): Readonly<ScanCost> | null;
-}): Promise<SecurityPolicyDraft> {
+}
+
+export async function runSecurityPolicyStages(
+  options: PolicyStageOptions,
+): Promise<SecurityPolicyDraft> {
+  if (process.platform !== "linux" || options.pluginPath !== undefined)
+    return runStages(options);
+  const path = resolve(options.outputDir);
+  const root = await open(path, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const original = await root.stat({ bigint: true });
+    const descriptor = `/proc/self/fd/${root.fd}`;
+    // Without procfs, use the Python writer and still check the directory binding.
+    const pinned = (await realpath(descriptor).catch(() => undefined))
+      ? descriptor
+      : undefined;
+    const verify = async () => {
+      const current = await lstat(path, { bigint: true });
+      if (
+        current.dev !== original.dev ||
+        current.ino !== original.ino ||
+        (await realpath(pinned ?? path)) !== path
+      )
+        throw new CodexSecurityError(
+          "Policy output directory changed during generation.",
+        );
+    };
+    await verify();
+    const draft = await runStages(options, pinned, verify);
+    await verify();
+    return draft;
+  } finally {
+    await root.close();
+    options.signal.throwIfAborted();
+  }
+}
+
+async function runStages(
+  options: PolicyStageOptions,
+  pinned?: string,
+  verify?: () => Promise<void>,
+): Promise<SecurityPolicyDraft> {
   const { target, outputDir, signal } = options;
+  const directory = pinned ?? outputDir;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
   await writePolicyArtifact(
-    join(outputDir, ORIGINAL_NAME),
+    join(directory, ORIGINAL_NAME),
     previousContent ?? "",
     signal,
   );
@@ -815,13 +857,20 @@ export async function runSecurityPolicyStages(options: {
   ) => {
     signal.throwIfAborted();
     options.onStage?.(stage);
+    if (verify) await verify();
+    signal.throwIfAborted();
     const result = await options.run(stage, `${common}\n\n${instructions}`);
+    if (verify) await verify();
     signal.throwIfAborted();
     const hasDocument = result.markdown.trim().length > 0;
     if (hasDocument) {
       validatePolicyContent(result.markdown, stage);
       if (save === undefined)
-        await writePolicyArtifact(path, result.markdown, signal);
+        await writePolicyArtifact(
+          join(directory, basename(path)),
+          result.markdown,
+          signal,
+        );
       else await save(result);
     }
     if (result.blockedReason !== null) {
@@ -895,7 +944,7 @@ export async function runSecurityPolicyStages(options: {
     threatModel: retainedThreatModel,
     reviewNotes: [] as string[],
   };
-  const saveBundledModel = async (directory: string) => {
+  const saveBundledModel = async () => {
     const { renderThreatModel } = await contractHelper();
     const content: string = renderThreatModel({
       threatModel: manifest.threatModel,
@@ -917,13 +966,19 @@ export async function runSecurityPolicyStages(options: {
       sync: true,
     });
   };
-  const saveModelDocument = async (
-    pinned: string | undefined,
-  ): Promise<string | null> => {
+  const saveCheckpoint = async (): Promise<string | null> => {
+    if (verify) await verify();
+    await writePolicyArtifact(
+      join(directory, MANIFEST_NAME),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      signal,
+      { replace: true },
+    );
+    if (verify) await verify();
     let warning: string | undefined;
     try {
       if (pinned) {
-        await saveBundledModel(pinned);
+        await saveBundledModel();
       } else {
         warning = await writeThreatModel(outputDir, {
           pluginRoot: options.pluginRoot,
@@ -946,34 +1001,6 @@ export async function runSecurityPolicyStages(options: {
     }
     signal.throwIfAborted();
     return warning ? null : threatModelPath;
-  };
-  const saveCheckpoint = async () => {
-    // Keep both publications relative to the same directory descriptor on Linux.
-    const root =
-      process.platform === "linux" && options.pluginPath === undefined
-        ? await open(
-            outputDir,
-            constants.O_DIRECTORY | constants.O_NOFOLLOW,
-          ).catch(() => undefined)
-        : undefined;
-    try {
-      const directory = root && `/proc/self/fd/${root.fd}`;
-      const pinned =
-        directory &&
-        (await realpath(directory).catch(() => undefined)) ===
-          resolve(outputDir)
-          ? directory
-          : undefined;
-      await writePolicyArtifact(
-        join(pinned ?? outputDir, MANIFEST_NAME),
-        `${JSON.stringify(manifest, null, 2)}\n`,
-        signal,
-        { replace: true },
-      );
-      return await saveModelDocument(pinned);
-    } finally {
-      await root?.close();
-    }
   };
   const threatModel = await run(
     "threat_model",
