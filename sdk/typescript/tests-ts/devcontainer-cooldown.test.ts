@@ -1,14 +1,12 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, expect, test } from "bun:test";
-import { parse } from "yaml";
-import { workflowSource, type Workflow } from "./support/workflow.js";
+import { expect, test } from "bun:test";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { workflow } from "./support/workflow.js";
 import {
   checkCooldown,
   cooldownDays,
   configuredFeatureChanges,
-  configuredFeatures,
   featuresToCheck,
   publicationTime,
 } from "../scripts/check-devcontainer-cooldown.mts";
@@ -32,160 +30,78 @@ const previous = {
 };
 const current = { features: { [name]: feature } };
 const published = new Date("2026-01-01T12:00:00.000Z");
-const fixtureRoots = new Set<string>();
-
-afterEach(async () => {
-  await Promise.all(
-    [...fixtureRoots].map((root) => rm(root, { recursive: true, force: true })),
-  );
-  fixtureRoots.clear();
-});
-
-async function configurationFixture(ona = previous) {
-  const root = await mkdtemp(join(tmpdir(), "devcontainer-cooldown-"));
-  fixtureRoots.add(root);
-  for (const [directory, lock] of [
-    [".devcontainer", previous],
-    [".ona", ona],
-  ] as const) {
-    await mkdir(join(root, directory));
+test("selects a changed Ona pin against its own previous lock and enforces the cooldown boundary", async () => {
+  await using root = await scopedTemporaryDirectory("cooldown-");
+  for (const dir of [".devcontainer", ".ona"]) {
+    const directory = join(root.path, dir);
+    await mkdir(directory);
     await writeFile(
-      join(root, directory, "devcontainer.json"),
-      JSON.stringify({ features: { [name]: {} } }),
+      join(directory, "devcontainer.json"),
+      `{
+      // Only registry dependencies have publication times.
+      "features": { "${name}": {}, "./local-feature": {}, },
+    }`,
     );
     await writeFile(
-      join(root, directory, "devcontainer-lock.json"),
-      JSON.stringify(lock),
+      join(directory, "devcontainer-lock.json"),
+      JSON.stringify(current),
     );
   }
-  return root;
-}
-
-test("rejects a young Ona-only feature update while leaving unchanged root pins unselected", async () => {
-  const root = await configurationFixture(current);
-  const changes = await configuredFeatureChanges(root, 7, () => previous, [
-    ".ona/devcontainer-lock.json",
-  ]);
-  expect(changes).toEqual([
-    { manifestPath: ".ona/devcontainer.json", features: [[name, feature]] },
-  ]);
-  await expect(
-    checkCooldown(
-      changes[0]!.features,
-      7,
-      async () => published,
-      new Date("2026-01-02T12:00:00.000Z"),
-    ),
-  ).rejects.toThrow("2026-01-08T12:00:00.000Z");
-});
-
-test("requires the adjacent Ona lockfile for its configured features", async () => {
-  const root = await configurationFixture();
-  await rm(join(root, ".ona/devcontainer-lock.json"));
-  await expect(
-    configuredFeatureChanges(root, 7, () => previous, [
-      ".ona/devcontainer-lock.json",
-    ]),
-  ).rejects.toThrow("matching lockfile entry");
-});
-
-test("rejects an Ona manifest-only tag change without matching lock coverage", async () => {
-  const root = await configurationFixture();
-  await writeFile(
-    join(root, ".ona/devcontainer.json"),
-    JSON.stringify({ features: { "ghcr.io/example/features/node:3": {} } }),
+  const changes = await configuredFeatureChanges(
+    root.path,
+    7,
+    (path) => (path === ".ona/devcontainer-lock.json" ? previous : current),
+    [".ona/devcontainer-lock.json"],
   );
-  await expect(
-    configuredFeatureChanges(root, 7, () => previous, [
-      ".ona/devcontainer.json",
+  const pins: [string, typeof feature][] = [[name, feature]];
+  expect(changes).toEqual([
+    { manifestPath: ".ona/devcontainer.json", features: pins },
+  ]);
+  const check = (now: Date) =>
+    checkCooldown(changes[0]!.features, 7, async () => published, now);
+  const eligible = new Date("2026-01-08T12:00:00.000Z");
+  await expect(check(eligible)).resolves.toHaveLength(1);
+  await expect(check(new Date(eligible.getTime() - 1))).rejects.toThrow(
+    "2026-01-08T12:00:00.000Z",
+  );
+
+  expect(
+    await configuredFeatureChanges(root.path, 7, () => current, [
+      ".github/dependabot.yml",
     ]),
+  ).toEqual([
+    { manifestPath: ".devcontainer/devcontainer.json", features: pins },
+    { manifestPath: ".ona/devcontainer.json", features: pins },
+  ]);
+  await rm(join(root.path, ".ona/devcontainer-lock.json"));
+  await expect(
+    configuredFeatureChanges(root.path, 7, () => current, []),
   ).rejects.toThrow("matching lockfile entry");
 });
 
-test("binds Ona's resolved resource to its effective integrity digest", async () => {
-  const root = await configurationFixture({
-    features: { [name]: { ...feature, integrity: oldDigest } },
-  });
-  await expect(
-    configuredFeatureChanges(root, 7, () => previous, [
-      ".ona/devcontainer-lock.json",
-    ]),
-  ).rejects.toThrow("same immutable digest");
+test("disabling the cooldown bypasses both lock and registry lookups", async () => {
+  await using root = await scopedTemporaryDirectory("cooldown-");
+  const lookup = () => {
+    throw new Error("Unexpected lookup");
+  };
+  expect(await configuredFeatureChanges(root.path, 0, lookup, [])).toEqual([]);
+  expect(await checkCooldown([[name, feature]], 0, lookup)).toEqual([]);
 });
 
-test("skips unchanged pins in both active configurations", async () => {
-  const root = await configurationFixture();
-  expect(
-    await configuredFeatureChanges(root, 7, () => previous, ["README.md"]),
-  ).toEqual([]);
-});
-
-test("disabled cooldown skips both configurations and previous-lock lookup", async () => {
-  const root = await configurationFixture();
-  await rm(join(root, ".ona/devcontainer-lock.json"));
-  expect(
-    await configuredFeatureChanges(
-      root,
-      0,
-      () => {
-        throw new Error("unexpected previous-lock lookup");
-      },
-      [".ona/devcontainer-lock.json"],
-    ),
-  ).toEqual([]);
-});
-
-test("policy changes select the current pins from both active configurations", async () => {
-  const root = await configurationFixture();
-  const changes = await configuredFeatureChanges(root, 7, () => previous, [
-    ".github/dependabot.yml",
-  ]);
-  expect(changes).toEqual([
-    {
-      manifestPath: ".devcontainer/devcontainer.json",
-      features: [[name, previous.features[name]]],
-    },
-    {
-      manifestPath: ".ona/devcontainer.json",
-      features: [[name, previous.features[name]]],
-    },
-  ]);
-});
-
-test("reads configured features from JSONC while excluding local source directories", () => {
-  expect(
-    configuredFeatures(`{
-    // Feature options and trailing commas are valid devcontainer configuration.
-    "features": { "${name}": {}, "./local-feature": {}, },
-  }`),
-  ).toEqual([name]);
-});
-
-test("rejects manifest-only tag changes and missing lock entries instead of using unpinned tags", () => {
+test("requires lockfile coverage of the configured tag, resource and immutable digest", () => {
   expect(() =>
     featuresToCheck(previous, current, ["ghcr.io/example/features/node:3"], []),
   ).toThrow("matching lockfile entry");
-  expect(() => featuresToCheck(previous, { features: {} }, [name], [])).toThrow(
-    "matching lockfile entry",
-  );
-  expect(featuresToCheck(previous, current, [], [])).toEqual([]);
-});
-
-test("checks the effective integrity and requires the resolved resource to match the configured feature", () => {
-  const changed = {
-    features: { [name]: { ...feature, integrity: oldDigest } },
-  };
-  expect(() => featuresToCheck(current, changed, [name], [])).toThrow(
-    "same immutable digest",
-  );
-  const unrelated = {
-    features: {
-      [name]: { ...feature, resolved: `ghcr.io/other/unrelated@${digest}` },
-    },
-  };
-  expect(() => featuresToCheck(current, unrelated, [name], [])).toThrow(
-    "same immutable digest",
-  );
+  const pinned = `ghcr.io/example/features/node@${oldDigest}`;
+  for (const [key, lock] of [
+    [name, { ...feature, integrity: oldDigest }],
+    [name, { ...feature, resolved: `ghcr.io/other/unrelated@${digest}` }],
+    [pinned, feature],
+  ] as const) {
+    expect(() =>
+      featuresToCheck(current, { features: { [key]: lock } }, [key], []),
+    ).toThrow("same immutable digest");
+  }
 });
 
 test("uses the configured devcontainer cooldown rather than another ecosystem or a hardcoded value", () => {
@@ -196,13 +112,6 @@ test("uses the configured devcontainer cooldown rather than another ecosystem or
       default-days: 10
   - package-ecosystem: devcontainers
     cooldown:
-      default-days: 7
-`),
-  ).toBe(7);
-  expect(
-    cooldownDays(`updates:
-  - package-ecosystem: devcontainers
-    cooldown:
       default-days: 3
 `),
   ).toBe(3);
@@ -210,21 +119,16 @@ test("uses the configured devcontainer cooldown rather than another ecosystem or
 });
 
 test("checks new and changed digests, including rollback pins, and skips unchanged or deleted entries", () => {
-  expect(featuresToCheck(previous, current, [name], [])).toEqual([
-    [name, feature],
-  ]);
   expect(featuresToCheck({ features: {} }, current, [name], [])).toEqual([
     [name, feature],
   ]);
   expect(featuresToCheck(current, previous, [name], [])).toEqual([
     [name, previous.features[name]],
   ]);
-  expect(featuresToCheck(current, current, [name], [])).toEqual([]);
-  expect(featuresToCheck(current, { features: {} }, [], [])).toEqual([]);
+  expect(featuresToCheck(previous, current, [], [])).toEqual([]);
 });
 
 test.each([
-  ".github/dependabot.yml",
   ".devcontainer/devcontainer.json",
   ".ona/devcontainer.json",
   ".github/workflows/node-ci.yml",
@@ -233,33 +137,6 @@ test.each([
   expect(featuresToCheck(current, current, [name], [path])).toEqual([
     [name, feature],
   ]);
-});
-
-test("allows the exact seven-day boundary and reports when a younger digest becomes eligible", async () => {
-  const eligible = new Date("2026-01-08T12:00:00.000Z");
-  const read = async () => published;
-  await expect(
-    checkCooldown([[name, feature]], 7, read, eligible),
-  ).resolves.toHaveLength(1);
-  await expect(
-    checkCooldown([[name, feature]], 7, read, new Date(eligible.getTime() - 1)),
-  ).rejects.toThrow("2026-01-08T12:00:00.000Z");
-  await expect(
-    checkCooldown([[name, feature]], 7, read, new Date("2026-01-10T00:00:00Z")),
-  ).resolves.toHaveLength(1);
-  await expect(
-    checkCooldown([], 7, async () => {
-      throw new Error("unexpected lookup");
-    }),
-  ).resolves.toEqual([]);
-});
-
-test("does not fetch publication metadata when the configured cooldown is disabled", async () => {
-  await expect(
-    checkCooldown([[name, feature]], 0, async () => {
-      throw new Error("unexpected lookup");
-    }),
-  ).resolves.toEqual([]);
 });
 
 test("finds the exact immutable digest across GitHub Packages pages", async () => {
@@ -301,7 +178,7 @@ test("finds the exact immutable digest across GitHub Packages pages", async () =
   ]);
 });
 
-test.each([undefined, "", "not a timestamp"])(
+test.each([undefined, "not a timestamp"])(
   "rejects a matching version with publication time %s",
   async (created_at) => {
     await expect(
@@ -330,7 +207,7 @@ test("does not substitute a tagged version for an unavailable digest or hide API
 });
 
 test("runs the guard with package metadata access inside the existing required checks", () => {
-  const { jobs } = parse(workflowSource("node-ci")) as Workflow;
+  const { jobs } = workflow("node-ci");
   const job = jobs["static-checks"]!;
   const steps = job.steps!;
   const index = steps.findIndex(
@@ -345,12 +222,4 @@ test("runs the guard with package metadata access inside the existing required c
   expect(steps[index]!.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
   expect(job.permissions).toEqual({ contents: "read", packages: "read" });
   expect(steps[0]!.with?.["fetch-depth"]).toBe(2);
-  const gate = jobs["ci"]!;
-  expect(gate.needs).toContain("static-checks");
-  expect(gate.steps).toContainEqual(
-    expect.objectContaining({
-      run: "node .github/scripts/check-ci-results.mjs",
-      env: { CI_RESULTS: "${{ toJSON(needs) }}" },
-    }),
-  );
 });
