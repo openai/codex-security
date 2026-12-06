@@ -3622,14 +3622,14 @@ export async function main(
     })
     .command("diff", {
       description:
-        "Diff findings from two saved scans by finding identity, without model calls.",
+        "List the finding IDs recorded in each of two saved scans, without model calls.",
       examples: [
         {
           args: { beforeId: "./scan-a", afterId: "./scan-b" },
           description: "Diff two sealed scan directories.",
         },
       ],
-      hint: "Matches findingId across saved scans. A successful diff exits 0 even with new findings. For a CI gate require completionVerified with zero counts for summary.new and summary.unknown. Use scans compare for root-cause matching.",
+      hint: "Shows IDs in BEFORE only, AFTER only or both, and records missing an ID. Use scans compare for root-cause matching.",
       args: z.object({
         beforeId: z
           .string()

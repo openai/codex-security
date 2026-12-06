@@ -319,8 +319,8 @@ try {
     { scanId: "before", findings: [{ findingId: "csf_1", title: "Old" }] },
     { scanId: "after", findings: [{ findingId: "csf_1", title: "New title" }] },
   );
-  assert.equal(diff.summary.persisting, 1);
-  assert.equal(diff.summary.new, 0);
+  assert.equal(diff.summary.both, 1);
+  assert.equal(diff.summary.after_only, 0);
   const input = {
     scan: { mode: "deep", deep: { subagents_per_worker: 0 } },
     policy: { fail_on_severity: "high" },

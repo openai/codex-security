@@ -2580,7 +2580,7 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 
 ### Diffing saved scans
 
-Compare finding identities offline using two completed scan IDs or explicit paths.
+List recorded finding IDs offline using two completed scan IDs or explicit paths.
 IDs read the saved catalog rows. A directory or its `findings.json` uses the
 sealed contract. A detached `./findings.json` and legacy catalog rows without a
 recorded seal are readable with `completionVerified: false`. For a legacy scan
@@ -2591,24 +2591,20 @@ codex-security scans diff SCAN_A SCAN_B
 codex-security scans diff ./scan-a ./scan-b --json
 ```
 
-The diff groups occurrences by `findingId`, derived from the target, rule and
-identity anchor (including the instance when present). A rewritten title can
-keep the same identity. The statuses describe presence in the supplied records.
+The diff groups occurrences by the recorded `findingId`. Each ID appears in
+`before_only`, `after_only` or `both`. A record with a missing or blank ID
+appears individually under `missing_id`, with its scan side and available
+occurrence ID. An ID present in both scans shows the later title and location.
+Recorded target IDs must agree.
 
-- **new** appears only in AFTER.
-- **not observed** (`not_observed` in JSON) appears only in BEFORE. A narrower
-  scope or incomplete coverage can explain an absence.
-- **persisting** appears in both.
-- **unknown** means a missing identity prevents comparison. Each record without
-  a stable ID has `findingId: null` and keeps its occurrence ID when available.
-  An unmatched ID is also unknown if the opposite scan contains an unidentified
-  record. The reason names the scan where the record appeared.
-
-Recorded target IDs must agree. Use comparable scopes and `scans compare` for
-lifecycle decisions backed by closure evidence. A successful diff exits `0`,
-including when it finds new issues. Gate CI on a successful exit and
-`.completionVerified and .summary.unknown == 0 and .summary.new == 0` in JSON.
-Missing, incomplete or unreadable inputs exit `2`.
+The ID depends on the target, rule, anchor and optional instance. When a draft
+omits the anchor, the writer can derive it from a scan-local candidate ID or
+title. Two different sites can share a candidate ID such as `candidate-1` and
+appear under `both`. A title change at the same site can produce one ID on
+each side. Use `scans compare` to assess root causes across comparable scopes.
+`completionVerified` describes the input scans. A successful diff exits `0`
+for every combination of counts. Missing, incomplete or unreadable inputs
+exit `2`.
 
 The SDK's `diffScanFindings(before, after)` accepts two `ScanDiffInput` objects
 with `scanId`, optional `targetId` and `findings`. It returns the same statuses

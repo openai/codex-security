@@ -294,4 +294,4 @@ const scanDiff = sdk.diffScanFindings(
   { scanId: "before", findings: [] },
   { scanId: "after", findings: [] },
 );
-void scanDiff.summary.new;
+void scanDiff.summary.after_only;

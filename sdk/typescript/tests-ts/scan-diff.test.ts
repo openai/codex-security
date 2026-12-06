@@ -22,7 +22,7 @@ describe("scan finding identity", () => {
 });
 
 describe("diffScanFindings", () => {
-  test("does not treat a rewritten title as a new finding", () => {
+  test("reports a shared ID even when the title and site differ", () => {
     const issue = {
       findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
       severity: { level: "high" },
@@ -32,7 +32,12 @@ describe("diffScanFindings", () => {
       {
         scanId: "before",
         findings: [
-          { ...issue, occurrenceId: "occ_before", title: "Original title" },
+          {
+            ...issue,
+            locations: [{ path: "src/b.ts" }],
+            occurrenceId: "occ_before",
+            title: "Original title",
+          },
         ],
       },
       {
@@ -47,14 +52,14 @@ describe("diffScanFindings", () => {
       },
     );
     expect(diff.summary).toEqual({
-      new: 0,
-      not_observed: 0,
-      persisting: 1,
-      unknown: 0,
+      after_only: 0,
+      before_only: 0,
+      both: 1,
+      missing_id: 0,
     });
     expect(diff.findings).toEqual([
       {
-        status: "persisting",
+        status: "both",
         findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
         title: "Completely rewritten title",
         severity: "high",
@@ -81,9 +86,9 @@ describe("diffScanFindings", () => {
         ],
       },
     );
-    expect(diff.summary.persisting).toBe(1);
+    expect(diff.summary.both).toBe(1);
     expect(diff.findings[0]).toMatchObject({
-      status: "persisting",
+      status: "both",
       beforeOccurrenceIds: ["occ_a1", "occ_a2"],
       afterOccurrenceId: "occ_b1",
     });
@@ -105,32 +110,32 @@ describe("diffScanFindings", () => {
       { scanId: "after", findings: [orphan] },
     );
     expect(diff.summary).toEqual({
-      new: 0,
-      not_observed: 0,
-      persisting: 0,
-      unknown: 2,
+      after_only: 0,
+      before_only: 0,
+      both: 0,
+      missing_id: 2,
     });
     expect(diff.findings).toMatchObject([
-      { status: "unknown", findingId: null, beforeOccurrenceId: "same" },
-      { status: "unknown", findingId: null, afterOccurrenceId: "same" },
+      { status: "missing_id", findingId: null, beforeOccurrenceId: "same" },
+      { status: "missing_id", findingId: null, afterOccurrenceId: "same" },
     ]);
   });
 
-  test("checks whether the opposite scan has an unidentified record before claiming absence", () => {
-    const shared = { findingId: "shared" };
-    const partial = { scanId: "a", findings: [shared, {}, { findingId: "a" }] };
-    const complete = { scanId: "b", findings: [shared, { findingId: "b" }] };
-    expect(diffScanFindings(partial, complete).summary).toEqual({
-      new: 0,
-      not_observed: 1,
-      persisting: 1,
-      unknown: 2,
-    });
-    expect(diffScanFindings(complete, partial).summary).toEqual({
-      new: 1,
-      not_observed: 0,
-      persisting: 1,
-      unknown: 2,
+  test("counts a different ID at the same site on each side and lists missing IDs individually", () => {
+    const site = { path: "src/a.ts" };
+    const before = {
+      scanId: "a",
+      findings: [site, { ...site, findingId: "old" }],
+    };
+    const after = {
+      scanId: "b",
+      findings: [{ ...site, findingId: "changed" }],
+    };
+    expect(diffScanFindings(before, after).summary).toEqual({
+      after_only: 1,
+      before_only: 1,
+      both: 0,
+      missing_id: 1,
     });
   });
 });

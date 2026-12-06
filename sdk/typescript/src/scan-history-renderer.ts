@@ -23,6 +23,10 @@ type RendererOptions = {
 const STALE_SCAN_MILLISECONDS = 24 * 60 * 60 * 1_000;
 
 const STATUS_STYLES: Record<string, { color: number; icon: string }> = {
+  after_only: { color: 36, icon: "+" },
+  before_only: { color: 36, icon: "−" },
+  both: { color: 36, icon: "●" },
+  missing_id: { color: 35, icon: "?" },
   resolved: { color: 32, icon: "✓" },
   reopened: { color: 31, icon: "↻" },
   new: { color: 31, icon: "+" },
@@ -132,6 +136,8 @@ export function renderScanHistory(
     const label = severity === "INFORMATIONAL" ? "INFO" : severity;
     const badge = paint(label.padEnd(8), SEVERITY_COLORS[severity] ?? 37);
     wrap(title, 14, `    ${badge}  `);
+    if (command === "diff" && typeof entry["findingId"] === "string")
+      wrap(entry["findingId"], 14);
     const before = entry["beforeOccurrenceIds"] as string[] | undefined;
     const after = entry["afterOccurrenceIds"] as string[] | undefined;
     const grouped =
