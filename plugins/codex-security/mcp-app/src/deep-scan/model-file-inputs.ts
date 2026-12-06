@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants, open, readFile } from "node:fs/promises";
+import { constants, open, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parse } from "smol-toml";
@@ -82,10 +82,11 @@ export async function* workerConfigDocuments(
   if (nativeProfile) files.push(nativeProfile + ".config.toml");
   for (const file of files) {
     let config;
+    const path = resolve(home, file);
+    let physical;
     try {
-      config = parse(
-        await readFile(join(home, file), { encoding: "utf8", signal }),
-      );
+      physical = await realpath(path);
+      config = parse(await readFile(physical, { encoding: "utf8", signal }));
     } catch (cause) {
       signal?.throwIfAborted();
       if (
@@ -98,7 +99,7 @@ export async function* workerConfigDocuments(
         { cause },
       );
     }
-    yield { home, config };
+    yield { home, config, path, physical };
   }
 }
 

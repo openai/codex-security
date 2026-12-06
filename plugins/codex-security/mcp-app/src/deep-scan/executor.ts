@@ -1,6 +1,6 @@
 import {
   outsideExecutableRoots,
-  workerConfigCheckoutSources,
+  workerConfigSourcePaths,
   workerExecutableRoots,
 } from "./executable-roots.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -106,6 +106,7 @@ interface BoundCodexExecutable {
 }
 
 interface CodexSdkWorkerRuntimeSettings {
+  sourcePaths?: string[];
   hasProviderEnvKey?: boolean;
   environment?: Record<string, string>;
   config: Record<string, unknown>;
@@ -122,7 +123,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     signal: AbortSignal;
     promise: Promise<BoundCodexExecutable>;
   };
-  private executableRoots?: string[];
+  private readonly executableRoots = new Set<string>();
   private parentCyberAccessProgram?: Promise<CyberAccessProgram | undefined>;
   private pluginVersion?: Promise<string | undefined>;
 
@@ -178,41 +179,40 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     signal: AbortSignal,
     runtime: CodexSdkWorkerRuntimeSettings,
   ): Promise<BoundCodexExecutable> {
-    const bind = async () => {
+    signal.throwIfAborted();
+    const refresh = async () => {
       const { artifactContext, configSourcePaths, modelFileInputs } =
         this.modelSettings;
-      const target = artifactContext?.repoRoot;
-      // Keep the original source boundaries even if executable selection needs a retry.
-      if (this.executableRoots === undefined) {
-        const nestedSources = workerConfigCheckoutSources(runtime.config, cwd);
-        for await (const { home, config } of workerConfigDocuments(
-          environment,
-          runtime.nativeProfile,
-          signal,
-        )) {
-          nestedSources.push(...workerConfigCheckoutSources(config, home));
-        }
-        this.executableRoots = await workerExecutableRoots(
-          target,
-          [
-            ...(configSourcePaths ?? []),
-            ...Object.values(modelFileInputs ?? {}).flatMap((input) =>
-              input?.path ? [input.path] : [],
-            ),
-            ...modelFileSettings.flatMap((key) => {
-              const path = runtime.config[key];
-              return typeof path === "string" && path ? [path] : [];
-            }),
-          ],
-          nestedSources,
+      const sources = [
+        ...(artifactContext ? [artifactContext.repoRoot] : []),
+        ...(configSourcePaths ?? []),
+        ...(runtime.sourcePaths ?? []),
+        ...Object.values(modelFileInputs ?? {}).flatMap((input) =>
+          input?.path ? [input.path] : [],
+        ),
+        ...workerConfigSourcePaths(runtime.config, cwd),
+      ];
+      for await (const document of workerConfigDocuments(
+        environment,
+        runtime.nativeProfile,
+        signal,
+      )) {
+        sources.push(
+          document.path,
+          document.physical,
+          ...workerConfigSourcePaths(document.config, document.home),
         );
       }
-      return bindCodexExecutable(
-        environment,
-        cwd,
-        signal,
-        this.executableRoots,
-      );
+      // Retain original boundaries and include sources the native worker will read this turn.
+      for (const root of await workerExecutableRoots(sources))
+        this.executableRoots.add(root);
+    };
+    const refreshed = refresh();
+    const bind = async () => {
+      await refreshed;
+      return bindCodexExecutable(environment, cwd, signal, [
+        ...this.executableRoots,
+      ]);
     };
     while (true) {
       signal.throwIfAborted();
@@ -234,16 +234,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       signal.addEventListener("abort", onAbort, { once: true });
       if (signal.aborted) onAbort();
       try {
-        const executable = await Promise.race([
-          binding.promise,
+        const [executable] = await Promise.race([
+          Promise.all([binding.promise, refreshed]),
           aborted.promise,
         ]);
         signal.throwIfAborted();
+        if (!outsideExecutableRoots([...this.executableRoots])(executable.path))
+          throw protectedExecutableError();
         return executable;
       } catch (error) {
         signal.throwIfAborted();
         // Another worker's cancellation does not cancel this caller's first lookup.
-        if (!binding.signal.aborted) throw error;
+        if (!binding.signal.aborted || this.codexExecutable === binding)
+          throw error;
       } finally {
         signal.removeEventListener("abort", onAbort);
       }
@@ -899,6 +902,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+function protectedExecutableError() {
+  return new DeepScanNonRetryableError(
+    "The selected Codex executable is inside a protected scan or configuration checkout.",
+  );
+}
+
 async function bindCodexExecutable(
   env: NodeJS.ProcessEnv,
   originalCwd: string,
@@ -906,7 +915,7 @@ async function bindCodexExecutable(
   roots: readonly string[] = [],
 ): Promise<BoundCodexExecutable> {
   signal?.throwIfAborted();
-  const allow = (path: string) => outsideExecutableRoots(path, roots);
+  const allow = outsideExecutableRoots(roots);
   const path = resolveCodexPath(
     env,
     process.platform,
@@ -915,9 +924,7 @@ async function bindCodexExecutable(
     allow,
   );
   if (!allow(path) || !allow(await fs.realpath(path)))
-    throw new DeepScanNonRetryableError(
-      "The selected Codex executable is inside a protected scan or configuration checkout.",
-    );
+    throw protectedExecutableError();
   const identity = await codexExecutableIdentity(path);
   signal?.throwIfAborted();
   if (process.platform !== "win32") return { path, identity };
@@ -1054,7 +1061,16 @@ export async function workerRuntimeSettings(
     process.platform,
   );
   if (!configPath) return { config: {} };
-  const config = parseToml(await fs.readFile(configPath, "utf8"));
+  const sourcePaths: string[] = [];
+  async function readSnapshot(path: string) {
+    const physical = await fs.realpath(path);
+    sourcePaths.push(
+      isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`,
+      physical,
+    );
+    return parseToml(await fs.readFile(physical, "utf8"));
+  }
+  const config = await readSnapshot(configPath);
   const profiles = config.profiles;
   const profile =
     typeof config.profile === "string" && isRecord(profiles)
@@ -1074,14 +1090,17 @@ export async function workerRuntimeSettings(
       selected[key] = mergeConfigTables(config[key], profile[key]);
     }
   }
-  const settings: CodexSdkWorkerRuntimeSettings = { config: selected };
+  const settings: CodexSdkWorkerRuntimeSettings = {
+    config: selected,
+    sourcePaths,
+  };
   const workerConfigPath = environmentVariable(
     environment,
     "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
     process.platform,
   );
   const snapshot = workerConfigPath
-    ? parseToml(await fs.readFile(workerConfigPath, "utf8")).worker_runtime
+    ? (await readSnapshot(workerConfigPath)).worker_runtime
     : undefined;
   const {
     environment: workerEnvironment,

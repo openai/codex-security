@@ -10,7 +10,7 @@ import {
   type JsonObject,
 } from "./config.js";
 import { gitProtectionRoots } from "./targets.js";
-import { isWithin } from "./trusted-executable.js";
+import { isWithin, trustedHostPathResolver } from "./trusted-executable.js";
 import {
   canonicalConfigPath,
   expandHome,
@@ -85,22 +85,17 @@ export async function requireDeepScanExecutable(
   command: string,
   paths: readonly string[],
   signal?: AbortSignal,
-  checkoutSources: readonly string[] = [],
 ): Promise<void> {
-  const canonical = await realpath(command).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return canonicalConfigPath(command);
-  });
-  const roots = await Promise.all([
-    ...paths.map((path) => executableSourceRoots(path, signal)),
-    ...checkoutSources.map((path) => gitProtectionRoots(path, signal)),
-  ]);
+  if (!paths.length) return;
+  const sources = await Promise.all(
+    paths.map((path) => executableSourceRoots(path, signal)),
+  );
+  const roots = sources.flat();
+  const resolveHostPath = await trustedHostPathResolver(process.cwd(), roots);
+  signal?.throwIfAborted();
   if (
-    roots.some((paths) =>
-      paths.some(
-        (root) => isWithin(root, command) || isWithin(root, canonical),
-      ),
-    )
+    roots.some((root) => isWithin(root, command)) ||
+    resolveHostPath(command) === null
   ) {
     throw new CodexSecurityError(
       "The selected Codex executable is inside a protected configuration checkout.",
