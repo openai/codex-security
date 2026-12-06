@@ -36,6 +36,7 @@ export function reviewSurface(
 
 export function finding(id: string, repositoryPath: string) {
   return {
+    ...completedFindingEvidence(repositoryPath),
     ruleId: "cross-site-scripting." + id,
     identity: { anchor: id },
     title: "Unsafe request output " + id,
@@ -49,13 +50,6 @@ export function finding(id: string, repositoryPath: string) {
     locations: [{ path: repositoryPath, startLine: 1, endLine: 2 }],
     remediation: "Encode request-controlled values before emitting HTML.",
     provenance: { source: "local_plugin" },
-  };
-}
-
-export function completedFinding(id: string, repositoryPath: string) {
-  return {
-    ...finding(id, repositoryPath),
-    ...completedFindingEvidence(repositoryPath),
   };
 }
 

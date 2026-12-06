@@ -583,7 +583,7 @@ with sqlite3.connect(sys.argv[1]) as db:
         "selected-evidence-resume",
       );
       resume = async (selection) => {
-        const result = await client!.request("tools/call", {
+        const result = await client!.callTool({
           name: "start_codex_security_deep_scan",
           arguments: selection,
           _meta: {

@@ -54,6 +54,8 @@ import type {
 } from "./types.js";
 
 const RETRY_DELAYS_MS = [60_000, 180_000, 540_000] as const;
+// Native Codex user-message limit, also used in sdk/typescript/src/codex-prompt.ts.
+const MAX_CODEX_INPUT_CHARACTERS = 1 << 20;
 const COORDINATOR_HEARTBEAT_INTERVAL_MS = 5_000;
 const DEFAULT_DISCOVERY_TIMEOUT_HOURS = 96;
 const NO_REVIEW_BEFORE_DEADLINE =
@@ -952,6 +954,18 @@ export class DeepScanCoordinator {
       throw new DeepScanNonRetryableError(
         "No Deep Scan finding evidence repair executor",
       );
+    }
+    // Check the prompt size before recording an attempt. Codex rejects
+    // these locally before a model turn can produce a usage receipt.
+    if (prompt.length > MAX_CODEX_INPUT_CHARACTERS) {
+      const characters = prompt[Symbol.iterator]().reduce(
+        (count) => count + 1,
+        0,
+      );
+      if (characters > MAX_CODEX_INPUT_CHARACTERS)
+        throw new Error(
+          `Input exceeds the maximum length of ${MAX_CODEX_INPUT_CHARACTERS} characters (actual ${characters})`,
+        );
     }
     const { scanId, workerUsageDirectory } = this.state;
     const signal = this.abortController.signal;
