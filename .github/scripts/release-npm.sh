@@ -12,20 +12,17 @@ verify_release_npm() {
 }
 
 install_release_npm() {
-  local archive="$release_npm_prefix/npm-$release_npm_version.tgz"
+  local archive="$release_npm_prefix/npm.tgz"
+  local digest
   mkdir "$release_npm_prefix" || return 1
-  npm pack "npm@$release_npm_version" --pack-destination "$release_npm_prefix" \
-    --ignore-scripts --silent --registry=https://openai.firewall.socket.dev/npm/ || return 1
-  node --input-type=commonjs - "$archive" "$release_npm_sha512" <<'NODE' || return 1
-const { createHash } = require('node:crypto');
-const { readFileSync } = require('node:fs');
-const [archive, expected] = process.argv.slice(2);
-if (createHash('sha512').update(readFileSync(archive)).digest('base64') !== expected) {
-  throw new Error('Unexpected release npm archive digest');
-}
-NODE
+  curl -fsS "https://openai.firewall.socket.dev/npm/npm/-/npm-$release_npm_version.tgz" > "$archive" || return 1
+  digest="$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" || return 1
+  if [[ "$digest" != "$release_npm_sha512" ]]; then
+    echo "Unexpected release npm archive digest" >&2
+    return 1
+  fi
   # npm bundles its dependencies. Install from the verified archive and an empty cache.
   npm install --prefix "$release_npm_prefix" --ignore-scripts --no-audit --no-fund \
-    --offline --cache "$release_npm_prefix/cache" "$archive" || return 1
+    --offline --no-update-notifier --cache "$release_npm_prefix/cache" "$archive" || return 1
   verify_release_npm "$release_npm_bin/npm"
 }

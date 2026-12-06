@@ -2063,47 +2063,55 @@ ${verify}`,
       "registry-url": "https://registry.npmjs.org",
       "package-manager-cache": false,
     });
+    const root = directories.create("release npm ");
+    const version = "11.12.1";
+    const cli = `#!/usr/bin/env node\nconsole.log(process.env.TEST_NPM_VERSION ?? "${version}");\n`;
+    const archive = await new Bun.Archive(
+      {
+        "package/package.json": JSON.stringify({
+          name: "npm",
+          version,
+          bin: { npm: "cli.js" },
+          scripts: { install: "exit 1" },
+        }),
+        "package/cli.js": cli,
+      },
+      { compress: "gzip" },
+    ).bytes();
+    writeFileSync(join(root, "download.tgz"), archive);
+    const script = ".github/scripts/release-npm.sh";
+    const installer = readFileSync(
+      new URL(`../../../${script}`, import.meta.url),
+      "utf8",
+    );
+    const digest = createHash("sha512").update(archive).digest("base64");
+    writeSource(root, script, `${installer}\nrelease_npm_sha512='${digest}'\n`);
     const result = await runShell(
-      `RUNNER_TEMP="$(cd "$RUNNER_TEMP" && pwd)"
-GITHUB_PATH="$RUNNER_TEMP/path"
-npm() {
-  if [[ "$1" == pack ]]; then
-    [[ "$2" == npm@11.12.1 && "$3" == --pack-destination && "$5" == --ignore-scripts &&
-       "$7" == --registry=https://openai.firewall.socket.dev/npm/ ]] || return 1
-    printf 'synthetic archive' > "$4/npm-11.12.1.tgz"
-    if [[ "$TEST_VALID" == true ]]; then
-      release_npm_sha512="${createHash("sha512").update("synthetic archive").digest("base64")}"
-    fi
-    return 0
-  fi
-  echo installing
-  [[ "$1" == install && "$2" == --prefix && "$4" == --ignore-scripts &&
-     "$7" == --offline && "$8" == --cache && "$9" == "$3/cache" &&
-     "\${10}" == "$3/npm-11.12.1.tgz" ]] || return 1
-  mkdir -p "$3/node_modules/.bin"
-  printf '#!/bin/sh\\necho "\${TEST_NPM_VERSION:-11.12.1}"\\n' > "$3/node_modules/.bin/npm"
-  chmod +x "$3/node_modules/.bin/npm"
+      `set -eu
+RUNNER_TEMP="$PWD"
+GITHUB_PATH="$PWD/path"
+curl() {
+  [[ "\${!#}" == "https://openai.firewall.socket.dev/npm/npm/-/npm-${version}.tgz" ]] || return 1
+  cat download.tgz
 }
-source .github/scripts/release-npm.sh
-TEST_VALID=false install_release_npm && exit 3
+source ${script}
+release_npm_sha512=wrong
+if install_release_npm || [[ -e "$release_npm_prefix/node_modules" ]]; then exit 1; fi
 rm -r "$release_npm_prefix"
-TEST_VALID=true
 ${install!.run}
 export PATH="$(cat "$GITHUB_PATH"):$PATH"
-verify() { "$BASH" <<'VERIFY'
+verify() {
 ${verifyPath!.run}
-VERIFY
 }
-verify && echo selected
-TEST_NPM_VERSION=11.10.1 verify && exit 2
-cp "$release_npm_bin/npm" "$RUNNER_TEMP/npm"
-PATH="$RUNNER_TEMP:$PATH" verify`,
-      { RUNNER_TEMP: directories.create("release npm ") },
-      { cwd: fileURLToPath(new URL("../../../", import.meta.url)) },
+verify
+cp "$release_npm_prefix/node_modules/npm/cli.js" "$PWD/npm"
+chmod +x "$PWD/npm"
+if TEST_NPM_VERSION=0.0.0 verify || PATH="$PWD:$PATH" verify; then exit 1; fi`,
+      {},
+      { cwd: root, timeout: releaseWorkflowTimeout },
     );
+    expect(result.status, result.stderr).toBe(0);
     expect(result.stderr).toContain("Unexpected release npm archive digest");
-    expect(result.stdout).toBe("installing\nselected\n");
-    expect(result.status, result.stderr).toBe(1);
   });
 
   test("serializes label reconciliation per pull request", () => {
