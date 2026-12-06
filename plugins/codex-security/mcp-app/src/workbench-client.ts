@@ -10,7 +10,7 @@ import {
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
-import { codexSecurityStateDirectory } from "./workbench/state-directory.js";
+import { codexSecurityStateDirectory } from "#validation-runtime";
 
 const execFileAsync = promisify(execFile);
 const configuredScanRoot = process.env.CODEX_SECURITY_SCAN_ROOT;
