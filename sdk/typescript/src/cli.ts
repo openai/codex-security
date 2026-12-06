@@ -3634,7 +3634,7 @@ export async function main(
             beforeId: "./scan-a",
             afterId: "./scan-b",
           },
-          description: "Diff two scan directories that contain findings.json.",
+          description: "Diff two sealed scan directories by path.",
         },
       ],
       hint: "Matches findings by findingId. Title and summary changes do not count as new. Does not call the model; use scans compare for root-cause matching. Exits 0 when the diff is produced, including when AFTER has new findings, and 2 when a scan cannot be read. Inspect summary.new in JSON for a CI gate.",
@@ -3643,13 +3643,13 @@ export async function main(
           .string()
           .min(1)
           .describe(
-            "Earlier saved scan identifier, scan directory, or findings.json path.",
+            "Earlier saved scan identifier, ./directory, or findings.json path.",
           ),
         afterId: z
           .string()
           .min(1)
           .describe(
-            "Later saved scan identifier, scan directory, or findings.json path.",
+            "Later saved scan identifier, ./directory, or findings.json path.",
           ),
       }),
       output: z.record(z.string(), z.unknown()).optional(),

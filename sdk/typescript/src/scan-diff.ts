@@ -139,20 +139,17 @@ export async function tryLoadScanDiffFromPath(
   cwd: string,
   environment?: ProcessEnvironment,
 ): Promise<ScanDiffInput | undefined> {
+  if (!isPathReference(reference)) return undefined;
   const path = resolveInputPath(reference, cwd, environment);
   const stats = await lstat(path, { bigint: true }).catch(
     (error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
-      if (looksLikeFilesystemReference(reference)) {
-        throw new CodexSecurityError(
-          `Saved scan ${reference} was not found at ${path}.`,
-          { cause: error },
-        );
-      }
-      return undefined;
+      throw new CodexSecurityError(
+        `Saved scan ${reference} was not found at ${path}.`,
+        { cause: error },
+      );
     },
   );
-  if (!stats) return undefined;
   if (stats.isDirectory()) {
     const { manifest, findings } = await loadContract(await realpath(path), {
       pluginRoot: await bundledPluginRoot(),
@@ -189,21 +186,35 @@ function parseSavedScanFindings(text: string, source: string): ScanDiffInput {
       `Saved scan ${source} does not contain a findings list.`,
     );
   }
-  const findings = document["findings"].map((finding, index) => {
+  const findings = document["findings"];
+  const { documentType, schemaVersion, scanId, targetId } = document;
+  if (
+    (documentType !== undefined &&
+      documentType !== "codex-security.findings") ||
+    (schemaVersion !== undefined && schemaVersion !== "1.0")
+  ) {
+    throw new CodexSecurityError(
+      `Saved scan ${source} has an unsupported findings document.`,
+    );
+  }
+  for (const [index, finding] of findings.entries()) {
     if (!isJsonObject(finding)) {
       throw new CodexSecurityError(
         `Saved scan ${source} has an invalid finding at index ${index}.`,
       );
     }
-    return finding;
-  });
-  const recordedId = document["scanId"];
-  if (typeof recordedId !== "string" || !recordedId.trim()) {
+  }
+  if (typeof scanId !== "string" || !scanId.trim()) {
     throw new CodexSecurityError(
       `Saved scan ${source} does not contain a scan ID.`,
     );
   }
-  return { scanId: recordedId, findings };
+  if (targetId === undefined) return { scanId, findings };
+  if (typeof targetId !== "string" || !targetId.trim())
+    throw new CodexSecurityError(
+      `Saved scan ${source} has an invalid target ID.`,
+    );
+  return { scanId, targetId, findings };
 }
 
 function groupByIdentity(
@@ -266,11 +277,9 @@ function findingPath(finding: ScanDiffFinding): string | undefined {
   return typeof location?.["path"] === "string" ? location["path"] : undefined;
 }
 
-function looksLikeFilesystemReference(value: string): boolean {
+function isPathReference(value: string): boolean {
   return (
     value === "~" ||
-    value.startsWith("~/") ||
-    value.startsWith("~\\") ||
     value.startsWith(".") ||
     value.includes("/") ||
     value.includes("\\") ||

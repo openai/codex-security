@@ -172,9 +172,9 @@ describe("saved scan fixtures", () => {
     );
   });
 
-  test("leaves scan identifiers to the workbench", async () => {
+  test("leaves bare scan identifiers to the workbench even when a directory has the same name", async () => {
     expect(
-      await tryLoadScanDiffFromPath("scan_diff_fixture_a", fixtureRoot),
+      await tryLoadScanDiffFromPath("scan-a", fixtureRoot),
     ).toBeUndefined();
   });
 
@@ -202,5 +202,23 @@ describe("saved scan fixtures", () => {
     await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow(
       /does not contain a scan ID/,
     );
+    const records = { scanId: "after", targetId: "other", findings: [] };
+    for (const metadata of [
+      { documentType: "codex-security.coverage", schemaVersion: "1.0" },
+      { documentType: "codex-security.findings", schemaVersion: "2.0" },
+    ]) {
+      await writeFile(path, JSON.stringify({ ...records, ...metadata }));
+      await expect(tryLoadScanDiffFromPath(path, directory)).rejects.toThrow(
+        /unsupported findings document/,
+      );
+    }
+    await writeFile(path, JSON.stringify(records));
+    const after = await tryLoadScanDiffFromPath(path, directory);
+    expect(() =>
+      diffScanFindings(
+        { ...records, scanId: "before", targetId: "repo" },
+        after!,
+      ),
+    ).toThrow(/same target/);
   });
 });

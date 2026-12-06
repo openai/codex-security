@@ -2583,8 +2583,10 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 Use `scans diff BEFORE AFTER` to compare two already-saved scans without calling
 the model. Each argument is a completed scan ID, a sealed scan directory, or
 an explicit `findings.json` path. For directories, the CLI verifies the seal
-and completed status. If both scans have recorded target IDs, they must match.
-An explicit file compares only the records provided.
+and completed status. Prefix a local directory name with `./` to distinguish
+it from a saved scan ID. If both scans have recorded target IDs, they must
+match. An explicit file compares only the records provided. Any declared
+document type and schema version must identify `codex-security.findings` 1.0.
 
 Findings match when they share `findingId`. That ID is derived from the scan
 target, `ruleId`, `identity.anchor`, and optional `identity.instance`. Title and
