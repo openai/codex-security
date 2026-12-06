@@ -250,6 +250,26 @@ test("keeps the published container result on a historical failed release", () =
   }
 });
 
+test("reports an independent Action rebuild failure or running state before a skipped publisher", () => {
+  for (const [conclusion, expected] of [
+    ["failure", "Failed"],
+    [null, "Running"],
+  ]) {
+    const body = renderProgress(
+      { "node-github-release": run(3, "node-github-release") },
+      {
+        "node-github-release": [
+          job("verify matching Action"),
+          job("independently rebuild matching Action", conclusion),
+          job("publish matching Action", "skipped"),
+        ],
+      },
+      false,
+    );
+    assert.match(body, new RegExp(`GitHub Action \\| ${expected}`, "u"));
+  }
+});
+
 test("observer follows protected approval through completion without workflow events", async () => {
   const f = fixture();
   f.setRun(2, "node-release").path += "@npm-v99.1.2";

@@ -370,6 +370,8 @@ jobs:
       contents: read
     outputs:
       runtime-lock-artifact: ${{ steps.runtime-lock.outputs.artifact-id }}
+      distribution-digest: ${{ steps.distribution-identity.outputs.digest }}
+      verified-attempt: ${{ steps.distribution-identity.outputs.attempt }}
     env:
       RELEASE_VERSION: ${{ needs.release.outputs.version }}
       RELEASE_SHA: ${{ needs.release.outputs.sha }}
@@ -473,23 +475,35 @@ jobs:
         id: runtime-lock
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: action-runtime-lock
+          name: action-runtime-lock-${{ github.run_attempt }}
           path: release-source/github-action/runtime/package-lock.json
           if-no-files-found: error
           retention-days: 7
 
-  action:
-    name: publish matching Action
+      - name: Record verified Action distribution digest
+        id: distribution-identity
+        run: |
+          digest="$(node automation/github-action/scripts/promote.mjs record \
+            "$GITHUB_WORKSPACE/release-source/github-action" "$RUNNER_TEMP/action-verified-distribution.json")"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  action-rebuild:
+    name: independently rebuild matching Action
     needs: [release, action-verify]
     if: needs.release.outputs.has-action == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      distribution-artifact: ${{ steps.rebuilt-distribution.outputs.artifact-id }}
+      distribution-attempt: ${{ steps.distribution-payload.outputs.attempt }}
     env:
       RELEASE_VERSION: ${{ needs.release.outputs.version }}
       RELEASE_SHA: ${{ needs.release.outputs.sha }}
       CLI_INTEGRITY: ${{ needs.release.outputs.integrity }}
+      VERIFIED_RUN_ATTEMPT: ${{ needs.action-verify.outputs.verified-attempt }}
 
     steps:
       - *action-checkout-automation
@@ -497,12 +511,18 @@ jobs:
       - *action-setup-node
       - *action-reuse-distribution
 
+      - name: Require the verified runtime lock artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.action-verify.outputs.runtime-lock-artifact }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+
       - name: Download verified CLI runtime lock
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.action-verify.outputs.runtime-lock-artifact }}
           path: ${{ runner.temp }}/action-runtime-lock
           merge-multiple: true
+          digest-mismatch: error
 
       - name: Stage verified CLI runtime lock
         run: |
@@ -511,7 +531,6 @@ jobs:
             "$RUNNER_TEMP/action-runtime-lock/package-lock.json" \
             "$GITHUB_WORKSPACE/release-source/github-action"
 
-      # Rebuild from reviewed source in a fresh job; never run the CLI here.
       - name: Install Action build dependencies
         working-directory: release-source/github-action
         run: npm ci --ignore-scripts --no-audit --no-fund
@@ -524,6 +543,67 @@ jobs:
       - name: Check Action distribution before publication
         working-directory: release-source/github-action
         run: npm run check-dist
+
+      - name: Package independently rebuilt Action distribution
+        id: distribution-payload
+        run: |
+          node automation/github-action/scripts/promote.mjs record \
+            "$GITHUB_WORKSPACE/release-source/github-action" "$RUNNER_TEMP/action-distribution-$GITHUB_RUN_ATTEMPT.json"
+          printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Save independently rebuilt Action distribution
+        id: rebuilt-distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/action-distribution-${{ github.run_attempt }}.json
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  action:
+    name: publish matching Action
+    needs: [release, action-verify, action-rebuild]
+    if: needs.release.outputs.has-action == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      RELEASE_SHA: ${{ needs.release.outputs.sha }}
+      CLI_INTEGRITY: ${{ needs.release.outputs.integrity }}
+      VERIFIED_RUN_ATTEMPT: ${{ needs.action-verify.outputs.verified-attempt }}
+      REBUILD_ATTEMPT: ${{ needs.action-rebuild.outputs.distribution-attempt }}
+      VERIFIED_DIGEST: ${{ needs.action-verify.outputs.distribution-digest }}
+
+    steps:
+      - *action-checkout-automation
+      - *action-checkout-source
+      - *action-setup-node
+      - *action-reuse-distribution
+
+      - name: Require the exact Action handoff artifact and digest
+        env:
+          REBUILT_ARTIFACT_ID: ${{ needs.action-rebuild.outputs.distribution-artifact }}
+        run: |
+          [[ "$REBUILT_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$REBUILD_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$VERIFIED_DIGEST" =~ ^[a-f0-9]{64}$ ]]
+
+      - name: Download independently rebuilt Action distribution
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.action-rebuild.outputs.distribution-artifact }}
+          path: ${{ runner.temp }}/action-rebuilt-distribution
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Promote matching Action distribution
+        run: |
+          node automation/github-action/scripts/promote.mjs promote \
+            "$VERIFIED_DIGEST" "$RUNNER_TEMP/action-rebuilt-distribution/action-distribution-$REBUILD_ATTEMPT.json" \
+            "$GITHUB_WORKSPACE/release-source/github-action"
 
       - name: Commit and verify release metadata
         working-directory: release-source
@@ -539,6 +619,14 @@ jobs:
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               -c commit.gpgsign=false commit --allow-empty -m "chore(release): package Action $RELEASE_VERSION"
           fi
+          for file in github-action/package.json github-action/package-lock.json \
+            github-action/runtime/package.json github-action/runtime/package-lock.json \
+            github-action/dist/index.cjs github-action/dist/post.cjs; do
+            if ! git cat-file blob "HEAD:$file" | cmp -s - "$file"; then
+              echo "Promoted Action distribution differs from its commit: $file" >&2
+              exit 1
+            fi
+          done
           node "$GITHUB_WORKSPACE/automation/github-action/scripts/release.mjs" metadata \
             "$RELEASE_VERSION" "$RELEASE_SHA" "$CLI_INTEGRITY" "$(git rev-parse HEAD)" \
             "$GITHUB_WORKSPACE/release-source/github-action"
@@ -554,9 +642,15 @@ jobs:
             git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
               push origin "HEAD:refs/tags/action-v$RELEASE_VERSION"
           fi
+          action_tag="action-v$RELEASE_VERSION"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            fetch --no-tags origin "refs/tags/$action_tag"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]]; then
+            echo 'The remote Action tag no longer identifies this distribution.' >&2
+            exit 1
+          fi
           cp github-action/build/release-manifest.json "$RUNNER_TEMP/action-release-manifest.json"
           cp github-action/build/sbom.cdx.json "$RUNNER_TEMP/action-sbom.cdx.json"
-          action_tag="action-v$RELEASE_VERSION"
           if release_state="$(gh release view "$action_tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)"; then
             existing_assets="$(jq -r '.assets[].name' <<< "$release_state")"
             is_draft="$(jq -r '.isDraft' <<< "$release_state")"
