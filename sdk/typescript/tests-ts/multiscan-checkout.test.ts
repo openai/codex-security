@@ -455,6 +455,15 @@ describe("multiscan", () => {
       expect(await readFile(file, "utf8")).toBe("keep");
       await rm(file);
     }
+    const lock = join(paths.output, ".lock");
+    const foreign = join(paths.root, "foreign");
+    await mkdir(lock);
+    await writeFile(foreign, JSON.stringify({ pid: deadPid }));
+    await filesystem.link(foreign, join(lock, "owner.json"));
+    await expect(
+      runMultiscan(options(paths, client(completeRun))),
+    ).rejects.toThrow("Invalid multiscan lock file");
+    expect((await lstat(foreign)).nlink).toBe(2);
   });
 
   test("cancellation unwinds a contended guard and leaves the lease recoverable", async () => {
@@ -579,6 +588,7 @@ describe("multiscan", () => {
   test.each([
     ["incomplete", undefined],
     ["null", null],
+    ["invalid legacy PID", { pid: Number.MAX_SAFE_INTEGER }],
     ["legacy live PID", { pid: process.pid }],
     [
       "reused PID",

@@ -2,7 +2,14 @@ import { notify, parseJson } from "./value.js";
 import { asRecord } from "./record.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import {
   lstat,
   mkdir,
@@ -1056,14 +1063,7 @@ async function acquireLock(
   }
   activeSupervisors.add(owner);
   const lost = new AbortController();
-  const ownsLock = () => {
-    try {
-      return readFileSync(ownerPath, "utf8") === owner;
-    } catch (error) {
-      undefinedIfMissingFile(error as NodeJS.ErrnoException);
-      return false;
-    }
-  };
+  const ownsLock = () => readLockOwner(ownerPath)?.owner === owner;
   const requireOwner = () => {
     if (!ownsLock())
       lost.abort(
@@ -1126,23 +1126,41 @@ async function acquireLock(
   };
 }
 
+// The ownership and heartbeat must refer to the same regular file, even
+// when a contender replaces it. Never block the supervisor on a pipe.
+function readLockOwner(path: string) {
+  let fd: number;
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    return undefinedIfMissingFile(error as NodeJS.ErrnoException);
+  }
+  try {
+    const metadata = fstatSync(fd);
+    if (!metadata.isFile() || metadata.nlink !== 1)
+      throw new Error(`Invalid multiscan lock file: ${path}`);
+    return { owner: readFileSync(fd, "utf8"), modifiedAt: metadata.mtimeMs };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 async function inspectLock(
   path: string,
 ): Promise<{ owner: string | undefined; stale: boolean }> {
-  const ownerPath = join(path, "owner.json");
-  let owner: string;
-  let modifiedAt: number;
-  try {
-    owner = await readFile(ownerPath, "utf8");
-    modifiedAt = (await lstat(ownerPath)).mtimeMs;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  const current = readLockOwner(join(path, "owner.json"));
+  if (!current) {
     return {
       owner: undefined,
       stale: Date.now() - (await lstat(path)).mtimeMs > LOCK_LEASE_MS,
     };
   }
-
+  const { owner, modifiedAt } = current;
   if (activeSupervisors.has(owner)) return { owner, stale: false };
   const { pid, ownerId, hostname, processStartedAt } =
     asRecord(parseJson(() => owner)) ?? {};
@@ -1154,8 +1172,9 @@ async function inspectLock(
   if (
     hasLeaseIdentity ||
     typeof pid !== "number" ||
-    !Number.isSafeInteger(pid) ||
-    pid < 1
+    !Number.isInteger(pid) ||
+    pid < 1 ||
+    pid > 0x7fff_ffff
   ) {
     return { owner, stale: Date.now() - modifiedAt > LOCK_LEASE_MS };
   }
