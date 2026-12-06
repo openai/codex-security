@@ -121,25 +121,23 @@ export async function configuredFeatureChanges(
     features: Array<[string, Feature]>;
   }> = [];
   if (days === 0) return changes;
+  const readConfig = (path: string) =>
+    readFile(join(root, path), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return '{"features":{}}';
+      throw error;
+    });
   for (const directory of configurationDirectories) {
     const manifestPath = `${directory}/devcontainer.json`;
     const lockPath = `${directory}/devcontainer-lock.json`;
-    const current: Lockfile = await readFile(join(root, lockPath), "utf8")
-      .then((source) => JSON.parse(source))
-      .catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return { features: {} };
-        throw error;
-      });
-    const source = await readFile(join(root, manifestPath), "utf8").catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return "{}";
-        throw error;
-      },
+    const configured = configuredFeatures(
+      await readConfig(manifestPath),
+      manifestPath,
     );
+    const current: Lockfile = JSON.parse(await readConfig(lockPath));
     const features = featuresToCheck(
       previousLock(lockPath),
       current,
-      configuredFeatures(source, manifestPath),
+      configured,
       changedPaths,
     );
     if (features.length > 0) changes.push({ manifestPath, features });

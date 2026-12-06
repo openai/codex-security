@@ -33,6 +33,7 @@ const published = new Date("2026-01-01T12:00:00.000Z");
 test("identifies malformed feature declarations before checking registry pins", async () => {
   await using root = await scopedTemporaryDirectory("cooldown-");
   await mkdir(join(root.path, ".devcontainer"));
+  await writeFile(join(root.path, ".devcontainer/devcontainer-lock.json"), "{");
   const path = ".devcontainer/devcontainer.json";
   for (const [source, diagnostic] of [
     ['{"features": { "feature": {}": {} }}', "JSON5:"],
