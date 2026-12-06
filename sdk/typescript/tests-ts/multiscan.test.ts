@@ -38,6 +38,17 @@ import {
 
 const { fixture, repositoryFixture, cleanup } = createMultiscanFixtures();
 
+function usageCost(estimatedUsd: number) {
+  return {
+    model: "gpt-5.6-sol",
+    inputTokens: 10,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 10,
+    estimatedUsd,
+  };
+}
+
 async function twoModes() {
   const paths = await fixture();
   const source = await repository(paths.root, "source");
@@ -96,15 +107,11 @@ second,${source.path},${source.revision}
   });
 
   test("charges observed overruns before dispatching queued repository attempts", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "source");
-    const rows = ["first", "second", "third"].map(
-      (id) => `${id},${source.path},${source.revision}`,
-    );
-    await writeFile(
-      paths.input,
-      ["id,repository,revision", ...rows].join("\n"),
-    );
+    const { paths } = await repositoryFixture("source", [
+      "first",
+      "second",
+      "third",
+    ]);
     const limits: number[] = [];
     const summary = await runMultiscan(
       options(
@@ -114,14 +121,7 @@ second,${source.path},${source.revision}
           const estimatedUsd = limits.length === 1 ? 5 : 2;
           throw new ScanCostLimitExceededError(
             scan.maxCostUsd!,
-            {
-              model: "gpt-5.6-sol",
-              inputTokens: 10,
-              cachedInputTokens: 0,
-              cacheWriteInputTokens: 0,
-              outputTokens: 10,
-              estimatedUsd,
-            },
+            usageCost(estimatedUsd),
             scan.outputDir!,
           );
         }),
@@ -136,8 +136,6 @@ second,${source.path},${source.revision}
   });
 
   test("recovers completed results after the invocation budget runs out", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "source");
     const ids = [
       "capped",
       "overrun",
@@ -146,26 +144,13 @@ second,${source.path},${source.revision}
       "active",
       "pending",
     ];
-    await writeFile(
-      paths.input,
-      [
-        "id,repository,revision",
-        ...ids.map((id) => `${id},${source.path},${source.revision}`),
-      ].join("\n"),
-    );
+    const { paths, source } = await repositoryFixture("source", ids);
     const savedDir = (id: string) =>
       join(paths.output, "artifacts", id, "attempt-1");
     const attempts = mock<SecurityClient["run"]>(async (_repo, scan = {}) => {
       throw new ScanCostLimitExceededError(
         scan.maxCostUsd!,
-        {
-          model: "gpt-5.6-sol",
-          inputTokens: 10,
-          cachedInputTokens: 0,
-          cacheWriteInputTokens: 0,
-          outputTokens: 10,
-          estimatedUsd: scan.outputDir === savedDir("overrun") ? 5 : 0.5,
-        },
+        usageCost(scan.outputDir === savedDir("overrun") ? 5 : 0.5),
         scan.outputDir!,
       );
     });
