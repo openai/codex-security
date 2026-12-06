@@ -2,7 +2,6 @@
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
-import { POLICY_REFUSAL_MESSAGES } from "../native-policy-refusals.js";
 import {
   writeWorkerUsageReceipt,
   type WorkerUsageReceipt,
@@ -38,6 +37,7 @@ import {
   confirmedOwnershipChange,
   errorNameWithCode,
   abortError,
+  isNativePolicyRefusal,
   errorMessage,
   deepScanErrorMessage,
   DeepScanNonRetryableError,
@@ -172,16 +172,26 @@ export class DeepScanCoordinator {
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
   }
 
-  start(): void {
+  start(initialRequest?: AbortSignal): void {
     if (this.started) return;
     this.started = true;
+    const onAbort = () => {
+      const reason = initialRequest?.reason;
+      if (this.terminal || !isNativePolicyRefusal(reason)) return;
+      this.abortController.abort(new DeepScanNonRetryableError(reason));
+      this.publicationAbortController.abort(reason);
+    };
+    if (initialRequest?.aborted) onAbort();
+    else initialRequest?.addEventListener("abort", onAbort, { once: true });
     this.log({ event: "coordinator_started", scanId: this.state.scanId });
     this.scheduleDiscoveryDeadline();
     this.scheduleHeartbeat();
-    void this.run().catch((error: unknown) => {
-      this.logFailure("coordinator_unhandled_error", error);
-      if (this.stopLocally()) this.terminalResult.reject(error);
-    });
+    void this.run()
+      .catch((error: unknown) => {
+        this.logFailure("coordinator_unhandled_error", error);
+        if (this.stopLocally()) this.terminalResult.reject(error);
+      })
+      .finally(() => initialRequest?.removeEventListener("abort", onAbort));
   }
 
   snapshot(): DeepScanRunState {
@@ -190,27 +200,6 @@ export class DeepScanCoordinator {
 
   settled(): Promise<DeepScanRunState> {
     return this.terminalResult.promise.then(cloneState);
-  }
-
-  // An MCP caller can supply an exact refusal as its cancellation reason.
-  // Apply it synchronously so queued publication cannot race past the abort.
-  async waitForInitialRequest(
-    signal: AbortSignal | undefined,
-  ): Promise<DeepScanRunState> {
-    if (!signal) return this.wait(signal);
-    const onAbort = () => {
-      const { reason } = signal;
-      if (this.terminal || !POLICY_REFUSAL_MESSAGES.has(reason)) return;
-      this.abortController.abort(new DeepScanNonRetryableError(reason));
-      this.publicationAbortController.abort(reason);
-    };
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-    try {
-      return await this.wait(signal);
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-    }
   }
 
   async wait(signal: AbortSignal | undefined): Promise<DeepScanRunState>;
@@ -361,6 +350,7 @@ export class DeepScanCoordinator {
     try {
       // A replacement coordinator must honor a worker failure committed before handoff.
       if (this.state.error) throw new Error(this.state.error);
+      this.abortController.signal.throwIfAborted();
       await ensureDeepScanDirectories(this.artifacts);
       if (this.canceled || this.externallyFailed) return;
 

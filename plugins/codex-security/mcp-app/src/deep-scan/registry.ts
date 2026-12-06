@@ -22,7 +22,10 @@ export class DeepScanCoordinatorRegistry {
     return this.coordinators.get(scanId);
   }
 
-  start(options: CoordinatorOptions): DeepScanCoordinator {
+  start(
+    options: CoordinatorOptions,
+    initialRequest?: AbortSignal,
+  ): DeepScanCoordinator {
     const existing = this.coordinators.get(options.run.scanId);
     if (existing) return existing;
     if (this.closed) throw new Error("Deep Scan coordinator host has closed.");
@@ -53,7 +56,7 @@ export class DeepScanCoordinatorRegistry {
     };
     void coordinator.settled().then(removeCoordinator, removeCoordinator);
     options.onStart?.(coordinator);
-    coordinator.start();
+    coordinator.start(initialRequest);
     return coordinator;
   }
 
@@ -195,11 +198,13 @@ export class DeepScanRemoteCoordinator {
 }
 
 export async function startOrJoinDeepScanCoordinator(
-  input: ConstructorParameters<typeof DeepScanRemoteCoordinator>[0],
-): Promise<
-  | { joined: boolean; coordinator: DeepScanCoordinator }
-  | { joined: true; coordinator: DeepScanRemoteCoordinator }
-> {
+  input: ConstructorParameters<typeof DeepScanRemoteCoordinator>[0] & {
+    initialRequest?: AbortSignal;
+  },
+): Promise<{
+  coordinator: DeepScanCoordinator | DeepScanRemoteCoordinator;
+  joined: boolean;
+}> {
   const existing = input.registry.get(input.run.scanId);
   if (existing) return { coordinator: existing, joined: true };
   const threadId = input.options.threadId;
@@ -224,7 +229,10 @@ export async function startOrJoinDeepScanCoordinator(
     };
   }
   return {
-    coordinator: input.registry.start({ ...input.options, run: claim.run }),
+    coordinator: input.registry.start(
+      { ...input.options, run: claim.run },
+      input.initialRequest,
+    ),
     joined: false,
   };
 }

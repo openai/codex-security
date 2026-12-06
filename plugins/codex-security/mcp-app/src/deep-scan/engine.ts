@@ -30,10 +30,12 @@ export function startDeepScanEngine(options: {
   reasoningEffort?: string;
   log?: DeepScanLogger;
   onStart?: CoordinatorOptions["onStart"];
+  initialRequest?: AbortSignal;
 }) {
   const { run, runWorkbench, pluginRoot, threadId, handoffClaimToken } =
     options;
   return startOrJoinDeepScanCoordinator({
+    initialRequest: options.initialRequest,
     run,
     registry: options.registry,
     options: {

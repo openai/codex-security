@@ -1,6 +1,7 @@
 import type { TestContext } from "node:test";
 import {
   coordinatorFixture,
+  createCoordinator,
   startCoordinator,
   DeepScanCoordinatorRegistry,
   FakeExecutor,
@@ -24,6 +25,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
     maxDiscoveryRuns: 1,
   };
   for (const check of [
+    refusalBeforeStartSkipsSetup,
     onlyTheInitiatingRequestCanFailDiscovery,
     refusalStopsPublicationButPreservesCommittedSuccess,
     unavailableParentReadPermitsRetry,
@@ -47,6 +49,22 @@ export async function testDeepScanLifecycle(context: TestContext) {
     await context.test(check.name, check);
   }
 
+  async function refusalBeforeStartSkipsSetup(t: TestContext) {
+    const refusal = "Request blocked by cyberPolicy.";
+    const { fixture, store } = await coordinatorFixture(config);
+    const checkFreshTarget = t.mock.fn(async () => {});
+    const executor = new FakeExecutor();
+    const coordinator = createCoordinator(fixture, store, executor, {
+      checkFreshTarget,
+    });
+    coordinator.start(AbortSignal.abort(refusal));
+    const result = await coordinator.settled();
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, refusal);
+    assert.equal(checkFreshTarget.mock.callCount(), 0);
+    assert.equal(executor.discoveryCalls, 0);
+  }
+
   async function onlyTheInitiatingRequestCanFailDiscovery() {
     const refusal = "This content was flagged for possible cybersecurity risk.";
     for (const [parent, reason, failed] of [
@@ -65,16 +83,15 @@ export async function testDeepScanLifecycle(context: TestContext) {
       const executor = new FakeExecutor({
         discoveryCandidateId: "saved-candidate",
       });
-      const coordinator = startCoordinator(fixture, store, executor);
+      const request = new AbortController();
+      const coordinator = createCoordinator(fixture, store, executor);
+      coordinator.start(parent ? request.signal : undefined);
       await store.iterationCommitted.promise;
-      // Cancellation can arrive before the server starts waiting.
-      const signal = AbortSignal.abort(reason);
-      await assert.rejects(
-        parent
-          ? coordinator.waitForInitialRequest(signal)
-          : coordinator.wait(signal),
-        { name: "AbortError", cause: reason },
-      );
+      request.abort(reason);
+      await assert.rejects(coordinator.wait(request.signal), {
+        name: "AbortError",
+        cause: reason,
+      });
       const stopped = await coordinator.settled();
       assert.equal(stopped.status, failed ? "failed" : "succeeded");
       assert.deepEqual(store.failureMessages, failed ? [reason] : []);
@@ -95,13 +112,19 @@ export async function testDeepScanLifecycle(context: TestContext) {
         if (during === "lost-response") throw new Error("Finish response lost");
         return committed;
       };
-      const coordinator = startCoordinator(fixture, store, new FakeExecutor(), {
-        threadId: "fixture-owner",
-        onComplete: () =>
-          during === "publication" ? gate.pause() : Promise.resolve(),
-      });
+      const coordinator = createCoordinator(
+        fixture,
+        store,
+        new FakeExecutor(),
+        {
+          threadId: "fixture-owner",
+          onComplete: () =>
+            during === "publication" ? gate.pause() : Promise.resolve(),
+        },
+      );
       const caller = new AbortController();
-      const waiter = coordinator.waitForInitialRequest(caller.signal);
+      coordinator.start(caller.signal);
+      const waiter = coordinator.wait(caller.signal);
       await gate.entered;
       // Queue publication's continuation, then cancel before it can start finish.
       gate.release();

@@ -162,26 +162,20 @@ limits, and aggregation and reporting can continue afterward.
 
 ### Cancellation from an MCP client
 
-Canceling `start_codex_security_deep_scan` normally stops the caller from
-waiting. Codex 0.174.0 sends the generic reason `MCP request cancelled by caller`.
-The scan continues and the owning thread can rejoin by scan ID.
+The standard Codex MCP client sends a generic cancellation. The caller
+detaches, the scan continues, and its owning thread can rejoin by scan ID.
 
-A custom host waiting for its first scan ID can forward a terminal refusal
-from the owning Codex turn. With the TypeScript MCP SDK, create an
-`AbortController` for the request and pass
-`{ signal: controller.signal }` as the third argument to `client.callTool`.
-If the owning turn emits a `turn.failed` event in `@openai/codex-sdk` with
-a [known policy refusal](../plugins/codex-security/mcp-app/src/native-policy-refusals.ts),
-call `controller.abort(event.error.message)`. The MCP SDK sends the string
-as the reason in `notifications/cancelled`. Wrapping it in an `Error` changes
-the string and prevents an exact match.
-
-The scan stops and records the refusal only when the client sends the exact
-message on the request that created the scan and started its local coordinator.
-Canceling a rejoin leaves the scan running, even after a server restart.
-Once a host has the ID, including after a validation notice, the owner can
-record a confirmed terminal refusal with `fail_codex_security_scan`. Supply
-the scan ID, refusal message and original handoff token when one exists.
+A custom host controlling the owning turn and its pending
+`start_codex_security_deep_scan` call can explicitly forward a terminal
+policy refusal. With the TypeScript MCP SDK, pass `{ signal: controller.signal }`
+to `client.callTool` as its third argument. If the owning turn fails during
+that call, use `controller.abort(event.error.message)` to send the exact
+[recognized message](../plugins/codex-security/mcp-app/src/deep-scan/errors.ts)
+as the cancellation reason. This stops a scan created locally by that request,
+including during setup. Rejoining callers detach on cancellation. Once a host
+has the scan ID, the owner can record a confirmed terminal refusal with
+`fail_codex_security_scan`, supplying the message, scan ID and original
+handoff token if one exists.
 
 ### Worker speed
 

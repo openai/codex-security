@@ -1187,6 +1187,9 @@ export function createCodexSecurityServer(): McpServer {
         };
         const started = await startDeepScanEngine({
           run: begun,
+          initialRequest: begun.created
+            ? abortSignalFromExtra(extra)
+            : undefined,
           registry: deepScanCoordinators,
           store: deepScanStore,
           runWorkbench,
@@ -1224,12 +1227,7 @@ export function createCodexSecurityServer(): McpServer {
               scanId: begun.scanId,
             });
           }
-          const signal = abortSignalFromExtra(extra);
-          if (
-            begun.validationNotice &&
-            projectConfigPath !== undefined &&
-            !signal?.aborted
-          ) {
+          if (begun.validationNotice && projectConfigPath !== undefined) {
             const instructions = `The local Deep Scan continues. Call start_codex_security_deep_scan with only scanId ${begun.scanId} to await the result.`;
             return scanActionResult(
               {
@@ -1241,11 +1239,7 @@ export function createCodexSecurityServer(): McpServer {
               begun.scanId,
             );
           }
-          // Rejoining an expired lease starts a new coordinator for an existing scan.
-          const terminal =
-            begun.created && !joined
-              ? await coordinator.waitForInitialRequest(signal)
-              : await coordinator.wait(signal);
+          const terminal = await coordinator.wait(abortSignalFromExtra(extra));
           result = preparation.completion.result
             ? await preparation.completion.result
             : await completeDeepScan(terminal);
