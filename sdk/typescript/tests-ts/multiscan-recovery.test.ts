@@ -1212,11 +1212,12 @@ describe("multiscan", () => {
       ).rejects.toBe(reason);
       expect(schemas).toHaveLength(1);
       await expect(stage.mock.results.at(-1)?.value).rejects.toBe(reason);
-      expect(resolution.mock.lastCall?.[2]).toBe(controller.signal);
+      const campaignSignal = resolution.mock.lastCall?.[2];
+      expect(campaignSignal?.reason).toBe(reason);
       if (extracting) {
         expect(validation).not.toHaveBeenCalled();
       } else {
-        expect(validation.mock.lastCall?.[1].signal).toBe(controller.signal);
+        expect(validation.mock.lastCall?.[1].signal).toBe(campaignSignal);
       }
       expect(createSecurity).not.toHaveBeenCalled();
       expect(await readFile(ledger)).toEqual(before);

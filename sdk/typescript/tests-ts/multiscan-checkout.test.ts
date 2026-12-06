@@ -339,6 +339,8 @@ describe("multiscan", () => {
       processStartedAt: performance.timeOrigin,
     };
     const replacement = { ...identity, ownerId: "another supervisor" };
+    const progress = mock();
+    let aborted = false;
     const run: SecurityClient["run"] = async (checkout, scan) => {
       expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual({
         ...identity,
@@ -355,11 +357,18 @@ describe("multiscan", () => {
       await rename(lock, join(paths.output, ".lock.stale-interrupted"));
       await mkdir(lock);
       await writeFile(ownerPath, JSON.stringify(replacement));
+      scan?.onWarning?.("Late worker warning");
+      aborted = scan?.signal?.aborted === true;
       return completeRun(checkout, scan);
     };
     await expect(
-      runMultiscan(options(paths, client(run), { maxAttempts: 1 })),
+      runMultiscan(
+        options(paths, client(run), { maxAttempts: 1, onProgress: progress }),
+      ),
     ).rejects.toThrow("no longer holds the output lock");
+    expect(aborted).toBe(true);
+    expect(progress).toHaveBeenCalledTimes(1);
+    expect(progress.mock.calls[0]![0]).toMatchObject({ status: "started" });
     await expect(
       lstat(join(paths.output, "results.jsonl")),
     ).rejects.toMatchObject({ code: "ENOENT" });

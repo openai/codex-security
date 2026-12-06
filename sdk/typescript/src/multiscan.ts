@@ -1,7 +1,7 @@
 import { notify } from "./value.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -273,7 +273,7 @@ export async function runMultiscan(
           lock,
         ),
     );
-    await lock.requireOwner();
+    lock.requireOwner();
     return (await realpath(requestedOutput).catch(() => undefined)) === output
       ? { ...result, resultsPath: join(requestedOutput, "results.jsonl") }
       : result;
@@ -334,6 +334,12 @@ async function runCampaign(
   lock: SupervisorLock,
 ): Promise<MultiscanResult> {
   const { requireOwner } = lock;
+  const publish: NonNullable<MultiscanOptions["onProgress"]> = (event) => {
+    notify(() => {
+      requireOwner();
+      return options.onProgress?.(event);
+    });
+  };
   const ledger = join(output, "results.jsonl");
   await ensureOutputDirectory(join(output, "checkouts"));
   await ensureOutputDirectory(join(output, "artifacts"));
@@ -461,7 +467,7 @@ async function runCampaign(
       if (receipt.status !== "failed" && receipt.warnings?.length) {
         warnings.push({ repository: task.id, warnings: receipt.warnings });
         for (const warning of receipt.warnings) {
-          notifyProgress(options, {
+          publish({
             repository: task.id,
             status: "completed",
             attempt: receipt.attempt,
@@ -536,7 +542,7 @@ async function runCampaign(
       }
       for (let retry = 0; retry < options.maxAttempts; retry += 1) {
         options.signal?.throwIfAborted();
-        await requireOwner();
+        requireOwner();
         let attempt = maxAttempt;
         if (options.recoverScan === undefined) attempt = nextAttempt();
         else if (retry === 0) attempt = recoveryAttempt;
@@ -596,7 +602,7 @@ async function runCampaign(
               if (await lstat(retainedCheckout).catch(undefinedIfMissingFile))
                 checkout = retainedCheckout;
               attemptedResume = true;
-              notifyProgress(options, {
+              publish({
                 repository: task.id,
                 attempt,
                 status: "started",
@@ -606,7 +612,7 @@ async function runCampaign(
                 knowledgeBaseFailure = true;
                 throw knowledge.failure.error;
               }
-              await requireOwner();
+              requireOwner();
               result = await options.recoverScan(scanDir, {
                 ...options,
                 ...(options.maxTotalCostUsd === undefined
@@ -624,7 +630,7 @@ async function runCampaign(
           if (result === undefined) {
             if (options.recoverScan !== undefined) attempt = nextAttempt();
             scanDir = join(artifactRoot, `attempt-${attempt}`);
-            notifyProgress(options, {
+            publish({
               repository: task.id,
               attempt,
               status: "started",
@@ -687,7 +693,7 @@ async function runCampaign(
               .filter(Boolean)
               .join("\n\n");
             operationId ??= randomUUID();
-            await requireOwner();
+            requireOwner();
             result = await security.run(checkout, {
               ...scanSettings,
               knowledgeBaseSnapshot: knowledge?.snapshot,
@@ -712,7 +718,7 @@ async function runCampaign(
               ...observers,
               onWarning: (warning) => {
                 runWarnings.push(warning);
-                notifyProgress(options, {
+                publish({
                   repository: task.id,
                   attempt,
                   status: "started",
@@ -800,7 +806,7 @@ async function runCampaign(
             const file = await open(ledger, "a", 0o600);
             try {
               // The owner may have changed while opening the ledger.
-              await requireOwner();
+              requireOwner();
               await file.writeFile(receiptLine, "utf8");
               await file.sync();
             } finally {
@@ -813,7 +819,7 @@ async function runCampaign(
         if (cleanupRecovery) {
           reportedError = await removeCheckout(checkout, scanDir, lock);
         }
-        notifyProgress(options, {
+        publish({
           repository: task.id,
           attempt,
           status,
@@ -856,13 +862,6 @@ async function runCampaign(
   const rejection = results.find((result) => result.status === "rejected");
   if (rejection?.status === "rejected") throw rejection.reason;
   return summarize();
-}
-
-function notifyProgress(
-  options: MultiscanOptions,
-  event: Parameters<NonNullable<MultiscanOptions["onProgress"]>>[0],
-): void {
-  notify(() => options.onProgress?.(event));
 }
 
 async function recoveryCheckoutPath(
@@ -919,7 +918,7 @@ async function removeCheckout(
           )
         ).equals(expected)
       ) {
-        await lock.requireOwner();
+        lock.requireOwner();
         await rm(checkout, { recursive: true, force: true });
       }
     });
@@ -967,7 +966,7 @@ async function ensureOutputDirectory(path: string): Promise<string> {
 interface SupervisorLock {
   signal: AbortSignal;
   release(): Promise<void>;
-  requireOwner(): Promise<void>;
+  requireOwner(): void;
   mutate(operation: () => Promise<void>): Promise<void>;
 }
 
@@ -1061,10 +1060,16 @@ async function acquireLock(
   }
   activeSupervisors.add(owner);
   const lost = new AbortController();
-  const ownsLock = async () =>
-    (await readFile(ownerPath, "utf8").catch(undefinedIfMissingFile)) === owner;
-  const requireOwner = async () => {
-    if (!(await ownsLock()))
+  const ownsLock = () => {
+    try {
+      return readFileSync(ownerPath, "utf8") === owner;
+    } catch (error) {
+      undefinedIfMissingFile(error as NodeJS.ErrnoException);
+      return false;
+    }
+  };
+  const requireOwner = () => {
+    if (!ownsLock())
       lost.abort(
         new Error("This multiscan supervisor no longer holds the output lock."),
       );
@@ -1083,13 +1088,13 @@ async function acquireLock(
         // Keep uncontended cleanup available after cancellation. A stalled
         // contender must not hold canceled work or its release path alive.
         signal?.throwIfAborted();
-        await requireOwner();
+        requireOwner();
         await delay(25);
       }
     }
     active++;
     try {
-      await requireOwner();
+      requireOwner();
       await operation();
     } finally {
       if (--active === 0) guard.exec("ROLLBACK");
@@ -1116,7 +1121,7 @@ async function acquireLock(
       clearInterval(timer);
       await heartbeat;
       try {
-        if (await ownsLock()) await mutate(() => rm(path, { recursive: true }));
+        if (ownsLock()) await mutate(() => rm(path, { recursive: true }));
       } finally {
         activeSupervisors.delete(owner);
         guard.close();
