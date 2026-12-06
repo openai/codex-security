@@ -228,11 +228,13 @@ with db:
   expect((await store.list({ limit: 50, offset: 0 })).findings).toEqual([
     original,
   ]);
-  using db = new Database(databaseFile(environment), { readonly: true });
-  const repositories = db.query(
-    "SELECT repository_id, finding_id FROM finding_repositories ORDER BY finding_id",
-  );
-  expect(repositories.values()).toEqual([
+  function rows(sql: string) {
+    using db = new Database(databaseFile(environment));
+    return db.query(sql).values();
+  }
+  const repositories =
+    "SELECT repository_id, finding_id FROM finding_repositories ORDER BY finding_id";
+  expect(rows(repositories)).toEqual([
     ["repository-history", original.findingId],
   ]);
   await store.insert([
@@ -242,12 +244,12 @@ with db:
   const update = `from workbench_finding_index import index_findings
 with db:
     index_findings(db, "scan", {"findings": [finding]}, "2026-01-02T00:00:00Z")`;
-  const embeddings = db.query("SELECT COUNT(*) FROM finding_embeddings");
+  const embeddings = "SELECT COUNT(*) FROM finding_embeddings";
   await runWorkbenchPython(environment, update, original);
-  expect(embeddings.values()).toEqual([[1]]);
+  expect(rows(embeddings)).toEqual([[1]]);
   const changed = { ...original, summary: "A newer scan updated this finding" };
   await runWorkbenchPython(environment, update, changed);
-  expect(embeddings.values()).toEqual([[0]]);
+  expect(rows(embeddings)).toEqual([[0]]);
   await expect(
     store.findPotentialDuplicates(original.findingId, {
       allRepositories: true,
@@ -257,7 +259,7 @@ with db:
     changed,
   ]);
   await runWorkbenchPython(environment, update, finding(2));
-  expect(repositories.values()).toEqual([
+  expect(rows(repositories)).toEqual([
     ["repository-history", original.findingId],
     ["repository-history", finding(2).findingId],
   ]);
