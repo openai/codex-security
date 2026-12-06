@@ -5,7 +5,6 @@ from __future__ import annotations
 import sqlite3
 import subprocess
 import uuid
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -18,7 +17,8 @@ from test_workbench_scan_history import (
 from test_workbench_setup_and_migrations import (
     SCHEMA,
     apply_historical_migrations,
-    create_historical_database,
+    apply_migrations,
+    historical_database,
 )
 from workbench_test_support import get_scan, initialize_git_repository, run_workbench, set_triage
 
@@ -29,17 +29,16 @@ def test_revision_preview_receipts_upgrade_without_colliding_with_main(preview_s
     history = [(preview_slot, *migrations[83])]
     if preview_slot == 80:
         history.append((81, *migrations[84]))
-    connection, migrate = create_historical_database(73)
-    with closing(connection):
+    with historical_database(73) as connection:
         apply_historical_migrations(connection, history, "preview-time")
-        migrate(connection)
-        migrate(connection)
+        apply_migrations(connection)
+        apply_migrations(connection)
         rows = {
             row["version"]: (row["name"], row["applied_at"])
             for row in connection.execute("SELECT * FROM schema_migrations WHERE version > 72")
         }
         assert {version: name for version, (name, _) in rows.items()} == {
-            version: migrations[version][0] for version in (81, 82, 83, 84)
+            version: migrations[version][0] for version in migrations if version > 72
         }
         assert rows[83][1] == "preview-time"
         assert (rows[84][1] == "preview-time") is (preview_slot == 80)
