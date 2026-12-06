@@ -21,6 +21,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, TextIO
@@ -2097,15 +2098,11 @@ def _resolve_schema_reference(
     return target
 
 
-def _matches_schema_pattern(pattern: str, value: str) -> bool:
-    # Only Python permits $ before a final newline. Keep escapes and character classes literal.
-    if "$" in pattern and value.endswith("\n"):
-        pattern = re.sub(
-            r"\\.|\[(?:\\.|[^\\\]])*\]|\$",
-            lambda token: r"\Z" if token[0] == "$" else token[0],
-            pattern,
-        )
-    return re.search(pattern, value) is not None
+@cache
+def _schema_pattern(pattern: str) -> re.Pattern[str]:
+    # JSON Schema uses ECMAScript's strict end anchor. Preserve escaped tokens and classes.
+    tokens = r"(\\.|\[(?:\\.|[^\]\\])*\])|\$"
+    return re.compile(re.sub(tokens, lambda match: match[1] or r"\Z", pattern))
 
 
 def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
@@ -2119,7 +2116,7 @@ def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
         and excluded["$comment"] == "invalidSealedDeferredPath"
         and excluded["type"] == "string"
         and isinstance(excluded["pattern"], str)
-        and _matches_schema_pattern(excluded["pattern"], value)
+        and _schema_pattern(excluded["pattern"]).search(value) is not None
     )
 
 
@@ -2170,7 +2167,7 @@ def _validate_schema_node(
             raise ContractError(f"{context}: string is too short")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise ContractError(f"{context}: string is too long")
-        if "pattern" in schema and not _matches_schema_pattern(schema["pattern"], value):
+        if "pattern" in schema and not _schema_pattern(schema["pattern"]).search(value):
             raise ContractError(f"{context}: string does not match schema pattern")
         if _matches_sealed_path_exclusion(value, schema.get("oneOf")):
             raise ContractError(f"{context}: string matches excluded schema pattern")
