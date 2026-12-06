@@ -1335,7 +1335,7 @@ test.each([
                 : {};
             const expected = structuredClone(routing);
             if (selection === "gateway") {
-              expect(providerConfig["model_providers"]).toEqual(
+              expect<unknown>(providerConfig["model_providers"]).toEqual(
                 expected["model_providers"],
               );
               expect(options.env!["HF_TOKEN"]).toBeUndefined();
