@@ -2137,8 +2137,14 @@ def change_repository_metadata(
 
     original_stat = Path.stat
     original_statvfs = getattr(target_state.os, "statvfs", None)
+    original_uuid = target_state._darwin_volume_uuid
     original_birth = target_state._repository_birth_time_ns
     objects = repository / ".git" / "objects"
+    changed_volume = {
+        "filesystem": objects,
+        "common-filesystem": repository / ".git",
+        "target-filesystem": repository,
+    }.get(change)
 
     class ChangedMetadata:
         def __init__(self, metadata: Any, name: str) -> None:
@@ -2160,12 +2166,10 @@ def change_repository_metadata(
 
     def filesystem(path: Path) -> Any:
         result = original_statvfs(path) if original_statvfs else SimpleNamespace(f_fsid=1)
-        return (
-            ChangedMetadata(result, "f_fsid")
-            if change in ("filesystem", "common-filesystem")
-            and Path(path) == (objects if change == "filesystem" else repository / ".git")
-            else result
-        )
+        return ChangedMetadata(result, "f_fsid") if Path(path) == changed_volume else result
+
+    def volume_uuid(path: Path) -> str | None:
+        return "ab" * 16 if path == changed_volume else original_uuid(path)
 
     def birth(path: str, value: Any) -> int | None:
         result = original_birth(path, value)
@@ -2177,9 +2181,44 @@ def change_repository_metadata(
 
     monkeypatch.setattr(Path, "stat", metadata)
     monkeypatch.setattr(target_state.os, "statvfs", filesystem, raising=False)
+    monkeypatch.setattr(target_state, "_darwin_volume_uuid", volume_uuid)
     monkeypatch.setattr(target_state, "_repository_birth_time_ns", birth)
 
 
+@pytest.mark.native_macos
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume identity")
+@pytest.mark.parametrize("replacement", (None, "birth", "target-filesystem"))
+def test_macos_recovers_linked_diff_scan_after_v2_device_renumbering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str | None
+) -> None:
+    import workbench_target_state as target_state
+
+    repository, linked, base = linked_checkouts(tmp_path)
+    (linked / "README.md").write_text("updated fixture\n")
+    git_in(linked, "commit", "-qam", "Update fixture")
+    target = {"kind": "refs", "base": base, "head": "HEAD", "paths": []}
+    state = tmp_path / "state"
+    launch = partial(
+        create_cli_scan, state, tmp_path / "results", linked, target=target, complete=False
+    )
+    with monkeypatch.context() as legacy:
+        legacy.setattr(target_state, "_darwin_volume_uuid", lambda _: None)
+        first = launch()
+    change_repository_metadata(monkeypatch, tmp_path, "device")
+    if replacement:
+        path = repository if replacement == "birth" else linked
+        change_repository_metadata(monkeypatch, path, replacement)
+        with pytest.raises(SystemExit, match="no longer matches"):
+            launch()
+        return
+    list_scans = partial(call_workbench, state, "list-scans", "--repository", str(linked))
+    assert [row["scanId"] for row in list_scans()["scans"]] == [first["scanId"]]
+    second = launch()
+    change_repository_metadata(monkeypatch, tmp_path, "device")
+    assert {row["scanId"] for row in list_scans()["scans"]} == {first["scanId"], second["scanId"]}
+
+
+@pytest.mark.native_macos
 @pytest.mark.parametrize(
     "change",
     (
@@ -2189,11 +2228,12 @@ def change_repository_metadata(
         "foreign-strong-device",
         "filesystem",
         "common-filesystem",
+        "target-filesystem",
         "inode",
         "birth",
     ),
 )
-def test_repository_history_distinguishes_linux_remount_from_replacement(
+def test_repository_history_distinguishes_remount_from_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
 
@@ -2208,7 +2248,9 @@ def test_repository_history_distinguishes_linux_remount_from_replacement(
         connection.row_factory = sqlite3.Row
         if change == "legacy-device":
             connection.execute("UPDATE security_targets SET repository_identity=NULL")
-            connection.execute("UPDATE scans SET repository_generation=NULL")
+            connection.execute(
+                "UPDATE scans SET repository_generation=NULL, target_volume_uuid=NULL"
+            )
         if change == "stored-legacy-device":
             identity = target_state._repository_identity_details(repository)
             assert identity is not None
@@ -2247,12 +2289,17 @@ def test_repository_history_distinguishes_linux_remount_from_replacement(
             0
         ]
         changes = connection.total_changes
-        preserved = (
-            change in ("device", "legacy-device", "stored-legacy-device")
-            and sys.platform == "linux"
-            or change in ("filesystem", "common-filesystem")
-            and sys.platform != "linux"
-        )
+        if sys.platform == "darwin":
+            preserved = change in ("device", "stored-legacy-device")
+        elif sys.platform == "linux":
+            preserved = change in (
+                "device",
+                "legacy-device",
+                "stored-legacy-device",
+                "target-filesystem",
+            )
+        else:
+            preserved = change in ("filesystem", "common-filesystem", "target-filesystem")
         assert [row["scanId"] for row in history.list_scans(connection, args)["scans"]] == (
             [scan["scanId"]] if preserved else []
         )
@@ -2272,6 +2319,23 @@ def test_repository_history_distinguishes_linux_remount_from_replacement(
         )
 
 
+def reset_generation_migration(connection: sqlite3.Connection) -> None:
+    if sys.platform == "darwin":
+        connection.execute("ALTER TABLE scans DROP COLUMN target_volume_uuid")
+        migration = "stabilize macOS repository generations"
+    else:
+        migration = "stabilize Linux repository generations"
+    connection.execute("DELETE FROM schema_migrations WHERE name = ?", (migration,))
+
+
+def v2_scan_rows(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = [dict(row) for row in connection.execute("SELECT * FROM scans ORDER BY id")]
+    for row in rows:
+        row.pop("target_volume_uuid", None)
+    return rows
+
+
+@pytest.mark.native_macos
 @pytest.mark.parametrize("remounted_before_upgrade", (False, True))
 @pytest.mark.parametrize("stored_binding", (False, True))
 def test_repository_generation_upgrade_requires_the_original_v2_digest(
@@ -2297,15 +2361,13 @@ def test_repository_generation_upgrade_requires_the_original_v2_digest(
             (previous if stored_binding else None,),
         )
         connection.execute("UPDATE scans SET repository_generation=?", (previous,))
-        connection.execute(
-            "DELETE FROM schema_migrations WHERE name = ?",
-            ("stabilize Linux repository generations",),
-        )
         before = dict(connection.execute("SELECT * FROM scans").fetchone())
+        reset_generation_migration(connection)
         if remounted_before_upgrade:
             change_repository_metadata(monkeypatch, repository, "device")
         workbench.apply_migrations(connection)
-        expected = previous if remounted_before_upgrade else identity.value
+        recovered = not remounted_before_upgrade or sys.platform == "darwin"
+        expected = identity.value if recovered else previous
         assert connection.execute("SELECT repository_identity FROM security_targets").fetchone()[
             0
         ] == (expected if stored_binding else None)
@@ -2313,7 +2375,7 @@ def test_repository_generation_upgrade_requires_the_original_v2_digest(
             **before,
             "repository_generation": expected,
         }
-        if remounted_before_upgrade:
+        if not recovered:
             with pytest.raises(SystemExit, match="no longer matches"):
                 target_state.ensure_security_target(connection, str(repository))
         else:
@@ -2323,6 +2385,7 @@ def test_repository_generation_upgrade_requires_the_original_v2_digest(
             )
 
 
+@pytest.mark.native_macos
 @pytest.mark.parametrize("historical_scan", (False, True))
 @pytest.mark.parametrize("binding", ("authenticated", "unmatched", "remounted"))
 def test_repository_generation_migration_preserves_null_history(
@@ -2349,11 +2412,8 @@ def test_repository_generation_migration_preserves_null_history(
             previous = "repository_sha256_" + "0" * 64
         connection.execute("UPDATE security_targets SET repository_identity=?", (previous,))
         connection.execute("UPDATE scans SET repository_generation=NULL")
-        connection.execute(
-            "DELETE FROM schema_migrations WHERE name = ?",
-            ("stabilize Linux repository generations",),
-        )
-        before = [dict(row) for row in connection.execute("SELECT * FROM scans")]
+        reset_generation_migration(connection)
+        before = v2_scan_rows(connection)
         if binding == "authenticated":
             scope = target_state.RepositoryIdentityCache(connection).scope(target_id)
             assert all(scope.contains(row) for row in before)
@@ -2365,7 +2425,7 @@ def test_repository_generation_migration_preserves_null_history(
             connection.execute("SELECT repository_identity FROM security_targets").fetchone()[0]
             == expected
         )
-        assert [dict(row) for row in connection.execute("SELECT * FROM scans")] == before
+        assert v2_scan_rows(connection) == before
         assert (
             connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
             == workbench.MIGRATIONS[-1][0]
@@ -2396,6 +2456,7 @@ def test_repository_generation_migration_preserves_null_history(
             assert target_state.ensure_security_target(connection, str(repository)) == target_id
 
 
+@pytest.mark.native_macos
 def test_repository_generation_migration_is_atomic_and_preserves_shared_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2421,12 +2482,9 @@ def test_repository_generation_migration_is_atomic_and_preserves_shared_history(
         connection.execute(
             "UPDATE scans SET repository_generation=NULL WHERE id=?", (legacy["scanId"],)
         )
-        connection.execute(
-            "DELETE FROM schema_migrations WHERE name = ?",
-            ("stabilize Linux repository generations",),
-        )
+        reset_generation_migration(connection)
         connection.commit()
-        before = [dict(row) for row in connection.execute("SELECT * FROM scans ORDER BY id")]
+        before = v2_scan_rows(connection)
         dump = list(connection.iterdump())
         target_updates = []
 
@@ -2445,9 +2503,7 @@ def test_repository_generation_migration_is_atomic_and_preserves_shared_history(
                 else sqlite3.SQLITE_OK
             )
 
-        # Only Linux converts the v2 format; other platforms still record the
-        # semantic migration without changing their existing generations.
-        if sys.platform == "linux":
+        if sys.platform in ("linux", "darwin"):
             connection.set_authorizer(deny_generation_update)
             with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
                 workbench.apply_migrations(connection)
@@ -2461,7 +2517,7 @@ def test_repository_generation_migration_is_atomic_and_preserves_shared_history(
         assert {
             row[0] for row in connection.execute("SELECT repository_identity FROM security_targets")
         } == {identity.value}
-        assert [dict(row) for row in connection.execute("SELECT * FROM scans ORDER BY id")] == [
+        assert v2_scan_rows(connection) == [
             {
                 **row,
                 "repository_generation": None if row["id"] == legacy["scanId"] else identity.value,
@@ -2522,6 +2578,7 @@ def test_repository_generation_migration_keeps_released_null_history_local(
         assert after["id"] == scan["scanId"]
 
 
+@pytest.mark.native_macos
 @pytest.mark.parametrize(
     "alias_binding", ("unsaved", "stale", "current", "legacy", "unbound-owner")
 )
@@ -2567,10 +2624,7 @@ def test_repository_generation_returns_after_offline_migration(
                 "UPDATE security_targets SET repository_identity=NULL WHERE current_path=?",
                 (str(repository),),
             )
-        connection.execute(
-            "DELETE FROM schema_migrations WHERE name = ?",
-            ("stabilize Linux repository generations",),
-        )
+        reset_generation_migration(connection)
         offline = tmp_path / "offline"
         repository.rename(offline)
         workbench.apply_migrations(connection)
@@ -2623,7 +2677,7 @@ def test_repository_generation_returns_after_offline_migration(
         assert {
             row[0] for row in connection.execute("SELECT repository_generation FROM scans")
         } == ({identity.value, None} if alias_binding == "legacy" else {identity.value})
-        if sys.platform == "linux":
+        if sys.platform in ("linux", "darwin"):
             change_repository_metadata(monkeypatch, repository, "device")
         updated = connection.execute("SELECT * FROM scans WHERE id=?", (scan["scanId"],)).fetchone()
         target_state.require_scan_checkout_owner(connection, updated)

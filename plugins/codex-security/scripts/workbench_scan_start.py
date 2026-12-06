@@ -20,6 +20,7 @@ from typing import Any
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import workbench_target_state
 from filesystem_identity import serialize_filesystem_identity
 from finalize_scan_contract import write_scan_local_bytes
 from workbench.storage import (
@@ -440,6 +441,9 @@ def insert_running_scan(
     hosted: bool = False,
 ) -> str:
     revision = target_identity[0]
+    target_volume_uuid = None
+    if sys.platform == "darwin" and repository_generation is not None:
+        target_volume_uuid = workbench_target_state._darwin_volume_uuid(target)
     native_scan = scan_dir is None
     user_context = optional_text(workspace["user_context"])
     try:
@@ -457,12 +461,12 @@ def insert_running_scan(
         INSERT INTO scans (
             id, workspace_id, target_id, repository_generation, target_path,
             target_revision, target_snapshot_digest,
-            target_device, target_inode, source_scopes_json, scope, mode, user_context,
+            target_device, target_inode, target_volume_uuid, source_scopes_json, scope, mode, user_context,
             deep_scan_owner_thread_id, diff_target_kind, diff_base_revision,
             diff_head_revision, diff_content_digest, target_summary, scan_dir, model,
             reasoning_effort, status, phase, handoff_status, started_at, created_at, updated_at,
             launch_surface, launch_package_version, launch_plugin_version, launch_kind
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
             'running', ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
@@ -472,6 +476,7 @@ def insert_running_scan(
             repository_generation,
             str(target),
             *target_identity,
+            target_volume_uuid,
             json.dumps(source_scopes, allow_nan=False, separators=(",", ":"), sort_keys=True),
             scope,
             workspace["default_mode"],

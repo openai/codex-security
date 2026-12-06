@@ -11,6 +11,7 @@ import re
 import sqlite3
 import stat
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -196,6 +197,50 @@ def _linux_repository_birth_time_ns(path: str) -> int | None:
     return birth_time_ns if birth_time_ns > 0 else None
 
 
+class _DarwinAttrList(ctypes.Structure):
+    # struct attrlist in Darwin's <sys/attr.h>.
+    _fields_ = (
+        ("bitmapcount", ctypes.c_uint16),
+        ("reserved", ctypes.c_uint16),
+        ("commonattr", ctypes.c_uint32),
+        ("volattr", ctypes.c_uint32),
+        ("dirattr", ctypes.c_uint32),
+        ("fileattr", ctypes.c_uint32),
+        ("forkattr", ctypes.c_uint32),
+    )
+
+
+class _DarwinVolumeUUID(ctypes.Structure):
+    _fields_ = (("length", ctypes.c_uint32), ("uuid", ctypes.c_ubyte * 16))
+
+
+def _darwin_volume_uuid(path: Path) -> str | None:
+    """Read the UUID of the volume containing path using getattrlist(2)."""
+    attr_vol_info = 0x80000000
+    attr_vol_uuid = 0x00040000
+    attributes = _DarwinAttrList(bitmapcount=5, volattr=attr_vol_info | attr_vol_uuid)
+    result = _DarwinVolumeUUID()
+    size = ctypes.sizeof(result)
+    try:
+        getattrlist = ctypes.CDLL(None).getattrlist
+        getattrlist.argtypes = (
+            ctypes.c_char_p,
+            ctypes.POINTER(_DarwinAttrList),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_ulong,
+        )
+        getattrlist.restype = ctypes.c_int
+        status = getattrlist(
+            os.fsencode(path), ctypes.byref(attributes), ctypes.byref(result), size, 0
+        )
+    except (AttributeError, OSError):
+        return None
+    if status != 0 or result.length != size or not any(result.uuid):
+        return None
+    return bytes(result.uuid).hex()
+
+
 def _repository_birth_time_ns(path: str, metadata: os.stat_result) -> int | None:
     birth_time_ns = getattr(metadata, "st_birthtime_ns", None)
     if birth_time_ns is not None:
@@ -220,6 +265,8 @@ class GitRepositoryIdentity:
     birth_time_ns: int
     object_birth_time_ns: int
     previous_value: str | None = None
+    common_volume_uuid: str | None = None
+    previous_device: int | str | None = None
 
     @property
     def legacy_value(self) -> str:
@@ -255,7 +302,9 @@ def same_repository_worktree(before: Path, after: Path) -> bool:
     )
 
 
-def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | None:
+def _repository_identity_details(
+    target: Path | str, *, saved_devices: Iterable[tuple[str, int]] = ()
+) -> GitRepositoryIdentity | None:
     target = Path(target)
     location = _repository_worktree_location(target)
     if location is None:
@@ -280,15 +329,21 @@ def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | 
         return None
     device = serialize_filesystem_identity(metadata.st_dev)
     inode = serialize_filesystem_identity(metadata.st_ino)
-    material = (
-        f"git-generation-v2\0{canonical_directory}\0{device}\0{inode}\0"
-        f"{birth_time_ns}\0{object_directory}\0"
-        f"{serialize_filesystem_identity(object_metadata.st_dev)}\0"
-        f"{serialize_filesystem_identity(object_metadata.st_ino)}\0"
-        f"{object_birth_time_ns}\0{relative}"
-    )
+    object_device = serialize_filesystem_identity(object_metadata.st_dev)
+    object_inode = serialize_filesystem_identity(object_metadata.st_ino)
+
+    def generation(version: int, common_id: int | str, objects_id: int | str) -> str:
+        return _identity_digest(
+            f"git-generation-v{version}\0{canonical_directory}\0{common_id}\0{inode}\0"
+            f"{birth_time_ns}\0{object_directory}\0{objects_id}\0{object_inode}\0"
+            f"{object_birth_time_ns}\0{relative}",
+            "repository_sha256_" if version == 2 else "repository_v3_sha256_",
+        )
+
     previous_value = None
-    value = _identity_digest(material)
+    previous_device = None
+    common_uuid = None
+    value = generation(2, device, object_device)
     if sys.platform == "linux":
         try:
             common_filesystem = os.statvfs(common_directory).f_fsid
@@ -296,13 +351,22 @@ def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | 
         except OSError:
             return None
         previous_value = value
-        value = _identity_digest(
-            f"git-generation-v3\0{canonical_directory}\0{common_filesystem}\0{inode}\0"
-            f"{birth_time_ns}\0{object_directory}\0{object_filesystem}\0"
-            f"{serialize_filesystem_identity(object_metadata.st_ino)}\0"
-            f"{object_birth_time_ns}\0{relative}",
-            "repository_v3_sha256_",
-        )
+        value = generation(3, common_filesystem, object_filesystem)
+    elif sys.platform == "darwin":
+        common_uuid = _darwin_volume_uuid(common_directory)
+        object_uuid = _darwin_volume_uuid(object_directory)
+        if common_uuid and object_uuid:
+            previous_value = value
+            previous_device = device
+            value = generation(3, common_uuid, object_uuid)
+            if common_uuid == object_uuid and device == object_device:
+                # A scan on the same volume recorded its old device. Authenticate
+                # that candidate against the complete digest of both Git directories.
+                for saved_generation, saved_device in saved_devices:
+                    if generation(2, saved_device, saved_device) == saved_generation:
+                        previous_value = saved_generation
+                        previous_device = saved_device
+                        break
     return GitRepositoryIdentity(
         value,
         relative,
@@ -312,6 +376,8 @@ def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | 
         birth_time_ns,
         object_birth_time_ns,
         previous_value,
+        common_uuid,
+        previous_device,
     )
 
 
@@ -369,6 +435,7 @@ class RepositoryTargetState:
     has_historical_scans: bool = False
     missing: bool = False
     previous_generation: str | None = None
+    target_volume_uuid: str | None = None
 
     @property
     def live_identity(self) -> str | None:
@@ -429,9 +496,31 @@ def _inspect_repository_target(
         return RepositoryTargetState(
             target_id, target_path, stored_identity, resolved_path=resolved_path
         )
-    repository = _repository_identity_details(target)
     if scan_columns is None:
         scan_columns = {row["name"] for row in connection.execute("PRAGMA table_info(scans)")}
+    saved_devices = []
+    if (
+        sys.platform == "darwin"
+        and {"target_device", "repository_generation"} <= scan_columns
+        and (stored_identity is None or str(stored_identity).startswith("repository_sha256_"))
+    ):
+        # A linked worktree may be accessing shared history for the first time.
+        older_generations = (
+            "repository_generation GLOB 'repository_sha256_*'"
+            if stored_identity is None
+            else "repository_generation = ?"
+        )
+        saved_devices = connection.execute(
+            "SELECT DISTINCT repository_generation, target_device FROM scans "
+            f"WHERE {older_generations} AND typeof(target_device) = 'integer'",
+            () if stored_identity is None else (stored_identity,),
+        ).fetchall()
+    repository = (
+        _repository_identity_details(target, saved_devices=saved_devices)
+        if saved_devices
+        else _repository_identity_details(target)
+    )
+    volume_uuid = _darwin_volume_uuid(target) if sys.platform == "darwin" else None
     historical_scan = False
     recorded_owner = False
     malformed_owner = False
@@ -472,9 +561,11 @@ def _inspect_repository_target(
                 ", started_at, created_at" if {"started_at", "created_at"} <= scan_columns else ""
             )
             revisions = ", target_revision" if "target_revision" in scan_columns else ""
+            volume = "target_volume_uuid" if "target_volume_uuid" in scan_columns else "NULL"
             scans = connection.execute(
                 f"""
-                SELECT target_device, target_inode{timestamps}{revisions} FROM scans
+                SELECT target_device, target_inode{timestamps}{revisions},
+                       {volume} AS target_volume_uuid FROM scans
                 WHERE target_id = ? OR target_path = ?
                 """,
                 (target_id, target_path),
@@ -498,7 +589,16 @@ def _inspect_repository_target(
                     strict_owner_matches = False
                     continue
                 recorded_owner = True
-                if not stored_filesystem_identity_matches(device, metadata.st_dev):
+                device_matches = stored_filesystem_identity_matches(device, metadata.st_dev)
+                if scan["target_volume_uuid"] is not None:
+                    device_matches = scan["target_volume_uuid"] == volume_uuid
+                elif (
+                    repository is not None
+                    and device == repository.previous_device
+                    and recorded_generations == {repository.previous_value}
+                ):
+                    device_matches = volume_uuid == repository.common_volume_uuid
+                if not device_matches:
                     strict_owner_matches = False
                     mismatch = mismatch or sys.platform != "linux"
                 if not stored_filesystem_identity_matches(inode, metadata.st_ino):
@@ -564,6 +664,7 @@ def _inspect_repository_target(
         generation_predates_history,
         historical_scan,
         previous_generation=previous_generation,
+        target_volume_uuid=volume_uuid if "target_volume_uuid" in scan_columns else None,
     )
 
 
@@ -764,10 +865,8 @@ def require_scan_checkout_owner(connection: sqlite3.Connection, scan: sqlite3.Ro
         raise SystemExit("The saved scan no longer matches the selected repository checkout.")
 
 
-def upgrade_linux_repository_generations(connection: sqlite3.Connection) -> None:
-    """Convert only old digests authenticated before their device evidence changes."""
-    if sys.platform != "linux":
-        return
+def upgrade_repository_generations(connection: sqlite3.Connection) -> None:
+    """Convert old digests authenticated against an existing checkout."""
     targets = connection.execute(
         "SELECT id, current_path, repository_identity FROM security_targets "
         "WHERE repository_identity GLOB 'repository_sha256_*' OR EXISTS ("
@@ -797,6 +896,37 @@ def _upgrade_repository_generation(
         or not state.strict_owner_matches
     ):
         return state
+    if identity.common_volume_uuid is not None:
+        if state.target_volume_uuid is None:
+            return state
+        # The checkout itself may be on a different volume from its Git directories.
+        connection.execute(
+            "UPDATE scans SET target_volume_uuid = ? WHERE (target_id = ? OR target_path = ?) "
+            "AND target_volume_uuid IS NULL",
+            (state.target_volume_uuid, state.target_id, state.target_path),
+        )
+        if state.previous_generation is not None:
+            # Worktrees sharing the v2 digest and its Git device were on the
+            # common volume, even if they are now offline. Include earlier scans
+            # of those same checkouts without assigning them a generation.
+            connection.execute(
+                """
+                UPDATE scans SET target_volume_uuid = ?
+                WHERE target_volume_uuid IS NULL AND target_device = ?
+                  AND (repository_generation = ? OR repository_generation IS NULL)
+                  AND (target_path, target_inode) IN (
+                      SELECT target_path, target_inode FROM scans
+                      WHERE repository_generation = ? AND target_device = ?
+                  )
+                """,
+                (
+                    identity.common_volume_uuid,
+                    identity.previous_device,
+                    identity.previous_value,
+                    identity.previous_value,
+                    identity.previous_device,
+                ),
+            )
     connection.execute(
         "UPDATE security_targets SET repository_identity = ? WHERE repository_identity = ?",
         (identity.value, identity.previous_value),

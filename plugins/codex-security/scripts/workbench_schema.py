@@ -3,6 +3,7 @@
 import argparse
 import json
 import sqlite3
+import sys
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
@@ -131,10 +132,10 @@ def apply_migrations(
                     connection.execute(statement)
                 if version == 38:
                     migrate_finding_workflow_results(connection)
-                elif version == 68:
-                    from workbench_target_state import upgrade_linux_repository_generations
+                elif (version, sys.platform) in ((68, "linux"), (83, "darwin")):
+                    from workbench_target_state import upgrade_repository_generations
 
-                    upgrade_linux_repository_generations(connection)
+                    upgrade_repository_generations(connection)
             if version not in applied:
                 connection.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",

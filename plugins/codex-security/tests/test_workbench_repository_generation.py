@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import ctypes
 import os
+import plistlib
 import struct
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from workbench_test_support import add_detached_worktree, git_in, initialize_git_repository
@@ -114,6 +118,19 @@ def test_recycled_common_directory_inode_changes_generation(tmp_path, workbench_
     assert generation
     birth += 1
     assert state.repository_identity(target) != generation
+
+
+@pytest.mark.native_macos
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin getattrlist")
+def test_darwin_volume_uuid_matches_diskutil_for_nested_path(workbench_api, tmp_path):
+    import workbench_target_state as state
+
+    volume = Path("/System/Volumes/Data")
+    if not volume.is_dir():
+        pytest.skip("requires the macOS Data volume")
+    info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", volume]))
+    assert state._darwin_volume_uuid(volume / "Users") == UUID(info["VolumeUUID"]).hex
+    assert state._darwin_volume_uuid(tmp_path / "missing") is None
 
 
 def test_windows_birth_time_supports_legacy_and_modern_stat(workbench_api, monkeypatch):
