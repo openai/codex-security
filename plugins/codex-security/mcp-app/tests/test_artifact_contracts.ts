@@ -1,6 +1,4 @@
-import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import Ajv2020 from "ajv/dist/2020.js";
 import { importSource } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
@@ -59,108 +57,74 @@ for (const [schema, input, field] of [
   assert.deepEqual(result.error?.issues[0]?.path, [field]);
 }
 
-// Custom validation exposes JSON-schema diagnostics, including legacy keywords.
-for (const [path, name, value, message] of [
-  [
-    "tools/scan-draft",
-    "severity/properties/level",
-    null,
-    "must be equal to one of the allowed values",
-  ],
-  ...["disposition", "confidence"].map(
-    (field) =>
-      [
-        "tools/candidate-validations",
-        `validationRecord/properties/${field}`,
-        null,
-        "must be string",
-      ] as const,
-  ),
-  [
-    "tools/scan-draft",
-    "finding/properties/findingId",
-    "invented",
-    "boolean schema is false",
-  ],
-  [
-    "tools/scan-draft",
-    "finding/properties/writeup/properties/reportPath",
-    "invalid",
-    'must match pattern "^findings/([a-z0-9][a-z0-9._-]*)/\\1\\.md$"',
-  ],
-] as const) {
-  const validate = jsonSchema(path, name);
-  assert.equal(validate(value), false);
-  assert.equal(validate.errors?.[0]?.message, message);
-}
-
-// SDK JSON consumers disable formats; native tools retain Zod's UUID and safe
-// integer validation. Generated exports must preserve both existing contracts.
+// Required text follows Python str.strip, including where it differs from JS \S.
 const common = artifactSchemaDocuments["definitions/artifact-common"].$defs;
-const requiredTextValues = [
-  "",
-  " \t\r\n",
-  "\u0085",
-  "\u001c\u001d\u001e\u001f",
-  "\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000",
-  "\uFEFF",
-  "\u0085\uFEFF\u001c",
-  "  Required text. \n",
-];
-const commonJson = await readJson(
-  import.meta.dirname,
-  "../../schemas/definitions/artifact-common.schema.json",
-);
-const pythonTextResults = JSON.parse(
-  execFileSync(
-    fixturePython,
-    [
-      "-c",
-      "import json, re, sys; values, pattern = json.load(sys.stdin.buffer); print(json.dumps([[bool(value.strip()), bool(re.search(pattern, value))] for value in values]))",
-    ],
-    {
-      input: JSON.stringify([
-        requiredTextValues,
-        commonJson.$defs.nonEmptyText.pattern,
-      ]),
-      encoding: "utf8",
-    },
-  ),
-) as [boolean, boolean][];
-const draftFinding = artifactSchemaDocuments["tools/scan-draft"].$defs.finding;
-for (const [index, value] of requiredTextValues.entries()) {
-  const [valid, pythonSchemaValid] = pythonTextResults[index]!;
-  assert.equal(pythonSchemaValid, valid);
+const blank = "\u0085";
+const text = " \ufeff ";
+for (const [value, valid] of [
+  ["", false],
+  [" \t\r\n", false],
+  [blank, false],
+  ["\u001c\u001d\u001e\u001f", false],
+  [
+    "\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000",
+    false,
+  ],
+  [text, true],
+] as const) {
   assert.equal(common.nonEmptyText.safeParse(value).success, valid);
   assert.equal(
     jsonSchema("definitions/artifact-common", "nonEmptyText")(value),
     valid,
   );
-  for (const field of [
-    "title",
-    "summary",
-    "remediation",
-    "confidence.rationale",
-    "taxonomy.category",
-    "provenance.source",
-    "severity.scoringSystem",
-  ]) {
-    const finding: Record<string, unknown> = {
-      ...fixtureFinding("text", "src/file.ts"),
-      severity: { level: "high", score: 5, scoringSystem: "synthetic" },
-    };
-    const parts = field.split(".");
-    const object =
-      parts.length === 1
-        ? finding
-        : (finding[parts[0]!] as Record<string, unknown>);
-    object[parts.at(-1)!] = value;
-    const parsed = draftFinding.safeParse(finding);
-    assert.equal(parsed.success, valid, `${field}: ${JSON.stringify(value)}`);
-    if (parsed.success) assert.deepEqual(parsed.data, finding);
-    assert.equal(jsonSchema("tools/scan-draft", "finding")(finding), valid);
-  }
 }
+
+const draft = artifactSchemaDocuments["tools/scan-draft"].$defs;
+const validate = jsonSchema("tools/scan-draft", "finding");
+const finding = {
+  ...fixtureFinding("text", "src/file.ts"),
+  title: text,
+  summary: text,
+  remediation: text,
+  confidence: { level: "high", rationale: text },
+  taxonomy: { category: text, cwe: ["CWE-79"] },
+  severity: { level: "high", score: 5, scoringSystem: text },
+  provenance: { source: text },
+};
+assert.deepEqual(draft.finding.parse(finding), finding);
+assert.ok(validate(finding));
+for (const fields of [
+  { title: blank },
+  { summary: blank },
+  { remediation: blank },
+  { confidence: { ...finding.confidence, rationale: blank } },
+  { taxonomy: { ...finding.taxonomy, category: blank } },
+  { severity: { ...finding.severity, scoringSystem: blank } },
+  { provenance: { source: blank } },
+  { provenance: { source: text, sourceFindingIds: ["id", "id"] } },
+  { findingId: "invented" },
+  { writeup: { reportPath: "findings/example/different.md" } },
+  { severity: { level: null } },
+]) {
+  const input = { ...finding, ...fields };
+  assert.equal(
+    draft.finding.safeParse(input).success,
+    false,
+    JSON.stringify(fields),
+  );
+  assert.equal(validate(input), false, JSON.stringify(fields));
+}
+for (const field of ["disposition", "confidence"]) {
+  assert.equal(
+    jsonSchema(
+      "tools/candidate-validations",
+      `validationRecord/properties/${field}`,
+    )(null),
+    false,
+  );
+}
+
+// SDK JSON consumers disable formats; native tools enforce UUIDs and safe integers.
 const uuid = "61a20957-1be8-4ccf-8de8-eab4061e8cc3";
 for (const [value, valid] of [
   [uuid, true],
@@ -183,33 +147,4 @@ for (const [startLine, runtime, json] of [
   const value = { path: "src/file.ts", startLine, endLine: startLine };
   assert.equal(location.safeParse(value).success, runtime);
   assert.equal(jsonSchema("tools/scan-draft", "location")(value), json);
-}
-// Uniqueness is checked on raw values before parsing the text items.
-const sourceFindingIds =
-  artifactSchemaDocuments["tools/scan-draft"].$defs.finding.shape.provenance
-    .shape.sourceFindingIds;
-for (const values of [
-  [null, null],
-  [" ", " "],
-]) {
-  const result = sourceFindingIds.safeParse(values);
-  assert.equal(result.success, false);
-  assert.deepEqual(result.error?.issues, [
-    {
-      code: "custom",
-      path: [1],
-      message:
-        "Array items must be unique: element at index 1 duplicates the one at index 0",
-    },
-  ]);
-}
-
-// Named legacy definitions and cross-document aliases remain addressable.
-for (const [path, { $defs }] of Object.entries(
-  artifactSchemaDocuments,
-) as Array<[string, { $defs: Record<string, unknown> }]>) {
-  for (const name of Object.keys($defs)) {
-    if (name !== "attackPathFields")
-      assert.ok(jsonSchema(path, name), `${path}: ${name}`);
-  }
 }

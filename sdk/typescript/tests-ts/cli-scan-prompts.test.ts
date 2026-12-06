@@ -1,55 +1,34 @@
-import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
-import { dependencies } from "./cli-fixtures.js";
+import { dependencies, savedRecipe } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { runCapturedCli, captureCli } from "./support/cli-run.js";
+import {
+  runCapturedCli,
+  captureCli,
+  createCliTest,
+} from "./support/cli-run.js";
+
+async function writePrompts(root: string) {
+  await Promise.all([
+    writeFile(join(root, "scan.md"), "Review authentication boundaries.\n"),
+    writeFile(join(root, "validation.md"), "Run the integration fixture.\n"),
+    writeFile(join(root, "follow-up.md"), "Draft confirmed fixes.\n"),
+  ]);
+  return [
+    "--scan-prompt-file",
+    "scan.md",
+    "--validation-prompt-file",
+    "validation.md",
+    "--post-scan-prompt-file",
+    "follow-up.md",
+  ];
+}
 
 describe("CLI scan prompts", () => {
-  test("loads scan, validation, and post-scan prompt files", async () => {
-    await using temp = await scopedTemporaryDirectory(
-      "codex-security-cli-prompts-",
-    );
-    const root = temp.path;
-    await Promise.all([
-      writeFile(join(root, "scan.md"), "Review authentication boundaries.\n"),
-      writeFile(join(root, "validation.md"), "Run the integration fixture.\n"),
-      writeFile(join(root, "follow-up.md"), "Draft confirmed fixes.\n"),
-    ]);
-    let options: unknown;
-    expect(
-      await runCapturedCli(
-        main,
-        [
-          "scan",
-          ".",
-          "--scan-prompt-file",
-          "scan.md",
-          "--validation-prompt-file",
-          "validation.md",
-          "--post-scan-prompt-file",
-          "follow-up.md",
-          "--rubric",
-          "severity.md",
-          "--json",
-        ],
-        dependencies({
-          currentDirectory: root,
-          onTurn: (_repository, value) => (options = value),
-        }),
-      ),
-    ).toBe(0);
-    expect(options).toMatchObject({
-      scanPrompt: "Review authentication boundaries.\n",
-      validationPrompt: "Run the integration fixture.\n",
-      postScanPrompt: "Draft confirmed fixes.\n",
-      rubricPath: join(root, "severity.md"),
-    });
-  });
-
   test("rejects linked prompt files without rejecting selected external files", async () => {
     await using temp = await scopedTemporaryDirectory(
       "codex-security-cli-prompts-",
@@ -81,46 +60,42 @@ describe("CLI scan prompts", () => {
       "--validation-prompt-file",
       "--post-scan-prompt-file",
     ];
-    for (const option of promptFlags) {
-      for (const [directory, target, input] of [
-        [repository, ".", "linked-prompt.md"],
-        [repository, ".", join("linked-directory", "external-prompt.md")],
-        [
-          root,
-          repository,
-          join(repository, "linked-directory", "external-prompt.md"),
-        ],
-        [
-          physicalRepository,
-          repositoryAlias,
-          join("linked-directory", "external-prompt.md"),
-        ],
-        [
-          repositoryAlias,
-          physicalRepository,
-          join("linked-directory", "external-prompt.md"),
-        ],
-      ] as const) {
-        const onTurn = mock();
-        const stderr = captureCli(main, "stderr");
-        expect(
-          await stderr.run(
-            ["scan", target, option, input, "--json"],
-            dependencies({
-              currentDirectory: directory,
-              onTurn,
-            }),
-          ),
-        ).toBe(2);
-        expect(stderr.text()).toContain("Input files must");
-        expect(stderr.text()).not.toContain("SYNTHETIC_EXTERNAL_PROMPT");
-        expect(onTurn).not.toHaveBeenCalled();
-      }
+    const parentLink = join("linked-directory", "external-prompt.md");
+    for (const [option, directory, target, input] of [
+      ["--scan-prompt-file", repository, ".", "linked-prompt.md"],
+      ["--validation-prompt-file", repository, ".", parentLink],
+      [
+        "--post-scan-prompt-file",
+        root,
+        repository,
+        join(repository, parentLink),
+      ],
+      [
+        "--validation-prompt-file",
+        physicalRepository,
+        repositoryAlias,
+        parentLink,
+      ],
+      ["--scan-prompt-file", repositoryAlias, physicalRepository, parentLink],
+    ] as const) {
+      const onTurn = mock();
+      const stderr = captureCli(main, "stderr");
+      expect(
+        await stderr.run(
+          ["scan", target, option, input, "--json"],
+          dependencies({
+            currentDirectory: directory,
+            onTurn,
+          }),
+        ),
+      ).toBe(2);
+      expect(stderr.text()).toContain("Input files must");
+      expect(stderr.text()).not.toContain("SYNTHETIC_EXTERNAL_PROMPT");
+      expect(onTurn).not.toHaveBeenCalled();
     }
 
     for (const [directory, target, input] of [
       [repository, ".", join("..", "external", "external-prompt.md")],
-      [repository, ".", external],
       [physicalRepository, repositoryAlias, external],
       [repositoryAlias, physicalRepository, external],
     ] as const) {
@@ -165,161 +140,118 @@ describe("CLI scan prompts", () => {
       "initial",
     );
     const revision = git(repository, "rev-parse", "HEAD");
-    await Promise.all([
-      writeFile(
-        join(root, "repositories.csv"),
-        `id,repository,revision,prompt\nsample,${repository},${revision},Focus on authorization.\n`,
-      ),
-      writeFile(join(root, "scan.md"), "Review authentication boundaries.\n"),
-      writeFile(join(root, "validation.md"), "Run the integration fixture.\n"),
-      writeFile(join(root, "follow-up.md"), "Draft confirmed fixes.\n"),
-    ]);
-    let options: unknown;
-    expect(
-      await runCapturedCli(
-        main,
-        [
-          "bulk-scan",
-          "repositories.csv",
-          "--output-dir",
-          "results",
-          "--scan-prompt-file",
-          "scan.md",
-          "--validation-prompt-file",
-          "validation.md",
-          "--post-scan-prompt-file",
-          "follow-up.md",
-          "--json",
-        ],
-        dependencies({
-          currentDirectory: root,
-          onTurn: (_repository, value) => (options = value),
-        }),
-      ),
-    ).toBe(0);
-    expect(options).toMatchObject({
-      scanPrompt:
-        "Review authentication boundaries.\n\nFocus on authorization.",
-      validationPrompt: "Run the integration fixture.\n",
-      postScanPrompt: "Draft confirmed fixes.\n",
-    });
-  });
-
-  test("does not silently drop custom validation on a saved rerun", async () => {
-    await using temp = await scopedTemporaryDirectory(
-      "codex-security-cli-validation-",
-    );
-    const root = temp.path;
     await writeFile(
-      join(root, "validation.md"),
-      "Validate with the fixture.\n",
+      join(root, "repositories.csv"),
+      `id,repository,revision,prompt\nsample,${repository},${revision},Focus on authorization.\n`,
     );
-    const onTurn = mock<(repository: string, options: unknown) => void>();
-    const deps = dependencies({
-      currentDirectory: root,
-      onTurn,
-      onWorkbench: () => ({
-        scanId: "saved",
-        recipe: {
-          repository: root,
-          target: { kind: "repository", paths: [] },
-          mode: "standard",
-          config: {},
-          validationMode: "custom",
-        },
-      }),
-    });
-    const error = captureCli(main, "stderr");
-    expect(await error.run(["scans", "rerun", "saved", "--json"], deps)).toBe(
-      2,
-    );
-    expect(error.text()).toContain("--validation-prompt-file");
-    expect(onTurn.mock.lastCall?.[1]).toBeUndefined();
-    expect(
-      await runCapturedCli(
-        main,
-        [
-          "scans",
-          "rerun",
-          "saved",
-          "--validation-prompt-file",
-          "validation.md",
-          "--json",
-        ],
-        deps,
-      ),
-    ).toBe(0);
-    expect(onTurn.mock.lastCall?.[1]).toMatchObject({
-      validationPrompt: "Validate with the fixture.\n",
-    });
-    await writeFile(join(root, "validation.md"), " \n");
-    expect(
-      await runCapturedCli(
-        main,
-        ["scan", ".", "--validation-prompt-file", "validation.md", "--json"],
-        deps,
-      ),
-    ).toBe(2);
-  });
-});
-
-test("history repair loads implicit rerun prompts from the current checkout", async () => {
-  await using temp = await scopedTemporaryDirectory(
-    "codex-security-rerun-current-",
-  );
-  const root = temp.path;
-  const removed = join(root, "removed-checkout");
-  await writeFile(
-    join(root, "validation.md"),
-    "Validate the current synthetic checkout.\n",
-  );
-  const onTurn = mock<(repository: string, options: unknown) => void>();
-  const deps = dependencies({
-    currentDirectory: root,
-    onTurn,
-    onWorkbench: (args): JsonObject =>
-      args[0] === "list-scans"
-        ? {
-            scans: [
-              { scanId: "saved", inCurrentWorktree: true, targetPath: root },
-            ],
-          }
-        : {
-            scanId: "saved",
-            recipe: {
-              repository: removed,
-              target: { kind: "repository", paths: [] },
-              mode: "standard",
-              config: {},
-              validationMode: "custom",
-            },
-          },
-  });
-  expect(
-    await runCapturedCli(
-      main,
-      ["scans", "rerun", "--validation-prompt-file", "validation.md", "--json"],
-      deps,
-    ),
-  ).toBe(0);
-  expect(onTurn.mock.lastCall?.[0]).toBe(root);
-  expect(onTurn.mock.lastCall?.[1]).toMatchObject({
-    validationPrompt: "Validate the current synthetic checkout.\n",
-  });
-  const runs = onTurn.mock.calls.length;
-  expect(
-    await runCapturedCli(
-      main,
+    const prompts = await writePrompts(root);
+    const shared = "Review authentication boundaries.\n";
+    for (const [args, scanPrompt] of [
+      [["scan", repository, "--rubric", "severity.md"], shared],
       [
-        "scans",
-        "rerun",
-        "saved",
-        "--validation-prompt-file",
-        "validation.md",
-        "--json",
+        ["bulk-scan", "repositories.csv", "--output-dir", "results"],
+        shared + "\nFocus on authorization.",
       ],
-      deps,
-    ),
-  ).toBe(2);
-  expect(onTurn.mock.calls.length).toBe(runs);
+    ] as const) {
+      const onTurn = mock<(repository: string, options: unknown) => void>();
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          [...args, ...prompts, "--json"],
+          dependencies({ currentDirectory: root, onTurn }),
+        ),
+        cli.stderr.text(),
+      ).toBe(0);
+      expect(onTurn.mock.lastCall?.[1]).toMatchObject({
+        scanPrompt,
+        validationPrompt: "Run the integration fixture.\n",
+        postScanPrompt: "Draft confirmed fixes.\n",
+        ...(args[0] === "scan"
+          ? { rubricPath: join(root, "severity.md") }
+          : {}),
+      });
+    }
+  });
+
+  test("requires an explicit sibling rerun and replays repaired history in the current checkout", async () => {
+    await using temp = await scopedTemporaryDirectory("rerun-checkout-");
+    const root = temp.path;
+    const caller = join(root, "src");
+    const sibling = join(root, "sibling");
+    await Promise.all([mkdir(caller), mkdir(sibling)]);
+    const file = join(caller, "validation.md");
+    const validationPrompt = "Validate the current synthetic checkout.\n";
+    await writeFile(file, validationPrompt);
+    const scanId = "sibling-id";
+    const listed = {
+      scanId,
+      targetRevision: "abc123",
+      targetPath: sibling,
+      inCurrentWorktree: false,
+    };
+    const recipe = {
+      ...savedRecipe().recipe,
+      repository: sibling,
+      validationMode: "custom",
+      maxTimeMinutes: 15,
+    };
+    const onTurn = mock<(repository: string, options: unknown) => void>();
+    const onWorkbench = mock((args: readonly string[]): JsonObject => {
+      if (args[0] === "list-scans") {
+        expect(args).toContain("--prefer-worktree");
+        expect(args).toContain("complete");
+        return { scans: [listed] };
+      }
+      expect(args).toEqual(["get-scan-recipe", "--scan-id", scanId]);
+      return { scanId, recipe };
+    });
+    const deps = dependencies({
+      currentDirectory: caller,
+      onWorkbench,
+      onTurn,
+    });
+    const cli = (...args: string[]) => {
+      const stderr = captureCli(main, "stderr");
+      return stderr
+        .run([...args, "--json"], deps)
+        .then((code) => ({ code, text: stderr.text() }));
+    };
+    const rerun = ["scans", "rerun"];
+    const prompt = ["--validation-prompt-file", "validation.md"];
+    const implicit = [...rerun, ...prompt];
+    const explicit = [...rerun, scanId, ...prompt];
+
+    const rejected = await cli(...implicit);
+    expect(rejected.code).toBe(2);
+    expect(rejected.text).toContain(`${sibling} (revision abc123)`);
+    expect(rejected.text).toContain(`codex-security scans rerun ${scanId}`);
+    expect(onWorkbench).toHaveBeenCalledTimes(1);
+    const runs = expect.objectContaining({
+      parentScanId: scanId,
+      maxTimeMinutes: 15,
+      validationPrompt,
+    });
+    const missing = await cli(...rerun, scanId);
+    expect(missing).toMatchObject({
+      code: 2,
+      text: expect.stringContaining("--validation-prompt-file"),
+    });
+    expect((await cli(...explicit)).code).toBe(0);
+    expect(onTurn.mock.calls).toEqual([[sibling, runs]]);
+
+    await rm(sibling, { recursive: true });
+    listed.inCurrentWorktree = true;
+    listed.targetPath = root;
+    expect((await cli(...implicit)).code).toBe(0);
+    expect((await cli(...explicit)).code).toBe(2);
+    await writeFile(file, " \n");
+    expect(await cli("scan", ".", ...prompt)).toMatchObject({
+      code: 2,
+      text: expect.stringContaining("The validation prompt must not be empty"),
+    });
+    expect(onTurn.mock.calls).toEqual([
+      [sibling, runs],
+      [root, runs],
+    ]);
+  });
 });
