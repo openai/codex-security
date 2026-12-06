@@ -4,6 +4,28 @@ import { delimiter, dirname, join } from "node:path";
 import { PluginBootstrapError } from "./errors.js";
 import { campaignExecutable } from "./trusted-executable.js";
 
+const MODEL_CREDENTIAL_VARIABLES = new Set([
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+  "OPENROUTER_API_KEY",
+  "FIREWORKS_API_KEY",
+  // Existing installations may still export the retired provider's key.
+  "CHEAPER_INFERENCE_API_KEY",
+  "HF_TOKEN",
+  "MINIMAX_API_KEY",
+]);
+
+/** Local helpers and Git filters inspecting a scan target do not authenticate model requests. */
+export function withoutModelCredentials(
+  environment: Readonly<NodeJS.ProcessEnv>,
+): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(environment).filter(
+      ([name]) => !MODEL_CREDENTIAL_VARIABLES.has(name.toUpperCase()),
+    ),
+  );
+}
+
 export function definedEnvironment(
   environment: Readonly<NodeJS.ProcessEnv>,
 ): Record<string, string> {

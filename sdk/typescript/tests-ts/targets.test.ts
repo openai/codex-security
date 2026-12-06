@@ -622,7 +622,7 @@ describe("scan target normalization", () => {
       [
         'import { readFileSync, writeFileSync } from "node:fs";',
         `writeFileSync(${JSON.stringify(executed)}, "executed");`,
-        `if (process.env.GIT_CONFIG_VALUE_0 || Object.keys(process.env).some(name => name.toUpperCase() === "MINIMAX_API_KEY")) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
+        `if (process.env.GIT_CONFIG_VALUE_0 || Object.values(process.env).includes("synthetic-model-key")) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
         "process.stdout.write(readFileSync(0));",
       ].join("\n"),
     );
@@ -635,7 +635,8 @@ describe("scan target normalization", () => {
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
     const result = validateCommittedDiffWithCredentialConfig(repo, {
-      MiniMax_API_Key: "synthetic-key",
+      MiniMax_API_Key: "synthetic-model-key",
+      OPENAI_API_KEY: "synthetic-model-key",
     });
 
     expect(result.status).toBe(0);

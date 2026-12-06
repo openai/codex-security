@@ -1,3 +1,4 @@
+import { withoutModelCredentials } from "./codex-sdk-environment.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
@@ -1118,13 +1119,12 @@ function isolatedGitEnvironment(
   preserveGitConfiguration: boolean,
   source: Readonly<Record<string, string | undefined>> = process.env,
 ): NodeJS.ProcessEnv {
-  const environment = { ...source };
+  const environment = withoutModelCredentials(source);
   for (const name of Object.keys(environment)) {
     const normalized = name.toUpperCase();
     if (
       GIT_REPOSITORY_ENVIRONMENT.has(normalized) ||
       normalized === "GIT_ALLOW_PROTOCOL" ||
-      normalized === "MINIMAX_API_KEY" ||
       (!preserveGitConfiguration && normalized.startsWith("GIT_"))
     ) {
       delete environment[name];
