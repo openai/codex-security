@@ -266,6 +266,7 @@ import { readSavedScanLifecycle } from "./saved-scan-bootstrap.js";
 import {
   bundledCodexSdkEnvironment,
   definedEnvironment,
+  withoutModelCredentials,
 } from "./codex-sdk-environment.js";
 import {
   canonicalConfigPath,
@@ -5442,7 +5443,7 @@ export class CodexSecurity {
       runtime.plugin.pluginRoot,
       {
         codexCommand: await this.#providerPreflightCommand(mergedConfig),
-        environment: withoutCodexHome(environment),
+        environment: pluginSetupEnvironment(environment, mergedConfig),
         signal,
       },
     );
@@ -5922,14 +5923,18 @@ export class CodexSecurity {
       throwIfAborted(signal);
       const codexCommand =
         await this.#providerPreflightCommand(requestedConfig);
+      const bootstrapEnvironment = pluginSetupEnvironment(
+        processEnvironment,
+        requestedConfig,
+      );
       await (this.#dependencies.probeCodexSandbox ?? probeCodexSandbox)(
         codexCommand,
-        { ...withoutCodexHome(processEnvironment), CODEX_HOME: codexHome },
+        { ...bootstrapEnvironment, CODEX_HOME: codexHome },
         signal,
       );
       const plugin = await bootstrapPlugin(codexHome, pluginRoot, {
         codexCommand,
-        environment: withoutCodexHome(processEnvironment),
+        environment: bootstrapEnvironment,
         signal,
       });
       if (await pluginSupportsIsolatedDeepScanConfig(plugin.pluginRoot)) {
@@ -7872,6 +7877,16 @@ function bindRuntimeEnvironment(
 }
 
 export { definedEnvironment };
+
+function pluginSetupEnvironment(
+  environment: ProcessEnvironment,
+  config: JsonObject,
+) {
+  const selectedKey = scanProviderEnvKey(config);
+  return withoutCodexHome(
+    withoutProviderKey(withoutModelCredentials(environment), selectedKey),
+  );
+}
 
 function withoutCodexHome(
   environment: ProcessEnvironment,

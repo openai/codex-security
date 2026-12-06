@@ -7763,7 +7763,7 @@ if __name__ == "__main__":
     ).rejects.toThrow("original scan used plugin version 0.0.1");
   });
 
-  test.each(["openai", "synthetic.gateway"])(
+  test.each(["openai", "synthetic.gateway", "synthetic.key"])(
     "retains %s sessions after reusing and closing the managed home",
     async (provider) => {
       const { root, repository, scanDir } = await scanDirectories();
@@ -7781,11 +7781,14 @@ if __name__ == "__main__":
         wire_api: "responses",
         requires_openai_auth: false,
       };
-      const privateProvider = {
-        ...metadata,
-        http_headers: { "X-Key": "secret-header" },
-        auth: { command: "auth", args: ["secret-command"] },
-      };
+      const keyed = provider === "synthetic.key";
+      const privateProvider = keyed
+        ? { ...metadata, env_key: "SYNTHETIC_GATEWAY_KEY" }
+        : {
+            ...metadata,
+            http_headers: { "X-Key": "secret-header" },
+            auth: { command: "auth", args: ["secret-command"] },
+          };
       const gateway = provider !== "openai";
       const overrides = {
         model: "gpt-6.1-sol",
@@ -7800,6 +7803,10 @@ if __name__ == "__main__":
       const { captured, createCodex } = captureCodexTurn(async function* () {
         const selectedHome = captured.codex!.env!["CODEX_HOME"]!;
         expect(selectedHome).toBe(home);
+        if (keyed)
+          expect(captured.codex!.env!["SYNTHETIC_GATEWAY_KEY"]).toBe(
+            "secret-gateway-key",
+          );
         expect(captured.codex!.apiKey).toBe(gateway ? undefined : "secret-key");
         const path = await writeUsageSession(
           selectedHome,
@@ -7819,11 +7826,14 @@ if __name__ == "__main__":
           environment: {
             CODEX_SECURITY_STATE_DIR: link,
             OPENAI_API_KEY: "secret-key",
+            ...(keyed && { SYNTHETIC_GATEWAY_KEY: "secret-gateway-key" }),
           },
           resolvePluginPython: async () => "/managed/python",
           prepareOutputDir: async () => scanDir,
           repositoryRevision: async () => "deadbeef",
-          probeCodexSandbox: async (command) => {
+          probeCodexSandbox: async (command, environment) => {
+            expect(environment["SYNTHETIC_GATEWAY_KEY"]).toBeUndefined();
+            expect(environment["OPENAI_API_KEY"]).toBeUndefined();
             probeArgs.push(...(command.args ?? []));
           },
           createCodex,
