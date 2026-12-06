@@ -153,7 +153,8 @@ test.each([
     const events = text
       .split("\n")
       .filter((line) => line.startsWith("data: "))
-      .map((line) => JSON.parse(line.slice(6)));
+      .map((line) => JSON.parse(line.slice(6)))
+      .filter((event) => event.type !== "response.in_progress");
     expect(events).toEqual([
       { type: "response.failed", response: { status: "failed", error } },
     ]);

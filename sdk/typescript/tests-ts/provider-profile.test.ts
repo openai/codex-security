@@ -46,7 +46,7 @@ const config = {
   model_providers: { "synthetic.gateway": provider },
 };
 
-test("native profiles route a declared Hugging Face worker while replay keeps its upstream", async () => {
+test("native profiles route the selected Hugging Face provider while replay keeps its upstream", async () => {
   const home = await temporaryDirectory();
   const upstream = "https://ROUTER.HUGGINGFACE.CO:443/v1/";
   const selection = {
@@ -60,6 +60,18 @@ test("native profiles route a declared Hugging Face worker while replay keeps it
       },
     },
   };
+  const inactive = await createProviderProfile(home, selection, {
+    environment: { ALL_PROXY: "socks5h://127.0.0.1:12345" },
+  });
+  try {
+    expect(inactive.loopback).toBe(false);
+    expect(parse(await readFile(inactive.path, "utf8"))).toEqual({
+      model_providers: selection.model_providers,
+    });
+  } finally {
+    await inactive.cleanup();
+  }
+  selection.model_provider = "huggingface";
   const replay = await createProviderProfile(home, selection, { replay: true });
   const native = await createProviderProfile(home, selection);
   try {

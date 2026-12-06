@@ -135,11 +135,11 @@ export async function createProviderProfile(
     await writePrivateConfig(path, JSON.stringify(config));
     return { name, path, cleanup: () => rm(path, { force: true }) };
   }
-  const providers = resolveCodexProfile(config)["model_providers"];
-  // Workers can select the HF definition independently of the parent.
-  // resolveCodexProfile returns a fresh copy, so the route stays private.
-  const definitions = isRecord(providers) ? providers : {};
-  const definition = definitions["huggingface"];
+  const { model_provider: selected, model_providers } =
+    resolveCodexProfile(config);
+  const definitions = isRecord(model_providers) ? model_providers : {};
+  const definition =
+    selected === "huggingface" ? definitions[selected] : undefined;
   const adapter = await startHuggingFaceAdapter(
     definition,
     options.environment,

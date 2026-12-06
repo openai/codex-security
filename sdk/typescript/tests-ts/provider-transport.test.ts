@@ -1,7 +1,80 @@
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { expect, test } from "bun:test";
 import { startProviderTransport } from "../src/provider-transport.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+test.skipIf(!Bun.which("openssl"))(
+  "streams via the selected CA bundle with a parseable heartbeat",
+  async () => {
+    await using fixture = await scopedTemporaryDirectory("provider-ca-");
+    const cert = join(fixture.path, "server.pem");
+    const key = join(fixture.path, "key.pem");
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-keyout",
+        key,
+        "-out",
+        cert,
+        "-subj",
+        "/CN=fixture",
+        "-addext",
+        "subjectAltName=IP:127.0.0.1",
+      ],
+      { stdio: "ignore" },
+    );
+    await using upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: Bun.file(cert), key: Bun.file(key) },
+      fetch: () =>
+        new Response('data: {"type":"response.completed"}\n\n', {
+          headers: { "content-type": "text/event-stream" },
+        }),
+    });
+    async function request(environment: NodeJS.ProcessEnv) {
+      await using transport = await startProviderTransport(
+        upstream.url.href,
+        "/responses",
+        (body) => ({
+          body,
+          async *events(frames) {
+            yield null;
+            yield* frames;
+          },
+        }),
+        environment,
+      );
+      const response = await fetch(transport.baseUrl + "/responses", {
+        method: "POST",
+        body: "{}",
+      });
+      return response.status === 200 ? await response.text() : response.status;
+    }
+    const streaming =
+      'data: {"type":"response.in_progress"}\n\ndata: {"type":"response.completed"}\n\n';
+    expect(
+      await request({
+        CODEX_CA_CERTIFICATE: cert,
+        SSL_CERT_FILE: cert + ".missing",
+      }),
+    ).toBe(streaming);
+    expect(
+      await request({ CODEX_CA_CERTIFICATE: "", SSL_CERT_FILE: cert }),
+    ).toBe(streaming);
+    expect(await request({})).toBe(502);
+  },
+);
 
 test("concurrent provider profiles honor their own proxy and bypass settings", async () => {
   const server = (route: string) =>
