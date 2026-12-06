@@ -138,7 +138,7 @@ lifecycle(
       );
       const [worker] = await fixture.workers(1);
       const { scanId } = worker.context;
-      parent.abort(policyRefusal);
+      parent.abort(new Error(policyRefusal));
       await assert.rejects(pending);
       const joined = await client.callTool({
         ...params,
@@ -355,7 +355,7 @@ lifecycle(
     assert.equal(progress.phase, "discovery");
     assert.equal(progress.coverage.worklistRows, 6);
 
-    server.detach(id);
+    server.detach(id, "MCP request cancelled by caller");
     const waiters = [
       server.send(startTool, request),
       server.send(startTool, { scanId }),

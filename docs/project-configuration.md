@@ -171,7 +171,8 @@ policy refusal. With the TypeScript MCP SDK, pass `{ signal: controller.signal }
 to `client.callTool` as its third argument. If the owning turn fails during
 that call, use `controller.abort(event.error.message)` to send the exact
 [recognized message](../plugins/codex-security/mcp-app/src/native-policy-refusals.ts)
-as the cancellation reason. This stops a scan created locally by that request,
+as the cancellation reason. You can also pass an `Error` with that message
+to `controller.abort(error)`. This stops a scan created locally by that request,
 including during setup. Rejoining callers detach on cancellation. Once a host
 has the scan ID, the owner can record a confirmed terminal refusal with
 `fail_codex_security_scan`, supplying the message, scan ID and original

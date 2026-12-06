@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
-import { POLICY_REFUSAL_MESSAGES } from "../native-policy-refusals.js";
+import { isNativePolicyRefusal } from "../native-policy-refusals.js";
 import {
   writeWorkerUsageReceipt,
   type WorkerUsageReceipt,
@@ -176,10 +176,18 @@ export class DeepScanCoordinator {
     if (this.started) return;
     this.started = true;
     const onAbort = () => {
+      if (this.terminal) return;
+      // The MCP SDK stringifies the reason, prefixing an Error with "Error: ".
       const reason = initialRequest?.reason;
-      if (this.terminal || !POLICY_REFUSAL_MESSAGES.has(reason)) return;
-      this.abortController.abort(new DeepScanNonRetryableError(reason));
-      this.publicationAbortController.abort(reason);
+      const message =
+        reason instanceof Error
+          ? reason.message
+          : typeof reason === "string"
+            ? reason.replace(/^Error: /, "")
+            : undefined;
+      if (!isNativePolicyRefusal(message)) return;
+      this.abortController.abort(new DeepScanNonRetryableError(message));
+      this.publicationAbortController.abort(message);
     };
     if (initialRequest?.aborted) onAbort();
     else initialRequest?.addEventListener("abort", onAbort, { once: true });
