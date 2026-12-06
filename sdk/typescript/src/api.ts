@@ -393,7 +393,6 @@ interface PreparedSession {
   modelProvider: unknown;
   providerEnvKey?: string;
   nativeProviderEnvironment?: Record<string, string>;
-  mappedCredentials?: Record<string, string>;
   apiKey: string | null;
   scanEnvironment: ProcessEnvironment;
   authentication: ScanAuthentication;
@@ -2503,7 +2502,7 @@ export class CodexSecurity {
       checkOpen();
 
       const workerProviderEnvironment = {
-        ...session.mappedCredentials,
+        ...session.nativeProviderEnvironment,
         ...withoutOpenAiApiKeys(
           selectedScanEnvironment(
             runtime.environment,
@@ -2524,7 +2523,6 @@ export class CodexSecurity {
           modelProvider,
           scanDir,
           workerProviderEnvironment,
-          session.nativeProviderEnvironment,
         );
       const sqliteHome = workerRuntimeConfig["sqlite_home"];
       const sqliteEnvironment: Record<string, string> =
@@ -4093,6 +4091,7 @@ export class CodexSecurity {
       if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
       const inferenceOptions = {
         environment,
+        nativeProviderEnvironment: session.nativeProviderEnvironment,
         nativeProfile: runtime.providerProfile,
         config: {
           codexOverrides: {
@@ -4158,7 +4157,6 @@ export class CodexSecurity {
                 {
                   surface: this.#surface,
                   singleTurn: options.maxCostUsd !== undefined,
-                  nativeProviderEnvironment: session.nativeProviderEnvironment,
                 },
               ),
             ...inferenceOptions,
@@ -5035,7 +5033,6 @@ export class CodexSecurity {
         ? undefined
         : this.#codexCommand().command;
     let sdkEnvironment = definedEnvironment({
-      ...session.mappedCredentials,
       ...session.nativeProviderEnvironment,
       ...withoutOpenAiApiKeys(environment),
       ...(providerEnvKey === undefined ? {} : { [providerEnvKey]: apiKey! }),
@@ -5372,12 +5369,6 @@ export class CodexSecurity {
           requestedConfig,
         ),
       );
-      // Return only the selected mapped credential to model processes.
-      const mappedCredentials = Object.fromEntries(
-        Object.entries(credentials).filter(([key]) =>
-          isStandardComputeKey(key),
-        ),
-      );
       return {
         runtime,
         safetyIdentifier: options.safetyIdentifier,
@@ -5392,13 +5383,16 @@ export class CodexSecurity {
           runtime.environment,
         ),
         providerEnvKey,
-        mappedCredentials,
         nativeProviderEnvironment:
           providerEnvKey !== undefined &&
           apiKey !== null &&
           !isExternalModelProvider(modelProvider)
             ? { ...credentials, [providerEnvKey]: apiKey }
-            : undefined,
+            : Object.fromEntries(
+                Object.entries(credentials).filter(([key]) =>
+                  isStandardComputeKey(key),
+                ),
+              ),
         apiKey,
         scanEnvironment: helperEnvironment,
         authentication,
@@ -7776,16 +7770,16 @@ function selectedWorkerRuntimeConfig(
   selectedProvider: unknown,
   workingDirectory: string,
   environment: ProcessEnvironment,
-  nativeProviderEnvironment?: Record<string, string>,
 ): JsonObject {
   const provider =
     typeof selectedProvider === "string" ? selectedProvider : undefined;
   const resolved = resolveCodexProfile(config);
   resolveNestedConfigPaths(resolved, workingDirectory);
   const providers = resolved["model_providers"];
-  const providerEnvironment =
-    nativeProviderEnvironment ??
-    declaredProviderEnvironment(providers, environment);
+  const providerEnvironment = declaredProviderEnvironment(
+    providers,
+    environment,
+  );
   // Workers use separate directories; preserve the parent scan's native paths.
   for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home"]) {
     const file = resolved[key];
