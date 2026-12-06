@@ -104,7 +104,7 @@ export async function loadSealedContract(
         bytes,
         profile,
       );
-      return exporting ? bytes : undefined;
+      return exporting && name === "findings.json" ? bytes : undefined;
     };
     await readDocument(manifestFile);
     if (

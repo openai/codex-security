@@ -90,17 +90,31 @@ export async function loadContract(
   return (await loadContractWithScanDirectory(scanDirectory, options)).contract;
 }
 
-export async function loadContractWithScanDirectory<
-  Profile extends "findings-export" | undefined = undefined,
->(
+export async function readSealedFindingsBytes(
   scanDirectory: string,
-  options: Partial<LoadContractOptions>,
-  profile?: Profile,
-) {
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  return translateContractError(async () => {
+    const helper = await contractHelper();
+    const { findingsBytes } = await helper.loadSealedContract(scanDirectory, {
+      profile: "findings-export",
+      signal,
+    });
+    if (!Buffer.isBuffer(findingsBytes))
+      throw new ContractValidationError(
+        "Missing verified findings.json bytes.",
+      );
+    return findingsBytes;
+  }, signal);
+}
+
+export async function loadContractWithScanDirectory(
+  scanDirectory: string,
+  options: LoadContractOptions,
+): Promise<{ contract: LoadedContract; scanDirectory: string }> {
   return translateContractError(async () => {
     const helper = await contractHelper();
     const result = (await helper.loadSealedContract(scanDirectory, {
-      profile,
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
       expectedManifestDigest: options.expectedManifestDigest,
@@ -109,7 +123,6 @@ export async function loadContractWithScanDirectory<
       contract: LoadedContract;
       scanDirectory: string;
       fileDigests: ReadonlyMap<string, string>;
-      findingsBytes: Profile extends "findings-export" ? Buffer : undefined;
     };
     if (options.expectation !== undefined)
       validateExpectation(
@@ -119,7 +132,10 @@ export async function loadContractWithScanDirectory<
         options.workbenchValidated === true,
       );
     validatedFileDigests.set(result.contract.manifest, result.fileDigests);
-    return result;
+    return {
+      contract: result.contract,
+      scanDirectory: result.scanDirectory,
+    };
   }, options.signal);
 }
 

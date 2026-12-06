@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
-import { loadContractWithScanDirectory } from "./contract.js";
+import { readSealedFindingsBytes } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   abortable,
@@ -264,11 +264,7 @@ export async function runArtifactExport(
       );
     }
     const { scanDir, signal } = arguments_;
-    const { findingsBytes } = await loadContractWithScanDirectory(
-      scanDir,
-      { signal },
-      "findings-export",
-    );
+    const findingsBytes = await readSealedFindingsBytes(scanDir, signal);
     if (output === undefined) return findingsBytes.toString("utf8");
     // Let the writer handle its pending callback and any late stream error.
     await abortable(

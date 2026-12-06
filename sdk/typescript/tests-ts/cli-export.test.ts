@@ -82,6 +82,8 @@ describe("CLI", () => {
     ["modified sealed report", 2],
     ["missing coverage", 2],
     ["modified findings", 2],
+    ["unindexed findings", 2],
+    ["invalid UTF-8 with a matching seal", 2],
     ["invalid identity", 2],
     ["unsealed manifest", 2],
   ] as const)(
@@ -97,6 +99,8 @@ describe("CLI", () => {
       finding.validation = { evidence_refs: [null, "historical 雪"] };
       if (scenario === "invalid identity") finding.identity.anchor = "changed";
       const bytes = Buffer.from(`\ufeff ${JSON.stringify(findings)}\r\n \t`);
+      if (scenario === "invalid UTF-8 with a matching seal")
+        bytes[bytes.indexOf("雪")] = 0xff;
       await writeFile(findingsPath, bytes);
       if (scenario !== "historical sealedAt") delete manifest.scan.sealedAt;
       if (scenario === "unlisted, absent report") await rm(reportPath);
@@ -105,6 +109,10 @@ describe("CLI", () => {
           path: "report.md",
           mediaType: "text/markdown",
         });
+      if (scenario === "unindexed findings")
+        manifest.scan.artifacts = manifest.scan.artifacts.filter(
+          (item: { path: string }) => item.path !== "findings.json",
+        );
       if (scenario === "unsealed manifest") manifest.scan.artifacts = [];
       if (scenario === "incomplete scan marked completed")
         manifest.scan.complete = false;
