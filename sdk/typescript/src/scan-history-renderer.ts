@@ -429,6 +429,10 @@ export function renderScanHistory(
         );
       }
     }
+    const filesReviewed = coverage?.["filesReviewed"];
+    if (typeof filesReviewed === "number" && filesReviewed > 0) {
+      lines.push(`  ${strong("FILES REVIEWED")}  ${filesReviewed}`);
+    }
     const knowledgeBase = recipe?.["knowledgeBasePaths"] as
       string[] | undefined;
     if (knowledgeBase?.length) {

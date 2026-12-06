@@ -74,6 +74,7 @@ from workbench_constants import PHASES
 from workbench_coverage_receipts import (
     _generic_surface_updates as _generic_surface_updates,
 )
+from workbench_source_scopes import review_file_digests
 
 _PUBLICATION_FOLLOW_UP_WARNING = (
     "Saved scan evidence remains on disk; result publication needs follow-up:"
@@ -960,12 +961,48 @@ def save_scan_artifact(db: Any, connection: Any, args: Any) -> dict[str, Any]:
     return {"scanId": scan_id, "path": str(scan_dir / output)}
 
 
+def _standard_file_review_digests(
+    scan: sqlite3.Row, checkpoint: dict[str, Any] | None
+) -> dict[str, str]:
+    """Verify only the current submitter's explicit file reviews."""
+    if scan["mode"] != "standard" or checkpoint is None:
+        return {}
+    state = checkpoint.get("reviewState")
+    if not isinstance(state, dict) or "reviewedFiles" not in state:
+        return {}
+    if scan["recipe_json"] and json.loads(scan["recipe_json"]).get("mock") is True:
+        return {}
+    return review_file_digests(scan, state["reviewedFiles"])
+
+
+def _record_standard_file_reviews(
+    connection: sqlite3.Connection, scan_id: str, digests: dict[str, str], timestamp: str
+) -> str | None:
+    if not digests:
+        return None
+    try:
+        with connection:
+            inserted = connection.executemany(
+                "INSERT INTO standard_reviewed_files (scan_id, relative_path, content_sha256, closed_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(scan_id, relative_path) DO NOTHING",
+                ((scan_id, path, digest, timestamp) for path, digest in digests.items()),
+            )
+            if inserted.rowcount:
+                connection.execute(
+                    "UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?",
+                    (timestamp, scan_id),
+                )
+    except sqlite3.Error as exc:
+        return f"Skipped this batch of file review receipts: {exc}"
+    return None
+
+
 def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
     """Publish a staged draft for the current continuation of a running, unsealed scan.
 
     Read the draft from its registered scan directory and bind it to the scan
     before publishing it under the completion lock. Return the scan ID, the
-    draft_written status, and any warning about the optional threat model.
+    draft_written status, and any warnings about optional artifacts.
     """
     scan_id = db.require_uuid(args.scan_id, "scan-id")
     with db.scan_completion_lock(scan_id):
@@ -999,7 +1036,8 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
         )
         manifest["scan"]["reviewState"] = checkpoint_review_state(coverage)
         manifest["scan"].pop("coverageRef", None)
-        binding = db.workbench_completion_binding(scan, db.now())
+        timestamp = db.now()
+        binding = db.workbench_completion_binding(scan, timestamp)
         # Save scan IDs without sealing the draft.
         _populate_unsealed_manifest_envelope(manifest, manifest["scan"], binding)
         _populate_unsealed_artifact_envelope(manifest, findings, coverage, binding)
@@ -1074,6 +1112,14 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
             raise SystemExit(
                 "scan_draft_conflict: canonical scan results changed; reconcile the saved checkpoint again."
             )
+        receipt_warning = None
+        review_digests = {}
+        try:
+            review_digests = _standard_file_review_digests(scan, accepted_checkpoint)
+        except (SystemExit, ValueError) as exc:
+            receipt_warning = f"Skipped this batch of file review receipts: {exc}"
+            del checkpoint["reviewState"]["reviewedFiles"]
+            checkpoint_contents = _encoded(checkpoint)
         if checkpoint_contents is not None:
             checkpoint_digest = hashlib.sha256(checkpoint_contents).hexdigest()
             if scan["mode"] == "deep":
@@ -1106,6 +1152,11 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
         for filename, contents in documents.items():
             write_scan_local_bytes(scan_dir, filename, contents)
         _remove_scan_local_file_if_exists(scan_dir, "coverage.json")
+        # Credit file reviews only after their draft has been published successfully.
+        receipt_warning = (
+            _record_standard_file_reviews(connection, scan_id, review_digests, timestamp)
+            or receipt_warning
+        )
         if scan["mode"] == "deep" and manifest["scan"].get("complete") is not False:
             # Select the accepted final publication before releasing the write lock.
             with connection:
@@ -1115,6 +1166,7 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
                     (str(scan_dir / "scan-manifest.json"), scan_id),
                 )
         model_warning = write_threat_model_projection_if_possible(scan_dir, manifest)
+        warnings = [warning for warning in (receipt_warning, model_warning) if warning]
         if acknowledge:
             # Optional recovery evidence is written only after the publication succeeds.
             try:
@@ -1122,7 +1174,7 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
                     "status": "draft_written",
                     "input": acceptance_input,
                     "draftDigest": _scan_draft_contents_digest(documents),
-                    **({"warnings": [model_warning]} if model_warning else {}),
+                    **({"warnings": warnings} if warnings else {}),
                 }
                 write_scan_local_bytes(scan_dir, acceptance_relative, _encoded(acceptance))
             except (OSError, ScanLocalIOError):
@@ -1161,7 +1213,7 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
     return {
         "scanId": scan_id,
         "status": "draft_written",
-        **({"warnings": [model_warning]} if model_warning else {}),
+        **({"warnings": warnings} if warnings else {}),
     }
 
 
