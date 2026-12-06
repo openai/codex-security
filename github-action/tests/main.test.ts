@@ -9,7 +9,7 @@ import { DefaultArtifactClient } from '@actions/artifact';
 import { BlobClient } from '@azure/storage-blob';
 import { runAction } from '../src/main.ts';
 import { parse } from 'yaml';
-import { runtimeEnvironment, type Runtime } from '../src/runtime.ts';
+import { runtimeEnvironment, SUPPORTED_CLI_VERSION, type Runtime } from '../src/runtime.ts';
 import type { ProcessResult } from '../src/process.ts';
 import { initGitFixture, outputValues, testDirectory, preserveEnvironment, copyCompletedScan } from './fixtures.ts';
 
@@ -203,6 +203,7 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assertAttribution(result.args, 'openai');
   assert.ok(result.args.includes('--effort=medium'));
   assert.equal(result.exitCode, 0); assert.equal(result.outputs['scan-status'], 'completed');
+  assert.equal(result.outputs['cli-version'], SUPPORTED_CLI_VERSION);
   assert.equal(result.outputs['policy-status'], 'passed'); assert.equal(result.outputs['sarif-upload-ready'], 'true');
   assert.equal(result.outputs['report-status'], 'ready'); assert.equal(result.cleanups, 1);
   assert.equal(result.outputs['analysis-ref'], 'refs/heads/main');
@@ -507,6 +508,7 @@ test('verified empty PR diff satisfies enforcement without credentials or a scan
   assert.equal(result.processes, 0);
   assert.equal(result.outputs['scan-status'], 'skipped');
   assert.equal(result.outputs['skip-reason'], 'empty-diff');
+  assert.equal(result.outputs['cli-version'], '');
   assert.equal(result.outputs['policy-status'], 'not-evaluated');
   assert.equal(result.outputs['high-count'], '');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');

@@ -98219,6 +98219,7 @@ var OUTPUT_NAMES = [
   "policy-status",
   "report-status",
   "exit-code",
+  "cli-version",
   "scanned-sha",
   "analysis-ref",
   "sarif-upload-ready",
@@ -98317,6 +98318,7 @@ async function runAction(actionRoot, overrides = {}) {
       info(`CLI preparation completed in ${elapsed(preparationStarted)}.`);
       saveState("runtime-root", runtime.root);
       saveState("runtime-temp-root", tempRoot);
+      setOutput("cli-version", SUPPORTED_CLI_VERSION);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
       const log2 = (message) => {
         for (const line of safeLogLines(message)) info(line);
