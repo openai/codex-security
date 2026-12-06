@@ -46,7 +46,7 @@ test("Markdown retains repository and stack searches separately from report limi
     result: "unknown" as const,
     completeness: "partial" as const,
     details: [detail],
-    evidenceReferences: ["receipt:lookup"],
+    evidenceReferences: ["receipt:lookup", "", "<span>`ref"],
   };
   coverage.searches.push(search);
   const stackDetail = "No scheduled-job stack was captured.";
@@ -79,7 +79,7 @@ test("Markdown retains repository and stack searches separately from report limi
   expect(searches).toContain("`trace_codex_security_code`");
   expect(searches).toContain("`searched=lib/__init__.py`");
   expect(searches).toContain("``C:\\sample\\trace`copy.ts``");
-  expect(searches).toContain("`receipt:lookup`");
+  expect(searches).toContain('`receipt:lookup`, `""`, ``<span>`ref``');
   expect(searches).toContain(search.startedAt);
   expect(searches).toContain(search.finishedAt);
   expect(searches).toContain(search.result);
