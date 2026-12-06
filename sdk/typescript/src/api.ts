@@ -67,6 +67,7 @@ import {
 import {
   NO_CREDENTIALS_MESSAGE,
   accountStatus,
+  isChatGPTLogin,
   configuredCodexHome,
   environmentEntry,
   CodexLoginHandle,
@@ -5308,7 +5309,7 @@ export class CodexSecurity {
           runtime.environment,
           signal,
         );
-        nativeChatGptLogin = /^Logged in using ChatGPT$/im.test(status.details);
+        nativeChatGptLogin = isChatGPTLogin(status);
         runtime.credentialsAvailable = status.authenticated;
       }
       if (

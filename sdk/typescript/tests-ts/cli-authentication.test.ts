@@ -924,7 +924,7 @@ describe("CLI authentication", () => {
         await writeFile(
           join(dedicatedHome, "auth.json"),
           source === "dedicated API key"
-            ? '{"OPENAI_API_KEY":"synthetic-stored-key"}'
+            ? '{"OPENAI_API_KEY":"chatgpt-synthetic-stored-key"}'
             : "{",
           { mode: 0o600 },
         );

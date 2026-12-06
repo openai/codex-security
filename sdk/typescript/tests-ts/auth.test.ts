@@ -39,6 +39,7 @@ if (args.join(" ") === "login --with-api-key") {
     process.exitCode = 2;
   }
 } else if (args.join(" ") === "login status") {
+  console.error("WARNING: could not create PATH aliases in unauthenticated-home");
   console.log("Logged in using ChatGPT");
 } else if (args[0] === "login") {
   console.error("Listening on http://localhost:1455.");
@@ -160,11 +161,12 @@ describe("Codex authentication process boundary", () => {
     }
   });
 
-  test("reports account state and performs logout", async () => {
+  test("reports successful login despite a startup warning and performs logout", async () => {
     const { command, environment } = await fakeCodex();
     await expect(accountStatus(command, environment)).resolves.toMatchObject({
       authenticated: true,
-      details: "Logged in using ChatGPT",
+      details:
+        "Logged in using ChatGPT\nWARNING: could not create PATH aliases in unauthenticated-home",
     });
     await expect(logout(command, environment)).resolves.toBeUndefined();
   });

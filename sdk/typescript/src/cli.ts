@@ -125,6 +125,7 @@ import {
 } from "./api.js";
 import {
   accountStatus,
+  isChatGPTLogin,
   nativeLogoutArgs,
   prepareLoginConfig,
   NO_CREDENTIALS_MESSAGE,
@@ -1691,7 +1692,7 @@ export async function hasStoredChatGPTSignIn(
       { ...storedEnvironment, CODEX_HOME: home },
       signal,
     );
-    if (dedicated.authenticated) return /\bchatgpt\b/iu.test(dedicated.details);
+    if (dedicated.authenticated) return isChatGPTLogin(dedicated);
     try {
       if (
         !(await codexSecurityCredentialAllowsAmbientImport(home)) ||
@@ -1705,7 +1706,7 @@ export async function hasStoredChatGPTSignIn(
     }
   }
   const ambient = await accountStatus(command, storedEnvironment, signal);
-  return ambient.authenticated && /\bchatgpt\b/iu.test(ambient.details);
+  return isChatGPTLogin(ambient);
 }
 
 const DEFAULT_DEPENDENCIES: CliDependencies = {
@@ -8026,7 +8027,7 @@ export async function main(
           }
         },
       }).command("status", {
-        description: "Check effective scan authentication.",
+        description: "Check authentication in the default CLI environment.",
         hint: "Use codex-security login status --json for automation. With stored credentials, the first check can import an existing Codex sign-in.",
         output: z
           .object({
