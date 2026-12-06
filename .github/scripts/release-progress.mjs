@@ -83,8 +83,10 @@ export function renderProgress(
       job.name.startsWith("native /") ||
       job.name.startsWith("release tests /"),
   );
-  const npmDeploymentJob = npmJobs.find((job) =>
-    Object.hasOwn(npmDeploymentJobs, job.name),
+  const npmDeploymentJob = npmJobs.find(
+    (job) =>
+      job.conclusion !== "skipped" &&
+      Object.hasOwn(npmDeploymentJobs, job.name),
   );
   const npmDeployment = npmDeploymentJobs[npmDeploymentJob?.name] ?? {
     stage: "npm deployment",
