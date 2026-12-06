@@ -33,7 +33,6 @@ const USAGE_LIMIT_MESSAGES = new Set([
   "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
   "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
   "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
-  "Your workspace inference hook blocked this request.",
 ]);
 
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
@@ -41,6 +40,7 @@ export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
   if (
     CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
+    reason === "Your workspace inference hook blocked this request." ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")
