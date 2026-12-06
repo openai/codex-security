@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { chmod, mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { FindingsDocument } from "../../src/models.js";
@@ -37,4 +38,24 @@ export async function workflowFixture() {
     await rm(root, { recursive: true, force: true });
     throw error;
   }
+}
+
+export function openWorkflowStore(environment: NodeJS.ProcessEnv) {
+  return new Database(
+    join(environment["CODEX_SECURITY_STATE_DIR"]!, "workbench.sqlite3"),
+    { readwrite: true, create: false },
+  );
+}
+
+export function storedReviews(
+  environment: NodeJS.ProcessEnv,
+  workflowId: string,
+) {
+  using db = openWorkflowStore(environment);
+  return db
+    .query<
+      { review_key: string; result_json: string; created_at: string },
+      [string]
+    >("SELECT * FROM finding_workflow_reviews WHERE workflow_id = ?")
+    .all(workflowId);
 }
