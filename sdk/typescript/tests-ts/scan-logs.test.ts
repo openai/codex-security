@@ -133,10 +133,16 @@ const desktop = {
 const allowMissingRoot = { allowMissingRoot: true };
 
 describe("saved scan logs", () => {
-  test("retains a resumed turn without carrying earlier input through compaction", async () => {
+  test("retains a resumed turn without compaction history or host-only sender context", async () => {
     const home = await temporaryHome();
     const previous = injected("prior request", "001");
     const prompt = user("scan prompt", "004");
+    const delivery = {
+      type: "response_item",
+      timestamp: at("005"),
+      payload: { type: "function_call_output", output: "current delivery" },
+      metadata: { history_sequence: 42 },
+    };
     const command = commandEvent("scan activity", "tail", at("006"));
     const complete = task("007", "task_complete");
     await writeSession(home, "root", [
@@ -146,11 +152,28 @@ describe("saved scan logs", () => {
       task("003", "task_started"),
       prompt,
       {
+        type: "response_item",
+        timestamp: at("005"),
+        metadata: { compaction_output: true },
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "summary of prior request" }],
+        },
+      },
+      {
         type: "compacted",
         timestamp: at("005"),
         payload: {
           message: "earlier summary",
           replacement_history: [previous.payload],
+        },
+      },
+      {
+        ...delivery,
+        metadata: {
+          ...delivery.metadata,
+          sender_user_messages: { text: "earlier sender request" },
         },
       },
       command,
@@ -165,6 +188,7 @@ describe("saved scan logs", () => {
     });
     expect(await Array.fromAsync(root!.events())).toEqual([
       prompt,
+      delivery,
       command,
       complete,
     ]);

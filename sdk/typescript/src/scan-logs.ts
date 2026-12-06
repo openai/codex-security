@@ -457,12 +457,18 @@ async function* retainedTurnEvents(
         startsAfterCompletion(timestamp, window.completedAt))
     )
       finish(timestamp);
-    // A compaction checkpoint embeds the thread's earlier conversation,
-    // including turns outside this invocation's retention window.
-    if (type === "compacted") {
+    const metadata =
+      type === "response_item" && isRecord(event["metadata"])
+        ? event["metadata"]
+        : undefined;
+    // Local compaction saves its summary as a response before the checkpoint.
+    // Both records can contain input from outside this invocation.
+    if (type === "compacted" || metadata?.["compaction_output"] === true) {
       if (awaitingWorkerInput || workerInputWindow) finish(timestamp);
       continue;
     }
+    // The harness can also attach a sender's earlier requests to a tool result.
+    if (metadata) delete metadata["sender_user_messages"];
     const input = rolloutInput(type, payload);
     // This native record binds the submitted user input to both IDs, even when exec fails.
     const item =
