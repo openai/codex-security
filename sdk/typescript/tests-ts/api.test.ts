@@ -2959,6 +2959,7 @@ if __name__ == "__main__":
   const nativeFailure = "Synthetic native turn failure";
   test.each([
     ["turn.failed", refusal, null, 1],
+    ["error", refusal, null, 1, "working_tree"],
     [
       "turn.failed",
       "This content was flagged for possible biological risk.",
@@ -2979,8 +2980,15 @@ if __name__ == "__main__":
     ["error", requestRefusal, "after", 1],
   ] as const)(
     "records the scan outcome and Standard follow-up for %s (%s, cancel %p)",
-    async (type, message, cancel, turns) => {
+    async (
+      type,
+      message,
+      cancel,
+      turns,
+      target: "working_tree" | undefined = undefined,
+    ) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
+      if (target === "working_tree") initGit(repository);
       const controller = new AbortController();
       async function* events(): AsyncGenerator<ThreadEvent> {
         yield { type: "thread.started", thread_id: "thread-1" };
@@ -3012,6 +3020,10 @@ if __name__ == "__main__":
       });
       await expect(
         client.run(repository, {
+          target:
+            target === "working_tree"
+              ? DiffTarget.workingTree({ base: "HEAD" })
+              : "repository",
           signal: controller.signal,
           postScanPrompt: "Summarize the scan.",
           onTelemetry: (event) => telemetry.push(event),

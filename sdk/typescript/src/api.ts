@@ -3755,7 +3755,7 @@ export class CodexSecurity {
           // A refusal can close the stream on error before turn.failed.
           const refused =
             !hosted &&
-            skillName === "security-scan" &&
+            mode === "standard" &&
             message !== undefined &&
             POLICY_REFUSAL_MESSAGES.has(message);
           if (status === "error" && !refused) return;
