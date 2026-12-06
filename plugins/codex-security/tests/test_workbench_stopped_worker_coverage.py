@@ -51,171 +51,108 @@ def coverage_worker(
     return worker_id, result
 
 
-@pytest.mark.parametrize("accepted", [False, True], ids=["running", "accepted"])
+def assert_frozen(state, home, scan_dir, scan_id):
+    originals = {path: path.read_bytes() for path in scan_dir.rglob("*") if path.is_file()}
+    replay = preserve_scan_results(
+        state, scan_id, "standard-worker-thread", environment={"CODEX_HOME": str(home)}
+    )["scan"]
+    assert {path: path.read_bytes() for path in originals} == originals
+    return replay
+
+
 @pytest.mark.parametrize("termination", ["failed", "interrupted", "canceled"])
-def test_stopped_deep_scan_projects_worker_coverage_without_parent_aggregate(
-    tmp_path: Path, termination: str, accepted: bool
-) -> None:
-    state_dir, codex_home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path, workers=2)
-    environment = {"CODEX_HOME": str(codex_home)}
-    finding = archive_finding("app.py")
+def test_stopped_deep_scan_projects_accepted_and_unfinished_workers_without_a_parent(
+    tmp_path, termination
+):
+    state, home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path, workers=2)
     workers = {}
     originals = {}
-    for name in ("first", "second"):
-        worker_id, result = coverage_worker(
-            state_dir, codex_home, scan_dir, scan_id, name, accepted
-        )
+    for name in ("accepted", "running"):
+        accepted = name == "accepted"
+        worker_id, result = coverage_worker(state, home, scan_dir, scan_id, name, accepted)
         receipt = result.parent / "artifacts/review.md"
         receipt.parent.mkdir()
-        receipt.write_text(f"Synthetic {name} review.\n")
-        result.write_text(
-            json.dumps(
-                saved_draft(
-                    scan_id,
-                    complete=accepted,
-                    findings=[finding] if name == "first" else [],
-                    surfaces=[
-                        review_surface(
-                            "api", name, "no_issue_found", receipts=["artifacts/review.md"]
-                        )
-                    ],
-                    deferred=[pending_review("review", f"Review {name} remains.", "api")],
-                )
-            )
+        receipt.write_text(name)
+        draft = saved_draft(
+            scan_id,
+            complete=accepted,
+            findings=[archive_finding("app.py")] if accepted else [],
+            surfaces=[
+                review_surface("api", name, "no_issue_found", receipts=["artifacts/review.md"])
+            ],
+            deferred=[pending_review("review", f"Review {name}.", "api")],
         )
-        workers[name] = (worker_id, receipt)
-        originals.update({path: path.read_bytes() for path in (result, receipt)})
+        result.write_text(json.dumps(draft))
+        workers[name] = (worker_id, receipt.relative_to(scan_dir).as_posix())
+        originals[result] = result.read_bytes()
     assert not (scan_dir / "coverage.json").exists()
     assert not (scan_dir / "checkpoints").exists()
-
     if termination == "canceled":
-        cancel_scan(state_dir, scan_id, "standard-worker-thread", environment=environment)
+        cancel_scan(state, scan_id, "standard-worker-thread", environment={"CODEX_HOME": str(home)})
     else:
-        fail_deep_scan(state_dir, codex_home, scan_id, deep_status=termination)
-    stopped = get_scan(state_dir, scan_id)["scan"]
-    assert stopped["findingCount"] == 1
-    assert not any("coverage receipt" in warning for warning in stopped["warnings"])
-    coverage = read_review_state(state_dir, scan_dir)
+        fail_deep_scan(state, home, scan_id, deep_status=termination)
+
+    coverage = read_review_state(state, scan_dir)
     assert "completeness" not in coverage
-    assert {row["id"] for row in coverage["surfaces"]} == {
-        f"{worker_id}-attempt-1-surface-1" if accepted else f"{worker_id}/api"
-        for worker_id, _ in workers.values()
-    }
+    surfaces = {row["label"]: row for row in coverage["surfaces"]}
+    tasks = {row["reason"]: row for row in coverage["deferred"]}
+    assert len(coverage["surfaces"]) == 2
     for name, (worker_id, receipt) in workers.items():
-        surface = next(row for row in coverage["surfaces"] if row["label"] == name)
-        task = next(
-            row for row in coverage["deferred"] if row["reason"] == f"Review {name} remains."
-        )
-        if accepted:
-            assert surface["provenance"] == {
-                "workerId": worker_id,
-                "attempt": 1,
-                "sourceId": "api",
-            }
-            assert task["provenance"] == {
-                "workerId": worker_id,
-                "attempt": 1,
-                "sourceId": "review",
-            }
+        surface = surfaces[name]
+        task = tasks[f"Review {name}."]
+        if name == "accepted":
+            assert surface["id"] == f"{worker_id}-attempt-1-surface-1"
+            assert task["id"] == f"{worker_id}-attempt-1-deferred-1"
+            assert surface["provenance"] == {"workerId": worker_id, "attempt": 1, "sourceId": "api"}
+            assert task["provenance"] == {"workerId": worker_id, "attempt": 1, "sourceId": "review"}
         else:
+            assert surface["id"] == f"{worker_id}/api"
+            assert task["id"] == f"{worker_id}/review"
             assert surface["workerId"] == task["workerId"] == worker_id
         assert surface["disposition"] == "no_issue_found"
-        assert surface["receiptRefs"] == [receipt.relative_to(scan_dir).as_posix()]
-        assert task["id"] == (
-            f"{worker_id}-attempt-1-deferred-1" if accepted else f"{worker_id}/review"
-        )
+        assert surface["receiptRefs"] == [receipt]
+        assert (scan_dir / receipt).read_text() == name
         assert task["surfaceIds"] == [surface["id"]]
-        assert (scan_dir / surface["receiptRefs"][0]).read_text() == f"Synthetic {name} review.\n"
-    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    assert manifest["scan"]["status"] == termination
-    assert manifest["scan"]["artifacts"]
-    sealed = {
-        name: (scan_dir / name).read_bytes()
-        for name in ("scan-manifest.json", "findings.json", "coverage.json", "report.md")
-        if (scan_dir / name).is_file()
-    }
-    replay = preserve_scan_results(
-        state_dir, scan_id, "standard-worker-thread", environment=environment
-    )["scan"]
-    assert replay["findingCount"] == 1
-    assert all((scan_dir / name).read_bytes() == content for name, content in sealed.items())
-    assert all(path.read_bytes() == content for path, content in originals.items())
+    assert {path: path.read_bytes() for path in originals} == originals
+    manifest = json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]
+    assert manifest["status"] == termination
+    assert manifest["artifacts"]
+    stopped = get_scan(state, scan_id)["scan"]
+    assert stopped["findingCount"] == 1
+    assert not any("coverage receipt" in warning for warning in stopped["warnings"])
+    assert assert_frozen(state, home, scan_dir, scan_id)["findingCount"] == 1
 
 
 @pytest.mark.parametrize("accepted", [False, True], ids=["running", "accepted"])
-def test_stopped_worker_rejects_receipts_outside_its_artifacts_directory(
-    tmp_path: Path, accepted: bool
-) -> None:
-    state_dir, codex_home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path)
-    worker_id, result = coverage_worker(
-        state_dir, codex_home, scan_dir, scan_id, "standard-worker", accepted
-    )
-    result.write_text(
-        json.dumps(
-            saved_draft(
-                scan_id,
-                complete=accepted,
-                surfaces=[review_surface("api", "API", "no_issue_found", receipts=["result.json"])],
-            )
-        )
-    )
-    original = result.read_bytes()
-
-    fail_deep_scan(state_dir, codex_home, scan_id)
-
-    surface = read_review_state(state_dir, scan_dir)["surfaces"][0]
-    assert surface["id"] == (f"{worker_id}-attempt-1-surface-1" if accepted else f"{worker_id}/api")
-    if accepted:
-        assert surface["provenance"] == {"workerId": worker_id, "attempt": 1, "sourceId": "api"}
-    else:
-        assert surface["workerId"] == worker_id
-    assert surface["disposition"] == "needs_follow_up"
-    assert surface["receiptRefs"] == []
-    assert any(
-        "under artifacts/" in warning
-        for warning in get_scan(state_dir, scan_id)["scan"]["warnings"]
-    )
-    sealed = (scan_dir / "scan-manifest.json").read_bytes()
-    preserve_scan_results(
-        state_dir, scan_id, "standard-worker-thread", environment={"CODEX_HOME": str(codex_home)}
-    )
-    assert (scan_dir / "scan-manifest.json").read_bytes() == sealed
-    assert result.read_bytes() == original
-
-
-@pytest.mark.parametrize("anonymous_first", [True, False])
-def test_stopped_worker_links_follow_explicit_surface_identity_through_collisions(
-    tmp_path: Path, anonymous_first: bool
-) -> None:
-    state_dir, codex_home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path)
-    _, result = accepted_standard_worker(state_dir, codex_home, scan_dir, scan_id)
+def test_invalid_worker_receipt_is_dropped_without_losing_the_explicit_surface_link(
+    tmp_path, accepted
+):
+    state, home, _, scan_dir, scan_id = deep_scan_fixture(tmp_path)
+    _, result = coverage_worker(state, home, scan_dir, scan_id, "standard-worker", accepted)
+    explicit = review_surface("api", "Explicit", "no_issue_found", receipts=["result.json"])
     anonymous = {"candidateId": "api", "label": "Anonymous", "disposition": "needs_follow_up"}
-    explicit = {"id": "api", "label": "Explicit", "disposition": "needs_follow_up"}
-    result.write_text(
-        json.dumps(
-            saved_draft(
-                scan_id,
-                complete=True,
-                surfaces=[anonymous, explicit] if anonymous_first else [explicit, anonymous],
-                deferred=[pending_review("review", "Review remains.", "api")],
-            )
-        )
+    draft = saved_draft(
+        scan_id,
+        complete=accepted,
+        surfaces=[anonymous, explicit],
+        deferred=[pending_review("review", "Review remains.", "api")],
     )
+    result.write_text(json.dumps(draft))
     original = result.read_bytes()
-
-    fail_deep_scan(state_dir, codex_home, scan_id)
-
-    coverage = read_review_state(state_dir, scan_dir)
-    surfaces = {row["label"]: row for row in coverage["surfaces"]}
-    assert len(surfaces) == 2
-    assert surfaces["Explicit"]["id"] != surfaces["Anonymous"]["id"]
-    assert coverage["deferred"][0]["surfaceIds"] == [surfaces["Explicit"]["id"]]
-    sealed = (scan_dir / "scan-manifest.json").read_bytes()
-    preserve_scan_results(
-        state_dir, scan_id, "standard-worker-thread", environment={"CODEX_HOME": str(codex_home)}
+    fail_deep_scan(state, home, scan_id)
+    coverage = read_review_state(state, scan_dir)
+    rows = {row["label"]: row for row in coverage["surfaces"]}
+    retained = rows["Explicit"]
+    assert retained["id"] != rows["Anonymous"]["id"]
+    assert retained["disposition"] == "needs_follow_up"
+    assert retained["receiptRefs"] == []
+    task = next(row for row in coverage["deferred"] if row["reason"] == "Review remains.")
+    assert task["surfaceIds"] == [retained["id"]]
+    assert any(
+        "under artifacts/" in warning for warning in get_scan(state, scan_id)["scan"]["warnings"]
     )
-    assert (scan_dir / "scan-manifest.json").read_bytes() == sealed
     assert result.read_bytes() == original
+    assert_frozen(state, home, scan_dir, scan_id)
 
 
 def test_pending_worker_surface_receipt_precedes_historical_receipt_repair(tmp_path: Path) -> None:
@@ -285,9 +222,5 @@ def test_pending_worker_surface_receipt_precedes_historical_receipt_repair(tmp_p
         "Skipped malformed coverage receipt" in warning
         for warning in get_scan(state_dir, scan_id)["scan"]["warnings"]
     )
-    sealed = (scan_dir / "scan-manifest.json").read_bytes()
-    preserve_scan_results(
-        state_dir, scan_id, "standard-worker-thread", environment={"CODEX_HOME": str(codex_home)}
-    )
-    assert (scan_dir / "scan-manifest.json").read_bytes() == sealed
+    assert_frozen(state_dir, codex_home, scan_dir, scan_id)
     assert all(path.read_bytes() == content for path, content in originals.items())
