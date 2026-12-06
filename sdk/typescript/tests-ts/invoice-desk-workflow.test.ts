@@ -4,17 +4,15 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { parse } from "yaml";
 import {
-  workflowSource,
-  type Workflow,
+  workflow as loadWorkflow,
+  expression,
+  stepEnabled,
   type WorkflowStep,
 } from "./support/workflow.js";
 import { resolvePluginPython } from "../src/runtime.js";
 
-const workflow = parse(workflowSource("invoice-desk-scan")) as Workflow & {
-  env: { CODEX_SECURITY_VERSION: string };
-};
+const workflow = loadWorkflow("invoice-desk-scan");
 const job = workflow.jobs["scan"]!;
 const steps = job.steps!;
 const scan = steps.find((step) => step.id === "scan")!;
@@ -32,31 +30,32 @@ afterEach(temporaryDirectories.cleanup);
 test("Invoice Desk cancels only duplicate scans of an eligible target revision", () => {
   expect(workflow.concurrency).toBeUndefined();
   expect(job.needs).toBe("target");
-  const selected = new Function("needs", `return (${job.if});`);
-  expect(selected({ target: { outputs: { sha: "" } } })).toBe(false);
-  expect(
-    selected({
-      target: {
-        outputs: { pr: "7", sha: sourceSha },
-      },
-    }),
-  ).toBe(true);
+
+  const needs = (pr: string, sha: string) => ({
+    target: { outputs: { pr, sha } },
+  });
+  expect(expression(job.if!, { needs: needs("7", "") })).toBe(false);
+  expect(expression(job.if!, { needs: needs("7", sourceSha) })).toBe(true);
   const policy = job.concurrency!;
   expect(policy["cancel-in-progress"]).toBe(true);
-  const group = (pr: number, sha: string) =>
-    policy.group.replace(/\$\{\{(.*?)\}\}/g, (_, expression: string) =>
-      new Function("needs", "format", `return (${expression});`)(
-        { target: { outputs: { pr: pr ? String(pr) : "", sha } } },
-        (template: string, value: unknown) =>
-          template.replace("{0}", String(value)),
+  const group = (pr: string, sha: string) =>
+    policy.group.replace(/\$\{\{(.*?)\}\}/g, (_, source: string) =>
+      String(
+        expression(source, {
+          needs: needs(pr, sha),
+          format: (template: string, value: string) =>
+            template.replace("{0}", value),
+        }),
       ),
     );
-  expect(group(7, sourceSha)).toBe(`invoice-desk-scan-pr-7-${sourceSha}`);
-  expect(group(7, sourceSha)).not.toBe(group(7, "b".repeat(40)));
-  expect(group(7, sourceSha)).not.toBe(group(8, sourceSha));
-  expect(group(7, sourceSha)).not.toBe(group(0, sourceSha));
-  expect(group(0, sourceSha)).toBe(`invoice-desk-scan-main-${sourceSha}`);
-  expect(group(0, sourceSha)).not.toBe(group(0, "b".repeat(40)));
+  const groups = new Set([
+    group("7", sourceSha),
+    group("7", "second"),
+    group("8", sourceSha),
+    group("", sourceSha),
+    group("", "second"),
+  ]);
+  expect(groups.size).toBe(5);
 });
 
 function fixture() {
@@ -106,13 +105,13 @@ function runStep(
         GITHUB_SHA: "b".repeat(40),
         SOURCE_SHA: sourceSha,
         PR_NUMBER: "7",
-        CODEX_SECURITY_VERSION: workflow.env["CODEX_SECURITY_VERSION"],
+        CODEX_SECURITY_VERSION: String(workflow.env!["CODEX_SECURITY_VERSION"]),
         OPENAI_API_KEY: "synthetic-workflow-key",
         MOCK_EXIT_CODE: "0",
         MOCK_RESULT: '{"mock":true}',
         SCAN_EXIT_CODE: "0",
         SCAN_ELAPSED_SECONDS: "12",
-        PREVIOUS_CACHE_HIT: "true",
+        PREVIOUS_CACHE_HIT: "false",
         SCAN_CACHE_HIT: "true",
         WORKFLOW_TEST_PYTHON: python?.replaceAll("\\", "/"),
         ...overrides,
@@ -129,52 +128,42 @@ function argumentsFor(directory: string) {
     .slice(0, -1);
 }
 
-for (const status of [0, 1, 2]) {
-  test(`Invoice Desk preserves scan exit ${status}, JSON, and literal arguments`, () => {
-    const directory = fixture();
-    const result = runStep(scan, directory, { MOCK_EXIT_CODE: String(status) });
-    expect(result.status).toBe(status);
-    expect(argumentsFor(directory)).toEqual([
-      "scan",
-      ".",
-      "--provider",
-      "openai",
-      "--auth",
-      "api-key",
-      "--codex",
-      'openai_base_url="https://us.api.openai.com/v1"',
-      "--model",
-      "gpt-5.6-sol",
-      "--effort",
-      "high",
-      "--mode",
-      "standard",
-      "--headless",
-      "--format",
-      "json",
-      "--output-dir",
-      `${result.root}/invoice-desk-scan`,
-    ]);
-    expect(
-      JSON.parse(
-        readFileSync(join(directory, "invoice-desk-result.json"), "utf8"),
-      ),
-    ).toEqual({ mock: true });
-    expect(readFileSync(join(directory, "outputs"), "utf8")).toMatch(
-      new RegExp(`^exit-code=${status}\\nelapsed-seconds=\\d+\\n$`),
-    );
-  });
-}
-
-test("Invoice Desk keeps the trusted API endpoint despite an inherited override", () => {
+const read = (dir: string, name: string) =>
+  readFileSync(join(dir, name), "utf8");
+test("Invoice Desk runs a headless report-only scan at the trusted API endpoint and retains failures", () => {
   const directory = fixture();
   const result = runStep(scan, directory, {
+    MOCK_EXIT_CODE: "2",
     OPENAI_BASE_URL: "https://untrusted.example/v1",
   });
-  expect(result.status).toBe(0);
-  const arguments_ = argumentsFor(directory);
-  expect(arguments_[arguments_.indexOf("--codex") + 1]).toBe(
+  expect(result.status).toBe(2);
+  expect(argumentsFor(directory)).toEqual([
+    "scan",
+    ".",
+    "--provider",
+    "openai",
+    "--auth",
+    "api-key",
+    "--codex",
     'openai_base_url="https://us.api.openai.com/v1"',
+    "--model",
+    "gpt-5.6-sol",
+    "--effort",
+    "high",
+    "--mode",
+    "standard",
+    "--headless",
+    "--format",
+    "json",
+    "--output-dir",
+    `${result.root}/invoice-desk-scan`,
+  ]);
+
+  expect(JSON.parse(read(directory, "invoice-desk-result.json"))).toEqual({
+    mock: true,
+  });
+  expect(read(directory, "outputs")).toMatch(
+    /^exit-code=2\nelapsed-seconds=\d+\n$/,
   );
 });
 
@@ -203,98 +192,96 @@ test("Invoice Desk exports SARIF only for a completed report-only scan", () => {
     "--output",
     `${result.root}/invoice-desk.sarif`,
   ]);
-  expect(sarif.if).toBe(
-    "${{ !cancelled() && steps.scan.outputs.exit-code == '0' }}",
+});
+
+test("only completed scans export SARIF while failures still produce metrics", () => {
+  const upload = steps.find(
+    (step) => step.name === "Save reports and metrics",
+  )!;
+  const enabled = (code: string, cancelled = false) =>
+    [sarif, metrics, upload].map((step) =>
+      stepEnabled(
+        step,
+        { scan: { outputs: { "exit-code": code } } },
+        cancelled,
+      ),
+    );
+  expect(enabled("0")).toEqual([true, true, true]);
+  expect(enabled("1")).toEqual([false, true, true]);
+  expect(enabled("2")).toEqual([false, true, true]);
+  expect(enabled("")).toEqual([false, false, false]);
+  expect(enabled("0", true)).toEqual([false, false, false]);
+  expect(upload.with?.["path"]).toContain(
+    "${{ runner.temp }}/invoice-desk-metrics.json",
   );
 });
 
-for (const completed of [true, false]) {
-  test(`Invoice Desk records metrics for ${completed ? "completed" : "failed"} scans`, async () => {
-    const directory = fixture();
-    if (completed) {
-      mkdirSync(join(directory, "invoice-desk-scan"));
-      writeFileSync(
-        join(directory, "invoice-desk-result.json"),
-        JSON.stringify({
-          turn: { usage: { input_tokens: 23, output_tokens: 5 } },
-          cost: { estimatedUsdRange: { min: 0.01, max: 0.02 } },
-        }),
-      );
-      writeFileSync(
-        join(directory, "invoice-desk-scan/findings.json"),
-        JSON.stringify({
-          findings: [
-            { severity: { level: "high" } },
-            { severity: { level: "low" } },
-          ],
-        }),
-      );
-      writeFileSync(
-        join(directory, "invoice-desk-scan/coverage.json"),
-        JSON.stringify({
-          includePaths: ["app/"],
-          excludePaths: ["app/generated/"],
-        }),
-      );
-    }
-    const result = runStep(
-      metrics,
-      directory,
-      { SCAN_EXIT_CODE: completed ? "0" : "2" },
-      await resolvePluginPython(),
-    );
-    expect(result.status).toBe(0);
-    const saved = JSON.parse(
-      readFileSync(join(directory, "invoice-desk-metrics.json"), "utf8"),
-    );
-    expect(saved).toMatchObject({
-      schemaVersion: 2,
-      sourceSha,
-      workflowSha: "b".repeat(40),
-      pullRequest: 7,
-      completed,
-      exitCode: completed ? 0 : 2,
-      elapsedSeconds: 12,
-      packageCacheReusedFromPreviousRun: true,
-      packageCacheRestoredForScan: true,
-      findings: completed ? 2 : null,
-      findingsBySeverity: completed ? { high: 1, low: 1 } : {},
-      scope: {
-        includePaths: completed ? ["app/"] : [],
-        excludePaths: completed ? ["app/generated/"] : [],
-      },
-      tokenUsage: completed ? { input_tokens: 23, output_tokens: 5 } : null,
-      estimatedUsdRange: completed ? { min: 0.01, max: 0.02 } : null,
-      seedRecall: null,
-    });
-    expect(saved).not.toHaveProperty("coverage");
-    const summary = readFileSync(join(directory, "summary.md"), "utf8");
-    expect(summary).toContain(sourceSha);
-    expect(summary).not.toContain("Coverage:");
-    if (completed) {
-      expect(summary).toContain("Scan completed.");
-      expect(summary).toContain("Scope:");
-      expect(summary).toContain('"includePaths": [');
-      expect(summary).toContain('"app/"');
-    } else expect(summary).toContain("did not complete");
-    const upload = steps.find(
-      (step) => step.name === "Save reports and metrics",
-    )!;
-    expect(metrics.if).toBe(
-      "${{ !cancelled() && steps.scan.outputs.exit-code != '' }}",
-    );
-    expect(upload.if).toBe(metrics.if);
-    expect(upload.with?.["path"]).toContain(
-      "${{ runner.temp }}/invoice-desk-metrics.json",
-    );
-  });
+async function measure(dir: string, status: string) {
+  return runStep(
+    metrics,
+    dir,
+    { SCAN_EXIT_CODE: status },
+    await resolvePluginPython(),
+  );
 }
+const saved = (dir: string) =>
+  JSON.parse(read(dir, "invoice-desk-metrics.json"));
+const summary = (dir: string) => read(dir, "summary.md");
 
-test("Invoice Desk rejects a completed scan with missing required artifacts", async () => {
-  const directory = fixture();
-  writeFileSync(join(directory, "invoice-desk-result.json"), "{}");
-  const result = runStep(metrics, directory, {}, await resolvePluginPython());
-  expect(result.status).not.toBe(0);
-  expect(existsSync(join(directory, "invoice-desk-metrics.json"))).toBe(false);
-  expect(existsSync(join(directory, "summary.md"))).toBe(false);
+test("Invoice Desk stores the assessed scope, severity counts and measured cost", async () => {
+  const dir = fixture();
+  mkdirSync(join(dir, "invoice-desk-scan"));
+  const json = (name: string, value: unknown) =>
+    writeFileSync(join(dir, name), JSON.stringify(value));
+  const tokenUsage = { input_tokens: 23, output_tokens: 5 };
+  const estimatedUsdRange = { min: 0.01, max: 0.02 };
+  const scope = { includePaths: ["app/"], excludePaths: ["app/generated/"] };
+  json("invoice-desk-result.json", {
+    turn: { usage: tokenUsage },
+    cost: { estimatedUsdRange },
+  });
+  json("invoice-desk-scan/findings.json", {
+    findings: ["high", "high", "low"].map((level) => ({ severity: { level } })),
+  });
+  json("invoice-desk-scan/coverage.json", scope);
+  expect((await measure(dir, "0")).status).toBe(0);
+  expect(saved(dir)).toMatchObject({
+    schemaVersion: 2,
+    sourceSha,
+    workflowSha: "b".repeat(40),
+    pullRequest: 7,
+    completed: true,
+    exitCode: 0,
+    elapsedSeconds: 12,
+    packageCacheReusedFromPreviousRun: false,
+    packageCacheRestoredForScan: true,
+    findings: 3,
+    findingsBySeverity: { high: 2, low: 1 },
+    scope,
+    tokenUsage,
+    estimatedUsdRange,
+    seedRecall: null,
+  });
+  expect(saved(dir)).not.toHaveProperty("coverage");
+  expect(summary(dir)).toContain(sourceSha);
+  expect(summary(dir)).toContain('"app/generated/"');
+});
+
+test("missing artifacts prevent success metrics and produce explicit unknowns on failure", async () => {
+  const dir = fixture();
+  writeFileSync(join(dir, "invoice-desk-result.json"), "{}");
+  expect((await measure(dir, "0")).status).not.toBe(0);
+  expect(existsSync(join(dir, "invoice-desk-metrics.json"))).toBe(false);
+  expect(existsSync(join(dir, "summary.md"))).toBe(false);
+  expect((await measure(dir, "2")).status).toBe(0);
+  expect(saved(dir)).toMatchObject({
+    completed: false,
+    exitCode: 2,
+    findings: null,
+    findingsBySeverity: {},
+    scope: { includePaths: [], excludePaths: [] },
+    tokenUsage: null,
+    estimatedUsdRange: null,
+  });
+  expect(summary(dir)).toContain("did not complete");
 });

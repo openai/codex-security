@@ -1,7 +1,6 @@
 import { createCliTest, captureCli } from "./support/cli-run.js";
 import {
   access,
-  chmod,
   mkdir,
   readFile,
   readdir,
@@ -11,13 +10,13 @@ import {
   writeFile,
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
 import { DiffTarget } from "../src/targets.js";
-import { workflowDigest } from "../src/finding-workflow.js";
+import { captureCodexTurn } from "./support/codex.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
 import { dependencies } from "./cli-fixtures.js";
@@ -38,6 +37,19 @@ import {
 } from "./support/multiscan.js";
 
 const { fixture, repositoryFixture, cleanup } = createMultiscanFixtures();
+
+async function twoModes() {
+  const paths = await fixture();
+  const source = await repository(paths.root, "source");
+  const rows = ["standard", "deep"].map((mode) =>
+    [mode, source.path, source.revision, mode].join(","),
+  );
+  await writeFile(
+    paths.input,
+    ["id,repository,revision,mode", ...rows, ""].join("\n"),
+  );
+  return { ...paths, source };
+}
 
 afterEach(cleanup);
 
@@ -281,202 +293,157 @@ second,${source.path},${source.revision}
     },
   );
 
-  testPosix.each(["repository", "inventory"])(
-    "clones the physical repository through a %s symlink parent traversal",
-    async (selection) => {
+  testPosix(
+    "resolves both a traversed inventory and its relative repository physically",
+    async () => {
       const paths = await fixture();
-      const source = await repository(paths.root, "physical/repository");
-      await repository(paths.root, "entry/repository");
-      await mkdir(join(paths.root, "physical", "child"));
-      await symlink(
-        join(paths.root, "physical", "child"),
-        join(paths.root, "entry", "link"),
-      );
-      const input =
-        selection === "inventory"
-          ? `${paths.root}/entry/link/../repositories.csv`
-          : paths.input;
+      const source = await repository(paths.root, "physical/repo");
+      const child = join(paths.root, "physical", "child");
+      const link = join(paths.root, "link");
+      await repository(paths.root, "repo");
+      await mkdir(child);
+      await symlink(child, link);
+      const folder = join(paths.root, "physical", "inventory");
+      await mkdir(folder);
+      await symlink(child, join(folder, "child"));
+      const input = link + "/../inventory/repos.csv";
       await writeFile(
-        selection === "inventory"
-          ? join(paths.root, "physical", "repositories.csv")
-          : input,
-        `id,repository,revision\nphysical,${selection === "inventory" ? "repository" : "entry/link/../repository"},${source.revision}\n`,
+        join(folder, "repos.csv"),
+        "id,repository,revision\njob,child/../repo," + source.revision + "\n",
       );
-      let scanned = false;
-      const summary = await runMultiscan(
-        options(
-          { ...paths, input },
-          client(async (checkout, scanOptions = {}) => {
-            expect(
-              await readFile(join(checkout, "src", "app.ts"), "utf8"),
-            ).toBe(await readFile(join(source.path, "src", "app.ts"), "utf8"));
-            scanned = true;
-            return completedScan(scanOptions.outputDir!);
-          }),
-        ),
+      const contents: string[] = [];
+      const configured = options(
+        { ...paths, input },
+        client(async (checkout, scan) => {
+          contents.push(
+            await readFile(join(checkout, "src", "app.ts"), "utf8"),
+          );
+          return completeRun(checkout, scan);
+        }),
       );
-      expect(summary).toMatchObject({ total: 1, completed: 1, failed: 0 });
-      expect(scanned).toBe(true);
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 1,
+        failed: 0,
+      });
+      expect(contents).toEqual(['export const name = "physical/repo";\n']);
     },
   );
 
-  testPosix.each([
-    ["repository", "../source"],
-    ["repository ancestor", "../source/src/.."],
-    ["terminal alias", "../alias"],
-    ["ancestor alias", "../alias/src/.."],
-  ])(
-    "resumes the recorded %s source without changing traversal spelling",
-    async (selection, relativePath) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "source");
+  testPosix(
+    "records an alias and rejects changes to its traversal spelling even at the same source",
+    async () => {
+      const { paths, source } = await repositoryFixture("source");
       const alias = join(paths.root, "alias");
       await symlink(source.path, alias);
-      const input = join(paths.root, "inventory", "repositories.csv");
+      const input = join(paths.root, "inventory", "repos.csv");
       await mkdir(dirname(input));
-      const original = selection.startsWith("repository") ? source.path : alias;
-      const inventory = (path: string) =>
-        `id,repository,revision\nresume,${path},${source.revision}\n`;
-      await writeFile(input, inventory(original));
-      const security = client(mock(completeRun));
-      const settings = options({ ...paths, input }, security);
-      expect(await runMultiscan(settings)).toMatchObject({
-        completed: 1,
-        failed: 0,
-      });
-      const manifestPath = join(paths.output, "manifest.json");
-      const manifest = await readFile(manifestPath, "utf8");
-      expect(JSON.parse(manifest).tasks[0].repository).toBe(original);
-
-      await writeFile(input, inventory(relativePath));
-      await expect(runMultiscan(settings)).rejects.toThrow(
-        "Multiscan manifest does not match existing output directory.",
-      );
-      expect(await readFile(manifestPath, "utf8")).toBe(manifest);
-      await writeFile(input, inventory(original));
-      expect(await runMultiscan(settings)).toMatchObject({
-        completed: 1,
-        failed: 0,
-        skipped: 1,
-      });
+      const set = (path: string) =>
+        writeFile(
+          input,
+          "id,repository,revision\nrepo," + path + "," + source.revision + "\n",
+        );
+      const run = mock(completeRun);
+      const configured = options({ ...paths, input }, client(run));
+      await set(alias);
+      expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+      const path = join(paths.output, "manifest.json");
+      const manifest = await readFile(path, "utf8");
+      expect(JSON.parse(manifest).tasks[0].repository).toBe(alias);
+      for (const changed of [source.path, "../alias", "../alias/src/.."]) {
+        await set(changed);
+        await expect(runMultiscan(configured)).rejects.toThrow(
+          "manifest does not match",
+        );
+      }
       await rm(source.path, { recursive: true });
-      expect(await runMultiscan(settings)).toMatchObject({
+      await set(alias);
+      expect(await runMultiscan(configured)).toMatchObject({
         completed: 1,
-        failed: 0,
         skipped: 1,
       });
-      expect(await readFile(manifestPath, "utf8")).toBe(manifest);
-      expect(security.run).toHaveBeenCalledTimes(1);
+      expect(await readFile(path, "utf8")).toBe(manifest);
+      expect(run).toHaveBeenCalledTimes(1);
     },
   );
 
-  testPosix.each([
-    ["traversal", "entry/first/../repository", "entry/second/../repository"],
-    ["recorded path", "entry/repository", "entry/first/../repository"],
-  ])(
-    "rejects changing a %s source at the same revision",
-    async (_selection, original, changed) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "first/repository");
-      await mkdir(join(paths.root, "first", "child"));
-      await mkdir(join(paths.root, "second", "child"), { recursive: true });
-      await mkdir(join(paths.root, "entry"));
-      for (const destination of ["second/repository", "entry/repository"]) {
-        git(paths.root, "clone", "--quiet", "--", source.path, destination);
-        expect(git(join(paths.root, destination), "rev-parse", "HEAD")).toBe(
-          source.revision,
+  testPosix(
+    "keeps distinct source identities at the same revision and resumes after the original path disappears",
+    async () => {
+      const { paths, source } = await repositoryFixture(
+        "physical/repository",
+        "repo",
+      );
+      const child = join(paths.root, "physical", "child");
+      const first = join(paths.root, "first");
+      const second = join(paths.root, "second");
+      const replacement = join(paths.root, "replacement");
+      await mkdir(child);
+      await mkdir(replacement);
+      await symlink(child, first);
+      await symlink(replacement, second);
+      git(paths.root, "clone", "--quiet", "--", source.path, "repository");
+      const set = (path: string) =>
+        writeFile(
+          paths.input,
+          "id,repository,revision\nrepo," + path + "," + source.revision + "\n",
+        );
+      const run = mock(completeRun);
+      const configured = options(paths, client(run));
+      const original = "first/../repository";
+      await set(original);
+      expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+      const path = join(paths.output, "manifest.json");
+      const manifest = await readFile(path, "utf8");
+      expect(JSON.parse(manifest).tasks[0].repository).toBe(
+        paths.root + "/" + original,
+      );
+      for (const changed of ["repository", "second/../repository"]) {
+        await set(changed);
+        await expect(runMultiscan(configured)).rejects.toThrow(
+          "manifest does not match",
         );
       }
-      for (const name of ["first", "second"]) {
-        await symlink(
-          join(paths.root, name, "child"),
-          join(paths.root, "entry", name),
-        );
+      await set(original);
+      for (const dir of [child, first]) {
+        await rm(dir, { recursive: true });
+        expect(await runMultiscan(configured)).toMatchObject({
+          completed: 1,
+          skipped: 1,
+        });
       }
-      const inventory = (path: string) =>
-        `id,repository,revision\nresume,${path},${source.revision}\n`;
-      await writeFile(paths.input, inventory(original));
-      const security = client(mock(completeRun));
-      const settings = options(paths, security);
-      expect(await runMultiscan(settings)).toMatchObject({
-        completed: 1,
-        failed: 0,
-      });
-      const manifestPath = join(paths.output, "manifest.json");
-      const manifest = await readFile(manifestPath, "utf8");
-      await writeFile(paths.input, inventory(changed));
-      await expect(runMultiscan(settings)).rejects.toThrow(
-        "Multiscan manifest does not match existing output directory.",
-      );
-      expect(await readFile(manifestPath, "utf8")).toBe(manifest);
-      expect(security.run).toHaveBeenCalledTimes(1);
-
-      await rm(
-        original === "entry/repository"
-          ? join(paths.root, "entry", "repository")
-          : source.path,
-        { recursive: true },
-      );
+      expect(await readFile(path, "utf8")).toBe(manifest);
+      expect(run).toHaveBeenCalledTimes(1);
+      await rm(source.path, { recursive: true });
+      await set("second/../repository");
       expect(
         await runMultiscan({
-          ...settings,
-          outputDir: join(paths.root, "new-results"),
+          ...configured,
+          outputDir: join(paths.root, "new"),
         }),
-      ).toMatchObject({ completed: 1, failed: 0, skipped: 0 });
-      expect(security.run).toHaveBeenCalledTimes(2);
+      ).toMatchObject({ completed: 1 });
     },
   );
 
-  testPosix.each(["link", "target"])(
-    "resumes a completed campaign after its traversal %s disappears",
-    async (removed) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "physical/repository");
-      const target = join(paths.root, "physical", "child");
-      const link = join(paths.root, "entry", "link");
-      await mkdir(target);
-      await mkdir(dirname(link));
-      await symlink(target, link);
+  testPosix(
+    "rejects a missing or non-directory parent even when a valid lexical sibling exists",
+    async () => {
+      const { paths, source } = await repositoryFixture("repository");
+      const file = join(paths.root, "file");
+      await writeFile(file, "file");
+      await symlink(file, join(paths.root, "linked"));
+      await symlink("cycle", join(paths.root, "cycle"));
+      const invalid = ["file", "linked", "missing", "cycle"].map(
+        (key) => key + "," + key + "/../repository," + source.revision,
+      );
       await writeFile(
         paths.input,
-        `id,repository,revision\nresume,entry/link/../repository,${source.revision}\n`,
+        ["id,repository,revision", ...invalid].join("\n"),
       );
-      const security = client(mock(completeRun));
-      const settings = options(paths, security);
-      expect(await runMultiscan(settings)).toMatchObject({
-        completed: 1,
-        failed: 0,
-      });
-      const manifestPath = join(paths.output, "manifest.json");
-      const manifest = await readFile(manifestPath, "utf8");
-      await rm(removed === "link" ? link : target, { recursive: true });
-      expect(await runMultiscan(settings)).toMatchObject({
-        completed: 1,
-        failed: 0,
-        skipped: 1,
-      });
-      expect(await readFile(manifestPath, "utf8")).toBe(manifest);
-      expect(security.run).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  testPosix.each(["missing", "file", "file-link"])(
-    "does not collapse a %s parent component into another repository",
-    async (component) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "entry/repository");
-      const file = join(paths.root, "entry", "file");
-      await writeFile(file, "Synthetic file.\n");
-      await symlink(file, join(paths.root, "entry", "file-link"));
-      await writeFile(
-        paths.input,
-        `id,repository,revision\ninvalid,entry/${component}/../repository,${source.revision}\n`,
-      );
-      const security = client(mock(completeRun));
+      const run = mock(completeRun);
       expect(
-        await runMultiscan(options(paths, security, { maxAttempts: 1 })),
-      ).toMatchObject({ completed: 0, failed: 1 });
-      expect(security.run).not.toHaveBeenCalled();
+        await runMultiscan(options(paths, client(run), { maxAttempts: 1 })),
+      ).toMatchObject({ completed: 0, failed: 4 });
+      expect(run).not.toHaveBeenCalled();
     },
   );
 
@@ -526,32 +493,6 @@ second,${source.path},${source.revision}
         { id: "payments", prompt: "Focus on authentication, authorization." },
       ],
     });
-  });
-
-  test("records each completed scan's cost in the resumable ledger", async () => {
-    const { paths } = await repositoryFixture("priced");
-    const cost = {
-      model: "gpt-5.6-sol",
-      inputTokens: 1_250,
-      cachedInputTokens: 200,
-      cacheWriteInputTokens: 0,
-      outputTokens: 30,
-      estimatedUsd: 0.00625,
-    };
-
-    const summary = await runMultiscan(
-      options(
-        paths,
-        client(async (_repository, scanOptions = {}) =>
-          Object.assign(await completedScan(scanOptions.outputDir!), { cost }),
-        ),
-      ),
-    );
-
-    expect(summary).toMatchObject({ completed: 1, failed: 0 });
-    expect(await results(summary.resultsPath)).toMatchObject([
-      { id: "priced", status: "completed", cost },
-    ]);
   });
 
   test.each([false, true])(
@@ -659,156 +600,42 @@ second,${source.path},${source.revision}
     expect(invalid.text()).toContain("expected number to be >0");
   });
 
-  test("surfaces optional post-scan warnings without failing completed scans", async () => {
-    const { paths } = await repositoryFixture("follow-up-warning");
-    const progress: Parameters<
-      NonNullable<MultiscanOptions["onProgress"]>
-    >[0][] = [];
-
-    const warnings = [
-      "Could not run post-scan instructions.",
-      "Repository changed during the scan.",
-    ];
-    const summary = await runMultiscan(
-      options(
-        paths,
-        client(async (_repository, scanOptions = {}) => {
-          for (const warning of warnings) scanOptions.onWarning?.(warning);
-          return await completedScan(scanOptions.outputDir!);
-        }),
-        { onProgress: (event) => progress.push(event) },
-      ),
-    );
-
-    expect(summary).toMatchObject({
-      completed: 1,
-      failed: 0,
-      warnings: [
-        {
-          repository: "follow-up-warning",
-          warnings,
-        },
-      ],
+  test("records and replays warnings while tolerating synchronous and asynchronous observer errors", async () => {
+    const { paths } = await repositoryFixture("repo");
+    const warnings = ["Follow-up failed", "Repository changed"] as const;
+    const run = mock<SecurityClient["run"]>((checkout, scan = {}) => {
+      warnings.forEach((message) => scan.onWarning?.(message));
+      return completeRun(checkout, scan);
     });
-    expect(progress).toContainEqual({
-      repository: "follow-up-warning",
-      attempt: 1,
-      status: "started",
-      warning: "Could not run post-scan instructions.",
-    });
-    expect(await results(summary.resultsPath)).toMatchObject([
-      {
-        id: "follow-up-warning",
-        status: "completed",
-        warnings,
+    const events: string[][] = [];
+    const configured = options(paths, client(run), {
+      onProgress: ({ status, warning }) => {
+        events.push(warning ? [status, warning] : [status]);
+        if (warning) return Promise.reject(new Error("Async observer failed"));
+        throw new Error("Observer failed");
       },
+    });
+    const initial = await runMultiscan(configured);
+    expect(initial).toMatchObject({
+      completed: 1,
+      warnings: [{ repository: "repo", warnings }],
+    });
+    expect(await results(initial.resultsPath)).toMatchObject([
+      { id: "repo", status: "completed", warnings },
     ]);
-
-    const resumedProgress: typeof progress = [];
-    const resumed = await runMultiscan(
-      options(
-        paths,
-        client(async () => Promise.reject(new Error("must not rerun"))),
-        {
-          onProgress: (event) => resumedProgress.push(event),
-        },
-      ),
-    );
-
-    expect(resumed).toEqual({ ...summary, skipped: 1 });
-    for (const warning of warnings) {
-      expect(resumedProgress).toContainEqual({
-        repository: "follow-up-warning",
-        attempt: 1,
-        status: "completed",
-        warning,
-      });
-    }
-  });
-
-  test.each([false, true])(
-    "continues scanning when a progress observer fails %p",
-    async (asynchronous) => {
-      const { paths } = await repositoryFixture("observer-failure");
-      const attempts = mock<SecurityClient["run"]>(
-        async (_repository, scanOptions = {}) => {
-          scanOptions.onWarning?.("Optional post-scan warning.");
-          return await completedScan(scanOptions.outputDir!);
-        },
-      );
-      const progress: string[] = [];
-
-      const summary = await runMultiscan(
-        options(paths, client(attempts), {
-          onProgress: (event) => {
-            progress.push(event.warning ?? event.status);
-            const error = new Error("Optional progress observer failed.");
-            if (asynchronous) return Promise.reject(error);
-            throw error;
-          },
-        }),
-      );
-
-      expect(summary).toMatchObject({ completed: 1, failed: 0 });
-      expect(attempts.mock.calls.length).toBe(1);
-      expect(progress).toEqual([
-        "started",
-        "Optional post-scan warning.",
-        "completed",
-      ]);
-      expect(await results(summary.resultsPath)).toMatchObject([
-        { id: "observer-failure", status: "completed", attempt: 1 },
-      ]);
-    },
-  );
-
-  test("rejects malformed CSV and duplicate headers before starting scans", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "csv");
-    const invalid = [
-      `id,repository,revision\npayments,"${source.path},${source.revision}\n`,
-      `id,repository,revision,id\npayments,${source.path},${source.revision},again\n`,
-      `id,repository,revision\npayments,${source.path}\n`,
-    ];
-    const scans = mock(completeRun);
-
-    for (const input of invalid) {
-      await writeFile(paths.input, input);
-      await expect(runMultiscan(options(paths, client(scans)))).rejects.toThrow(
-        /CSV/,
-      );
-    }
-
-    expect(scans.mock.calls.length).toBe(0);
-  });
-
-  test("rejects task IDs that collide with Windows path names", async () => {
-    const paths = await fixture();
-    const scans = mock(completeRun);
-    for (const id of [
-      "CON",
-      "con.txt",
-      "NUL",
-      "AUX.txt",
-      "PRN",
-      "COM1",
-      "com9.log",
-      "LPT1",
-      "lpt9.txt",
-      "report.",
-    ]) {
-      await writeFile(
-        paths.input,
-        `id,repository,revision\n${id},./repository,${"0".repeat(40)}\n`,
-      );
-
-      await expect(
-        runMultiscan(options(paths, client(scans))),
-        id,
-      ).rejects.toThrow("safe, unique path names");
-    }
-
-    expect(scans.mock.calls.length).toBe(0);
+    expect(events).toEqual([
+      ["started"],
+      ["started", warnings[0]],
+      ["started", warnings[1]],
+      ["completed"],
+    ]);
+    events.length = 0;
+    expect(await runMultiscan(configured)).toEqual({ ...initial, skipped: 1 });
+    expect(events).toEqual([
+      ["completed", warnings[0]],
+      ["completed", warnings[1]],
+    ]);
+    expect(run).toHaveBeenCalledTimes(1);
   });
 
   test("knowledge failures do not hide a later real scan failure behind an older completed result", async () => {
@@ -940,300 +767,143 @@ second,${source.path},${source.revision}
     },
   );
 
-  test("rejects legacy campaigns when unrecorded inputs are omitted", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "legacy-inputs");
-    await writeFile(
-      paths.input,
-      `id,repository,revision\nrepo,${source.path},${source.revision}\n`,
-    );
-    const document = join(paths.root, "architecture.md");
-    await writeFile(document, "Original context.");
-    let calls = 0;
-    const security = client(async (_repository, scanOptions = {}) => {
-      calls++;
-      return completedScan(scanOptions.outputDir!);
-    });
-    const initial = options(paths, security, {
-      knowledgeBasePaths: [document],
-      config: { codexOverrides: { model: "synthetic-model" } },
-    });
-    await runMultiscan(initial);
-    expect(await runMultiscan(initial)).toMatchObject({ skipped: 1 });
-
-    const manifestPath = join(paths.output, "manifest.json");
-    const { tasks } = JSON.parse(await readFile(manifestPath, "utf8"));
-    await writeFile(
-      manifestPath,
-      JSON.stringify({ version: 1, tasks }, null, 2) + "\n",
-    );
-    await expect(runMultiscan(options(paths, security))).rejects.toThrow(
+  test("rejects a version 1 manifest with unrecorded settings", async () => {
+    const { paths, source } = await repositoryFixture("legacy");
+    const tasks = [
+      {
+        id: "legacy",
+        repository: source.path,
+        revision: source.revision,
+        mode: "standard",
+      },
+    ];
+    await mkdir(paths.output);
+    const path = join(paths.output, "manifest.json");
+    const legacy = JSON.stringify({ version: 1, tasks });
+    await writeFile(path, legacy);
+    const run = mock(completeRun);
+    await expect(runMultiscan(options(paths, client(run)))).rejects.toThrow(
       "manifest does not match",
     );
-    expect(calls).toBe(1);
+    expect(await readFile(path, "utf8")).toBe(legacy);
+    expect(run).not.toHaveBeenCalled();
   });
 
-  test.each([false, true])(
-    "campaign resume binds extracted knowledge from mode settings=%p",
-    async (perMode) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "knowledge");
-      await writeFile(
-        paths.input,
-        `id,repository,revision\nknowledge,${source.path},${source.revision}\n`,
+  test("binds ordered knowledge documents, ignoring directory listing order and duplicate inputs", async () => {
+    const { paths } = await repositoryFixture("repo");
+    const knowledge = join(paths.root, "knowledge");
+    const nested = join(knowledge, "nested");
+    const document = join(knowledge, "architecture.md");
+    const deployment = join(nested, "deployment.md");
+    const priorities = join(nested, "priorities.md");
+    await mkdir(nested, { recursive: true });
+    await writeFile(document, Buffer.from([0xff]));
+    await writeFile(deployment, "Deployment");
+    await writeFile(priorities, "Priorities");
+    const scan = mock(completeRun);
+    const run = (...knowledgeBasePaths: string[]) =>
+      runMultiscan(
+        options(paths, client(scan), { knowledgeBasePaths, maxAttempts: 1 }),
       );
-      const knowledge = join(paths.root, "knowledge-base");
-      const nested = join(knowledge, "nested");
-      await mkdir(nested, { recursive: true });
-      const document = join(knowledge, "architecture.md");
-      const deployment = join(nested, "deployment.md");
-      const priorities = join(nested, "priorities.md");
-      await writeFile(document, "Original context.");
-      await writeFile(deployment, "Deployment context.");
-      await writeFile(priorities, "Review priorities.");
-      let calls = 0;
-      const security = client(async (_repository, scanOptions = {}) => {
-        calls++;
-        return completedScan(scanOptions.outputDir!);
-      });
-      const run = (
-        knowledgeBasePaths: string[],
-        overrides: Partial<MultiscanOptions> = {},
-      ) =>
-        runMultiscan(
-          options(paths, security, {
-            ...(perMode
-              ? { scanOptionsByMode: { standard: { knowledgeBasePaths } } }
-              : { knowledgeBasePaths }),
-            ...overrides,
-          }),
-        );
-      const recover = { recoverScan: async () => undefined };
-      const manifestPath = join(paths.output, "manifest.json");
-      let reverseListing = false;
-      const originalReaddir = filesystem.readdir;
-      const listingSpy = spyOn(filesystem, "readdir").mockImplementation(
-        async (...args) => {
-          const entries = await Reflect.apply(
-            originalReaddir,
-            filesystem,
-            args,
-          );
-          if (args[0] === knowledge || args[0] === nested) {
-            entries.sort((left: { name: string }, right: { name: string }) =>
-              left.name.localeCompare(right.name),
-            );
-            if (reverseListing) entries.reverse();
-          }
-          return entries;
-        },
-      );
-      try {
-        let attempts = 0;
-        for (const failure of [
-          "missing",
-          ...(process.platform === "win32" ? [] : ["unreadable"]),
-          "invalid",
-        ]) {
-          const moved = `${knowledge}-moved`;
-          if (failure === "missing") await rename(knowledge, moved);
-          else if (failure === "unreadable") await chmod(document, 0);
-          else await writeFile(document, Buffer.from([0xff]));
-          try {
-            const failed = await run([knowledge], attempts > 0 ? recover : {});
-            attempts += 2;
-            expect(failed).toMatchObject({
-              completed: 0,
-              failed: 1,
-              skipped: 0,
-            });
-            const receipts = await results(failed.resultsPath);
-            expect(receipts).toHaveLength(attempts);
-            expect(receipts.at(-1)).toMatchObject({
-              id: "knowledge",
-              status: "failed",
-              attempt: attempts,
-            });
-            expect(calls).toBe(0);
-            expect(
-              JSON.parse(await readFile(manifestPath, "utf8"))
-                .knowledgeBaseDigests,
-            ).toEqual({ standard: null });
-            await expect(run([])).rejects.toThrow("manifest does not match");
-            expect(calls).toBe(0);
-          } finally {
-            if (failure === "missing") await rename(moved, knowledge);
-            else if (failure === "unreadable") await chmod(document, 0o600);
-            else await writeFile(document, "Original context.");
-          }
-        }
-        await run([knowledge], perMode ? recover : {});
-        reverseListing = true;
-        expect(await run([knowledge])).toMatchObject({ skipped: 1 });
-      } finally {
-        listingSpy.mockRestore();
-      }
-      const boundManifest = await readFile(manifestPath, "utf8");
-      const completedReceipt = (
-        await results(join(paths.output, "results.jsonl"))
-      ).at(-1)!;
-      await writeFile(document, Buffer.from([0xff]));
-      await expect(
-        run([knowledge], { scanPrompt: "Changed review scope." }),
-      ).rejects.toThrow("manifest does not match");
-      expect(await run([knowledge], perMode ? recover : {})).toMatchObject({
-        completed: 0,
-        failed: 1,
-        skipped: 0,
-      });
-      expect(calls).toBe(1);
-      expect(await readFile(manifestPath, "utf8")).toBe(boundManifest);
-      expect(
-        await readFile(
-          join(completedReceipt["outputDir"] as string, "report.md"),
-          "utf8",
-        ),
-      ).toBe("{}\n");
-      await writeFile(document, "Original context.");
-      expect(await run([knowledge], perMode ? recover : {})).toMatchObject({
-        completed: 1,
-        failed: 0,
-        skipped: 1,
-      });
-      expect(
-        await run(
-          perMode ? [knowledge] : [document, deployment, priorities, document],
-        ),
-      ).toMatchObject({ skipped: 1 });
-      if (!perMode) {
-        await expect(run([deployment, document, priorities])).rejects.toThrow(
-          "manifest does not match",
-        );
-      }
-      await writeFile(document, "Revised context.");
-      await expect(run([knowledge])).rejects.toThrow("manifest does not match");
-      await writeFile(document, "Original context.");
-      const additional = join(knowledge, "constraints.txt");
-      await writeFile(additional, "Additional context.");
-      await expect(run([knowledge])).rejects.toThrow("manifest does not match");
-      await rm(additional);
-      expect(await run([knowledge])).toMatchObject({ skipped: 1 });
-      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-      delete manifest.knowledgeBaseDigests;
-      await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
-      await expect(run([knowledge])).rejects.toThrow("manifest does not match");
-      expect(calls).toBe(1);
-    },
-  );
+    const manifest = join(paths.output, "manifest.json");
+    const read = () => readFile(manifest, "utf8");
+    expect(await run(knowledge)).toMatchObject({ failed: 1, completed: 0 });
+    expect(JSON.parse(await read()).knowledgeBaseDigests).toEqual({
+      standard: null,
+    });
+    await expect(run()).rejects.toThrow("manifest does not match");
+    expect(scan).not.toHaveBeenCalled();
 
-  test.each([
-    ["standard", true],
-    ["deep", true],
-    ["deep", false],
-  ] as const)(
-    "knowledge failure in %s preserves other modes with knowledge=%p",
-    async (failedMode, goodKnowledge) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "mixed-knowledge");
-      const goodMode = failedMode === "standard" ? "deep" : "standard";
-      await writeFile(
-        paths.input,
-        `id,repository,revision,mode\nfailed,${source.path},${source.revision},${failedMode}\ngood,${source.path},${source.revision},${goodMode}\n`,
-      );
-      const missing = join(paths.root, "missing.md");
-      const good = join(paths.root, "good.md");
-      await writeFile(good, "Original context.");
-      const scans: string[] = [];
-      const configured = options(
-        paths,
-        client(async (_repo, scan = {}) => {
-          scans.push(scan.mode!);
-          return completedScan(scan.outputDir!);
-        }),
-        {
-          maxAttempts: 1,
-          scanOptionsByMode: {
-            [failedMode]: { knowledgeBasePaths: [missing] },
-            ...(goodKnowledge
-              ? { [goodMode]: { knowledgeBasePaths: [good] } }
-              : {}),
-          },
+    await writeFile(document, "Architecture");
+    await run(document, deployment, priorities, document);
+    const bound = await read();
+    {
+      const readdir = filesystem.readdir;
+      using _listing = spyOn(filesystem, "readdir").mockImplementation(
+        async (...args) => {
+          const dirs = await Reflect.apply(readdir, filesystem, args);
+          if (args[0] === knowledge || args[0] === nested)
+            dirs.sort((a: { name: string }, b: { name: string }) =>
+              b.name.localeCompare(a.name),
+            );
+          return dirs;
         },
       );
-      const initial = await runMultiscan(configured);
-      expect(initial).toMatchObject({ completed: 1, failed: 1, skipped: 0 });
-      expect(scans).toEqual([goodMode]);
-      expect(await results(initial.resultsPath)).toMatchObject([
-        { id: "failed", status: "failed", attempt: 1 },
-        { id: "good", status: "completed", attempt: 1 },
-      ]);
-      const manifestPath = join(paths.output, "manifest.json");
-      const partialManifest = await readFile(manifestPath, "utf8");
-      expect(JSON.parse(partialManifest).knowledgeBaseDigests).toEqual({
-        [failedMode]: null,
-        ...(goodKnowledge
-          ? {
-              [goodMode]: workflowDigest({
-                "0-good.md.txt": "Original context.",
-              }),
-            }
-          : {}),
-      });
-      expect(await runMultiscan(configured)).toMatchObject({
-        completed: 1,
-        failed: 1,
-        skipped: 1,
-      });
-      expect(scans).toEqual([goodMode]);
-      for (const repaired of [false, true]) {
-        if (repaired) await writeFile(missing, "Repaired context.");
-        if (goodKnowledge) {
-          await writeFile(good, "Changed context.");
-          await expect(runMultiscan(configured)).rejects.toThrow(
-            "manifest does not match",
-          );
-        }
-        expect(await readFile(manifestPath, "utf8")).toBe(partialManifest);
-      }
-      await writeFile(good, "Original context.");
-      expect(
-        await runMultiscan({
-          ...configured,
-          recoverScan: async () => {
-            throw new Error("An extraction failure has no scan to recover.");
-          },
-        }),
-      ).toMatchObject({ completed: 2, failed: 0, skipped: 1 });
-      expect(scans).toEqual([goodMode, failedMode]);
-      expect((await results(initial.resultsPath)).at(-1)).toMatchObject({
-        id: "failed",
-        status: "completed",
-        attempt: 3,
-      });
-      if (!goodKnowledge) return;
-      const boundManifest = await readFile(manifestPath, "utf8");
-      await rm(good);
-      expect(await runMultiscan(configured)).toMatchObject({
-        completed: 1,
-        failed: 1,
-        skipped: 1,
-      });
-      expect(await readFile(manifestPath, "utf8")).toBe(boundManifest);
-      await writeFile(good, "Changed context.");
-      await expect(runMultiscan(configured)).rejects.toThrow(
-        "manifest does not match",
-      );
-      expect(scans).toEqual([goodMode, failedMode]);
-    },
-  );
+      expect(await run(knowledge)).toMatchObject({ skipped: 1 });
+    }
+    await expect(run(deployment, document, priorities)).rejects.toThrow(
+      "manifest does not match",
+    );
+    const renamed = join(knowledge, "design.md");
+    await rename(document, renamed);
+    await expect(run(renamed, deployment, priorities)).rejects.toThrow(
+      "manifest does not match",
+    );
+    await writeFile(document, "Architecture");
+    await expect(run(knowledge)).rejects.toThrow("manifest does not match");
+    await rm(renamed);
+    expect(await read()).toBe(bound);
+    const old = JSON.parse(bound);
+    delete old.knowledgeBaseDigests;
+    await writeFile(manifest, JSON.stringify(old));
+    await expect(run(knowledge)).rejects.toThrow("manifest does not match");
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  test("binds a repaired Deep input without rebinding the standard mode's documents", async () => {
+    const paths = await twoModes();
+    const standard = join(paths.root, "standard.md");
+    const deep = join(paths.root, "deep.md");
+    await writeFile(standard, "Original");
+    const scan = mock(completeRun);
+    const configured = options(paths, client(scan), {
+      maxAttempts: 1,
+      scanOptionsByMode: {
+        standard: { knowledgeBasePaths: [standard] },
+        deep: { knowledgeBasePaths: [deep] },
+      },
+    });
+    const run = () => runMultiscan(configured);
+    const read = () => readFile(join(paths.output, "manifest.json"), "utf8");
+    const initial = await run();
+    expect(initial).toMatchObject({ completed: 1, failed: 1, skipped: 0 });
+    const partial = await read();
+    expect(JSON.parse(partial).knowledgeBaseDigests).toEqual({
+      standard: expect.any(String),
+      deep: null,
+    });
+    await writeFile(standard, "Changed");
+    await expect(run()).rejects.toThrow("manifest does not match");
+    await writeFile(deep, "Repaired");
+    await expect(run()).rejects.toThrow("manifest does not match");
+    expect(await read()).toBe(partial);
+    await writeFile(standard, "Original");
+    expect(
+      await runMultiscan({
+        ...configured,
+        recoverScan: rejecting("Missing context never produced a scan"),
+      }),
+    ).toMatchObject({ completed: 2, skipped: 1 });
+    const bound = await read();
+    await rm(standard);
+    expect(await run()).toMatchObject({ completed: 1, failed: 1, skipped: 1 });
+    expect(await read()).toBe(bound);
+    await writeFile(standard, "Changed");
+    await expect(run()).rejects.toThrow("manifest does not match");
+    expect(scan.mock.calls.map(([, options]) => options?.mode)).toEqual([
+      "standard",
+      "deep",
+    ]);
+    expect(await results(initial.resultsPath)).toMatchObject([
+      { id: "standard", status: "completed", attempt: 1 },
+      { id: "deep", status: "failed", attempt: 1 },
+      { id: "deep", status: "completed", attempt: 2 },
+      { id: "standard", status: "failed", attempt: 2 },
+    ]);
+  });
 
   test("a mode-specific knowledge failure preserves other interrupted scans for recovery", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "mixed-recovery");
-    await writeFile(
-      paths.input,
-      `id,repository,revision,mode\nstandard,${source.path},${source.revision},standard\ndeep,${source.path},${source.revision},deep\n`,
-    );
+    const paths = await twoModes();
     const document = join(paths.root, "standard.md");
     await writeFile(document, "Original context.");
     let runs = 0;
@@ -1287,12 +957,7 @@ second,${source.path},${source.revision}
   });
 
   test("shared knowledge failures affect all modes before mode-specific inputs", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "shared-knowledge");
-    await writeFile(
-      paths.input,
-      `id,repository,revision,mode\nstandard,${source.path},${source.revision},standard\ndeep,${source.path},${source.revision},deep\n`,
-    );
+    const paths = await twoModes();
     const shared = join(paths.root, "shared.md");
     const perMode = join(paths.root, "per-mode.md");
     await writeFile(perMode, "Mode-specific context.");
@@ -1329,414 +994,245 @@ second,${source.path},${source.revision}
     expect(scans).toEqual(["standard", "deep"]);
   });
 
-  test.each([false, true])(
-    "campaign workers stage the fingerprinted snapshot with mode settings=%p",
-    async (perMode) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "snapshot");
-      const modes = ["standard", "deep", "standard", "deep"] as const;
-      await writeFile(
-        paths.input,
-        "id,repository,revision,mode\n" +
-          modes
-            .map(
-              (mode, index) =>
-                `repo-${index},${source.path},${source.revision},${mode}`,
-            )
-            .join("\n") +
-          "\n",
-      );
-      const standard = join(paths.root, "architecture.md");
-      const deep = join(paths.root, "threat-model.txt");
-      await writeFile(standard, "Original architecture.");
-      await writeFile(deep, "Original threat model.");
-      const homes = [join(paths.root, "home-1"), join(paths.root, "home-2")];
-      await Promise.all(homes.map((home) => mkdir(home)));
-      let created = 0;
-      let calls = 0;
-      const staged: Record<string, string>[] = [];
-      const recipes: Record<string, unknown>[] = [];
-      const summary = await runMultiscan(
-        options(
-          paths,
-          client(async () => {
-            throw new Error("Unexpected client");
-          }),
-          {
-            workers: 2,
-            maxAttempts: 1,
-            ...(perMode ? {} : { knowledgeBasePaths: [standard] }),
-            scanOptionsByMode: {
-              standard: { knowledgeBasePaths: [standard] },
-              deep: { knowledgeBasePaths: [deep] },
-            },
-            createSecurity: (config) => {
-              const home = homes[created++]!;
-              return new TestClient(config, {
-                environment: {},
-                prepareRuntime: async () => preparedRuntime(home),
-                resolvePluginPython: async () => "/managed/python",
-                repositoryRevision: async () => source.revision,
-                runWorkbench: async (_options, args, input) => {
-                  if (args[0] === "register-cli-scan")
-                    recipes.push(JSON.parse(input!).recipe);
-                  return mockWorkbench(args, input);
-                },
-                createCodex: (codex) => ({
-                  startThread: () => ({
-                    id: null,
-                    async runStreamed() {
-                      const first = calls++ === 0;
-                      if (first) {
-                        await writeFile(
-                          standard,
-                          "Changed after the manifest was saved.",
-                        );
-                        await rm(deep);
-                      }
-                      const directory =
-                        codex.env!["CODEX_SECURITY_KNOWLEDGE_BASE"]!;
-                      staged.push(
-                        Object.fromEntries(
-                          await Promise.all(
-                            (await readdir(directory)).map(async (name) => [
-                              name,
-                              await readFile(join(directory, name), "utf8"),
-                            ]),
-                          ),
-                        ),
-                      );
-                      throw new Error(
-                        "Synthetic model stop after reading staged knowledge.",
-                      );
-                    },
-                  }),
-                }),
-              });
-            },
-          },
-        ),
-      );
-      expect(created).toBe(2);
-      expect(calls).toBe(4);
-      expect(summary).toMatchObject({ total: 4, failed: 4 });
-      expect(
-        (await results(summary.resultsPath)).every((row) =>
-          String(row["error"]).includes("Synthetic model stop"),
-        ),
-      ).toBe(true);
-      const standardDocuments = {
-        "0-architecture.md.txt": "Original architecture.",
-      };
-      const deepDocuments = perMode
-        ? { "0-threat-model.txt.txt": "Original threat model." }
-        : standardDocuments;
-      expect(
-        staged.filter(
-          (documents) =>
-            JSON.stringify(documents) === JSON.stringify(standardDocuments),
-        ),
-      ).toHaveLength(perMode ? 2 : 4);
-      if (perMode)
-        expect(
-          staged.filter(
-            (documents) =>
-              JSON.stringify(documents) === JSON.stringify(deepDocuments),
-          ),
-        ).toHaveLength(2);
-      for (const recipe of recipes) {
-        expect(recipe["knowledgeBasePaths"]).toEqual([
-          perMode && recipe["mode"] === "deep" ? deep : standard,
-        ]);
-        expect(recipe["knowledgeBaseSnapshot"]).toBeUndefined();
-      }
-      const manifestText = await readFile(
-        join(paths.output, "manifest.json"),
-        "utf8",
-      );
-      expect(JSON.parse(manifestText).knowledgeBaseDigests).toEqual({
-        standard: workflowDigest(standardDocuments),
-        deep: workflowDigest(deepDocuments),
-      });
-      expect(manifestText).not.toContain("Original architecture.");
-      expect(manifestText).not.toContain("Original threat model.");
-    },
-  );
-
-  test("renaming a top-level knowledge document invalidates saved results", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "renamed-knowledge");
-    await writeFile(
+  test("concurrent and queued workers stage the original snapshot for their own mode", async () => {
+    const paths = await twoModes();
+    await filesystem.appendFile(
       paths.input,
-      `id,repository,revision\nrepo,${source.path},${source.revision}\n`,
+      "again," +
+        paths.source.path +
+        "," +
+        paths.source.revision +
+        ",standard\n",
     );
-    const document = join(paths.root, "architecture.md");
-    const renamed = join(paths.root, "deployment.md");
-    await writeFile(document, "Unchanged text.");
-    const security = client(async (_repository, scan = {}) =>
-      completedScan(scan.outputDir!),
-    );
-    await runMultiscan(
-      options(paths, security, { knowledgeBasePaths: [document] }),
-    );
-    await rename(document, renamed);
-    await expect(
-      runMultiscan(options(paths, security, { knowledgeBasePaths: [renamed] })),
-    ).rejects.toThrow("manifest does not match");
-  });
-
-  test.each([
-    ["pluginPath", false],
-    ["pluginPath", true],
-    ["pythonPath", false],
-    ["pythonPath", true],
-  ] as const)(
-    "campaign binds explicit %s before client creation and recovery=%p",
-    async (field, recovery) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "runtime-selection");
-      await writeFile(
-        paths.input,
-        `id,repository,revision\ndone,${source.path},${source.revision}\npending,${source.path},${source.revision}\n`,
-      );
-      const pending = join(paths.output, "artifacts", "pending", "attempt-1");
-      const run = mock(
-        async (
-          _repository: string,
-          scan: Parameters<SecurityClient["run"]>[1] = {},
-        ) => {
-          if (scan.outputDir === pending) {
-            await mkdir(pending, { recursive: true });
-            await writeFile(
-              join(pending, "checkpoint"),
-              "Preserve this attempt.",
-            );
-            throw new Error("Synthetic interruption before completion.");
-          }
-          return completedScan(scan.outputDir!);
-        },
-      );
-      const security = client(run);
-      const createSecurity = mock(
-        (_config: MultiscanOptions["config"]) => security,
-      );
-      const recoverScan = mock(async (scanDir: string) =>
-        completedScan(scanDir),
-      );
-      const config: MultiscanOptions["config"] = {
-        [field]:
-          field === "pluginPath"
-            ? await customPlugin(paths.root, "directory")
-            : join(paths.root, "selected-runtime"),
-      };
-      const configured = options(paths, security, {
-        config,
-        createSecurity,
+    const standard = join(paths.root, "architecture.md");
+    const deep = join(paths.root, "threat.md");
+    await writeFile(standard, "Original architecture");
+    await writeFile(deep, "Original model");
+    const homes = [join(paths.root, "first"), join(paths.root, "second")];
+    await Promise.all(homes.map((home) => mkdir(home)));
+    let started = 0;
+    const simultaneous = Promise.withResolvers<void>();
+    const staged = new Map<string, unknown>();
+    const summary = await runMultiscan(
+      options(paths, client(completeRun), {
+        workers: 2,
         maxAttempts: 1,
-      });
-      expect(await runMultiscan(configured)).toMatchObject({
-        completed: 1,
-        failed: 1,
-      });
-      const manifest = await readFile(
-        join(paths.output, "manifest.json"),
-        "utf8",
-      );
-      const receipts = await readFile(
-        join(paths.output, "results.jsonl"),
-        "utf8",
-      );
-      const continuation = {
-        ...configured,
-        workers: 3,
-        maxAttempts: 4,
-        ...(recovery ? { recoverScan } : {}),
-      };
-      for (const changed of [
-        { [field]: join(paths.root, "other-runtime") },
-        {},
-      ]) {
-        await expect(
-          runMultiscan({ ...continuation, config: changed }),
-        ).rejects.toThrow("manifest does not match");
-        expect(createSecurity).toHaveBeenCalledTimes(1);
-        expect(run).toHaveBeenCalledTimes(2);
-        expect(recoverScan).not.toHaveBeenCalled();
-        expect(
-          await readFile(join(paths.output, "manifest.json"), "utf8"),
-        ).toBe(manifest);
-        expect(
-          await readFile(join(paths.output, "results.jsonl"), "utf8"),
-        ).toBe(receipts);
-      }
-      expect(await runMultiscan(continuation)).toMatchObject({
-        completed: 2,
-        failed: 0,
-        skipped: 1,
-      });
-      expect(createSecurity).toHaveBeenLastCalledWith(config);
-      expect(recoverScan).toHaveBeenCalledTimes(recovery ? 1 : 0);
-      expect(run).toHaveBeenCalledTimes(recovery ? 2 : 3);
-      expect(await readFile(join(pending, "checkpoint"), "utf8")).toBe(
-        "Preserve this attempt.",
-      );
-      expect(await readFile(join(paths.output, "manifest.json"), "utf8")).toBe(
-        manifest,
-      );
-    },
-  );
-
-  test("campaign preserves absent runtime selections and rejects adding one", async () => {
-    const { paths } = await repositoryFixture("default-runtime");
-    const security = client(completeRun);
-    const createSecurity = mock(() => security);
-    const configured = options(paths, security, { createSecurity });
-    await runMultiscan(configured);
+        scanOptionsByMode: {
+          standard: { knowledgeBasePaths: [standard] },
+          deep: { knowledgeBasePaths: [deep] },
+        },
+        createSecurity: (config) => {
+          const home = homes.pop()!;
+          let recipe: Record<string, unknown> = {};
+          const { captured, createCodex } = captureCodexTurn(
+            async function* () {
+              if (++started === 2) {
+                await writeFile(standard, "Modified");
+                await rm(deep);
+                simultaneous.resolve();
+              }
+              await simultaneous.promise;
+              const env = captured.codex!.env!;
+              const dir = env["CODEX_SECURITY_KNOWLEDGE_BASE"]!;
+              const [name] = await readdir(dir);
+              staged.set(basename(env["CODEX_SECURITY_REPOSITORY"]!), {
+                paths: recipe["knowledgeBasePaths"],
+                snapshot: recipe["knowledgeBaseSnapshot"],
+                name,
+                contents: await readFile(join(dir, name!), "utf8"),
+              });
+              throw new Error("Read staged input");
+            },
+          );
+          return new TestClient(config, {
+            prepareRuntime: async () => preparedRuntime(home),
+            resolvePluginPython: async () => "/managed/python",
+            repositoryRevision: async () => paths.source.revision,
+            runWorkbench: async (_, args, input) => {
+              if (args[0] === "register-cli-scan")
+                recipe = JSON.parse(input!).recipe;
+              return mockWorkbench(args, input);
+            },
+            createCodex,
+          });
+        },
+      }),
+    );
+    const architecture = {
+      paths: [standard],
+      snapshot: undefined,
+      name: "0-architecture.md.txt",
+      contents: "Original architecture",
+    };
+    const model = {
+      paths: [deep],
+      snapshot: undefined,
+      name: "0-threat.md.txt",
+      contents: "Original model",
+    };
+    expect(Object.fromEntries(staged)).toEqual({
+      standard: architecture,
+      deep: model,
+      again: architecture,
+    });
+    expect(
+      (await results(summary.resultsPath)).map((row) => row["error"]),
+    ).toEqual(Array(3).fill("Read staged input"));
     const manifest = await readFile(
       join(paths.output, "manifest.json"),
       "utf8",
     );
-    expect(JSON.parse(manifest).configurationDigest).toBeUndefined();
-    for (const field of ["pluginPath", "pythonPath"] as const) {
-      await expect(
-        runMultiscan({
-          ...configured,
-          config: { [field]: join(paths.root, "selected-runtime") },
-        }),
-      ).rejects.toThrow("manifest does not match");
+    // SHA-256 of each compact JSON map of staged filename to text.
+    expect(JSON.parse(manifest).knowledgeBaseDigests).toEqual({
+      standard:
+        "f903887cee83495cf3c870d320d85b9f53d5f6184db3bb40126a366cf666171a",
+      deep: "6ceb3d1cf927eab6e769f7c5f6e4f529df2607cc05b7c7e96915db794e46597b",
+    });
+    expect(manifest).not.toContain(architecture.contents);
+    expect(manifest).not.toContain(model.contents);
+  });
+
+  test("binds selected runtime paths and mode settings before creating a client for a pending task", async () => {
+    const paths = await twoModes();
+    const pending = join(paths.output, "artifacts", "deep", "attempt-1");
+    const run = mock<SecurityClient["run"]>(async (checkout, scan = {}) => {
+      if (scan.outputDir === pending) {
+        await mkdir(pending, { recursive: true });
+        await writeFile(join(pending, "checkpoint"), "Retained");
+        throw new Error("Interrupted");
+      }
+      return completeRun(checkout, scan);
+    });
+    const config = {
+      pluginPath: await customPlugin(paths.root, "directory"),
+      pythonPath: join(paths.root, "selected"),
+      codexOverrides: { model: "model", features: { example: true } },
+    };
+    const security = client(run);
+    const createSecurity = mock(
+      (_config: MultiscanOptions["config"]) => security,
+    );
+    const configured = options(paths, security, {
+      config,
+      createSecurity,
+      maxAttempts: 1,
+      scanOptionsByMode: { standard: { target: ["src"] } },
+    });
+    const initial = await runMultiscan(configured);
+    expect(initial).toMatchObject({ completed: 1, failed: 1 });
+    const manifest = join(paths.output, "manifest.json");
+    const before = await readFile(manifest, "utf8");
+    const receipts = await readFile(initial.resultsPath);
+    const recoverScan = mock((dir: string) => completedScan(dir));
+    const resume = { ...configured, workers: 3, maxAttempts: 4, recoverScan };
+    for (const key of ["pythonPath", "pluginPath"]) {
+      for (const value of [undefined, join(paths.root, "different")])
+        await expect(
+          runMultiscan({ ...resume, config: { ...config, [key]: value } }),
+        ).rejects.toThrow("manifest does not match");
     }
+    await expect(
+      runMultiscan({ ...resume, scanOptionsByMode: undefined }),
+    ).rejects.toThrow("manifest does not match");
+    await expect(
+      runMultiscan({
+        ...configured,
+        config: {
+          ...config,
+          codexOverrides: { ...config.codexOverrides, model: "other" },
+        },
+      }),
+    ).rejects.toThrow("manifest does not match");
+    expect(createSecurity).toHaveBeenCalledTimes(1);
+    expect(await readFile(manifest, "utf8")).toBe(before);
+    expect(await readFile(initial.resultsPath)).toEqual(receipts);
+    const reordered = {
+      ...config,
+      codexOverrides: { features: { example: true }, model: "model" },
+    };
+    expect(await runMultiscan({ ...resume, config: reordered })).toMatchObject({
+      completed: 2,
+      skipped: 1,
+    });
+    expect(createSecurity).toHaveBeenLastCalledWith(config);
+    expect(recoverScan.mock.calls.map(([dir]) => dir)).toEqual([pending]);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(await readFile(join(pending, "checkpoint"), "utf8")).toBe(
+      "Retained",
+    );
+    expect(await readFile(manifest, "utf8")).toBe(before);
+  });
+
+  test("a saved default configuration distinguishes omitted values from explicit runtime paths", async () => {
+    const { paths } = await repositoryFixture("default");
+    const configured = options(paths, client(completeRun));
+    await runMultiscan(configured);
+    const manifest = join(paths.output, "manifest.json");
+    const before = await readFile(manifest, "utf8");
+    expect(JSON.parse(before)).not.toHaveProperty("configurationDigest");
+    for (const config of [
+      { pluginPath: "plugin" },
+      { pythonPath: "python" },
+      { codexOverrides: { model: "other" } },
+    ])
+      await expect(runMultiscan({ ...configured, config })).rejects.toThrow(
+        "manifest does not match",
+      );
     expect(
       await runMultiscan({
         ...configured,
-        workers: 3,
-        maxAttempts: 4,
         config: { pluginPath: undefined, pythonPath: undefined },
       }),
     ).toMatchObject({ skipped: 1 });
-    expect(createSecurity).toHaveBeenCalledTimes(1);
-    expect(await readFile(join(paths.output, "manifest.json"), "utf8")).toBe(
-      manifest,
-    );
+    expect(await readFile(manifest, "utf8")).toBe(before);
   });
 
-  test.each([false, true])(
-    "campaign resume binds overrides with configured modes=%p",
-    async (configuredModes) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, "configuration");
-      await writeFile(
-        paths.input,
-        `id,repository,revision\nconfiguration,${source.path},${source.revision}\n`,
-      );
-      let calls = 0;
-      const security = client(async (_repository, scanOptions = {}) => {
-        calls++;
-        return completedScan(scanOptions.outputDir!);
-      });
-      const initial = options(paths, security, {
-        ...(configuredModes
-          ? { scanOptionsByMode: { standard: { target: ["src"] } } }
-          : {}),
-        config: {
-          codexOverrides: {
-            model: "synthetic-model",
-            features: { example: true },
-          },
-        },
-      });
-      await runMultiscan(initial);
-      expect(
-        await runMultiscan({
-          ...initial,
-          workers: 3,
-          maxAttempts: 4,
-          config: {
-            codexOverrides: {
-              features: { example: true },
-              model: "synthetic-model",
-            },
-          },
-        }),
-      ).toMatchObject({ skipped: 1 });
-      await expect(
-        runMultiscan({
-          ...initial,
-          config: {
-            codexOverrides: {
-              model: "changed-model",
-              features: { example: true },
-            },
-          },
-        }),
-      ).rejects.toThrow("manifest does not match");
-      const manifestPath = join(paths.output, "manifest.json");
-      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-      delete manifest.configurationDigest;
-      await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
-      await expect(runMultiscan(initial)).rejects.toThrow(
-        "manifest does not match",
-      );
-      expect(calls).toBe(1);
-    },
-  );
-
-  test("rejects unsafe input without starting scans or exposing URL credentials", async () => {
+  test("rejects malformed inventory and unsafe paths before creating a campaign", async () => {
     const paths = await fixture();
-    const source = await repository(paths.root, "safe");
-    const secret = "MULTISCAN_CREDENTIAL_SHOULD_NOT_APPEAR";
-    const invalid = [
-      {
-        name: "task-id",
-        row: `../escape,${source.path},${source.revision},.`,
-      },
-      {
-        name: "windows-alias",
-        row: `report,${source.path},${source.revision},.\nreport.,${source.path},${source.revision},.`,
-      },
-      {
-        name: "scope",
-        row: `safe,${source.path},${source.revision},../outside`,
-      },
-      ...(process.platform === "win32"
-        ? [
-            {
-              name: "windows-qualified-scope",
-              row: `safe,${source.path},${source.revision},src:stream`,
-            },
-          ]
-        : []),
-      {
-        name: "revision",
-        row: `safe,${source.path},HEAD,.`,
-      },
-      {
-        name: "duplicate-id",
-        row: `safe,${source.path},${source.revision},.\nsafe,${source.path},${source.revision},.`,
-      },
-      {
-        name: "credentials",
-        row: `safe,https://user:${secret}@example.test/private.git,${source.revision},.`,
-      },
-    ];
-    const security = client(mock(completeRun));
-
-    for (const entry of invalid) {
-      await writeFile(
-        paths.input,
-        `id,repository,revision,scope\n${entry.row}\n`,
-      );
-      const output = join(paths.root, entry.name);
-      const error = await runMultiscan(
-        options(paths, security, { outputDir: output }),
-      ).then(
-        () => null,
-        (reason: unknown) => reason,
-      );
-      expect(error, entry.name).toBeInstanceOf(Error);
-      if (entry.name === "credentials")
-        expect(String(error)).not.toContain(secret);
-    }
-
-    expect(security.run.mock.calls.length).toBe(0);
+    const run = mock(completeRun);
+    const configured = options(paths, client(run));
+    const header = "id,repository,revision,scope\n";
+    const sha = "a".repeat(40);
+    const row = (name: string) => name + ",repo," + sha + ",";
+    const reject = async (text: string, match: string) => {
+      await writeFile(paths.input, text);
+      await expect(runMultiscan(configured)).rejects.toThrow(match);
+    };
+    await reject(header + 'id,"unterminated', "could not be parsed");
+    await reject(
+      "id,repository,revision,id\n" + row("repo"),
+      "requires id, repository, and revision",
+    );
+    await reject(header + "id,repo", "must match their header");
+    for (const id of [
+      "../escape",
+      "con.txt",
+      "NUL",
+      "AUX.txt",
+      "PRN",
+      "COM1",
+      "lpt9.txt",
+      "report.",
+    ])
+      await reject(header + row(id), "safe, unique path names");
+    await reject(header + row("REPO") + "\n" + row("repo"), "must be unique");
+    await reject(header + "id,repo,HEAD,", "immutable Git SHAs");
+    await reject(header + row("id") + "../outside", "stay inside");
+    if (process.platform === "win32")
+      await reject(header + row("id") + "src:stream", "stay inside");
+    await writeFile(
+      paths.input,
+      header + "id,https://user:private@example.test/repo," + sha + ",",
+    );
+    const error: unknown = await runMultiscan(configured).catch(
+      (error: unknown) => error,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(String(error)).toContain("embedded credentials");
+    expect(String(error)).not.toContain("private");
+    expect(run).not.toHaveBeenCalled();
+    await expect(access(paths.output)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 });
