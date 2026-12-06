@@ -3816,25 +3816,39 @@ command="synthetic-auth"`,
     expect(stderr.text()).toContain("FINDINGS  0\n");
   });
 
-  test("validates a dry run without starting a scan", async () => {
+  test.each(["standard", "deep"] as const)("dry run (%s)", async (mode) => {
     const { stdout, stderr, runCli } = createCliTest(main);
 
     const onRun = mock();
     expect(
       await runCli(
-        ["scan", "repo", "--dry-run"],
+        ["scan", "repo", "--mode", mode, "--dry-run"],
         dependencies({
           onRun,
+          preflight: { ...fakePreflight("repo"), mode },
         }),
       ),
     ).toBe(0);
     expect(onRun).not.toHaveBeenCalled();
+    if (mode === "standard")
+      expect(stdout.text()).toMatch(
+        /checkpointNote: .*first incomplete draft.*usable threat model.*before it validates a finding/u,
+      );
+    else expect(stdout.text()).not.toContain("checkpointNote");
     expect(stdout.text()).toContain("dryRun: true");
     expect(stdout.text()).toContain("repository: repo");
-    expect(stdout.text()).toContain("mode: standard");
+    expect(stdout.text()).toContain(`mode: ${mode}`);
     expect(stderr.text()).toContain("Validating scan inputs");
     expect(stderr.text()).toContain("Preflight complete");
     expect(stderr.text()).not.toContain("Running scan");
+  });
+
+  test("an explicit TOON dry run uses the structured Standard plan", async () => {
+    const stdout = captureCli(main, "stdout");
+    const args = ["scan", "repo", "--dry-run", "--format=toon"];
+    expect(await stdout.run(args, dependencies())).toBe(0);
+    expect(stdout.text()).toContain("mode: standard");
+    expect(stdout.text()).not.toContain("checkpointNote");
   });
 
   test("explains the resolved cost limit in a dry-run plan", async () => {
@@ -3848,6 +3862,7 @@ command="synthetic-auth"`,
     ).toBe(0);
     const plan = JSON.parse(stdout.text());
     expect(plan.maxCostUsd).toBe(5);
+    expect(plan.checkpointNote).toBeUndefined();
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");

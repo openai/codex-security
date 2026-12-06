@@ -2791,7 +2791,7 @@ export async function main(
         args,
         errorOutput,
         dependencies,
-        format !== "json" && format !== "jsonl",
+        useDefaultOutput(format) ? undefined : format,
         includeFailureResults(format),
       ),
     );
@@ -12225,9 +12225,10 @@ async function executeScan(
   arguments_: ScanArguments,
   errorOutput: Writable,
   dependencies: CliDependencies,
-  interactive: boolean,
+  outputFormat: string | undefined,
   retainFailureResults: boolean,
 ): Promise<ScanOutcome> {
+  const interactive = !isJsonFormat(outputFormat);
   let registeredScan:
     Parameters<NonNullable<ScanOptions["onScanRegistered"]>>[0] | undefined;
   let scanDir: string | null = null;
@@ -13272,6 +13273,11 @@ async function executeScan(
       data: {
         dryRun: true,
         ...effectivePreflight,
+        ...(outputFormat === undefined &&
+          effectivePreflight.mode === "standard" && {
+            checkpointNote:
+              "A Standard scan can save its first incomplete draft once it has a usable threat model, even before it validates a finding.",
+          }),
         ...(effectivePreflight.maxCostUsd === undefined
           ? {}
           : {

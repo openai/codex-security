@@ -641,9 +641,12 @@ codex-security scan . --owner-suggestions
 codex-security scan . --output-dir /path/outside/repository/results --dry-run
 ```
 
-Standard mode runs discovery and validation for the selected scope. Deep mode
-uses repeated discovery workers, then combines and validates their findings.
-Deep scans support repository and path targets.
+Standard mode runs discovery and validation for the selected scope. Its default
+dry-run preview explains when the scan can first save an incomplete draft. The
+draft can hold a usable threat model before any findings have been validated.
+
+Deep mode uses repeated discovery workers, then combines and validates their
+findings. Deep scans support repository and path targets.
 
 `--path` selects files or directories. Repeat `--exclude-path` to exclude literal
 repository-relative files or directories, including all descendants of a directory.
