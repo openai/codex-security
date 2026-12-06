@@ -1196,10 +1196,14 @@ export async function diffSourceLookup(repo: string, selection: DiffSelection) {
       aliases.set(key, aliases.has(key) ? null : path);
     }
   }
+  const directories = new Set<string>();
   return async (raw: string) => {
     const path = posix.normalize(raw).replace(/\/$/u, "");
-    if (!local && !windows && !blobs.has(path))
-      await includeTree([selection.head, "--", path]);
+    const directory = posix.dirname(path);
+    if (!local && !windows && !blobs.has(path) && !directories.has(directory)) {
+      await includeTree([selection.head, "--", directory + "/"]);
+      directories.add(directory);
+    }
     const name = blobs.has(path) ? path : aliases.get(path.toLowerCase());
     const blob = name && blobs.get(name);
     if (local && name !== null && !blob) return;

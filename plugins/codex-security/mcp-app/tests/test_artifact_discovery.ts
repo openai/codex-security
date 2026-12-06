@@ -414,30 +414,36 @@ test("revision diffs use the selected head and deleted base blobs after the chec
 });
 
 test(
-  "CRLF inventory paths are resolved in the selected commit even when the checkout has a literal CR alias",
+  "CRLF inventory checks sibling spellings together in the selected commit",
   { skip: windows },
   async (t) => {
-    const { put, commit, select, inventory, write, reject } = await gitFixture(
-      t,
-      ["source.ts"],
-    );
-    await put("source.ts", "first");
+    const files = ["src/first.ts", "src/second.ts"];
+    const { put, commit, select, write, reject } = await gitFixture(t, files);
+    for (const file of files) await put(file, "first");
     const base = commit();
-    await put("source.ts", "second");
+    for (const file of files) await put(file, "second");
     const target = select("commit", base, commit());
-    await put("source.ts\r", "checkout only");
-    await writeFile(inventory, "source.ts\r\n");
-    await write(target, [["source.ts", 1]]);
+    await put("src/first.ts\r", "checkout only");
 
-    // Failure to inspect the literal CR path must abort the replacement.
     const shim = path.join(target.root, "git-probe");
     await writeFile(
       shim,
-      '#!/bin/sh\nfor arg do [ "$arg" = ls-tree ] && exit 73; done\nexec git "$@"\n',
+      `#!/bin/sh
+for arg do
+  if [ "$arg" = ls-tree ]; then
+    [ ! -e "$0.called" ] || exit 73
+    : > "$0.called"
+  fi
+done
+exec git "$@"
+`,
       { mode: 0o700 },
     );
     t.after(replaceEnvironment({ CODEX_SECURITY_GIT: shim }));
-    await reject(target, [["source.ts", 1]], /Git exited with status 73/);
+    const locations: Source[] = files.map((file) => [file, 1]);
+    await write(target, locations);
+    // A failed tree lookup on the next batch must preserve the published ledger.
+    await reject(target, locations, /Git exited with status 73/);
   },
 );
 
