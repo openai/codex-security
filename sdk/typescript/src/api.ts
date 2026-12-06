@@ -1,5 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
-import { CYBERSECURITY_POLICY_REFUSAL_MESSAGES } from "./native-policy-refusals.js";
+import { POLICY_REFUSAL_MESSAGES } from "./native-policy-refusals.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
@@ -3757,7 +3757,7 @@ export class CodexSecurity {
             !hosted &&
             skillName === "security-scan" &&
             message !== undefined &&
-            CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message);
+            POLICY_REFUSAL_MESSAGES.has(message);
           if (status === "error" && !refused) return;
           if (refused) runPostScan = null;
           scanTurnStatus = "failed";

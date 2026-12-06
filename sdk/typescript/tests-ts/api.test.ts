@@ -2960,6 +2960,13 @@ if __name__ == "__main__":
   test.each([
     ["turn.failed", refusal, null, 1],
     [
+      "turn.failed",
+      "This content was flagged for possible biological risk.",
+      null,
+      1,
+    ],
+    ["error", "The input was rejected by the content policy.", null, 1],
+    [
       "error",
       "This request was blocked due to a misalignment policy violation.",
       null,

@@ -1,4 +1,4 @@
-import { CYBERSECURITY_POLICY_REFUSAL_MESSAGES } from "../native-policy-refusals.js";
+import { POLICY_REFUSAL_MESSAGES } from "../native-policy-refusals.js";
 import { asRecord } from "../record.js";
 import type { DeepScanRunState } from "./types.js";
 
@@ -26,7 +26,7 @@ const USAGE_LIMIT_MESSAGES = new Set([
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
   if (
-    CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
+    POLICY_REFUSAL_MESSAGES.has(message) ||
     USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")
