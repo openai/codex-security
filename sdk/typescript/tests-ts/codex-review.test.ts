@@ -356,9 +356,9 @@ test("a required check can block a pending verdict without saving a checkpoint",
 });
 
 const flagged = "Request flagged for possible cybersecurity risk.";
-const contentPolicy = "The input was rejected by the content policy.";
 const refusal = "I’m sorry, but I can’t assist with your request.";
 const blocked = "Request blocked.";
+const contentPolicy = "The input was rejected by the content policy.";
 const policyText = "Request rejection due to cyber_policy.";
 const serviceOutage =
   "Safety policy: request refused because the service timed out";
@@ -371,15 +371,12 @@ test.each([
     blocked,
   ],
   ["request wording", failedRequest(policyText), policyText],
-  [
-    "content policy request",
-    failedRequest(contentPolicy, "other"),
-    contentPolicy,
-  ],
   ["turn code", failedTurn(blocked, "cyberPolicy"), blocked],
   ["content policy wording", failedTurn(contentPolicy, "other"), contentPolicy],
   ["turn wording", failedTurn(flagged, "other"), flagged],
   ["assistant response", { turns: [[response(refusal), completed]] }, refusal],
+  ["content request", failedRequest(contentPolicy, "other"), contentPolicy],
+  ["content turn", failedTurn(contentPolicy, "other"), contentPolicy],
   [
     "required check",
     { turns: [[blocker(refusal)]] },
@@ -1010,9 +1007,9 @@ test.each([
   "Safety policy: request refused as the upstream service is unavailable.",
   "Failed to contact safety policy: request refused by upstream with 503",
   "Connection refused while fetching content-policy.ts",
-  "Command failed: " + contentPolicy,
   "Artifact upload failed due to content policy violation",
   "Artifact upload failed due to safety policy violation",
+  "Command failed: " + contentPolicy,
   "Content policy refusal report upload failed",
   "Artifact publication was refused due to the content policy.",
   "Artifact publication refusal due to the content policy.",
