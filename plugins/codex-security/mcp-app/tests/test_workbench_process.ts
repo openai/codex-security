@@ -61,12 +61,20 @@ async function fixtureWorkbench(root: string, source: string) {
   return workbench(root);
 }
 
-await test("local Python helpers omit the MiniMax key while the host keeps it", async (t) => {
+await test("local Python helpers omit model credentials while the host keeps them", async (t) => {
   const root = await fixture(t);
   const key = "MiniMax_API_Key";
-  t.after(replaceEnvironment({ [key]: "fixture-model-key" }));
+  t.after(
+    replaceEnvironment({
+      [key]: "fixture-model-key",
+      MARTLLM_API_KEY: "fixture-model-key",
+      MORSE_API_KEY: "fixture-model-key",
+      HF_TOKEN: "fixture-model-key",
+      OTHER_API_KEY: "fixture-integration-key",
+    }),
+  );
   const check =
-    'import os\nif any(k.upper() == "MINIMAX_API_KEY" for k in os.environ):\n    raise SystemExit("unexpected MiniMax key")';
+    'import os\nassert "fixture-model-key" not in os.environ.values()\nassert os.environ["OTHER_API_KEY"] == "fixture-integration-key"';
   const execute = await fixtureWorkbench(
     root,
     `${check}\ndef main(): print("{}")\n`,

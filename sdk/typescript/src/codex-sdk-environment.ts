@@ -13,6 +13,11 @@ const MODEL_CREDENTIAL_VARIABLES = new Set([
   "CHEAPER_INFERENCE_API_KEY",
   "HF_TOKEN",
   "MINIMAX_API_KEY",
+  "OPPER_API_KEY",
+  "XAI_API_KEY",
+  "MARTLLM_API_KEY",
+  "MORSE_API_KEY",
+  "GATEWAY_API_KEY",
 ]);
 
 /** Local helpers and Git filters inspecting a scan target do not authenticate model requests. */

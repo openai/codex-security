@@ -637,6 +637,11 @@ describe("scan target normalization", () => {
     const result = validateCommittedDiffWithCredentialConfig(repo, {
       MiniMax_API_Key: "synthetic-model-key",
       OPENAI_API_KEY: "synthetic-model-key",
+      OPPER_API_KEY: "synthetic-model-key",
+      XAI_API_KEY: "synthetic-model-key",
+      MARTLLM_API_KEY: "synthetic-model-key",
+      MORSE_API_KEY: "synthetic-model-key",
+      GATEWAY_API_KEY: "synthetic-model-key",
     });
 
     expect(result.status).toBe(0);
