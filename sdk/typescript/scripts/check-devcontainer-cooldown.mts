@@ -23,13 +23,16 @@ type Lockfile = { features: Record<string, Feature> };
 type PackageVersion = { name: string; created_at?: string };
 type Request = (url: string, init: RequestInit) => Promise<Response>;
 
-export function configuredFeatures(source: string): string[] {
-  const manifest: unknown = JSON5.parse(source);
-  if (!isRecord(manifest))
-    throw new SyntaxError("the manifest must be an object.");
-  const { features = {} } = manifest;
+function featureMap(config: unknown) {
+  if (!isRecord(config))
+    throw new SyntaxError("expected a configuration object.");
+  const { features = {} } = config;
   if (!isRecord(features)) throw new SyntaxError("features must be an object.");
-  return Object.keys(features).filter(
+  return features;
+}
+
+export function configuredFeatures(source: string): string[] {
+  return Object.keys(featureMap(JSON5.parse(source))).filter(
     (name) =>
       !name.startsWith("./") &&
       !name.startsWith("../") &&
@@ -126,7 +129,9 @@ export async function configuredFeatureChanges(
     const manifestPath = `${directory}/devcontainer.json`;
     const lockPath = `${directory}/devcontainer-lock.json`;
     const configured = await readConfig(manifestPath, configuredFeatures);
-    const current = await readConfig<Lockfile>(lockPath, JSON.parse);
+    const current = await readConfig(lockPath, (source) => ({
+      features: featureMap(JSON.parse(source)) as Lockfile["features"],
+    }));
     const features = featuresToCheck(
       previousLock(lockPath),
       current,

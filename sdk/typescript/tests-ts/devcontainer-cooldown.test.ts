@@ -36,21 +36,21 @@ test("identifies malformed feature declarations before checking registry pins", 
   const path = ".devcontainer/devcontainer.json";
   const lock = ".devcontainer/devcontainer-lock.json";
   await writeFile(join(root.path, lock), "{");
-  for (const [source, diagnostic] of [
-    ['{"features": { "feature": {}": {} }}', "JSON5:"],
-    ["[]", "the manifest must be an object"],
-    ['{"features": []}', "features must be an object"],
-    ['{"features": null}', "features must be an object"],
+  for (const [file, source, diagnostic] of [
+    [path, '{"features": { "feature": {}": {} }}', "JSON5:"],
+    [path, "[]", "expected a configuration object"],
+    [path, '{"features": []}', "features must be an object"],
+    [path, '{"features": null}', "features must be an object"],
+    [lock, "{", ""],
+    [lock, "null", "expected a configuration object"],
+    [lock, '{"features": []}', "features must be an object"],
   ] as const) {
-    await writeFile(join(root.path, path), source);
+    if (file === lock) await writeFile(join(root.path, path), "{}");
+    await writeFile(join(root.path, file), source);
     await expect(
-      configuredFeatureChanges(root.path, 7, () => previous, [path]),
-    ).rejects.toThrow(`${path}: ${diagnostic}`);
+      configuredFeatureChanges(root.path, 7, () => previous, [file]),
+    ).rejects.toThrow(`${file}: ${diagnostic}`);
   }
-  await writeFile(join(root.path, path), "{}");
-  await expect(
-    configuredFeatureChanges(root.path, 7, () => previous, [lock]),
-  ).rejects.toThrow(`${lock}:`);
 });
 
 test("selects a changed Ona pin against its own previous lock and enforces the cooldown boundary", async () => {
