@@ -124,6 +124,7 @@ const distModules = [
   "veracode-findings",
   "tenable-findings",
   "tenzai-collector",
+  "tenzai-environment",
   "tenzai-findings",
   "tenzai-validation-provider",
   "crowdstrike-findings",
