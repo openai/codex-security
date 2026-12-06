@@ -1105,17 +1105,25 @@ export async function runWorkbench(
 ): Promise<JsonObject> {
   const script = join(options.pluginRoot, "scripts", "workbench_db.py");
   const signal = options.signal;
+  const progressPoll =
+    input === undefined &&
+    args.length === 4 &&
+    args[0] === "get-scan" &&
+    args[1] === "--scan-id" &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(args[2]!) &&
+    args[3] === "--progress-only";
   // Explicitly selected external plugins retain their own workbench protocol.
-  const nativeLocalDedupe =
-    args[0] === "local-dedupe" &&
+  const bundledHelper =
+    (args[0] === "local-dedupe" || progressPoll) &&
     (await sameFile(options.pluginRoot, await bundledPluginRoot()));
+  const nativeLocalDedupe = bundledHelper && args[0] === "local-dedupe";
   const run = async (
     arguments_: readonly string[],
     input?: string,
     registrationHandshake = false,
   ): Promise<string> => {
     const native =
-      nativeLocalDedupe ||
+      bundledHelper ||
       [
         "database-info",
         "store-findings",

@@ -80,6 +80,8 @@ function runHelper(): void {
   const workbenchUsage: Record<string, string> = {
     "database-info":
       "Usage: database-info (reads a JSON absolute state-directory string from stdin)",
+    "get-scan":
+      "Usage: get-scan --scan-id <id> --progress-only\nReads saved scan progress using an absolute stateDirectory from a JSON object on stdin.",
     "local-dedupe":
       "Usage: local-dedupe\nReads a JSON object from stdin with an absolute stateDirectory and a prepare or embed payload.",
     "store-findings":
@@ -142,8 +144,12 @@ function runHelper(): void {
         args,
         options: {
           help: { type: "boolean", short: "h" },
-          ...(command === "read-severity-classification"
+          ...(command === "read-severity-classification" ||
+          command === "get-scan"
             ? { "scan-id": { type: "string" as const } }
+            : {}),
+          ...(command === "get-scan"
+            ? { "progress-only": { type: "boolean" as const } }
             : {}),
         },
       });
@@ -151,6 +157,8 @@ function runHelper(): void {
         console.log(workbenchUsage[command]);
         return;
       }
+      if (command === "get-scan" && !values["progress-only"])
+        throw new Error(workbenchUsage[command]);
       let result: unknown;
       if (command === "database-info") {
         const { databaseInfo } = await import("./src/workbench/database");
