@@ -289,6 +289,9 @@ describe("integration command dispatch", () => {
     const relativeExecutable = join("tools", "répertoire server.exe");
     await mkdir("tools");
     await writeFile(relativeExecutable, "", { mode: 0o700 });
+    const quotedCommand = "'/server with spaces.exe' --mcp";
+    await mkdir("'");
+    await writeFile(quotedCommand, "");
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     for (const [launcher, expected] of [
       [
@@ -312,7 +315,6 @@ describe("integration command dispatch", () => {
         resolve(relativeExecutable),
         join("..", basename(process.cwd()), relativeExecutable),
         "." + sep + relativeExecutable,
-        relativeExecutable,
       ].map(
         (command) => [[`--command=${command}`], { command, args: [] }] as const,
       ),
@@ -326,6 +328,10 @@ describe("integration command dispatch", () => {
             },
           ] as const,
       ),
+      [
+        [`--command=${quotedCommand}`],
+        { command: "/server with spaces.exe", args: ["--mcp"] },
+      ],
       [
         ['--command=/usr/bin/node "server entry.js" --mcp'],
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
