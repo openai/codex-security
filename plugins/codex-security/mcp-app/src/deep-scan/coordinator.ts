@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
-import { CYBERSECURITY_POLICY_REFUSAL_MESSAGES } from "../native-policy-refusals.js";
+import { POLICY_REFUSAL_MESSAGES } from "../native-policy-refusals.js";
 import {
   writeWorkerUsageReceipt,
   type WorkerUsageReceipt,
@@ -200,8 +200,7 @@ export class DeepScanCoordinator {
     if (!signal) return this.wait(signal);
     const onAbort = () => {
       const { reason } = signal;
-      if (this.terminal || !CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(reason))
-        return;
+      if (this.terminal || !POLICY_REFUSAL_MESSAGES.has(reason)) return;
       this.abortController.abort(new DeepScanNonRetryableError(reason));
       this.publicationAbortController.abort(reason);
     };

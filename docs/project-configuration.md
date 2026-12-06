@@ -163,10 +163,11 @@ limits, and aggregation and reporting can continue afterward.
 ### Cancellation from an MCP client
 
 Canceling `start_codex_security_deep_scan` normally stops the caller from
-waiting. The scan continues and the owning thread can rejoin by scan ID.
+waiting. Codex 0.174.0 sends the generic reason `MCP request cancelled by caller`.
+The scan continues and the owning thread can rejoin by scan ID.
 
-A host that manages the owning Codex turn and the pending MCP request can
-forward a terminal refusal. With the TypeScript MCP SDK, create an
+A custom host waiting for its first scan ID can forward a terminal refusal
+from the owning Codex turn. With the TypeScript MCP SDK, create an
 `AbortController` for the request and pass
 `{ signal: controller.signal }` as the third argument to `client.callTool`.
 If the owning turn emits a `turn.failed` event in `@openai/codex-sdk` with
@@ -178,7 +179,9 @@ the string and prevents an exact match.
 The scan stops and records the refusal only when the client sends the exact
 message on the request that created the scan and started its local coordinator.
 Canceling a rejoin leaves the scan running, even after a server restart.
-Clients that send a generic cancellation cannot trigger this behavior.
+Once a host has the ID, including after a validation notice, the owner can
+record a confirmed terminal refusal with `fail_codex_security_scan`. Supply
+the scan ID, refusal message and original handoff token when one exists.
 
 ### Worker speed
 

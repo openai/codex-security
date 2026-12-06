@@ -51,6 +51,8 @@ export async function testDeepScanLifecycle(context: TestContext) {
     const refusal = "This content was flagged for possible cybersecurity risk.";
     for (const [parent, reason, failed] of [
       [true, refusal, true],
+      [true, "This content was flagged for possible biological risk.", true],
+      [true, "The input was rejected by the content policy.", true],
       [true, "MCP request cancelled by caller", false],
       [true, `Command failed: ${refusal}`, false],
       [false, refusal, false],
@@ -75,7 +77,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
       );
       const stopped = await coordinator.settled();
       assert.equal(stopped.status, failed ? "failed" : "succeeded");
-      assert.deepEqual(store.failureMessages, failed ? [refusal] : []);
+      assert.deepEqual(store.failureMessages, failed ? [reason] : []);
       assert.equal(store.iterations.length, failed ? 1 : 2);
       assert.equal(executor.discoveryCalls, failed ? 1 : 2);
     }
