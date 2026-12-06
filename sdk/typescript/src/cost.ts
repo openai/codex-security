@@ -3156,11 +3156,10 @@ export class ScanCostTracker {
 }
 
 /** @internal */
-export async function* workerUsageReceipts({
-  directory,
-  scanId,
-}: NonNullable<ScanCostTrackerOptions["workerReceipts"]>) {
-  const seen = new Set<string>();
+export async function* workerUsageReceipts(
+  { directory, scanId }: NonNullable<ScanCostTrackerOptions["workerReceipts"]>,
+  errors?: unknown[],
+) {
   const directoryInfo = await lstat(directory);
   if (
     !directoryInfo.isDirectory() ||
@@ -3175,8 +3174,8 @@ export async function* workerUsageReceipts({
     try {
       receipt = JSON.parse(await readFile(join(directory, entry.name), "utf8"));
     } catch (error) {
-      if (isMissingFile(error)) continue;
-      throw error;
+      if (!isMissingFile(error)) errors?.push(error);
+      continue;
     }
     if (
       !isRecord(receipt) ||
@@ -3185,11 +3184,9 @@ export async function* workerUsageReceipts({
       receipt["usageScope"] !== "thread_cumulative" ||
       receipt["scanId"] !== scanId ||
       typeof receipt["attemptId"] !== "string" ||
-      entry.name !== `${receipt["attemptId"]}.json` ||
-      seen.has(receipt["attemptId"])
+      entry.name !== `${receipt["attemptId"]}.json`
     )
       continue;
-    seen.add(receipt["attemptId"]);
     yield [receipt["attemptId"], receipt] as const;
   }
 }
@@ -3213,7 +3210,10 @@ async function readWorkerReceiptUsage(
   };
   if (store === undefined) return result;
   try {
-    for await (const [attemptId, receipt] of workerUsageReceipts(store)) {
+    for await (const [attemptId, receipt] of workerUsageReceipts(
+      store,
+      result.errors,
+    )) {
       retained.set(attemptId, {
         threadId:
           typeof receipt["threadId"] === "string" ? receipt["threadId"] : null,

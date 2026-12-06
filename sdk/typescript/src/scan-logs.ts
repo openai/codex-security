@@ -87,10 +87,14 @@ type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 async function* scanSessions(
   codexHome: string,
   directory = "sessions",
-  workersOnly = false,
+  indexing = false,
 ) {
   for await (const path of sessionFiles(join(codexHome, directory))) {
-    const first = await firstSessionEvent(path);
+    const first = await firstSessionEvent(path).catch((error) => {
+      if (!indexing) throw error;
+      // An unreadable header cannot establish ownership. Keep looking for scan sessions.
+      return undefined;
+    });
     if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
       continue;
     const metadata = first["payload"];
@@ -98,9 +102,7 @@ async function* scanSessions(
     if (typeof threadId !== "string") continue;
     yield {
       threadId,
-      parentThreadId: sessionParentThreadId(
-        workersOnly ? { source: metadata["source"] } : metadata,
-      ),
+      parentThreadId: sessionParentThreadId(metadata, !indexing),
       startedAt: sessionStartedAt(metadata["timestamp"]),
       timestamp:
         typeof metadata["timestamp"] === "string"

@@ -39,9 +39,15 @@ async function writeSession(
   events: Record<string, unknown>[] = [],
   {
     parent,
+    parentField = "source",
     timestamp,
     cwd,
-  }: { parent?: string; timestamp?: string; cwd?: string } = {},
+  }: {
+    parent?: string;
+    parentField?: Parameters<typeof parentMetadata>[1];
+    timestamp?: string;
+    cwd?: string;
+  } = {},
 ) {
   const directory = join(home, "sessions", "2026", "08", "11");
   await mkdir(directory, { recursive: true });
@@ -53,7 +59,7 @@ async function writeSession(
         id: threadId,
         ...(timestamp === undefined ? {} : { timestamp }),
         ...(cwd === undefined ? {} : { cwd }),
-        ...(parent === undefined ? {} : parentMetadata(parent, "source")),
+        ...(parent === undefined ? {} : parentMetadata(parent, parentField)),
       },
     },
     ...events,
@@ -190,19 +196,15 @@ describe("saved scan logs", () => {
       parent: "desktop-owner",
       timestamp: at("002"),
     });
-    await writeJsonLines(
-      join(home, "sessions", "2026", "08", "11", "rollout-personal-fork.jsonl"),
-      [
-        {
-          type: "session_meta",
-          payload: {
-            id: "personal-fork",
-            forked_from_id: "root",
-            timestamp: at("002"),
-          },
-        },
-        injected("unrelated user fork", "002"),
-      ],
+    await writeSession(
+      home,
+      "personal-fork",
+      [injected("unrelated user fork", "002")],
+      {
+        parent: "root",
+        parentField: "forked_from_id",
+        timestamp: at("002"),
+      },
     );
     await writeSession(home, "early", [], {
       parent: "root",
@@ -251,6 +253,7 @@ describe("saved scan logs", () => {
     );
     await writeSession(home, "grandchild", [], {
       parent: "worker",
+      parentField: "parent_thread_id",
       timestamp: at("003"),
     });
     const sessions = await scanRolloutSessions({
@@ -378,6 +381,7 @@ describe("saved scan logs", () => {
     const home = await temporaryHome();
     const directory = join(home, "worker-usage", "scan");
     await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, "broken.json"), "{");
     for (const [id, scanId, startedAt] of [
       ["comparison", "scan", at("002")],
       ["wrong-scan", "other", at("002")],
@@ -632,6 +636,10 @@ describe("saved scan logs", () => {
       timestamp: startedAt,
     });
     await writeSession(home, "other", [], { timestamp: startedAt });
+    await writeFile(
+      join(home, "sessions", "rollout-corrupt.jsonl.zst"),
+      "corrupt",
+    );
     const sessions = await scanRolloutSessions({
       rootThreadId: "missing",
       executionThreadIds: ["worker"],
