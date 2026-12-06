@@ -25,6 +25,7 @@ import {
   spawnNativeAppServer,
 } from "./support/native-request.js";
 import { readSkillCommandOutput, runRepositoryCommand } from "../src/cli.js";
+import { canonicalConfigPath } from "../src/runtime.js";
 import {
   capturePatchGitControls,
   type PatchSnapshotConfig,
@@ -982,6 +983,7 @@ test("patch model and clean filters cannot read selected authentication files", 
       "DATABRICKS_CONFIG_FILE",
       "DATABRICKS_OIDC_TOKEN_FILEPATH",
       "AWS_WEB_IDENTITY_TOKEN_FILE",
+      "SYSTEMD_CREDENTIAL_SECRET",
       "BITBUCKET_SSH_KEY_FILE",
       "CI_SERVER_TLS_KEY_FILE",
       "PNPM_CONFIG_NPMRC_AUTH_FILE",
@@ -1014,6 +1016,13 @@ test("patch model and clean filters cannot read selected authentication files", 
     GIT_SSH_COMMAND:
       'ssh -i "$HOME/ssh transport key" -i~/joined-identity -oIdentityFile=%d/option-identity',
     KUBECONFIG: clusterList(clusterFiles),
+    CREDENTIALS_DIRECTORY: at("service credentials"),
+    ENCRYPTED_CREDENTIALS_DIRECTORY: at("encrypted credentials"),
+    SYSTEMD_SYSTEM_CREDENTIALS_DIRECTORY: at("system credentials"),
+    SYSTEMD_ENCRYPTED_SYSTEM_CREDENTIALS_DIRECTORY: at(
+      "system encrypted credentials",
+    ),
+    NOMAD_SECRETS_DIR: at("task secrets"),
     DOCKER_CONFIG: at("selected registry"),
     DOCKER_CERT_PATH: at("docker tls"),
     GH_CONFIG_DIR: gh,
@@ -1199,6 +1208,13 @@ test("patch model and clean filters cannot read selected authentication files", 
     join(environment.PULUMI_TEST_AGENT_PULUMI_DIR, "agent-claim.json"),
     JSON.stringify({ claimToken: "synthetic Pulumi claim" }),
   );
+  const projection = pointers.CREDENTIALS_DIRECTORY;
+  const token = join(projection, "token");
+  if (!windows) {
+    await createInput(join(projection, "..first/token"));
+    await symlink("..first", join(projection, "..data"));
+    await symlink("..data/token", token);
+  }
 
   const lateFiles = [
     ".vault-token.tmp",
@@ -1223,6 +1239,13 @@ test("patch model and clean filters cannot read selected authentication files", 
     join(azure, "service_principal_entries.bin"),
     [environment.AWS_CONFIG_FILE, environment.AWS_SHARED_CREDENTIALS_FILE],
     [...clusterFiles, policyCluster],
+    join(pointers.ENCRYPTED_CREDENTIALS_DIRECTORY, "injected"),
+    join(pointers.SYSTEMD_SYSTEM_CREDENTIALS_DIRECTORY, "injected"),
+    join(pointers.SYSTEMD_ENCRYPTED_SYSTEM_CREDENTIALS_DIRECTORY, "injected"),
+    join(pointers.NOMAD_SECRETS_DIR, "nomad_token"),
+    ...(process.platform === "linux"
+      ? [join(environment.XDG_RUNTIME_DIR, "credentials/service/token")]
+      : []),
     join(pointers.DOCKER_CONFIG, "config.json"),
     ".docker/key.pem",
     join(pointers.DOCKER_CERT_PATH, "key.pem"),
@@ -1354,6 +1377,18 @@ test("patch model and clean filters cannot read selected authentication files", 
       // These files change after profile selection and before the two commands launch.
       const repo = context.repository;
       for (const file of lateFiles) await createInput(file);
+      if (windows) await createInput(token);
+      else {
+        // Kubernetes rotates projected tokens by switching the ..data symlink.
+        const updated = join(projection, "..next/token");
+        await createInput(updated);
+        await symlink("..next", join(projection, "..data_tmp"));
+        await rename(
+          join(projection, "..data_tmp"),
+          join(projection, "..data"),
+        );
+        inputs.set(token, inputs.get(updated)!);
+      }
       const selectedGhFiles = ghFiles(join(repo, gh));
       for (const file of selectedGhFiles)
         await createInput(file, `synthetic selected gh input ${inputs.size}\n`);
@@ -1503,12 +1538,24 @@ for (const path of ${JSON.stringify(selectedGhFiles)}) {
         expect(repository.slice(0, 2).toUpperCase()).toBe(drive.toUpperCase());
       for (const [setting, value] of Object.entries(settings))
         execFileSync("git", ["config", "--file", config, setting, value]);
-      return captureFilterPermissions(
+      const permissions = await captureFilterPermissions(
         repository,
         environment,
         "auth-file",
         program,
       );
+      const mounts = windows
+        ? [
+            "C:/var/run/secrets",
+            "C:/ProgramData/Docker/secrets",
+            "C:/ProgramData/Docker/internal/secrets",
+          ]
+        : ["/run/secrets", "/var/run/secrets"];
+      for (const mount of mounts)
+        expect(permissions.credentialStorePaths).toContain(
+          await canonicalConfigPath(mount),
+        );
+      return permissions;
     },
     { set: policySet, paths: [policyCluster, policyIdentity, collection] },
   );

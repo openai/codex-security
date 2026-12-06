@@ -3047,6 +3047,15 @@ When looking up Git and hosting clients on `PATH`, publication skips
 directories granted to patch turns for writing. Install those tools outside
 the patch's writable roots.
 
+Automatic publication checks the host's user home and configuration directories
+before launching Git, including on resume. It checks the paths again against
+the discovered checkout before contacting the remote. Keep these directories, C
+shell startup files such as `.cshrc` and `.tcshrc`, and Fish user configuration
+and snippets outside the checkout and the patch's writable roots. The check
+follows symlinks. A relative home must also be safe from the volume root,
+where pinned Git helpers run. The check includes `fish_function_path`. Host
+commands clear inherited `fish_user_paths`.
+
 Patch commands clear interpreter startup overrides such as `PYTHONPATH`,
 `PYTHONHOME`, `NODE_OPTIONS`, and `BASH_ENV` before launching Git, hosting
 clients, and the sandbox runner on the host. They set `PYTHONNOUSERSITE=1`
@@ -3064,7 +3073,8 @@ and set `BUNDLE_GEMFILE` to its absolute Gemfile path before loading
 `bundler/setup`. Bundler otherwise searches the working directory and its
 parents for a Gemfile, and hosting clients run in the checkout.
 They point `ZDOTDIR` at the system null device so Zsh wrappers skip user startup
-files such as `~/.zshenv`. Put required settings in the trusted wrapper.
+files such as `~/.zshenv` and clear `FPATH` to avoid user-selected autoload
+functions. Put required settings in the trusted wrapper.
 R wrappers start with `RHOME` and inherited `R_*` settings cleared. The CLI
 points `R_ENVIRON_USER` and `R_PROFILE_USER` at the null device so R skips
 `.Renviron` and `.Rprofile` in the checkout and home directory.
@@ -3180,6 +3190,14 @@ Terraform protection covers `TF_CLI_CONFIG_FILE`, `TERRAFORM_CONFIG`, the
 standard CLI configuration and login files, and existing `*.tfrc` and
 `*.tfrc.json` fragments in the user's Terraform configuration directory.
 Git delegates also run with Terraform's `TF_TOKEN_*` variables removed.
+The model and Git delegates cannot read projected secrets under `/run/secrets`
+or `/var/run/secrets`, including Kubernetes service-account tokens after
+rotation. On Windows these paths use drive `C:`, and the rules include
+`C:\ProgramData\Docker\secrets` and `C:\ProgramData\Docker\internal\secrets`.
+The rules also cover Nomad's `NOMAD_SECRETS_DIR`, systemd's runtime
+credentials, `credstore` and `credstore.encrypted` directories, and its
+host credential key. Git delegates drop these services' credential selectors,
+including `CREDENTIALS_DIRECTORY` and `ENCRYPTED_CREDENTIALS_DIRECTORY`.
 For Erlang, the rules cover `~/.erlang.cookie` and `erlang/.erlang.cookie`
 in the platform’s user configuration directory, including `XDG_CONFIG_HOME`.
 Git delegates drop `RABBITMQ_ERLANG_COOKIE` and `RELEASE_COOKIE`.

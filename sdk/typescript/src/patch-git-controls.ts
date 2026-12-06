@@ -738,6 +738,68 @@ function clientConfigRoots(
 
 const msysDrive = /^\/(?:cygdrive\/)?([a-z])(?:\/|$)/iu;
 
+// Clients can run in the caller or the Git root. Pinned transport programs
+// start in the volume root. Retain each native interpretation of relative homes.
+export function publicationStartupPaths(
+  environment: NodeJS.ProcessEnv,
+  caller: string,
+  directory: string,
+) {
+  const volume = parse(directory).root;
+  const contexts = [caller, directory, volume];
+  const windows = process.platform === "win32";
+  function add(paths: Set<string>, path: string, roots = contexts) {
+    // Leading ../ components walk from the process's working directory.
+    // Keep later components literal so link/.. retains its filesystem meaning.
+    const climb = path.match(/^(?:\.{1,2}(?:\/+|$))+/u)?.[0] ?? "";
+    for (const cwd of roots)
+      paths.add(
+        windows
+          ? resolve(cwd, path)
+          : relativeFile(resolve(cwd, climb), path.slice(climb.length)),
+      );
+    if (windows && msysDrive.test(path))
+      paths.add(path.replace(msysDrive, "$1:/"));
+  }
+  const directories = new Set<string>();
+  const files = new Set<string>();
+  const snippets = new Set<string>();
+  const config = new Set([environmentEntry(environment, "XDG_CONFIG_HOME")]);
+  const data = new Set([
+    environmentEntry(environment, "XDG_DATA_HOME"),
+    ...goPathList(environmentEntry(environment, "XDG_DATA_DIRS") ?? ""),
+  ]);
+  const homes = credentialHomes(environment);
+  for (const home of homes) {
+    if (!home) continue;
+    add(directories, home);
+    config.add(relativeFile(home, ".config"));
+    data.add(relativeFile(home, ".local/share"));
+    // C shells source user code even for noninteractive scripts.
+    for (const file of [".cshrc", ".tcshrc", ".login", ".logout", ".cshdirs"])
+      add(files, relativeFile(home, file));
+  }
+  // Hosting clients handle home-expanded and relative XDG settings in their
+  // own config checks. Validate literal XDG selectors for the pinned helpers.
+  for (const dir of [...clientConfigRoots(environment, homes), ...data])
+    if (dir) add(directories, dir, [volume]);
+  function addSnippets(dir: string) {
+    add(directories, dir, [volume]);
+    add(snippets, dir);
+  }
+  const functions = environmentEntry(environment, "fish_function_path");
+  if (functions) addSnippets(functions);
+  for (const base of config)
+    if (base)
+      for (const dir of ["fish", "fish/conf.d", "fish/functions"])
+        addSnippets(relativeFile(base, dir));
+  for (const base of data)
+    if (base)
+      for (const dir of ["fish/vendor_conf.d", "fish/vendor_functions.d"])
+        addSnippets(relativeFile(base, dir));
+  return { directories, files, snippets };
+}
+
 export function defaultSshConfigs(
   executable: string | undefined,
   environment: NodeJS.ProcessEnv,
@@ -806,6 +868,51 @@ export function gitlabConfigFiles(environment: NodeJS.ProcessEnv): string[] {
 function selectStoreDirectory(paths: Set<string>, path: string) {
   paths.add(path);
   paths.add(normalize(path));
+}
+
+function selectProjectedCredentials(
+  { directories, files }: ReturnType<typeof credentialPointers>,
+  environment: NodeJS.ProcessEnv,
+  homes: Set<string | undefined>,
+) {
+  // Kubernetes rotates ..data beneath the mount. Swarm also projects secrets
+  // from a separate backing directory on Windows. Protect the whole trees.
+  const windows = process.platform === "win32";
+  const root = windows ? "C:\\" : "/";
+  directories.add(join(root, "run/secrets"));
+  directories.add(join(root, "var/run/secrets"));
+  if (windows) {
+    directories.add("C:\\ProgramData\\Docker\\secrets");
+    directories.add("C:\\ProgramData\\Docker\\internal\\secrets");
+  }
+  if (process.platform === "linux") {
+    files.add("/var/lib/systemd/credential.secret");
+    directories.add("/run/host/credentials");
+    const runtime = ["/run", environment["XDG_RUNTIME_DIR"]];
+    if (process.getuid) runtime.push(`/run/user/${process.getuid()}`);
+    for (const dir of runtime) {
+      if (!dir) continue;
+      selectFilePaths(directories, dir, "credentials");
+      selectFilePaths(directories, dir, "systemd/temporary-credentials");
+    }
+    const sources = [
+      ...runtime,
+      "/etc",
+      "/usr/lib",
+      environment["XDG_CONFIG_HOME"],
+    ];
+    for (const home of homes)
+      if (home)
+        sources.push(
+          relativeFile(home, ".config"),
+          relativeFile(home, ".local/lib"),
+        );
+    for (const dir of sources) {
+      if (!dir) continue;
+      selectFilePaths(directories, dir, "credstore");
+      selectFilePaths(directories, dir, "credstore.encrypted");
+    }
+  }
 }
 
 function credentialPointers() {
@@ -1330,6 +1437,7 @@ async function collectCredentialPointers(
     }
   }
   selectClientFiles(selected, environment, homes);
+  selectProjectedCredentials(paths, environment, homes);
   const entries = Object.entries(environment);
   if (environment["COMPOSER_HOME"])
     selectComposer(environment["COMPOSER_HOME"]);
@@ -1473,6 +1581,10 @@ async function collectCredentialPointers(
     if (typeof value !== "string" || !value) continue;
     const variable = name.toUpperCase();
     const kind = patchCredentialKind(variable);
+    if (kind === "directory") {
+      selectStoreDirectory(paths.directories, value);
+      continue;
+    }
     if (kind === "kerberos") {
       // DIR: selects a collection, while DIR:: selects a single cache file.
       const collection = /^DIR:([^:].*)$/isu.exec(value);
@@ -1539,9 +1651,6 @@ async function collectCredentialPointers(
       }
       case "KUBECONFIG":
         for (const path of goPathList(value)) if (path) selected.add(path);
-        break;
-      case "GCM_PLAINTEXT_STORE_PATH":
-        selectStoreDirectory(paths.directories, value);
         break;
       case "GLAB_CONFIG_DIR":
         selectFile(value, "config.yml");

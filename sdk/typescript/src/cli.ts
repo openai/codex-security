@@ -110,6 +110,7 @@ import {
   publicationConfigSelector,
   defaultSshConfigs,
   githubConfigDirectory,
+  publicationStartupPaths,
   githubConfigFiles,
   githubSocketSetting,
   gitlabConfigFiles,
@@ -2044,6 +2045,7 @@ interface PatchTransportAccess extends PatchWriters {
   >;
   // A null target represents a known-hosts file that SSH may create.
   readonly invocations: Map<string, string | null>;
+  readonly absentStartup: Set<string>;
   readonly implicitLaunchers: Map<string, string | null>;
   readonly afterHook: Set<string>;
   external: boolean;
@@ -2068,7 +2070,10 @@ interface CliDependencies {
   patchTransportFiles?: Map<string, PatchTransportFile>;
   patchTransportAccess?: PatchTransportAccess;
   patchCallerDirectory?: string;
-  patchTransportContext?: { root: string; caller: string; directory: string };
+  patchTransportContext?: Pick<
+    PatchCommandContext,
+    "root" | "directory" | "environment"
+  > & { caller: string };
   hasStoredChatGPTSignIn?: (signal?: AbortSignal) => Promise<boolean>;
   scanAuthenticationPrompt?: Pick<BulkScanPrompt, "isInteractive" | "select">;
   scanInput?: ConstructorParameters<typeof ScanDashboard>[1]["input"];
@@ -2363,9 +2368,10 @@ function isPatchStartupOverride(name: string): boolean {
     // Bundler settings select Gemfiles and gem stores. BUNDLER_ORIG_* can
     // also restore interpreter overrides in a wrapper's children.
     /^BUNDLER?_/iu.test(name) ||
+    /^fish_user_paths$/iu.test(name) ||
     /^(?:RHOME$|R_)/iu.test(name) ||
     /^(?:AWKPATH|AWKLIBPATH|GAWK_PERSIST_FILE)$/iu.test(name) ||
-    /^(?:PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEMRC|GEM_(?:HOME|PATH|VENDOR)|BASH_ENV|ENV|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
+    /^(?:PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEMRC|GEM_(?:HOME|PATH|VENDOR)|BASH_ENV|ENV|FPATH|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
       name,
     ) ||
     /^(?:PHPRC|PHP_INI_SCAN_DIR|LUA_(?:INIT|C?PATH)(?:_\d+_\d+)?|DOTNET_STARTUP_HOOKS|(?:JAVA_TOOL|JDK_JAVA|_JAVA)_OPTIONS|CLASSPATH)$/iu.test(
@@ -3990,6 +3996,7 @@ export async function main(
   const patchTransportAccess: PatchTransportAccess = {
     writable: new Set(),
     invocations: new Map(),
+    absentStartup: new Set(),
     implicitLaunchers: new Map(),
     afterHook: new Set(),
     external: false,
@@ -4067,6 +4074,9 @@ export async function main(
       return parentDependencies.runCodex(args, output, environment, input);
     },
     async runRepositoryCommand(command, args, repository, options) {
+      for (const path of patchTransportAccess.absentStartup)
+        if (lstatSync(path, { throwIfNoEntry: false }))
+          throw writablePatchTransportError(path);
       options = {
         ...options,
         verifyHostExecutable,
@@ -9544,6 +9554,8 @@ export async function main(
             filesChanged: 0,
             files: [],
           };
+          if (options.createPr)
+            await verifyPatchStartup(repository, dependencies);
           let gitRepository =
             options.assessPatchRisk || options.createPr
               ? await patchRepositoryRoot(repository, dependencies)
@@ -12295,10 +12307,124 @@ async function patchPreflightRemotes(
   return { urls, settings };
 }
 
-async function requirePatchDestinationSources(
+// Git itself can be a shell script. Identify the checkout without invoking
+// it, then repeat the check with Git's authoritative roots during transport.
+async function verifyPatchStartup(
   repository: string,
   dependencies: CliDependencies,
 ) {
+  const directory = await realpath(repository);
+  const protectedRoots = [
+    (await gitMarkerRoot(directory, undefined, "nearest")) ?? directory,
+  ];
+  const selected = environmentEntry(dependencies.environment, "GIT_WORK_TREE");
+  const root =
+    selected && (await realpath(resolveGitControlPath(directory, selected)));
+  if (root) protectedRoots.push(root);
+  await bindPatchStartupPaths(
+    repository,
+    dependencies,
+    { directory, protectedRoots },
+    root,
+  );
+}
+
+async function bindPatchStartupPaths(
+  repository: string,
+  dependencies: CliDependencies,
+  {
+    directory,
+    protectedRoots,
+  }: { directory: string; protectedRoots: string[] },
+  root = dependencies.patchTransportContext?.root,
+) {
+  const access = dependencies.patchTransportAccess;
+  const resolver = (roots: string[]) =>
+    trustedHostPathResolver(directory, [
+      ...roots,
+      ...processRelativePaths,
+      ...(access?.writable ?? []),
+    ]);
+  const host = await resolver(protectedRoots);
+  const context = dependencies.patchTransportContext;
+  const caller = context?.caller ?? directory;
+  const outside =
+    root && isOutsidePath(relative(root, caller))
+      ? await resolver(protectedRoots.filter((path) => path !== caller))
+      : undefined;
+  const environment = { ...dependencies.environment };
+  if (outside && context)
+    for (const key of ["HOME", "USERPROFILE"])
+      if (context.environment[key]) environment[key] = context.environment[key];
+  const { directories, files, snippets } = publicationStartupPaths(
+    environment,
+    repository,
+    directory,
+  );
+  function check(path: string) {
+    let target = host(path);
+    // A removed external caller's missing home is pinned at its original
+    // location. Check that it is outside the worktree and stays absent.
+    if (!target && outside && !lstatSync(path, { throwIfNoEntry: false })) {
+      const absent = outside(path);
+      if (
+        absent &&
+        !isOutsidePath(relative(caller, absent)) &&
+        !lstatSync(absent, { throwIfNoEntry: false })
+      ) {
+        access?.absentStartup.add(path).add(absent);
+        target = absent;
+      }
+    }
+    if (!target)
+      throw new CodexSecurityError(
+        `Patch publication requires user startup paths outside the checkout and patch-writable directories. Select a protected home and configuration for ${path}.`,
+      );
+    access?.invocations.set(path, target);
+    return target;
+  }
+  for (const directory of directories) check(directory);
+  // Fish loads scripts from these directories even in noninteractive mode.
+  // Inspect links that could expose a writable file under a trusted directory.
+  for (const path of snippets) {
+    // Keep legacy relative config selectors when the untrusted interpretation
+    // has no snippets. Recheck before each host command in case a turn adds them.
+    if (!host(path) && !lstatSync(path, { throwIfNoEntry: false })) {
+      access?.absentStartup.add(path);
+      continue;
+    }
+    const target = check(path);
+    if (!lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const name of await readdir(target)) {
+      if (!/(?:^fish_variables|\.fish)$/iu.test(name)) continue;
+      const file = join(target, name);
+      const item = lstatSync(file, { throwIfNoEntry: false });
+      if (item && (item.isSymbolicLink() || item.nlink > 1)) files.add(file);
+    }
+  }
+  for (const path of files) {
+    const target = check(path);
+    if (existsSync(target)) {
+      const info = await stat(target, { bigint: true });
+      if (access && info.isFile() && info.nlink > 1n)
+        await requireProtectedTransportLinks(target, info, {
+          ...access,
+          writable: new Set([...protectedRoots, ...access.writable]),
+        });
+      await bindPatchTransportFile(target, "file", dependencies);
+      access?.afterHook.add(target);
+    }
+  }
+  return host;
+}
+
+async function requirePatchPublicationSources(
+  repository: string,
+  dependencies: CliDependencies,
+) {
+  const roots = await patchTransportDirectories(repository, dependencies, true);
+  const host = await bindPatchStartupPaths(repository, dependencies, roots);
+  const { directory } = roots;
   const entries = await patchScopedConfig(
     "^(remote\\..*\\.url|remote\\.origin\\.pushurl|url\\..*\\.(insteadof|pushinsteadof)|include(if\\..*)?\\.path)$",
     repository,
@@ -12330,15 +12456,6 @@ async function requirePatchDestinationSources(
   }
   if (!files.size && !records.some(({ origin }) => origin.startsWith("file:")))
     return;
-  const { protectedRoots, directory } = await patchTransportDirectories(
-    repository,
-    dependencies,
-    true,
-  );
-  const host = await trustedHostPathResolver(directory, [
-    ...protectedRoots,
-    ...(dependencies.patchTransportAccess?.writable ?? []),
-  ]);
   const inputs: string[] = [];
   const remoteSources = new Set<string>();
   const rewrites: { key: string; value: string; file: string | undefined }[] =
@@ -12470,7 +12587,7 @@ async function patchPublicationDestination(
     repository,
     dependencies,
   );
-  await requirePatchDestinationSources(repository, dependencies);
+  await requirePatchPublicationSources(repository, dependencies);
   const push = urls.filter((entry) =>
     entry.startsWith("remote.origin.pushurl\n"),
   );
@@ -15208,6 +15325,7 @@ async function bindPatchCommandContext(
       // A patch may remove the original component. Keep its captured physical
       // protection root while resolving later config from Git's validated cwd.
       patchTransportContext: {
+        environment: context.environment,
         root: context.root,
         caller: context.directory,
         directory:
@@ -16315,6 +16433,7 @@ async function resumePatchPullRequest(
   dependencies: CliDependencies,
   prepareHooks: () => Promise<void>,
 ): Promise<{ branch: string; url: string }> {
+  await verifyPatchStartup(repository, dependencies);
   const run = (args: string[]) =>
     dependencies.runRepositoryCommand("git", args, repository);
   const commit = await run([
@@ -18405,6 +18524,8 @@ async function runFindingPatches(
     return { patches: [], exitCode: 0, files: [], preparationCompleted: true };
   }
 
+  if (options.automaticPublication)
+    await verifyPatchStartup(selected.repository, dependencies);
   stderr.write(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
@@ -20664,6 +20785,8 @@ async function executeScan(
     const repositoryPath = arguments_.validate
       ? resolveInputPath(repository, directory)
       : resolveRepositoryPath(repository, directory);
+    if (arguments_.createPr)
+      await verifyPatchStartup(repositoryPath, dependencies);
     if (arguments_.validate || repositoryPath.split(sep).includes("..")) {
       repository = await normalizeRepository(
         repositoryPath,
