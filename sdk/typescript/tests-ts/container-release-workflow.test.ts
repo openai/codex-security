@@ -1,694 +1,634 @@
-import { afterEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, expect, test } from "bun:test";
+import {
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { delimiter, join } from "node:path";
+import { gitText, writeSource } from "./support/shell.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
-import { runWorkflowScript } from "./support/workflow-script.js";
-import { workflow } from "./support/workflow.js";
+import { releaseRunner } from "./support/release-runner.js";
+import {
+  bindValues,
+  expression,
+  namedStep,
+  workflow,
+  type Workflow,
+} from "./support/workflow.js";
 
+const coordinator = workflow("node-github-release");
 const release = workflow("container-publish");
-const parent = workflow("node-github-release");
+const wolfi = workflow("publish-wolfi");
 const directories = createTemporaryDirectoriesSync();
 afterEach(directories.cleanup);
 
-function fixture() {
-  const directory = directories.create("container release ");
-  const repository = join(directory, "source");
-  mkdirSync(join(repository, "sdk/typescript"), { recursive: true });
-  const output = join(directory, "output");
-  function git(...args: string[]) {
-    return execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=Release Test",
-        "-c",
-        "user.email=release@example.invalid",
-        "-c",
-        "commit.gpgsign=false",
-        ...args,
-      ],
-      { cwd: repository, encoding: "utf8", stdio: "pipe" },
-    ).trim();
-  }
-  function commit(version: string) {
-    writeFileSync(
-      join(repository, "sdk/typescript/package.json"),
-      JSON.stringify({ version }),
-    );
-    git("add", ".");
-    git("commit", "-m", `Release ${version}`);
-    return git("rev-parse", "HEAD");
-  }
-  git("init", "-b", "main");
-  const source = commit("99.1.2");
-  git("tag", "npm-v99.1.2");
-  const automation = commit("99.2.0");
-  git("remote", "add", "origin", repository);
-  function run(env: Record<string, string> = {}, selected = release) {
-    writeFileSync(output, "");
-    const result = runWorkflowScript(
-      repository,
-      selected.jobs["source"]!.steps![1]!.run,
-      {
-        GITHUB_OUTPUT: output.replaceAll("\\", "/"),
-        GITHUB_REPOSITORY_OWNER: "Example",
-        GITHUB_SHA: automation,
-        GITHUB_EVENT_NAME: "workflow_dispatch",
-        GITHUB_REF: "refs/heads/main",
-        GITHUB_REF_NAME: "main",
-        GITHUB_REF_PROTECTED: "true",
-        TARBALL: "123",
-        CLI_INTEGRITY: "sha512-test",
-        RELEASE_SHA: source,
-        RELEASE_VERSION: "99.1.2",
-        ...env,
-      },
-    );
-    return { ...result, output: readFileSync(output, "utf8") };
-  }
-  return { source, automation, git, commit, run, repository };
+// macOS ships Bash 3.2. Use the same portable lowercase operation as the
+// source job for the owner expansion in the Ubuntu promotion step.
+if (process.platform === "darwin") {
+  const step = release.jobs["promote"]!.steps!.find((s) => s.id === "version")!;
+  step.run = step.run!.replace(
+    "${GITHUB_REPOSITORY_OWNER,,}",
+    `$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')`,
+  );
 }
 
-test("backfills the tagged release after main has advanced", () => {
-  const { run } = fixture();
-  const result = run();
+// Public indexes at ghcr.io/openai/codex-security, fetched by tag and digest.
+// Preserve the bytes, including the final newline of the Debian index.
+const version = "0.10.1";
+const source = "9293f253bb979fd470d91e7ba1117362c0b304a3";
+const recipe = "ec0d6c10b44723cae307ceab91d255083d9e8d32";
+const digest =
+  "sha256:7964474ca2a2c1edd9f99c61ec21ef2d10ff4b55f5d198492f9df04967cd306a";
+const arm64 =
+  "sha256:d1d81cf5040b9e4d2a00f4401e06bad5874ce97e91aa7430f123f321bf310155";
+const wolfiDigest =
+  "sha256:a031d9979134bf402f2282b957e50072079516c20ff8066110acad4ec283f6bf";
+const otherDigest = "sha256:" + "b".repeat(64);
+const image = "ghcr.io/openai/codex-security";
+const shaTag = "sha-" + source;
+const wolfiTag = "0.10.1-wolfi-amd64";
+const main = "refs/heads/main";
+const project = "openai/codex-security";
+const github = {
+  sha: recipe,
+  ref: main,
+  repository: project,
+  ref_protected: true,
+  token: "fixture-token",
+  workflow_ref: project + "/.github/workflows/node-github-release.yml@" + main,
+  event_name: "workflow_dispatch",
+};
+const verifiedPackage = {
+  "release-integrity": "sha512-tested",
+  "release-tarball-artifact": "123",
+  "runtime-lock-artifact": "456",
+};
+const inputs = {
+  "release-sha": source,
+  "release-version": version,
+  ...verifiedPackage,
+};
+const job = (outputs: Record<string, string> = {}, result = "success") => ({
+  result,
+  outputs,
+});
+
+const fixture = (file: string) =>
+  readFileSync(
+    new URL("./fixtures/" + file, import.meta.url),
+    "utf8",
+  ).replaceAll("\r\n", "\n");
+const index = fixture("debian-0.10.1.oci");
+const wolfiManifest = fixture("wolfi-0.10.1.oci");
+const releaseInfo = {
+  image,
+  version,
+  sha: source,
+  wolfi: "true",
+  "existing-digest": "",
+};
+function runner(context: Record<string, unknown>) {
+  const dir = directories.create("container release ");
+  const run = releaseRunner(
+    dir,
+    { github, ...context },
+    {
+      PATH: join(dir, "bin") + delimiter + process.env["PATH"],
+      GITHUB_REPOSITORY_OWNER: "OpenAI",
+      GITHUB_REPOSITORY: project,
+      GITHUB_SHA: recipe,
+      GITHUB_REF: main,
+      GITHUB_REF_PROTECTED: "true",
+    },
+  );
+  return { dir, run };
+}
+
+function outputs(result: ReturnType<ReturnType<typeof releaseRunner>>) {
   expect(result.status, result.stderr).toBe(0);
-  expect(result.output).toBe("image=ghcr.io/example/codex-security\n");
-});
+  return result.outputs;
+}
 
-test("rejects a different commit with the same package version", () => {
-  const source = fixture();
-  const different = source.commit("99.1.2");
-  const result = source.run({ RELEASE_SHA: different });
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toContain("immutable npm release tag");
-});
-
-test("rejects source outside protected main", () => {
-  const source = fixture();
-  source.git("checkout", "-b", "unmerged", source.source);
-  const unmerged = source.commit("99.3.0");
-  source.git("tag", "npm-v99.3.0");
-  source.git("checkout", "main");
-  const result = source.run({
-    RELEASE_SHA: unmerged,
-    RELEASE_VERSION: "99.3.0",
-  });
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toContain("protected main branch");
-});
-
-test("rejects a release tag whose version differs from the package", () => {
-  const source = fixture();
-  source.git("tag", "npm-v99.3.0", source.source);
-  const result = source.run({ RELEASE_VERSION: "99.3.0" });
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toContain("must match the CLI package version");
-});
-
-test.each(["refs/heads/feature", "refs/tags/npm-v99.1.2"])(
-  "rejects coordinated publication from %s",
-  (ref) => {
-    const result = fixture().run({ GITHUB_REF: ref });
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("must run on main");
-  },
-);
-
-test("routes new manual and tagged requests through the verified release coordinator", () => {
-  const source = fixture();
-  const wrapper = workflow("container-release");
-  const released = source.commit("99.3.0");
-  source.git("tag", "npm-v99.3.0");
-  source.git("fetch", "origin", "main");
-  const manual = source.run({ GITHUB_SHA: released }, wrapper);
-  expect(manual.status, manual.stderr).toBe(0);
-  expect(manual.output).toBe("version=99.3.0\n");
-  const push = {
-    GITHUB_EVENT_NAME: "push",
-    GITHUB_REF: "refs/tags/container-v99.3.0",
-    GITHUB_SHA: released,
-  };
-  expect(source.run(push, wrapper).status).toBe(0);
-  expect(
-    source.run({ ...push, GITHUB_REF: "refs/tags/container-v99.3.1" }, wrapper)
-      .status,
-  ).not.toBe(0);
-});
-
-test("requires both verified artifacts for a scanner release with the Wolfi builder", () => {
-  const source = fixture();
-  mkdirSync(join(source.repository, ".github/workflows"), { recursive: true });
-  writeFileSync(
-    join(source.repository, ".github/workflows/wolfi-build.yml"),
-    "",
-  );
-  const sha = source.commit("99.3.0");
-  source.git("tag", "npm-v99.3.0");
-  const inputs = {
-    RELEASE_SHA: sha,
-    RELEASE_VERSION: "99.3.0",
-    GITHUB_SHA: sha,
-    GITHUB_REF_PROTECTED: "true",
-    TARBALL: "123",
-    RUNTIME_LOCK: "456",
-    CLI_INTEGRITY: "sha512-test",
-  };
-  expect(source.run(inputs).output).toContain("wolfi=true\n");
-  for (const artifact of ["TARBALL", "RUNTIME_LOCK"]) {
-    expect(source.run({ ...inputs, [artifact]: "" }).status).not.toBe(0);
-  }
-});
-
-test("publishes tested images after the combined npm approval or the backfill approval", () => {
-  const container = parent.jobs["container"]!;
-  expect(container.uses).toBe("./.github/workflows/container-publish.yml");
-  expect(container.needs).toContain("action-verify");
-  expect(container.needs).toContain("action");
-  expect(container.with).toMatchObject({
-    "combined-approval":
-      "${{ needs.release.outputs.combined-approval == 'true' }}",
-    "refresh-wolfi-recipe": "${{ inputs.refresh-wolfi-recipe }}",
-    "release-sha": "${{ needs.release.outputs.sha }}",
-    "release-version": "${{ needs.release.outputs.version }}",
-    "release-integrity": "${{ needs.release.outputs.integrity }}",
-    "release-tarball-artifact":
-      "${{ needs.release.outputs.release-tarball-artifact }}",
-    "runtime-lock-artifact":
-      "${{ needs.action-verify.outputs.runtime-lock-artifact }}",
-  });
-  expect(parent.jobs["complete"]?.needs).toContain("container");
-
-  expect(
-    Object.keys(release.jobs).filter(
-      (key) => release.jobs[key]!.environment === "container",
-    ),
-  ).toEqual(["authorize"]);
-  const preflight = release.jobs["preflight"]!;
-  expect(preflight.outputs?.["npm-approved"]).toBe(
-    "${{ steps.preflight.outputs.npm-approved }}",
-  );
-  for (const candidate of ["debian", "wolfi"]) {
-    expect(preflight.needs).toContain(candidate);
-  }
-  expect(release.jobs["authorize"]).toMatchObject({
-    needs: "preflight",
-    steps: [preflight.steps![0]],
-    if: expect.stringContaining(
-      "needs.preflight.outputs.npm-approved != 'true'",
-    ),
-  });
-  for (const writer of ["manifest", "publish-wolfi", "promote"]) {
-    const job = release.jobs[writer]!;
-    expect(job.needs).toContain("preflight");
-    expect(job.needs).toContain("authorize");
-    expect(job.if).toContain("needs.preflight.result == 'success'");
-    expect(job.if).toContain(
-      "(needs.preflight.outputs.npm-approved == 'true' || needs.authorize.result == 'success')",
+test("allows backfills only from main for the exact npm tag and package", () => {
+  const candidate = { ...inputs };
+  const needs = { source: job() };
+  const { dir, run } = runner({ inputs: candidate, needs });
+  const git = (...args: string[]) =>
+    gitText(args, { cwd: dir, stdio: "pipe" }).trim();
+  git("init", "-b", "main");
+  git("remote", "add", "origin", dir);
+  git("config", "user.name", "release");
+  git("config", "user.email", "release@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  function commit(v: string) {
+    writeSource(
+      dir,
+      "sdk/typescript/package.json",
+      JSON.stringify({ version: v }),
     );
+    git("add", "sdk");
+    git("commit", "--allow-empty", "-m", v);
+    return git("rev-parse", "HEAD");
   }
-  const upload = release.jobs["manifest"]!.steps!.find(
-    ({ name }) =>
-      name === "Upload the approved index and verify its anonymous digest",
-  )!.run!;
-  expect(upload).toContain(
-    "skopeo copy --all --src-no-creds --preserve-digests",
-  );
-  expect(upload).toContain(
-    '"docker://$IMAGE@$DIGEST" "oci:$RUNNER_TEMP/public:scanner"',
-  );
+  const tagged = commit(version);
+  git("tag", "npm-v" + version);
+  const later = commit(version);
+  function validate(sha = tagged, v = version, env = {}) {
+    candidate["release-sha"] = sha;
+    candidate["release-version"] = v;
+    return run(release, "source", "release", env);
+  }
+  expect(outputs(validate())).toEqual({ image });
+  expect(validate(later).status).not.toBe(0);
+  git("tag", "npm-v1.0.0", tagged);
+  expect(validate(tagged, "1.0.0").status).not.toBe(0);
+  for (const ref of ["refs/heads/feature", "refs/tags/npm-v" + version])
+    expect(validate(tagged, version, { GITHUB_REF: ref }).status).not.toBe(0);
 
-  expect(release.jobs["promote"]?.needs).toContain("attest");
-  expect(release.jobs["promote"]?.needs).toContain("publish-wolfi");
+  const wrapper = workflow("container-release");
+  const resolve = (sha: string, ref = main) =>
+    run(wrapper, "source", "release", {
+      GITHUB_REF: ref,
+      GITHUB_SHA: sha,
+      GITHUB_EVENT_NAME: ref === main ? "workflow_dispatch" : "push",
+    });
+  const push = "refs/tags/container-v" + version;
+  needs.source.outputs = outputs(resolve(later));
+  expect(needs.source.outputs).toEqual({ version });
+  const dispatch = run(
+    wrapper,
+    "dispatch",
+    "dispatch",
+    {},
+    'gh() { printf "%s\\n" "$@" > "$RUNNER_TEMP/request"; echo 318; }',
+  );
+  expect(outputs(dispatch)).toEqual({ "run-id": "318" });
+  const request = readFileSync(join(dir, "request"), "utf8").split("\n");
+  expect(request).toContain(
+    "repos/openai/codex-security/actions/workflows/node-github-release.yml/dispatches",
+  );
+  expect(request).toContain("ref=main");
+  expect(request).toContain("inputs[tag]=npm-v0.10.1");
+  expect(outputs(resolve(tagged, push))).toEqual({ version });
+  expect(resolve(later, push).status).not.toBe(0);
+  expect(resolve(tagged, "refs/tags/container-v0.1.0").status).not.toBe(0);
+
+  git("checkout", "-b", "feature");
+  writeSource(dir, ".github/workflows/wolfi-build.yml", "name: Wolfi");
+  git("add", ".github");
+  const next = commit("0.11.0");
+  git("tag", "npm-v0.11.0");
+  expect(validate(next, "0.11.0").status).not.toBe(0);
+  expect(resolve(next).status).not.toBe(0);
+  git("checkout", "main");
+  git("merge", "--ff-only", next);
+  const check = (env = {}) => validate(next, "0.11.0", env);
+  expect(outputs(check())).toEqual({ wolfi: "true", image });
+  for (const field of ["CLI_INTEGRITY", "TARBALL", "RUNTIME_LOCK"])
+    expect(check({ [field]: "" }).status, field).not.toBe(0);
+  expect(check({ GITHUB_REF_PROTECTED: "false" }).status).not.toBe(0);
+}, 30000);
+
+function enabled(
+  flow: Workflow,
+  name: string,
+  needs: Record<string, unknown>,
+  context: Record<string, unknown> = {},
+) {
+  const task = flow.jobs[name]!;
+  const prerequisites = [task.needs ?? []].flat();
+  return expression(task.if!, {
+    github,
+    always: () => true,
+    cancelled: () => false,
+    needs: Object.fromEntries(prerequisites.map((key) => [key, needs[key]])),
+    ...context,
+  });
+}
+
+test("only uses the npm approval for candidates built from the reviewed recipes", () => {
+  const trigger = coordinator.jobs["container"]!;
+  expect(trigger.uses).toBe("./.github/workflows/container-publish.yml");
+  expect(trigger.needs).toContain("action-verify");
+  expect(trigger.needs).toContain("action");
+  expect(coordinator.jobs["complete"]!.needs).toContain("container");
+  const preflight = release.jobs["preflight"]!;
+  expect(release.jobs["authorize"]!.environment).toBe("container");
+  expect(release.jobs["authorize"]!.steps).toContainEqual(preflight.steps![0]);
+  const checkout = workflow("wolfi-build").jobs["build"]!.steps![0]!;
+  for (const [combined, refresh, existing, approved] of [
+    ["true", false, "false", true],
+    ["", false, "false", false],
+    ["true", true, "false", false],
+    ["true", true, "true", true],
+  ] as const) {
+    const outputs = {
+      version,
+      sha: source,
+      integrity: "sha512-tested",
+      "release-tarball-artifact": "123",
+      "combined-approval": combined,
+    };
+    const forwarded = bindValues(trigger.with, {
+      inputs: { "refresh-wolfi-recipe": refresh },
+      needs: {
+        release: job(outputs),
+        "action-verify": job({ "runtime-lock-artifact": "456" }),
+      },
+    });
+    const selected = forwarded["refresh-wolfi-recipe"] === "true";
+    const ctx = {
+      github,
+      inputs: { ...forwarded, "refresh-wolfi-recipe": selected },
+      steps: { release: job(releaseInfo), metadata: job(), existing: job() },
+    };
+    const resolved = bindValues(release.jobs["source"]!.outputs, ctx);
+    const build = {
+      inputs: forwarded,
+      needs: { source: job(resolved), wolfi: job({ existing }) },
+    };
+    const debian = bindValues(release.jobs["validate"]!.with, build);
+    expect(debian).toMatchObject({
+      ...verifiedPackage,
+      ref: source,
+      "release-version": version,
+    });
+    const builder = bindValues(release.jobs["wolfi"]!.with, build);
+    expect(builder).toMatchObject(inputs);
+    const ref = bindValues(checkout.with, { github, inputs: builder })["ref"];
+    expect(ref).toBe(refresh ? recipe : source);
+    const { run } = runner(build);
+    const result = run(release, "preflight", "preflight");
+    expect(result.status, result.stderr).toBe(0);
+    const steps = { preflight: job(result.outputs) };
+    const gate = job(bindValues(preflight.outputs, { steps }));
+    expect(enabled(release, "authorize", { preflight: gate })).toBe(!approved);
+  }
+});
+const writers = ["manifest", "publish-wolfi", "promote"];
+test("stops registry writers when preflight, approval or an earlier publication fails", () => {
   expect(release.concurrency).toEqual({
     group: "container-release-publish",
     queue: "max",
   });
+  const failed = job({}, "failure");
+  const skipped = job({}, "skipped");
+  const npm = job({ "npm-approved": "true" });
+  const needs = {
+    source: job(releaseInfo),
+    debian: job(),
+    wolfi: job(),
+    preflight: npm,
+    authorize: skipped,
+    attest: job(),
+    "publish-wolfi": job(),
+  };
+  expect(enabled(release, "preflight", needs)).toBe(true);
+  for (const key of ["debian", "wolfi", "source"])
+    expect(
+      enabled(release, "preflight", { ...needs, [key]: failed }),
+      key,
+    ).toBe(false);
+  const allowed = (changes = {}, cancelled = false) =>
+    writers.filter((name) =>
+      enabled(
+        release,
+        name,
+        { ...needs, ...changes },
+        { cancelled: () => cancelled },
+      ),
+    );
+  expect(allowed()).toEqual(writers);
+  expect(allowed({ preflight: job(), authorize: job() })).toEqual(writers);
+  expect(allowed({ preflight: job(), authorize: failed })).toEqual([]);
+  expect(allowed({ preflight: failed, authorize: job() })).toEqual([]);
+  expect(allowed({}, true)).toEqual([]);
+  expect(allowed({ attest: failed })).toEqual(["manifest"]);
+  expect(allowed({ "publish-wolfi": failed })).not.toContain("promote");
+  const upload = namedStep(
+    release.jobs["manifest"]!.steps!,
+    "Upload the approved index and verify its anonymous digest",
+  );
+  expect(upload.run).toContain(
+    "skopeo copy --all --src-no-creds --preserve-digests",
+  );
+  expect(upload.run).toContain(
+    '"docker://$IMAGE@$DIGEST" "oci:$RUNNER_TEMP/public:scanner"',
+  );
 });
 
-test.each([
-  ["routine release", true, true, "release", true],
-  ["npm-only historical release", false, true, "release", false],
-  ["new image from a refreshed recipe", true, true, "main", false],
-  ["reusing an existing Wolfi image", true, false, "main", true],
-] as const)(
-  "checks the approval scope for %s",
-  (_, combined, publishWolfi, recipe, approved) => {
-    const directory = directories.create("approval");
-    const output = join(directory, "output");
-    writeFileSync(output, "");
-    const preflight = release.jobs["preflight"]!.steps!.find(
-      (step) =>
-        step.name === "Check whether npm approval covers the image inputs",
-    )!;
-    const result = runWorkflowScript(directory, preflight.run, {
-      GITHUB_OUTPUT: output.replaceAll("\\", "/"),
-      COMBINED_APPROVAL: String(combined),
-      PUBLISH_WOLFI: String(publishWolfi),
-      RELEASE_SHA: "release",
-      RECIPE_SHA: recipe,
-    });
-    expect(result.status, result.stderr).toBe(0);
-    expect(readFileSync(output, "utf8")).toBe(
-      approved ? "npm-approved=true\n" : "",
-    );
-  },
-);
-
-test("routes a Wolfi-only OS update through its own approval", () => {
-  const publisher = workflow("publish-wolfi");
-  const update = publisher.jobs["os-update"]!;
+test("requires a container review for a standalone Wolfi OS update", () => {
+  const update = wolfi.jobs["os-update"]!;
   expect(update.uses).toBe("./.github/workflows/wolfi-build.yml");
-  expect(update.if).toContain("github.event_name == 'workflow_dispatch'");
-  expect(update.if).toContain("github.ref_protected");
-  expect(update.with).toMatchObject({
-    "release-version": "${{ inputs.release-version }}",
-    "os-update": true,
+  const inputs = { "release-version": version, artifact: "" };
+  const caller = {
+    ...github,
+    workflow_ref: project + "/.github/workflows/publish-wolfi.yml@" + main,
+  };
+  const needs = { authorize: job() };
+  const allows = (job: string, flags = {}) =>
+    enabled(wolfi, job, needs, { github: { ...caller, ...flags }, inputs });
+  expect(bindValues(update.with, { inputs })).toEqual({
+    "release-version": version,
+    "os-update": "true",
   });
-  expect(publisher.jobs["authorize"]).toMatchObject({
+  expect(wolfi.jobs["authorize"]).toMatchObject({
     environment: "container",
     needs: "os-update",
   });
-  const publish = publisher.jobs["publish"]!;
-  expect(publish.if).toContain("needs.authorize.result == 'success'");
-  expect(publish.if).toContain(
-    "inputs.artifact != '' && github.workflow_ref == 'openai/codex-security/.github/workflows/node-github-release.yml@refs/heads/main'",
-  );
+  expect(allows("os-update")).toBe(true);
+  expect(allows("os-update", { ref_protected: false })).toBe(false);
+  expect(allows("os-update", { event_name: "push" })).toBe(false);
+  expect(allows("publish")).toBe(true);
+  needs.authorize.result = "skipped";
+  expect(allows("publish", github)).toBe(false);
+  inputs.artifact = "456";
+  expect(allows("publish")).toBe(false);
+  expect(allows("publish", github)).toBe(true);
+  expect(allows("publish", { ...github, ref_protected: false })).toBe(false);
 });
 
-test("passes the same verified npm tarball and runtime lock to both image builders", () => {
-  const debian = release.jobs["validate"]!;
-  const wolfi = release.jobs["wolfi"]!;
-  for (const key of [
-    "release-integrity",
-    "release-tarball-artifact",
-    "runtime-lock-artifact",
-  ]) {
-    expect(debian.with?.[key]).toBeTruthy();
-    expect(wolfi.with?.[key]).toBe(debian.with?.[key]);
-  }
-  expect(debian.with?.["ref"]).toBe("${{ needs.source.outputs.sha }}");
-  expect(wolfi.with?.["release-sha"]).toBe("${{ needs.source.outputs.sha }}");
-  expect(wolfi.with?.["recipe-sha"]).toBe(
-    "${{ needs.source.outputs.recipe-sha }}",
-  );
-  expect(release.jobs["source"]?.outputs?.["recipe-sha"]).toBe(
-    "${{ inputs.refresh-wolfi-recipe && github.sha || inputs.release-sha }}",
-  );
-});
-
-test("stages the verified archive for the package stage in historical Debian Dockerfiles", () => {
-  const job = workflow("container-validate").jobs["validate"]!;
-  const script = job.steps!.find((step) => step.id === "scanner")!.run!;
+test("stages only the verified archive for historical Debian Dockerfiles", () => {
   const bytes = Buffer.from("verified npm package");
-  const digest =
+  const integrity =
     "sha512-" + createHash("sha512").update(bytes).digest("base64");
-  for (const integrity of [digest, "sha512-mismatch"]) {
-    const directory = directories.create("historical package ");
-    const artifacts = join(directory, "scanner-artifacts");
-    mkdirSync(artifacts);
-    writeFileSync(join(artifacts, "published.tgz"), bytes);
-    const temp = directory.replaceAll("\\", "/");
-    const output = join(directory, "output");
-    const staged = runWorkflowScript(directory, script, {
-      RUNNER_TEMP: temp,
-      RELEASE_INTEGRITY: integrity,
-      GITHUB_OUTPUT: output.replaceAll("\\", "/"),
-    });
-    if (integrity !== digest) {
-      expect(staged.status).not.toBe(0);
-      continue;
-    }
-    expect(staged.status, staged.stderr).toBe(0);
-    expect(readFileSync(output, "utf8").trim()).toBe(
-      "context=package=" + temp + "/release-inputs",
-    );
-    expect(
-      readFileSync(join(directory, "release-inputs/build/package/scanner.tgz")),
-    ).toEqual(bytes);
-  }
+  const { dir, run } = runner({ inputs: { "release-integrity": integrity } });
+  const stage = () =>
+    run(workflow("container-validate"), "validate", "scanner");
+  const path = join(dir, "scanner-artifacts", "published.tgz");
+  mkdirSync(join(dir, "scanner-artifacts"));
+  writeFileSync(path, "different package");
+  expect(stage().status).not.toBe(0);
+  writeFileSync(path, bytes);
+  const output = outputs(stage());
+  expect(output["context"]).toBe(
+    "package=" + dir.replaceAll("\\", "/") + "/release-inputs",
+  );
+  expect(
+    readFileSync(join(dir, "release-inputs/build/package/scanner.tgz")),
+  ).toEqual(bytes);
 });
 
-const digest = `sha256:${"a".repeat(64)}`;
-const arm64Digest = `sha256:${"c".repeat(64)}`;
-test.each([
-  ["historical Debian", false, "", true],
-  ["missing Wolfi", true, "", false],
-  ["published Wolfi", true, "99.1.2-wolfi-amd64", true],
-  ["different Wolfi tag digest", true, "unexpected", false],
-] as const)(
-  "verifies the public digests before completing publication: %s",
-  (_case, required, approvedWolfi, succeeds) => {
-    const directory = directories.create("container completion ");
-    const image = "ghcr.io/example/scanner";
-    const version = "99.1.2";
-    const tagDigest = (tag: string) =>
-      `sha256:${createHash("sha256").update(`docker://${image}:${tag}`).digest("hex")}`;
-    writeFileSync(join(directory, "skopeo"), `#!/bin/sh\nprintf '%s' "$4"\n`, {
-      mode: 0o755,
-    });
-    if (process.platform === "darwin" && !Bun.which("sha256sum")) {
-      writeFileSync(
-        join(directory, "sha256sum"),
-        '#!/bin/sh\nexec shasum -a 256 "$@"\n',
-        { mode: 0o755 },
-      );
-    }
-    const result = runWorkflowScript(
-      directory,
-      release.jobs["complete"]!.steps![0]!.run,
-      {
-        GITHUB_OUTPUT: join(directory, "output").replaceAll("\\", "/"),
-        PATH: `${directory}${delimiter}${process.env["PATH"]}`,
-        IMAGE: image,
-        VERSION: version,
-        SOURCE_OK: "success",
-        DEBIAN: tagDigest(version),
-        DEBIAN_OK: "true",
-        WOLFI: approvedWolfi && tagDigest(approvedWolfi),
-        WOLFI_OK: String(Boolean(approvedWolfi)),
-        WOLFI_REQUIRED: String(required),
-      },
-    );
-    expect(result.status === 0, result.stderr).toBe(succeeds);
-  },
-);
-
-function existingFixture() {
-  const directory = directories.create("container release ");
-  const source = "1".repeat(40);
-  const repository = join(directory, "source");
-  const bin = join(directory, "bin");
-  const events = join(directory, "events");
-  const output = join(directory, "reuse-output");
-  mkdirSync(bin);
-  mkdirSync(join(repository, "docker"), { recursive: true });
-  copyFileSync(
-    new URL(
-      "../../../docker/verify-container-release-version.sh",
-      import.meta.url,
-    ),
-    join(repository, "docker/verify-container-release-version.sh"),
-  );
-  writeFileSync(
-    join(bin, "gh"),
-    `#!/bin/sh
-case "$1" in
-  api) printf '%s\\n' "$MOCK_VERSIONS"; exit "$MOCK_API_STATUS" ;;
-  attestation)
-    printf '%s\\n' "$*" >> "$EVENTS"
-    shift 3
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --repo) [ "$2" = "example/project" ] || exit 1 ;;
-        --cert-identity) [ "$2" = "https://github.com/example/project/.github/workflows/$MOCK_SIGNER.yml@$MOCK_SIGNER_REF" ] || exit 1 ;;
-        --source-ref) [ "$2" = "$MOCK_SOURCE_REF" ] || exit 1 ;;
-        --source-digest) [ "$2" = "$MOCK_SOURCE_SHA" ] || exit 1 ;;
-        *) exit 99 ;;
-      esac
-      shift 2
-    done
-    exit "$MOCK_ATTESTATION_STATUS" ;;
-  *) exit 99 ;;
-esac
-`,
-    { mode: 0o755 },
-  );
-  writeFileSync(
-    join(bin, "docker"),
-    `#!/bin/sh
-printf '%s\\n' "$*" >> "$EVENTS"
-case "$1" in
-  buildx) printf '%s\\n' "$MOCK_MANIFEST" ;;
-  logout) exit 0 ;;
-  pull)
-    if [ "$3" = linux/arm64 ] && [ "$MOCK_ARM64_PULL_STATUS" != 0 ]; then exit "$MOCK_ARM64_PULL_STATUS"; fi
-    exit "$MOCK_DOCKER_STATUS" ;;
-  run) printf '%s\\n' "$MOCK_CLI_VERSION"; exit "$MOCK_DOCKER_STATUS" ;;
-  *) exit 99 ;;
-esac
-`,
-    { mode: 0o755 },
-  );
-  const manifest = {
-    annotations: {
-      "org.opencontainers.image.version": "99.1.2",
-      "org.opencontainers.image.revision": source,
-    },
-    manifests: [
-      {
-        digest: `sha256:${"d".repeat(64)}`,
-        platform: { os: "linux", architecture: "amd64" },
-      },
-      { digest: arm64Digest, platform: { os: "linux", architecture: "arm64" } },
-    ],
+function published(name: string | undefined, ...tags: string[]) {
+  return { name, metadata: { container: { tags } } };
+}
+const page = (...entries: ReturnType<typeof published>[]) =>
+  JSON.stringify(entries);
+const promote = "Promote and verify each release tag";
+const attest = "Verify the published provenance";
+const reference = image + "@" + digest;
+function registry() {
+  const needs = {
+    source: job({ ...releaseInfo }),
+    debian: job({ digest }),
+    wolfi: job({ digest: wolfiDigest }),
+    promote: job(),
+    "publish-wolfi": job(),
   };
-  const script = release.jobs["source"]!.steps!.find(
-    (step) => step.name === "Verify an existing immutable container release",
-  )!.run;
-  function run(env: Record<string, string> = {}, command = script) {
-    writeFileSync(events, "");
-    writeFileSync(output, "");
-    const result = runWorkflowScript(repository, command, {
-      PATH: `${bin}${delimiter}${process.env["PATH"]}`,
-      EVENTS: events.replaceAll("\\", "/"),
-      GITHUB_OUTPUT: output.replaceAll("\\", "/"),
-      GITHUB_REPOSITORY: "example/project",
-      GITHUB_SERVER_URL: "https://github.com",
-      GITHUB_REPOSITORY_OWNER: "Example",
-      IMAGE: "ghcr.io/example/codex-security",
-      VERSION: "99.1.2",
-      RELEASE_SHA: source,
-      DIGEST: digest,
-      HAS_WOLFI: "true",
-      MOCK_SIGNER: "container-publish",
-      MOCK_SIGNER_REF: "refs/heads/main",
-      MOCK_SOURCE_REF: "refs/heads/main",
-      MOCK_SOURCE_SHA: source,
-      RUNNER_TEMP: directory.replaceAll("\\", "/"),
-      MOCK_VERSIONS: JSON.stringify([
-        {
-          name: digest,
-          metadata: {
-            container: { tags: ["99.1.2", "latest", `sha-${source}`] },
-          },
-        },
-      ]),
-      MOCK_MANIFEST: JSON.stringify(manifest),
-      MOCK_API_STATUS: "0",
-      MOCK_ATTESTATION_STATUS: "0",
-      MOCK_DOCKER_STATUS: "0",
-      MOCK_ARM64_PULL_STATUS: "0",
-      MOCK_CLI_VERSION: "99.1.2",
+  const steps = { release: needs.source, version: job() };
+  const coordinatorInputs = {
+    ...inputs,
+    digest: wolfiDigest,
+    tag: wolfiTag,
+    "sbom-sha": "verified",
+  };
+  const { dir, run } = runner({ inputs: coordinatorInputs, needs, steps });
+  const tags = join(dir, "tags");
+  const log = join(dir, "events");
+  mkdirSync(tags);
+  const list = () => readdirSync(tags).sort();
+  const tag = (alias: string, bytes = index) =>
+    writeFileSync(join(tags, alias), bytes);
+  mkdirSync(join(dir, "bin"));
+  const install = (cmd: string, bytes: string) =>
+    writeFileSync(join(dir, "bin", cmd), bytes, { mode: 0o755 });
+  for (const cmd of ["gh", "docker", "skopeo"])
+    install(cmd, fixture("container-registry.sh"));
+  if (process.platform === "darwin" && !Bun.which("sha256sum"))
+    install("sha256sum", '#!/bin/sh\nexec shasum -a 256 "$@"\n');
+  mkdirSync(join(dir, "docker"));
+  const check = "docker/verify-container-release-version.sh";
+  copyFileSync(new URL("../../../" + check, import.meta.url), join(dir, check));
+  function execute(task: string, step: string, env = {}, flow = release) {
+    writeFileSync(log, "");
+    const result = run(flow, task, step, {
+      PACKAGE: image,
+      SUBJECT: digest,
+      PAGES: "[]\n" + page(published(digest, ...list())),
+      INDEX: index,
+      SIGNER: "container-publish",
+      SIGNER_REF: main,
+      SOURCE_REF: main,
+      SIGNED_SHA: recipe,
+      CLI_VERSION: version,
       ...env,
     });
-    return {
-      ...result,
-      output: readFileSync(output, "utf8"),
-      events: readFileSync(events, "utf8"),
-    };
+    return { ...result, events: readFileSync(log, "utf8") };
   }
-  return { run, manifest, source };
+  const recover = (env = {}) => execute("source", "existing", env);
+  function checkVersion(env = {}) {
+    const result = execute("promote", "version", env);
+    steps.version.outputs = result.outputs;
+    return result;
+  }
+  const publish = (env = {}) => execute("promote", promote, env);
+  return { execute, needs, recover, checkVersion, publish, list, tag };
 }
 
-test("verifies and reuses the published source without a registry write", () => {
-  const { run } = existingFixture();
-  const result = run();
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.output).toContain(`digest=${digest}\n`);
-  expect(result.output).toContain("complete=true\n");
-  expect(result.events.trim().split("\n")).toEqual([
-    `buildx imagetools inspect ghcr.io/example/codex-security@${digest} --raw`,
-    `attestation verify oci://ghcr.io/example/codex-security@${digest} --repo example/project --cert-identity https://github.com/example/project/.github/workflows/container-publish.yml@refs/heads/main --source-ref refs/heads/main`,
-    "logout ghcr.io",
-    `pull --platform linux/arm64 ghcr.io/example/codex-security@${arm64Digest}`,
-    `pull --platform linux/amd64 ghcr.io/example/codex-security@${digest}`,
-    `run --rm --platform linux/amd64 ghcr.io/example/codex-security@${digest} --version`,
-  ]);
+test("resumes a partial promotion at the attested index and finishes both public tags", () => {
+  const { needs, recover, checkVersion, publish, execute, list, tag } =
+    registry();
+  const first = recover();
+  expect(outputs(first)).toEqual({});
+  expect(first.events).not.toContain("pull");
+  expect(outputs(checkVersion())).toEqual({ publish_latest: "true" });
+  expect(publish({ LOST_RESPONSE: version }).status).not.toBe(0);
+  expect(list()).toEqual([version]);
+  const retry = recover();
+  const { events } = retry;
+  expect(outputs(retry)).toEqual({ digest, complete: "false" });
+  const verify = "attestation verify oci://" + reference + " --repo " + project;
+  const logout = events.indexOf("logout ghcr.io");
+  expect(events).toContain(verify);
+  expect(logout).toBeGreaterThan(events.indexOf(verify));
+  for (const target of ["arm64 " + image + "@" + arm64, "amd64 " + reference]) {
+    const pull = "pull --platform linux/" + target;
+    expect(events.indexOf(pull)).toBeGreaterThan(logout);
+  }
+  expect(events).toContain(
+    "run --rm --platform linux/amd64 " + reference + " --version",
+  );
+  expect(events).not.toContain("imagetools create");
+  needs.source.outputs["existing-digest"] = digest;
+  needs.debian = job({}, "skipped");
+  expect(checkVersion().status).toBe(0);
+  expect(publish().status).toBe(0);
+  expect(list()).toEqual([version, "latest", shaTag]);
+  expect(outputs(recover())).toEqual({ digest, complete: "true" });
+
+  const finish = () => execute("complete", "result");
+  needs.source.outputs["wolfi"] = "";
+  expect(outputs(finish())["debian"]).toBe(digest);
+  needs.source.outputs["wolfi"] = "true";
+  expect(finish().status).not.toBe(0);
+  tag(wolfiTag, index);
+  expect(finish().status).not.toBe(0);
+  tag(wolfiTag, wolfiManifest);
+  const steps = { result: job(outputs(finish())) };
+  expect(bindValues(release.jobs["complete"]!.outputs, { steps })).toEqual({
+    "debian-digest": digest,
+    "wolfi-digest": wolfiDigest,
+  });
+  tag(version, wolfiManifest);
+  expect(finish().status).not.toBe(0);
+}, 30000);
+
+test("checks signatures, including the commit for historical tag signers", () => {
+  const { needs, tag, recover, execute } = registry();
+  tag(version);
+  expect(execute("attest", attest).status).toBe(0);
+  const historical = { SIGNER: "container-release" };
+  for (const claims of [
+    historical,
+    { SIGNER: "container-ci" },
+    { SIGNER_REF: "refs/heads/feature" },
+    { SOURCE_REF: "refs/heads/feature" },
+    { SIGNATURE_EXIT: "1" },
+  ]) {
+    const rejected = recover(claims);
+    expect(rejected.status, JSON.stringify(claims)).not.toBe(0);
+    expect(rejected.events).not.toContain("run --");
+    expect(execute("attest", attest, claims).status).not.toBe(0);
+  }
+  needs.source.outputs["wolfi"] = "";
+  expect(outputs(recover(historical))["digest"]).toBe(digest);
+  const ref = "refs/tags/container-v" + version;
+  const signed = { ...historical, SIGNER_REF: ref, SOURCE_REF: ref };
+  expect(outputs(recover({ ...signed, SIGNED_SHA: source }))["digest"]).toBe(
+    digest,
+  );
+  expect(recover({ ...signed, SIGNED_SHA: recipe }).status).not.toBe(0);
+}, 30000);
+
+test("requires both Wolfi attestations from the coordinator commit before adding the public tag", () => {
+  const { execute, list } = registry();
+  const promotion = "Promote only the verified Wolfi tag";
+  const claims = {
+    SUBJECT: wolfiDigest,
+    INDEX: wolfiManifest,
+    SIGNER: "publish-wolfi",
+  };
+  const publish = (fault = {}) =>
+    execute("publish", promotion, { ...claims, ...fault }, wolfi);
+  for (const fault of [
+    { MISSING_PREDICATE: "https://slsa.dev/provenance/v1" },
+    { MISSING_PREDICATE: "https://spdx.dev/Document/v2.3" },
+    { SIGNED_SHA: source },
+    { SOURCE_REF: "refs/heads/feature" },
+    { SIGNER: "container-publish" },
+  ]) {
+    expect(publish(fault).status).not.toBe(0);
+    expect(list()).toEqual([]);
+  }
+  expect(publish().status).toBe(0);
+  expect(list()).toEqual([wolfiTag]);
 });
 
-const historicalTag = "refs/tags/container-v99.1.2";
-const historicalSigner = {
-  HAS_WOLFI: "false",
-  MOCK_SIGNER: "container-release",
-};
-const historicalTagSigner = {
-  ...historicalSigner,
-  MOCK_SIGNER_REF: historicalTag,
-  MOCK_SOURCE_REF: historicalTag,
-};
-const signerCases: [string, Record<string, string>, boolean][] = [
-  ["historical main", historicalSigner, true],
-  ["historical release tag", historicalTagSigner, true],
-  [
-    "wrong historical source commit",
-    { ...historicalTagSigner, MOCK_SOURCE_SHA: "2".repeat(40) },
-    false,
-  ],
-  [
-    "historical signer on a coordinated release",
-    { ...historicalSigner, HAS_WOLFI: "true" },
-    false,
-  ],
-  ["another repository workflow", { MOCK_SIGNER: "container-ci" }, false],
-  [
-    "unprotected signing branch",
-    { MOCK_SIGNER_REF: "refs/heads/feature" },
-    false,
-  ],
-  [
-    "unprotected caller branch",
-    { MOCK_SOURCE_REF: "refs/heads/feature" },
-    false,
-  ],
-];
+test("repairs missing exact aliases and checks an orphaned latest against the source", () => {
+  const { recover } = registry();
+  for (const tags of [
+    [version, shaTag],
+    [version, "latest"],
+    [shaTag, "latest"],
+    ["latest"],
+  ]) {
+    const PAGES = page(published(digest, ...tags));
+    expect(outputs(recover({ PAGES }))).toEqual({ digest, complete: "false" });
+  }
+  const PAGES = page(published(digest, "latest"));
+  const stale = index.replaceAll(version, "0.10.0");
+  expect(recover({ PAGES, INDEX: stale })).toMatchObject({
+    status: 0,
+    outputs: {},
+  });
+  const existing = published(digest, version);
+  for (const invalid of [
+    { INDEX: index.replaceAll(source, recipe), PAGES },
+    { INDEX: stale },
+    { INDEX: index.replace('"arm64"', '"amd64"') },
+    { PAGES: page(existing, published(otherDigest, shaTag)) },
+    { API_EXIT: "1" },
+    { ARM_EXIT: "1" },
+    { CLI_VERSION: "0.10.0" },
+  ]) {
+    const result = recover({ PAGES: page(existing), ...invalid });
+    expect(result.status).not.toBe(0);
+    expect(result.outputs).toEqual({});
+  }
+}, 30000);
 
-test.each(signerCases)(
-  "checks recovered image attestation: %s",
-  (_name, claims, allowed) => {
-    const result = existingFixture().run(claims);
-    expect(result.status === 0, result.stderr).toBe(allowed);
-    expect(result.output.includes(`digest=${digest}`)).toBe(allowed);
-  },
-);
+test("backfills a tagged index without stealing latest from a newer release on another page", () => {
+  const { checkVersion, publish, recover, list } = registry();
+  const nextPage = (v: string) =>
+    "[]\n" + page(published(otherDigest, v, "latest"));
+  const latest = (v: string) =>
+    outputs(checkVersion({ PAGES: nextPage(v), VERSION: "0.10.2" }))[
+      "publish_latest"
+    ];
+  expect(latest("0.9.9")).toBe("true");
+  for (const v of ["0.10.10", "0.11.0", "1.0.0"])
+    expect(latest(v)).toBe("false");
+  expect(outputs(checkVersion({ PAGES: nextPage("1.0.0") }))).toEqual({
+    publish_latest: "false",
+  });
+  expect(publish().status).toBe(0);
+  expect(list()).toEqual([version, shaTag]);
+  const PAGES = page(
+    published(digest, ...list()),
+    published(otherDigest, "1.0.0", "latest"),
+  );
+  expect(outputs(recover({ PAGES }))).toEqual({ digest, complete: "true" });
+});
 
-test("verifies newly signed images with the protected publisher", () => {
-  const script = release.jobs["attest"]!.steps!.find(
-    ({ name }) => name === "Verify the published provenance",
-  )!.run!;
-  const { run } = existingFixture();
-  expect(run({}, script).status).toBe(0);
-  const untrusted: Record<string, string>[] = [
-    historicalSigner,
-    { MOCK_SIGNER_REF: "refs/heads/feature" },
-    { MOCK_SOURCE_REF: "refs/heads/feature" },
-  ];
-  for (const claims of untrusted) {
-    expect(run(claims, script).status).not.toBe(0);
+test("rejects conflicting immutable tags even on a backfill", () => {
+  const { checkVersion } = registry();
+  const existing = published(digest, version);
+  for (const invalid of [
+    { MANIFEST_DIGEST: "", PAGES: page(existing) },
+    { PAGES: page(published(otherDigest, shaTag)) },
+    { PAGES: page(existing, published(otherDigest, version, "1.0.0")) },
+    { PAGES: page(published(undefined, version)) },
+    { MANIFEST_DIGEST: "invalid", PAGES: page(published("invalid", version)) },
+    { API_EXIT: "1" },
+    { PAGES: "not-json" },
+    { PAGES: "{}" },
+  ]) {
+    const result = checkVersion(invalid);
+    expect(result.status).not.toBe(0);
+    expect(result.outputs).toEqual({});
   }
 });
 
-test("stops recovery when the existing arm64 image cannot be pulled anonymously", () => {
-  const result = existingFixture().run({ MOCK_ARM64_PULL_STATUS: "1" });
-  expect(result.status).not.toBe(0);
-  expect(result.output).toBe("");
-  expect(result.events.trim().split("\n").at(-1)).toBe(
-    `pull --platform linux/arm64 ghcr.io/example/codex-security@${arm64Digest}`,
+test("compares the index version numerically when latest has lost its stable alias", () => {
+  const { checkVersion } = registry();
+  const PAGES = page(
+    published(digest, version),
+    published(otherDigest, "latest"),
   );
-});
-
-test("rejects an existing index when the scanner version differs from its label", () => {
-  const result = existingFixture().run({ MOCK_CLI_VERSION: "99.1.1" });
-  expect(result.status).not.toBe(0);
-  expect(result.output).not.toContain("digest=");
-});
-
-test("leaves an unpublished version on the build and approval path", () => {
-  const result = existingFixture().run({ MOCK_VERSIONS: "[]" });
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.output).toBe("");
-  expect(result.events).toBe("");
-});
-
-test.each(["MOCK_API_STATUS", "MOCK_ATTESTATION_STATUS", "MOCK_DOCKER_STATUS"])(
-  "does not reuse an image when %s fails",
-  (variable) => {
-    const result = existingFixture().run({ [variable]: "1" });
-    expect(result.status).not.toBe(0);
-    expect(result.output).not.toContain("digest=");
-  },
-);
-
-test.each(["source", "version", "architecture"] as const)(
-  "rejects published container %s mismatches",
-  (field) => {
-    const { run, manifest } = existingFixture();
-    if (field === "source")
-      manifest.annotations["org.opencontainers.image.revision"] = "b".repeat(
-        40,
-      );
-    if (field === "version")
-      manifest.annotations["org.opencontainers.image.version"] = "99.1.1";
-    if (field === "architecture") manifest.manifests.pop();
-    const result = run({ MOCK_MANIFEST: JSON.stringify(manifest) });
-    expect(result.status).not.toBe(0);
-    expect(result.output).toBe("");
-  },
-);
-
-test.each(["latest", "sha", "version", "version and sha"] as const)(
-  "resumes an attested index with a missing %s tag",
-  (missing) => {
-    const { run, source } = existingFixture();
-    const tags = { latest: "latest", sha: `sha-${source}`, version: "99.1.2" };
-    const result = run({
-      MOCK_VERSIONS: JSON.stringify([
-        {
-          name: digest,
-          metadata: {
-            container: {
-              tags:
-                missing === "version and sha"
-                  ? [tags.latest]
-                  : Object.values(tags).filter((tag) => tag !== tags[missing]),
-            },
-          },
-        },
-      ]),
+  const orphan = (v: string, target = version) => {
+    const INDEX = v && index.replaceAll(version, v);
+    return checkVersion({
+      PAGES,
+      SUBJECT: otherDigest,
+      INDEX,
+      VERSION: target,
     });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.output).toContain(`digest=${digest}\n`);
-    expect(result.output).toContain("complete=false\n");
-    expect(result.events).toContain(
-      `attestation verify oci://ghcr.io/example/codex-security@${digest}`,
-    );
-  },
-);
-
-test.each(["version", "revision"] as const)(
-  "checks the %s of a latest-only index",
-  (different) => {
-    const { run, manifest } = existingFixture();
-    if (different === "version")
-      manifest.annotations["org.opencontainers.image.version"] = "99.1.1";
-    manifest.annotations["org.opencontainers.image.revision"] = "b".repeat(40);
-    const result = run({
-      MOCK_VERSIONS: JSON.stringify([
-        { name: digest, metadata: { container: { tags: ["latest"] } } },
-      ]),
-      MOCK_MANIFEST: JSON.stringify(manifest),
-    });
-    expect(result.status, result.stderr).toBe(different === "version" ? 0 : 1);
-    expect(result.output).toBe("");
-  },
-);
-
-test("refuses to replace a source tag pointing at another index", () => {
-  const { run, source } = existingFixture();
-  const result = run({
-    MOCK_VERSIONS: JSON.stringify([
-      { name: digest, metadata: { container: { tags: ["99.1.2", "latest"] } } },
-      {
-        name: `sha256:${"b".repeat(64)}`,
-        metadata: { container: { tags: [`sha-${source}`] } },
-      },
-    ]),
-  });
-  expect(result.status).not.toBe(0);
-  expect(result.output).not.toContain("digest=");
-});
-
-test("checks out the selected Wolfi recipe while verifying the coordinator as signer", () => {
-  const build = workflow("wolfi-build").jobs["build"]!;
-  expect(build.steps![0]?.with?.["ref"]).toBe(
-    "${{ inputs.recipe-sha || github.sha }}",
-  );
-  const publisher = workflow("publish-wolfi");
-  expect(publisher.jobs["os-update"]!.with).not.toHaveProperty("recipe-sha");
-  const promote = publisher.jobs["publish"]!.steps!.find(
-    ({ name }) => name === "Promote only the verified Wolfi tag",
-  );
-  expect(promote?.run).toContain('--source-digest "$GITHUB_SHA"');
+  };
+  expect(outputs(orphan("0.9.9"))["publish_latest"]).toBe("true");
+  expect(outputs(orphan("0.10.10", "0.10.2"))["publish_latest"]).toBe("false");
+  for (const v of [version, "invalid", ""])
+    expect(orphan(v).status).not.toBe(0);
 });

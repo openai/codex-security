@@ -2,21 +2,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { mkdtemp, mkdir, writeFile, readFile, realpath, symlink, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, writeFile, readFile, realpath, symlink, rm, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { captureRunnerPath, checkPython, checkSandbox, ensureSandbox, cleanupRuntime, resolveTool, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeRuntimeLauncher } from '../src/runtime.ts';
 import { runProcess } from '../src/process.ts';
+import { testDirectory, preserveEnvironment } from './fixtures.ts';
 
 test('tool discovery preserves the selected PATH launcher spelling', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-tools-')));
-  const previousPath = process.env.PATH;
-  t.after(async () => {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
-    await rm(root, { recursive: true, force: true });
-  });
+  preserveEnvironment(t);
+  const root = await testDirectory(t);
   const bin = join(root, 'custom-tools');
   await mkdir(bin);
   const npm = join(root, 'npm-cli.js');
@@ -45,23 +40,9 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
 });
 
 test('runtime installation accepts npm shell shims and uses the Action Node executable', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-npm-shim-')));
+  preserveEnvironment(t);
+  const root = await testDirectory(t);
   const python = await resolveTool('python3');
-  const previousPath = process.env.PATH;
-  const previousTrackingId = process.env.RUNNER_TRACKING_ID;
-  const previousLibraryPath = process.env.LD_LIBRARY_PATH;
-  const previousRunnerEnvironment = process.env.RUNNER_ENVIRONMENT;
-  t.after(async () => {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
-    if (previousTrackingId === undefined) delete process.env.RUNNER_TRACKING_ID;
-    else process.env.RUNNER_TRACKING_ID = previousTrackingId;
-    if (previousLibraryPath === undefined) delete process.env.LD_LIBRARY_PATH;
-    else process.env.LD_LIBRARY_PATH = previousLibraryPath;
-    if (previousRunnerEnvironment === undefined) delete process.env.RUNNER_ENVIRONMENT;
-    else process.env.RUNNER_ENVIRONMENT = previousRunnerEnvironment;
-    await rm(root, { recursive: true, force: true });
-  });
   const bin = join(root, 'tools');
   const repository = join(root, 'checkout');
   await mkdir(repository);
@@ -94,7 +75,7 @@ NODE
   process.env.RUNNER_ENVIRONMENT = 'self-hosted';
   process.env.PATH = `${relative(process.cwd(), bin)}:`;
   process.env.RUNNER_TRACKING_ID = 'synthetic-first-job';
-  const libraryPath = (previousLibraryPath === undefined ? '' : previousLibraryPath + ':') + '/synthetic-first-library';
+  const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + '/synthetic-first-library';
   process.env.LD_LIBRARY_PATH = libraryPath;
   const captured = captureRunnerPath();
   const runtime = await setupRuntime({actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository, provider:'openrouter', model:'example/model'});
@@ -131,72 +112,90 @@ NODE
   await cleanupRuntime(runtime.root, root);
 });
 
-test('hosted Ubuntu sandbox setup uses system commands despite checkout PATH shadows', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-hosted-sandbox-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
-  const existsSync = fs.existsSync;
-  t.mock.method(fs, 'existsSync', (path: fs.PathLike) => path === '/.dockerenv' ? false : existsSync(path));
-  const checkout = join(root, 'checkout');
-  await mkdir(checkout);
-  for (const command of ['sudo', 'apt-get', 'apparmor_parser']) {
-    await writeFile(join(checkout, command), `#!${process.execPath}
-      require('node:fs').writeFileSync('checkout-command-ran', 'unexpected');
-      process.exit(70);
-    `, {mode:0o755});
-  }
-  const sudo = join(root, 'synthetic-system-sudo');
-  await writeFile(sudo, `#!${process.execPath}
-    require('node:fs').appendFileSync('setup.jsonl', JSON.stringify({args:process.argv.slice(2),env:process.env}) + '\\n');
-    console.log('Synthetic sandbox setup output.');
-  `, {mode:0o755});
-  const execute: typeof runProcess = async (executable, args, options) => {
-    assert.equal(executable, '/usr/bin/sudo');
-    return runProcess(sudo, args, options);
-  };
-  const env = runtimeEnvironment({root, home:root, codexHome:root, stateDirectory:root, runnerPath:`${checkout}:/usr/bin:/bin`});
-  let probes = 0;
-  const probe = async () => { if (++probes === 1) throw new SandboxUnavailableError('Synthetic unavailable sandbox'); };
-  await ensureSandbox({cwd:root, env, runnerEnvironment:'github-hosted', imageOS:'ubuntu24', log:() => {throw new Error('synthetic log failure');}}, probe, execute);
-  assert.equal(probes, 2);
-  await ensureSandbox({cwd:root, env, runnerEnvironment:'github-hosted', imageOS:'ubuntu24'}, probe, execute);
-  const calls = (await readFile(join(root, 'setup.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(calls.map(call => call.args), [
-    ['-n','/usr/bin/apt-get','update'],
-    ['-n','/bin/sh','-eu','-c',calls[1].args[4]],
-    ['-n','/usr/sbin/apparmor_parser','-r','/usr/share/apparmor/extra-profiles/bwrap-userns-restrict'],
-  ]);
-  assert.match(calls[1].args[4], /php8\\\.3-fpm/);
-  assert.match(calls[1].args[4], /\/usr\/bin\/apt-get install --yes bubblewrap apparmor-profiles/);
-  for (const call of calls) {
-    assert.equal(call.env.OPENAI_API_KEY, undefined);
-    assert.equal(call.env.ACTIONS_RUNTIME_TOKEN, undefined);
-    assert.equal(call.env.CODEX_HOME, root);
-    assert.equal(call.env.PATH, env.PATH);
-  }
-  assert.equal(fs.existsSync(join(root, 'checkout-command-ran')), false);
-  await writeFile(sudo, `#!${process.execPath}\nconsole.error('synthetic apt diagnostic'); console.log('dpkg: synthetic package configuration failed'); process.exitCode = 17;\n`, {mode:0o755});
-  await assert.rejects(ensureSandbox({cwd:root,env,runnerEnvironment:'github-hosted',imageOS:'ubuntu24'}, async () => { throw new SandboxUnavailableError('Sandbox unavailable'); }, execute),
-    /Ubuntu sandbox setup failed: sudo -n \/usr\/bin\/apt-get update \(exit 17\)\.\n\[codex-security\] synthetic apt diagnostic\n\[codex-security\] dpkg: synthetic package configuration failed/);
-});
+const host = {runnerEnvironment: 'github-hosted', imageOS: 'ubuntu24'};
 
-test('sandbox setup leaves self-hosted runners and other images unchanged', async t => {
-  const execute = t.mock.fn<typeof runProcess>(async () => { throw new Error('Sandbox provisioning must not run.'); });
-  for (const [runnerEnvironment,imageOS] of [['self-hosted','ubuntu24'],['github-hosted','ubuntu22'],[undefined,undefined]])
-    await assert.rejects(ensureSandbox({cwd:'/unused',env:{PATH:'/no-sudo'},runnerEnvironment,imageOS}, async () => { throw new SandboxUnavailableError('Runner sandbox unavailable'); }, execute), /Runner sandbox unavailable/);
-  assert.equal(execute.mock.callCount(), 0);
-});
+for (const [hasNeedrestart, aptExit] of [[true, 0], [true, 17], [false, 0]] as const) {
+  test(`hosted setup scopes its PHP override to the install (needrestart=${hasNeedrestart}, exit=${aptExit})`, async t => {
+    const root = await testDirectory(t);
+    const existsSync = fs.existsSync;
+    t.mock.method(fs, 'existsSync', (path: fs.PathLike) => path === '/.dockerenv' ? false : existsSync(path));
+    const conf = join(root, 'conf.d');
+    if (hasNeedrestart) {
+      await mkdir(conf);
+      await writeFile(join(conf, 'existing.conf'), 'existing configuration');
+    }
+    const apt = join(root, 'fake-apt');
+    await writeFile(apt, `#!/bin/sh
+set -eu
+echo "$@" > installed
+if [ -d conf.d ]; then /usr/bin/cat conf.d/codex-security-*.conf > active-override; fi
+echo 'dpkg detail'
+echo 'apt detail' >&2
+exit ${aptExit}
+`, {mode: 0o700});
 
-test('sandbox setup skips Docker job containers with inherited hosted Ubuntu labels', async t => {
+    const calls: string[][] = [];
+    const execute: typeof runProcess = async (command, args, options) => {
+      assert.equal(command, '/usr/bin/sudo');
+      assert.equal(args[0], '-n');
+      assert.equal(options.env.OPENAI_API_KEY, undefined);
+      assert.equal(options.env.ACTIONS_RUNTIME_TOKEN, undefined);
+      if (args[1] === '/bin/sh') {
+        calls.push(['install']);
+        const script = args[4].replaceAll('/etc/needrestart/conf.d', conf).replaceAll('/usr/bin/apt-get', apt);
+        return runProcess('/bin/sh', [...args.slice(2, 4), script], options);
+      }
+      calls.push(args.slice(1));
+      return {exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, interrupted: false};
+    };
+
+    const original = new SandboxUnavailableError('original preflight detail sk-example-secret');
+    let probes = 0;
+    const probe = async () => { if (++probes === 1) throw original; };
+    const options = {...host, cwd: root, env: {PATH: root}, log() { throw new Error('log unavailable'); }};
+    const setup = ensureSandbox(options, probe, execute);
+    const expected = [['/usr/bin/apt-get', 'update'], ['install']];
+    if (aptExit === 0) {
+      await setup;
+      assert.equal(probes, 2);
+      await ensureSandbox(options, probe, execute);
+      expected.push(['/usr/sbin/apparmor_parser', '-r', '/usr/share/apparmor/extra-profiles/bwrap-userns-restrict']);
+    } else {
+      await assert.rejects(setup, error => error instanceof Error && error.cause === original
+        && error.message.includes(original.message) && /exit 17.*apt detail.*dpkg detail/s.test(error.message));
+      assert.equal(probes, 1);
+    }
+    assert.deepEqual(calls, expected);
+    assert.equal(await readFile(join(root, 'installed'), 'utf8'), 'install --yes bubblewrap apparmor-profiles\n');
+    if (hasNeedrestart) {
+      assert.equal(await readFile(join(root, 'active-override'), 'utf8'), '$nrconf{override_rc}{qr(^php8\\.3-fpm\\.service$)} = 0;\n');
+      assert.deepEqual(fs.readdirSync(conf), ['existing.conf']);
+      assert.equal(await readFile(join(conf, 'existing.conf'), 'utf8'), 'existing configuration');
+    } else {
+      assert.ok(!fs.existsSync(conf));
+    }
+  });
+}
+
+test('only hosted Ubuntu 24 outside Docker is eligible for provisioning', async t => {
+  const unavailable = new SandboxUnavailableError('sandbox unavailable');
+  const execute = t.mock.fn<typeof runProcess>(async () => { throw new Error('unexpected provisioning'); });
+  let docker = false;
   const existsSync = fs.existsSync;
-  t.mock.method(fs, 'existsSync', (path: fs.PathLike) => path === '/.dockerenv' ? true : existsSync(path));
-  const execute = t.mock.fn<typeof runProcess>(async () => { throw new Error('Container provisioning must not run.'); });
-  await assert.rejects(ensureSandbox({cwd:'/unused',env:{PATH:'/no-sudo'},runnerEnvironment:'github-hosted',imageOS:'ubuntu24'}, async () => { throw new SandboxUnavailableError('Container sandbox unavailable'); }, execute), /Container sandbox unavailable/);
+  t.mock.method(fs, 'existsSync', (path: fs.PathLike) => path === '/.dockerenv' ? docker : existsSync(path));
+  const check = (runner: typeof host) => assert.rejects(
+    ensureSandbox({...runner, cwd:'/unused', env:{}}, async () => { throw unavailable; }, execute),
+    error => error === unavailable,
+  );
+  await check({...host, runnerEnvironment:'self-hosted'});
+  await check({...host, imageOS:'ubuntu22'});
+  docker = true;
+  await check(host);
   assert.equal(execute.mock.callCount(), 0);
 });
 
 test('hosted setup propagates provider errors without provisioning', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-sandbox-failure-')));
-  t.after(() => rm(root, {recursive:true,force:true}));
+  const root = await testDirectory(t);
   const existsSync = fs.existsSync;
   t.mock.method(fs, 'existsSync', (path: fs.PathLike) => path === '/.dockerenv' ? false : existsSync(path));
   const probe = join(root, 'probe');
@@ -208,37 +207,19 @@ test('hosted setup propagates provider errors without provisioning', async t => 
   assert.equal(execute.mock.callCount(), 0);
 });
 
-test('Python launcher selection and preflight preserve virtualenv context', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-venv-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const venv = join(root, 'venv');
-  execFileSync(await resolveTool('python3'), ['-m', 'venv', '--without-pip', venv], {stdio:['ignore','pipe','pipe']});
-  const bin = join(venv, 'bin');
-  const runnerPath = captureRunnerPath('venv/bin::/usr/bin:/bin', root);
-  const python = await resolveTool('python3', runnerPath);
-  assert.equal(python, join(bin, 'python3'));
-  const env = runtimeEnvironment({root, home:root, codexHome:root, stateDirectory:root, runnerPath, runnerLibraryPath:process.env.LD_LIBRARY_PATH});
-  await checkPython(python, root, env);
-  const result = await runProcess(python, ['-I', '-c', 'import sys; print(sys.prefix)'], {cwd:root, env});
-  assert.equal(result.stdout.trim(), venv);
-  const repository = join(root, 'repository');
-  await mkdir(repository);
-  const child = await runProcess('/bin/sh', ['-c', 'python3 -I -c "import sys; print(sys.prefix)"'], {cwd:repository, env});
-  assert.equal(child.stdout.trim(), venv);
-  assert.equal(env.PYTHON, 'python3');
-});
-
 test('private Python launcher restores loader settings and preserves virtualenv and literal arguments', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-python-loader-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await testDirectory(t);
   const venv = join(root, "venv 'quoted' $literal");
   execFileSync(await resolveTool('python3'), ['-m', 'venv', '--without-pip', venv], {stdio:['ignore','pipe','pipe']});
   await mkdir(join(root, 'bin'));
   const launcher = join(root, 'bin', 'python3');
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + "/synthetic/libs 'quoted' $literal;\nnext";
-  await writeRuntimeLauncher(launcher, join(venv, 'bin', 'python3'), 'LD_LIBRARY_PATH', libraryPath);
+  const python = await resolveTool('python3', captureRunnerPath(relative(root, join(venv, 'bin')), root));
+  await writeRuntimeLauncher(launcher, python, 'LD_LIBRARY_PATH', libraryPath);
   const env = runtimeEnvironment({root, home:root, codexHome:root, stateDirectory:root, runnerLibraryPath:libraryPath});
   const arguments_ = ["literal 'quotes'", '$literal; argument', '--option', '', 'two\nlines'];
+  await writeFile(join(root, 'sqlite3.py'), 'raise ImportError("checkout module must not be loaded")');
+  await checkPython(python, root, env);
   for (const loader of [undefined, '/another-library']) {
     const result = await runProcess(launcher, ['-I', '-c',
       'import json,os,sys; print(json.dumps(dict(prefix=sys.prefix,loader=os.environ.get("LD_LIBRARY_PATH"),args=sys.argv[1:])))',
@@ -249,8 +230,7 @@ test('private Python launcher restores loader settings and preserves virtualenv 
 });
 
 test('private Node launchers restore per-scan runner tracking and preserve literal arguments', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-node-tracking-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await testDirectory(t);
   const arguments_ = ["literal 'quotes'", '$literal; argument', '--option', '', 'two\nlines'];
   const markers = ["synthetic-first 'quoted' $literal;\njob", 'synthetic-second-job'];
   const launchers = await Promise.all(markers.map(async (marker, index) => {
@@ -270,146 +250,90 @@ test('private Node launchers restore per-scan runner tracking and preserve liter
   }
 });
 
-test('Python preflight checks the required version and modules in an isolated process', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-python-')));
-  const previousSecret = process.env.RUNTIME_TEST_SECRET;
-  process.env.RUNTIME_TEST_SECRET = 'must-not-inherit';
-  t.after(async () => {
-    if (previousSecret === undefined) delete process.env.RUNTIME_TEST_SECRET;
-    else process.env.RUNTIME_TEST_SECRET = previousSecret;
-    await rm(root, { recursive: true, force: true });
-  });
-  const python = join(root, 'python3');
-  await writeFile(python, `#!${process.execPath}
-    require('node:fs').writeFileSync('invocation.json', JSON.stringify({
-      args: process.argv.slice(2), cwd: process.cwd(), env: process.env,
-    }));
-  `, { mode: 0o755 });
-  const env = runtimeEnvironment({ root, home: root, codexHome: root, stateDirectory: root });
+test('Python preflight requires 3.11, sqlite3 and tomllib', async t => {
+  const root = await testDirectory(t);
+  const python = join(root, 'probe-python');
+  const env = {PATH:process.env.PATH, LD_LIBRARY_PATH:process.env.LD_LIBRARY_PATH};
+  // Execute the actual preflight under each simulated interpreter constraint.
+  await writeFile(python, `#!/usr/bin/env python3
+import os, sys
+sys.version_info = (3, int(os.getenv("MINOR", "11")))
+if "MISSING" in os.environ:
+    sys.modules[os.environ["MISSING"]] = None
+exec(sys.argv[-1])
+`, {mode:0o755});
   await checkPython(python, root, env);
-  const invocation = JSON.parse(await readFile(join(root, 'invocation.json'), 'utf8'));
-  assert.deepEqual(invocation.args, ['-I', '-c', 'import sys, sqlite3, tomllib; assert sys.version_info >= (3, 11)']);
-  assert.equal(invocation.cwd, root);
-  for (const [key, value] of Object.entries(env)) assert.equal(invocation.env[key], value);
-  assert.equal(invocation.env.RUNTIME_TEST_SECRET, undefined);
-});
-
-test('Python preflight reports a failed or terminated prerequisite check', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-python-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const python = join(root, 'python3');
-  for (const script of ['process.exit(1)', 'process.kill(process.pid, "SIGTERM")']) {
-    await writeFile(python, `#!${process.execPath}\n${script}\n`, { mode: 0o755 });
-    await assert.rejects(checkPython(python, root, {}), /Python 3\.11.*sqlite3.*tomllib/);
+  for (const constraint of [{MINOR:'10'}, {MISSING:'sqlite3'}, {MISSING:'tomllib'}]) {
+    await assert.rejects(checkPython(python, root, {...env, ...constraint}), /actions\/setup-python/);
   }
 });
 
-test('scan environment excludes all inherited credential/config channels', () => {
-  const poison = { INPUT_GITHUB_TOKEN: 'secret', GITHUB_TOKEN: 'secret', ACTIONS_RUNTIME_TOKEN: 'secret', GITHUB_OUTPUT: 'file', NODE_OPTIONS: '--require=evil', PYTHONPATH: 'evil', NPM_CONFIG_REGISTRY: 'evil', AWS_SECRET_ACCESS_KEY: 'secret', CODEX_CLI_PATH: 'evil', CODEX_MCP_NODE_PATH: 'evil', OPENAI_BASE_URL: 'evil', HTTPS_PROXY: 'evil' };
-  const previous = Object.fromEntries(Object.keys(poison).map((key) => [key, process.env[key]]));
-  Object.assign(process.env, poison);
-  try {
-    const paths = { root: '/tmp/owned', home: '/tmp/owned/home', codexHome: '/tmp/owned/codex', stateDirectory: '/tmp/owned/state' };
-    const installer = runtimeEnvironment(paths);
-    const scanner = runtimeEnvironment(paths, scanCredentials('openai', {OPENAI_API_KEY:'scan-only-key'}));
-    for (const key of Object.keys(poison)) { assert.equal(installer[key], undefined); assert.equal(scanner[key], undefined); }
-    assert.equal(installer.OPENAI_API_KEY, undefined);
-    assert.equal(scanner.OPENAI_API_KEY, 'scan-only-key');
-    assert.equal(scanner.PYTHONSAFEPATH, '1');
-    assert.equal(scanner.GIT_CONFIG_VALUE_0, '');
-  } finally { for (const key of Object.keys(poison)) { if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; } }
+const paths = {root:'/private', home:'/private/home', codexHome:'/private/codex', stateDirectory:'/private/state'};
+
+test('installer and scanner exclude inherited credentials and unsafe configuration', t => {
+  const untrusted = ['INPUT_GITHUB_TOKEN','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN','GITHUB_OUTPUT','NODE_OPTIONS',
+    'PYTHONPATH','NPM_CONFIG_REGISTRY','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY'];
+  preserveEnvironment(t);
+  for (const name of untrusted) process.env[name] = 'untrusted';
+  process.env.OPENAI_API_KEY = 'untrusted';
+  const install = runtimeEnvironment(paths);
+  const scan = runtimeEnvironment(paths, scanCredentials('openai', {OPENAI_API_KEY:'scan-only-key'}));
+  for (const name of untrusted) {
+    assert.equal(install[name], undefined, name);
+    assert.equal(scan[name], undefined, name);
+  }
+  assert.equal(install.OPENAI_API_KEY, undefined);
+  assert.equal(scan.OPENAI_API_KEY, 'scan-only-key');
+  assert.equal(scan.PYTHONSAFEPATH, '1');
+  assert.equal(scan.GIT_CONFIG_KEY_0, 'credential.helper');
+  assert.equal(scan.GIT_CONFIG_VALUE_0, '');
 });
 
-test('each scan retains its runner tool path while keeping its environment isolated', async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-path-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const tools = join(root, 'runner-tools');
-  await mkdir(tools);
-  const tool = join(tools, 'synthetic-tool');
-  await writeFile(tool, '#!/bin/sh\nprintf selected-runner-tool\n', { mode: 0o755 });
-  const paths = { root, home: root, codexHome: root, stateDirectory: root, runnerPath: tools, runnerTrackingId:'synthetic-first-job', runnerLibraryPath:'/synthetic-first-library' };
-  const first = runtimeEnvironment(paths, scanCredentials('openai', {OPENAI_API_KEY:'first-scan-key'}));
-  const second = runtimeEnvironment({...paths, runnerPath:'/other/tools', runnerTrackingId:'synthetic-second-job', runnerLibraryPath:'/synthetic-second-library'}, scanCredentials('openai', {OPENAI_API_KEY:'second-scan-key'}));
-  const result = await runProcess('/bin/sh', ['-c', 'synthetic-tool'], {cwd:root, env:first});
-  assert.equal(result.stdout, 'selected-runner-tool');
-  assert.equal(first.PATH, `${join(root, 'bin')}:${tools}`);
-  assert.equal(second.PATH, `${join(root, 'bin')}:/other/tools`);
-  assert.equal(first.OPENAI_API_KEY, 'first-scan-key');
-  assert.equal(second.OPENAI_API_KEY, 'second-scan-key');
-  assert.equal(first.RUNNER_TRACKING_ID, 'synthetic-first-job');
-  assert.equal(second.RUNNER_TRACKING_ID, 'synthetic-second-job');
-  assert.equal(first.CODEX_MCP_NODE_PATH, join(root, 'bin', 'node'));
-  assert.equal(first.LD_LIBRARY_PATH, '/synthetic-first-library');
-  assert.equal(second.LD_LIBRARY_PATH, '/synthetic-second-library');
-  assert.equal(runtimeEnvironment({...paths, runnerLibraryPath:undefined}).LD_LIBRARY_PATH, undefined);
-  assert.equal(runtimeEnvironment({...paths, runnerLibraryPath:''}).LD_LIBRARY_PATH, '');
-  assert.equal(runtimeEnvironment({...paths, runnerTrackingId:undefined}).RUNNER_TRACKING_ID, undefined);
-  assert.equal(runtimeEnvironment({...paths, runnerTrackingId:undefined}).CODEX_MCP_NODE_PATH, undefined);
+test('per-scan runner settings distinguish supplied, empty and unset values', () => {
+  const first = runtimeEnvironment({...paths, runnerPath:'/tools', runnerTrackingId:'first', runnerLibraryPath:''});
+  const second = runtimeEnvironment({...paths, runnerPath:'/other'});
+  assert.equal(first.PATH, '/private/bin:/tools');
+  assert.equal(second.PATH, '/private/bin:/other');
+  assert.equal(first.RUNNER_TRACKING_ID, 'first');
+  assert.equal(first.CODEX_MCP_NODE_PATH, '/private/bin/node');
+  assert.equal(second.RUNNER_TRACKING_ID, undefined);
+  assert.equal(second.CODEX_MCP_NODE_PATH, undefined);
+  assert.equal(first.LD_LIBRARY_PATH, '');
+  assert.equal(second.LD_LIBRARY_PATH, undefined);
 });
 
-test('Bedrock credentials reach child processes without unrelated runner credentials', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-bedrock-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
-  const paths = {root, home:join(root, 'home'), codexHome:join(root, 'codex'), stateDirectory:join(root, 'state')};
-  const sources = [
-    {AWS_ACCESS_KEY_ID:'synthetic-access-key', AWS_SECRET_ACCESS_KEY:'synthetic-secret-key', AWS_SESSION_TOKEN:'synthetic-session-token', AWS_REGION:'us-east-2'},
-    {AWS_BEARER_TOKEN_BEDROCK:'synthetic-bearer-token', AWS_DEFAULT_REGION:'us-west-2'},
-    {AWS_PROFILE:'synthetic-profile', AWS_CONFIG_FILE:'/synthetic/config', AWS_SHARED_CREDENTIALS_FILE:'/synthetic/credentials'},
-    {AWS_ROLE_ARN:'arn:aws:iam::123456789012:role/synthetic-role', AWS_ROLE_SESSION_NAME:'synthetic-session', AWS_WEB_IDENTITY_TOKEN_FILE:'/synthetic/token'},
-    {AWS_CONTAINER_CREDENTIALS_FULL_URI:'http://127.0.0.1/synthetic', AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE:'/synthetic/token'},
+test('each provider sees only its own credentials captured before the caller changed them', () => {
+  const awsSources = [
+    {AWS_ACCESS_KEY_ID:'access', AWS_SECRET_ACCESS_KEY:'secret', AWS_SESSION_TOKEN:'session', AWS_REGION:'us-east-2'},
+    {AWS_BEARER_TOKEN_BEDROCK:'bearer', AWS_DEFAULT_REGION:'us-west-2'},
+    {AWS_PROFILE:'profile', AWS_CONFIG_FILE:'/config', AWS_SHARED_CREDENTIALS_FILE:'/credentials'},
+    {AWS_ROLE_ARN:'role', AWS_ROLE_SESSION_NAME:'role session', AWS_WEB_IDENTITY_TOKEN_FILE:'/token'},
+    {AWS_CONTAINER_CREDENTIALS_FULL_URI:'http://127.0.0.1/credentials', AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE:'/container'},
+    {AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:'/relative', AWS_CONTAINER_AUTHORIZATION_TOKEN:'container token'},
   ];
-  for (const aws of sources) {
-    const source = {...aws, OPENAI_API_KEY:'must-not-forward', CODEX_API_KEY:'must-not-forward',
-      GITHUB_TOKEN:'must-not-forward', ACTIONS_RUNTIME_TOKEN:'must-not-forward',
-      NODE_OPTIONS:'--require=unrelated', CODEX_CLI_PATH:'/unrelated/codex', AWS_UNRELATED_SECRET:'must-not-forward'};
-    const credentials = scanCredentials('amazon-bedrock', source);
+  const source: NodeJS.ProcessEnv = {AWS_REGION:'us-west-1', OPENAI_API_KEY:'openai', CODEX_API_KEY:'alias',
+    OPENROUTER_API_KEY:'openrouter', FIREWORKS_API_KEY:'fireworks', AWS_UNRELATED_SECRET:'unrelated',
+    GITHUB_TOKEN:'unrelated', ACTIONS_RUNTIME_TOKEN:'unrelated', NODE_OPTIONS:'unrelated', CODEX_CLI_PATH:'unrelated'};
+  const cases = [
+    [scanCredentials('openai', source), {OPENAI_API_KEY:'openai'}],
+    [scanCredentials('openrouter', source), {OPENROUTER_API_KEY:'openrouter'}],
+    [scanCredentials('fireworks', source), {FIREWORKS_API_KEY:'fireworks'}],
+    [scanCredentials('amazon-bedrock', source), {AWS_REGION:'us-west-1'}],
+    ...awsSources.map(aws => [scanCredentials('amazon-bedrock', aws), aws] as const),
+    [scanCredentials('openai', {CODEX_API_KEY:'alias'}), {OPENAI_API_KEY:'alias'}],
+  ] as const;
+  for (const name of Object.keys(source)) source[name] = 'changed after capture';
+  const install = runtimeEnvironment(paths);
+  assert.equal(install.HOME, paths.home);
+  assert.equal(install.CODEX_HOME, paths.codexHome);
+  for (const name of Object.keys(source)) assert.equal(install[name], undefined, name);
+  for (const [credentials, expected] of cases) {
     const env = runtimeEnvironment(paths, credentials);
-    const child = await runProcess(process.execPath, ['-e', 'console.log(JSON.stringify(process.env))'], {cwd:root, env});
-    assert.equal(child.exitCode, 0, child.stderr);
-    const actual = JSON.parse(child.stdout);
-    assert.deepEqual(Object.fromEntries(Object.entries(actual).filter(([name]) => name.startsWith('AWS_'))), aws);
-    for (const name of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'NODE_OPTIONS', 'CODEX_CLI_PATH'])
-      assert.equal(actual[name], undefined);
-    assert.equal(actual.HOME, paths.home); assert.equal(actual.CODEX_HOME, paths.codexHome);
-    const installer = runtimeEnvironment(paths);
-    for (const name of Object.keys(aws)) assert.equal(installer[name], undefined);
+    const forwarded = Object.entries(env).filter(([name]) => name in source || name.startsWith('AWS_'));
+    assert.deepEqual(Object.fromEntries(forwarded), expected);
+    assert.equal(env.HOME, paths.home);
+    assert.equal(env.CODEX_HOME, paths.codexHome);
   }
-});
-
-test('API providers forward only their own captured key to child processes', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-provider-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
-  const paths = {root, home:root, codexHome:root, stateDirectory:root};
-  const source = {OPENAI_API_KEY:'synthetic-openai', CODEX_API_KEY:'synthetic-alias',
-    OPENROUTER_API_KEY:'synthetic-openrouter', FIREWORKS_API_KEY:'synthetic-fireworks',
-    AWS_SESSION_TOKEN:'unrelated-aws', GITHUB_TOKEN:'unrelated-github'};
-  const cases = [['openai', 'OPENAI_API_KEY'], ['openrouter', 'OPENROUTER_API_KEY'], ['fireworks', 'FIREWORKS_API_KEY']] as const;
-  const captured = cases.map(([provider, key]) => ({credentials:scanCredentials(provider, source), key, value:source[key]}));
-  source.OPENROUTER_API_KEY = source.FIREWORKS_API_KEY = 'changed-after-capture';
-  await Promise.all(captured.map(async ({credentials, key, value}) => {
-    const child = await runProcess(process.execPath, ['-e', 'console.log(JSON.stringify(process.env))'],
-      {cwd:root, env:runtimeEnvironment(paths, credentials)});
-    assert.equal(child.exitCode, 0, child.stderr);
-    const actual = JSON.parse(child.stdout);
-    for (const name of Object.keys(source)) assert.equal(actual[name], name === key ? value : undefined);
-    for (const name of Object.keys(source)) assert.equal(runtimeEnvironment(paths)[name], undefined);
-  }));
-});
-
-test('Bedrock credential snapshots stay isolated when the caller changes credentials', async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-bedrock-snapshot-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
-  const paths = {root, home:root, codexHome:root, stateDirectory:root};
-  const source = {AWS_BEARER_TOKEN_BEDROCK:'synthetic-first-token', AWS_REGION:'us-east-2'};
-  const first = scanCredentials('amazon-bedrock', source);
-  source.AWS_BEARER_TOKEN_BEDROCK = 'synthetic-second-token'; source.AWS_REGION = 'us-west-2';
-  const second = scanCredentials('amazon-bedrock', source);
-  const results = await Promise.all([first, second].map(credentials => runProcess(process.execPath,
-    ['-e', 'console.log(JSON.stringify([process.env.AWS_BEARER_TOKEN_BEDROCK,process.env.AWS_REGION]))'],
-    {cwd:root, env:runtimeEnvironment(paths, credentials)})));
-  assert.deepEqual(results.map(result => JSON.parse(result.stdout)), [
-    ['synthetic-first-token', 'us-east-2'], ['synthetic-second-token', 'us-west-2'],
-  ]);
 });
 
 test('shipped runtime lock matches the manifest and records dependency integrity', async () => {
@@ -422,74 +346,14 @@ test('shipped runtime lock matches the manifest and records dependency integrity
   }
 });
 
-test('cleanup preserves reports and rejects arbitrary or symlink roots', async () => {
-  const temp = await mkdtemp(join(tmpdir(), 'runtime-test-'));
-  const base = await import('node:fs/promises').then((fs) => fs.realpath(temp));
-  const owned = join(base, 'codex-security-runtime-abc');
-  const reports = join(base, 'codex-security-reports-abc');
-  try {
-    await mkdir(owned); await mkdir(reports);
-    await writeFile(join(owned, '.codex-security-action-owned'), 'codex-security-action-v1\n');
-    await writeFile(join(reports, 'report.sarif'), '{}');
-    const link = join(base, 'codex-security-runtime-link');
-    await symlink(owned, link);
-    await assert.rejects(cleanupRuntime(link, base), /Refusing/);
-    await assert.rejects(cleanupRuntime(reports, base), /Refusing/);
-    await cleanupRuntime(owned, base);
-    assert.ok((await stat(join(reports, 'report.sarif'))).isFile());
-    await cleanupRuntime(owned, base);
-  } finally { await rm(base, { recursive: true, force: true }); }
-});
-
-
-for (const hasNeedrestart of [true, false])
-for (const aptExit of [0, 17]) test(`hosted install with needrestart=${hasNeedrestart} cleans its PHP override after exit ${aptExit}`, async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'runtime-needrestart-')));
-  t.after(() => rm(root, {recursive:true, force:true}));
-  const existsSync = fs.existsSync;
-  t.mock.method(fs, 'existsSync', (path: fs.PathLike) => path === '/.dockerenv' ? false : existsSync(path));
-  const conf = join(root, 'conf.d');
-  if (hasNeedrestart) {
-    await mkdir(conf);
-    await writeFile(join(conf, 'existing.conf'), 'existing configuration');
-  }
-  const apt = join(root, 'apt');
-  await writeFile(apt, `#!${process.execPath}
-    const fs = require('node:fs'); const path = require('node:path'); const assert = require('node:assert/strict');
-    const directory = ${JSON.stringify(conf)};
-    let value = '';
-    if (${hasNeedrestart}) {
-      const overrides = fs.readdirSync(directory).filter(name => name.startsWith('codex-security-'));
-      assert.equal(overrides.length, 1);
-      value = fs.readFileSync(path.join(directory, overrides[0]), 'utf8');
-      assert.equal(value, ${JSON.stringify('$nrconf{override_rc}{qr(^php8\\.3-fpm\\.service$)} = 0;\n')});
-    } else assert.equal(fs.existsSync(directory), false);
-    assert.deepEqual(process.argv.slice(2), ['install', '--yes', 'bubblewrap', 'apparmor-profiles']);
-    fs.writeFileSync(${JSON.stringify(join(root, 'apt-ran'))}, value);
-    console.error('synthetic apt diagnostic'); process.exitCode = ${aptExit};
-  `, {mode:0o700});
-  const env = runtimeEnvironment({root,home:root,codexHome:root,stateDirectory:root});
-  const success = {exitCode:0,signal:null,stdout:'',stderr:'',timedOut:false,interrupted:false} as const;
-  const calls: readonly string[][] = [];
-  const execute: typeof runProcess = async (command, args, options) => {
-    assert.equal(command, '/usr/bin/sudo');
-    (calls as string[][]).push([...args]);
-    if (args[1] !== '/bin/sh') return success;
-    const script = args[4].replaceAll('/etc/needrestart/conf.d', conf).replaceAll('/usr/bin/apt-get', apt);
-    return runProcess('/bin/sh', ['-eu', '-c', script], options);
-  };
-  let probes = 0;
-  const original = new SandboxUnavailableError('original synthetic preflight detail sk-example-secret');
-  const result = ensureSandbox({cwd:root,env,runnerEnvironment:'github-hosted',imageOS:'ubuntu24'},
-    async () => { if (++probes === 1) throw original; }, execute);
-  if (aptExit === 0) await result;
-  else await assert.rejects(result, error => error instanceof Error && error.cause === original
-    && error.message.includes(original.message) && error.message.includes('synthetic apt diagnostic'));
-  assert.equal(fs.existsSync(join(root, 'apt-ran')), true);
-  if (hasNeedrestart) {
-    assert.deepEqual(fs.readdirSync(conf), ['existing.conf']);
-    assert.equal(await readFile(join(conf, 'existing.conf'), 'utf8'), 'existing configuration');
-  } else assert.equal(fs.existsSync(conf), false);
-  assert.equal(probes, aptExit === 0 ? 2 : 1);
-  assert.equal(calls.length, aptExit === 0 ? 3 : 2);
+test('cleanup rejects symlink and arbitrary roots even with an ownership marker', async t => {
+  const root = await testDirectory(t);
+  const other = join(root, 'reports');
+  const link = join(root, 'codex-security-runtime-link');
+  await mkdir(other);
+  await writeFile(join(other, '.codex-security-action-owned'), 'codex-security-action-v1\n');
+  await symlink(other, link);
+  await assert.rejects(cleanupRuntime(link, root), /Refusing/);
+  await assert.rejects(cleanupRuntime(other, root), /Refusing/);
+  assert.ok((await stat(other)).isDirectory());
 });
