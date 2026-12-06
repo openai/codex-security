@@ -1806,19 +1806,18 @@ export class CodexSecurity {
       );
       await knowledgeBase.cleanup();
     }
-    const configuration = resolveCodexProfile(
-      await mergedCodexConfig(
-        this.config,
-        scanCodexHome(this.#dependencies.environment),
-      ),
+    const configuration = await mergedCodexConfig(
+      this.config,
+      scanCodexHome(this.#dependencies.environment),
     );
     const model = scanModelConfiguration(configuration);
     const modelProvider = scanModelProvider(configuration);
-    const parentThreadLimit = configuredParentSessionThreadLimit(configuration);
+    const resolved = resolveCodexProfile(configuration);
+    const parentThreadLimit = configuredParentSessionThreadLimit(resolved);
     validateScanCostLimit(
       options.maxCostUsd,
       model.model,
-      scanPricingContext(configuration, this.#dependencies.environment),
+      scanPricingContext(resolved, this.#dependencies.environment),
     );
     const archiveDir =
       options.archiveExisting === true
