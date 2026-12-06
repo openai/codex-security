@@ -939,17 +939,13 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
 def require_clean_submodule_worktrees(target: Path) -> None:
     for submodule, expected_revision in git_submodule_entries(target):
         relative_path = str(submodule.relative_to(target))
-        if not submodule.exists():
-            continue
+        # Git omits children of an uninitialized gitlink. Only an absent or
+        # empty checkout can be skipped without losing content during replay.
         try:
-            (submodule / ".git").lstat()
-        except FileNotFoundError as exc:
-            # Git omits children of an uninitialized gitlink from its file listing.
             with os.scandir(submodule) as entries:
-                if next(entries, None) is not None:
-                    raise SystemExit(
-                        f"Could not inspect nested Git working tree: {relative_path}"
-                    ) from exc
+                if next(entries, None) is None:
+                    continue
+        except FileNotFoundError:
             continue
         root = git_output(submodule, "rev-parse", "--show-toplevel")
         try:

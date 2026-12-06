@@ -2346,7 +2346,7 @@ def test_reviewed_patch_rejects_an_uninspectable_nested_checkout(tmp_path: Path,
         hidden.unlink()
         git_in(target, "init", "--bare", "hidden")
     (hidden / "extra.py").write_text("unreviewed = True\n")
-    with pytest.raises(SystemExit, match="nested Git working tree: hidden"):
+    with pytest.raises(SystemExit, match="Could not inspect .*: hidden"):
         verify()
 
 
