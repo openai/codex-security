@@ -725,7 +725,7 @@ function jsonRpcPreflightError(
       `${prefix} does not support the required ${api} API. Update the Codex installation at that path (the desktop app if it is bundled, otherwise the selected CLI) and retry. ${suffix}`,
     );
   const detail = code === undefined ? "" : ` (JSON-RPC code ${code})`;
-  const message = `${prefix} returned an error for ${api}${detail}. Check the Codex configuration and retry. ${suffix}`;
+  const message = `${prefix} returned an error for ${api}${detail}.`;
   // The native config deserializer cannot repair an invalid type by retrying.
   if (
     method === "config/read" &&
@@ -733,9 +733,15 @@ function jsonRpcPreflightError(
     typeof error?.message === "string" &&
     error.message.startsWith("invalid configuration: invalid type: ")
   ) {
-    return new DeepScanNonRetryableError(message, { cause: value });
+    return new DeepScanNonRetryableError(
+      `${message} Check the setting's type against the selected Codex version. Update that installation if the setting requires a newer version. ${suffix}`,
+      { cause: value },
+    );
   }
-  return new Error(message, { cause: value });
+  return new Error(
+    `${message} Check the Codex configuration and retry. ${suffix}`,
+    { cause: value },
+  );
 }
 
 function codexExecutableStartError(
