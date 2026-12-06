@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Hash } from "node:crypto";
 import fs, {
   chmodSync,
   linkSync,
@@ -8,6 +9,7 @@ import fs, {
 } from "node:fs";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import {
   digestScanFiles,
   loadContract,
@@ -24,22 +26,46 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
 );
 afterEach(cleanup);
 
-const digestFailure = "closes a partially read receipt artifact on failure";
+const emptyRead = "closes an empty scan file before yielding the event loop";
+test(emptyRead, async () => {
+  if (runTestInSubprocess(import.meta.path, emptyRead)) return;
+  const scan = await temporaryDirectory();
+  await writeFile(join(scan, "empty.txt"), "");
+  let closedAtYield: Promise<boolean> | undefined;
+  const file = observeFile("empty.txt", {
+    opened() {
+      closedAtYield = setImmediate().then(() => file.closed);
+    },
+  });
+  try {
+    await readScanFile(scan, "empty.txt", "empty.txt");
+    expect(await closedAtYield).toBe(true);
+  } finally {
+    file.restore();
+  }
+});
+
+const digestFailure =
+  "hashes only the first receipt chunk and closes the artifact when the next read fails";
 test(digestFailure, async () => {
   if (runTestInSubprocess(import.meta.path, digestFailure)) return;
   const scan = await temporaryDirectory();
   await writeFile(join(scan, "evidence.bin"), Buffer.alloc(128 * 1024));
+  await writeFile(join(scan, "later.bin"), "later");
+  using update = spyOn(Hash.prototype, "update");
   const error = new Error("Synthetic read failure");
   let reads = 0;
   const evidence = observeFile("evidence.bin", {
     reading() {
       if (++reads === 2) throw error;
+      update.mockClear();
     },
   });
   try {
     await expect(
-      digestScanFiles(scan, ["evidence.bin"], new Map()),
+      digestScanFiles(scan, ["evidence.bin", "later.bin"], new Map()),
     ).rejects.toThrow(error.message);
+    expect(update).toHaveBeenCalledTimes(1);
     expect(evidence.closed).toBe(true);
   } finally {
     evidence.restore();

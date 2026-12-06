@@ -681,6 +681,7 @@ export async function digestSealedScanFiles(
         );
       }
       digests.push(digest);
+      if (digest.bytes === 0) await setImmediate();
     }
     return digests;
   });
@@ -835,28 +836,6 @@ function openHeldFile(
   }
 }
 
-async function* readHeldChunks(
-  root: ScanRoot,
-  relativePath: string,
-  context: string,
-  signal?: AbortSignal,
-) {
-  const file = openHeldFile(root, relativePath, context, signal);
-  try {
-    while (true) {
-      await setImmediate();
-      throwIfAborted(signal);
-      const chunk = file.read(64 * 1024);
-      if (chunk.length === 0) break;
-      yield chunk;
-    }
-    throwIfAborted(signal);
-    root.reader.verify();
-  } finally {
-    file.close();
-  }
-}
-
 async function checkScanFile(
   root: ScanRoot,
   relativePath: string,
@@ -871,11 +850,26 @@ async function readHeldFile(
   relativePath: string,
   context: string,
   signal?: AbortSignal,
+  // Consume each chunk before its buffer is reused, in place of collecting it.
+  consume?: (chunk: Buffer) => void,
 ): Promise<Buffer> {
+  const chunkSize = 64 * 1024;
+  const scratch = consume ? Buffer.allocUnsafe(chunkSize) : undefined;
   const chunks: Buffer[] = [];
-  const stream = readHeldChunks(root, relativePath, context, signal);
-  for await (const chunk of stream) {
-    chunks.push(chunk);
+  const file = openHeldFile(root, relativePath, context, signal);
+  try {
+    while (true) {
+      throwIfAborted(signal);
+      const chunk = file.read(scratch ?? Buffer.allocUnsafe(chunkSize));
+      if (chunk.length === 0) break;
+      if (consume) consume(chunk);
+      else chunks.push(chunk);
+      await setImmediate();
+    }
+    throwIfAborted(signal);
+    root.reader.verify();
+  } finally {
+    file.close();
   }
   return Buffer.concat(chunks);
 }
@@ -903,11 +897,10 @@ async function sha256ScanFile(
 ) {
   const digest = createHash("sha256");
   let bytes = 0;
-  const stream = readHeldChunks(root, relativePath, context, signal);
-  for await (const chunk of stream) {
+  await readHeldFile(root, relativePath, context, signal, (chunk) => {
     digest.update(chunk);
     bytes += chunk.byteLength;
-  }
+  });
   return { path: relativePath, sha256: digest.digest("hex"), bytes };
 }
 
