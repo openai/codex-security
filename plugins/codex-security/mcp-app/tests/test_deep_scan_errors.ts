@@ -36,8 +36,6 @@ test(function testNativeTurnFailureClassification() {
     "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
     "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
     "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
-    "Your workspace inference hook blocked this request.",
-    "Error running remote compact task: Your workspace inference hook blocked this request.",
     "You’ve hit your usage limit. Try again later.",
     "You’ve hit your usage limit for the selected model. Switch to another model to continue.",
     "Error running remote compact task: You’ve hit your usage limit. Try again later.",
@@ -52,7 +50,6 @@ test(function testNativeTurnFailureClassification() {
     "Request blocked by cyberPolicy. See the fixture.",
     " Request blocked by cyberPolicy.",
     "429 Too Many Requests",
-    "Command failed: Your workspace inference hook blocked this request.",
     "Command failed: Quota exceeded. Check your plan and billing details.",
     "Error running remote compact task: stream disconnected before completion: synthetic reset",
   ]) {
@@ -60,4 +57,20 @@ test(function testNativeTurnFailureClassification() {
     assert.ok(!(error instanceof DeepScanNonRetryableError), message);
     assert.equal(error.message, message);
   }
+});
+
+test("an inference hook denial is a permanent worker failure", () => {
+  const denial = "Your workspace inference hook blocked this request.";
+  for (const message of [
+    denial,
+    `Error running remote compact task: ${denial}`,
+  ]) {
+    const error = codexWorkerTurnError(message);
+    assert.equal(error.constructor, DeepScanNonRetryableError);
+    assert.equal(error.message, message);
+  }
+  assert.equal(
+    codexWorkerTurnError(`Command failed: ${denial}`).constructor,
+    Error,
+  );
 });
