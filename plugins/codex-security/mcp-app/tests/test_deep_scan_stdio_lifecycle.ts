@@ -777,7 +777,12 @@ lifecycle(
     ]);
     assert.ok(recovered.scan.warnings.includes(warning));
     const { scan } = await readJson(manifestPath);
-    assert.equal(scan.status, "completed");
+    assert.equal(scan.status, "failed");
+    assert.ok(
+      scan.scope.limitations.some((s: string) => s.includes("cost limit")),
+    );
+    const sarif = await readJson(path.join(scanDir, "exports/results.sarif"));
+    assert.equal(sarif.runs[0].invocations[0].executionSuccessful, false);
     assert.ok(scan.artifacts.length);
     assert.deepEqual(scan.scope.includePaths, paths);
     assert.ok(await readFile(report, "utf8"));

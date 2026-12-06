@@ -1522,11 +1522,13 @@ Node.js decoder bundled with the plugin.
 Missing or unreadable usage fails budget verification. Without a limit, usage
 reporting remains best effort.
 
-When Deep discovery has finished at a cost stop and usage is verified, the scan returns a sealed
-report and retains unvalidated candidates as follow-up work. The saved report and
-the manifest's `scan.scope.limitations` record that validation was deferred.
-Reaching a configured limit with a valid finalized report returns `0` by default,
-or `1` if findings meet a configured failure threshold.
+When a Deep Scan exceeds its cost limit, the CLI emits `scan.failed` with
+`classification="cost_limit_exceeded"` and exits `2`. If discovery finished
+and usage is verified, the scan seals a report with the accepted findings and
+lists unvalidated candidates for follow-up. Both the report and the manifest's
+`scan.scope.limitations` identify the deferred validation. The manifest records
+`scan.status: "failed"` and SARIF records `executionSuccessful: false`.
+An empty findings list in a stopped scan is inconclusive.
 
 When a worker turn fails with a known cybersecurity policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
