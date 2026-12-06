@@ -46,6 +46,7 @@ SCHEMA_VERSION = "1.0"
 PRODUCER_NAME = "codex-security-plugin"
 FINGERPRINT_ALGORITHM = "codex-security/v1"
 SARIF_SCHEMA = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
+TERMINAL_SCAN_STATUSES = ("completed", "failed", "canceled", "interrupted")
 SEVERITIES = {"critical", "high", "medium", "low", "informational"}
 CONFIDENCES = {"high", "medium", "low"}
 TARGET_KINDS = {"git_revision", "git_worktree", "git_diff", "directory_snapshot"}
@@ -1976,7 +1977,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     scan = _require_dict(manifest, "scan", "manifest")
     for key in ("id", "startedAt", "completedAt"):
         _require_str(scan, key, "manifest.scan")
-    if scan.get("status") not in ("completed", "failed", "canceled", "interrupted"):
+    if scan.get("status") not in TERMINAL_SCAN_STATUSES:
         raise ContractError("manifest.scan.status: expected a terminal scan outcome")
     if scan["status"] == "completed" and scan.get("complete") is False:
         raise ContractError("manifest.scan: cannot validate an incomplete scan as completed")
@@ -3132,7 +3133,7 @@ def _prepare_scan_finalization(
 
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ContractError(f"manifest.schemaVersion: expected {SCHEMA_VERSION}")
-    if scan.get("status") not in ("completed", "failed", "canceled", "interrupted"):
+    if scan.get("status") not in TERMINAL_SCAN_STATUSES:
         raise ContractError("manifest.scan.status: expected a terminal scan outcome before sealing")
     if (
         expected_coverage_mode is not None
