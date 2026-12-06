@@ -206,6 +206,9 @@ describe("call site report", () => {
     input.claims[0]!.revision--;
     input.claimEvidence.sources["cite-0-0"]!.commit = "f".repeat(40);
     expect(render()).not.toContain("hiddenExcerpt");
+    delete use.evidence[0]!.commit;
+    input.claimEvidence.sources["cite-0-0"]!.commit = "";
+    expect(render()).not.toContain("hiddenExcerpt");
   });
   test("renders advisory description, affected package versions and vulnerable functions with safe links", () => {
     const u = reviewed(1),
