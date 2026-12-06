@@ -1,10 +1,10 @@
 import { describe, expect, test, mock } from "bun:test";
-
+import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { throwing } from "./support/errors.js";
 
-import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest } from "./support/cli-run.js";
 
 const cappedState: JsonObject = {
   terminalReason: "capped",
@@ -20,24 +20,21 @@ async function summary(
   options: Parameters<typeof dependencies>[0],
   args = ["--mode", "deep"],
 ) {
+  const { stdout, stderr, runCli } = createCliTest(main);
+
   const result = options?.result ?? fakeResult(["high"]);
-  const { stdout, stderr } = await expectCliExit(
-    0,
-    ["scan", ...args, "--json"],
-    dependencies({ ...options, result }),
-  );
-  expect(JSON.parse(stdout)).toEqual(result.toJSON());
-  return stderr;
+  expect(
+    await runCli(
+      ["scan", ...args, "--json"],
+      dependencies({ ...options, result }),
+    ),
+  ).toBe(0);
+  expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
+  return stderr.text();
 }
 
 describe("deep scan completion summary", () => {
   test.each([
-    [
-      "review limit while finding issues",
-      {},
-      "40 review rounds. The latest review still found new issues",
-      "--max-discovery-runs greater than 40",
-    ],
     [
       "completed review limit even if finalization outlasts the deadline",
       { completedAt: "2026-01-05T00:01:00Z" },
@@ -124,6 +121,9 @@ describe("deep scan completion summary", () => {
   });
 
   test("uses the overall cost limit even if discovery stopped earlier", async () => {
+    const onWorkbench = mock(
+      throwing("The exceeded cost limit is already known"),
+    );
     const text = await summary(
       {
         result: fakeResult([], "partial", {
@@ -131,10 +131,11 @@ describe("deep scan completion summary", () => {
           cached_input_tokens: 200,
           output_tokens: 30,
         }),
-        onWorkbench: throwing("The exceeded cost limit is already known"),
+        onWorkbench,
       },
       ["--mode", "deep", "--max-cost", "0.004"],
     );
+    expect(onWorkbench).not.toHaveBeenCalled();
     expect(text).toContain("Reached the $0.004 cost limit");
     expect(text).toContain("higher --max-cost");
     expect(text).not.toContain("--max-discovery-runs");

@@ -4,8 +4,7 @@ import { expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
 
-import { expectCliExit } from "./support/cli-expect.js";
-import { runCapturedCli } from "./support/cli-run.js";
+import { captureCli, runCapturedCli } from "./support/cli-run.js";
 
 const result = {
   schemaVersion: 1 as const,
@@ -23,6 +22,7 @@ test.each([
   "classify-severity accepts saved scan selector %s with %s",
   async (selector, findingFlag) => {
     const deps = dependencies();
+    const stdout = captureCli(main, "stdout");
     deps.classifyScanSeverity = async (scanId, options, history, surface) => {
       expect(scanId).toBe(selector);
       expect(options!.rubricPath).toBe(
@@ -39,30 +39,31 @@ test.each([
       expect(surface).toBe("cli");
       return result;
     };
-    const { stdout } = await expectCliExit(
-      0,
-      [
-        "classify-severity",
-        "--scan",
-        selector,
-        "--rubric",
-        "policy.md",
-        "--knowledge-base",
-        "context.md",
-        findingFlag,
-        "finding-one",
-        findingFlag,
-        "finding-two",
-        "--model",
-        "synthetic-model",
-        "--effort",
-        "high",
-        "--reprocess",
-        "--json",
-      ],
-      deps,
-    );
-    expect(JSON.parse(stdout)).toEqual(result);
+    expect(
+      await stdout.run(
+        [
+          "classify-severity",
+          "--scan",
+          selector,
+          "--rubric",
+          "policy.md",
+          "--knowledge-base",
+          "context.md",
+          findingFlag,
+          "finding-one",
+          findingFlag,
+          "finding-two",
+          "--model",
+          "synthetic-model",
+          "--effort",
+          "high",
+          "--reprocess",
+          "--json",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(JSON.parse(stdout.text())).toEqual(result);
   },
 );
 
@@ -79,11 +80,13 @@ test("classify-severity accepts external scan directories and uses the default r
     expect(surface).toBe("cli");
     return result;
   };
-  await expectCliExit(
-    0,
-    ["classify-severity", "--scan-dir", "saved scan", "--json"],
-    deps,
-  );
+  expect(
+    await runCapturedCli(
+      main,
+      ["classify-severity", "--scan-dir", "saved scan", "--json"],
+      deps,
+    ),
+  ).toBe(0);
   expect(called).toBe(true);
 });
 
@@ -92,15 +95,16 @@ test("classify-severity rejects missing or conflicting selectors and surfaces SD
   const classifyScanSeverity = mock(rejecting("The scan is incomplete"));
   deps.classifyScanSeverity = classifyScanSeverity;
   for (const args of [[], ["--scan", "latest", "--scan-dir", "saved"]]) {
-    await expectCliExit(2, ["classify-severity", ...args], deps);
+    expect(
+      await runCapturedCli(main, ["classify-severity", ...args], deps),
+    ).toBe(2);
   }
   expect(classifyScanSeverity).toHaveBeenCalledTimes(0);
-  const { stderr } = await expectCliExit(
-    2,
-    ["classify-severity", "--scan", "latest"],
-    deps,
-  );
-  expect(stderr).toBe("codex-security: The scan is incomplete\n");
+  const stderr = captureCli(main, "stderr");
+  expect(
+    await stderr.run(["classify-severity", "--scan", "latest"], deps),
+  ).toBe(2);
+  expect(stderr.text()).toBe("codex-security: The scan is incomplete\n");
 });
 
 test.each([
@@ -151,42 +155,46 @@ test("publication forwards selected finding IDs only to Linear", async () => {
       issues: [],
     };
   };
-  await expectCliExit(
-    0,
-    [
-      "publish",
-      "scan",
-      "--scan-dir",
-      "saved",
-      "--to",
-      "linear",
-      "--linear-team",
-      "team-example",
-      "--finding-id",
-      "finding-one",
-      "--finding-id",
-      "finding-two",
-      "--dry-run",
-      "--json",
-    ],
-    deps,
-  );
-  await expectCliExit(
-    2,
-    [
-      "publish",
-      "scan",
-      "--scan-dir",
-      "saved",
-      "--to",
-      "custom",
-      "--findings-url",
-      "http://localhost:3000",
-      "--finding-id",
-      "finding-one",
-    ],
-    deps,
-  );
+  expect(
+    await runCapturedCli(
+      main,
+      [
+        "publish",
+        "scan",
+        "--scan-dir",
+        "saved",
+        "--to",
+        "linear",
+        "--linear-team",
+        "team-example",
+        "--finding-id",
+        "finding-one",
+        "--finding-id",
+        "finding-two",
+        "--dry-run",
+        "--json",
+      ],
+      deps,
+    ),
+  ).toBe(0);
+  expect(
+    await runCapturedCli(
+      main,
+      [
+        "publish",
+        "scan",
+        "--scan-dir",
+        "saved",
+        "--to",
+        "custom",
+        "--findings-url",
+        "http://localhost:3000",
+        "--finding-id",
+        "finding-one",
+      ],
+      deps,
+    ),
+  ).toBe(2);
 });
 
 test.each([1, 2, 10])("forwards --runs %i", async (classificationRuns) => {
@@ -196,17 +204,19 @@ test.each([1, 2, 10])("forwards --runs %i", async (classificationRuns) => {
     return result;
   });
   deps.classifyScanSeverity = classify;
-  await expectCliExit(
-    0,
-    [
-      "classify-severity",
-      "--scan",
-      "latest",
-      "--runs",
-      String(classificationRuns),
-    ],
-    deps,
-  );
+  expect(
+    await runCapturedCli(
+      main,
+      [
+        "classify-severity",
+        "--scan",
+        "latest",
+        "--runs",
+        String(classificationRuns),
+      ],
+      deps,
+    ),
+  ).toBe(0);
   expect(classify).toHaveBeenCalledTimes(1);
 });
 
@@ -217,11 +227,13 @@ test.each(["0", "-1", "11", "1.5", "NaN", "Infinity", "invalid"])(
     const classify = mock(async () => result);
     deps.classifyScanSeverity = classify;
     for (const mode of [["--scan", "latest"], ["--records"]]) {
-      await expectCliExit(
-        2,
-        ["classify-severity", ...mode, "--runs", value],
-        deps,
-      );
+      expect(
+        await runCapturedCli(
+          main,
+          ["classify-severity", ...mode, "--runs", value],
+          deps,
+        ),
+      ).toBe(2);
     }
     expect(classify).toHaveBeenCalledTimes(0);
   },

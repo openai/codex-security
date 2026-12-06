@@ -2,9 +2,9 @@ import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, mock } from "bun:test";
-
+import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
-import { expectCliExit } from "./support/cli-expect.js";
+import { captureCli } from "./support/cli-run.js";
 
 test.skipIf(process.platform !== "win32")(
   "rejects an aliased Windows scan root before querying history",
@@ -20,17 +20,19 @@ test.skipIf(process.platform !== "win32")(
       const onWorkbench = mock(() => {
         return { scans: [] };
       });
+      const stderr = captureCli(main, "stderr");
 
-      const { stderr } = await expectCliExit(
-        2,
-        ["scans", "list", "--scan-root", ambiguous],
-        dependencies({
-          currentDirectory: root,
-          onWorkbench,
-        }),
-      );
+      expect(
+        await stderr.run(
+          ["scans", "list", "--scan-root", ambiguous],
+          dependencies({
+            currentDirectory: root,
+            onWorkbench,
+          }),
+        ),
+      ).toBe(2);
       expect(onWorkbench).toHaveBeenCalledTimes(0);
-      expect(stderr).toContain("Windows-ambiguous components");
+      expect(stderr.text()).toContain("Windows-ambiguous components");
     } finally {
       await rm(root, { recursive: true, force: true });
     }
