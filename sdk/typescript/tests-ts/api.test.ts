@@ -909,14 +909,15 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["missing", {}],
+    ["missing", {}, /openai\.gpt-5\.6-cyber\. Set the Bedrock billing region/],
     [
       "unsupported",
       { AWS_REGION: "us-gov-west-1", AWS_DEFAULT_REGION: "us-gov-east-1" },
+      /openai\.gpt-5\.6-cyber in us-gov-west-1.*token prices/,
     ],
   ] as const)(
     "rejects Bedrock budgets when the billing region is %s",
-    async (_reason, environment) => {
+    async (_reason, environment, message) => {
       const { repository } = await repositoryDirectories();
       const fixture = localClient(
         {
@@ -930,7 +931,7 @@ describe("CodexSecurity orchestration", () => {
       await using client = fixture.client;
       await expect(
         client.preflight(repository, { maxCostUsd: 1 }),
-      ).rejects.toThrow("cost limit is not available for the configured model");
+      ).rejects.toThrow(message);
       await expect(client.preflight(repository)).resolves.toMatchObject({
         model: "openai.gpt-5.6-cyber",
       });
