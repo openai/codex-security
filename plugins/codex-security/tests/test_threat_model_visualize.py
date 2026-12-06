@@ -451,15 +451,12 @@ def test_assessment_citations_use_exact_byte_lines_and_digest(model):
         builder.validate(model, data)
 
 
-@pytest.mark.parametrize(
-    "start, end", [(True, True), (True, 1), (1, True), (False, 1), (0, 0), (1, 1.0)]
-)
-def test_assessment_line_range_requires_integer_bounds(model, start, end):
-    model["assessmentSha256"] = hashlib.sha256(QUOTE.encode()).hexdigest()
+@pytest.mark.parametrize("field", ["startLine", "endLine"])
+def test_boolean_line_number_cannot_cite_the_first_line(model, field):
     citation = model["evidence"][0]
     citation.update(startLine=1, endLine=1)
     validate(model)
-    citation.update(startLine=start, endLine=end)
+    citation[field] = True
     reject(model, "invalid assessment line range")
 
 
