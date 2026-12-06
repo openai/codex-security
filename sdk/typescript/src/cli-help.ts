@@ -237,7 +237,7 @@ function globalRows(
   });
   const formats = visible.find((row) => rowName(row) === "format");
   if (formats) {
-    const choices = cliOutputFormats(dependencyReport, command.split(" "));
+    const choices = cliOutputFormats(dependencyReport, command);
     formats.label = `--format <${choices.join("|")}>`;
     visible.push({
       label: "--json",

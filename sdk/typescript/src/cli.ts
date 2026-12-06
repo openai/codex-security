@@ -8393,16 +8393,6 @@ export async function main(
   const entry = command === undefined ? undefined : commands.get(command);
   const verbIndex = firstNonGlobal(argv, commandIndex + 1, command === "scan");
   let following = argv[verbIndex];
-  if (completion.success) {
-    await writeCliOutput(
-      output,
-      completeCli(cli, cliOptions, completion.data, shellWords, [
-        command,
-        following,
-      ]),
-    );
-    return 0;
-  }
   const scanImport = command === "scan" && following === "import";
   const importArgs = normalizeImportArguments(
     argv,
@@ -8412,6 +8402,7 @@ export async function main(
   );
   argv = importArgs.args;
   if (
+    !completion.success &&
     command === "scan" &&
     !scanImport &&
     (literalArgs.length ||
@@ -8456,6 +8447,18 @@ export async function main(
   const subcommand = selectedIndex === commandIndex ? undefined : following;
   const optionFields =
     selected && "options" in selected ? selected.options?.shape : undefined;
+  // The report-file option marks the exploitability operations that publish a
+  // completed report (check and run finalize).
+  const dependencyReport =
+    command === "exploitability" && !!optionFields?.["reportFile"];
+  if (completion.success) {
+    const formats = cliOutputFormats(dependencyReport, commandPath);
+    await writeCliOutput(
+      output,
+      completeCli(cli, cliOptions, completion.data, shellWords, formats),
+    );
+    return 0;
+  }
   const protocolFlag =
     ["scan", "patch", "verify-fix"].includes(command ?? "") && !scanImport
       ? "--host"
@@ -8651,10 +8654,6 @@ export async function main(
     return frameworkFlags.tokenError;
   }
   const scanCommand = command === "scan" && !scanImport;
-  // The report-file option marks the exploitability operations that publish a
-  // completed report (check and run finalize).
-  const dependencyReport =
-    command === "exploitability" && !!optionFields?.["reportFile"];
   const frameworkFlags = parseFrameworkArguments(argv, {
     scan: command === "scan",
     dependencyReport,

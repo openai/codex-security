@@ -126,13 +126,29 @@ describe("integration command dispatch", () => {
     },
   );
 
+  const scanFormats = /^toon\vjson\vyaml\vjsonl\s*$/u;
   test.each([
     ["zsh", "cs skill ls --format=json --de --json", 4, "--depth:"],
     ["zsh", "cs info --co --mcp --help --update --schema", 2, "--config:"],
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
     ["bash", "cs scan --mode", 3, "standard\vdeep"],
     ["bash", "cs exploitability check --format ht", undefined, "html"],
+    ["bash", "cs --format ht exploitability check", 2, "html"],
     ["bash", "cs info --config scan --format m", undefined, "md"],
+    ["bash", "cs --verbose --model synthetic scan . --format", 7, scanFormats],
+    [
+      "bash",
+      "codex-security --format  scan import sample.json",
+      2,
+      scanFormats,
+    ],
+    ["bash", "cs scans rerun sample-id --format", 5, scanFormats],
+    [
+      "bash",
+      "cs --token-limit 10 scans --full-output resume sample-id --format",
+      8,
+      scanFormats,
+    ],
     ["fish", "cs scans sh", undefined, "show\t"],
     ["nushell", "cs sk", undefined, '"value":"skills"'],
   ] as const)(
@@ -147,36 +163,12 @@ describe("integration command dispatch", () => {
       });
       const result = await run("--", ...words.split(" "));
       expect(result.status).toBe(0);
-      expect(result.stdout).toContain(candidate);
+      expect(result.stdout).toMatch(candidate);
       expect(result.stderr).toBe("");
       expect(await readdir(home)).toEqual([]);
       expect(await readdir(project)).toEqual([]);
     },
   );
-
-  test.each([
-    "cs --verbose --model synthetic scan . --format",
-    "codex-security --format scan import sample.json",
-    "cs scans rerun sample-id --format",
-    "cs --token-limit 10 scans --full-output resume sample-id --format",
-  ])("completes only supported scan formats in %s", async (line) => {
-    const words = line.split(" ");
-    const cursor = words.indexOf("--format") + 1;
-    words.splice(cursor, 0, "");
-    await using temp = await scopedTemporaryDirectory("cli-shell-formats-");
-    const { run } = await isolatedCli(temp.path, {
-      COMPLETE: "bash",
-      _COMPLETE_INDEX: String(cursor),
-    });
-    const result = await run("--", ...words);
-    expect(result.status).toBe(0);
-    expect(result.stdout.trimEnd().split("\v")).toEqual([
-      "toon",
-      "json",
-      "yaml",
-      "jsonl",
-    ]);
-  });
 
   test("empty completion callbacks emit the shell registration script", async () => {
     await using temp = await scopedTemporaryDirectory("cli-shell-script-");
