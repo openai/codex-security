@@ -270,44 +270,43 @@ test("a deployed revision cannot stand in for the checkout in report headers", (
   }
 });
 
-test.each(["returned", "matches", "no_match"] as const)(
-  "the terminal clears a missed MCP source after a %s lookup",
-  async (result) => {
-    const gap = "No evidence from the configured sources.";
-    const input = report([]);
-    const failed: (typeof input.searches)[number] = {
-      source: "builds",
-      tool: "MCP startup",
-      scope: [],
-      startedAt: null,
-      finishedAt: "2099-02-01T01:00:00Z",
-      result: "not_run",
-      completeness: "unavailable",
-      details: ["Startup failed."],
-      evidenceReferences: [],
-    };
-    const lookup = { ...failed, tool: "lookup", details: [] };
-    input.searches.push(
-      { ...failed, details: ["Earlier startup failure."] },
-      failed,
-      {
-        ...failed,
-        source: "deployments",
-        tool: "MCP inventory",
-        completeness: "skipped",
-        details: ["No lookup."],
-      },
-      { ...lookup, result: "unknown", completeness: "error" },
-    );
-    const batch = repositoryBatch({ ...input, limitations: [gap] });
-    const original = structuredClone(input.searches);
-    const first = terminalSummary(reviewedBatch(input.cve, batch));
-    expect(first).toContain(gap);
-    expect(first.split("builds · unavailable at startup")).toHaveLength(2);
-    expect(first).not.toContain("Earlier startup failure.");
-    expect(first).toContain("Startup failed.");
-    expect(first).toContain("deployments · skipped · No lookup.");
+test("the terminal clears a missed MCP source after a successful lookup", async () => {
+  const gap = "No evidence from the configured sources.";
+  const input = report([]);
+  const failed: (typeof input.searches)[number] = {
+    source: "builds",
+    tool: "MCP startup",
+    scope: [],
+    startedAt: null,
+    finishedAt: "2099-02-01T01:00:00Z",
+    result: "not_run",
+    completeness: "unavailable",
+    details: ["Startup failed."],
+    evidenceReferences: [],
+  };
+  const lookup = { ...failed, tool: "lookup", details: [] };
+  input.searches.push(
+    { ...failed, details: ["Earlier startup failure."] },
+    failed,
+    {
+      ...failed,
+      source: "deployments",
+      tool: "MCP inventory",
+      completeness: "skipped",
+      details: ["No lookup."],
+    },
+    { ...lookup, result: "unknown", completeness: "error" },
+  );
+  const batch = repositoryBatch({ ...input, limitations: [gap] });
+  const original = structuredClone(input.searches);
+  const first = terminalSummary(reviewedBatch(input.cve, batch));
+  expect(first).toContain(gap);
+  expect(first.split("builds · unavailable at startup")).toHaveLength(2);
+  expect(first).not.toContain("Earlier startup failure.");
+  expect(first).toContain("Startup failed.");
+  expect(first).toContain("deployments · skipped · No lookup.");
 
+  for (const result of ["returned", "matches", "no_match"] as const) {
     const later = repositoryBatch({
       ...input,
       claimEvidence: {
@@ -324,10 +323,10 @@ test.each(["returned", "matches", "no_match"] as const)(
       ],
     });
     const raw = await runPreparedAnalyzers(
-      [
-        { name: "repository", run: async () => batch },
-        { name: "repository", run: async () => later },
-      ],
+      [batch, later].map((value) => ({
+        name: "repository" as const,
+        run: async () => value,
+      })),
       input.cve,
       () => {},
       signal,
@@ -344,5 +343,5 @@ test.each(["returned", "matches", "no_match"] as const)(
     expect(raw.vulnerabilities[0]!.analyses[0]!.coverage!.searches).toEqual(
       original,
     );
-  },
-);
+  }
+});
