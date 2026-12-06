@@ -15,8 +15,15 @@ export const httpCredentialFile =
 // This classifier also runs in the standalone Git and hook processes.
 export function patchCredentialKind(
   name: string,
-): "file" | "value" | "kerberos" | undefined {
+): "file" | "absolute-file" | "value" | "kerberos" | undefined {
   if (/^KRB5(?:CCNAME|_(?:CLIENT_)?KTNAME)$/iu.test(name)) return "kerberos";
+  // Oracle accepts inline credentials or absolute paths to credential files.
+  if (
+    /^OCI_RESOURCE_PRINCIPAL_(?:RPST|PRIVATE_PEM(?:_PASSPHRASE)?)(?:_FOR_LEAF_RESOURCE)?$/iu.test(
+      name,
+    )
+  )
+    return "absolute-file";
   if (
     /^(?:(?:GIT_(?:PROXY_)?SSL|VAULT_CLIENT)_(?:KEY|CERT)|NETRC|MYSQL_TEST_LOGIN_FILE|PG(?:PASSFILE|SERVICEFILE|SSLCERT|SSLKEY))$/iu.test(
       name,
@@ -24,7 +31,7 @@ export function patchCredentialKind(
     /^(?:ANACONDA_CONFIG_TOML|ANACONDA_(?:AUTH|CLOUD)_KEYRING_PATH)$/iu.test(
       name,
     ) ||
-    /^(?:BOTO_CONFIG|CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE|GOOGLE_APPLICATION_CREDENTIALS|AZURE_CLIENT_CERTIFICATE_PATH|DATABRICKS_(?:CONFIG_FILE|OIDC_TOKEN_FILEPATH)|TERRAFORM_CONFIG|TF_CLI_CONFIG_FILE|RCLONE_CONFIG)$/iu.test(
+    /^(?:BOTO_CONFIG|CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GHA_CREDS_PATH|AZURE_CLIENT_CERTIFICATE_PATH|DATABRICKS_(?:CONFIG_FILE|OIDC_TOKEN_FILEPATH)|TERRAFORM_CONFIG|TF_CLI_CONFIG_FILE|RCLONE_CONFIG)$/iu.test(
       name,
     ) ||
     /^(?:(?:PIP|UV)_CONFIG_FILE|(?:PIP|SSL|BUNDLE_SSL)_CLIENT_CERT|P?NPM_CONFIG_(?:USER|GLOBAL)CONFIG)$/iu.test(
@@ -61,6 +68,12 @@ export function patchCredentialKind(
       name,
     ) ||
     /^(?:AWS_BEARER_TOKEN_|POETRY_PYPI_TOKEN_|TF_TOKEN_|NuGetPackageSourceCredentials_)/iu.test(
+      name,
+    ) ||
+    /(?:^|_)CREDENTIALS?_(?:(?:FULL|RELATIVE)_)?(?:URI|URL|ENDPOINT)$/iu.test(
+      name,
+    ) ||
+    /^(?:AWS_EC2_METADATA_SERVICE_ENDPOINT|GCE_METADATA_(?:HOST|ROOT|IP)|IDENTITY_(?:ENDPOINT|HEADER)|MSI_ENDPOINT)$/iu.test(
       name,
     ) ||
     /^ENDPOINT_AUTH_(?!SCHEME_)/iu.test(name) ||

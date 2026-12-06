@@ -1419,7 +1419,7 @@ async function collectCredentialPointers(
       }
       continue;
     }
-    if (kind === "file") {
+    if (kind === "file" || (kind === "absolute-file" && isAbsolute(value))) {
       // These rclone selectors request an in-memory configuration.
       if (
         variable === "RCLONE_CONFIG" &&

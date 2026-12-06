@@ -3115,6 +3115,12 @@ They strip CI credentials such as `CIRCLE_OIDC_TOKEN_V3` and Azure Pipelines'
 `SYSTEM_ACCESSTOKEN`. These filters recognize credentials by variable name
 and URL format. Values under custom names can reach checkout-selected hooks
 and clean filters. Unset custom secrets before running `patch --create-pr`.
+The CLI removes AWS container and Alibaba Cloud credential URIs, AWS and
+Google metadata endpoint overrides, and Azure managed identity endpoints and headers
+from Git delegates. With network access enabled, delegates can reach metadata
+services at known addresses. For Oracle resource principals, delegates lose
+the session token, private key and passphrase, including access to files
+selected by absolute paths.
 For credential file selectors such as `GIT_SSL_KEY`, `REGISTRY_AUTH_FILE`, and
 `AWS_WEB_IDENTITY_TOKEN_FILE`, delegates lose the selector and filesystem
 access to the selected file. The rules protect
@@ -3124,7 +3130,7 @@ the selected `CODEX_HOME`, and the Codex Security credential home.
 In the standard gcloud directory and under `CLOUDSDK_CONFIG`, the rules cover
 Application Default Credentials, `credentials.db`, `access_tokens.db`, their
 SQLite journals, and the `legacy_credentials` directory. They also cover the
-file selected by `GOOGLE_APPLICATION_CREDENTIALS`.
+files selected by `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_GHA_CREDS_PATH`.
 Databricks protection covers `~/.databrickscfg`, `~/.databricks/token-cache.json`,
 and files selected by `DATABRICKS_CONFIG_FILE` or `DATABRICKS_OIDC_TOKEN_FILEPATH`.
 GitLab CLI tokens are protected in `config.yml` under `GLAB_CONFIG_DIR`,
