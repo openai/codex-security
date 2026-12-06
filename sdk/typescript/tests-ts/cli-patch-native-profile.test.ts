@@ -20,7 +20,10 @@ import {
 } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough, Writable } from "node:stream";
-import { spawnNativeAppServer } from "./support/native-request.js";
+import {
+  nativeTestTimeoutMs,
+  spawnNativeAppServer,
+} from "./support/native-request.js";
 import { readSkillCommandOutput, runRepositoryCommand } from "../src/cli.js";
 import {
   capturePatchGitControls,
@@ -327,12 +330,19 @@ glob_scan_max_depth = 8
       callback();
     },
   });
-  const timeout = setTimeout(() => {
-    const error = new Error(`Native profile fixture timed out: ${stderr}`);
-    stream.destroy(error);
-    for (const waiter of pending.values()) waiter.reject(error);
-    child.kill();
-  }, 20_000);
+  const timeout = nativeTestTimeoutMs
+    ? setTimeout(
+        () => {
+          const error = new Error(
+            `Native profile fixture timed out: ${stderr}`,
+          );
+          stream.destroy(error);
+          for (const waiter of pending.values()) waiter.reject(error);
+          child.kill();
+        },
+        (nativeTestTimeoutMs * 2) / 3,
+      )
+    : undefined;
   try {
     let snapshotProfile: RpcMessage | undefined;
     const permissions: PatchPermissions = captured ?? {
@@ -555,34 +565,38 @@ glob_scan_max_depth = 8
   }
 }
 
-test("native patch profiles ignore inactive repository grants and remain isolated between operations", async () => {
-  const results = await Promise.allSettled([
-    resolvePatchProfile(false),
-    resolvePatchProfile(true),
-  ]);
-  const values = results.map((result) => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
-  const first = values[0]!;
-  const second = values[1]!;
-  expect(first.name).not.toBe(second.name);
-  expect(first.filesystem).not.toHaveProperty(second.administration);
-  expect(second.filesystem).not.toHaveProperty(first.administration);
-  if (process.platform === "linux") {
-    expect(first.filesystem[join(first.storage, "session")]).toBeUndefined();
-    expect(second.filesystem[join(second.storage, "session")]).toEqual({
-      ".": "deny",
+test(
+  "native patch profiles ignore inactive repository grants and remain isolated between operations",
+  async () => {
+    const results = await Promise.allSettled([
+      resolvePatchProfile(false),
+      resolvePatchProfile(true),
+    ]);
+    const values = results.map((result) => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
     });
-  }
-}, 30_000);
+    const first = values[0]!;
+    const second = values[1]!;
+    expect(first.name).not.toBe(second.name);
+    expect(first.filesystem).not.toHaveProperty(second.administration);
+    expect(second.filesystem).not.toHaveProperty(first.administration);
+    if (process.platform === "linux") {
+      expect(first.filesystem[join(first.storage, "session")]).toBeUndefined();
+      expect(second.filesystem[join(second.storage, "session")]).toEqual({
+        ".": "deny",
+      });
+    }
+  },
+  nativeTestTimeoutMs,
+);
 
 test.each([false, true])(
   "external cache restrictions follow the operator's writable roots: selected %p",
   async (selected) => {
     await resolvePatchProfile(selected, "outside");
   },
-  30_000,
+  nativeTestTimeoutMs,
 );
 
 test("patch model cannot read external Git configuration used by snapshots", async () => {
@@ -1477,7 +1491,7 @@ test.each(["administration", "direct-administration"] as const)(
     expect(["EROFS", "EACCES", "EPERM"]).toContain(output);
     await context.controls!.validate();
   },
-  30_000,
+  nativeTestTimeoutMs,
 );
 
 // The baseline snapshot precedes the model turn. Exercise a model that finds an
@@ -1525,7 +1539,7 @@ const attempts=paths.map(path=>{
       },
     );
   },
-  30_000,
+  nativeTestTimeoutMs,
 );
 
 for (const location of ["inside", "outside", "selected"] as const) {
