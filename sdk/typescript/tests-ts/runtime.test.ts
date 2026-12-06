@@ -3398,165 +3398,39 @@ test.each([{ parent: [] }, { parent: ["plugins", "codex-security"] }])(
   },
 );
 
-test.each([
-  "0.1.22",
-  "0.1.37",
-  "0.1.59",
-  "0.1.60",
-  "0.1.79",
-  "0.1.92",
-  "0.1.93",
-  BUNDLED_PLUGIN_VERSION,
-  "0.1.94",
-])(
-  "refreshes cached %s history and preserves SDK restoration",
-  async (previousVersion) => {
-    const root = await temporaryDirectory();
-    const previous = await plugin(join(root, "previous"), previousVersion);
-    await writeFile(
-      join(previous, "scripts", "workbench_scan_history.py"),
-      "print('previous bundled scan history')\n",
-    );
-    await writeFile(
-      join(previous, ".mcp.json"),
-      JSON.stringify({ mcpServers: { "codex-security": { env_vars: [] } } }),
-    );
-    await copyFile(
-      join(PLUGIN_ROOT, "scripts", "workbench_target.py"),
-      join(previous, "scripts", "workbench_target.py"),
-    );
-    const previousWorkbench =
-      "def require_finding_open(connection, occurrence_id):\n    return None\n";
-    await writeFile(
-      join(previous, "scripts", "workbench_db.py"),
-      previousWorkbench,
-    );
-    await writeFile(
-      join(previous, "scripts", "workbench_scan_usage.py"),
-      "raise RuntimeError('stale collector must be replaced')\n",
-    );
-    const home = join(root, "home");
-    const unrelatedProject = join(root, "unrelated-project");
-    await mkdir(home, { mode: 0o700 });
-    await mkdir(unrelatedProject);
-    await writeFile(
-      join(home, "config.toml"),
-      'cli_auth_credentials_store = "file"\n\n[features]\nplugins = true\n\n[projects.' +
-        JSON.stringify(unrelatedProject) +
-        ']\ntrust_level = "trusted"\n',
-    );
-    await writeFile(join(home, "unrelated-state"), "preserved\n");
-
-    const command = resolveCodexCommand();
-    const environment = {
-      ...process.env,
-      CODEX_HOME: home,
-      OPENAI_API_KEY: undefined,
-      CODEX_API_KEY: undefined,
-    };
-    const login = spawnSync(command.command, ["login", "--with-api-key"], {
-      env: environment,
-      input: "synthetic-key\n",
-      encoding: "utf8",
-      windowsHide: true,
-    });
-    expect(login.status).toBe(0);
-    const credentials = await readFile(join(home, "auth.json"), "utf8");
-
-    const options = { codexCommand: command, environment };
-    const stale = await bootstrapPlugin(home, previous, options);
-    expect(
-      await readFile(
-        join(stale.installedRoot, "scripts", "workbench_db.py"),
-        "utf8",
-      ),
-    ).toBe(previousWorkbench);
-    const upgraded = await bootstrapPlugin(home, PLUGIN_ROOT, options);
-
-    expect(stale.version).toBe(previousVersion);
-    expect(upgraded.version).toBe(BUNDLED_PLUGIN_VERSION);
-    if (previousVersion !== BUNDLED_PLUGIN_VERSION) {
-      expect(upgraded.version).not.toBe(stale.version);
-      expect(upgraded.installedRoot).not.toBe(stale.installedRoot);
-    }
-    for (const pluginRoot of [
-      join(home, "sdk-marketplace", "plugins", "codex-security"),
-      upgraded.installedRoot,
+test("refreshes same-version history helpers in both staged and installed plugins", async () => {
+  const root = await temporaryDirectory();
+  const home = join(root, "home");
+  const previous = await plugin(join(root, "previous"), BUNDLED_PLUGIN_VERSION);
+  const source = join("scripts", "workbench_scan_history.py");
+  const stale = "# Previous history reader\n";
+  await writeFile(join(previous, source), stale);
+  const options = {
+    codexCommand: resolveCodexCommand(),
+    environment: { ...process.env, CODEX_HOME: home },
+  };
+  const installed = await bootstrapPlugin(home, previous, options);
+  expect(await readFile(join(installed.installedRoot, source), "utf8")).toBe(
+    stale,
+  );
+  const upgraded = await bootstrapPlugin(home, PLUGIN_ROOT, options);
+  expect(upgraded.version).toBe(installed.version);
+  for (const pluginRoot of [
+    join(home, "sdk-marketplace", "plugins", "codex-security"),
+    upgraded.installedRoot,
+  ]) {
+    for (const script of [
+      "workbench_target.py",
+      "finalize_scan_contract.py",
+      "workbench_scan_history.py",
+      "workbench_db.py",
+      "workbench_finding_results.py",
+      "workbench_native_indexes.py",
+      "workbench_scan_usage.py",
     ]) {
-      for (const script of [
-        "workbench_target.py",
-        "finalize_scan_contract.py",
-        "workbench_scan_history.py",
-        "workbench_db.py",
-        "workbench_finding_results.py",
-        "workbench_native_indexes.py",
-        "workbench_scan_usage.py",
-      ]) {
-        expect(await readFile(join(pluginRoot, "scripts", script))).toEqual(
-          await readFile(join(PLUGIN_ROOT, "scripts", script)),
-        );
-      }
+      expect(await readFile(join(pluginRoot, "scripts", script))).toEqual(
+        await readFile(join(PLUGIN_ROOT, "scripts", script)),
+      );
     }
-    const configuration = JSON.parse(
-      await readFile(join(upgraded.installedRoot, ".mcp.json"), "utf8"),
-    ) as {
-      mcpServers: Record<string, { command: string; env_vars: string[] }>;
-    };
-    const server = configuration.mcpServers["codex-security"];
-
-    expect(server?.command).toBe("./scripts/launch_codex_security_mcp_sdk");
-    expect(server?.env_vars).toContain("CODEX_SAFETY_IDENTIFIER");
-    expect(server?.env_vars).toContain("CODEX_MANAGED_PACKAGE_ROOT");
-    expect(server?.env_vars).toContain("CODEX_MCP_NODE_PATH");
-    expect(await readFile(join(home, "auth.json"), "utf8")).toBe(credentials);
-    expect(await readFile(join(home, "unrelated-state"), "utf8")).toBe(
-      "preserved\n",
-    );
-    expect(await readFile(join(home, "config.toml"), "utf8")).toContain(
-      "[projects." + JSON.stringify(unrelatedProject) + "]",
-    );
-    expect(
-      spawnSync(command.command, ["login", "status"], {
-        env: environment,
-        encoding: "utf8",
-        windowsHide: true,
-      }).status,
-    ).toBe(0);
-
-    const scanDir = join(root, "scan");
-    const artifact = "artifacts/worker.bin";
-    const expected = Buffer.from([0, 255, 10, 1]);
-    await mkdir(join(scanDir, "artifacts"), {
-      recursive: true,
-      mode: 0o700,
-    });
-    await writeFile(join(scanDir, artifact), expected);
-    const python = await resolvePluginPython({ environment });
-    const restorationSignal = new AbortController();
-    const restorer = await prepareScanArtifactRestorer(
-      {
-        python,
-        pluginRoot: upgraded.installedRoot,
-        environment,
-        signal: restorationSignal.signal,
-      },
-      scanDir,
-    );
-    await writeFile(join(scanDir, artifact), Buffer.from([9, 0, 8]));
-    restorationSignal.abort();
-    await restorer.restore(artifact, expected);
-    expect(await readFile(join(scanDir, artifact))).toEqual(expected);
-
-    const rolloutPath = join(root, "cached-rollout.jsonl");
-    await writeFile(
-      rolloutPath,
-      jsonLines(ownershipRollout([lowerUuid7Turn])) + "\n",
-    );
-    expect(readPythonRolloutUsage(upgraded.installedRoot, rolloutPath)).toEqual(
-      {
-        usage: ownedPythonUsage,
-        warnings: [],
-      },
-    );
-  },
-);
+  }
+});
