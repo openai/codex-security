@@ -1770,12 +1770,13 @@ export class CodexSecurity {
         ? basename(inputs.repository)
         : undefined,
     );
-    return await this.#preflightInputs(inputs, options);
+    return await this.#preflightInputs(inputs, options, "scan");
   }
 
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
+    command: "scan" | "policy",
   ): Promise<ScanPreflight> {
     requireOutputOutsideRepositories(
       inputs.protectedRoots,
@@ -1807,6 +1808,9 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
+    if (command === "scan" && this.#dependencies.hostedScan === undefined) {
+      scanApprovalPolicy(configuration, notifyObserver(options, "onWarning"));
+    }
     const model = scanModelConfiguration(configuration);
     const modelProvider = scanModelProvider(configuration);
     validateScanCostLimit(
@@ -1880,7 +1884,7 @@ export class CodexSecurity {
       options.signal,
       inputs.gitMetadataPaths,
     );
-    const preflight = await this.#preflightInputs(inputs, options);
+    const preflight = await this.#preflightInputs(inputs, options, "policy");
     return {
       ...target,
       outputDir: preflight.outputDir,
@@ -2417,7 +2421,7 @@ export class CodexSecurity {
         options,
         signal,
         temporaryRoot,
-        mode === "deep",
+        mode,
       );
       const {
         runtime,
@@ -5097,7 +5101,7 @@ export class CodexSecurity {
     >,
     signal: AbortSignal,
     temporaryRoot?: string,
-    deepScan = false,
+    mode?: ScanMode,
   ): Promise<PreparedSession> {
     if (this.#activeOperation?.journalStarted)
       await this.#activeOperation.journalStarted;
@@ -5236,13 +5240,16 @@ export class CodexSecurity {
         );
       }
       const runtime = this.#runtime;
-      if (deepScan) await requireCurrentDeepScanPlugin(runtime);
+      if (mode === "deep") await requireCurrentDeepScanPlugin(runtime);
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
         runtime.codexHome,
       );
-      const approvalPolicy = scanApprovalPolicy(effectiveConfig);
+      const approvalPolicy = scanApprovalPolicy(
+        effectiveConfig,
+        mode === undefined ? undefined : notifyObserver(options, "onWarning"),
+      );
       const preflightConfig = scanPreflightCodexConfig(effectiveConfig);
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
       const providers = resolvedConfig["model_providers"];

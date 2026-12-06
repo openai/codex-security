@@ -428,12 +428,14 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
-    ["never", undefined, "never"],
-    ["on-request", "never", "never"],
-    ["never", "on-request", "on-request"],
+    ["never", undefined, "never", undefined],
+    ["on-request", "never", "never", undefined],
+    ["never", "on-request", "on-request", undefined],
+    ["invalid", undefined, "on-request", "effective configuration"],
+    ["never", "invalid", "on-request", 'selected profile "review"'],
   ] as const)(
     "preserves approvals from root %s and profile %s in the thread and recipe",
-    async (root, selected, expected) => {
+    async (root, selected, expected, warningLocation) => {
       const codexOverrides: JsonObject = { approval_policy: root };
       if (selected) {
         codexOverrides["profile"] = "review";
@@ -442,7 +444,15 @@ describe("CodexSecurity orchestration", () => {
       await using start = captureScanStart(await scanDirectories(), {
         codexOverrides,
       });
-      const { thread, recipe, codex } = await start.run();
+      const warnings: string[] = [];
+      const { thread, recipe, codex } = await start.run({
+        onWarning: (message) => {
+          if (message.includes("approval_policy")) warnings.push(message);
+        },
+      });
+      expect(warnings).toEqual(
+        warningLocation ? [expect.stringContaining(warningLocation)] : [],
+      );
       expect(thread.approvalPolicy).toBe(expected);
       expect(codex.config?.["approval_policy"]).toBe(expected);
       expect(recipe?.["config"]).toMatchObject({ approval_policy: expected });

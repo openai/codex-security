@@ -35,12 +35,7 @@ afterEach(cleanup);
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-async function dryRun(
-  input: Fixture,
-  flags: string[] = [],
-  environment: NodeJS.ProcessEnv = { CODEX_HOME: join(input.root, "ambient") },
-  error?: string,
-) {
+function preflightDependencies(input: Fixture, environment: NodeJS.ProcessEnv) {
   const env = {
     CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
     ...environment,
@@ -54,6 +49,19 @@ async function dryRun(
       { environment: env, prepareRuntime, createCodex },
       { surface: "cli" },
     );
+  return { deps, createCodex, prepareRuntime };
+}
+
+async function dryRun(
+  input: Fixture,
+  flags: string[] = [],
+  environment: NodeJS.ProcessEnv = { CODEX_HOME: join(input.root, "ambient") },
+  error?: string,
+) {
+  const { deps, createCodex, prepareRuntime } = preflightDependencies(
+    input,
+    environment,
+  );
   const { runCli, stdout, stderr } = createCliTest(main);
   const status = await runCli(
     ["scan", "-c", input.config, "--dry-run", "--json", ...flags],
@@ -217,6 +225,37 @@ test.each(["yaml", "json"])(
     expect(reference.search).toBe("");
     expect(await readFile(reference, "utf8")).toBe(contents);
     expect(reference.href).toBe(pathToFileURL(schema).href);
+  },
+);
+
+test.each(["info", "scan"])(
+  "%s warns when a selected approval policy is ignored, without breaking JSON",
+  async (command) => {
+    const profile = "review\u009b2J";
+    const input = await fixture({
+      codex: {
+        approval_policy: "never",
+        profile,
+        profiles: {
+          [profile]: {
+            approval_policy: { granular: { sandbox_approval: false } },
+          },
+        },
+      },
+    });
+    const { deps } = preflightDependencies(input, {
+      CODEX_HOME: join(input.root, "home"),
+    });
+    const args = command === "info" ? ["info"] : ["scan", "--dry-run"];
+    const { runCli, stdout, stderr } = createCliTest(main);
+    expect(await runCli([...args, "-c", input.config, "--json"], deps)).toBe(0);
+    expect(JSON.parse(stdout.text()).model).toBeString();
+    expect(stderr.text()).not.toContain("\u009b");
+    expect(
+      stderr
+        .text()
+        .match(/warning: .*approval_policy.*selected profile.*on-request/g),
+    ).toHaveLength(1);
   },
 );
 

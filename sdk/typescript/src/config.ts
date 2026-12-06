@@ -317,11 +317,21 @@ export function inlineToml(value: JsonValue): string {
 
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
+  onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
-  const configured =
-    selectedScanProfile(config)?.["approval_policy"] ??
-    config["approval_policy"];
-  return configured === "never" ? "never" : "on-request";
+  const profilePolicy = selectedScanProfile(config)?.["approval_policy"];
+  const configured = profilePolicy ?? config["approval_policy"];
+  if (configured === "never") return "never";
+  if (onWarning && configured != null && configured !== "on-request") {
+    const location =
+      profilePolicy == null
+        ? "the effective configuration"
+        : `the selected profile ${JSON.stringify(config["profile"])}`;
+    onWarning(
+      `Ignoring approval_policy in ${location}. Scans use on-request unless you select never.`,
+    );
+  }
+  return "on-request";
 }
 
 /** @internal */
