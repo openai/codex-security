@@ -14935,6 +14935,7 @@ async function publishPatchBranch(
         [
           "push",
           "--no-signed",
+          "--no-follow-tags",
           skipSubmoduleCheck
             ? "--recurse-submodules=no"
             : "--recurse-submodules=check",

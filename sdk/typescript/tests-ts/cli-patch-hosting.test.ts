@@ -2002,6 +2002,7 @@ if (action === "get") process.stdout.write(${JSON.stringify(`username=${username
                 expect(args).toEqual([
                   "push",
                   "--no-signed",
+                  "--no-follow-tags",
                   "--recurse-submodules=check",
                   `--force-with-lease=refs/heads/${branch}:`,
                   "origin",
@@ -2012,6 +2013,7 @@ if (action === "get") process.stdout.write(${JSON.stringify(`username=${username
                   [
                     "push",
                     "--no-signed",
+                    "--no-follow-tags",
                     "--recurse-submodules=check",
                     `--force-with-lease=refs/heads/${branch}:`,
                     remote,
