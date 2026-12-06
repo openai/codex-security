@@ -274,8 +274,9 @@ test.each([
   ["deep", "turn.failed"],
   ["deep", "transport error"],
   ["deep", "incomplete EOF"],
+  ["deep", "cleanup failure"],
 ] as const)(
-  "retains a resumable %s scan's diagnostics after %s",
+  "retains a running %s scan's diagnostics after %s",
   async (mode, interruption) => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
@@ -305,7 +306,7 @@ test.each([
       yield { type: "thread.started", thread_id: threadId };
       yield { type: "turn.started" };
       if (interruption === "transport error") throw new Error(networkFailure);
-      if (interruption === "turn.failed")
+      if (interruption === "turn.failed" || interruption === "cleanup failure")
         yield { type: "turn.failed", error: { message: networkFailure } };
     }
     async function runStreamed(prompt: string) {
@@ -350,6 +351,8 @@ test.each([
             recipe: { repository, target: { kind: "repository", paths: [] } },
             contract: { target: { allowedKinds: ["git_revision"] } },
           };
+        if (args[0] === "fail-scan" && interruption === "cleanup failure")
+          throw new Error("database is locked");
         if (args[0] === "get-scan")
           return {
             scan: {
@@ -365,7 +368,8 @@ test.each([
       const result = client.run(repository, {
         mode,
         outputDir: scanDir,
-        ...(mode === "deep" && { resumeScanId: scanId }),
+        ...(mode === "deep" &&
+          interruption !== "cleanup failure" && { resumeScanId: scanId }),
         retainRolloutSessions: true,
       });
       await expect(result).rejects.toThrow(
@@ -378,10 +382,12 @@ test.each([
       for (const command of [
         "complete-scan",
         "cancel-scan",
-        "fail-scan",
         "finalize-scan-usage",
       ])
         expect(commands).not.toContain(command);
+      expect(commands.includes("fail-scan")).toBe(
+        interruption === "cleanup failure",
+      );
       const index = await readRolloutSessionIndex(scanDir, scanId);
       const segments = index?.sessions.find(
         (entry) => entry.threadId === threadId,

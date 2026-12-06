@@ -4472,7 +4472,7 @@ export class CodexSecurity {
           }),
         ).catch(() => null);
         if (saved?.["scanId"] === activeScan.id) {
-          await saveRollouts?.(savedScan ?? saved);
+          savedScan ??= saved;
           failure = new ScanInterruptedError(
             `${errorMessage(failure)}\nResume when connected: codex-security scans resume ${activeScan.id}`,
             scanDir,
@@ -4518,9 +4518,10 @@ export class CodexSecurity {
                 : snapshot?.cost),
           );
           activeScan = null;
-          await saveRollouts?.(stopped);
+          savedScan = stopped?.["scan"] ?? savedScan;
         } catch {}
       }
+      await saveRollouts?.(savedScan);
       stopHeadDriftMonitor?.();
       if (runPostScan !== null && !signal.aborted) {
         scanProgressTracker?.stop();
@@ -7229,7 +7230,7 @@ async function stopRegisteredScan(
   canceled: boolean,
   error: unknown,
   cost?: Readonly<ScanCost> | ReturnType<typeof measuredScanCost>,
-): Promise<unknown> {
+): Promise<JsonObject | undefined> {
   const cleanupOptions = { ...activeScan.options, signal: undefined };
   const costArgs = cost ? ["--cost-json", JSON.stringify(cost)] : [];
   if (canceled) {
@@ -7244,7 +7245,7 @@ async function stopRegisteredScan(
       const results = stopped["results"];
       if (isRecord(results) && results["scanId"] === activeScan.id) {
         notifyScanLifecycle(options, results, true);
-        return results;
+        return { scan: results };
       }
       observeSettledScan(options, activeScan);
       return;
@@ -7265,7 +7266,7 @@ async function stopRegisteredScan(
     ...costArgs,
   ]);
   notifyScanLifecycle(options, failed["scan"], true);
-  return failed["scan"];
+  return failed;
 }
 
 function observeSettledScan(
