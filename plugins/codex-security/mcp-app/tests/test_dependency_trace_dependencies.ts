@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  dependencyEvidence,
+  isDependencyManifest,
+} from "../src/dependency-trace/dependencies.ts";
+
+test("direct npm dependency maps yield a citation in the consuming manifest", () => {
+  const source = "apps/viewer/package.json";
+  const name = "@example/codec";
+  for (const key of [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+  ]) {
+    const manifest = { scripts: { [name]: "test" }, [key]: { [name]: "^1" } };
+    assert.deepEqual(
+      dependencyEvidence(JSON.stringify(manifest, null, 2), source, name),
+      [
+        {
+          source,
+          line: 6,
+          step: {
+            from: { kind: "file", name: source },
+            relation: "depends_on",
+            to: { kind: "package", name, scope: source },
+          },
+        },
+      ],
+    );
+  }
+});
+
+test("compact manifests identify packages by key and deduplicate across dependency maps", () => {
+  const json =
+    '{"devDependencies":{"codec":"^1"},"dependencies":{"codec":"2","other":"1"}}';
+  for (const name of ["codec", "other"]) {
+    const facts = dependencyEvidence(json, "package.json", name);
+    assert.deepEqual(
+      facts.map((fact) => [fact.line, fact.step.to?.name, fact.step.to?.scope]),
+      [[1, name, "package.json"]],
+    );
+  }
+});
+test("line citations follow effective JSON keys, including escaped and duplicate names", () => {
+  const contents = [
+    '{"dependencies":{"codec":"1"},',
+    '"description":"examples like {\\"codec\\":null}",',
+    '"dependencies":{"codec":"2",',
+    '"\\u0063odec":',
+    '"^3"},',
+    '"nested":[{"codec":"example"}]}',
+  ].join("\n");
+  const [fact] = dependencyEvidence(contents, "package.json", "codec");
+  assert.equal(fact?.line, 4);
+});
+
+test("npm evidence requires a direct dependency key and a strict manifest", () => {
+  for (const contents of [
+    '{"name":"codec","description":"depends on codec","scripts":{"codec":"codec"}}',
+    '{"packages":{"":{"dependencies":{"codec":"1"}}}}',
+    '{"overrides":{"codec":"1"},"dependencies":{"other":"npm:codec@^2","codec-extra":"3"}}',
+    '{"dependencies":{"codec":"npm:other@1"}}',
+    '{"dependencies":{"codec":"file:../other"}}',
+    '{"dependencies":{"codec":"other.tgz"}}',
+    '{"dependencies":{"codec":{"version":"1"}}}',
+    '{"dependencies":{"codec":"1"},}',
+    '{"dependencies":{"codec":"1"},"dependencies":{}}',
+    "null",
+  ]) {
+    assert.deepEqual(
+      dependencyEvidence(contents, "package.json", "codec"),
+      [],
+      contents,
+    );
+  }
+  assert.deepEqual(
+    dependencyEvidence('{"dependencies":{}}', "package.json", "constructor"),
+    [],
+  );
+  for (const file of ["package-lock.json", "README.md", "Dockerfile.txt"]) {
+    assert.equal(isDependencyManifest(file), false);
+    assert.deepEqual(
+      dependencyEvidence('{"dependencies":{"codec":"1"}}', file, "codec"),
+      [],
+    );
+  }
+});
+
+test("a build declares one package per explicit installing stage and consuming file", () => {
+  const recipe = [
+    "# syntax = docker/dockerfile:1.7",
+    "FROM debian:stable AS build",
+    "RUN apt-get install -y xz-utils ffmpeg",
+    "RUN apt-get install ffmpeg",
+    "FROM alpine",
+    "RUN apk add --no-cache ffmpeg",
+    "FROM scratch AS final",
+    "COPY --from=build /work/output /app",
+    "COPY <<EOF /example",
+    "RUN apt-get install ffmpeg",
+    "EOF",
+  ].join("\n");
+  const files = ["apps/video/Dockerfile", "tools/Containerfile"];
+  const copies = files.flatMap((file) =>
+    dependencyEvidence(recipe, file, "ffmpeg"),
+  );
+  assert.deepEqual(
+    copies,
+    files.flatMap((file) =>
+      [
+        [3, "stage build", `${file}#FROM line 2`],
+        [6, "stage at line 5", `${file}#FROM line 5`],
+      ].map(([line, name, scope]) => ({
+        source: file,
+        line,
+        step: {
+          from: { kind: "build", name, scope },
+          relation: "depends_on",
+          to: { kind: "package", name: "ffmpeg", scope },
+        },
+      })),
+    ),
+  );
+});
+
+test("only complete literal RUN instructions in a known stage yield build facts", () => {
+  for (const directive of [
+    "# RUN apt-get install ffmpeg",
+    "CMD apt-get install ffmpeg",
+    "ONBUILD RUN apt-get install ffmpeg",
+    'LABEL example="RUN apt-get install ffmpeg"',
+    "RUN echo apt-get install ffmpeg",
+    "RUN sh -c 'apt-get install ffmpeg'",
+    'RUN ["echo","apt-get install ffmpeg"]',
+    "RUN if true; then apt-get install ffmpeg; fi",
+    "RUN apt-get install ffmpeg && echo done",
+    "RUN apt-get install ffmpeg | cat",
+    "RUN apt-get install ffmpeg # optional",
+    "RUN apt-get install -s ffmpeg",
+    "RUN apt-get install ffmpeg-",
+    "RUN apt-get install ffmpeg-tools",
+    "RUN apk add $PKG ffmpeg",
+    "RUN apk add --virtual ffmpeg",
+    "COPY <<EOF /example\nRUN apt-get install ffmpeg\nEOF",
+    "RUN cat <<'EOF'\nRUN apt-get install ffmpeg\nEOF",
+    "LABEL example=\\\nRUN apt-get install ffmpeg",
+    'SHELL ["/bin/echo"]\nRUN apt-get install ffmpeg',
+    "FROM ${BASE}\nRUN apt-get install ffmpeg",
+    "An example:\n```dockerfile\nFROM debian\nRUN apt-get install ffmpeg\n```",
+  ]) {
+    assert.deepEqual(
+      dependencyEvidence("FROM debian\n" + directive, "Dockerfile", "ffmpeg"),
+      [],
+      directive,
+    );
+  }
+  assert.deepEqual(
+    dependencyEvidence("RUN apt-get install ffmpeg", "Containerfile", "ffmpeg"),
+    [],
+  );
+  assert.deepEqual(
+    dependencyEvidence(
+      "FROM debian\nRUN apt-get install ffmpeg",
+      "notes.md",
+      "ffmpeg",
+    ),
+    [],
+  );
+  assert.deepEqual(
+    dependencyEvidence(
+      "# escape=`\nFROM windows\nLABEL x=`\nRUN apt-get install ffmpeg",
+      "Dockerfile",
+      "ffmpeg",
+    ),
+    [],
+  );
+});

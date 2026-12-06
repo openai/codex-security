@@ -1,0 +1,363 @@
+import { expect, test } from "bun:test";
+import {
+  affectedByFrozenVersion,
+  frozenDependencyAdvisorySchema,
+  lookupDependencyAdvisory,
+  lookupPackageAdvisories,
+} from "../src/exploitability/advisory.js";
+import {
+  affectedSinkVersion,
+  effectiveSinks,
+  resolveSink,
+} from "../src/exploitability/analyzers/stacks/sinks.js";
+import {
+  matchesPackage,
+  parseDependencyPackage,
+} from "../src/exploitability/package.js";
+import { versionTools } from "../src/exploitability/version-tools.js";
+
+const cve = "CVE-2099-0001";
+const id = "SAMPLE-1";
+const record = {
+  id,
+  aliases: [cve],
+  summary: "Sample advisory",
+  modified: "2020-03-12T00:00:00Z",
+  details:
+    "First case.\n\nA separate condition must also hold.\n\nAffected functions: `Codec.decode`.",
+  affected: [
+    {
+      package: { ecosystem: "npm", name: "sample-codec" },
+      ranges: [
+        {
+          type: "SEMVER",
+          events: [
+            { introduced: "0" },
+            { fixed: "1.2.0" },
+            { introduced: "2.0.0" },
+            { last_affected: "2.0.1" },
+          ],
+        },
+      ],
+    },
+  ],
+};
+
+test("CVE aliases freeze the original advisory text and disjoint version events", async () => {
+  const fetcher = async (url: string) =>
+    url.endsWith(cve)
+      ? Response.json(
+          {
+            code: 5,
+            message: `Vulnerability not found, but the following aliases were: ${id} unrelated`,
+          },
+          { status: 404 },
+        )
+      : Response.json(
+          url.endsWith(id)
+            ? record
+            : { ...record, id: "unrelated", aliases: [] },
+        );
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    fetcher,
+  );
+  expect(advisories).toHaveLength(1);
+  expect(advisories[0]).toMatchObject({
+    id,
+    body: record.details,
+    modified: record.modified,
+    affected: record.affected,
+  });
+  expect(advisories[0]).not.toHaveProperty("vulnerableFunctions");
+  expect(
+    effectiveSinks({
+      format: "codex-security.sinks/v2",
+      cve,
+      advisoryDetails: advisories,
+    }),
+  ).toEqual([]);
+});
+
+test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
+  const ghsa = "GHSA-aaaa-bbbb-cccc";
+  const github = {
+    ghsa_id: ghsa,
+    cve_id: cve,
+    identifiers: [
+      { type: "GHSA", value: ghsa },
+      { type: "CVE", value: cve },
+    ],
+    html_url: `https://github.com/advisories/${ghsa}`,
+    summary: record.summary,
+    description: record.details,
+    withdrawn_at: null,
+    vulnerabilities: [
+      {
+        package: { ecosystem: "pip", name: "Sample_Codec" },
+        vulnerable_version_range: "< 1.3.0",
+        first_patched_version: "1.3.0",
+        vulnerable_functions: [],
+      },
+      {
+        package: { ecosystem: "pip", name: "other" },
+        vulnerable_version_range: "before the patch",
+      },
+    ],
+  };
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async (url, init) => {
+      if (url === `https://api.osv.dev/v1/vulns/${cve}`)
+        return new Response(null, { status: 403 });
+      const endpoint = new URL(url);
+      expect(endpoint.origin + endpoint.pathname).toBe(
+        "https://api.github.com/advisories",
+      );
+      expect(endpoint.searchParams.get("cve_id")).toBe(cve);
+      expect(init).toMatchObject({ redirect: "error", credentials: "omit" });
+      return Response.json([
+        { ...github, cve_id: "CVE-2099-0002", identifiers: [] },
+        { ...github, withdrawn_at: "2099-05-01T00:00:00Z" },
+        github,
+      ]);
+    },
+  );
+  expect(advisories).toHaveLength(1);
+  const frozen = frozenDependencyAdvisorySchema.parse(advisories[0]);
+  expect(frozen).toMatchObject({
+    id: ghsa,
+    body: github.description,
+    source: { type: "github_global_advisory" },
+    lookupErrors: [{ message: expect.stringContaining("403") }],
+  });
+  const tool = versionTools.find((t) => t.name === "is-version-affected")!;
+  const check = (version: string, pkg = "PyPI:sample-codec") =>
+    tool.run({ package: pkg, version }, [frozen]);
+  expect(check("1.2.0")).toMatchObject({
+    affected: true,
+    advisories: [{ id: ghsa, vulnerableVersionRange: "< 1.3.0" }],
+  });
+  expect(check("1.3.0")).toMatchObject({ affected: false });
+  expect(check("1.2.0", "PyPI:other")).toMatchObject({ affected: null });
+});
+
+test.each(["not found", "unreachable"])(
+  "tries GitHub when the OSV record is %s",
+  async (failure) => {
+    const attempts: string[] = [];
+    await expect(
+      lookupDependencyAdvisory(cve, undefined, async (url) => {
+        attempts.push(new URL(url).hostname);
+        if (failure === "unreachable") throw new Error("connection refused");
+        return url.endsWith("/" + cve)
+          ? Response.json({ code: 5, message: "Not found" }, { status: 404 })
+          : Response.json([]);
+      }),
+    ).rejects.toThrow(
+      failure === "unreachable"
+        ? "connection refused"
+        : "No active public advisory",
+    );
+    expect(attempts).toEqual(["api.osv.dev", "api.github.com"]);
+  },
+);
+
+test("cancellation stops lookup before fallback", async () => {
+  const controller = new AbortController();
+  const attempts: string[] = [];
+  await expect(
+    lookupDependencyAdvisory(cve, controller.signal, async (url) => {
+      attempts.push(new URL(url).hostname);
+      controller.abort(new Error("cancel lookup"));
+      throw controller.signal.reason;
+    }),
+  ).rejects.toThrow("cancel lookup");
+  expect(attempts).toEqual(["api.osv.dev"]);
+});
+
+test("an advisory binds each affected operation and version range to its own package", async () => {
+  const entry = (name: string, version: string) => ({
+    package: { ecosystem: "crates.io", name },
+    versions: [version],
+    ecosystem_specific: { affects: { functions: ["decode"] } },
+  });
+  const { advisories } = await lookupDependencyAdvisory(
+    cve,
+    undefined,
+    async () =>
+      Response.json({
+        id: cve,
+        details: "Vulnerable function: `other`",
+        affected: [entry("one", "1.0.0"), entry("two", "2.0.0")],
+      }),
+  );
+  const catalog = {
+    format: "codex-security.sinks/v2" as const,
+    cve,
+    advisoryDetails: advisories,
+  };
+  const sinks = effectiveSinks(catalog);
+  expect(
+    sinks.map((s) => [
+      s.definition.package,
+      s.definition.function,
+      affectedSinkVersion(s, "1.0.0", catalog),
+    ]),
+  ).toEqual([
+    ["one", "decode", true],
+    ["two", "decode", false],
+  ]);
+  expect(new Set(sinks.map((s) => s.definition.id)).size).toBe(2);
+});
+
+test("package matching uses a known ecosystem from either side and preserves unqualified spelling", () => {
+  const python = { name: "Sample.._Codec", ecosystem: "PyPI" };
+  const bare = { name: "sample-codec" };
+  expect(matchesPackage(python, bare)).toBe(true);
+  expect(matchesPackage(bare, python)).toBe(true);
+  expect(matchesPackage({ ...bare, ecosystem: "npm" }, python)).toBe(false);
+  expect(matchesPackage({ ...python, ecosystem: "npm" }, bare)).toBe(false);
+  expect(matchesPackage({ name: python.name }, bare)).toBe(false);
+  expect(matchesPackage(bare, { ...bare, ecosystem: "npm" })).toBe(true);
+  expect(matchesPackage(python, { ...python, ecosystem: "npm" })).toBe(false);
+});
+
+test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem", () => {
+  const sinks = (otherEcosystem: string) =>
+    effectiveSinks({
+      format: "codex-security.sinks/v2",
+      cve,
+      advisoryDetails: [
+        {
+          id,
+          url: "https://example.invalid/advisory",
+          affected: [
+            { package: { ecosystem: otherEcosystem, name: "Sample_Codec" } },
+          ],
+          vulnerabilities: [
+            {
+              package: { ecosystem: "PyPI", name: "sample-codec" },
+              vulnerable_functions: ["decode"],
+            },
+          ],
+        },
+      ],
+    });
+  expect(sinks("npm")).toEqual([]);
+  expect(sinks("PyPI")).toMatchObject([
+    { definition: { package: "Sample_Codec", function: "decode" } },
+  ]);
+});
+
+test("package lookup keeps distinct advisories and unifies aliases across pages", async () => {
+  const pkg = parseDependencyPackage("npm:sample-codec");
+  const pages: (string | undefined)[] = [];
+  const result = await lookupPackageAdvisories(
+    pkg,
+    undefined,
+    async (_url, init) => {
+      const request = JSON.parse(String(init.body));
+      expect(request.package).toEqual(pkg);
+      pages.push(request.page_token);
+      return request.page_token
+        ? Response.json({
+            vulns: [
+              { ...record, id: cve, aliases: [id] },
+              { ...record, id: "SAMPLE-2", aliases: [] },
+              { ...record, id: "withdrawn", withdrawn: "2020-04-01" },
+            ],
+          })
+        : Response.json({ vulns: [record], next_page_token: "more" });
+    },
+  );
+  expect(pages).toEqual([undefined, "more"]);
+  expect(
+    result.map(({ id, advisories }) => [id, advisories.map((a) => a.id)]),
+  ).toEqual([
+    [cve, [cve, id]],
+    ["SAMPLE-2", ["SAMPLE-2"]],
+  ]);
+  expect(() => parseDependencyPackage("npm:sample-codec@1.0.0")).toThrow(
+    "unversioned",
+  );
+});
+
+test("frozen advisories match Python distribution aliases only in their ecosystem", () => {
+  const advisories = [
+    {
+      id,
+      url: "https://example.invalid/advisory",
+      affected: [
+        {
+          package: { ecosystem: "PyPI", name: "Sample.._Codec" },
+          versions: ["1.0"],
+        },
+        {
+          package: { ecosystem: "npm", name: "sample-codec" },
+          versions: ["2.0"],
+        },
+      ],
+    },
+  ];
+  const pkg = { ecosystem: "PyPI", name: "sample-codec" };
+  expect(affectedByFrozenVersion(pkg, "1.0+cpu", advisories)).toBe(true);
+  expect(affectedByFrozenVersion(pkg, "2.0", advisories)).toBe(false);
+  expect(
+    affectedByFrozenVersion(
+      { ecosystem: "npm", name: "sample_codec" },
+      "2.0",
+      advisories,
+    ),
+  ).toBeUndefined();
+});
+
+test("a frozen PyPI version list only excludes releases it can compare", () => {
+  const pkg = { ecosystem: "PyPI", name: "example" };
+  function affected(version: string, versions: string[]) {
+    return affectedByFrozenVersion(pkg, version, [
+      {
+        id: "test-advisory",
+        url: "https://example.invalid/advisory",
+        affected: [{ package: pkg, versions }],
+      },
+    ]);
+  }
+  expect(affected("1.0.0", ["1.0"])).toBe(true);
+  expect(affected("1.0.1", ["1.0"])).toBe(false);
+  expect(affected("1.0a1", ["1.0-alpha1"])).toBe(true);
+  expect(affected("2.1.0+cpu", ["2.1.0"])).toBe(true);
+  expect(affected("2.1.0+cpu", ["2.1.0+cu121"])).toBe(false);
+  expect(affected("2.1.0+CUDA_012", ["2.1.0+cuda.12"])).toBe(true);
+  expect(affected("1.0+", ["1.0"])).toBeUndefined();
+  expect(affected("1.0+k", ["1.0+K"])).toBeUndefined();
+});
+
+test("Python sink ranges respect release boundaries and local build labels", () => {
+  function affected(version: string, range: string) {
+    const sink = {
+      id: "decode",
+      function: "decode",
+      package: "sample-codec",
+      versionScheme: "pep440",
+      affectedVersions: [range],
+      preconditions: [],
+    };
+    return affectedSinkVersion(resolveSink(sink), version, {
+      format: "codex-security.sinks/v2",
+      cve,
+      sinks: [sink],
+    });
+  }
+  expect(affected("2.1+cpu", "==2.1")).toBe(true);
+  expect(affected("2.1+cpu", ">=2.1+cpu")).toBeUndefined();
+  expect(affected("1.0rc2", ">1.0rc1,<1.1")).toBe(true);
+  expect(affected("1.0rc2", "<1.0")).toBe(false);
+  expect(affected("1.0.post1", ">1.0")).toBe(false);
+  expect(affected("1.0.poſt1", ">1.0")).toBeUndefined();
+  expect(affected("1.0+K", "==1.0+k")).toBeUndefined();
+  expect(affected("1.0.post1.dev1", "<1.0.post1")).toBe(false);
+  expect(affected("1.0.dev1", ">=1.0.dev0,<=1.0")).toBe(true);
+});
