@@ -104,7 +104,7 @@ function staticEntity(entity: TraceEntity) {
 }
 
 // Keep a single model-visible reply within the same observation count as a trace.
-const MAX_ITEMS = 128;
+export const MAX_ITEMS = 128;
 
 // Native MCP output has truncated large profile replies at about 58 KiB.
 // Leave room for the tool envelope as well as bounding the item count.

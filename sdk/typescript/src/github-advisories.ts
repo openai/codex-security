@@ -1,12 +1,10 @@
 import type { Octokit } from "@octokit/core";
-import {
-  CANONICAL_GHSA_ID,
-  githubRepositoryParts,
-} from "./github-identifiers.js";
+import { CANONICAL_GHSA_ID } from "./github-identifiers.js";
 import { CodexSecurityError } from "./errors.js";
 import {
-  githubImportHost,
-  githubImportClient,
+  connectGitHubImport,
+  githubImportRepository,
+  type GitHubRepositoryParams,
   githubImportError,
   type GitHubImportConnectionOptions,
   type GitHubImportDependencies,
@@ -30,8 +28,7 @@ export interface GitHubAdvisoryImportOptions extends GitHubImportConnectionOptio
   state?: (typeof GITHUB_ADVISORY_STATES)[number];
 }
 
-type RepositoryAdvisory = Awaited<ReturnType<typeof fetchRepositoryAdvisory>>;
-type GlobalAdvisory = Awaited<ReturnType<typeof fetchGlobalAdvisory>>;
+type Advisory = Awaited<ReturnType<typeof fetchAdvisory>>;
 
 export interface ImportedGitHubAdvisory {
   source: "github-security-advisory";
@@ -41,7 +38,7 @@ export interface ImportedGitHubAdvisory {
   ghsaId: string;
   url: string;
   /** Upstream disclosure, not proof that the selected repository is affected. */
-  advisory: RepositoryAdvisory | GlobalAdvisory;
+  advisory: Advisory;
 }
 
 /** Read repository disclosures or explicitly selected public GHSA records. */
@@ -50,12 +47,7 @@ export async function importGitHubAdvisories(
   dependencies: GitHubImportDependencies = {},
 ): Promise<ImportedGitHubAdvisory[]> {
   options.signal?.throwIfAborted();
-  const environment = dependencies.environment ?? process.env;
-  const repository = options.repository.trim();
-  const parts = githubRepositoryParts(repository);
-  if (!parts)
-    throw new CodexSecurityError("GitHub repository must be OWNER/REPO.");
-  const [owner, repo] = parts;
+  const { repository, requestParams } = githubImportRepository(options);
   const ids = [
     ...new Set(
       (options.advisoryIds ?? []).map((id) =>
@@ -86,29 +78,14 @@ export async function importGitHubAdvisories(
     throw new CodexSecurityError(
       "--github-state only filters repository lists; omit it when selecting exact GHSA IDs.",
     );
-  const host = githubImportHost(options.githubHost, environment);
-
   try {
-    const github = await githubImportClient(
-      host,
-      options,
-      dependencies,
-      environment,
-    );
-    const advisories: (RepositoryAdvisory | GlobalAdvisory)[] = [];
+    const { host, github } = await connectGitHubImport(options, dependencies);
+    const advisories: Advisory[] = [];
     if (ids.length > 0) {
       for (const id of ids) {
         options.signal?.throwIfAborted();
         advisories.push(
-          source === "global"
-            ? await fetchGlobalAdvisory(github, id, options.signal)
-            : await fetchRepositoryAdvisory(
-                github,
-                owner,
-                repo,
-                id,
-                options.signal,
-              ),
+          await fetchAdvisory(github, requestParams(), source, id),
         );
       }
     } else {
@@ -119,12 +96,10 @@ export async function importGitHubAdvisories(
         const response = await github.request(
           "GET /repos/{owner}/{repo}/security-advisories",
           {
-            owner,
-            repo,
+            ...requestParams(),
             state,
             per_page: 100,
             after,
-            request: { signal: options.signal, redirect: "error" },
           },
         );
         advisories.push(...response.data);
@@ -163,33 +138,21 @@ export async function importGitHubAdvisories(
   }
 }
 
-async function fetchRepositoryAdvisory(
+async function fetchAdvisory(
   github: Octokit,
-  owner: string,
-  repo: string,
-  id: string,
-  signal?: AbortSignal,
+  params: GitHubRepositoryParams,
+  source: "repository" | "global",
+  ghsaId: string,
 ) {
-  const response = await github.request(
-    "GET /repos/{owner}/{repo}/security-advisories/{ghsa_id}",
-    {
-      owner,
-      repo,
-      ghsa_id: id,
-      request: { signal, redirect: "error" },
-    },
-  );
-  return response.data;
-}
-
-async function fetchGlobalAdvisory(
-  github: Octokit,
-  id: string,
-  signal?: AbortSignal,
-) {
-  const response = await github.request("GET /advisories/{ghsa_id}", {
-    ghsa_id: id,
-    request: { signal, redirect: "error" },
-  });
+  const response =
+    source === "global"
+      ? await github.request("GET /advisories/{ghsa_id}", {
+          ghsa_id: ghsaId,
+          request: params.request,
+        })
+      : await github.request(
+          "GET /repos/{owner}/{repo}/security-advisories/{ghsa_id}",
+          { ...params, ghsa_id: ghsaId },
+        );
   return response.data;
 }
