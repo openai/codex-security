@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
-import type { DependencySearch } from "../src/exploitability/reachability.js";
 import {
   renderPreparedDependencyReportMarkdown,
   summarizeDependencyReport,
 } from "../src/exploitability/report/text.js";
 import { prepareDependencyReport } from "../src/exploitability/report/model.js";
 import {
+  partialSearch,
   variantReport,
   repositoryReport,
   report,
@@ -56,21 +56,6 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
     expect(render(model)).toContain("1 unresolved coverage item");
 });
 
-function partialSearch(overrides: Partial<DependencySearch>): DependencySearch {
-  return {
-    source: "repository",
-    tool: "dependency_discovery",
-    scope: [],
-    startedAt: null,
-    finishedAt: "2099-02-01T01:00:00Z",
-    result: "unknown",
-    completeness: "partial",
-    details: [],
-    evidenceReferences: [],
-    ...overrides,
-  };
-}
-
 test.each(["complete", "blocked"] as const)(
   "the terminal shows distinct partial search reasons when synthesis is %s",
   (status) => {
@@ -80,7 +65,7 @@ test.each(["complete", "blocked"] as const)(
     const issue = raw.vulnerabilities[0]!;
     issue.analyses[0]!.coverage!.searches.push(
       partialSearch({ details: [gap, detail, detail] }),
-      partialSearch({ details: [detail] }),
+      partialSearch({ source: "Registry", details: [detail] }),
       partialSearch({ completeness: "complete", details: ["Finished."] }),
       partialSearch({ tool: "resolve-services", details: [" "] }),
     );
@@ -92,6 +77,7 @@ test.each(["complete", "blocked"] as const)(
     const text = summarizeDependencyReport(prepareDependencyReport(raw));
     expect(text.split(gap)).toHaveLength(2);
     expect(text.split(detail)).toHaveLength(2);
+    expect(text).toContain("repository, Registry · " + detail);
     expect(text).toContain("resolve-services");
     expect(text).not.toContain("Finished.");
     if (status === "blocked") expect(text).toContain(raw.reason!);
