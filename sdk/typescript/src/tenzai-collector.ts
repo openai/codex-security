@@ -119,11 +119,12 @@ export function tenzaiConnection(
       "TENZAI_SERVICE_ACCOUNT_TOKEN cannot contain a NUL or line break.",
     );
   const authorization = `Bearer ${token}`;
+  const orgId = scannerEnvironmentValue(environment, "TENZAI_ORG_ID");
   const { signal, requestText } = hostedScannerHttp(dependencies, callerSignal);
   async function call(path: string, body?: object): Promise<unknown> {
-    return JSON.parse(
-      await requestText(new URL(path, origin), authorization, body),
-    );
+    const url = new URL(path, origin);
+    if (orgId) url.searchParams.set("org_id", orgId);
+    return JSON.parse(await requestText(url, authorization, body));
   }
   return { origin, signal, call };
 }

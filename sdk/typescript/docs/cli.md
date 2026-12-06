@@ -879,7 +879,9 @@ and ARN when found.
 
 Tenzai starts a paid test per selected finding on the authorized
 `scan.validation.tenzai.target_url` in the existing `application_id`.
-Set `TENZAI_SERVICE_ACCOUNT_TOKEN` in the host environment. Automatic
+Set `TENZAI_SERVICE_ACCOUNT_TOKEN` in the host environment. For a tenant
+with multiple organizations, set `TENZAI_ORG_ID` to the application's
+organization UUID. Automatic
 validation reuses accepted tests, including blocked tests. To authorize a
 replacement paid test after resolving a blocker, name the occurrence ID
 in `validate --scan`. See [Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).
@@ -1896,8 +1898,9 @@ codex-security import tenzai TEST_ID --format json > tenzai.json
 codex-security import tenzai TEST_ID --finding-id FIND-123 --format json > tenzai.json
 ```
 
-The command reads the token from `TENZAI_SERVICE_ACCOUNT_TOKEN` and reads an
-existing Test; it does not start one. See
+Set `TENZAI_SERVICE_ACCOUNT_TOKEN` and, for a tenant with multiple organizations,
+set `TENZAI_ORG_ID` to the application's organization UUID. The command reads
+an existing Test. See
 [Import Tenzai Test findings](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
 
 ## Import SonarQube Cloud issues

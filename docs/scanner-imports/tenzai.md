@@ -15,8 +15,10 @@ To have Tenzai test Codex's own findings, see
 
 Collect the findings with the CLI, or export them with the Tenzai CLI as
 described below. To collect, set `TENZAI_SERVICE_ACCOUNT_TOKEN` to a Tenzai
-access token that can read the application, then save the report in a private
-directory outside the checkout:
+access token that can read the application. For a tenant with multiple
+organizations, set `TENZAI_ORG_ID` to the UUID of the organization that owns
+the application. Run `tenzai auth org` in the Tenzai CLI to list the IDs.
+Save the report in a private directory outside the checkout.
 
 ```sh
 report_dir=$(mktemp -d "${TMPDIR:-/tmp}/tenzai.XXXXXX")

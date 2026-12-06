@@ -14,6 +14,12 @@ with `app:read` and `scan:trigger` permissions. The default API origin is
 `https://api.tenzai.io`. For another deployment, set `TENZAI_API_URL`
 in the same trusted environment. Project files cannot set either value.
 
+For a tenant with multiple organizations, set `TENZAI_ORG_ID` in the host
+environment to the UUID of the organization that owns the application. Run
+`tenzai auth org` in the [Tenzai CLI](https://github.com/TenzaiLabs/tenzai-cli)
+to list organization IDs. Codex sends the selected ID with each submission
+and poll. A tenant with one organization can omit this setting.
+
 Replace the example ID and URL in a trusted project file. `application_id`
 is the application's UUID, or the 22-character ID in its Tenzai console link
 (`/apps/APPLICATION_ID`).

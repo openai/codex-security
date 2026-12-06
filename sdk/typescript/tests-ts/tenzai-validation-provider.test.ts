@@ -339,6 +339,25 @@ test("a test still running at the deadline is deferred and polled again later", 
   expect(started(service)).toHaveLength(1);
 });
 
+test("routes submissions and evidence reads to the selected organization", async () => {
+  const orgId = "50000000-0000-4000-8000-000000000001";
+  const service = tenzai();
+  const { validate } = await fixture(service, {
+    environment: {
+      TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic",
+      TENZAI_ORG_ID: orgId,
+    },
+    fetch: (url, init) => {
+      if (url.searchParams.get("org_id") !== orgId)
+        return Promise.resolve(
+          new Response("Organization required", { status: 400 }),
+        );
+      return service.fetch(url, init);
+    },
+  });
+  expect((await validate()).disposition).toBe("reportable");
+});
+
 test.each([
   [[503, 502], "reportable", 3],
   [[503, 503, 503], "deferred", 3],

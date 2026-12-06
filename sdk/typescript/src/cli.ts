@@ -5371,7 +5371,7 @@ export async function main(
           description: "Collect selected findings of the Test.",
         },
       ],
-      hint: "Requires TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application. Save the complete --format json output for publish findings --provider tenzai. This command reads an existing Test; it does not start one.",
+      hint: "Requires TENZAI_SERVICE_ACCOUNT_TOKEN with read access to the application. For a tenant with multiple organizations, set TENZAI_ORG_ID to the application's organization UUID. Save the complete --format json output for publish findings --provider tenzai. This command reads an existing Test.",
       destructive: false,
       args: z.object({
         testId: z

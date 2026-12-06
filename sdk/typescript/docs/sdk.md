@@ -249,7 +249,8 @@ outputs, and requirements. Omit the provider to keep source-only validation.
 To test findings against a running application, pass
 `{ provider: "tenzai", tenzai: { application_id, target_url } }`
 with an existing application UUID, an authorized target URL and
-`TENZAI_SERVICE_ACCOUNT_TOKEN` set. A call can wait up to `wait_minutes`
+`TENZAI_SERVICE_ACCOUNT_TOKEN` set. For a tenant with multiple organizations,
+set `TENZAI_ORG_ID` to the application's organization UUID. A call can wait up to `wait_minutes`
 for the test to finish. A blocked test retains its receipt. To authorize
 a paid restart, specify its occurrence ID in the CLI's `validate --scan`
 command. See [Tenzai validation](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md).

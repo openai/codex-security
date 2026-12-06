@@ -96,6 +96,20 @@ test("selects findings by display ID or UUID in the requested order", async () =
   expect(report).toMatchObject({ findingCount: 2, total: 2 });
 });
 
+test("routes the test lookup and each findings page to the selected organization", async () => {
+  const orgId = "50000000-0000-4000-8000-000000000001";
+  const rows = Array.from({ length: 101 }, (_, index) => finding(index + 1));
+  const service = tenzai(rows);
+  const report = await collectTenzaiFindings(
+    { testId },
+    { ...service, environment: { ...environment, TENZAI_ORG_ID: orgId } },
+  );
+  expect(report.findingCount).toBe(101);
+  expect(service.requests).toHaveLength(3);
+  for (const { url } of service.requests)
+    expect(url.searchParams.get("org_id")).toBe(orgId);
+});
+
 test("rejects a selected finding the Test does not contain", async () => {
   await expect(
     collectTenzaiFindings(
