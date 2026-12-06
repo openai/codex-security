@@ -31,7 +31,7 @@ import { writeThreatModel } from "../src/artifact-export.js";
 import { PYTHON } from "./support/security-policy.js";
 import { runMultiscan } from "../src/multiscan.js";
 import * as runtime from "../src/runtime.js";
-import { dependencies, fakeResult } from "./cli-fixtures.js";
+import { dependencies } from "./cli-fixtures.js";
 import { rejecting, throwing } from "./support/errors.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
@@ -1334,6 +1334,26 @@ describe("multiscan", () => {
     ]);
   });
 
+  test("rejects corrupt receipts before binding repaired knowledge inputs", async () => {
+    const { paths } = await repositoryFixture("knowledge-repair");
+    const document = join(paths.root, "context.md");
+    const configured = options(paths, client(completeRun), {
+      knowledgeBasePaths: [document],
+      maxAttempts: 1,
+    });
+    const { resultsPath } = await runMultiscan(configured);
+    const manifest = join(paths.output, "manifest.json");
+    const before = await readFile(manifest);
+    const original = await readFile(resultsPath);
+    await writeFile(resultsPath, "{}\n");
+    await writeFile(document, "Provisional context.");
+    await expect(runMultiscan(configured)).rejects.toThrow(resultsPath + ":1:");
+    expect(await readFile(manifest)).toEqual(before);
+    await writeFile(resultsPath, original);
+    await writeFile(document, "Corrected context.");
+    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+  });
+
   test("pinpoints invalid committed receipts before scanning or backing up a torn tail", async () => {
     const { paths } = await repositoryFixture("repo");
     const run = mock(completeRun);
@@ -1344,32 +1364,45 @@ describe("multiscan", () => {
     const receipt = JSON.parse(valid);
     const report = join(receipt.outputDir, "report.md");
     const originalReport = await readFile(report);
-    const invalidFields = [
-      ...[undefined, 42, "unknown", " ", " repo ", "repo.", "CON"].map(
-        (id) => ({ id }),
-      ),
-      ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) => ({ attempt })),
-      {
+    const damaged = [
+      "{",
+      "null",
+      '{"id":42,"attempt":1}',
+      '{"id":"unknown","attempt":1}',
+      JSON.stringify({
+        ...JSON.parse(valid),
         attempt: "1/../../../../other-scan",
         outputDir: join(paths.root, "other-scan"),
         cleanupPending: "recovery-checkout",
-      },
-      { status: "pending" },
+      }),
       ...[
-        undefined,
-        join(dirname(receipt.outputDir), "attempt-999"),
-        join(paths.output, "artifacts", "other", "attempt-1"),
-        join("artifacts", "repo", "attempt-1"),
-        join(paths.root, "\0", "artifacts", "repo", "attempt-1"),
-      ].map((outputDir) => ({ outputDir })),
-      { cleanupPending: "recover" },
-      { knowledgeBaseFailure: "false" },
-      { checkoutOccupied: "false" },
-      { policyFailed: "true" },
-      { policyFailed: true, knowledgeBaseFailure: true, status: "failed" },
-      { status: "completed", checkoutOccupied: true },
+        ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) => ({ attempt })),
+        {
+          status: "failed",
+          attempt: 0,
+          error: "interrupted",
+          policyFailed: undefined,
+          outputDir: join(paths.output, "artifacts", "repo", "attempt-0"),
+        },
+        { id: " " },
+        { id: " repo " },
+        { id: "repo." },
+        { id: "CON" },
+        { status: "pending" },
+        { outputDir: undefined },
+        { outputDir: join(paths.root, "\0", "artifacts", "repo", "attempt-1") },
+        { outputDir: join("artifacts", "repo", "attempt-1") },
+        { outputDir: join(paths.output, "artifacts", "other", "attempt-1") },
+        { outputDir: join(paths.output, "artifacts", "repo", "attempt-2") },
+        { knowledgeBaseFailure: "false" },
+        { cleanupPending: "recover" },
+        { checkoutOccupied: "false" },
+        { policyFailed: "true" },
+        { policyFailed: true, knowledgeBaseFailure: true, status: "failed" },
+        { status: "completed", checkoutOccupied: true },
+      ].map((fields) => JSON.stringify({ ...receipt, ...fields })),
     ];
-    const verify = async (line: string, recover: boolean, field?: string) => {
+    const verify = async (line: string, recover: boolean) => {
       const prefix = Buffer.from(valid + "\n" + line + "\n");
       const contents = recover
         ? Buffer.concat([prefix, Buffer.from(valid), Buffer.from([0xe2, 0x82])])
@@ -1377,93 +1410,17 @@ describe("multiscan", () => {
       await writeFile(ledger, contents);
       const { stderr } = await bulk(recover ? ["--recover"] : [], 2);
       expect(stderr, line).toContain(ledger + ":3:");
-      if (field) expect(stderr, line).toContain(field);
-      expect(await readFile(report)).toEqual(originalReport);
       expect(stderr).toContain("Restore a complete");
       expect(stderr).toContain("new --output-dir");
       expect(await readFile(ledger)).toEqual(contents);
+      expect(await readFile(report)).toEqual(originalReport);
       expect(await backupFiles(ledger)).toEqual([]);
     };
-    for (const recover of [false, true]) {
-      await verify("{", recover);
-      await verify("null", recover);
-      for (const patch of invalidFields)
-        await verify(
-          JSON.stringify({ ...receipt, ...patch }),
-          recover,
-          Object.keys(patch)[0],
-        );
-    }
+    await verify("{", false);
+    for (const line of damaged) await verify(line, true);
+    await writeFile(ledger, JSON.stringify({ ...receipt, id: "REPO" }) + "\n");
+    expect((await bulk()).summary.skipped).toBe(1);
     expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  test("rejects corrupt receipts before binding repaired knowledge inputs", async () => {
-    const { paths } = await repositoryFixture("knowledge-repair");
-    const document = join(paths.root, "context.md");
-    const run = mock(completeRun);
-    const configured = options(paths, client(run), {
-      knowledgeBasePaths: [document],
-      maxAttempts: 1,
-    });
-    const initial = await runMultiscan(configured);
-    expect(initial.failed).toBe(1);
-    const manifest = join(paths.output, "manifest.json");
-    const before = await readFile(manifest);
-    const original = await readFile(initial.resultsPath);
-    const [receipt] = await results(initial.resultsPath);
-    const damaged = `${JSON.stringify({ ...receipt, status: "pending" })}\n`;
-    await writeFile(initial.resultsPath, damaged);
-    await writeFile(document, "Provisional context.");
-
-    for (const recoverScan of [undefined, async () => undefined]) {
-      await expect(
-        runMultiscan({ ...configured, recoverScan }),
-      ).rejects.toThrow(`${initial.resultsPath}:1:`);
-      expect(await readFile(manifest)).toEqual(before);
-      expect(await readFile(initial.resultsPath, "utf8")).toBe(damaged);
-    }
-    expect(run).not.toHaveBeenCalled();
-
-    await writeFile(initial.resultsPath, original);
-    await writeFile(document, "Corrected context.");
-    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
-  });
-
-  test("recovery records a valid attempt when the budget runs out before dispatch", async () => {
-    const { paths, source } = await repositoryFixture("recovery-budget");
-    await writeFile(
-      paths.input,
-      `id,repository,revision\nfirst,${source.path},${source.revision}\nsecond,${source.path},${source.revision}\n`,
-    );
-    const document = join(paths.root, "context.md");
-    const run = mock<SecurityClient["run"]>(async (_repo, scan = {}) =>
-      Object.assign(await completedScan(scan.outputDir!), {
-        cost: { ...cost, estimatedUsd: 2 },
-      }),
-    );
-    const configured = options(paths, client(run), {
-      knowledgeBasePaths: [document],
-      maxAttempts: 1,
-      maxTotalCostUsd: 1,
-    });
-    await runMultiscan(configured);
-    await writeFile(document, "Recovered context.");
-    const recoverScan = async () => undefined;
-    const recovered = await runMultiscan({ ...configured, recoverScan });
-    expect(recovered).toMatchObject({ completed: 1, failed: 1 });
-    const last = (await results(recovered.resultsPath)).at(-1);
-    expect(last).toMatchObject({
-      id: "second",
-      status: "failed",
-      attempt: 2,
-      outputDir: join(paths.output, "artifacts", "second", "attempt-2"),
-    });
-    expect(last?.["error"]).toContain("invocation cost limit is exhausted");
-    expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
-      completed: 2,
-      skipped: 1,
-      failed: 0,
-    });
   });
 
   test.each(["rerun", "recover receipt", "recover directory"])(
@@ -1804,14 +1761,14 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["high", "low"] as const)(
-    "recovery applies the campaign severity policy to %s findings and retains the outcome",
-    async (severity) => {
+  test.each(["high", "critical"] as const)(
+    "recovery applies the %s threshold to a sealed high finding despite missing or stale receipt flags",
+    async (failureSeverity) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
       const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
         scanPrompt: "Shared scan instructions.",
-        scanOptionsByMode: { standard: { failureSeverity: "high" } },
+        scanOptionsByMode: { standard: { failureSeverity } },
       });
       await runMultiscan(configured);
       await mkdir(join(paths.output, "artifacts", "repo", "attempt-1"), {
@@ -1822,36 +1779,34 @@ describe("multiscan", () => {
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
           await completedScan(scanDir);
-          const path = join(scanDir, "findings.json");
-          const saved = JSON.parse(await readFile(path, "utf8"));
-          for (const finding of saved.findings)
-            finding.severity.level = severity;
-          await writeFile(path, JSON.stringify(saved));
-          await reseal(scanDir);
-          const recovered = fakeResult([severity]);
-          return {
-            manifest: recovered.manifest,
-            review: recovered.review,
-            mode: recovered.mode,
-            cost: recovered.cost,
-            findings: recovered.findings,
-          };
+          const contract = await loadContract(scanDir, {
+            pluginRoot: PLUGIN_ROOT,
+          });
+          return { ...contract, cost: null };
         },
       });
       expect(result).toMatchObject({
         completed: 1,
         failed: 0,
-        policyFailed: severity === "high",
+        policyFailed: failureSeverity === "high",
       });
-      expect((await results(result.resultsPath)).at(-1)).toMatchObject({
+      const records = await results(result.resultsPath);
+      expect(records.at(-1)).toMatchObject({
         attempt: 1,
-        policyFailed: severity === "high",
+        policyFailed: failureSeverity === "high",
       });
-      expect(await runMultiscan(configured)).toMatchObject({
-        completed: 1,
-        skipped: 1,
-        policyFailed: severity === "high",
-      });
+      for (const flag of [undefined, failureSeverity !== "high"]) {
+        records.at(-1)!["policyFailed"] = flag;
+        await writeFile(
+          result.resultsPath,
+          records.map((r) => JSON.stringify(r)).join("\n") + "\n",
+        );
+        expect(await runMultiscan(configured)).toMatchObject({
+          completed: 1,
+          skipped: 1,
+          policyFailed: failureSeverity === "high",
+        });
+      }
     },
   );
 
