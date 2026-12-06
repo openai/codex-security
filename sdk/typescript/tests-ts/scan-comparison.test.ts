@@ -21,7 +21,7 @@ import { resolveCodexCommand, runCodexCommand } from "../src/runtime.js";
 import { type JsonObject } from "../src/config.js";
 import * as providerProfiles from "../src/provider-profile.js";
 import {
-  comparisonForScan,
+  comparisonsForScans,
   comparisonEnvironment,
   matchCompletedScan,
   matchScanFindings,
@@ -1642,6 +1642,14 @@ describe("semantic scan comparison", () => {
     );
   });
 
+  test("rejects a collection supplied in place of an empty scan", async () => {
+    const input = { before: new Set(), after: [newB] };
+    // @ts-expect-error A JavaScript caller can supply a collection without array methods.
+    await expect(matchScanFindings(input)).rejects.toThrow(
+      "findings must be arrays",
+    );
+  });
+
   test("allows cross-history uncertainty without relaxing two-scan matching", async () => {
     const input: ScanComparisonInput = {
       before: [
@@ -1680,17 +1688,14 @@ describe("semantic scan comparison", () => {
       ],
       uncertain: modelResponse.uncertain,
     });
-    expect(comparisonForScan(response, [input.before[0]!])).toEqual({
-      matches: response.matches,
-      uncertain: [],
-    });
-    expect(comparisonForScan(response, [input.before[1]!])).toEqual({
-      matches: [],
-      uncertain: modelResponse.uncertain,
-    });
-    expect(() => comparisonForScan(response, input.before)).toThrow(
-      "conflicting confirmed and uncertain findings",
-    );
+    const scans = input.before.map((finding) => ({ findings: [finding] }));
+    expect(comparisonsForScans(response, scans)).toEqual([
+      { matches: response.matches, uncertain: [] },
+      { matches: [], uncertain: modelResponse.uncertain },
+    ]);
+    expect(() =>
+      comparisonsForScans(response, [{ findings: input.before }]),
+    ).toThrow("conflicting confirmed and uncertain findings");
   });
 
   test("honors confirmed historical groups and preserves distinct related findings", async () => {
