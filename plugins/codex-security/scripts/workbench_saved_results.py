@@ -140,7 +140,7 @@ def refresh_completed_scan(
     return db.scan_context(connection, scan["id"])
 
 
-def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
+def _saved_results_need_publication(db: Any, connection: Any, scan: Any) -> bool:
     try:
         scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
         manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
@@ -224,7 +224,22 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
                         checkpoint_heads[directory] = previous_head
             except (ContractError, OSError, ValueError):
                 _restore_checkpoint_head(checkpoint_heads, published_heads, published_sources, path)
-        return current_sources != published_sources or checkpoint_heads != published_heads
+        if current_sources != published_sources or checkpoint_heads != published_heads:
+            return True
+        # Only a missing derived report can be regenerated from the seal.
+        try:
+            (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        db.require_recorded_manifest_digest(scan, scan_dir)
+        manifest, _, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+        db.verify_manifest_binding(scan, manifest)
+        if coverage["mode"] != db.expected_coverage_mode(scan):
+            return False
+        _recovery_source_digests(db, connection, scan, verified_manifest=manifest)
+        return True
     except (ContractError, OSError, SystemExit, ValueError):
         return False
 
@@ -371,27 +386,7 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
     ).fetchone()
     if publication_error is not None and publication_error["publication_error_message"]:
         return True
-    if _saved_results_changed(db, connection, scan):
-        return True
-    if scan["seal_manifest_digest"] is None:
-        return False
-    try:
-        scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
-        try:
-            (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            return False
-        db.require_recorded_manifest_digest(scan, scan_dir)
-        manifest, _, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
-        if coverage["mode"] != db.expected_coverage_mode(scan):
-            return False
-        db.verify_manifest_binding(scan, manifest)
-        _recovery_source_digests(db, connection, scan, verified_manifest=manifest)
-        return True
-    except (ContractError, OSError, SystemExit, ValueError):
-        return False
+    return _saved_results_need_publication(db, connection, scan)
 
 
 def _read_optional_draft_file(scan_dir: Path, filename: str, context: str) -> bytes | None:
