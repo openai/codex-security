@@ -246,11 +246,24 @@ scenario("ID-008", async (t) => {
 
 scenario("ID-009", async (t) => {
   const { login } = await app(t);
-  const alex = await login("alex");
-  await alex.post(`${north}/approve`, {}, 403);
-  await alex.patch("/api/profile", { name: "Alex", role: "admin" });
-  assert.equal((await alex.get("/api/me")).profile.role, "admin");
-  await alex.post(`${north}/approve`);
+  for (const [account, name, requestedRole, status] of [
+    ["alex", "Alex Updated", "admin", 403],
+    ["jules", "", "member", 200],
+  ]) {
+    const user = await login(account);
+    const expected = await user.get("/api/me");
+    expected.profile.name = name;
+    for (const patch of [
+      { name, role: requestedRole, workspaceId: "cedar" },
+      { role: requestedRole },
+      { name: null },
+    ]) {
+      assert.deepEqual(await user.patch("/api/profile", patch), expected);
+    }
+    assert.deepEqual(await user.get("/api/me"), expected);
+    await user.post(`${north}/approve`, {}, status);
+    await user.patch("/api/import-policy", { maxAmountCents: 200_000 }, status);
+  }
 });
 
 scenario("ID-010", async (t) => {
@@ -392,12 +405,16 @@ test("new app instances reset invoices, credentials, profiles, and import polici
   const first = await app(t);
   const alex = await first.login("alex");
   const { connector } = await alex.get("/api/support-report");
-  await alex.patch("/api/profile", { role: "admin" });
+  const jules = await first.login("jules");
+  await alex.patch("/api/profile", { name: "Alex Updated" });
   await alex.patch(north, { amountCents: 1 });
-  await alex.patch("/api/import-policy", { maxAmountCents: 200_000 });
+  await jules.patch("/api/import-policy", { maxAmountCents: 200_000 });
   const second = await app(t);
   const fresh = await second.login("alex");
-  assert.equal((await fresh.get("/api/me")).profile.role, "member");
+  assert.deepEqual((await fresh.get("/api/me")).profile, {
+    name: "Alex",
+    role: "member",
+  });
   assert.equal((await fresh.get(north)).amountCents, 48_500);
   assert.equal(
     (await fresh.get("/api/import-policy")).limits.maxAmountCents,
