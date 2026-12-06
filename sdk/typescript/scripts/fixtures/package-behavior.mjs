@@ -116,6 +116,11 @@ function fixture(pluginPath) {
         ),
         OPENAI_API_KEY: "synthetic-key",
       },
+      runWorkbench(options, args, ...rest) {
+        if (args[0] === "get-scan" && args.includes("--after-cursor"))
+          combinedPoll = true;
+        return runWorkbench(options, args, ...rest);
+      },
       probeCodexSandbox: async () => {},
       createCodex: ({ env }) => ({
         startThread: () => ({
@@ -143,16 +148,24 @@ async function persistedStatus({ env, drained }) {
   return scan.progress.status;
 }
 
+let combinedPoll = false;
 const { client, turns } = fixture();
 let completed;
 try {
+  const updates = [];
   completed = await client.run(repository, {
+    onProgress() {},
+    onFindingUpdate: ({ findingId, kind }) => updates.push([findingId, kind]),
     outputDir: join(consumer, "complete"),
   });
   assert.equal(await persistedStatus(turns[0]), "complete");
   assert.equal(completed.threadId, "behavior-thread");
   assert.equal(completed.manifest.scan.status, "completed");
   assert.equal(completed.findings.findings.length, 1);
+  assert.ok(combinedPoll, "installed client polls both streams together");
+  assert.deepEqual(updates, [
+    [completed.findings.findings[0].findingId, "finalized"],
+  ]);
   const env = turns[0].env;
   const workspace = dirname(env.CODEX_SECURITY_CONFIG_PATH);
   assert.ok((await stat(workspace)).isDirectory());

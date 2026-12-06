@@ -994,10 +994,34 @@ describe("CodexSecurity orchestration", () => {
     },
   );
 
+  function reviewedPage(cursor: number) {
+    return {
+      scanId: "scan_example_001",
+      hasMore: false,
+      nextCursor: 1,
+      updates:
+        cursor === 0
+          ? [
+              {
+                cursor: 1,
+                kind: "reviewed",
+                findingId: "reviewed-finding",
+                title: "Reviewed finding",
+                severity: "low",
+                summary: "Reviewed",
+                validation: "Source review",
+                locations: [],
+              },
+            ]
+          : [],
+    };
+  }
+
   test.each([
     ["legacy", "standard", true],
     ["legacy", "refs", false],
     ["legacy", "deep", false],
+    ["journal", "refs", true],
     ["current", "refs", true],
     ["current", "deep", true],
     ["unreadable", "refs", false],
@@ -1008,6 +1032,8 @@ describe("CodexSecurity orchestration", () => {
       const pluginRoot = await copyCredentialTestPlugin(root);
       const manifestPath = join(pluginRoot, ".codex-plugin/plugin.json");
       const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      if (version === "journal")
+        delete manifest.codexSecurity.progressFindingUpdates;
       manifest.codexSecurity.standardFindingUpdates = 1;
       if (version === "legacy") delete manifest.codexSecurity.findingUpdates;
       else manifest.codexSecurity.findingUpdates = 1;
@@ -1031,6 +1057,7 @@ describe("CodexSecurity orchestration", () => {
         mock<NonNullable<ScanOptions["onFindingUpdate"]>>();
       const onWarning = mock();
       const reads: number[] = [];
+      const combinedReads: string[][] = [];
       await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         prepareRuntime: async () => {
@@ -1039,30 +1066,13 @@ describe("CodexSecurity orchestration", () => {
           return runtime;
         },
         runWorkbench: async (_options, args, input) => {
+          if (args[0] === "get-scan" && args.includes("--after-cursor"))
+            combinedReads.push([...args]);
           if (args[0] !== "list-finding-updates")
             return mockWorkbench(args, input);
           const cursor = Number(args[args.indexOf("--after-cursor") + 1]);
           reads.push(cursor);
-          return {
-            scanId: "scan_example_001",
-            hasMore: false,
-            nextCursor: 1,
-            updates:
-              cursor === 0
-                ? [
-                    {
-                      cursor: 1,
-                      kind: "reviewed",
-                      findingId: "reviewed-finding",
-                      title: "Reviewed finding",
-                      severity: "low",
-                      summary: "Reviewed",
-                      validation: "Source review",
-                      locations: [],
-                    },
-                  ]
-                : [],
-          };
+          return reviewedPage(cursor);
         },
         createCodex: codexFactory(async () => {
           expect(onFindingUpdate).toHaveBeenCalledTimes(supported ? 1 : 0);
@@ -1073,11 +1083,13 @@ describe("CodexSecurity orchestration", () => {
         client.run(repository, {
           mode: kind === "deep" ? "deep" : "standard",
           target,
+          onProgress: version === "journal" ? () => {} : undefined,
           onFindingUpdate,
           onWarning,
         }),
       ).rejects.toThrow("Synthetic scan ended");
       expect([...new Set(reads)]).toEqual(supported ? [0, 1] : []);
+      expect(combinedReads).toEqual([]);
       expect(onFindingUpdate).toHaveBeenCalledTimes(supported ? 1 : 0);
       if (version === "unreadable")
         expect(onWarning).toHaveBeenCalledWith(
@@ -1085,6 +1097,99 @@ describe("CodexSecurity orchestration", () => {
         );
     },
   );
+
+  test.each([
+    "deep",
+    "command failure",
+    "feed error",
+    "malformed feed",
+    "malformed progress",
+  ])("reads local progress and finding updates (%s)", async (scenario) => {
+    const { repository, codexHome, scanDir } = await scanDirectories();
+    const deep = scenario === "deep";
+    const feedError =
+      scenario === "feed error" || scenario === "malformed feed";
+    const progress = mock<NonNullable<ScanOptions["onProgress"]>>();
+    const deepProgress = mock();
+    const observed = Promise.withResolvers<void>();
+    const finding = mock(() => observed.resolve());
+    const warning = mock((message: string) => {
+      if (message.includes("finding updates")) observed.resolve();
+    });
+    const reads: string[] = [];
+    const scan = {
+      progress: {
+        phase: "discovery",
+        independentReviews: { completed: 3, active: 2, maximum: 40 },
+        coverage: {
+          filesTotal: 4,
+          closedRows: scenario === "malformed progress" ? -1 : 2,
+          worklistRows: 3,
+        },
+      },
+    };
+    await using client = TestClient.withDependencies({
+      ...scanRuntimeDependencies(codexHome, scanDir),
+      runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+        const cursorIndex = args.indexOf("--after-cursor");
+        const cursor = Number(args[cursorIndex + 1]);
+        if (args[0] === "list-finding-updates") {
+          reads.push(`feed ${cursor}`);
+          return reviewedPage(cursor);
+        }
+        if (args[0] === "get-scan" && args.includes("--progress-only")) {
+          if (cursorIndex < 0) {
+            reads.push("progress");
+            return { scan };
+          }
+          reads.push(`combined ${cursor}`);
+          if (scenario === "command failure") throw new Error("Command failed");
+          if (scenario === "feed error")
+            return { scan, findingUpdatesError: "Feed failed" };
+          return {
+            scan,
+            findingUpdates: feedError ? {} : reviewedPage(cursor),
+          };
+        }
+        return mockWorkbench(args, input);
+      },
+      createCodex: codexFactory(async () => {
+        await observed.promise;
+        expect(finding).toHaveBeenCalledTimes(feedError ? 0 : 1);
+        throw new Error("Synthetic scan ended");
+      }),
+    });
+    await expect(
+      client.run(repository, {
+        ...(deep
+          ? { mode: "deep", onDeepProgress: deepProgress }
+          : { onProgress: progress }),
+        onFindingUpdate: finding,
+        onWarning: warning,
+      }),
+    ).rejects.toThrow("Synthetic scan ended");
+    const expected = ["combined 0"];
+    if (scenario === "command failure") expected.push("progress", "feed 0");
+    expected.push(feedError ? "feed 0" : "feed 1");
+    expect(reads).toEqual(expected);
+    expect(finding).toHaveBeenCalledTimes(1);
+    if (feedError)
+      expect(warning).toHaveBeenCalledWith(
+        expect.stringContaining("finding updates"),
+      );
+    if (deep)
+      expect(deepProgress).toHaveBeenCalledWith({
+        completed: 3,
+        active: 2,
+        maximum: 40,
+      });
+    else {
+      const reviewed = progress.mock.calls.some(
+        ([update]) => update.reviewItems?.completed === 2,
+      );
+      expect(reviewed).toBe(scenario !== "malformed progress");
+    }
+  });
 
   test("refreshes Bedrock credentials and caller overrides when reusing a client", async () => {
     const f = await scanDirectories();
