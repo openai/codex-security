@@ -157,6 +157,7 @@ test("snapshot Git keeps credentials out of checkout-filtered blobs and preserve
     MONGODB_URI: "mongodb+srv://fixture:synthetic@db.example.test/fixture",
     REDIS_URI: "redis://:synthetic@cache.example.test",
     REDIS_URL: "rediss://synthetic@cache.example.test",
+    REDISCLI_AUTH: "synthetic-cache-password",
     NATS_URL: "nats://synthetic@queue.example.test",
     MYSQL_PWD: "synthetic-database-password",
     AWS_BEARER_TOKEN_BEDROCK: "synthetic-service-token",
