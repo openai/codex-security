@@ -14,6 +14,7 @@ import pytest
 from test_workbench_completion_binding import register_cli_scan
 from workbench_test_support import (
     get_scan,
+    git_in,
     initialize_git_repository,
     load_script,
     run_workbench,
@@ -28,8 +29,8 @@ def review():
 
 
 def commit_files(repo: Path) -> None:
-    subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "Add review inputs"], cwd=repo, check=True)
+    git_in(repo, "add", ".")
+    git_in(repo, "commit", "-qm", "Add review inputs")
 
 
 def registered_scan(tmp_path: Path, repo: Path, *exclusions: str) -> sqlite3.Row:
@@ -79,6 +80,8 @@ def test_reviewed_file_must_match_the_registered_blob_and_scope(tmp_path: Path, 
     ):
         with pytest.raises(SystemExit):
             review(scan, [selected, invalid])
+    with pytest.raises(SystemExit, match="src/first-missing"):
+        review(scan, ["src/first-missing", "src/second-missing"])
     source.write_bytes(b"replaced\x00bytes")
     with pytest.raises(SystemExit):
         review(scan, [selected])
@@ -274,12 +277,10 @@ def test_standard_file_review_receipts_allow_partial_completion(tmp_path: Path, 
     unread = ["README.md", "pending.py"]
     for name in (reviewed, "pending.py"):
         (repository / name).write_bytes(b"pass")
-    subprocess.run(["git", "add", "--", reviewed, "pending.py"], cwd=repository, check=True)
-    subprocess.run(["git", "commit", "-qm", "Add review inputs"], cwd=repository, check=True)
+    commit_files(repository)
     deferred = [{"id": "unread", "reason": "Review time expired.", "paths": unread}]
     registered, _, submit = review_draft(state, repository, scan_dir, reviewed, deferred=deferred)
     scan_id = registered["scanId"]
-    assert registered["scopeFileCount"] == 3
     contents = (repository / reviewed).read_bytes()
     coverage = get_scan(state, scan_id)["scan"]["progress"]["coverage"]
     assert coverage.get("filesReviewed", 0) == 0

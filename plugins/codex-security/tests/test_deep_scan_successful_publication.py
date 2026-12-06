@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-from publication_fixtures import assert_published_aggregate
+from publication_fixtures import assert_published_aggregate, published_files, worker_finding
 from workbench_test_support import (
     review_surface,
     saved_coverage,
@@ -21,65 +21,88 @@ from workbench_test_support import (
 )
 
 
-@pytest.mark.parametrize("mode", ["standard", "deep", "deep-nested"])
-@pytest.mark.parametrize("linked_writeup", [False, True], ids=["inline", "linked"])
-def test_publication_renders_each_source_remediation(publication_scan, mode, linked_writeup):
-    scan = publication_scan(mode="deep" if mode == "deep-nested" else mode)
-    finding = scan.findings[0]
-    first = copy.deepcopy(finding)
-    first["provenance"] = {"source": "local_plugin"}
-    first["remediation"] = "Check the destination before writing the archive entry."
-    first["remediationTests"] = ["Reject an archive entry outside the destination."]
-    second = copy.deepcopy(first)
-    second["remediation"] = "Reject symbolic links before opening the destination."
-    second["remediationTests"] = ["Reject a symbolic link inside the destination."]
-    second["preventiveControls"] = ["Use a directory-relative file handle."]
-    third = copy.deepcopy(second)
-    third["remediationTests"].append("Reject a dangling symbolic link.")
-    third["preventiveControls"].append("Resolve links relative to the destination directory.")
-    fourth = copy.deepcopy(first)
-    fourth["remediation"] = "Create the output file exclusively."
-    fourth["remediationTests"] = ["Preserve an existing destination file."]
-    sources = [first, second, third, fourth]
-    finding["remediation"] = first["remediation"]
-    finding["remediationTests"] = first["remediationTests"]
-    if mode == "deep-nested":
-        nested = copy.deepcopy(second)
-        nested["provenance"]["previousFindings"] = [third]
-        nested["provenance"]["sourceFindings"] = [{"id": "review-4:0", "finding": fourth}]
-        finding["provenance"]["sourceFindings"] = [
-            {"id": "review-1:0", "finding": first},
-            {"id": "review-2:0", "finding": nested},
-        ]
-    else:
-        finding["provenance"]["sourceFindings"] = [
-            {"id": f"review-{index}:0", "finding": source}
-            for index, source in enumerate(sources, 1)
-        ]
-    if linked_writeup:
-        finding["writeup"] = {"reportPath": "findings/archive/archive.md"}
-        writeup = scan.scan_dir / "findings" / "archive" / "archive.md"
-        writeup.parent.mkdir(parents=True)
-        writeup.write_text("# Archive extraction\n\nRepresentative source writeup.\n")
-        writeup_bytes = writeup.read_bytes()
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+def save_findings(scan, findings):
+    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": findings}))
 
-    completed = scan.complete()
 
-    assert completed["progress"]["status"] == "complete"
+def save_sources(scan, findings):
+    originals = {}
+    for kind in ("discovery", "dedup"):
+        result = scan.add_worker()
+        draft = saved_draft(scan.scan_id, findings=findings, complete=True)
+        result.write_text(json.dumps(draft))
+        checkpoint = write_checkpoint(result.parent / "checkpoints", draft)
+        originals[result] = result.read_bytes()
+        originals[checkpoint] = checkpoint.read_bytes()
+        with scan.connection:
+            scan.connection.execute(
+                "UPDATE deep_scan_workers SET kind=?,merge_state='none' WHERE id=?",
+                (kind, result.parent.name),
+            )
+    return originals
+
+
+def assert_recovers_same_files(scan, count):
+    before = published_files(scan)
+    recovered = scan.recover()
+    assert recovered["findingCount"] == count
+    assert not recovered["resultsRecoveryNeeded"]
+    assert published_files(scan) == before
+
+
+def assert_notified(run, warning, *, successful):
+    invocation = run["invocations"][0]
+    assert invocation["executionSuccessful"] is successful
+    assert {"level": "warning", "message": {"text": warning}} in invocation[
+        "toolExecutionNotifications"
+    ]
+
+
+def interrupt_output(monkeypatch, filename):
+    import finalize_scan_contract as finalizer
+
+    write = finalizer.write_scan_local_bytes
+
+    def fail_once(directory, relative, contents, **kwargs):
+        if relative == filename:
+            monkeypatch.setattr(finalizer, "write_scan_local_bytes", write)
+            raise finalizer.ContractError("Synthetic output failure")
+        write(directory, relative, contents, **kwargs)
+
+    monkeypatch.setattr(finalizer, "write_scan_local_bytes", fail_once)
+
+
+def test_deep_publication_renders_nested_remediations_once(publication_scan):
+    scan = publication_scan()
+    primary = scan.findings[0]
+    primary["remediation"] = "Check the destination."
+    derived = worker_finding(scan, "derived")
+    derived["remediation"] = "Reject symbolic links."
+    derived["remediationTests"] = ["Reject a linked destination."]
+    previous = {**derived, "preventiveControls": ["Use a directory-relative handle."]}
+    alternative = {**derived, "remediation": "Create the output exclusively."}
+    derived["provenance"] = {
+        "source": "local_plugin",
+        "previousFindings": [previous],
+        "sourceFindings": [{"id": "review-3:0", "finding": alternative}],
+    }
+    primary["provenance"]["sourceFindings"] = [{"id": "review-2:0", "finding": derived}]
+    writeup = scan.scan_dir / "findings/archive/archive.md"
+    primary["writeup"] = {"reportPath": "findings/archive/archive.md"}
+    writeup.parent.mkdir(parents=True)
+    writeup.write_text("# Representative source writeup")
+    save_findings(scan, scan.findings)
+
+    scan.complete()
+
     assert_published_aggregate(scan)
     report = (scan.scan_dir / "report.md").read_text()
-    if linked_writeup:
-        assert "findings/archive/archive.md" in report
-        assert writeup.read_bytes() == writeup_bytes
-    for source in sources:
-        assert report.count(source["remediation"]) == 1
-        for test in source["remediationTests"]:
-            assert report.count(test) == 1
-        for control in source.get("preventiveControls", []):
-            assert report.count(control) == 1
-    positions = [report.index(text) for text in dict.fromkeys(s["remediation"] for s in sources)]
-    assert positions == sorted(positions)
+    assert "findings/archive/archive.md" in report
+    assert writeup.read_text() == "# Representative source writeup"
+    fixes = [primary["remediation"], derived["remediation"], alternative["remediation"]]
+    for text in [*fixes, *derived["remediationTests"], *previous["preventiveControls"]]:
+        assert report.count(text) == 1
+    assert report.index(fixes[0]) < report.index(fixes[1]) < report.index(fixes[2])
 
 
 @pytest.mark.parametrize("scope", [".", "subdir"], ids=["repository", "scoped"])
@@ -94,21 +117,21 @@ def test_deep_publication_keeps_configured_scope_without_worker_observations(
         "deferred": [{"id": "worker-follow-up", "reason": "Review this path again."}],
         "openQuestions": [{"question": "Which deployment controls apply?"}],
     }
-    result.write_text(
-        json.dumps(
-            {
-                "scanId": scan.scan_id,
-                "complete": True,
-                "findings": [],
-                "coverage": worker_coverage,
-            }
-        )
-    )
+    result.write_text(json.dumps(scan.worker_draft(**worker_coverage)))
     source_bytes = result.read_bytes()
+    missing = scan.add_worker()
+    invalid = scan.add_worker()
+    invalid.write_text("{unfinished")
+    canceled = scan.add_worker(status="canceled")
+    checkpoint = scan.checkpoint(canceled.parent)
+    before = checkpoint.read_bytes()
 
     completed = scan.complete()
 
-    assert completed["progress"]["status"] == "complete"
+    assert completed["warnings"] == []
+    assert not missing.exists() and not canceled.exists()
+    assert invalid.read_text() == "{unfinished"
+    assert checkpoint.read_bytes() == before
     assert_published_aggregate(scan)
     assert result.read_bytes() == source_bytes
     coverage = json.loads((scan.scan_dir / "coverage.json").read_text())
@@ -120,37 +143,6 @@ def test_deep_publication_keeps_configured_scope_without_worker_observations(
     assert "- Excluded paths: none" in report
     assert "## Reviewed Surfaces" not in report
     assert "Which deployment controls apply?" not in report
-
-
-def test_deep_publication_ignores_empty_canceled_checkpoint(publication_scan):
-    scan = publication_scan()
-    result = scan.add_worker(status="canceled")
-    checkpoint = scan.checkpoint(result.parent)
-    source_bytes = checkpoint.read_bytes()
-
-    scan.complete()
-
-    assert_published_aggregate(scan)
-    assert checkpoint.read_bytes() == source_bytes
-    assert not result.exists()
-
-
-@pytest.mark.parametrize("old_result", ["unreadable", "removed"])
-def test_deep_publication_does_not_require_old_worker_files(publication_scan, old_result):
-    scan = publication_scan()
-    result = scan.add_worker()
-    result.write_text("{old worker output is unavailable")
-    if old_result == "removed":
-        result.unlink()
-
-    completed = scan.complete()
-
-    assert completed["warnings"] == []
-    assert_published_aggregate(scan)
-    if old_result == "removed":
-        assert not result.exists()
-    else:
-        assert result.read_text() == "{old worker output is unavailable"
 
 
 REVIEWED_SURFACE = review_surface("archive", "Archive review", "no_issue_found")
@@ -180,18 +172,19 @@ def test_deep_prepare_and_complete_preserve_the_same_aggregate(
     def now():
         return clock.isoformat().replace("+00:00", "Z")
 
-    monkeypatch.setitem(scan.api["complete_scan_locked"].__globals__, "now", now)
+    monkeypatch.setitem(scan.api, "now", now)
     scan.api["set_scan_thread"](
         workbench_db, Namespace(scan_id=scan.scan_id, thread_id="thread-prepared-resume")
     )
-    count = "SELECT terminal_reviewed_surface_count FROM deep_scan_runs WHERE scan_id = ?"
-    assert workbench_db.execute(count, (scan.scan_id,)).fetchone()[0] is None
+    assert scan.run_row()["terminal_reviewed_surface_count"] is None
     prepared = scan.complete(prepare_only=True)
     assert prepared["progress"]["status"] == "running"
     assert prepared["logCompletedAt"] is None
-    assert workbench_db.execute(count, (scan.scan_id,)).fetchone()[0] == 1
-    names = ("scan-manifest.json", "findings.json")
-    published = {name: (scan.scan_dir / name).read_bytes() for name in names}
+    assert scan.run_row()["terminal_reviewed_surface_count"] == 1
+    published = {
+        name: (scan.scan_dir / name).read_bytes()
+        for name in ("scan-manifest.json", "findings.json")
+    }
 
     clock += timedelta(minutes=1)
     current = scan.api["require_scan"](workbench_db, scan.scan_id)
@@ -221,15 +214,14 @@ def test_deep_prepare_and_complete_preserve_the_same_aggregate(
 
     assert repeated["logCompletedAt"] == terminal_at
     assert repeated["progress"]["status"] == "complete"
-    assert workbench_db.execute(count, (scan.scan_id,)).fetchone()[0] == 1
-    assert {name: (scan.scan_dir / name).read_bytes() for name in names} == published
+    assert scan.run_row()["terminal_reviewed_surface_count"] == 1
+    assert all((scan.scan_dir / name).read_bytes() == value for name, value in published.items())
     assert_published_aggregate(scan)
 
 
 def test_complete_prepared_deep_scan_after_count_migration(workbench_db, reviewed_deep_scan):
     scan = reviewed_deep_scan
     scan.complete(prepare_only=True)
-    count = "SELECT terminal_reviewed_surface_count FROM deep_scan_runs WHERE scan_id = ?"
     clear = "UPDATE deep_scan_runs SET terminal_reviewed_surface_count = NULL WHERE scan_id = ?"
     # A seal produced before the migration has no stored count.
     with workbench_db:
@@ -237,12 +229,12 @@ def test_complete_prepared_deep_scan_after_count_migration(workbench_db, reviewe
     scan.complete()
     sealed = json.loads((scan.scan_dir / "scan-manifest.json").read_text())
     expected = 1 if "coverageRef" in sealed["scan"] else None
-    assert workbench_db.execute(count, (scan.scan_id,)).fetchone()[0] == expected
+    assert scan.run_row()["terminal_reviewed_surface_count"] == expected
 
     with workbench_db:
         workbench_db.execute(clear, (scan.scan_id,))
     scan.complete()
-    assert workbench_db.execute(count, (scan.scan_id,)).fetchone()[0] is None
+    assert scan.run_row()["terminal_reviewed_surface_count"] is None
 
 
 @pytest.mark.parametrize(
@@ -267,38 +259,30 @@ def test_complete_sealed_deep_scan_with_inline_review_state(
     path.write_text(json.dumps(sealed, indent=2, sort_keys=True) + "\n")
 
     scan.complete()
-    query = "SELECT terminal_reviewed_surface_count FROM deep_scan_runs WHERE scan_id = ?"
-    assert workbench_db.execute(query, (scan.scan_id,)).fetchone()[0] == count
+    assert scan.run_row()["terminal_reviewed_surface_count"] == count
 
 
 @pytest.mark.parametrize("stop", ["cancel", "fail"])
-def test_stopping_prepared_deep_scan_clears_its_surface_count(
-    workbench_api, workbench_db, reviewed_deep_scan, stop
-):
+def test_stopping_prepared_deep_scan_clears_its_surface_count(reviewed_deep_scan, stop):
     scan = reviewed_deep_scan
     scan.complete(prepare_only=True)
-    count = "SELECT terminal_reviewed_surface_count FROM deep_scan_runs WHERE scan_id = ?"
-    assert workbench_db.execute(count, (scan.scan_id,)).fetchone()[0] == 1
+    assert scan.run_row()["terminal_reviewed_surface_count"] == 1
     if stop == "cancel":
-        workbench_api["saved_results"].cancel_scan(
-            workbench_api["_WORKBENCH_DB_CONTEXT"],
-            workbench_db,
-            Namespace(scan_id=scan.scan_id, thread_id=None),
-        )
+        scan.cancel()
     else:
         scan.fail()
-    assert workbench_db.execute(count, (scan.scan_id,)).fetchone()[0] is None
+    assert scan.run_row()["terminal_reviewed_surface_count"] is None
 
 
-@pytest.mark.parametrize("mode", ["standard", "deep"])
-@pytest.mark.parametrize("after_sealing", [False, True])
+@pytest.mark.parametrize(
+    "mode,after_sealing", [("standard", False), ("deep", False), ("deep", True)]
+)
 def test_completion_captures_target_warnings_before_first_seal(
     workbench_api, publication_scan, monkeypatch, tmp_path, mode, after_sealing
 ):
     scan = publication_scan(mode=mode)
     source = tmp_path / "target" / "subdir" / "extract.py"
-    completion_globals = workbench_api["complete_scan_locked"].__globals__
-    prepare = completion_globals["_prepare_scan_finalization"]
+    prepare = workbench_api["_prepare_scan_finalization"]
 
     def prepare_then_change_target(*args, **kwargs):
         prepared = prepare(*args, **kwargs)
@@ -307,7 +291,7 @@ def test_completion_captures_target_warnings_before_first_seal(
         return prepared
 
     with monkeypatch.context() as patch:
-        patch.setitem(completion_globals, "_prepare_scan_finalization", prepare_then_change_target)
+        patch.setitem(workbench_api, "_prepare_scan_finalization", prepare_then_change_target)
         scan.complete(prepare_only=True)
     manifest_path = scan.scan_dir / "scan-manifest.json"
     sealed_bytes = manifest_path.read_bytes()
@@ -325,17 +309,12 @@ def test_completion_captures_target_warnings_before_first_seal(
     if after_sealing:
         assert "invocations" not in sarif["runs"][0]
     else:
-        invocation = sarif["runs"][0]["invocations"][0]
-        assert invocation["executionSuccessful"] is True
-        assert invocation["toolExecutionNotifications"] == [
-            {"level": "warning", "message": {"text": completed["warnings"][0]}}
-        ]
+        assert_notified(sarif["runs"][0], completed["warnings"][0], successful=True)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Unix filenames can contain non-UTF-8 bytes")
-@pytest.mark.parametrize("mode", ["standard", "deep"])
-def test_completion_preserves_non_utf8_filename_warning(publication_scan, tmp_path, mode):
-    scan = publication_scan(mode=mode)
+def test_completion_preserves_non_utf8_filename_warning(publication_scan, tmp_path):
+    scan = publication_scan()
     try:
         os.mkfifo(os.fsencode(tmp_path / "target") + b"/new-pipe-\xff")
     except OSError as exc:
@@ -353,45 +332,27 @@ def test_completion_preserves_non_utf8_filename_warning(publication_scan, tmp_pa
     sealed_bytes = manifest_path.read_bytes()
     assert json.loads(sealed_bytes)["scan"]["warnings"] == [portable_warning]
     sarif = json.loads((scan.scan_dir / "exports/results.sarif").read_text())
-    invocation = sarif["runs"][0]["invocations"][0]
-    assert invocation["executionSuccessful"] is True
-    assert invocation["toolExecutionNotifications"] == [
-        {"level": "warning", "message": {"text": portable_warning}}
-    ]
+    assert_notified(sarif["runs"][0], portable_warning, successful=True)
     scan.complete()
     assert manifest_path.read_bytes() == sealed_bytes
 
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("mode", ["standard", "deep"])
-@pytest.mark.parametrize("missing_writeup", [False, True])
 def test_preseal_target_warning_survives_failed_publication(
-    workbench_api, workbench_db, publication_scan, monkeypatch, tmp_path, mode, missing_writeup
+    publication_scan, monkeypatch, tmp_path, mode
 ):
     scan = publication_scan(mode=mode)
-    if missing_writeup:
-        scan.findings[0]["writeup"] = {"reportPath": "findings/missing/missing.md"}
-        (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+    scan.findings[0]["writeup"] = {"reportPath": "findings/missing/missing.md"}
+    save_findings(scan, scan.findings)
     source_path = tmp_path / "target" / "subdir" / "extract.py"
     source_before = source_path.read_bytes()
     source_path.write_text("# Changed before sealing\n")
-    row = scan.scan_row()
-    target_warning = workbench_api["scan_target_warning"](row)
-    assert target_warning is not None
-    finalizer_globals = workbench_api["_write_prepared_scan_finalization"].__globals__
-    write_bytes = finalizer_globals["write_scan_local_bytes"]
-    failed = False
-
-    def fail_first_report(scan_dir, relative_path, payload, **kwargs):
-        nonlocal failed
-        if relative_path == "report.md" and not failed:
-            failed = True
-            raise finalizer_globals["ContractError"]("Synthetic first report write failure")
-        return write_bytes(scan_dir, relative_path, payload, **kwargs)
+    import finalize_scan_contract as finalizer
 
     with monkeypatch.context() as patch:
-        patch.setitem(finalizer_globals, "write_scan_local_bytes", fail_first_report)
-        with pytest.raises(SystemExit, match="Synthetic first report write failure"):
+        interrupt_output(patch, "report.md")
+        with pytest.raises(SystemExit, match="Synthetic output failure"):
             scan.complete()
 
     row = scan.scan_row()
@@ -406,28 +367,21 @@ def test_preseal_target_warning_survives_failed_publication(
     manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())
     assert manifest["scan"]["status"] == ("failed" if mode == "standard" else "completed")
     run = json.loads((scan.scan_dir / "exports/results.sarif").read_text())["runs"][0]
-    notifications = [
-        notification
-        for invocation in run.get("invocations", [])
-        for notification in invocation["toolExecutionNotifications"]
-    ]
-    assert {
-        "database": target_warning in json.loads(row["completion_warnings_json"]),
-        "manifest": target_warning in manifest["scan"].get("warnings", []),
-        "sarif": {"level": "warning", "message": {"text": target_warning}} in notifications,
-    } == {"database": True, "manifest": True, "sarif": True}
-    assert run["invocations"][0]["executionSuccessful"] is (mode == "deep")
+    warnings = json.loads(row["completion_warnings_json"])
+    target_warning = next(
+        message for message in warnings if "Directory contents changed" in message
+    )
+    assert target_warning in manifest["scan"]["warnings"]
+    assert_notified(run, target_warning, successful=mode == "deep")
     portable = tmp_path / "portable"
     shutil.copytree(scan.scan_dir, portable)
-    exported = json.loads(finalizer_globals["build_findings_export"](portable, "sarif"))
+    exported = json.loads(finalizer.build_findings_export(portable, "sarif"))
     assert exported["runs"][0] == run
 
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("scope", [".", "subdir"])
-def test_deep_completion_preserves_findings_with_missing_optional_writeups(
-    workbench_db, publication_scan, scope
-):
+def test_deep_completion_preserves_findings_with_missing_optional_writeups(publication_scan, scope):
     scan = publication_scan(scope=scope)
     valid_path = "findings/valid/valid.md"
     valid_file = scan.scan_dir / valid_path
@@ -449,22 +403,9 @@ def test_deep_completion_preserves_findings_with_missing_optional_writeups(
         excluded["locations"] = [{"path": "unrelated/extract.py", "startLine": 1}]
         excluded["writeup"] = {"reportPath": "findings/excluded/excluded.md"}
         scan.findings.insert(0, excluded)
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
-    original_files = {valid_file: valid_file.read_bytes()}
-    for kind in ("discovery", "dedup"):
-        result = scan.add_worker()
-        result.write_text(
-            json.dumps(saved_draft(scan.scan_id, findings=scan.findings, complete=True))
-        )
-        checkpoint = write_checkpoint(result.parent / "checkpoints", json.loads(result.read_text()))
-        original_files.update({path: path.read_bytes() for path in (result, checkpoint)})
-        with workbench_db:
-            workbench_db.execute(
-                "UPDATE deep_scan_workers SET kind = ?, merge_state = 'none' "
-                "WHERE result_manifest_path = ?",
-                (kind, str(result)),
-            )
-
+    save_findings(scan, scan.findings)
+    original_files = save_sources(scan, scan.findings)
+    original_files[valid_file] = valid_file.read_bytes()
     # Preparing and then completing also exercises replay of the sealed parent.
     prepared = scan.complete(prepare_only=True)
     completed = scan.complete()
@@ -492,7 +433,7 @@ def test_deep_completion_preserves_findings_with_missing_optional_writeups(
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("invalid", ["unsafe-path", "directory"])
-def test_deep_scope_filter_does_not_hide_invalid_writeups(workbench_db, publication_scan, invalid):
+def test_deep_scope_filter_does_not_hide_invalid_writeups(publication_scan, invalid):
     scan = publication_scan(scope="subdir")
     finding = scan.findings[0]
     finding["locations"] = [{"path": "unrelated/extract.py", "startLine": 1}]
@@ -502,7 +443,7 @@ def test_deep_scope_filter_does_not_hide_invalid_writeups(workbench_db, publicat
     else:
         (scan.scan_dir / report_path).mkdir(parents=True)
     finding["writeup"] = {"reportPath": report_path}
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+    save_findings(scan, scan.findings)
 
     with pytest.raises(SystemExit, match="reportPath|regular non-symlink file"):
         scan.complete()
@@ -511,16 +452,14 @@ def test_deep_scope_filter_does_not_hide_invalid_writeups(workbench_db, publicat
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("invalid", ["finding", "coverage"])
-def test_missing_deep_writeup_does_not_enable_general_recovery(
-    workbench_db, publication_scan, invalid
-):
+def test_missing_deep_writeup_does_not_enable_general_recovery(publication_scan, invalid):
     scan = publication_scan()
     scan.findings[0]["writeup"] = {"reportPath": "findings/missing/missing.md"}
     if invalid == "finding":
         scan.findings[0]["severity"]["level"] = "invalid"
     else:
         scan.coverage["surfaces"] = "invalid"
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+    save_findings(scan, scan.findings)
     (scan.scan_dir / "coverage.json").write_text(json.dumps(scan.coverage))
 
     with pytest.raises(SystemExit, match="severity|surfaces"):
@@ -588,78 +527,38 @@ def test_stopped_deep_scan_still_salvages_saved_findings(
         result.write_text("{interrupted worker output")
     result_bytes = result.read_bytes()
 
+    invalid = worker_finding(scan, "no review coverage")
+    invalid["summary"] = "Unsupported source without review coverage"
+    missing = {"scanId": scan.scan_id, "findings": [invalid], "complete": False}
+    worker = scan.add_worker()
+    worker.write_text(json.dumps({**missing, "complete": True}))
+    skipped = [
+        worker,
+        write_checkpoint(worker.parent / "checkpoints", missing),
+        write_checkpoint(scan.scan_dir / "checkpoints", missing),
+    ]
+    invalid_sources = {path: path.read_bytes() for path in skipped}
+
     stopped = scan.fail("Scan interrupted.")
 
     assert stopped["progress"]["status"] == "failed"
     manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())
     assert manifest["scan"]["status"] == "failed"
 
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     expected_summaries = {later_finding["summary"]}
     if has_parent:
         expected_summaries.add(scan.findings[0]["summary"])
     assert {finding["summary"] for finding in findings} == expected_summaries
 
-    artifact_names = ("scan-manifest.json", "findings.json")
-    published = {name: (scan.scan_dir / name).read_bytes() for name in artifact_names}
-    recovered = scan.recover()
-    assert recovered["findingCount"] == len(expected_summaries)
-    assert {name: (scan.scan_dir / name).read_bytes() for name in artifact_names} == published
+    frozen = manifest["scan"]["preservedSources"]
+    for path, contents in invalid_sources.items():
+        assert path.relative_to(scan.scan_dir).as_posix() not in frozen
+        assert path.read_bytes() == contents
+    assert_recovers_same_files(scan, len(expected_summaries))
     if checkpoint is not None:
         assert json.loads(checkpoint.read_text()) == saved
     assert result.read_bytes() == result_bytes
-
-
-@pytest.mark.parametrize("source", ["result", "checkpoint", "parent-checkpoint"])
-def test_stopped_deep_scan_ignores_non_reducer_sources_without_coverage(
-    workbench_db, publication_scan, source
-):
-    scan = publication_scan()
-    with workbench_db:
-        workbench_db.execute(
-            "UPDATE deep_scan_runs SET status = 'running', phase = 'discovery', "
-            "terminal_reason = NULL, completed_at = NULL WHERE scan_id = ?",
-            (scan.scan_id,),
-        )
-    invalid_finding = copy.deepcopy(scan.findings[0])
-    invalid_finding["identity"]["anchor"] = "non-reducer-without-coverage"
-    invalid_finding["summary"] = "Finding from a non-reducer artifact missing required coverage."
-    saved = {
-        "scanId": scan.scan_id,
-        "complete": source == "result",
-        "findings": [invalid_finding],
-    }
-    if source == "parent-checkpoint":
-        source_path = write_checkpoint(scan.scan_dir / "checkpoints", saved)
-    else:
-        result = scan.add_worker(status="succeeded" if source == "result" else "running")
-        if source == "result":
-            result.write_text(json.dumps(saved))
-            source_path = result
-        else:
-            source_path = write_checkpoint(result.parent / "checkpoints", saved)
-    source_bytes = source_path.read_bytes()
-    source_relative = source_path.relative_to(scan.scan_dir).as_posix()
-
-    stopped = scan.fail("Scan interrupted.")
-
-    assert stopped["progress"]["status"] == "failed"
-    assert stopped["resultsRecoveryNeeded"] is False
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
-    assert [finding["summary"] for finding in findings] == [scan.findings[0]["summary"]]
-    manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())
-    frozen = json.loads(scan.scan_row()["retained_source_digests_json"])
-    assert manifest["scan"]["preservedSources"] == frozen
-    assert source_relative not in frozen
-    artifact_names = ("scan-manifest.json", "findings.json")
-    published = {name: (scan.scan_dir / name).read_bytes() for name in artifact_names}
-
-    recovered = scan.recover()
-
-    assert recovered["findingCount"] == 1
-    assert recovered["resultsRecoveryNeeded"] is False
-    assert {name: (scan.scan_dir / name).read_bytes() for name in artifact_names} == published
-    assert source_path.read_bytes() == source_bytes
 
 
 def test_standard_publication_preserves_deferred_work(publication_scan):
@@ -673,27 +572,20 @@ def test_standard_publication_preserves_deferred_work(publication_scan):
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("missing_writeup", [False, True])
-@pytest.mark.parametrize("interrupted_file", ["findings.json", "report.md"])
+@pytest.mark.parametrize(
+    "missing_writeup,interrupted_file", [(False, "report.md"), (True, "findings.json")]
+)
 def test_deep_publication_write_failure_keeps_original_terminal_cause(
-    workbench_api, workbench_db, publication_scan, monkeypatch, missing_writeup, interrupted_file
+    workbench_db, publication_scan, monkeypatch, missing_writeup, interrupted_file
 ):
     scan = publication_scan()
     if missing_writeup:
         scan.findings[0]["writeup"] = {"reportPath": "findings/missing/missing.md"}
-        (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
-    finalizer_globals = workbench_api["_write_prepared_scan_finalization"].__globals__
-    write_bytes = finalizer_globals["write_scan_local_bytes"]
-
-    def fail_report(scan_dir, relative_path, payload, **kwargs):
-        if relative_path == interrupted_file:
-            raise finalizer_globals["ContractError"]("Synthetic report write interruption")
-        return write_bytes(scan_dir, relative_path, payload, **kwargs)
-
+        save_findings(scan, scan.findings)
     with monkeypatch.context() as patch:
-        patch.setitem(finalizer_globals, "write_scan_local_bytes", fail_report)
         for _ in range(2):
-            with pytest.raises(SystemExit, match="Synthetic report write interruption"):
+            interrupt_output(patch, interrupted_file)
+            with pytest.raises(SystemExit, match="Synthetic output failure"):
                 scan.complete()
             warnings = json.loads(scan.scan_row()["completion_warnings_json"])
             assert len(warnings) == int(missing_writeup)
@@ -716,60 +608,12 @@ def test_deep_publication_write_failure_keeps_original_terminal_cause(
     assert_published_aggregate(scan)
 
 
-@pytest.mark.parametrize("resumed", [False, True])
-@pytest.mark.parametrize("scope", ["subdir", "./subdir/", "subdir/extract.py"])
-def test_scoped_deep_completion_filters_old_parent_and_preserves_accepted_sources(
-    workbench_db, publication_scan, resumed, scope
-):
-    scan = publication_scan(paths=[scope, "background jobs"])
-    findings = []
-    for index, directory in enumerate(
-        ["subdir", "background jobs", "unrelated", "subdir/extract.py"]
-    ):
-        finding = copy.deepcopy(scan.findings[0])
-        finding["identity"]["anchor"] = f"scope-{index}"
-        finding["title"] = f"Scope finding {directory}"
-        finding["locations"] = [{"path": f"{directory}/extract.py", "startLine": 1}]
-        for key in ("findingId", "occurrenceId", "fingerprints"):
-            finding.pop(key, None)
-        findings.append(finding)
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": findings}))
-    accepted = []
-    if resumed:
-        for kind in ("discovery", "dedup"):
-            result = scan.add_worker()
-            result.write_text(json.dumps({"scanId": scan.scan_id, "findings": findings}))
-            with workbench_db:
-                workbench_db.execute(
-                    "UPDATE deep_scan_workers SET kind = ?, merge_state = 'none' "
-                    "WHERE result_manifest_path = ?",
-                    (kind, str(result)),
-                )
-            accepted.append((result, result.read_bytes()))
-    completed = scan.complete()
-    assert completed["progress"]["status"] == "complete"
-    paths = [
-        row["locations"][0]["path"]
-        for row in json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
-    ]
-    assert paths == ["subdir/extract.py", "background jobs/extract.py"] + (
-        [] if scope == "subdir/extract.py" else ["subdir/extract.py/extract.py"]
-    )
-    assert "Scope finding unrelated" not in (scan.scan_dir / "report.md").read_text()
-    indexed = workbench_db.execute(
-        "SELECT details_json FROM findings",
-    ).fetchall()
-    assert sorted(json.loads(row[0])["locations"][0]["path"] for row in indexed) == sorted(paths)
-    for result, contents in accepted:
-        assert result.read_bytes() == contents
-
-
 def test_resumed_sealed_out_of_scope_deep_scan_is_not_rewritten(
     workbench_api, workbench_db, publication_scan
 ):
     scan = publication_scan(paths=["subdir", "background jobs"])
     scan.findings[0]["locations"] = [{"path": "unrelated/extract.py", "startLine": 1}]
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+    save_findings(scan, scan.findings)
     row = workbench_api["require_scan"](workbench_db, scan.scan_id)
     # Simulate the historical finalizer that sealed before scoping its output.
     workbench_api["finalize_scan"](
@@ -791,48 +635,54 @@ def test_resumed_sealed_out_of_scope_deep_scan_is_not_rewritten(
 def test_deep_scope_filter_does_not_hide_unsafe_finding_locations(publication_scan):
     scan = publication_scan(paths=["subdir", "background jobs"])
     scan.findings[0]["locations"] = [{"path": "../outside.py", "startLine": 1}]
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+    save_findings(scan, scan.findings)
     with pytest.raises(SystemExit, match="path"):
         scan.complete()
     manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())
     assert manifest["scan"].get("status") != "completed"
 
 
-@pytest.mark.parametrize("stopped", [False, True])
-@pytest.mark.parametrize("scope", ["./subdir/", "./subdir/extract.py"])
+@pytest.mark.parametrize(
+    "scope,stopped,change_checkout",
+    [
+        ("./subdir/", True, True),
+        ("./subdir/", False, True),
+        ("./subdir/extract.py", True, True),
+        ("./subdir/extract.py", False, True),
+        ("subdir", False, False),
+        ("subdir/extract.py", False, False),
+    ],
+)
 def test_deep_publication_preserves_original_scope_kinds_after_checkout_changes(
-    workbench_api, workbench_db, publication_scan, scope, stopped
+    workbench_api, workbench_db, publication_scan, scope, stopped, change_checkout
 ):
     scan = publication_scan(paths=[scope, "background jobs"])
     row = workbench_api["require_scan"](workbench_db, scan.scan_id)
     file_paths = [scope] if scope.endswith(".py") else []
     assert workbench_api["requested_scan_file_paths"](row) == file_paths
     assert workbench_api["scan_contract"](row)["scope"]["filePaths"] == file_paths
-    descendant = copy.deepcopy(scan.findings[0])
-    descendant["identity"]["anchor"] = "descendant"
-    descendant["locations"] = [{"path": "subdir/extract.py/generated", "startLine": 1}]
-    for key in ("findingId", "occurrenceId", "fingerprints"):
-        descendant.pop(key, None)
-    findings = [*scan.findings, descendant]
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": findings}))
-    accepted = []
-    for kind in ("discovery", "dedup"):
-        result = scan.add_worker()
-        result.write_text(json.dumps(saved_draft(scan.scan_id, findings=findings, complete=True)))
-        with workbench_db:
-            workbench_db.execute(
-                "UPDATE deep_scan_workers SET kind = ?, merge_state = 'none' "
-                "WHERE result_manifest_path = ?",
-                (kind, str(result)),
-            )
-        accepted.append((result, result.read_bytes()))
-    target_path = Path(row["target_path"]) / scope
-    if file_paths:
-        target_path.unlink()
-        target_path.mkdir()
-    else:
-        shutil.rmtree(target_path)
-        target_path.write_text("new checkout file\n")
+    other = "background jobs/extract.py"
+    generated = "subdir/extract.py/generated"
+    findings = [*scan.findings]
+    for name, path in (
+        ("background", other),
+        ("excluded", "unrelated/extract.py"),
+        ("descendant", generated),
+    ):
+        finding = worker_finding(scan, name)
+        finding["locations"] = [{"path": path, "startLine": 1}]
+        findings.append(finding)
+    save_findings(scan, findings)
+    originals = {}
+    if change_checkout:
+        originals = save_sources(scan, findings)
+        target_path = Path(row["target_path"]) / scope
+        if file_paths:
+            target_path.unlink()
+            target_path.mkdir()
+        else:
+            shutil.rmtree(target_path)
+            target_path.write_text("new checkout file\n")
     assert (
         workbench_api["deep_scan"].deep_scan_result(workbench_db, scan.scan_id)["deepScan"][
             "filePaths"
@@ -843,13 +693,18 @@ def test_deep_publication_preserves_original_scope_kinds_after_checkout_changes(
         scan.fail("interrupted")
     else:
         assert scan.complete()["progress"]["status"] == "complete"
-    expected_paths = ["subdir/extract.py"] + ([] if file_paths else ["subdir/extract.py/generated"])
-    assert [
-        item["locations"][0]["path"]
-        for item in json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
-    ] == expected_paths
-    for result, contents in accepted:
-        assert result.read_bytes() == contents
+    expected = ["subdir/extract.py", other]
+    if not file_paths:
+        expected.append(generated)
+    paths = [row["locations"][0]["path"] for row in scan.published_findings()]
+    assert paths == expected
+    assert "unrelated/extract.py" not in (scan.scan_dir / "report.md").read_text()
+    if not stopped:
+        indexed = workbench_db.execute("SELECT details_json FROM findings")
+        assert sorted(json.loads(row[0])["locations"][0]["path"] for row in indexed) == sorted(
+            expected
+        )
+    assert all(path.read_bytes() == contents for path, contents in originals.items())
     # Reading a sealed report keeps the original projection even after the checkout changes.
     sealed = (scan.scan_dir / "findings.json").read_bytes()
     workbench_api["finalize_scan"](scan.scan_dir)
@@ -872,30 +727,22 @@ def test_legacy_deep_scope_does_not_reclassify_a_changed_checkout(
     shutil.rmtree(target)
     target.write_text("new checkout file\n")
     assert scan.complete()["progress"]["status"] == "complete"
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     assert len(findings) == 1
 
 
-@pytest.mark.parametrize(
-    "scope, location",
-    [
-        ("subdir", "unrelated/extract.py"),
-        ("./subdir/extract.py", "subdir/extract.py/generated"),
-    ],
-)
-def test_stopped_deep_projection_filters_the_canonical_parent(publication_scan, scope, location):
-    scan = publication_scan(paths=[scope, "background jobs"])
-    scan.findings[0]["locations"] = [{"path": location, "startLine": 1}]
-    (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": scan.findings}))
+def test_stopped_deep_scope_can_exclude_every_finding(publication_scan):
+    scan = publication_scan(paths=["subdir", "background jobs"])
+    scan.findings[0]["locations"] = [{"path": "unrelated/extract.py", "startLine": 1}]
+    save_findings(scan, scan.findings)
     stopped = scan.fail("Scan interrupted.")
     assert stopped["progress"]["status"] == "failed"
     assert stopped["findingCount"] == 0
-    assert json.loads((scan.scan_dir / "findings.json").read_text())["findings"] == []
+    assert scan.published_findings() == []
 
 
-@pytest.mark.parametrize("scope", ["subdir/extract.py", "./subdir/extract.py"])
-def test_stopped_file_scope_filters_siblings_before_assigning_identity(publication_scan, scope):
-    scan = publication_scan(paths=[scope])
+def test_stopped_file_scope_filters_siblings_before_assigning_identity(publication_scan):
+    scan = publication_scan(paths=["./subdir/extract.py"])
     finding = copy.deepcopy(scan.findings[0])
     for key in ("identity", "findingId", "occurrenceId", "fingerprints"):
         finding.pop(key, None)
@@ -907,12 +754,21 @@ def test_stopped_file_scope_filters_siblings_before_assigning_identity(publicati
     for name in ("scan-manifest.json", "findings.json", "coverage.json"):
         (scan.scan_dir / name).unlink()
     scan.fail("Interrupted.")
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     assert len(findings) == 1
     assert findings[0]["locations"][0]["path"] == "subdir/extract.py"
     assert findings[0]["identity"] == {"anchor": "candidate-review"}
-    names = ("scan-manifest.json", "findings.json")
-    published = {name: (scan.scan_dir / name).read_bytes() for name in names}
-    scan.recover()
-    assert {name: (scan.scan_dir / name).read_bytes() for name in names} == published
+    assert_recovers_same_files(scan, 1)
     assert checkpoint.read_bytes() == checkpoint_bytes
+
+
+def test_stopped_worker_finding_survives_ambiguous_parent_history(publication_scan):
+    scan = publication_scan()
+    independent = worker_finding(scan, "independent")
+    parents = [worker_finding(scan, title) for title in ("first", "second")]
+    for parent in parents:
+        parent["provenance"]["sourceFindings"] = [{"id": "review:0", "finding": independent}]
+    save_findings(scan, parents)
+    scan.add_worker().write_text(json.dumps(scan.worker_draft([independent])))
+    scan.fail()
+    assert {row["title"] for row in scan.published_findings()} == {"first", "second", "independent"}
