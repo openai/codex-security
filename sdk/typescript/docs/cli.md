@@ -1468,9 +1468,11 @@ Set the provisioned path in each PowerShell session before using the CLI or SDK.
 $env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
 ```
 
-After setting it, check `codex-security login status`. If it reports
-"not logged in", run `codex-security login`. Protect any credentials and
-reports retained in the previous directory.
+If you also use Codex with file-based ChatGPT credentials, run
+`codex-security login` before your first scan or status check in the new
+state directory to create a separate session. See [Authentication](#authentication).
+Check the effective sign-in with `codex-security login status`. Protect any
+credentials and reports retained in the previous directory.
 
 ### Progress and cost
 
