@@ -550,14 +550,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 item.server === "cs_artifacts" &&
                 item.tool === "record_codex_security_scan_draft"
               ) {
-                // MCP schema validation can reject arguments before our handler
-                // runs. Count the SDK's terminal tool outcomes, not handler calls
-                // or intervening reads. A successful draft call has persisted it.
+                // The SDK also observes schema errors rejected before the writer runs.
                 if (item.status === "completed") failedSubmissions = 0;
-                if (
-                  item.status === "failed" &&
-                  ++failedSubmissions >= submissionErrorLimit
-                ) {
+                if (item.status === "failed") failedSubmissions++;
+                if (failedSubmissions >= submissionErrorLimit) {
                   const failure: CodexWorkerDiagnostic[] = [];
                   appendItemDiagnostic(failure, item);
                   const error = new Error(

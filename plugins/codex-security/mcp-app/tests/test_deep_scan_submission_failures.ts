@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, test, type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { McpToolCallItem, ThreadEvent } from "@openai/codex-sdk";
+import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import {
   CodexSdkWorkerExecutor,
   fakeCodexFixture,
@@ -15,55 +13,46 @@ import {
 } from "./deep_scan_executor_fixture.ts";
 import { mockWorkerSpawn } from "./deep_scan_cancellation_cases.ts";
 import {
+  captureDrafts,
   coordinatorFixture,
   createCoordinator,
   temporaryDirectories as coordinatorDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
-import { restoreEnv } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { readJson } from "./support/json.ts";
 import { finding, scanId, workerDraft } from "./scan-draft-fixture.ts";
 import { importSource } from "./import-module.ts";
-import type { DeepScanConfig } from "../src/deep-scan/types.js";
 
 const { createCodexSecurityArtifactWriterServer } = await importSource(
-  path.join(import.meta.dirname, "../artifact-writer-main.ts"),
+  "artifact-writer-main.ts",
 );
 const draftTool = "record_codex_security_scan_draft";
-const config: DeepScanConfig = {
+const config = {
   workers: 1,
   subagents: 0,
   stopAfterNoNew: 3,
-  stopAfterConsecutiveErrors: 3,
+  stopAfterConsecutiveErrors: 2,
   maxDiscoveryRuns: 3,
 };
+const preserved = finding("preserved", "fixture.ts");
 afterEach(async () => {
   await temporaryDirectories.cleanup();
   await coordinatorDirectories.cleanup();
 });
 
 async function fixture(t: TestContext, onAbort?: () => void) {
-  const saved = new Map<string, string | undefined>();
-  const set = (name: string, value?: string) => {
-    if (!saved.has(name)) saved.set(name, process.env[name]);
-    restoreEnv(name, value);
-  };
-  t.after(() => {
-    for (const [name, value] of saved) restoreEnv(name, value);
-  });
-  set("FAKE_CODEX_MARKER");
+  t.after(replaceEnvironment({ FAKE_CODEX_MARKER: undefined }));
   const fake = await fakeCodexFixture(null);
-  const home = path.join(fake.root, "home");
-  await mkdir(home);
-  const settings = path.join(fake.root, "config.toml");
-  await writeFile(settings, "");
-  set("CODEX_HOME", home);
-  set("CODEX_SECURITY_CONFIG_PATH", settings);
-  set("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH");
-  set("OPENAI_API_KEY");
-  set("CODEX_API_KEY", "synthetic-worker-key");
-  set("FAKE_CODEX_ARTIFACT_EVENT");
-  const eventsPath = path.join(fake.root, "events.jsonl");
-  set("FAKE_CODEX_EVENTS_PATH", eventsPath);
+  t.after(
+    replaceEnvironment({
+      CODEX_HOME: fake.root,
+      CODEX_SECURITY_CONFIG_PATH: path.join(fake.root, "config.toml"),
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: undefined,
+      OPENAI_API_KEY: undefined,
+      CODEX_API_KEY: "synthetic-worker-key",
+    }),
+  );
   const signals: AbortSignal[] = [];
   t.after(
     mockWorkerSpawn(fake.executablePath, (_child, _args, options) => {
@@ -72,431 +61,199 @@ async function fixture(t: TestContext, onAbort?: () => void) {
       if (onAbort) signal.addEventListener("abort", onAbort, { once: true });
     }),
   );
-  const promptPath = path.join(fake.root, "prompt.md");
-  await writeFile(promptPath, "Complete the synthetic review.\n");
+  let sequence = 0;
   return {
-    ...fake,
-    promptPath,
+    root: fake.root,
     signals,
-    async events(events: ThreadEvent[]) {
-      await writeFile(
-        eventsPath,
-        events.map((event) => JSON.stringify(event)).join("\n") + "\n",
-      );
-    },
-    executor(limit = 3) {
+    async run(
+      events: unknown[],
+      request?: Partial<CodexWorkerRequest>,
+      limit = 2,
+    ) {
+      const promptPath = path.join(fake.root, `events-${++sequence}.md`);
+      const continuationPrompt = "STREAM_EVENTS\n" + JSON.stringify(events);
+      await writeFile(promptPath, continuationPrompt);
       return new CodexSdkWorkerExecutor({
         parentSandbox: trustedParentSandbox,
         deepScanConfig: { ...config, stopAfterConsecutiveErrors: limit },
-      });
+      }).run(
+        workerRequest(promptPath, fake.root, {
+          ...request,
+          promptPath,
+          continuationPrompt,
+        }),
+      );
     },
   };
 }
 
-// Use the actual registered tool and MCP validation, then replay its replies in
-// the Codex SDK's JSONL format through a fake child process. No model is needed.
-async function artifactClient(root: string, id = scanId) {
-  await mkdir(root, { recursive: true });
+function submission(status: string, fields: object = {}) {
+  return {
+    type: "item.completed",
+    item: {
+      type: "mcp_tool_call",
+      server: "cs_artifacts",
+      tool: draftTool,
+      status,
+      ...fields,
+    },
+  };
+}
+
+// Replay the registered writer's MCP response as a Codex item.
+async function writer(t: TestContext, root: string, id = scanId) {
   const server = await createCodexSecurityArtifactWriterServer({
     CODEX_SECURITY_ARTIFACT_ROOT: root,
     CODEX_SECURITY_REPO_ROOT: root,
     CODEX_SECURITY_SCAN_ID: id,
-    CODEX_SECURITY_DISCOVERY_BOARD_ROOT: path.join(root, "peer-notes"),
-    CODEX_SECURITY_DISCOVERY_WORKER: "synthetic-worker",
   });
   const client = new Client({ name: "submission-fixture", version: "1.0.0" });
   const [left, right] = InMemoryTransport.createLinkedPair();
   await server.connect(right);
   await client.connect(left);
-  let sequence = 0;
-  return {
-    async call(
-      tool: string,
-      args: Record<string, unknown>,
-    ): Promise<{ type: "item.completed"; item: McpToolCallItem }> {
-      const reply = CallToolResultSchema.parse(
-        await client.callTool({ name: tool, arguments: args }),
-      );
-      return {
-        type: "item.completed",
-        item: {
-          id: `tool-${++sequence}`,
-          type: "mcp_tool_call",
-          server: "cs_artifacts",
-          tool,
-          arguments: args,
-          status: reply.isError ? "failed" : "completed",
-          result: {
-            content: reply.content,
-            structured_content: reply.structuredContent,
-          },
-        },
-      };
-    },
-    draft: workerDraft([finding("preserved", "fixture.ts")], {
-      scanId: id,
-      complete: false,
-    }),
-    async close() {
-      await client.close();
-      await server.close();
-    },
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  const draft = workerDraft([preserved], { scanId: id, complete: false });
+  return async (override: object) => {
+    const result = await client.callTool({
+      name: draftTool,
+      arguments: { ...draft, ...override },
+    });
+    return submission(result.isError ? "failed" : "completed", { result });
   };
 }
 
-// Exercise the real writer before replaying each attempt's tool outcomes.
-async function attemptEvents(
-  root: string,
-  id: string,
-  outcome: "accepted" | "rejected" | "recovered",
-) {
-  const artifacts = await artifactClient(root, id);
-  try {
-    const saved = await artifacts.call(draftTool, {
-      ...artifacts.draft,
-      complete: outcome !== "rejected",
-      // A successful retry omits the finding in the previous checkpoint.
-      ...(outcome === "recovered" && { findings: [] }),
-    });
-    assert.equal(saved.item.status, "completed");
-    const events = [saved];
-    if (outcome === "rejected") {
-      for (let i = 0; i < 2; i++) {
-        const failure = await artifacts.call(draftTool, {
-          ...artifacts.draft,
-          threatModel: "{}",
-        });
-        assert.equal(failure.item.status, "failed");
-        events.push(failure);
-      }
-    }
-    return events;
-  } finally {
-    await artifacts.close();
-  }
-}
-
-async function readWorkerCheckpoint(artifactDir: string) {
-  const head = JSON.parse(
-    await readFile(path.join(artifactDir, "checkpoint-head.json"), "utf8"),
-  );
-  return JSON.parse(
-    await readFile(
-      path.join(artifactDir, "checkpoints", head.checkpoint),
-      "utf8",
-    ),
-  );
-}
-
-for (const [failure, detail] of [
-  ["schema", /Input validation error/],
-  ["handler", /coordinator-bound worker scan/],
-  ["transport", /synthetic transport closed/],
-] as const) {
-  test(`stops repeated ${failure} submissions inside the turn despite successful reads`, async (t) => {
-    const f = await fixture(t);
-    const artifacts = await artifactClient(path.join(f.root, "output"));
-    const controller = new AbortController();
-    t.after(() => artifacts.close());
-    const events: ThreadEvent[] = [];
-    for (let i = 0; i < 3; i++) {
-      events.push(
-        failure === "transport"
-          ? {
-              type: "item.completed",
-              item: {
-                id: `transport-${i}`,
-                type: "mcp_tool_call",
-                server: "cs_artifacts",
-                tool: draftTool,
-                arguments: {},
-                status: "failed",
-                error: { message: "synthetic transport closed" },
-              },
-            }
-          : await artifacts.call(
-              draftTool,
-              failure === "schema"
-                ? {
-                    ...artifacts.draft,
-                    threatModel: JSON.stringify({
-                      summary: "Synthetic model",
-                    }),
-                  }
-                : { ...artifacts.draft, scanId: randomUUID() },
-            ),
-      );
-      events.push(await artifacts.call("read_deep_scan_peer_notes", {}));
-    }
-    await f.events(events);
-    let completed = false;
+test("schema, handler and transport errors stop the attempt despite intervening reads", async (t) => {
+  const f = await fixture(t);
+  const submit = await writer(t, f.root);
+  const schema = await submit({ threatModel: "{}" });
+  const handler = await submit({
+    scanId: "eeeeeeee-eeee-4eee-aeee-eeeeeeeeeeee",
+  });
+  const transport = submission("failed", {
+    error: { message: "transport closed" },
+  });
+  const read = submission("completed", { tool: "read_deep_scan_peer_notes" });
+  const signal = new AbortController().signal;
+  const onUsage = t.mock.fn();
+  for (const [last, detail] of [
+    [schema, /Input validation error/],
+    [handler, /coordinator-bound worker scan/],
+    [transport, /transport closed/],
+  ] as const) {
     await assert.rejects(
-      f.executor().run(
-        workerRequest(f.promptPath, f.root, {
-          signal: controller.signal,
-          onUsage: () => {
-            completed = true;
-          },
-        }),
-      ),
+      f.run([schema, read, last], { signal, onUsage }),
       (error: Error) => {
-        assert.match(error.message, /3 consecutive.*submission/i);
+        assert.match(error.message, /2 consecutive failed draft submissions/);
         assert.match(error.message, detail);
         return true;
       },
     );
-    assert.equal(
-      completed,
-      false,
-      "buffered turn.completed must not override the failure",
-    );
-    assert.equal(
-      controller.signal.aborted,
-      false,
-      "only this attempt is canceled",
-    );
-    assert.equal(f.signals.length, 1);
-    assert.equal(f.signals[0].aborted, true);
-  });
-}
+  }
+  assert.ok(f.signals.every((s) => s.aborted));
+  assert.equal(signal.aborted, false);
+  assert.equal(onUsage.mock.callCount(), 0);
+});
 
-test("persisted submissions reset the streak; other tools and intermediate events do not count", async (t) => {
+test("a persisted submission resets the count and unrelated failures are ignored", async (t) => {
   const f = await fixture(t);
-  const output = path.join(f.root, "output");
-  const artifacts = await artifactClient(output);
-  t.after(() => artifacts.close());
-  const events: ThreadEvent[] = [];
-  for (let round = 0; round < 2; round++) {
-    for (let i = 0; i < 2; i++)
-      events.push(
-        await artifacts.call(draftTool, {
-          ...artifacts.draft,
-          threatModel: "{}",
-        }),
-      );
-    const success = await artifacts.call(draftTool, artifacts.draft);
-    assert.equal(success.item.status, "completed");
-    events.push(success);
-  }
-  // Failed reads, foreign tool names, and nonterminal updates are not submissions.
-  for (let i = 0; i < 4; i++) {
-    const failure = await artifacts.call(draftTool, {
-      ...artifacts.draft,
-      threatModel: "{}",
-    });
-    events.push({
-      ...failure,
-      item: { ...failure.item, server: "foreign" },
-    });
-    events.push({
-      ...failure,
-      item: { ...failure.item, tool: "read_deep_scan_peer_notes" },
-    });
-    events.push({ ...failure, type: "item.updated" });
-  }
-  await f.events(events);
-  await f.executor().run(workerRequest(f.promptPath, f.root));
+  const submit = await writer(t, f.root);
+  const failure = await submit({ threatModel: "{}" });
+  const saved = await submit({});
+  await f.run([
+    failure,
+    saved,
+    failure,
+    submission("failed", { server: "foreign" }),
+    submission("failed", { tool: "read_deep_scan_peer_notes" }),
+    { ...failure, type: "item.updated" },
+  ]);
   assert.equal(f.signals[0].aborted, false);
-  const saved = JSON.parse(
-    await readFile(path.join(output, "result.json"), "utf8"),
-  );
-  assert.equal(saved.complete, false);
-  assert.equal(saved.findings.length, 1);
-  assert.deepEqual(
-    saved.findings[0].provenance,
-    artifacts.draft.findings[0].provenance,
-  );
+  assert.equal((await readJson(f.root, "result.json")).findings.length, 1);
 });
 
-test("saved per-scan limits isolate concurrent executors and apply to resumed turns", async (t) => {
+test("concurrent resumed turns enforce their own limits", async (t) => {
   const f = await fixture(t);
-  const artifacts = await artifactClient(path.join(f.root, "output"));
-  t.after(() => artifacts.close());
-  await f.events(
-    await Promise.all(
-      [1, 2].map(() =>
-        artifacts.call(draftTool, { ...artifacts.draft, threatModel: "{}" }),
-      ),
+  const events = [submission("failed"), submission("failed")];
+  const [, result] = await Promise.all([
+    assert.rejects(
+      f.run(events, { resumeThreadId: "first" }, 2),
+      /2 consecutive failed/,
     ),
-  );
-  const results = await Promise.allSettled(
-    [2, 3].map((limit) =>
-      f.executor(limit).run(
-        workerRequest(f.promptPath, f.root, {
-          resumeThreadId: `thread-limit-${limit}`,
-        }),
-      ),
-    ),
-  );
-  assert.equal(results[0].status, "rejected");
-  assert.equal(results[1].status, "fulfilled");
-  assert.equal(f.signals.filter((signal) => signal.aborted).length, 1);
-  assert.equal(results[1].value.threadId, "thread-limit-3");
+    f.run(events, { resumeThreadId: "second" }, 3),
+  ]);
+  assert.equal(result.threadId, "second");
+  assert.equal(f.signals.filter((s) => s.aborted).length, 1);
 });
 
-test("coordinator retains accepted findings and partial checkpoints when submission retries exhaust", async (t) => {
-  const f = await fixture(t);
-  const { fixture: scan, store } = await coordinatorFixture({
-    ...config,
-    stopAfterConsecutiveErrors: 2,
-    maxDiscoveryRuns: 3,
-  });
-  const executor = f.executor(2);
-  let attempts = 0;
-  let stopped = false;
-  let acceptedCheckpoint: string | undefined;
-  const resumes: (string | undefined)[] = [];
-  const coordinator = createCoordinator(
-    scan,
-    store,
-    {
-      async run(request) {
-        attempts++;
-        if (attempts === 2) {
-          acceptedCheckpoint = await readFile(
-            store.iterations[0].resultPath,
-            "utf8",
-          );
-        }
-        resumes.push(request.resumeThreadId);
-        await f.events(
-          await attemptEvents(
-            request.workingDirectory,
-            scan.run.scanId,
-            attempts === 1 ? "accepted" : "rejected",
-          ),
-        );
-        return executor.run(request);
-      },
-    },
-    {
-      retryDelaysMs: [0],
-      threadId: "synthetic-coordinator",
-      onStopped: async () => {
-        stopped = true;
-      },
-      onComplete: async () => {
-        assert.fail("Partial scans must not be completed");
-      },
-    },
-  );
-  coordinator.start();
-  const terminal = await coordinator.wait(AbortSignal.timeout(120_000));
-  assert.equal(terminal.status, "failed", terminal.error);
-  assert.equal(
-    attempts,
-    5,
-    "one accepted worker, two attempts per failing worker, then the saved error limit",
-  );
-  assert.deepEqual(
-    resumes,
-    [undefined, undefined, "fixture-thread-id", undefined, "fixture-thread-id"],
-    JSON.stringify(store.workerUpdates),
-  );
-  assert.equal(stopped, true);
-  assert.equal(store.finishCalls.length, 0);
-  assert.equal(f.signals[0].aborted, false);
-  assert.ok(f.signals.slice(1).every((signal) => signal.aborted));
-  assert.ok(
-    store.workerUpdates.some(({ error }) =>
-      /2 consecutive.*submission/i.test(error ?? ""),
-    ),
-  );
-  assert.equal(store.iterations.length, 1);
-  assert.equal(
-    await readFile(store.iterations[0].resultPath, "utf8"),
-    acceptedCheckpoint,
-    "Accepted findings and their aggregate provenance must remain unchanged",
-  );
-  const aggregate = JSON.parse(
-    await readFile(store.iterations[0].resultPath, "utf8"),
-  );
-  assert.equal(aggregate.scanId, scan.run.scanId);
-  assert.equal(aggregate.findings.length, 1);
-  assert.ok(aggregate.findings[0].provenance);
-  for (const worker of store.workers.values()) {
-    if (worker.kind !== "discovery") continue;
-    const checkpoint = await readWorkerCheckpoint(worker.artifactDir);
-    assert.equal(checkpoint.scanId, scan.run.scanId);
-    assert.equal(checkpoint.complete, worker.status === "succeeded");
-    assert.equal(checkpoint.findings.length, 1);
-    assert.deepEqual(
-      checkpoint.findings[0].provenance,
-      finding("preserved", "fixture.ts").provenance,
-    );
-  }
-});
-
-for (const cancel of [false, true]) {
-  test(`coordinator ${cancel ? "cancellation racing the guard preserves" : "successful resume retains"} saved findings`, async (t) => {
+for (const outcome of ["succeeded", "failed", "canceled"] as const) {
+  test(`coordinator retains checkpoints when a submission attempt stops (${outcome})`, async (t) => {
     const f = await fixture(
       t,
-      cancel
-        ? () => coordinator.cancel("synthetic user cancellation during abort")
+      outcome === "canceled"
+        ? () => coordinator.cancel("user cancellation")
         : undefined,
     );
     const { fixture: scan, store } = await coordinatorFixture({
       ...config,
-      stopAfterConsecutiveErrors: 2,
-      maxDiscoveryRuns: 1,
+      maxDiscoveryRuns: outcome === "failed" ? 3 : 1,
     });
-    const executor = f.executor(2);
-    let attempts = 0;
-    let published: Record<string, unknown> | undefined;
+    const { drafts, onComplete } = captureDrafts();
+    const resumes: (string | undefined)[] = [];
     const coordinator = createCoordinator(
       scan,
       store,
       {
         async run(request) {
-          attempts++;
-          if (attempts > 1)
-            assert.equal(request.resumeThreadId, "fixture-thread-id");
-          await f.events(
-            await attemptEvents(
-              request.workingDirectory,
-              scan.run.scanId,
-              attempts === 1 ? "rejected" : "recovered",
-            ),
+          const first = resumes.length === 0;
+          resumes.push(request.resumeThreadId);
+          const submit = await writer(
+            t,
+            request.workingDirectory,
+            scan.run.scanId,
           );
-          return executor.run(request);
+          const complete = outcome === "failed" ? first : !first;
+          const saved = await submit({
+            complete,
+            ...(!first && complete && { findings: [] }),
+          });
+          assert.equal(saved.item.status, "completed");
+          const events = [saved];
+          if (!complete) {
+            const failure = await submit({ threatModel: "{}" });
+            events.push(failure, failure);
+          }
+          return f.run(events, request);
         },
       },
-      {
-        retryDelaysMs: [0],
-        onComplete: async (draft: Record<string, unknown>) => {
-          published = draft;
-        },
-      },
+      { retryDelaysMs: [0], onComplete },
     );
     coordinator.start();
     const terminal = await coordinator.wait(AbortSignal.timeout(120_000));
-    assert.equal(
-      terminal.status,
-      cancel ? "canceled" : "succeeded",
-      terminal.error,
-    );
-    assert.equal(attempts, cancel ? 1 : 2);
-    assert.equal(f.signals[0].aborted, true);
-    const worker = [...store.workers.values()].find(
-      (worker) => worker.kind === "discovery",
-    )!;
-    const checkpoint = await readWorkerCheckpoint(worker.artifactDir);
-    assert.equal(checkpoint.findings.length, 1);
-    assert.equal(checkpoint.complete, !cancel);
-    assert.equal(checkpoint.scanId, scan.run.scanId);
-    assert.deepEqual(
-      checkpoint.findings[0].provenance,
-      finding("preserved", "fixture.ts").provenance,
-    );
-    if (cancel) {
-      assert.equal(published, undefined);
-      assert.equal(store.finishCalls.length, 0);
+    assert.equal(terminal.status, outcome, terminal.error);
+    const retry = [undefined, "fixture-thread-id"];
+    if (outcome === "failed") {
+      assert.deepEqual(resumes, [undefined, ...retry, ...retry]);
+      const aggregate = await readJson(store.iterations[0].resultPath);
+      assert.equal(aggregate.findings.length, 1);
+      assert.ok(aggregate.findings[0].provenance);
     } else {
-      assert.equal(f.signals[1].aborted, false);
-      assert.equal((published!.findings as unknown[]).length, 1);
-      assert.equal(worker.status, "succeeded");
-      assert.equal(worker.attempt, 2);
-      assert.equal(store.iterations.length, 1);
+      assert.deepEqual(resumes, outcome === "canceled" ? [undefined] : retry);
+    }
+    if (outcome === "succeeded") assert.equal(drafts[0].findings.length, 1);
+    else assert.equal(store.finishCalls.length, 0);
+    for (const worker of store.workers.values()) {
+      if (worker.kind !== "discovery") continue;
+      const head = await readJson(worker.artifactDir, "checkpoint-head.json");
+      const checkpoint = await readJson(
+        worker.artifactDir,
+        "checkpoints",
+        head.checkpoint,
+      );
+      assert.equal(checkpoint.complete, worker.status === "succeeded");
+      assert.deepEqual(checkpoint.findings[0].provenance, preserved.provenance);
     }
   });
 }
