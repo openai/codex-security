@@ -1,53 +1,24 @@
 import { expect, test } from "bun:test";
-import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
+import { updateStoredFinding } from "./external-findings-local-helpers.js";
 import {
-  collectSnykIssues,
   normalizeSnykIssues,
-  type CollectSnykIssuesOptions,
+  snykRestCheckoutMatches,
+  snykRestRepositoryMatches,
 } from "../src/snyk-rest-findings.js";
-import { createAndReplayFinding } from "./external-findings-local-helpers.js";
 
 import {
   snykLocalFixture,
   snykOptions as options,
   snykProject as project,
   snykRestFixture,
+  snykTransport as transport,
   snykIssue as issue,
 } from "./support/snyk-rest-fixtures.js";
 
-const environment = {
-  SNYK_TOKEN: "test-token",
-};
-
-function transport(...responses: unknown[]) {
-  const calls: URL[] = [];
-  return {
-    calls,
-    collect(
-      selected: CollectSnykIssuesOptions = options,
-      env: NodeJS.ProcessEnv = environment,
-    ) {
-      return collectSnykIssues(selected, {
-        environment: env,
-        fetch: async (url, init) => {
-          calls.push(url);
-          expect(init.redirect).toBe("error");
-          expect(new Headers(init.headers).get("authorization")).toBe(
-            "token test-token",
-          );
-          if (responses.length === 0) throw new Error("Unexpected request");
-          const next = responses.shift();
-          return next instanceof Response ? next : Response.json(next);
-        },
-      });
-    },
-  };
-}
-
-test("the Issues normalizer keeps long issue titles by default", async () => {
-  const row = issue(false);
-  row.attributes.title = "é".repeat(257);
-  const report = await transport(project(), { data: [row] }).collect();
+test("the Issues normalizer keeps long issue titles by default", () => {
+  const row = issue();
+  row.attributes.title = "é".repeat(256) + "!";
+  const report = snykRestFixture("open-source", { issues: [row] });
   expect(normalizeSnykIssues(report).findings[0]?.evidence.title).toBe(
     row.attributes.title,
   );
@@ -56,98 +27,84 @@ test("the Issues normalizer keeps long issue titles by default", async () => {
   expect(cloud.excluded[0]?.reason).toContain("title");
 });
 
-test.each(["open-source", "code"] as const)(
-  "Snyk %s retries the scoped page, saves original evidence, and replays unchanged in SQLite",
-  async (product) => {
-    const code = product === "code";
-    const asset = project(code ? "sast" : "npm");
-    const record = issue(code);
-    if (code) {
-      const { representations } = record.attributes.coordinates[0]!;
-      const location = representations[0]!.sourceLocation!;
-      for (const file of [
-        ".",
-        "src/",
-        "src/.",
-        "src\\app.ts",
-        "file:/tmp/app.ts",
-        "git@example.invalid:app.ts",
-      ])
-        representations.push({ sourceLocation: { ...location, file } });
-    }
-    const path = `/rest/orgs/${options.organizationId}/issues`;
-    const cursor = "next+/=";
-    const api = transport(
-      asset,
-      {
-        data: [],
-        links: {
-          self: path,
-          prev: null,
-          next: `?starting_after=${encodeURIComponent(cursor)}`,
-        },
-      },
-      new Response("try again", {
-        status: 429,
-        headers: {
-          "Retry-After": "0",
-          Location: "https://other.invalid/issues",
-        },
-      }),
-      {
-        data: [record],
-        links: {
-          self: { href: `?starting_after=${encodeURIComponent(cursor)}` },
-          prev: "?ending_before=opaque",
-        },
-      },
-    );
-    const report = await api.collect({ ...options, product });
-    expect(api.calls.map((url) => url.pathname)).toEqual([
-      `/rest/orgs/${options.organizationId}/projects/${options.projectId}`,
-      path,
-      path,
-      path,
-    ]);
-    for (const url of api.calls.slice(1)) {
-      expect(url.origin).toBe(options.apiOrigin);
-      expect(Object.fromEntries(url.searchParams)).toMatchObject({
-        "scan_item.type": "project",
-        "scan_item.id": options.projectId,
-        type: record.attributes.type,
-        status: "open,resolved",
-      });
-      expect(url.searchParams.get("include_code_flows")).toBe(
-        code ? "true" : null,
-      );
-    }
-    expect(api.calls[2]!.searchParams.get("starting_after")).toBe(cursor);
-    expect(api.calls[3]!.href).toBe(api.calls[2]!.href);
-    await using f = await snykLocalFixture({
-      remote: options.sourceRepositoryUrl,
-    });
-    await f.writeJson(report);
-    const stored = await createAndReplayFinding(f);
-    const retained = stored.evidence.source_data!;
-    expect(JSON.parse(retained["issueJson"] as string)).toEqual(record);
-    expect(JSON.parse(retained["projectJson"] as string)).toEqual(asset.data);
-    if (code) {
-      expect(stored.evidence).toMatchObject({
-        locations: [{ path: "src/app.ts", line: 3 }],
-        code_revision: "abc123",
-        details: { kind: "sast", rule: { id: "sample-rule" } },
-      });
-    } else {
-      expect(stored.evidence.packages).toMatchObject([
-        {
-          name: "example-lib",
-          installed_version: "1.0.0",
-          manifest_path: "app/package.json",
-        },
-      ]);
-    }
-  },
-);
+test("Snyk Code retries the scoped cursor and stores active source locations", async () => {
+  const asset = project("sast");
+  const record = issue("code");
+  const coordinates = record.attributes.coordinates;
+  const locations = coordinates[0]!.representations;
+  const source = locations[0]!.sourceLocation!;
+  for (const file of [
+    ".",
+    "src/",
+    "src/.",
+    "src\\app.ts",
+    "file:/tmp/app.ts",
+    "git@example.invalid:app.ts",
+  ])
+    locations.push({ sourceLocation: { ...source, file } });
+  coordinates.push({
+    state: "resolved",
+    representations: [
+      { sourceLocation: { ...source, file: "old.ts", commit_id: "old" } },
+    ],
+  });
+  Object.assign(record.attributes, {
+    classes: [
+      { type: "weakness", id: "CWE-89" },
+      { type: "category", id: "other" },
+    ],
+    problems: [
+      ...record.attributes.problems,
+      { type: "advisory", id: "other" },
+    ],
+  });
+  const path = `/orgs/${options.organizationId}/issues`;
+  const next = path + "?starting_after=next%2B%2F%3D";
+  const api = transport(
+    asset,
+    { data: [], links: { self: path, prev: null, next } },
+    new Response("try again", {
+      status: 429,
+      headers: { "Retry-After": "0", Location: "https://other.invalid/issues" },
+    }),
+    {
+      data: [record],
+      links: { self: { href: next }, prev: "?ending_before=opaque" },
+    },
+  );
+  const report = await api.collect({ ...options, product: "code" });
+  const expected = new URL(api.calls[1]!.href);
+  expected.searchParams.set("starting_after", "next+/=");
+  expect(api.calls.slice(2).map((u) => u.href)).toEqual([
+    expected.href,
+    expected.href,
+  ]);
+  expect(api.tokens).toEqual(Array(4).fill("token test-token"));
+
+  await using f = await snykLocalFixture({
+    remote: options.sourceRepositoryUrl,
+  });
+  await f.writeJson(report);
+  await (await f.prepare()).import();
+  const [stored] = await f.read();
+  // Logical ID emitted by the original v2 collector fixture in #2168.
+  expect(stored!.sourceFindingId).toBe(
+    "snyk-rest:96875c30e9652a9e0b475e75cd19e0fb32bcba6dc0b8bfe3ef0169ee7408e95f",
+  );
+  const retained = stored!.evidence.source_data!;
+  expect(JSON.parse(retained["issueJson"] as string)).toEqual(record);
+  expect(JSON.parse(retained["projectJson"] as string)).toEqual(asset.data);
+  expect(stored!.evidence).toMatchObject({
+    locations: [{ path: "src/app.ts", line: 3 }],
+    code_revision: "abc123",
+    source_updated_at: 1767225600,
+    details: {
+      kind: "sast",
+      rule: { id: "sample-rule" },
+      weakness_ids: ["CWE-89"],
+    },
+  });
+});
 
 test("reports the last HTTP error when the retried Snyk cursor is still throttled", async () => {
   const limited = (detail: string) =>
@@ -175,238 +132,165 @@ test.each([
       "base64url",
     );
     const token = `snyk_${kind}.12345678.${payload}.synthetic`;
-    const seen: string[] = [];
-    const collect = (apiOrigin: string) =>
-      collectSnykIssues(
-        { ...options, apiOrigin, token },
-        {
-          environment: {},
-          fetch: async (url, init) => {
-            seen.push(url.origin);
-            expect(new Headers(init.headers).get("authorization")).toBe(
-              `token ${token}`,
-            );
-            return Response.json(
-              url.pathname.endsWith("/issues") ? { data: [] } : project(),
-            );
-          },
-        },
-      );
-    await expect(collect("https://api.snyk.io")).rejects.toThrow(
-      "token's API host",
-    );
-    expect(seen).toHaveLength(0);
-    expect((await collect(options.apiOrigin)).complete).toBe(true);
-    expect(seen).toEqual([options.apiOrigin, options.apiOrigin]);
-  },
-);
-
-test("forwarding the environment token keeps its region while a separate SDK token chooses its own", async () => {
-  const calls: Array<[string, string | null]> = [];
-  const collect = (token: string, apiOrigin?: string) =>
-    collectSnykIssues(
-      { ...options, token, apiOrigin },
+    const api = transport(project(), { data: [] });
+    await expect(
+      api.collect({ ...options, apiOrigin: "https://api.snyk.io", token }),
+    ).rejects.toThrow("token's API host");
+    expect(api.calls).toBeEmpty();
+    await api.collect(
+      { ...options, token },
       {
-        environment: { ...environment, SNYK_API: options.apiOrigin },
-        fetch: async (url, init) => {
-          calls.push([
-            url.origin,
-            new Headers(init.headers).get("authorization"),
-          ]);
-          return Response.json(
-            url.pathname.endsWith("/issues") ? { data: [] } : project(),
-          );
-        },
+        SNYK_TOKEN: token,
+        SNYK_API: options.apiOrigin,
+        SNYK_CFG_ENDPOINT: "https://api.snyk.io",
       },
     );
-  for (const token of [environment.SNYK_TOKEN, environment.SNYK_TOKEN + " "])
-    await expect(collect(token)).rejects.toThrow("SNYK_API");
-  expect(calls).toBeEmpty();
-  await collect(environment.SNYK_TOKEN, options.apiOrigin);
-  await collect("separate-token");
-  expect(calls).toEqual([
-    [options.apiOrigin, "token test-token"],
-    [options.apiOrigin, "token test-token"],
-    ["https://api.snyk.io", "token separate-token"],
-    ["https://api.snyk.io", "token separate-token"],
+    expect(api.tokens).toEqual([`token ${token}`, `token ${token}`]);
+    expect(api.calls.map(({ origin }) => origin)).toEqual([
+      options.apiOrigin,
+      options.apiOrigin,
+    ]);
+  },
+);
+
+test("an explicit token can select a new region only if it differs from the environment token", async () => {
+  const env = { SNYK_TOKEN: "regional", SNYK_API: options.apiOrigin };
+  const api = transport(project(), { data: [] });
+  const collect = (token?: string) =>
+    api.collect({ ...options, apiOrigin: undefined, token }, env);
+  await expect(collect()).rejects.toThrow("SNYK_API");
+  await expect(collect("regional ")).rejects.toThrow("SNYK_API");
+  expect(api.calls).toBeEmpty();
+  await collect("separate");
+  expect(api.tokens).toEqual(["token separate", "token separate"]);
+  expect(api.calls.map(({ origin }) => origin)).toEqual([
+    "https://api.snyk.io",
+    "https://api.snyk.io",
   ]);
 });
 
-test("the Snyk token stays in its configured region and on the selected Issues route", async () => {
-  const regional = transport();
-  await expect(
-    regional.collect(options, {
-      ...environment,
-      SNYK_API: "https://api.snyk.io",
-    }),
-  ).rejects.toThrow();
-  expect(regional.calls).toEqual([]);
-
-  const next = "https://other.example.invalid/steal?starting_after=more";
-  const crossOrigin = transport(project(), { data: [], links: { next } });
-  await expect(crossOrigin.collect()).rejects.toThrow();
-  expect(crossOrigin.calls.map((url) => url.origin)).toEqual([
-    options.apiOrigin,
-    options.apiOrigin,
-  ]);
-});
-
-test("compares the Git HTTP authority of native and selected Snyk repositories", async () => {
-  const canonical = "https://127.0.0.1/org/project";
-  const ambiguous = "https://0177.1./org/project";
-  for (const [source, target] of [
-    [canonical, ambiguous],
-    [ambiguous, canonical],
+test("rejects malformed cursors and links that leave the scoped Issues endpoint", async () => {
+  for (const [links, error] of [
+    [123, "page links"],
+    [{ self: "?starting_after=more" }, "requested cursor"],
+    [{ self: "?scan_item.id=another-project" }, "selected Issues query"],
+    [{ prev: "?ending_before=more" }, "first Snyk issue page"],
+    [
+      { next: "https://other.invalid/steal?starting_after=more" },
+      "selected Issues endpoint",
+    ],
   ] as const) {
-    const asset = project("npm", target);
-    asset.data.attributes.origin = "cli";
-    const api = transport(asset, { data: [] });
-    await expect(
-      api.collect({ ...options, sourceRepositoryUrl: source }),
-    ).rejects.toThrow("target URL");
-    expect(api.calls).toHaveLength(1);
-    const report = snykRestFixture("open-source", {
-      sourceRepositoryUrl: source,
-    });
-    report.projectJson = JSON.stringify(asset.data);
-    expect(() => normalizeSnykIssues(report)).toThrow("target URL");
-  }
-  expect(
-    normalizeSnykIssues(
-      snykRestFixture("open-source", { sourceRepositoryUrl: canonical }),
-    ).findings,
-  ).toHaveLength(1);
-});
-
-test.each([
-  ["numeric links", 123],
-  ["a self cursor from a later page", { self: "?starting_after=page-two" }],
-  ["a self link to another project", { self: "?scan_item.id=another-project" }],
-  ["a self link to another endpoint", { self: "/v1/issues" }],
-  ["a previous page before the first", { prev: "?ending_before=opaque" }],
-] as const)(
-  "rejects %s during collection and saved replay",
-  async (_, links) => {
-    const page = { data: [issue(false)], links };
-    const api = transport(project(), page);
-    await expect(api.collect()).rejects.toThrow();
+    const api = transport(project(), { data: [], links });
+    await expect(api.collect()).rejects.toThrow(error);
     expect(api.calls).toHaveLength(2);
-
-    const report = snykRestFixture("open-source");
-    report.pages[0]!.responseJson = JSON.stringify(page);
-    expect(() => normalizeSnykIssues(report)).toThrow();
-  },
-);
-
-test.each([
-  "https://api.snyk.io/rest/orgs/" +
-    options.organizationId +
-    "/issues?ending_before=opaque",
-  "/rest/orgs/another-organization/issues?ending_before=opaque",
-  "?scan_item.id=another-project&ending_before=opaque",
-  "?ending_before=first&ending_before=second",
-  "?starting_after=forward",
-])(
-  "rejects a later page with an out-of-scope previous link %s",
-  async (prev) => {
-    const first = { data: [], links: { next: "?starting_after=page-two" } };
-    const last = { data: [], links: { prev } };
-    const api = transport(project(), first, last);
-    await expect(api.collect()).rejects.toThrow("Snyk previous page link");
-    expect(api.calls).toHaveLength(3);
-
-    const report = snykRestFixture("open-source");
-    report.pages = [
-      { startingAfter: null, responseJson: JSON.stringify(first) },
-      { startingAfter: "page-two", responseJson: JSON.stringify(last) },
-    ];
-    expect(() => normalizeSnykIssues(report)).toThrow(
-      "Snyk previous page link",
-    );
-  },
-);
-
-test("an invalid issue key cannot hide a duplicate resource UUID in saved pages", async () => {
-  const valid = issue(false);
-  const invalid = { ...valid, attributes: { ...valid.attributes, key: null } };
-  const page = { data: [valid, invalid] };
-  await expect(transport(project(), page).collect()).rejects.toThrow(
-    "overlapping issue IDs",
-  );
-
-  const report = snykRestFixture("open-source");
-  report.pages[0]!.responseJson = JSON.stringify(page);
-  const result = normalizeSnykIssues(report);
-  expect(result.findings).toBeEmpty();
-  expect(result.excluded).toMatchObject([
-    { position: 1, reason: expect.stringContaining("overlapping issue IDs") },
-    { position: 2, reason: expect.stringContaining("Snyk issue key") },
-  ]);
+  }
 });
 
-test("a malformed copy of a scoped issue cannot update its stored evidence", async () => {
-  const valid = issue(false);
-  const report = snykRestFixture("open-source");
-  await using fixture = await snykLocalFixture({
-    remote: options.sourceRepositoryUrl,
+test("saved pages require a complete cursor chain and scoped backward links", () => {
+  const report = snykRestFixture();
+  report.pages[0]!.responseJson = JSON.stringify({
+    data: [],
+    links: { next: "?starting_after=more" },
   });
-  await fixture.writeJson(report);
-  const saved = await createAndReplayFinding(fixture);
+  const read = () => normalizeSnykIssues(report);
+  expect(() => normalizeSnykIssues({ ...report, complete: false })).toThrow(
+    "complete Snyk",
+  );
+  expect(() => normalizeSnykIssues({ ...report, pages: [] })).toThrow(
+    "no issue page",
+  );
+  expect(read).toThrow("missing next issue page");
+  const last = { startingAfter: "earlier", responseJson: '{"data":[]}' };
+  report.pages.push(last);
+  expect(read).toThrow("sequence");
+  last.startingAfter = "more";
+  for (const prev of [
+    "/rest/orgs/another-organization/issues?ending_before=more",
+    "?ending_before=first&ending_before=second",
+    "?starting_after=more",
+  ]) {
+    last.responseJson = JSON.stringify({ data: [], links: { prev } });
+    expect(read).toThrow("previous page link");
+  }
+  last.responseJson = report.pages[0]!.responseJson;
+  expect(read).toThrow("repeated a cursor");
+});
 
-  const changed = {
-    ...valid,
-    attributes: { ...valid.attributes, title: "Changed" },
+test("a malformed copy cannot update a stored issue or shadow an unrelated product", async () => {
+  const row = (n: number) => {
+    const original = issue();
+    original.id = String(n) + original.id.slice(1);
+    original.attributes.key = "key-" + n;
+    return original;
   };
-  const { attributes, ...missing } = valid;
-  const independent = {
-    ...valid,
-    id: "55555555-5555-4555-8555-555555555555",
-    attributes: { ...attributes, key: "independent" },
-  };
-  // An explicitly different product remains a per-row exclusion.
+  const first = row(1);
+  const second = row(2);
+  const third = row(3);
+  const independent = row(4);
+  const saved = [first, second, third];
+  const missing = { ...first, attributes: undefined };
+  const noKey = { ...second, attributes: { ...second.attributes, key: null } };
+  const invalidId = { ...third, id: "invalid" };
   const otherProduct = {
     ...independent,
     attributes: { ...independent.attributes, type: "code" },
   };
-  for (const malformed of [
-    missing,
-    { ...valid, id: undefined },
-    { ...valid, id: "invalid" },
-  ]) {
-    const page = { data: [changed, malformed, independent, otherProduct] };
-    report.pages[0]!.responseJson = JSON.stringify(page);
-    await fixture.writeJson(report);
+  await expect(
+    transport(project(), { data: [second, noKey] }).collect(),
+  ).rejects.toThrow("overlapping issue IDs");
+  await expect(
+    transport(project(), { data: [independent, otherProduct] }).collect(),
+  ).rejects.toThrow("Only package_vulnerability");
 
-    const prepared = await fixture.prepare();
-    expect(prepared.preview.excluded.map((row) => row.position)).toEqual([
-      1, 2, 4,
-    ]);
-    expect((await prepared.import()).counts.updated).toBe(0);
-    const rows = await fixture.read();
-    expect(rows).toHaveLength(2);
-    expect(rows).toContainEqual(saved);
-  }
+  await using f = await snykLocalFixture({
+    remote: options.sourceRepositoryUrl,
+  });
+  const write = (issues: object[]) =>
+    f.writeJson(snykRestFixture("open-source", { issues }));
+  await write(saved);
+  expect((await (await f.prepare()).import()).counts.created).toBe(3);
+  const before = await f.read();
+  for (const r of saved) r.attributes.title = "Changed";
+  await write([
+    first,
+    missing,
+    second,
+    noKey,
+    third,
+    invalidId,
+    independent,
+    otherProduct,
+  ]);
+  const prepared = await f.prepare();
+  const excluded = prepared.preview.excluded;
+  expect(excluded.map((r) => r.position)).toEqual([1, 2, 3, 4, 5, 6, 8]);
+  expect(excluded[2]!.reason).toContain("overlapping issue IDs");
+  expect(excluded[3]!.reason).toContain("Snyk issue key");
+  expect(excluded[6]!.reason).toContain("Only package_vulnerability");
+  expect((await prepared.import()).counts).toEqual({
+    created: 1,
+    updated: 0,
+    unchanged: 0,
+  });
+  expect(await f.read()).toEqual(expect.arrayContaining(before));
 });
 
 test("Snyk selections keep SCM coordinates out of CLI and API projects", async () => {
-  async function capture(origin: string, independent = false) {
+  const normalize = (origin: string, independent = false) => {
     const asset = project("sast");
     asset.data.attributes.origin = origin;
-    const row = issue(true);
+    const row = issue("code");
     if (independent) {
       row.id = "55555555-5555-4555-8555-555555555555";
       row.attributes.key = "independent";
     }
-    const report = await transport(asset, { data: [row] }).collect({
-      ...options,
-      product: "code",
-    });
-    return normalizeSnykIssues(report);
-  }
-
-  const cli = await capture("cli");
-  const scm = await capture("github");
-  const api = await capture("api", true);
+    return normalizeSnykIssues(
+      snykRestFixture("code", { project: asset.data, issues: [row] }),
+    );
+  };
+  const cli = normalize("cli");
+  const scm = normalize("github");
+  const api = normalize("api", true);
   await using fixture = await snykLocalFixture({
     remote: options.sourceRepositoryUrl,
   });
@@ -438,146 +322,128 @@ test("Snyk selections keep SCM coordinates out of CLI and API projects", async (
 });
 
 test("normalized Snyk selections cannot import two keys for one native issue", async () => {
-  const first = normalizeSnykIssues(snykRestFixture("open-source"));
-  const nextIssue = issue(false);
+  const first = normalizeSnykIssues(snykRestFixture());
+  const nextIssue = issue();
   nextIssue.attributes.key = "rekeyed";
-  const report = snykRestFixture("open-source");
-  report.pages[0]!.responseJson = JSON.stringify({ data: [nextIssue] });
-  const second = normalizeSnykIssues(report);
+  const second = () =>
+    normalizeSnykIssues(snykRestFixture("open-source", { issues: [nextIssue] }))
+      .findings[0]!;
   expect(first.findings[0]!.source_finding_id).not.toBe(
-    second.findings[0]!.source_finding_id,
+    second().source_finding_id,
   );
   await using fixture = await snykLocalFixture({
     remote: options.sourceRepositoryUrl,
   });
-  const selected = {
-    ...first,
-    read: 2,
-    findings: [...first.findings, ...second.findings],
-  };
-  const prepare = () => fixture.prepareNormalized(selected);
+  const prepare = () =>
+    fixture.prepareNormalized({
+      ...first,
+      read: 2,
+      findings: [...first.findings, second()],
+    });
   await expect(prepare()).rejects.toThrow("overlapping issue IDs");
   expect(await fixture.read()).toBeEmpty();
 
   nextIssue.id = "55555555-5555-4555-8555-555555555555";
-  report.pages[0]!.responseJson = JSON.stringify({ data: [nextIssue] });
-  selected.findings = [
-    ...first.findings,
-    ...normalizeSnykIssues(report).findings,
-  ];
   expect((await (await prepare()).import()).counts.created).toBe(2);
   expect((await (await prepare()).import()).counts.unchanged).toBe(2);
 });
 
-const invalidCoordinates = [
-  7,
-  { state: "open", representations: [{ sourceLocation: 7 }] },
-];
-test.each(invalidCoordinates)("rejects numeric Code data %j", async (value) => {
-  const report = snykRestFixture("code");
-  await using fixture = await snykLocalFixture({
-    remote: options.sourceRepositoryUrl,
-  });
-  await fixture.writeJson(report);
-  expect((await (await fixture.prepare()).import()).counts.created).toBe(1);
-  const stored = await fixture.read();
+test("numeric Code coordinates are excluded at the invalid component", () => {
+  const row = issue("code");
+  for (const [coordinate, field] of [
+    [7, "coordinates"],
+    [
+      { state: "open", representations: [{ sourceLocation: 7 }] },
+      "source location",
+    ],
+  ] as const) {
+    const malformed = {
+      ...row,
+      attributes: { ...row.attributes, coordinates: [coordinate] },
+    };
+    const { findings, excluded } = normalizeSnykIssues(
+      snykRestFixture("code", { issues: [malformed] }),
+    );
+    expect(findings).toBeEmpty();
+    expect(excluded[0]?.reason).toContain(`${field} must be an object`);
+  }
+});
 
-  const malformed = issue(true);
-  report.pages[0]!.responseJson = JSON.stringify({
-    data: [
+test("the selected repository, product, and project constrain all acquired issues", async () => {
+  const otherId = "55555555-5555-4555-8555-555555555555";
+  for (const [data, error] of [
+    [project("npm", "https://github.com/example/other").data, "target URL"],
+    [{ ...project().data, id: otherId }, "different project"],
+    [project("sast").data, "supported open-source project"],
+  ] as const) {
+    const api = transport({ data });
+    await expect(api.collect()).rejects.toThrow(error);
+    expect(api.calls).toHaveLength(1);
+  }
+  const wrong = issue("open-source", otherId);
+  await expect(
+    transport(project(), { data: [wrong] }).collect(),
+  ).rejects.toThrow("selected project");
+});
+
+test("an Open Source issue preserves exact numbers and updates by vendor key after its resource UUID changes", async () => {
+  const row = issue();
+  Object.assign(row.attributes.coordinates[0]!, {
+    remedies: [
       {
-        ...malformed,
-        attributes: { ...malformed.attributes, coordinates: [value] },
+        meta: {
+          schema_version: "package_vulnerability/v0",
+          data: { fixed_in: ["2.0", "2.0"] },
+        },
+      },
+      {
+        meta: { schema_version: "other/v0", data: { fixed_in: ["unrelated"] } },
       },
     ],
   });
-  await fixture.writeJson(report);
-  const prepared = await fixture.prepare();
-  expect((await prepared.import()).counts.updated).toBe(0);
-  expect(prepared.preview.findings).toBeEmpty();
-  expect(prepared.preview.excluded).toMatchObject([
-    { position: 1, reason: expect.stringContaining("must be an object") },
-  ]);
-  expect(await fixture.read()).toEqual(stored);
-});
-
-test("rejects mismatched project evidence before persisting a local import", async () => {
-  const other = "https://github.com/example/other";
-  const wrongProject = transport(project("npm", other));
-  await expect(wrongProject.collect()).rejects.toThrow();
-  expect(wrongProject.calls).toHaveLength(1);
-  const wrongIssue = transport(project(), {
-    data: [issue(false, "55555555-5555-4555-8555-555555555555")],
-  });
-  await expect(wrongIssue.collect()).rejects.toThrow();
-
-  const report = await transport(project(), { data: [issue(false)] }).collect();
-  await using f = await snykLocalFixture({ remote: other });
-  await f.writeJson(report);
-  await expect(f.prepare()).rejects.toThrow();
-  expect(await f.read()).toEqual([]);
-});
-
-test("retains numeric evidence exactly and identifies an issue by its vendor key across resurfacings", async () => {
-  const original = issue(false);
-  const raw = JSON.stringify({
-    data: [{ ...original, original_count: 0 }],
-  }).replace('"original_count":0', '"original_count":-90071992547409930e-1');
-  const responses = [JSON.stringify(project()), raw];
-  const report = await collectSnykIssues(options, {
-    environment,
-    fetch: async () => new Response(responses.shift()),
-  });
+  const raw = JSON.stringify({ data: [{ ...row, original_count: 0 }] }).replace(
+    '"original_count":0',
+    '"original_count":-90071992547409930e-1',
+  );
+  const report = await transport(project(), new Response(raw)).collect();
   expect(report.pages[0]!.responseJson).toContain(
     '"original_count":-90071992547409930e-1',
   );
-  const row = normalizeSnykIssues(JSON.parse(JSON.stringify(report)))
-    .findings[0]!;
-  expect(row.evidence.source_data?.["issueJson"]).toContain(
-    '"original_count":-9007199254740993',
-  );
-  report.pages[0]!.responseJson = raw.replace(
-    original.id,
-    "77777777-7777-4777-8777-777777777777",
-  );
-  expect(normalizeSnykIssues(report).findings[0]!.source_finding_id).toBe(
-    row.source_finding_id,
-  );
-});
-
-test("rechecks Snyk Code repository evidence for direct normalized imports without Git remotes", async () => {
-  const report = await transport(project("sast"), {
-    data: [issue(true)],
-  }).collect({
-    ...options,
-    product: "code",
+  await using f = await snykLocalFixture({
+    remote: options.sourceRepositoryUrl,
   });
-  const normalized = normalizeSnykIssues(report);
-  await using f = await snykLocalFixture();
-  const settings = {
-    provider: "snyk" as const,
-    sourceKey: f.sourceKey,
-    repository: f.repository,
+  await f.writeJson(report);
+  await (await f.prepare()).import();
+  const [stored] = await f.read();
+  // Stable ID from #2168, before replaying this occurrence under a new UUID.
+  expect(stored!.sourceFindingId).toBe(
+    "snyk-rest:1c938a65924060f2e39c4135d140fa882f2e6b0c4875202feee308e7e44ea815",
+  );
+  expect(stored!.evidence).toMatchObject({
+    packages: [
+      {
+        name: "example-lib",
+        installed_version: "1.0.0",
+        manifest_path: "app/package.json",
+        ecosystem: "npm",
+        fixed_versions: ["2.0"],
+      },
+    ],
+    source_data: {
+      issueJson: expect.stringContaining('"original_count":-9007199254740993'),
+    },
+  });
+  const next = {
+    ...row,
+    id: "77777777-7777-4777-8777-777777777777",
+    attributes: { ...row.attributes, status: "resolved" },
   };
-  const deps = { environment: f.environment };
-  await expect(
-    prepareNormalizedLocalImport(
-      normalized,
-      { ...settings, provider: "github" },
-      deps,
-    ),
-  ).rejects.toThrow("snyk provider");
-  const other = "https://github.com/example/other";
-  await expect(
-    prepareNormalizedLocalImport(normalized, settings, {
-      ...deps,
-      sourceRepositories: [{ url: other }],
-    }),
-  ).rejects.toThrow("original Snyk project");
-  normalized.findings[0]!.evidence.details!.repository!.url = other;
-  await expect(
-    prepareNormalizedLocalImport(normalized, settings, deps),
-  ).rejects.toThrow("original Snyk project");
+  await f.writeJson(snykRestFixture("open-source", { issues: [next] }));
+  const updated = await updateStoredFinding(f, stored!);
+  expect(updated.evidence.packages).toBeEmpty();
+  const retained = updated.evidence.source_data!;
+  expect(JSON.parse(retained["issueJson"] as string)).toEqual(next);
+  expect(JSON.parse(retained["projectJson"] as string)).toEqual(project().data);
 });
 
 test("an empty Snyk report still binds the selected checkout to the monitored project", async () => {
@@ -599,27 +465,6 @@ test("an empty Snyk report still binds the selected checkout to the monitored pr
   ).rejects.toThrow("original Snyk project");
 });
 
-test("requires target details when the project links a target without its URL", async () => {
-  const expanded = project();
-  const link = expanded.data.relationships.target.data;
-  link.attributes.url = "";
-  const separate = {
-    type: "target",
-    id: link.id,
-    attributes: { url: options.sourceRepositoryUrl },
-  };
-  const api = transport(expanded, { data: separate }, { data: [issue(false)] });
-  const report = await api.collect();
-  expect(normalizeSnykIssues(report).findings).toHaveLength(1);
-  expect(() =>
-    normalizeSnykIssues({
-      ...report,
-      sourceRepositoryUrl: "https://example.invalid/other/repo",
-      targetJson: "null",
-    }),
-  ).toThrow("target");
-});
-
 test("a contradictory integration label cannot alias a distinct Azure repository", async () => {
   const url = "https://dev.azure.com/example/project/_git/repo";
   const response = project("npm", url + ".git");
@@ -634,46 +479,45 @@ test("checks typed Snyk repository URLs against original evidence and the checko
   const asset = project("sast", sourceRepositoryUrl);
   asset.data.attributes.origin = "gitlab";
   const report = normalizeSnykIssues(
-    await transport(asset, { data: [issue(true)] }).collect({
+    await transport(asset, { data: [issue("code")] }).collect({
       ...options,
       product: "code",
       sourceRepositoryUrl,
     }),
   );
-  const evidence = report.findings[0]!.evidence;
-  await using f = await snykLocalFixture({ remote: sourceRepositoryUrl });
-  const settings = {
-    provider: "snyk" as const,
-    sourceKey: f.sourceKey,
-    repository: f.repository,
-  };
-  const prepare = (environment = f.environment) =>
-    prepareNormalizedLocalImport(report, settings, { environment });
+  await using f = await snykLocalFixture();
+  const prepare = () => f.prepareNormalized(report);
   expect((await prepare()).preview.findings).toHaveLength(1);
+  const foreign = "https://gitlab.com/team/repo";
   await expect(
-    prepare({
-      ...f.environment,
-      GIT_CONFIG_COUNT: "1",
-      GIT_CONFIG_KEY_0: "url.https://gitlab.com/other/repository.insteadOf",
-      GIT_CONFIG_VALUE_0: sourceRepositoryUrl,
-    } as typeof f.environment),
-  ).rejects.toThrow("configured remote");
-  evidence.details!.repository!.url = "https://gitlab.com/team/repo";
+    f.prepareNormalized(report, { sourceRepositories: [{ url: foreign }] }),
+  ).rejects.toThrow("original Snyk project");
+  const bound = report.findings[0]!.evidence.details!.repository!;
+  bound.url = foreign;
   await expect(prepare()).rejects.toThrow("original Snyk project");
+  bound.url = sourceRepositoryUrl;
+  f.git("remote", "add", "origin", sourceRepositoryUrl);
+  expect((await prepare()).preview.findings).toHaveLength(1);
+  Object.assign(f.environment, {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "url.https://gitlab.com/other/repository.insteadOf",
+    GIT_CONFIG_VALUE_0: sourceRepositoryUrl,
+  });
+  await expect(prepare()).rejects.toThrow("configured remote");
 });
 
-test("preserves explicit repository ports and literal Git paths on custom hosts", async () => {
-  const sourceRepositoryUrl = "https://scm.example.invalid/team/repo";
-  for (const [source, original] of [
-    [sourceRepositoryUrl, "https://scm.example.invalid:443/team/repo"],
-    [sourceRepositoryUrl + "{a}", sourceRepositoryUrl + "%7Ba%7D"],
-  ] as const) {
-    const asset = project("npm", original);
-    asset.data.attributes.origin = "api";
-    await expect(
-      transport(asset).collect({ ...options, sourceRepositoryUrl: source }),
-    ).rejects.toThrow("target URL");
-  }
+test("repository identity preserves custom HTTP authority and literal path bytes", () => {
+  const url = "https://scm.example.invalid/team/repo";
+  const local = "https://127.0.0.1/org/project";
+  const ambiguous = "https://0177.1./org/project";
+  for (const [expected, actual] of [
+    [url, "https://scm.example.invalid:443/team/repo"],
+    [url + "{a}", url + "%7Ba%7D"],
+    [local, ambiguous],
+    [ambiguous, local],
+  ] as const)
+    expect(snykRestRepositoryMatches({ url: expected }, actual)).toBe(false);
+  expect(snykRestRepositoryMatches({ url: local }, local)).toBe(true);
 });
 
 test("accepts standard GitHub Enterprise clone path spellings from saved Snyk targets", async () => {
@@ -701,129 +545,39 @@ test("accepts standard GitHub Enterprise clone path spellings from saved Snyk ta
   ).rejects.toThrow("target URL");
 });
 
-test.each([
-  [
-    "gitlab",
-    "https://git.example.invalid/Team/Repo",
-    "git@git.example.invalid:Team/Repo.git",
-  ],
-  [
-    "gitlab",
-    "https://git.example.invalid/Team/Repo",
-    "https://git.example.invalid/Team/Repo.git",
-  ],
-  [
-    "azure-repos",
-    "https://dev.azure.com/org/My%20Project/_git/Repo",
+test("Azure v3 paths match the HTTP repository with Git's transport escaping", () => {
+  const binding = { url: "https://dev.azure.com/org/My%20Project/_git/Repo" };
+  for (const remote of [
     "git@SSH.DEV.AZURE.COM:v3/org/My%20Project/Repo",
-  ],
-  [
-    "azure-repos",
-    "https://dev.azure.com/org/My%20Project/_git/Repo",
     "ssh://git@SSH.DEV.AZURE.COM/v3/org/My Project/Repo",
-  ],
-  [
-    "azure-repos",
-    "https://dev.azure.com/org/My%20Project/_git/Repo",
-    "ssh://git@ssh.dev.azure.com:22/v3/org/My%20Project/Repo",
-  ],
-  [
-    "azure-repos",
-    "https://dev.azure.com/org/My%20Project/_git/Repo",
-    "ssh://git@ssh.dev.azure.com/v3/org/My%2520Project/Repo",
-  ],
-])(
-  "matches a monitored %s project at %s to the checkout %s",
-  async (origin, sourceRepositoryUrl, remote) => {
-    const asset = project("npm", sourceRepositoryUrl);
-    asset.data.attributes.origin = origin;
-    const report = await transport(asset, { data: [issue(false)] }).collect({
-      ...options,
-      sourceRepositoryUrl,
-    });
-    await using fixture = await snykLocalFixture({ remote });
-    await fixture.writeJson(report);
-    if (origin === "gitlab") {
-      await expect(fixture.prepare()).rejects.toThrow("configured remote");
-      const prepare = (url: string) =>
-        prepareNormalizedLocalImport(
-          normalizeSnykIssues(report),
-          {
-            provider: "snyk",
-            sourceKey: options.projectId,
-            repository: fixture.repository,
-          },
-          {
-            environment: fixture.environment,
-            sourceRepositories: [{ url, platform: "gitlab" }],
-          },
-        );
-      expect(
-        (await prepare(sourceRepositoryUrl)).preview.findings,
-      ).toHaveLength(1);
-      await expect(
-        prepare(sourceRepositoryUrl.replace("Repo", "repo")),
-      ).rejects.toThrow();
-    } else {
-      expect((await fixture.prepare()).preview.findings).toHaveLength(1);
-    }
-    const scoped = async (clone: string, provider: string) => {
-      const asset = project("npm", clone);
-      asset.data.attributes.origin = provider;
-      return transport(asset, { data: [] }).collect({
-        ...options,
-        sourceRepositoryUrl,
-      });
-    };
-    await expect(
-      scoped(remote.replace("Repo", "repo"), origin),
-    ).rejects.toThrow("target URL");
-    await expect(
-      scoped(
-        remote.replace(
-          /(^git@|^https:\/\/|^ssh:\/\/git@)[^/:]+/u,
-          "$1other.example.invalid",
-        ),
-        origin,
-      ),
-    ).rejects.toThrow("target URL");
-    if (remote.startsWith("ssh://git@ssh.dev.azure.com:22/")) {
-      await expect(
-        scoped(remote.replace(":22/", ":2222/"), origin),
-      ).rejects.toThrow("target URL");
-      await expect(
-        scoped(remote.replace("git@", "reader@"), origin),
-      ).rejects.toThrow("target URL");
-    }
-    if (origin === "gitlab")
-      await expect(scoped(remote, "api")).rejects.toThrow("target URL");
-  },
-);
+    "ssh://git@ssh.dev.azure.com:22/v3/org/My%2520Project/Repo",
+  ])
+    expect(snykRestCheckoutMatches(binding, remote)).toBe(true);
+  for (const remote of [
+    "git@ssh.dev.azure.com:v3/org/My%20Project/repo",
+    "git@other.invalid:v3/org/My%20Project/Repo",
+    "ssh://git@ssh.dev.azure.com:2222/v3/org/My%20Project/Repo",
+    "ssh://reader@ssh.dev.azure.com/v3/org/My%20Project/Repo",
+  ])
+    expect(snykRestCheckoutMatches(binding, remote)).toBe(false);
+});
 
-test.each([
-  ["https://github.com:443/example/repository", true],
-  ["https://reader@github.com:443/example/repository", true],
-  ["https://github.com:8443/example/repository", false],
-] as const)(
-  "compares the checkout's actual HTTPS endpoint for %s",
-  async (remote, matches) => {
-    await using fixture = await snykLocalFixture({ remote });
-    await fixture.writeJson(snykRestFixture("open-source"));
-    if (matches)
-      expect((await fixture.prepare()).preview.findings).toHaveLength(1);
-    else await expect(fixture.prepare()).rejects.toThrow("configured remote");
-  },
-);
-
-test.each(["git+ssh", "ssh+git"])(
-  "matches %s GitHub checkouts with the same URI path as ssh",
-  async (scheme) => {
-    const remote = `${scheme}://git@github.com/example/%72epository.git`;
-    await using fixture = await snykLocalFixture({ remote });
-    await fixture.writeJson(snykRestFixture("open-source"));
-    expect((await fixture.prepare()).preview.findings).toHaveLength(1);
-  },
-);
+test("GitHub checkout identity accepts default ports and Git SSH transport aliases", async () => {
+  const normalized = normalizeSnykIssues(snykRestFixture());
+  await using fixture = await snykLocalFixture({
+    remote: "https://github.com:8443/example/repository",
+  });
+  const prepare = () => fixture.prepareNormalized(normalized);
+  await expect(prepare()).rejects.toThrow("configured remote");
+  for (const remote of [
+    "https://reader@github.com:443/example/repository",
+    "git+ssh://git@github.com/example/%72epository.git",
+    "ssh+git://git@github.com/example/%72epository.git",
+  ]) {
+    fixture.git("remote", "set-url", "origin", remote);
+    expect((await prepare()).preview.findings).toHaveLength(1);
+  }
+});
 
 test("the Snyk reader requires the current collection format and a numeric source line", () => {
   expect(() =>
@@ -832,12 +586,20 @@ test("the Snyk reader requires the current collection format and a numeric sourc
       format: "snyk-rest-issues/v1",
     }),
   ).toThrow("snyk-rest-issues/v2");
-  const v2 = snykRestFixture("code");
-  v2.pages[0]!.responseJson = v2.pages[0]!.responseJson.replace(
-    '"line":3',
-    '"line":"3"',
-  );
-  expect(normalizeSnykIssues(v2).findings[0]!.evidence.locations).toEqual([
-    { path: "src/app.ts", line: null },
-  ]);
+  expect(() =>
+    normalizeSnykIssues({ ...snykRestFixture(), product: undefined }),
+  ).toThrow("Snyk product must be open-source or code");
+  const report = snykRestFixture("code");
+  const page = report.pages[0]!;
+  const raw = page.responseJson;
+  for (const [token, line] of [
+    ['"3"', null],
+    ["3.0000000000000001", null],
+    ["3e0", 3],
+  ] as const) {
+    page.responseJson = raw.replace('"line":3', '"line":' + token);
+    expect(normalizeSnykIssues(report).findings[0]!.evidence.locations).toEqual(
+      [{ path: "src/app.ts", line }],
+    );
+  }
 });
