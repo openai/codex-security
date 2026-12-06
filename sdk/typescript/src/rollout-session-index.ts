@@ -15,7 +15,6 @@ import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import {
   acquireCodexSecurityCredentialHomeLock,
-  createWindowsOutputDirectory,
   prepareOutputDir,
   runCodexCommand,
   requirePrivateOutputDirectory,
@@ -204,9 +203,7 @@ export async function writeRolloutSessionIndex(options: {
     stateRoot,
     `codex-rollout-writer-${process.getuid?.() ?? "user"}-${writerKey}`,
   );
-  if (process.platform === "win32")
-    await createWindowsOutputDirectory(writerState, true);
-  else await mkdir(writerState, { recursive: true, mode: 0o700 });
+  await mkdir(writerState, { recursive: true, mode: 0o700 });
   // A canceled scan can still publish diagnostics when the writer is available.
   const release = await acquireCodexSecurityCredentialHomeLock(
     writerState,

@@ -89,7 +89,7 @@ async function* scanSessions(
   directory = "sessions",
   workersOnly = false,
 ) {
-  for await (const path of sessionFiles(join(codexHome, directory), true)) {
+  for await (const path of sessionFiles(join(codexHome, directory))) {
     const first = await firstSessionEvent(path);
     if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
       continue;

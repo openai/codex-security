@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { copyFile, lstat, mkdir, rename, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import {
-  createWindowsOutputDirectory,
-  requirePrivateDirectory,
+  requirePrivateOutputDirectory,
   requireTrustedOutputAncestor,
 } from "./runtime.js";
 
@@ -20,15 +19,12 @@ if (`${root.dev}:${root.ino}` !== expected)
 // Enter each verified directory before touching its children. An archive or
 // substituted link cannot redirect relative mkdir, copies, or rollback.
 for (const name of ["artifacts", "rollout-sessions"]) {
-  if (process.platform === "win32")
-    await createWindowsOutputDirectory(resolve(name), true);
-  else {
+  if (process.platform !== "win32")
     requireTrustedOutputAncestor(await lstat("."), ".");
-    try {
-      await mkdir(name, { mode: 0o700 });
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-    }
+  try {
+    await mkdir(name, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
   }
   const selected = await lstat(name, { bigint: true });
   if (!selected.isDirectory() || selected.ino === 0n)
@@ -38,11 +34,7 @@ for (const name of ["artifacts", "rollout-sessions"]) {
   if (opened.dev !== selected.dev || opened.ino !== selected.ino)
     throw new Error("The rollout directory changed before publication.");
 }
-await requirePrivateDirectory(
-  await lstat("."),
-  process.platform === "win32" ? process.cwd() : ".",
-  "rollout artifact directory",
-);
+requirePrivateOutputDirectory(await lstat("."), ".");
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
 const segments = JSON.parse(input);
