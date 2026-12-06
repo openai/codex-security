@@ -241,19 +241,23 @@ test.each(["throw", "reject", "pending"])(
   },
 );
 
-test("an invalid provider response reports its measured usage; a transport error preserves its diagnostic", async () => {
-  const invalid = provider({
+test.each([
+  [undefined, 23],
+  ["text-embedding-3-small", null],
+] as const)("rejects model %s and records usage %s", async (model, tokens) => {
+  const { embed, observations } = provider({
     request: async () =>
       Response.json({
-        model: "wrong-model",
+        model,
         data,
-        usage: { prompt_tokens: 23 },
+        usage: tokens === null ? undefined : { prompt_tokens: tokens },
       }),
   });
-  await expect(invalid.embed()).rejects.toMatchObject({
-    code: "embedding_failed",
-  });
-  expect(invalid.observations).toEqual([batch("failed", 23)]);
+  await expect(embed()).rejects.toMatchObject({ code: "embedding_failed" });
+  expect(observations).toEqual([batch("failed", tokens)]);
+});
+
+test("a transport error preserves its diagnostic", async () => {
   const failed = provider({ request: rejecting("ECONNREFUSED") });
   await expect(failed.embed()).rejects.toMatchObject({
     code: "embedding_failed",
