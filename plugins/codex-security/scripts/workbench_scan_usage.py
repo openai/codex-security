@@ -473,7 +473,7 @@ def _worker_usage_receipts(
         return {}, set(), set()
     directory = worker_usage_directory(scan["id"])
     try:
-        if directory.resolve(strict=True) != directory:
+        if directory.is_symlink() or directory.resolve(strict=True) != directory:
             raise ValueError("Worker usage directory is not a canonical protected directory.")
         paths = sorted(path for path in directory.iterdir() if path.match("*.json"))
     except FileNotFoundError:
