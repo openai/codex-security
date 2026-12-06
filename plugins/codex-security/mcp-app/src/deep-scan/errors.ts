@@ -26,9 +26,7 @@ export class DeepScanNonRetryableError extends Error {
   }
 }
 
-const ACCOUNT_LIMIT_MESSAGES = new Set([
-  "The requested access program is not enabled.",
-  "The requested access program cannot be used with this model.",
+const USAGE_LIMIT_MESSAGES = new Set([
   "Quota exceeded. Check your plan and billing details.",
   "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
   "Your workspace is out of credits. Add credits to continue.",
@@ -37,12 +35,37 @@ const ACCOUNT_LIMIT_MESSAGES = new Set([
   "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
 ]);
 
+// Codex exec exposes a message on turn.failed. A streamed denial uses the
+// default message, HTTP 400 surfaces the API body, and HTTP 403 adds metadata.
+function isAccessProgramDenial(reason: string): boolean {
+  const forbidden =
+    /^unexpected status 403 Forbidden: (.*), url: https?:\/\/\S+/s.exec(reason);
+  const body = forbidden?.[1] ?? reason;
+  if (
+    body === "The requested access program is not enabled." ||
+    body === "The requested access program cannot be used with this model."
+  )
+    return true;
+  if (!body.trimStart().startsWith("{")) return false;
+  try {
+    const code = asRecord(asRecord(JSON.parse(body))?.error)?.code;
+    return (
+      code === "access_program_not_enabled" ||
+      code === "invalid_access_program" ||
+      code === "unsupported_access_program"
+    );
+  } catch {
+    return false;
+  }
+}
+
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
   if (
     CYBERSECURITY_POLICY_REFUSAL_MESSAGES.has(message) ||
-    ACCOUNT_LIMIT_MESSAGES.has(reason) ||
+    isAccessProgramDenial(reason) ||
+    USAGE_LIMIT_MESSAGES.has(reason) ||
     reason.startsWith("You’ve hit your usage limit.") ||
     reason.startsWith("You’ve hit your usage limit for ")
   ) {
