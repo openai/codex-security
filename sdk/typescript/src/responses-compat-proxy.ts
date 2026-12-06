@@ -3,7 +3,7 @@ import { prepareProviderTools } from "./provider-tools.js";
 import { isRecord } from "./record.js";
 
 type Item = Record<string, unknown>;
-type RestoreTool = (item: Item, done?: boolean) => Item | undefined;
+type RestoreTool = (item: Item, completedIds?: Set<string>) => Item | undefined;
 
 function unfinished({ status }: Item) {
   return status != null && status !== "completed";
@@ -14,8 +14,9 @@ function restoreOutput(response: unknown, restore: RestoreTool) {
   // An unfinished response can contain truncated JSON in a tool's arguments.
   // Keep that evidence and the provider's failure or interruption reason.
   if (!unfinished(response) && Array.isArray(response["output"])) {
+    const completedIds = new Set<string>();
     response["output"] = response["output"].flatMap((item: unknown) =>
-      isRecord(item) ? (restore(item) ?? []) : [item],
+      isRecord(item) ? (restore(item, completedIds) ?? []) : [item],
     );
   }
   return response;
@@ -28,10 +29,14 @@ async function* translateEvents(
   // Codex launches a tool as soon as its done event arrives. After the
   // first call, preserve event order while validating the full generation.
   const pending: Item[] = [];
+  const completedIds = new Set<string>();
   for await (const event of frames) {
     const { type, item } = event;
     if (isRecord(item)) {
-      event["item"] = restore(item, type === "response.output_item.done");
+      event["item"] = restore(
+        item,
+        type === "response.output_item.done" ? completedIds : undefined,
+      );
       if (!event["item"]) continue;
     }
     if (type === "response.completed") {
@@ -49,12 +54,7 @@ async function* translateEvents(
       yield event;
       return;
     }
-    if (
-      pending.length ||
-      (type === "response.output_item.done" &&
-        isRecord(item) &&
-        item["type"] === "function_call")
-    ) {
+    if (completedIds.size) {
       pending.push(event);
       yield null;
     } else yield event;
@@ -90,10 +90,16 @@ export function startResponsesCompatProxy(
     (request) => {
       const { body, output } = prepareProviderTools(request);
       // Codex dispatches done items even when the call is marked incomplete.
-      const restore: RestoreTool = (item, done = true) =>
-        done && item["type"] === "function_call" && unfinished(item)
-          ? undefined
-          : output(item, done);
+      const restore: RestoreTool = (item, completedIds) => {
+        if (completedIds && item["type"] === "function_call") {
+          if (unfinished(item)) return;
+          const id = item["call_id"];
+          if (typeof id !== "string" || !id.trim() || completedIds.has(id))
+            throw new Error("Expected distinct xAI tool call IDs.");
+          completedIds.add(id);
+        }
+        return output(item, completedIds !== undefined);
+      };
       return {
         body,
         response: (value) => restoreOutput(value, restore),

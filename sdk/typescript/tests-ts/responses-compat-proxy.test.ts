@@ -179,9 +179,13 @@ test("completed responses keep finished parallel calls and omit unfinished ones"
 
 test("broken parallel calls cannot dispatch a valid call before cancellation", async () => {
   const type = "response.output_item.done";
+  const completed = { type: "response.completed", response: { output: flat } };
   for (const tail of [
     [],
-    [{ type, item: { ...flat[0], name: "undeclared" } }],
+    [{ type, item: { ...flat[0], name: "undeclared" } }, completed],
+    [{ type, item: flat[1] }, completed],
+    [{ type, item: { ...flat[0], call_id: "" } }, completed],
+    [{ ...completed, response: { output: [flat[1], flat[1]] } }],
   ]) {
     await using proxy = await fixture(() =>
       stream([{ type, item: flat[1] }, ...tail]),
