@@ -11,7 +11,7 @@ Each case records:
   checking a lockfile version, or comparing vulnerable and fixed commits
 - provenance for the gold label
 
-A public advisory identifies the reported vulnerability. The expected verdict describes whether the pinned repository state is `confirmed`, `not_actionable`, or `needs_review` under the `triage-finding/v0` contract.
+A public advisory identifies the reported vulnerability. Each pair labels the vulnerable commit `positive` (`confirmed`) and the fixed commit `negative` (`not_actionable`) under the `triage-finding/v0` contract.
 
 ## Files
 
