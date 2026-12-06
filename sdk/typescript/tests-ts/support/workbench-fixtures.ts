@@ -7,14 +7,19 @@ import { readJson, writeJson } from "./json.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
 import { runCommand } from "./shell.js";
 
-export async function createLegacyWorkbench(
-  state: string,
-  version: number,
-  copyScansFrom?: string,
-) {
+export async function workbenchMigrations(from: number, to: number) {
   const migrations = await readJson<
     { version: number; name: string; statements: string[] }[]
   >(join(PLUGIN_ROOT, "shared/workbench-migrations.json"));
+  return migrations.filter(({ version }) => from <= version && version <= to);
+}
+
+export async function createLegacyWorkbench(
+  state: string,
+  throughVersion: number,
+  copyScansFrom?: string,
+) {
+  const migrations = await workbenchMigrations(1, throughVersion);
   const appliedAt =
     copyScansFrom === undefined
       ? "2026-08-01T00:00:00Z"
@@ -26,10 +31,9 @@ export async function createLegacyWorkbench(
     "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)",
   );
   const record = db.prepare("INSERT INTO schema_migrations VALUES (?, ?, ?)");
-  for (const migration of migrations) {
-    if (migration.version > version) break;
-    for (const sql of migration.statements) db.exec(sql);
-    record.run(migration.version, migration.name, appliedAt);
+  for (const { version, name, statements } of migrations) {
+    for (const statement of statements) db.exec(statement);
+    record.run(version, name, appliedAt);
   }
 
   if (copyScansFrom !== undefined) {

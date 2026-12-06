@@ -30,7 +30,7 @@ import {
   workflowFixture,
 } from "./support/workflow-fixture.js";
 import { rejecting } from "./support/errors.js";
-import { readJson } from "./support/json.js";
+import { workbenchMigrations } from "./support/workbench-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 
 async function fixture(count?: number) {
@@ -137,15 +137,13 @@ async function restoreLegacyWorkflow(
   state: WorkflowState,
   reviews: Checkpoint[] = [],
 ) {
-  const migrations = await readJson<
-    { version: number; statements: string[] }[]
-  >(join(PLUGIN_ROOT, "shared/workbench-migrations.json"));
+  const migrations = await workbenchMigrations(36, 37);
   using db = openWorkflowStore(environment);
   db.exec(`DROP TABLE finding_workflow_reviews;
     DROP TABLE finding_workflows;
     DELETE FROM schema_migrations WHERE version IN (38, 39);`);
-  for (const { version, statements } of migrations)
-    if (version === 36 || version === 37) db.exec(statements.join("\n"));
+  for (const { statements } of migrations)
+    for (const statement of statements) db.exec(statement);
   db.query("INSERT INTO finding_workflows VALUES (?, ?, ?, ?)").run(
     state.id,
     JSON.stringify(state),
