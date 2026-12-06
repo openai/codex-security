@@ -154,32 +154,28 @@ describe("integration command dispatch", () => {
     },
   );
 
-  test("scan format completions exclude Markdown", async () => {
+  test.each([
+    "cs --verbose scan . --format",
+    "codex-security --format scan import sample.json",
+    "cs scans rerun sample-id --format",
+    "cs --token-limit 10 scans --full-output resume sample-id --format",
+  ])("completes only supported scan formats in %s", async (line) => {
+    const words = line.split(" ");
+    const cursor = words.indexOf("--format") + 1;
+    words.splice(cursor, 0, "");
     await using temp = await scopedTemporaryDirectory("cli-shell-formats-");
-    const { run } = await isolatedCli(temp.path, { COMPLETE: "bash" });
-    for (const args of [
-      ["cs", "scan", "."],
-      ["codex-security", "scan", "import", "sample.json"],
-      ["cs", "scans", "rerun", "sample-id"],
-      [
-        "cs",
-        "--token-limit",
-        "10",
-        "scans",
-        "--full-output",
-        "resume",
-        "sample-id",
-      ],
-    ]) {
-      const result = await run("--", ...args, "--format", "");
-      expect(result.status).toBe(0);
-      expect(result.stdout.trimEnd().split("\v")).toEqual([
-        "toon",
-        "json",
-        "yaml",
-        "jsonl",
-      ]);
-    }
+    const { run } = await isolatedCli(temp.path, {
+      COMPLETE: "bash",
+      _COMPLETE_INDEX: String(cursor),
+    });
+    const result = await run("--", ...words);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trimEnd().split("\v")).toEqual([
+      "toon",
+      "json",
+      "yaml",
+      "jsonl",
+    ]);
   });
 
   test("empty completion callbacks emit the shell registration script", async () => {

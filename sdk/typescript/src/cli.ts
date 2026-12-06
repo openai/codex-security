@@ -2682,7 +2682,9 @@ export async function main(
   // Build the command tree with no executable arguments for shell callbacks.
   // Completion words, including literal action flags, belong to the shell.
   const completion = completionShell.safeParse(process.env["COMPLETE"]);
-  const shellArgv = argv;
+  const shellWords = completion.success
+    ? argv.slice(argv[0] === "--" ? 1 : 0)
+    : [];
   if (completion.success) argv = [];
   const separator = argv.indexOf("--");
   const literalArgs = separator < 0 ? [] : argv.slice(separator + 1);
@@ -8353,19 +8355,14 @@ export async function main(
     );
   }
 
-  if (completion.success) {
-    await writeCliOutput(
-      output,
-      completeCli(cli, cliOptions, completion.data, shellArgv, firstNonGlobal),
-    );
-    return 0;
-  }
-
   const commands = Cli.toCommands.get(cli)!;
   const valueOptions = prepareCliCommands(
     commands,
     argv.includes("--schema") || argv.includes("--llms-full"),
   );
+  // Share positional command lookup for dispatch and format completion.
+  // The shell includes the executable as its first word.
+  if (completion.success) argv = shellWords.slice(1);
   const isPositional = (value: string, index: number) =>
     (value === "-" || !value.startsWith("-")) &&
     (index === 0 || !valueOptions.has(argv[index - 1]!));
@@ -8396,6 +8393,17 @@ export async function main(
   const entry = command === undefined ? undefined : commands.get(command);
   const verbIndex = firstNonGlobal(argv, commandIndex + 1, command === "scan");
   let following = argv[verbIndex];
+  if (completion.success) {
+    const scanOutput =
+      command === "scan" ||
+      (command === "scans" &&
+        (following === "rerun" || following === "resume"));
+    await writeCliOutput(
+      output,
+      completeCli(cli, cliOptions, completion.data, shellWords, scanOutput),
+    );
+    return 0;
+  }
   const scanImport = command === "scan" && following === "import";
   const importArgs = normalizeImportArguments(
     argv,
