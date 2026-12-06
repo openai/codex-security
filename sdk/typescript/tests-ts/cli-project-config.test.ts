@@ -231,12 +231,13 @@ test.each(["yaml", "json"])(
 test.each(["info", "scan"])(
   "%s warns when a selected approval policy is ignored, without breaking JSON",
   async (command) => {
+    const profile = "review\u009b2J";
     const input = await fixture({
       codex: {
         approval_policy: "never",
-        profile: "review",
+        profile,
         profiles: {
-          review: {
+          [profile]: {
             approval_policy: { granular: { sandbox_approval: false } },
           },
         },
@@ -249,6 +250,7 @@ test.each(["info", "scan"])(
     const { runCli, stdout, stderr } = createCliTest(main);
     expect(await runCli([...args, "-c", input.config, "--json"], deps)).toBe(0);
     expect(JSON.parse(stdout.text()).model).toBeString();
+    expect(stderr.text()).not.toContain("\u009b");
     expect(
       stderr
         .text()
