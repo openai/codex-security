@@ -498,6 +498,7 @@ test("leaves Git-ignored dependencies out of the policy inventory", async () => 
   for (const directory of [
     "node_modules/dependency",
     "node_modules/tracked",
+    "node_modules/tracked/nested",
     ".venv/src/dependency",
     "services/api",
   ]) {
@@ -512,6 +513,7 @@ test("leaves Git-ignored dependencies out of the policy inventory", async () => 
   expect(inventory.policyPaths).toEqual([
     "SECURITY.md",
     "node_modules/tracked/SECURITY.md",
+    "node_modules/tracked/nested/SECURITY.md",
     "services/api/SECURITY.md",
   ]);
   const selectedDependency = await inspectSecurityPolicySources(
@@ -521,6 +523,87 @@ test("leaves Git-ignored dependencies out of the policy inventory", async () => 
     "node_modules/dependency/SECURITY.md",
   ]);
 });
+
+test("recursively inventories an explicitly selected ignored target", async () => {
+  const f = await fixture();
+  policyGit(f.repository, "init", "--quiet");
+  await writeFile(join(f.repository, ".gitignore"), "/ignored/\n");
+  const ignored = join(f.repository, "ignored");
+  await mkdir(join(ignored, "nested"), { recursive: true });
+  await writeFile(join(ignored, "SECURITY.md"), POLICY);
+  await writeFile(join(ignored, "nested", "SECURITY.md"), POLICY);
+
+  const inventory = await inspectSecurityPolicySources(
+    await resolveSecurityPolicyTarget(f.repository, "ignored"),
+  );
+  expect(inventory.policyPaths).toEqual([
+    "ignored/SECURITY.md",
+    "ignored/nested/SECURITY.md",
+  ]);
+});
+
+test("recursively inventories a target below an ignored boundary", async () => {
+  const f = await fixture();
+  policyGit(f.repository, "init", "--quiet");
+  await writeFile(join(f.repository, ".gitignore"), "/ignored/\n");
+  const selected = join(f.repository, "ignored", "nested");
+  await mkdir(join(selected, "deeper"), { recursive: true });
+  await writeFile(join(f.repository, "ignored", "SECURITY.md"), POLICY);
+  await writeFile(join(selected, "SECURITY.md"), POLICY);
+  await writeFile(join(selected, "deeper", "SECURITY.md"), POLICY);
+
+  const inventory = await inspectSecurityPolicySources(
+    await resolveSecurityPolicyTarget(f.repository, "ignored/nested"),
+  );
+  expect(inventory.policyPaths).toEqual([
+    "ignored/nested/SECURITY.md",
+    "ignored/nested/deeper/SECURITY.md",
+  ]);
+});
+
+test("honors nested repository ignores below an ignored target", async () => {
+  const f = await fixture();
+  policyGit(f.repository, "init", "--quiet");
+  await writeFile(join(f.repository, ".gitignore"), "/ignored/\n");
+  const ignored = join(f.repository, "ignored");
+  const component = join(ignored, "component");
+  await mkdir(join(component, "local"), { recursive: true });
+  await writeFile(join(ignored, "SECURITY.md"), POLICY);
+  await writeFile(join(component, "SECURITY.md"), POLICY);
+  await writeFile(join(component, "local", "SECURITY.md"), POLICY);
+  policyGit(component, "init", "--quiet");
+  await writeFile(join(component, ".gitignore"), "/local/\n");
+
+  const inventory = await inspectSecurityPolicySources(
+    await resolveSecurityPolicyTarget(f.repository, "ignored"),
+  );
+  expect(inventory.policyPaths).toEqual([
+    "ignored/SECURITY.md",
+    "ignored/component/SECURITY.md",
+  ]);
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "does not read Git-ignored directory trees",
+  async () => {
+    const f = await fixture();
+    policyGit(f.repository, "init", "--quiet");
+    await writeFile(join(f.repository, ".gitignore"), "/ignored/\n");
+    await writeFile(join(f.repository, "SECURITY.md"), POLICY);
+    const ignored = join(f.repository, "ignored");
+    await mkdir(ignored);
+    await writeFile(join(ignored, "SECURITY.md"), POLICY);
+    const target = await resolveSecurityPolicyTarget(f.repository);
+    try {
+      await chmod(ignored, 0o000);
+      expect((await inspectSecurityPolicySources(target)).policyPaths).toEqual([
+        "SECURITY.md",
+      ]);
+    } finally {
+      await chmod(ignored, 0o700);
+    }
+  },
+);
 
 test("does not silently drop inherited policies when Git is unavailable", async () => {
   const name =

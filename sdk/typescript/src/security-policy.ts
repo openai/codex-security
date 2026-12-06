@@ -428,10 +428,6 @@ async function securityPolicyPaths(
   const ignoredPathBytes = new Set<string>();
   const isGitData = (path: string): boolean =>
     gitDirectories.values().some((directory) => isWithin(directory, path));
-  const isIgnored = (path: string): boolean =>
-    pathAncestors(path).some((ancestor) =>
-      ignoredPathBytes.has(Buffer.from(ancestor).toString("latin1")),
-    );
   const addRoot = async (repository: string) => {
     if (knownRoots.has(repository)) return;
     knownRoots.add(repository);
@@ -475,10 +471,23 @@ async function securityPolicyPaths(
     }
   };
   await addRoot(repository);
+  const selectedIgnoredAncestors = new Set(
+    pathAncestors(root)
+      .map((ancestor) => Buffer.from(ancestor).toString("latin1"))
+      .filter((ancestor) => ignoredPathBytes.has(ancestor)),
+  );
+  const isInventoryIgnored = (path: string): boolean =>
+    pathAncestors(path).some((ancestor) => {
+      const bytes = Buffer.from(ancestor).toString("latin1");
+      return (
+        !selectedIgnoredAncestors.has(bytes) && ignoredPathBytes.has(bytes)
+      );
+    });
   const directories = [root];
   while (directories.length > 0) {
     signal?.throwIfAborted();
     const directory = directories.pop()!;
+    if (directory !== root && isInventoryIgnored(directory)) continue;
     if (isGitData(directory)) continue;
     const entries = await readdir(directory, { withFileTypes: true });
     let gitMetadata: boolean;
@@ -547,7 +556,7 @@ async function securityPolicyPaths(
     paths: [...policies, ...reportingPaths].filter(
       (path) =>
         !isGitData(path) &&
-        (path === join(root, "SECURITY.md") || !isIgnored(path)),
+        (path === join(root, "SECURITY.md") || !isInventoryIgnored(path)),
     ),
     gitMetadataPaths: [...gitDirectories],
   };
