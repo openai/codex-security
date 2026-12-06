@@ -121,7 +121,7 @@ export interface MultiscanOptions extends ScanPromptSettings {
   recoverScan?(
     scanDir: string,
     prompts: ScanPromptSettings &
-      Pick<ScanOptions, "onMeasurement" | "onTelemetry"> & {
+      Pick<ScanOptions, "onMeasurement" | "onTelemetry" | "signal"> & {
         maxTotalCostShareUsd?: number;
         knowledgeBaseSnapshot?: KnowledgeBaseSnapshot;
         /** @internal Preserve correlation when the resumed SDK has no saved binding. */
@@ -246,6 +246,7 @@ export async function runMultiscan(
   const output = await ensureOutputDirectory(requestedOutput);
   if (process.platform !== "win32") await requireSecureOutputAncestry(output);
   const lock = await acquireLock(output, options.signal);
+  resolvedOptions.signal = lock.signal;
   let pluginWorkspace: string | undefined;
   let pluginRoot: Promise<string> | undefined;
   const resumePluginRoot = (): Promise<string> =>
@@ -256,7 +257,7 @@ export async function runMultiscan(
       return await resolvePluginPath(
         options.config.pluginPath,
         pluginWorkspace ?? output,
-        options.signal,
+        lock.signal,
       );
     })());
   try {
@@ -964,6 +965,7 @@ async function ensureOutputDirectory(path: string): Promise<string> {
 }
 
 interface SupervisorLock {
+  signal: AbortSignal;
   release(): Promise<void>;
   requireOwner(): Promise<void>;
   mutate(operation: () => Promise<void>): Promise<void>;
@@ -1058,13 +1060,15 @@ async function acquireLock(
     throw error;
   }
   activeSupervisors.add(owner);
+  const lost = new AbortController();
   const ownsLock = async () =>
     (await readFile(ownerPath, "utf8").catch(undefinedIfMissingFile)) === owner;
   const requireOwner = async () => {
     if (!(await ownsLock()))
-      throw new Error(
-        "This multiscan supervisor no longer holds the output lock.",
+      lost.abort(
+        new Error("This multiscan supervisor no longer holds the output lock."),
       );
+    lost.signal.throwIfAborted();
   };
   let active = 0;
   async function mutate(operation: () => Promise<void>): Promise<void> {
@@ -1105,6 +1109,7 @@ async function acquireLock(
   timer.unref();
 
   return {
+    signal: signal ? AbortSignal.any([signal, lost.signal]) : lost.signal,
     requireOwner,
     mutate,
     async release() {

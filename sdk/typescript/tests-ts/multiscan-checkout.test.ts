@@ -20,7 +20,7 @@ import {
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { hostname } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { buildGitHubCredentialArgs, runMultiscan } from "../src/multiscan.js";
 import { gitOutput, normalizeTarget } from "../src/targets.js";
@@ -364,6 +364,31 @@ describe("multiscan", () => {
       lstat(join(paths.output, "results.jsonl")),
     ).rejects.toMatchObject({ code: "ENOENT" });
     expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual(replacement);
+  });
+
+  test("cancels a running sibling when a worker detects supervisor takeover", async () => {
+    const { paths, source } = await repositoryFixture("first");
+    await appendFile(paths.input, `next,${source.path},${source.revision}\n`);
+    const entered = Promise.withResolvers<void>();
+    const run: SecurityClient["run"] = async (checkout, scan) => {
+      if (basename(checkout) === "first") {
+        const signal = scan!.signal!;
+        entered.resolve();
+        await new Promise((resolve) =>
+          signal.addEventListener("abort", resolve, { once: true }),
+        );
+        signal.throwIfAborted();
+      }
+      await entered.promise;
+      await writeFile(join(paths.output, ".lock", "owner.json"), "replacement");
+      return completeRun(checkout, scan);
+    };
+    await expect(
+      runMultiscan(options(paths, client(run), { workers: 2 })),
+    ).rejects.toThrow("no longer holds the output lock");
+    await expect(
+      lstat(join(paths.output, "results.jsonl")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test.each([false, true])(

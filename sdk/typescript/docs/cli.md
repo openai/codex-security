@@ -1677,7 +1677,8 @@ its marker still identifies the same directory and scan attempt. Older or
 replacement checkouts without a matching marker are preserved.
 Bulk scans keep a `.lock.sqlite3` file in the output directory. The filesystem
 must support SQLite locks. A supervisor can take over an expired lease between
-writes. If cancellation interrupts a wait for another writer, retry after the
+writes. Once the old supervisor detects the change, it signals its active scans
+to stop and preserves the replacement owner’s files. If cancellation interrupts a wait for another writer, retry after the
 remaining lease expires. Leave this file in place while any supervisor is running.
 Completed results are skipped only when their saved contract and seal are valid
 and the manifest records a completed scan. Damaged or unsuccessful results get a
