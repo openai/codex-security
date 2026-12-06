@@ -132,6 +132,7 @@ function readAssessment(path: string): unknown {
     const value = parseJson(text);
     // JSON syntax is already valid; check each object's decoded member names.
     const objects: Set<string>[] = [];
+    const memberSeparator = /\s*:/uy;
     for (let index = 0; index < text.length; index++) {
       if (text[index] === "{") objects.push(new Set());
       else if (text[index] === "}") objects.pop();
@@ -139,7 +140,8 @@ function readAssessment(path: string): unknown {
         const start = index;
         for (index++; text[index] !== '"'; index++)
           if (text[index] === "\\") index++;
-        if (!/^\s*:/u.test(text.slice(index + 1))) continue;
+        memberSeparator.lastIndex = index + 1;
+        if (!memberSeparator.test(text)) continue;
         const key = JSON.parse(text.slice(start, index + 1)) as string;
         const keys = objects.at(-1)!;
         if (keys.has(key))

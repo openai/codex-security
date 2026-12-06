@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import {
+  verifiedPatchResponse,
   patchRiskAssessment,
   publicationRepository,
   repositoryGit,
@@ -971,16 +972,7 @@ test.each([
       onCodex: async (_args, output) => {
         await rename(join(selected, "old.ts"), join(selected, "new.ts"));
         output!.stdout.write(
-          JSON.stringify({
-            patches: [
-              {
-                occurrenceId: "occ_1",
-                status: "verified",
-                files: ["new.ts"],
-                verification: "Synthetic rename verified.",
-              },
-            ],
-          }),
+          verifiedPatchResponse(["new.ts"], "Synthetic rename verified."),
         );
         return 0;
       },

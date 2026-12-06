@@ -348,6 +348,16 @@ export async function enclosingGitWorktreeRoots(
   }
 }
 
+/** @internal Yield the path and each parent through the root. */
+export function* pathAncestors(path: string) {
+  for (;;) {
+    yield path;
+    const parent = dirname(path);
+    if (parent === path) return;
+    path = parent;
+  }
+}
+
 export async function isGitMetadataDirectory(
   repository: string,
   signal?: AbortSignal,
@@ -387,15 +397,10 @@ export async function isGitMetadataDirectory(
       // Application folders can share these filenames without using Git's
       // config format. Missing or invalid declarations do not identify metadata.
       if (
-        error instanceof Error &&
-        "code" in error &&
-        (error.code === 1 ||
-          (error.code === 128 &&
-            "stderr" in error &&
-            typeof error.stderr === "string" &&
-            /fatal: bad (?:config line|numeric config value)/u.test(
-              error.stderr,
-            )))
+        (error instanceof Error && "code" in error && error.code === 1) ||
+        /fatal: bad (?:config line|numeric config value)/u.test(
+          gitFatalMessage(error),
+        )
       )
         return false;
       throw error;
@@ -417,12 +422,7 @@ export async function isGitMetadataDirectory(
   } catch (error) {
     throwIfAborted(signal);
     if (
-      error instanceof Error &&
-      "code" in error &&
-      error.code === 128 &&
-      "stderr" in error &&
-      typeof error.stderr === "string" &&
-      error.stderr.trimEnd() === `fatal: not a gitdir '${repository}'`
+      gitFatalMessage(error).trimEnd() === `fatal: not a gitdir '${repository}'`
     )
       return false;
     throw error;
@@ -918,7 +918,7 @@ async function requireGitRepository(
   }
 }
 
-async function resolveGitRef(
+export async function resolveGitRef(
   repository: string,
   ref: string,
   signal?: AbortSignal,
@@ -936,6 +936,17 @@ async function resolveGitRef(
       { cause: error },
     );
   }
+}
+
+/** Git reports fatal errors with exit status 128. */
+export function gitFatalMessage(error: unknown): string {
+  return error instanceof Error &&
+    "code" in error &&
+    error.code === 128 &&
+    "stderr" in error &&
+    typeof error.stderr === "string"
+    ? error.stderr
+    : "";
 }
 
 /** Read-only identity for matching saved history with an already selected host Git. */
@@ -1060,24 +1071,30 @@ export async function gitOutput(
     signal,
   );
   throwIfAborted(signal);
+  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const { stdout } = await execFile(
     command.executable,
     ["-c", "core.fsmonitor=false", "-C", workingDirectory, ...args],
     {
-      encoding,
+      encoding: remoteUrl ? "buffer" : encoding,
       signal,
       env: { ...command.environment, ...environment },
       maxBuffer: Infinity,
     },
   );
-  if (typeof stdout !== "string") return stdout;
+  if (encoding === "buffer") return stdout;
+  if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
+    throw new Error(
+      "Configure a valid UTF-8 Git fetch URL before binding this checkout.",
+    );
   // Git writes remote URLs to binary stdout even on Windows. Only the final LF
   // is a delimiter; a preceding CR belongs to the configured URL.
-  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
-  return stdout.replace(
-    process.platform === "win32" && !remoteUrl ? /\r?\n$/u : /\n$/u,
-    "",
-  );
+  return stdout
+    .toString()
+    .replace(
+      process.platform === "win32" && !remoteUrl ? /\r?\n$/u : /\n$/u,
+      "",
+    );
 }
 
 function unavailableGitMarkerPath(
@@ -1114,7 +1131,7 @@ export async function gitMarkerRoot(
   while (true) {
     try {
       const canonical = await abortable(() => realpath(candidate), signal);
-      current = (await lstat(canonical)).isDirectory()
+      current = (await abortable(() => lstat(canonical), signal)).isDirectory()
         ? canonical
         : dirname(canonical);
       break;
@@ -1144,25 +1161,22 @@ export async function gitProtectionRoots(
 }
 
 async function walkGitMarkers(
-  current: string,
+  path: string,
   signal: AbortSignal | undefined,
   search: "nearest" | "outermost",
 ): Promise<string | null> {
   let root: string | null = null;
-  while (true) {
-    throwIfAborted(signal);
+  for (const current of pathAncestors(path)) {
     try {
-      await lstat(join(current, ".git"));
+      await abortable(() => lstat(join(current, ".git")), signal);
       if (search === "nearest") return current;
       root = current;
     } catch (error) {
       throwIfAborted(signal);
       if (!unavailableGitMarkerPath(error, search)) throw error;
     }
-    const parent = dirname(current);
-    if (parent === current) return root;
-    current = parent;
   }
+  return root;
 }
 
 function isolatedGitEnvironment(

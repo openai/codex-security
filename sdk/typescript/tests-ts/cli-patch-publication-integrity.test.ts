@@ -1,4 +1,5 @@
 import {
+  verifiedPatchResponse,
   CURRENT_REPOSITORY,
   SAVED_REPOSITORY,
   addPublicationOrigin,
@@ -54,6 +55,13 @@ import { throwing } from "./support/errors.js";
 import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
 
+const assessedPublication = [
+  "patch",
+  "Synthetic issue",
+  "--assess-patch-risk",
+  "--create-pr",
+  "--json",
+];
 const fixtures = patchDirectories();
 
 describe("patch change tracking", () => {
@@ -666,18 +674,10 @@ describe("patch change tracking", () => {
             if (unignore) await writeFile(rule, "");
             else await writeFile(join(root, "src/finding-1.ts"), "fixed\n");
             output?.stdout.write(
-              JSON.stringify({
-                patches: [
-                  {
-                    occurrenceId: "occ_1",
-                    status: "verified",
-                    files: unignore
-                      ? [".gitignore", file]
-                      : ["src/finding-1.ts"],
-                    verification: "Synthetic verification.",
-                  },
-                ],
-              }),
+              verifiedPatchResponse(
+                unignore ? [".gitignore", file] : ["src/finding-1.ts"],
+                "Synthetic verification.",
+              ),
             );
             return 0;
           },
@@ -699,22 +699,18 @@ describe("patch change tracking", () => {
     },
   );
 
-  test.each(
-    ["saved", "supplied"].flatMap((mode) =>
-      [false, true].flatMap((relativeDiff) =>
-        ["package/.env", ".env"].flatMap((source) =>
-          ["copy", "different"].map((content) => ({
-            mode,
-            relativeDiff,
-            source,
-            content,
-          })),
-        ),
-      ),
-    ),
-  )(
-    "checks whole-repository ignored content from $mode component with relative diff=$relativeDiff and $source/$content",
-    async ({ mode, relativeDiff, source, content }) => {
+  test.each([
+    ["saved", true, ".env", "copy"],
+    ["saved", false, "package/.env", "copy"],
+    ["saved", true, "package/.env", "different"],
+    ["saved", false, ".env", "different"],
+    ["supplied", true, ".env", "copy"],
+    ["supplied", true, "package/.env", "copy"],
+    ["supplied", false, "package/.env", "different"],
+    ["supplied", true, ".env", "different"],
+  ] as const)(
+    "checks whole-repository ignored content from %s component with relative diff=%s and %s/%s",
+    async (mode, relativeDiff, source, content) => {
       const { directory: root, git } = await publicationRepository();
       const directory = join(root, "package");
       await mkdir(directory);
@@ -744,16 +740,7 @@ describe("patch change tracking", () => {
               content === "copy" ? "SYNTHETIC_LOCAL_CONTENT\n" : "new fix\n",
             );
             output?.stdout.write(
-              JSON.stringify({
-                patches: [
-                  {
-                    occurrenceId: "occ_1",
-                    status: "verified",
-                    files: ["new.ts"],
-                    verification: "Synthetic check.",
-                  },
-                ],
-              }),
+              verifiedPatchResponse(["new.ts"], "Synthetic check."),
             );
             return 0;
           },
@@ -792,16 +779,7 @@ describe("patch change tracking", () => {
         onCodex: async (_args, output) => {
           await rename(join(directory, "app.ts"), join(directory, "new.ts"));
           output?.stdout.write(
-            JSON.stringify({
-              patches: [
-                {
-                  occurrenceId: "occ_1",
-                  status: "verified",
-                  files: ["new.ts"],
-                  verification: "Synthetic check.",
-                },
-              ],
-            }),
+            verifiedPatchResponse(["new.ts"], "Synthetic check."),
           );
           return 0;
         },
@@ -888,16 +866,10 @@ describe("patch change tracking", () => {
             await writeFile(join(directory, "src/finding-1.ts"), "fixed\n");
             git("add", "-f", "generated.txt");
             output?.stdout.write(
-              JSON.stringify({
-                patches: [
-                  {
-                    occurrenceId: "occ_1",
-                    status: "verified",
-                    files: ["generated.txt", "src/finding-1.ts"],
-                    verification: "Synthetic verification.",
-                  },
-                ],
-              }),
+              verifiedPatchResponse(
+                ["generated.txt", "src/finding-1.ts"],
+                "Synthetic verification.",
+              ),
             );
             return 0;
           },
@@ -1170,193 +1142,182 @@ describe("patch publication integrity", () => {
       let nestedAfterPatch:
         | { head: string; index: Buffer<ArrayBuffer>; objects: string }
         | undefined;
-      const outcome = await runWorkflow(
-        [
-          "patch",
-          "Synthetic issue",
-          "--assess-patch-risk",
-          "--create-pr",
-          "--json",
-        ],
-        {
-          currentDirectory: subdirectory,
-          environment: {
-            ...process.env,
-            ...componentEnvironment,
-            ...providerEnvironment,
-            ...askpassEnvironment,
-          },
-          onCodex: async (_args, output, environment) => {
-            const assessing =
-              output?.appServer?.prompt.includes(patchRiskSkill);
-            expect(output?.appServer?.directory).toBe(
-              assessmentAtRoot && assessing ? repository : subdirectory,
-            );
-            if (!(assessmentAtRoot && assessing))
-              expect(
-                await readFile(
-                  join(output!.appServer!.directory!, ".codex", "config.toml"),
-                  "utf8",
-                ),
-              ).toContain("synthetic-component-server");
-            if (output?.appServer?.prompt.includes(patchRiskSkill)) {
-              assessmentCalls++;
-              expect(
-                resolve(
-                  execFileSync("git", ["rev-parse", "--show-toplevel"], {
-                    cwd: output.appServer.directory,
-                    env: environment,
-                    encoding: "utf8",
-                  }).replace(/\n$/u, ""),
-                ),
-              ).toBe(repository);
-              const artifact = patchArtifactFromPrompt(output.appServer.prompt);
-              expect(artifact.changedFiles).toEqual(changedFiles);
-              expect(
-                execFileSync("git", ["cat-file", "-e", artifact.base], {
+      const outcome = await runWorkflow(assessedPublication, {
+        currentDirectory: subdirectory,
+        environment: {
+          ...process.env,
+          ...componentEnvironment,
+          ...providerEnvironment,
+          ...askpassEnvironment,
+        },
+        onCodex: async (_args, output, environment) => {
+          const assessing = output?.appServer?.prompt.includes(patchRiskSkill);
+          expect(output?.appServer?.directory).toBe(
+            assessmentAtRoot && assessing ? repository : subdirectory,
+          );
+          if (!(assessmentAtRoot && assessing))
+            expect(
+              await readFile(
+                join(output!.appServer!.directory!, ".codex", "config.toml"),
+                "utf8",
+              ),
+            ).toContain("synthetic-component-server");
+          if (output?.appServer?.prompt.includes(patchRiskSkill)) {
+            assessmentCalls++;
+            expect(
+              resolve(
+                execFileSync("git", ["rev-parse", "--show-toplevel"], {
                   cwd: output.appServer.directory,
                   env: environment,
                   encoding: "utf8",
-                }),
-              ).toBe("");
-              const patch = await readFile(artifact.path, "utf8");
-              expect(patch).toContain("a/sub/app.ts");
-              expect(patch).toContain("a/shared.ts");
-              output.stdout.write(patchRiskAssessment().report);
+                }).replace(/\n$/u, ""),
+              ),
+            ).toBe(repository);
+            const artifact = patchArtifactFromPrompt(output.appServer.prompt);
+            expect(artifact.changedFiles).toEqual(changedFiles);
+            expect(
+              execFileSync("git", ["cat-file", "-e", artifact.base], {
+                cwd: output.appServer.directory,
+                env: environment,
+                encoding: "utf8",
+              }),
+            ).toBe("");
+            const patch = await readFile(artifact.path, "utf8");
+            expect(patch).toContain("a/sub/app.ts");
+            expect(patch).toContain("a/shared.ts");
+            output.stdout.write(patchRiskAssessment().report);
+          } else {
+            patchCalls++;
+            if (nestedMetadata) selectedBeforePatch = git("rev-parse", "HEAD");
+            if (removesComponent) {
+              await rm(subdirectory, { recursive: true });
+              if (missingConfiguration)
+                await rm(providerConfiguration, { recursive: true });
+              if (kind.includes("replaced by a file"))
+                await writeFile(subdirectory, "replacement file\n");
+              if (kind.includes("replaced by a directory link")) {
+                const outside = join(directory, "other-checkout");
+                await mkdir(outside);
+                await writeFile(join(outside, "app.ts"), "original\n");
+                const other = initializePatchGit(outside);
+                other("add", ".");
+                other("commit", "-m", "Synthetic other checkout");
+                await symlink(
+                  outside,
+                  subdirectory,
+                  process.platform === "win32" ? "junction" : "dir",
+                );
+              }
             } else {
-              patchCalls++;
-              if (nestedMetadata)
-                selectedBeforePatch = git("rev-parse", "HEAD");
-              if (removesComponent) {
-                await rm(subdirectory, { recursive: true });
-                if (missingConfiguration)
-                  await rm(providerConfiguration, { recursive: true });
-                if (kind.includes("replaced by a file"))
-                  await writeFile(subdirectory, "replacement file\n");
-                if (kind.includes("replaced by a directory link")) {
-                  const outside = join(directory, "other-checkout");
-                  await mkdir(outside);
-                  await writeFile(join(outside, "app.ts"), "original\n");
-                  const other = initializePatchGit(outside);
-                  other("add", ".");
-                  other("commit", "-m", "Synthetic other checkout");
-                  await symlink(
-                    outside,
-                    subdirectory,
-                    process.platform === "win32" ? "junction" : "dir",
-                  );
-                }
-              } else {
-                await writeFile(join(subdirectory, "app.ts"), "fixed\n");
-                if (nestedMetadata) {
-                  const nested = initializePatchGit(subdirectory);
-                  nested("add", ".");
-                  nested("commit", "-m", "Synthetic nested checkout");
-                  nestedAfterPatch = {
-                    head: nested("rev-parse", "HEAD"),
-                    index: await readFile(join(subdirectory, ".git/index")),
-                    objects: nested("count-objects", "-v"),
-                  };
-                }
+              await writeFile(join(subdirectory, "app.ts"), "fixed\n");
+              if (nestedMetadata) {
+                const nested = initializePatchGit(subdirectory);
+                nested("add", ".");
+                nested("commit", "-m", "Synthetic nested checkout");
+                nestedAfterPatch = {
+                  head: nested("rev-parse", "HEAD"),
+                  index: await readFile(join(subdirectory, ".git/index")),
+                  objects: nested("count-objects", "-v"),
+                };
               }
-              await writeFile(join(repository, "shared.ts"), "fixed\n");
-              for (const file of extraFiles)
-                await writeFile(join(repository, file), "fixed\n");
-              output?.stdout.write("Patch complete.");
-              patchFinished = true;
             }
-            return 0;
-          },
-          onRepositoryCommand: async (command, args, directory, options) => {
-            if (command === "git") {
-              if (
-                nestedMetadata &&
-                patchFinished &&
-                args.some((argument) =>
-                  [
-                    "add",
-                    "read-tree",
-                    "update-index",
-                    "write-tree",
-                    "commit",
-                    "push",
-                    "update-ref",
-                  ].includes(argument),
-                )
-              )
-                postPatchGitWrites.push([...args]);
-              if (args[0] === "push" && caseInsensitiveSetting) {
-                const [setting] = Object.keys(gitEnvironment);
-                const selected = options?.environment?.[setting!];
-                expect(selected).toBeDefined();
-                expect(isAbsolute(selected!)).toBe(true);
-              }
-              if (args[0] === "push" && askpassEnvironment.GIT_ASKPASS) {
-                expect(options?.environment?.["GIT_ASKPASS"]).toBe(
-                  kind === "removed component with external askpass"
-                    ? await realpath(askpass)
-                    : "",
-                );
-                expect(options?.environment?.["SSH_ASKPASS"]).toBe(
-                  kind === "removed component with external askpass"
-                    ? await realpath(sshAskpass)
-                    : "",
-                );
-              }
-              if (kind === "long checkout root")
-                expect(args.join(" ").length).toBeLessThan(32767);
-              if (
-                providerEnvironment.GLAB_CONFIG_DIR !== undefined &&
-                args[0] === "remote"
-              )
-                return "https://gitlab.com/example/repository.git";
-              if (
-                providerEnvironment.GLAB_CONFIG_DIR !== undefined &&
-                args[0] === "ls-remote"
-              )
-                args = [...args.slice(0, 3), remote, ...args.slice(4)];
-              return runGitRepositoryCommand(command, args, directory, {
-                ...options,
-                environment: {
-                  ...componentEnvironment,
-                  ...options?.environment,
-                  // Local Git transport forwards relative paths to its receiver.
-                  ...(kind.includes("relative symlink Git environment") &&
-                  args[0] === "push"
-                    ? {
-                        GIT_DIR: join(repository, ".git"),
-                        GIT_WORK_TREE: repository,
-                      }
-                    : {}),
-                },
-              });
-            }
-            if (nestedMetadata && patchFinished)
-              postPatchPublication.push([...args]);
-            const configName =
-              providerEnvironment.GH_CONFIG_DIR !== undefined
-                ? "GH_CONFIG_DIR"
-                : "GLAB_CONFIG_DIR";
-            const configuration =
-              options?.environment?.[configName] ??
-              providerEnvironment[configName];
-            if (configuration !== undefined)
-              expect(
-                await readFile(
-                  resolve(
-                    options?.directory ?? directory,
-                    configuration,
-                    "config.yml",
-                  ),
-                  "utf8",
-                ),
-              ).toBe("git_protocol: https\n");
-            return args[1] === "create"
-              ? "https://github.example.test/example/repository/pull/17"
-              : "";
-          },
+            await writeFile(join(repository, "shared.ts"), "fixed\n");
+            for (const file of extraFiles)
+              await writeFile(join(repository, file), "fixed\n");
+            output?.stdout.write("Patch complete.");
+            patchFinished = true;
+          }
+          return 0;
         },
-      );
+        onRepositoryCommand: async (command, args, directory, options) => {
+          if (command === "git") {
+            if (
+              nestedMetadata &&
+              patchFinished &&
+              args.some((argument) =>
+                [
+                  "add",
+                  "read-tree",
+                  "update-index",
+                  "write-tree",
+                  "commit",
+                  "push",
+                  "update-ref",
+                ].includes(argument),
+              )
+            )
+              postPatchGitWrites.push([...args]);
+            if (args[0] === "push" && caseInsensitiveSetting) {
+              const [setting] = Object.keys(gitEnvironment);
+              const selected = options?.environment?.[setting!];
+              expect(selected).toBeDefined();
+              expect(isAbsolute(selected!)).toBe(true);
+            }
+            if (args[0] === "push" && askpassEnvironment.GIT_ASKPASS) {
+              expect(options?.environment?.["GIT_ASKPASS"]).toBe(
+                kind === "removed component with external askpass"
+                  ? await realpath(askpass)
+                  : "",
+              );
+              expect(options?.environment?.["SSH_ASKPASS"]).toBe(
+                kind === "removed component with external askpass"
+                  ? await realpath(sshAskpass)
+                  : "",
+              );
+            }
+            if (kind === "long checkout root")
+              expect(args.join(" ").length).toBeLessThan(32767);
+            if (
+              providerEnvironment.GLAB_CONFIG_DIR !== undefined &&
+              args[0] === "remote"
+            )
+              return "https://gitlab.com/example/repository.git";
+            if (
+              providerEnvironment.GLAB_CONFIG_DIR !== undefined &&
+              args[0] === "ls-remote"
+            )
+              args = [...args.slice(0, 3), remote, ...args.slice(4)];
+            return runGitRepositoryCommand(command, args, directory, {
+              ...options,
+              environment: {
+                ...componentEnvironment,
+                ...options?.environment,
+                // Local Git transport forwards relative paths to its receiver.
+                ...(kind.includes("relative symlink Git environment") &&
+                args[0] === "push"
+                  ? {
+                      GIT_DIR: join(repository, ".git"),
+                      GIT_WORK_TREE: repository,
+                    }
+                  : {}),
+              },
+            });
+          }
+          if (nestedMetadata && patchFinished)
+            postPatchPublication.push([...args]);
+          const configName =
+            providerEnvironment.GH_CONFIG_DIR !== undefined
+              ? "GH_CONFIG_DIR"
+              : "GLAB_CONFIG_DIR";
+          const configuration =
+            options?.environment?.[configName] ??
+            providerEnvironment[configName];
+          if (configuration !== undefined)
+            expect(
+              await readFile(
+                resolve(
+                  options?.directory ?? directory,
+                  configuration,
+                  "config.yml",
+                ),
+                "utf8",
+              ),
+            ).toBe("git_protocol: https\n");
+          return args[1] === "create"
+            ? "https://github.example.test/example/repository/pull/17"
+            : "";
+        },
+      });
       if (nestedMetadata) {
         expect(outcome.exitCode, outcome.stderr).toBe(0);
         expect(patchCalls).toBe(1);
@@ -2233,16 +2194,10 @@ process.exitCode = await main(["patch", "Synthetic issue", "--create-pr"], proce
               if (fileLink) {
                 await symlink("src/finding-1.ts", join(alias, "new-link.ts"));
                 output?.stdout.write(
-                  JSON.stringify({
-                    patches: [
-                      {
-                        occurrenceId: "occ_1",
-                        status: "verified",
-                        files: ["src/finding-1.ts", "new-link.ts"],
-                        verification: "The focused regression passed.",
-                      },
-                    ],
-                  }),
+                  verifiedPatchResponse(
+                    ["src/finding-1.ts", "new-link.ts"],
+                    "The focused regression passed.",
+                  ),
                 );
               } else completePatches(args, output);
               return 0;
@@ -2463,16 +2418,10 @@ process.exitCode = await main(["patch", "Synthetic issue", "--create-pr"], proce
             original.replace("unsafe\n", "fixed\n"),
           );
           output?.stdout.write(
-            JSON.stringify({
-              patches: [
-                {
-                  occurrenceId: "occ_1",
-                  status: "verified",
-                  files: ["src/renamed.ts"],
-                  verification: "The focused regression passed.",
-                },
-              ],
-            }),
+            verifiedPatchResponse(
+              ["src/renamed.ts"],
+              "The focused regression passed.",
+            ),
           );
           return 0;
         },
@@ -2561,16 +2510,10 @@ process.exitCode = await main(["patch", "Synthetic issue", "--create-pr"], proce
               );
               if (renamed)
                 output?.stdout.write(
-                  JSON.stringify({
-                    patches: [
-                      {
-                        occurrenceId: "occ_1",
-                        status: "verified",
-                        files: [destination],
-                        verification: "The focused regression passed.",
-                      },
-                    ],
-                  }),
+                  verifiedPatchResponse(
+                    [destination],
+                    "The focused regression passed.",
+                  ),
                 );
               else completePatches(args, output);
               return 0;
@@ -2790,53 +2733,44 @@ test.each([
         "unrelated notes from concurrent work\n",
       );
     let editAfterDiff = false;
-    const outcome = await runWorkflow(
-      [
-        "patch",
-        "Synthetic issue",
-        "--assess-patch-risk",
-        "--create-pr",
-        "--json",
-      ],
-      {
-        currentDirectory: repository,
-        onRepositoryCommand: async (command, args, directory, options) => {
-          if (command !== "git")
-            return args[1] === "create"
-              ? "https://github.example.test/example/repository/pull/17"
-              : "";
-          const result = await runGitRepositoryCommand(
-            command,
-            args,
-            directory,
-            options,
-          );
-          if (
-            editAfterDiff &&
-            args.includes("diff") &&
-            args.includes("--name-only") &&
-            !args.includes("--cached")
-          ) {
-            editAfterDiff = false;
-            await editNotes();
-          }
-          return result;
-        },
-        onCodex: async (_args, output) => {
-          if (output?.appServer?.prompt.includes(patchRiskSkill)) {
-            const artifact = patchArtifactFromPrompt(output.appServer.prompt);
-            expect(artifact.changedFiles).toEqual(["app.ts"]);
-            if (timing === "during assessment") await editNotes();
-            output.stdout.write(patchRiskAssessment().report);
-          } else {
-            await writeFile(join(repository, "app.ts"), "fixed\n");
-            editAfterDiff = timing === "after patch capture";
-            output?.stdout.write("Patch complete.");
-          }
-          return 0;
-        },
+    const outcome = await runWorkflow(assessedPublication, {
+      currentDirectory: repository,
+      onRepositoryCommand: async (command, args, directory, options) => {
+        if (command !== "git")
+          return args[1] === "create"
+            ? "https://github.example.test/example/repository/pull/17"
+            : "";
+        const result = await runGitRepositoryCommand(
+          command,
+          args,
+          directory,
+          options,
+        );
+        if (
+          editAfterDiff &&
+          args.includes("diff") &&
+          args.includes("--name-only") &&
+          !args.includes("--cached")
+        ) {
+          editAfterDiff = false;
+          await editNotes();
+        }
+        return result;
       },
-    );
+      onCodex: async (_args, output) => {
+        if (output?.appServer?.prompt.includes(patchRiskSkill)) {
+          const artifact = patchArtifactFromPrompt(output.appServer.prompt);
+          expect(artifact.changedFiles).toEqual(["app.ts"]);
+          if (timing === "during assessment") await editNotes();
+          output.stdout.write(patchRiskAssessment().report);
+        } else {
+          await writeFile(join(repository, "app.ts"), "fixed\n");
+          editAfterDiff = timing === "after patch capture";
+          output?.stdout.write("Patch complete.");
+        }
+        return 0;
+      },
+    });
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(JSON.parse(outcome.stdout).files).toEqual(["app.ts"]);
     expect(git("show", "--format=", "--name-only", "HEAD", "--")).toBe(

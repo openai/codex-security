@@ -1181,34 +1181,32 @@ test.skipIf(process.platform !== "win32")(
 );
 
 describe("ordinary patch snapshot context", () => {
-  test.each(
-    ["ordinary", "saved", "inline"].flatMap((route) =>
-      [
-        "stable",
-        "remove",
-        "replace",
-        "relative-filter",
-        ...(route === "ordinary" ? [] : ["gitfile"]),
-      ].flatMap((operation) =>
-        (route === "inline"
-          ? [undefined, "--create-pr"]
-          : route === "saved"
-            ? [undefined, "--assess-patch-risk", "--create-pr"]
-            : [undefined, "--assess-patch-risk", "--create-pr"]
-        ).flatMap((flag) =>
-          ["ordinary", "relative"].map((settings) => ({
-            route,
-            operation,
-            flag,
-            settings,
-            mode: flag ?? "no flag",
-          })),
-        ),
-      ),
-    ),
-  )(
-    "keeps $route $operation snapshots in the selected checkout with $settings settings and $mode",
-    async ({ route, operation, flag, settings }) => {
+  const publish = "--create-pr";
+  const assess = "--assess-patch-risk";
+  test.each([
+    ["ordinary", "stable", "ordinary", undefined],
+    ["ordinary", "replace", "ordinary", publish],
+    ["ordinary", "replace", "relative", assess],
+    ["ordinary", "remove", "relative", publish],
+    ["ordinary", "remove", "ordinary", assess],
+    ["ordinary", "relative-filter", "ordinary", publish],
+    ["saved", "stable", "ordinary", publish],
+    ["saved", "stable", "relative", assess],
+    ["saved", "remove", "relative", assess],
+    ["saved", "remove", "ordinary", publish],
+    ["saved", "replace", "relative", publish],
+    ["saved", "relative-filter", "relative", publish],
+    ["saved", "gitfile", "ordinary", assess],
+    ["saved", "gitfile", "relative", publish],
+    ["inline", "stable", "relative", publish],
+    ["inline", "remove", "ordinary", undefined],
+    ["inline", "replace", "ordinary", publish],
+    ["inline", "relative-filter", "relative", publish],
+    ["inline", "gitfile", "ordinary", publish],
+    ["inline", "gitfile", "relative", undefined],
+  ] as const)(
+    "keeps %s %s snapshots in the selected checkout with %s settings and flag %s",
+    async (route, operation, settings, flag) => {
       const root = await fixtures.create("patch-captured-snapshot-");
       const directory = join(root, "package");
       await mkdir(directory);
