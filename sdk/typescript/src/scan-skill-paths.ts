@@ -27,20 +27,21 @@ export async function scanSkillConfig(
     if (error.code === "ENOENT") return [];
     throw error;
   });
-  const paths = new Set(
-    skills
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => join(installedRoot, "skills", entry.name, "SKILL.md")),
-  );
-  if (paths.size === 0) return config;
+  const paths = skills
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => join(installedRoot, "skills", entry.name, "SKILL.md"));
+  if (paths.length === 0) return config;
   const configured = resolveCodexProfile(config)["skills"];
   // Leave malformed user settings intact so native configuration reports them.
   if (configured !== undefined && !isRecord(configured)) return config;
   const entries = configured?.["config"];
   if (entries !== undefined && !Array.isArray(entries)) return config;
   const rules = [];
-  for (const entry of entries ?? []) {
-    if (!(await selectsCachedSkill(entry, paths))) rules.push(entry);
+  if (entries?.length) {
+    const cached = new Set(await Promise.all(paths.map(canonicalSkillPath)));
+    for (const entry of entries) {
+      if (!(await selectsCachedSkill(entry, cached))) rules.push(entry);
+    }
   }
   // Codex applies the last matching rule.
   for (const path of paths) rules.push({ path, enabled: false });
@@ -64,9 +65,11 @@ async function selectsCachedSkill(entry: unknown, paths: Set<string>) {
   // A Windows path rooted without a drive still depends on the base path.
   if (process.platform === "win32" && parse(path).root.length === 1)
     return false;
-  const absolute = resolve(path);
-  if (paths.has(absolute)) return true;
+  return paths.has(await canonicalSkillPath(path));
+}
+
+function canonicalSkillPath(path: string) {
   // Codex keeps the normalized spelling when the full path cannot be resolved.
-  const canonical = await realpath(absolute).catch(() => absolute);
-  return paths.has(canonical);
+  const absolute = resolve(path);
+  return realpath(absolute).catch(() => absolute);
 }

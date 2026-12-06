@@ -174,13 +174,18 @@ test.each([false, true])(
 test("replaces absolute aliases of cached skills and preserves relative and invalid rules", async () => {
   const { root, home, plugin, blocked } = await fixture();
   const path = blocked[0]!.path;
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, "Synthetic workflow.");
-  const link = join(root, "linked install");
   const windows = process.platform === "win32";
-  await symlink(plugin.installedRoot, link, windows ? "junction" : "dir");
+  const linkType = windows ? "junction" : "dir";
+  const document = join(home, "shared workflow", "SKILL.md");
+  await mkdir(dirname(document), { recursive: true });
+  await writeFile(document, "Synthetic workflow.");
+  await mkdir(join(plugin.installedRoot, "skills"), { recursive: true });
+  await symlink(dirname(document), dirname(path), linkType);
+  const link = join(root, "linked install");
+  await symlink(plugin.installedRoot, link, linkType);
   const aliases = [
     join(link, relative(plugin.installedRoot, path)),
+    document,
     `${dirname(path)}//./SKILL.md`,
     ...(windows
       ? [path.replaceAll("\\", "/"), toNamespacedPath(path), path.toLowerCase()]
