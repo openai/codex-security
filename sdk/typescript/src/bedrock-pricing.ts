@@ -76,12 +76,12 @@ function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
   };
 }
 
-// Mantle uses the regional price list's Standard SKUs for these models.
-function mantleDaybreak6(short: Prices, long: Prices) {
+const foundationModelPriceList =
+  "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json";
+
+function daybreak6(short: Prices, long: Prices) {
   return {
-    source:
-      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261201164130/us-east-1/index.json",
-    asOf: "2026-12-01",
+    source: foundationModelPriceList,
     offers: [offer({ regional: ["us-east-1"] }, short, long)],
   };
 }
@@ -91,12 +91,7 @@ function mantleDaybreak6(short: Prices, long: Prices) {
 // Their cards publish regional rates. AWS prices geographic inference at the
 // source region's Standard rate, and does not specify the Global rate here:
 // https://docs.aws.amazon.com/bedrock/latest/userguide/models-region-compatibility.html
-const cards: Readonly<
-  Record<
-    string,
-    { source: string; asOf?: string; offers: ReturnType<typeof offer>[] }
-  >
-> = {
+const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
   "openai.gpt-5.4": card(
     "54",
     offer(
@@ -109,7 +104,7 @@ const cards: Readonly<
       { regional: ["us-gov-east-1"] },
       [3.3, 0.33, 3.3, 19.8],
       undefined,
-      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261102165015/us-gov-east-1/index.json",
+      "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261201175412/us-gov-east-1/index.json",
     ),
   ),
   "openai.gpt-5.5": card(
@@ -133,18 +128,15 @@ const cards: Readonly<
     offer({ regional: ["us-east-2"] }, [13.75, 1.375, 17.1875, 82.5]),
     offer({ regional: ["us-gov-east-1"] }, [16.875, 1.6875, 21.09375, 101.25]),
   ),
-  "openai.gpt-daybreak-blue-6-sol": mantleDaybreak6(
+  "openai.gpt-daybreak-blue-6-sol": daybreak6(
     [2.2, 0.22, 2.75, 11],
     [4.4, 0.44, 5.5, 16.5],
   ),
-  "openai.gpt-daybreak-blue-6-luna": mantleDaybreak6(
+  "openai.gpt-daybreak-blue-6-luna": daybreak6(
     [0.11, 0.011, 0.1375, 0.55],
     [0.22, 0.022, 0.275, 0.825],
   ),
-  "openai.gpt-6-cyber": mantleDaybreak6(
-    [22, 2.2, 27.5, 110],
-    [44, 4.4, 55, 165],
-  ),
+  "openai.gpt-6-cyber": daybreak6([22, 2.2, 27.5, 110], [44, 4.4, 55, 165]),
   "openai.gpt-5.6-luna": card(
     "56-luna",
     offer(
@@ -177,15 +169,17 @@ const cards: Readonly<
       [5.4, 0.54, 6.75, 24.3],
     ),
   ),
-  "openai.gpt-5.6-sol": card(
-    "56-sol",
-    offer(
-      { regional: usEast, us: usGeo },
-      [4.4, 0.44, 5.5, 22],
-      [8.8, 0.88, 11, 33],
-    ),
-    offer({ global: gpt56Global }, [4, 0.4, 5, 20], [8, 0.8, 10, 30]),
-  ),
+  "openai.gpt-5.6-sol": {
+    source: foundationModelPriceList,
+    offers: [
+      offer(
+        { regional: usEast, us: usGeo },
+        [5.5, 0.55, 6.875, 33],
+        [11, 1.1, 13.75, 49.5],
+      ),
+      offer({ global: gpt56Global }, [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]),
+    ],
+  },
   "openai.gpt-6-astra": card(
     "6-astra",
     offer(
@@ -258,13 +252,12 @@ function frontierPricing(model: string, region?: string | null) {
     short: rate.short,
     long: rate.long,
     source: rate.source ?? modelCard.source,
-    asOf: modelCard.asOf,
   };
 }
 
 export function bedrockModelPricing(model: string, region?: string | null) {
-  const frontierRate = frontierPricing(model, region);
-  const rate = frontierRate ?? bedrockOssPricing(model, region);
+  const rate =
+    frontierPricing(model, region) ?? bedrockOssPricing(model, region);
   if (!rate) return undefined;
 
   // Keep nanodollar arithmetic where possible. GovCloud Cyber cache writes
@@ -279,6 +272,6 @@ export function bedrockModelPricing(model: string, region?: string | null) {
     long: rate.long && perToken(rate.long, scale),
     unitsPerUsd: scale * 1_000_000,
     source: rate.source,
-    asOf: frontierRate?.asOf ?? "2026-11-05",
+    asOf: "2026-12-04",
   };
 }

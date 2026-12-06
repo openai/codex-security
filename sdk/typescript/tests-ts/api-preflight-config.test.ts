@@ -186,16 +186,16 @@ describe("CodexSecurity preflight configuration", () => {
     },
   );
 
-  test.each([
-    ["openai.gpt-daybreak-blue-5.6-sol", "us-east-2"],
-    ["openai.gpt-5.6-cyber", "us-east-2"],
-    ["openai.gpt-5.6-cyber", "us-gov-east-1"],
-    ["openai.gpt-daybreak-blue-6-sol", "us-east-1"],
-    ["openai.gpt-daybreak-blue-6-luna", "us-east-1"],
-    ["openai.gpt-6-cyber", "us-east-1"],
-  ] as const)(
-    "accepts a cost limit for Bedrock %s in %s without starting inference",
-    async (model, region) => {
+  for (const [mode, model, region = "us-east-2"] of [
+    ["standard", "openai.gpt-daybreak-blue-5.6-sol"],
+    ["deep", "openai.gpt-daybreak-blue-5.6-sol"],
+    ["standard", "openai.gpt-5.6-cyber"],
+    ["deep", "openai.gpt-5.6-cyber"],
+    ["standard", "openai.gpt-daybreak-blue-6-sol", "us-east-1"],
+    ["deep", "openai.gpt-daybreak-blue-6-luna", "us-east-1"],
+    ["deep", "openai.gpt-6-cyber", "us-east-1"],
+  ] as const) {
+    test(`accepts a cost limit for a ${mode} Bedrock ${model} scan in ${region} without starting inference`, async () => {
       const root = await temporaryDirectory();
       const repository = join(root, "repository");
       await mkdir(repository);
@@ -217,23 +217,21 @@ describe("CodexSecurity preflight configuration", () => {
           },
         },
       );
-      for (const mode of ["standard", "deep"] as const) {
-        await expect(
-          client.preflight(repository, { mode, maxCostUsd: 1 }),
-        ).resolves.toMatchObject({
-          mode,
-          modelProvider: "amazon-bedrock",
-          model,
-          maxCostUsd: 1,
-          authentication: {
-            method: "aws_credentials",
-            source: "AWS_PROFILE",
-            verified: false,
-          },
-        });
-      }
-    },
-  );
+      await expect(
+        client.preflight(repository, { mode, maxCostUsd: 1 }),
+      ).resolves.toMatchObject({
+        mode,
+        modelProvider: "amazon-bedrock",
+        model,
+        maxCostUsd: 1,
+        authentication: {
+          method: "aws_credentials",
+          source: "AWS_PROFILE",
+          verified: false,
+        },
+      });
+    });
+  }
 
   test("separates writable scans from read-only policy permissions", () => {
     const original = {

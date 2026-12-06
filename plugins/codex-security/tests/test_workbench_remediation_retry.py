@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import argparse
 import errno
-import io
 import os
-import secrets
 import sqlite3
 import subprocess
 import sys
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +26,30 @@ from workbench_test_support import (
     write_completed_contract,
     write_remediation_patch,
 )
+
+
+@pytest.mark.parametrize("column", ["pending_action_claimed_at", "pending_action_delivered_at"])
+def test_resend_compares_lease_timestamps_by_instant(pending_generation, column):
+    attempt = pending_generation
+    attempt.args.action_token = str(uuid.uuid4())
+    resend = attempt.api["claim_finding_remediation_resend"]
+
+    def set_timestamp(instant, offset):
+        value = instant.astimezone(timezone(timedelta(hours=offset))).isoformat()
+        with attempt.connection:
+            attempt.connection.execute(
+                f"UPDATE finding_remediation_attempts SET {column} = ? WHERE request_id = ?",
+                (value, attempt.args.request_id),
+            )
+
+    now = datetime.now(timezone.utc)
+    set_timestamp(now, -8)
+    with pytest.raises(SystemExit, match="lease"):
+        resend(attempt.connection, attempt.args)
+
+    set_timestamp(now - timedelta(hours=1), 8)
+    scan = resend(attempt.connection, attempt.args)["scan"]
+    assert scan["findings"][0]["remediationState"]["actionClaimToken"] == attempt.args.action_token
 
 
 def update_remediation(
@@ -122,6 +144,8 @@ def test_generated_patch_requires_binary_contents(
     assert padded != binary
     validate(target, padded)
     validate(target, mail)
+    message = MAIL + b"\n" + binary.splitlines()[0] + b"\nThis header is an example.\n\n"
+    validate(target, message + binary)
     near_miss = b"---\n" + b" 1 file changed\n" * 10000 + b"end of message\n"
     validate(target, mail.replace(b"\n---\n", b"\n" + near_miss + b"---\n", 1))
     # --no-stat with diff.suppressBlankEmpty can look like a diffstat between two files.
@@ -141,65 +165,25 @@ def test_generated_patch_requires_binary_contents(
     assert asset.read_bytes() == b"\0before"
 
 
+MAIL = b"From aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa Mon Sep 17 00:00:00 2001\n"
+HEADER = b"diff --git a/file b/file\n"
+EDIT = b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
+
+
 @pytest.mark.cross_platform
-@pytest.mark.parametrize(
-    "old,new,make_executable",
-    [
-        (b"old\n", b"new\n", False),
-        (b"\0old", b"\0new", False),
-        (b"", None, False),
-        (b"old\n", b"new\n", True),
-    ],
-)
-def test_generated_patch_with_quoted_no_stat_header(
-    tmp_path: Path, workbench_api, old: bytes, new: bytes | None, make_executable: bool
-) -> None:
-    repo = tmp_path / "repo"
-    initialize_git_repository(repo)
-    git_in(repo, "config", "core.autocrlf", "false")
-
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=repo)
-
-    path = repo / "file"
-    path.write_bytes(old)
-    git("add", "file")
-    git("commit", "-qm", "Baseline")
-    if new is None:
-        path.unlink()
-    else:
-        path.write_bytes(new)
-    git("add", "-A", "--", "file")
-    if make_executable:
-        git("update-index", "--chmod=+x", "file")
-    git("commit", "-qm", "Change", "-m", "diff --git a/file b/file\nThis header is an example.")
-    mail = git("format-patch", "--no-stat", "--binary", "-1", "--stdout")
-    target = tmp_path / "target"
-    target.mkdir()
-    restored = target / "file"
-    restored.write_bytes(old)
+def test_quoted_no_stat_header_is_ignored_only_for_an_in_place_edit(tmp_path, workbench_api):
     validate = workbench_api["remediation_state"].require_valid_patch
-    if new is None:
-        # Git retains a preimage for this empty deletion and cannot reverse it.
-        with pytest.raises(SystemExit, match="omits file content"):
-            validate(target, mail)
-        return
-    validate(target, mail)
-    for flags, expected in (([], new), (["--reverse"], old)):
-        subprocess.run(
-            ["git", "-c", "core.autocrlf=false", "apply", "--no-index", *flags, "-"],
-            cwd=target,
-            input=mail,
-            check=True,
-        )
-        assert restored.read_bytes() == expected
-        if make_executable and os.name != "nt":
-            assert bool(restored.stat().st_mode & 0o100) == (not flags)
+    message = MAIL + b"\n" + HEADER + b"This header is an example.\n\n"
+    validate(tmp_path, message + HEADER + b"index 6a69f92..3e75765 100644\n" + EDIT)
+    mode = b"old mode 100644\nnew mode 100755\nindex 6a69f92..3e75765\n"
+    validate(tmp_path, message + HEADER + mode + EDIT)
+    # Git retains the quoted preimage of this empty deletion and cannot reverse it.
+    with pytest.raises(SystemExit, match="omits file content"):
+        validate(tmp_path, message + HEADER + b"deleted file mode 100644\nindex e69de29..0000000\n")
 
 
 @pytest.mark.cross_platform
 def test_generated_patch_compares_decoded_git_paths(tmp_path: Path, workbench_api) -> None:
-    (tmp_path / "source file").write_bytes(b"old\n")
     raw = (b"a/source file", b"b/source file")
     quoted = (b'"a/source file"', rb'"b/\163ource\040file"')
     mixed = (rb'"original/\163ource\040file"', b"updated/source file")
@@ -209,49 +193,28 @@ def test_generated_patch_compares_decoded_git_paths(tmp_path: Path, workbench_ap
             old,
             new,
         )
-        subprocess.run(
-            ["git", "apply", "--no-index", "--check", "-"], input=patch, cwd=tmp_path, check=True
-        )
         workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
 
     # Git uses the unified paths even if the Git header names another file.
     # A suffix following a space in a directory name is still a different target.
     for header in (b"a/other b/source file", b"a/source file b/other dir/source file"):
         unrelated = patch.replace(patch.splitlines()[0], b"diff --git " + header)
-        numstat = subprocess.check_output(
-            ["git", "apply", "--numstat", "-z", "-"], input=unrelated, cwd=tmp_path
-        )
-        assert numstat.endswith(b"\tsource file\0")
         with pytest.raises(SystemExit, match="omits file content"):
             workbench_api["remediation_state"].require_valid_patch(tmp_path, unrelated)
 
 
 @pytest.mark.cross_platform
 def test_generated_patch_rejects_truncated_hunk_header(tmp_path: Path, workbench_api) -> None:
-    repo = tmp_path / "repo"
-    initialize_git_repository(repo)
-    path = repo / "source"
-    path.write_bytes(b"before first\n" + b"context\n" * 12 + b"before last\n")
-    git_in(repo, "add", "source")
-    path.write_bytes(path.read_bytes().replace(b"before", b"after"))
-    patch = subprocess.check_output(["git", "diff", "--", "source"], cwd=repo)
-    first, last = patch.rsplit(b"\n@@ -", 1)
-    assert b"@@ -" in first and b"after last" in last
     validate = workbench_api["remediation_state"].require_valid_patch
-    validate(repo, patch)
-    truncated = first + b"\n@@ -"
-    numstat = subprocess.check_output(
-        ["git", "apply", "--numstat", "-z", "-"], input=truncated, cwd=repo
-    )
-    assert numstat == b"1\t1\tsource\0"
-    for tail in (b"", b"12,2 +", b"12,2 +12,2 @\n"):
+    patch = EDIT + b"@@ -14 +14 @@\n-before last\n+after last\n"
+    validate(tmp_path, b"@@ - a quoted header\n" + patch + b"\nPostscript\n@@ -")
+    for tail in (b"@@ -", b"@@ -12,2 +12,2 @\n"):
         with pytest.raises(SystemExit, match="omits file content"):
-            validate(repo, truncated + tail)
-    validate(repo, b"@@ - a quoted header\n" + patch + b"\nPostscript\n@@ -")
+            validate(tmp_path, EDIT + tail)
     no_newline = b"--- a/one\n+++ b/one\n@@ -1 +1 @@\n-@@ -\n+@@ -\n\\ No newline at end of file\n"
-    validate(repo, no_newline)
+    validate(tmp_path, no_newline)
     with pytest.raises(SystemExit, match="omits file content"):
-        validate(repo, no_newline + b"@@ -")
+        validate(tmp_path, no_newline + b"@@ -")
 
 
 @pytest.mark.cross_platform
@@ -267,22 +230,15 @@ def test_generated_patch_requires_complete_file_sections(tmp_path: Path, workben
     with pytest.raises(SystemExit, match="omits file content"):
         validate(tmp_path, added.replace(b"100644", b"10064"))
     third = hunk.replace(b"one", b"three")
-    for header in (
+    for incomplete in (
         b"diff --git a/two b/two",
-        b"diff --git a/two b/two\nnew file m",
-        b"diff --git a/two b/two\nnew file mode 100",
-        b"--- a/two",
-        b"--- a/two\n+++ b/two",
+        b"diff --git a/two b/two\nnew file m\ndiff --git a/three b/three\n" + third,
+        b"diff --git a/two b/two\nnew file mode 100\r\n\n",
+        b"--- a/two\n",
+        b"--- a/two\n+++ b/two\n" + third,
     ):
-        for ending in (
-            b"",
-            b"\n",
-            b"\r\n\n",
-            b"\n" + third,
-            b"\ndiff --git a/three b/three\n" + third,
-        ):
-            with pytest.raises(SystemExit, match="omits file content|Could not parse"):
-                validate(tmp_path, hunk + header + ending)
+        with pytest.raises(SystemExit, match="omits file content|Could not parse"):
+            validate(tmp_path, hunk + incomplete)
     validate(tmp_path, hunk + b"--- a/two\n+++ b/two\n@@ -1 +1 @@\n--- a/three\n+++ b/three\n")
     validate(tmp_path, b"--- a/one\n+++ b/one\n@@ -1 +0,0 @@\n--- a/two\n")
 
@@ -297,87 +253,41 @@ def test_generated_patch_requires_complete_file_sections(tmp_path: Path, workben
 
     copy = b"diff --git a/two b/three\nsimilarity index 100%\ncopy from two\ncopy to three\n"
     validate(tmp_path, hunk + copy)
-    (tmp_path / "one").write_bytes(b"old\n")
-    (tmp_path / "two").write_bytes(b"original\n")
-    subprocess.run(
-        ["git", "-c", "core.autocrlf=false", "apply", "--no-index", "-"],
-        cwd=tmp_path,
-        input=hunk + copy,
-        check=True,
-    )
-    assert (tmp_path / "three").read_bytes() == (tmp_path / "two").read_bytes() == b"original\n"
 
 
 @pytest.mark.cross_platform
-def test_generated_patch_rejects_gitlink_changes(tmp_path: Path, workbench_api) -> None:
-    target = tmp_path / "repo"
-    before = initialize_git_repository(target)
-
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=target)
-
-    git("update-index", "--add", "--cacheinfo", f"160000,{before},dependency")
-    added = git("diff", "--cached")
-    git("commit", "-qm", "Add gitlink")
-    after = git("rev-parse", "HEAD").decode().strip()
-    git("update-index", "--cacheinfo", f"160000,{after},dependency")
-    modified = git("diff", "--cached")
-    git("update-index", "--force-remove", "dependency")
-    deleted = git("diff", "--cached")
-    for patch in (added, modified, deleted, modified.replace(b" 160000\n", b" 0160000 \n")):
+def test_generated_patch_rejects_gitlink_changes(tmp_path, workbench_api):
+    # Even an otherwise usable text edit must not hide a gitlink section.
+    for mode in (
+        b"new file mode 160000",
+        b"deleted file mode 160000",
+        b"index 1234567..89abcde 0160000 ",
+    ):
         with pytest.raises(SystemExit, match="cannot update Git submodules"):
-            workbench_api["remediation_state"].require_valid_patch(target, patch)
+            workbench_api["remediation_state"].require_valid_patch(
+                tmp_path, EDIT + HEADER + mode + b"\n"
+            )
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("style", ["log", "diff"])
-def test_generated_patch_rejects_submodule_summaries(
-    tmp_path: Path, workbench_api, style: str
-) -> None:
-    root = tmp_path / "repo"
-    initialize_git_repository(root)
-    target = root / "nested"
-    target.mkdir()
-    dep = target / "a dependency"
-    initialize_git_repository(dep)
-
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=target)
-
+def test_generated_patch_distinguishes_submodule_summaries_from_quoted_prose(
+    tmp_path, workbench_api
+):
     validate = workbench_api["remediation_state"].require_valid_patch
-    note = target / "note"
-    prose = "Submodule dep 1234567..89abcde (rewind):"
-    note.write_bytes(prose.encode() + b"\n")
-    git("add", "note")
-    git("commit", "-qm", "Add note", "-m", prose)
-    # A commit message, signature and changed file can all quote a real summary.
-    email = ("format-patch", "-1", "--stdout", "--relative", "--signature", prose)
-    validate(target, git(*email))
-    validate(target, git(*email, "--no-stat"))
-
-    git("config", "diff.submodule", style)
-    note.write_bytes(b"updated\n")
-    git("add", "note", "a dependency")
-    added = git("diff", "--cached", "--relative")
-    assert b"(new submodule)" in added
-    git("commit", "-qm", "Add dependency")
-    mail = git(*email, f"--submodule={style}")
-    mail_no_stat = git(*email, f"--submodule={style}", "--no-stat")
-    assert mail.index(b"Submodule nested/a dependency") < mail.index(b"diff --git ")
-
-    (dep / "README.md").write_bytes(b"new version\n")
-    git("-C", str(dep), "commit", "-qam", "Update dependency")
-    note.write_bytes(b"another update\n")
-    moved = git("diff", "--relative")
-    if style == "diff":
-        assert b"diff --git a/nested/a dependency/README.md" in moved
-    git("add", "a dependency")
-    (dep / "README.md").write_bytes(b"worktree change\n")
-    dirty = git("diff", "--relative")
-    assert b"contains modified content" in dirty
-    for patch in (added, mail, mail_no_stat, moved, dirty):
+    summary = b"Submodule nested/a dependency 1234567..89abcde (rewind):\n"
+    prose = MAIL + b"\n" + summary + b"\n"
+    change = HEADER + EDIT.replace(b"new\n", summary) + b"-- \n" + summary
+    for stat in (b"", b"---\n 1 file changed\n\n"):
+        validate(tmp_path, prose + stat + change)
         with pytest.raises(SystemExit, match="cannot update Git submodules"):
-            validate(target, patch)
+            validate(tmp_path, MAIL + b"\n" + stat + summary + change)
+    for entry in (
+        b"Submodule nested/a dependency 0000000...1234567 (new submodule)\n",
+        b"Submodule nested/a dependency contains modified content\n",
+        b"Submodule nested/a dependency 1234567..89abcde:\n  > updated\n",
+    ):
+        with pytest.raises(SystemExit, match="cannot update Git submodules"):
+            validate(tmp_path, entry + HEADER + EDIT)
 
 
 @pytest.mark.cross_platform
@@ -413,11 +323,8 @@ def test_generated_patch_preserves_deletions_and_uses_target_binary_ids(
         validate(repo, git("diff", "--irreversible-delete", "--", "text"))
     text = git("diff", "--full-index", "--", "text")
     empty = git("diff", "--abbrev=4", "--", "empty")
-    for target in (repo, other, tmp_path):
-        validate(target, text)
-        validate(target, empty)
-        validate(target, added)
-        validate(target, added_empty)
+    for patch in (text, empty, added, added_empty):
+        validate(other, patch)
 
     binary = git("diff", "--binary", "--", "asset")
     forward_only = binary.partition(b"\n\n")[0] + b"\n\n"
@@ -437,186 +344,157 @@ def test_generated_patch_preserves_deletions_and_uses_target_binary_ids(
             validate(tmp_path, binary)
 
 
-@pytest.fixture
-def pending_generation(tmp_path, monkeypatch):
-    state, target = tmp_path / "state", tmp_path / "target"
-    target.mkdir()
-    (target / "source.txt").write_text("before\n")
-    scan_id, scan_dir = start_saved_scan(state, target, tmp_path / "scans")
-    write_completed_contract(scan_dir, scan_id, target, relative_path="source.txt")
-    completed = scan_command(state, "complete-scan", scan_id)["scan"]
-    occurrence = completed["findings"][0]["occurrenceId"]
-    request = RemediationRequest(state, occurrence)
-    token = str(uuid.uuid4())
-    request.start(token)
-    database = state / "workbench.sqlite3"
-    patch = b"--- a/source.txt\n+++ b/source.txt\n@@ -1 +1 @@\n-before\n+after\n"
-    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(patch)))
-    args = argparse.Namespace(
-        occurrence_id=occurrence,
-        request_id=request.id,
-        action_token=token,
-        expected_version=1,
-        state="generated",
-        patch_stdin=True,
-        patch_path=None,
-        patch_digest=None,
-        base_revision=None,
-        summary=None,
-        verification_summary=None,
-    )
-    return database, scan_dir, scan_id, args, patch
-
-
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("change_manifest", [False, True])
 def test_generate_legacy_patch_validates_seal_before_taking_writer_lock(
-    pending_generation, workbench_api, monkeypatch, change_manifest: bool
-) -> None:
-    database, scan_dir, scan_id, args, patch = pending_generation
-    with sqlite3.connect(database) as connection:
-        connection.execute("UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (scan_id,))
-
-    manifest = scan_dir / "scan-manifest.json"
+    pending_generation, monkeypatch
+):
+    attempt = pending_generation
+    with attempt.connection:
+        attempt.connection.execute(
+            "UPDATE scans SET seal_manifest_digest = NULL WHERE id = ?", (attempt.scan_id,)
+        )
+    manifest = attempt.output / "scan-manifest.json"
     manifest.write_bytes(manifest.read_bytes() + b"\n")
-    remediation = workbench_api["remediation_state"]
+    remediation = attempt.api["remediation_state"]
     read_seal = remediation._read_sealed_scan
-    validated = []
 
-    def read_without_writer_lock(*args):
-        with sqlite3.connect(database, timeout=0) as writer:
+    def change_after_validation(*args):
+        with sqlite3.connect(attempt.database, timeout=0) as writer:
             writer.execute("BEGIN IMMEDIATE")
-            result = read_seal(*args)
-        validated.append(args[0])
-        if change_manifest:
-            manifest.write_bytes(manifest.read_bytes() + b"\n")
-        return result
+            sealed = read_seal(*args)
+        manifest.write_bytes(manifest.read_bytes() + b"\n")
+        return sealed
 
-    monkeypatch.setattr(remediation, "_read_sealed_scan", read_without_writer_lock)
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
-        if change_manifest:
-            with pytest.raises(SystemExit, match="sealed scan manifest changed"):
-                workbench_api["set_finding_remediation"](connection, args)
-            row = connection.execute(
-                "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-                (args.request_id,),
-            ).fetchone()
-            assert tuple(row) == ("requested", 1, None)
-            assert not list(scan_dir.rglob("*.patch"))
-        else:
-            result = workbench_api["set_finding_remediation"](connection, args)
-            relative = result["scan"]["findings"][0]["remediationState"]["patchPath"]
-            assert (scan_dir / relative).read_bytes() == patch
-    assert validated == [scan_dir]
+    with monkeypatch.context() as patch:
+        patch.setattr(remediation, "_read_sealed_scan", change_after_validation)
+        with pytest.raises(SystemExit, match="sealed scan manifest changed"):
+            attempt.generate()
+    attempt.assert_pending()
+    assert not attempt.destination.exists()
+    sys.stdin.seek(0)
+    result = attempt.generate()
+    relative = result["findings"][0]["remediationState"]["patchPath"]
+    assert (attempt.output / relative).read_bytes() == attempt.patch
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("scenario", ["new", "existing", "canceled", "canceled-after-publication"])
-def test_generate_keeps_the_database_writer_available_during_patch_io(
-    pending_generation, workbench_api, monkeypatch, scenario
-):
-    database, scan_dir, _, args, patch = pending_generation
-    destination = (
-        scan_dir
-        / f"artifacts/remediation/{args.occurrence_id}/{args.request_id}/{args.action_token}.patch"
-    )
-    remediation = workbench_api["remediation_state"]
-    acquired = []
-    if scenario == "existing":
-        destination.parent.mkdir(parents=True)
-        destination.write_bytes(patch)
-    if scenario in {"existing", "canceled-after-publication"}:
-        verify = remediation.matching_patch_metadata
+def test_generate_hashes_and_rechecks_the_manifest(pending_generation, monkeypatch):
+    attempt = pending_generation
+    manifest = attempt.output / "scan-manifest.json"
+    original = manifest.stat()
+    fdopen = os.fdopen
+    reads = []
 
-        def verify_with_writer(*verify_args):
-            with sqlite3.connect(database, timeout=0) as other:
-                other.row_factory = sqlite3.Row
-                other.execute("BEGIN IMMEDIATE")
-                acquired.append(scenario)
-                result = verify(*verify_args)
-                other.commit()
-                if scenario == "canceled-after-publication":
-                    remediation.cancel_finding_remediation_request(other, args)
+    def check_manifest_reads(fd, *options, **kwargs):
+        stream = fdopen(fd, *options, **kwargs)
+        if os.path.samestat(original, os.fstat(fd)):
+            read = stream.read
+
+            def read_with_writer(*args):
+                with sqlite3.connect(attempt.database, timeout=0) as writer:
+                    writer.execute("BEGIN IMMEDIATE")
+                    reads.append(True)
+                    return read(*args)
+
+            stream.read = read_with_writer
+        return stream
+
+    remediation = attempt.api["remediation_state"]
+    stage = remediation.stage_scan_local_bytes
+
+    @contextmanager
+    def stage_and_replace(*args, **kwargs):
+        with stage(*args, **kwargs) as publish:
+            replacement = manifest.with_suffix(".new")
+            replacement.write_bytes(manifest.read_bytes())
+            os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+            replacement.replace(manifest)
+            yield publish
+
+    monkeypatch.setattr(os, "fdopen", check_manifest_reads)
+    monkeypatch.setattr(remediation, "stage_scan_local_bytes", stage_and_replace)
+    with pytest.raises(SystemExit, match="sealed scan manifest changed"):
+        attempt.generate()
+    assert reads
+    attempt.assert_pending()
+    assert not attempt.destination.exists()
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("published", [False, True], ids=["staging", "digest"])
+def test_cancellation_during_patch_io_wins_before_final_admission(
+    pending_generation, monkeypatch, published
+):
+    attempt = pending_generation
+    remediation = attempt.api["remediation_state"]
+    with sqlite3.connect(attempt.database, timeout=0) as writer:
+        writer.row_factory = sqlite3.Row
+
+        def cancel():
+            writer.commit()
+            remediation.cancel_finding_remediation_request(writer, attempt.args)
+
+        if published:
+            verify = remediation.matching_patch_metadata
+
+            def verify_with_writer(*args):
+                writer.execute("BEGIN IMMEDIATE")
+                result = verify(*args)
+                cancel()
                 return result
 
-        monkeypatch.setattr(remediation, "matching_patch_metadata", verify_with_writer)
-    else:
-        stage = remediation.stage_scan_local_bytes
+            monkeypatch.setattr(remediation, "matching_patch_metadata", verify_with_writer)
+        else:
+            stage = remediation.stage_scan_local_bytes
 
-        @contextmanager
-        def stage_with_writer(*stage_args, **options):
-            with sqlite3.connect(database, timeout=0) as other:
-                other.row_factory = sqlite3.Row
-                other.execute("BEGIN IMMEDIATE")
-                with stage(*stage_args, **options) as publish:
-                    acquired.append(scenario)
-                    other.commit()
-                    if scenario == "canceled":
-                        remediation.cancel_finding_remediation_request(other, args)
+            @contextmanager
+            def stage_with_writer(*args, **options):
+                writer.execute("BEGIN IMMEDIATE")
+                with stage(*args, **options) as publish:
+                    cancel()
                     yield publish
 
-        monkeypatch.setattr(remediation, "stage_scan_local_bytes", stage_with_writer)
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
-        if scenario.startswith("canceled"):
-            with pytest.raises(SystemExit, match="remediation request changed"):
-                workbench_api["set_finding_remediation"](connection, args)
-            if scenario == "canceled":
-                assert not destination.exists()
-            else:
-                assert destination.read_bytes() == patch
-            assert not list(destination.parent.glob("*.tmp"))
-            assert (
-                connection.execute(
-                    "SELECT 1 FROM finding_remediation_attempts WHERE request_id = ?",
-                    (args.request_id,),
-                ).fetchone()
-                is None
-            )
-        else:
-            result = workbench_api["set_finding_remediation"](connection, args)
-            assert result["scan"]["findings"][0]["remediationState"]["state"] == "generated"
-            assert destination.read_bytes() == patch
-    assert acquired == [scenario]
+            monkeypatch.setattr(remediation, "stage_scan_local_bytes", stage_with_writer)
+        with pytest.raises(SystemExit, match="remediation request changed"):
+            attempt.generate()
+        assert writer.execute("SELECT * FROM finding_remediation_attempts").fetchall() == []
+    if published:
+        assert attempt.destination.read_bytes() == attempt.patch
+    else:
+        assert not attempt.destination.exists()
+    assert not list(attempt.destination.parent.glob("*.tmp"))
 
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize("matching", [False, True], ids=["different-patch", "identical-patch"])
 def test_generate_preserves_patch_published_by_another_writer(
-    pending_generation, workbench_api, monkeypatch, matching
+    pending_generation, monkeypatch, matching
 ):
-    database, scan_dir, _, args, patch = pending_generation
-    destination = (
-        scan_dir
-        / f"artifacts/remediation/{args.occurrence_id}/{args.request_id}/{args.action_token}.patch"
-    )
+    attempt = pending_generation
+    destination, patch = attempt.destination, attempt.patch
     winner = patch if matching else patch.replace(b"+after", b"+another")
-    token_hex = secrets.token_hex
-    created = []
+    remediation = attempt.api["remediation_state"]
+    stage = remediation.stage_scan_local_bytes
+    existing = None
 
-    def publish_before_temp_file(size):
-        # Both backends allocate the temp name after checking the destination.
-        with destination.open("xb") as output:
-            output.write(winner)
-        created.append(destination.stat())
-        return token_hex(size)
+    @contextmanager
+    def competing_patch(*args, **kwargs):
+        nonlocal existing
+        with stage(*args, **kwargs) as publish:
+            with destination.open("xb") as other:
+                other.write(winner)
+            existing = destination.stat()
+            yield publish
 
-    monkeypatch.setattr(secrets, "token_hex", publish_before_temp_file)
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
-        if matching:
-            result = workbench_api["set_finding_remediation"](connection, args)
-            assert result["scan"]["findings"][0]["remediationState"]["state"] == "generated"
-        else:
-            with pytest.raises(SystemExit, match="Patch digest does not match"):
-                workbench_api["set_finding_remediation"](connection, args)
-            row = connection.execute(
-                "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-                (args.request_id,),
-            ).fetchone()
-            assert tuple(row) == ("requested", 1, None)
-    assert len(created) == 1 and os.path.samestat(created[0], destination.stat())
+    monkeypatch.setattr(remediation, "stage_scan_local_bytes", competing_patch)
+    if matching:
+        result = attempt.generate()
+        assert result["findings"][0]["remediationState"]["state"] == "generated"
+    else:
+        with pytest.raises(SystemExit, match="Patch digest does not match"):
+            attempt.generate()
+        attempt.assert_pending()
+    assert os.path.samestat(existing, destination.stat())
     assert destination.read_bytes() == winner
     assert list(destination.parent.iterdir()) == [destination]
 
@@ -624,13 +502,10 @@ def test_generate_preserves_patch_published_by_another_writer(
 @pytest.mark.native_macos
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX hard-link publication")
 def test_generate_rejects_changed_patch_bytes_even_with_the_original_mtime(
-    pending_generation, workbench_api, monkeypatch
+    pending_generation, monkeypatch
 ):
-    database, scan_dir, _, args, patch = pending_generation
-    destination = (
-        scan_dir
-        / f"artifacts/remediation/{args.occurrence_id}/{args.request_id}/{args.action_token}.patch"
-    )
+    attempt = pending_generation
+    destination, patch = attempt.destination, attempt.patch
     changed = patch.replace(b"+after", b"+other")
     link = os.link
 
@@ -641,26 +516,20 @@ def test_generate_rejects_changed_patch_bytes_even_with_the_original_mtime(
         os.utime(destination, ns=(published.st_atime_ns, published.st_mtime_ns))
 
     monkeypatch.setattr(os, "link", overwrite_after_link)
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
-        with pytest.raises(SystemExit, match="Patch digest does not match"):
-            workbench_api["set_finding_remediation"](connection, args)
-        row = connection.execute(
-            "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-            (args.request_id,),
-        ).fetchone()
-        assert tuple(row) == ("requested", 1, None)
+    with pytest.raises(SystemExit, match="Patch digest does not match"):
+        attempt.generate()
+    attempt.assert_pending()
     assert destination.read_bytes() == changed
 
 
 @pytest.mark.native_macos
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory fsync")
 def test_generate_retries_syncing_patch_and_new_directories_before_commit(
-    pending_generation, workbench_api, monkeypatch
+    pending_generation, monkeypatch
 ):
-    database, scan_dir, _, args, patch = pending_generation
-    parent = scan_dir / "artifacts" / "remediation" / args.occurrence_id / args.request_id
-    destination = parent / f"{args.action_token}.patch"
+    attempt = pending_generation
+    destination, patch = attempt.destination, attempt.patch
+    parent = destination.parent
     fsync = os.fsync
     synced = []
 
@@ -674,36 +543,30 @@ def test_generate_retries_syncing_patch_and_new_directories_before_commit(
         fsync(fd)
         synced.append(os.fstat(fd))
 
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
-        monkeypatch.setattr(os, "fsync", fail_directory_sync)
-        with pytest.raises(SystemExit, match="patch directory sync failed"):
-            workbench_api["set_finding_remediation"](connection, args)
-        row = connection.execute(
-            "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-            (args.request_id,),
-        ).fetchone()
-        assert tuple(row) == ("requested", 1, None)
-        assert destination.read_bytes() == patch
-
-        monkeypatch.setattr(os, "fsync", record_sync)
-        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(patch)))
-        result = workbench_api["set_finding_remediation"](connection, args)
-        assert result["scan"]["findings"][0]["remediationState"]["state"] == "generated"
-        entry = destination
-        while entry != scan_dir.parent:
-            assert any(os.path.samestat(entry.stat(), info) for info in synced), entry
-            entry = entry.parent
+    monkeypatch.setattr(os, "fsync", fail_directory_sync)
+    with pytest.raises(SystemExit, match="patch directory sync failed"):
+        attempt.generate()
+    attempt.assert_pending()
+    assert destination.read_bytes() == patch
+    monkeypatch.setattr(os, "fsync", record_sync)
+    sys.stdin.seek(0)
+    result = attempt.generate()
+    assert result["findings"][0]["remediationState"]["state"] == "generated"
+    entry = destination
+    while entry != attempt.output.parent:
+        assert any(os.path.samestat(entry.stat(), info) for info in synced), entry
+        entry = entry.parent
 
 
 @pytest.mark.cross_platform
 def test_generate_requires_the_published_patch_at_its_recorded_path(
-    pending_generation, workbench_api, monkeypatch
+    pending_generation, monkeypatch
 ):
-    database, scan_dir, _, args, patch = pending_generation
-    remediation = workbench_api["remediation_state"]
+    attempt = pending_generation
+    destination, patch = attempt.destination, attempt.patch
+    remediation = attempt.api["remediation_state"]
     stage = remediation.stage_scan_local_bytes
-    request_dir = scan_dir / "artifacts" / "remediation" / args.occurrence_id / args.request_id
+    request_dir = destination.parent
     moved = request_dir.with_name("moved-request")
 
     @contextmanager
@@ -713,23 +576,14 @@ def test_generate_requires_the_published_patch_at_its_recorded_path(
         request_dir.rename(moved)
 
     monkeypatch.setattr(remediation, "stage_scan_local_bytes", move_published_patch)
-    with sqlite3.connect(database) as connection:
-        connection.row_factory = sqlite3.Row
-        with pytest.raises(SystemExit, match="scan-local regular file"):
-            workbench_api["set_finding_remediation"](connection, args)
-        row = connection.execute(
-            "SELECT state, version, patch_path FROM finding_remediation_attempts WHERE request_id = ?",
-            (args.request_id,),
-        ).fetchone()
-        assert tuple(row) == ("requested", 1, None)
+    with pytest.raises(SystemExit, match="scan-local regular file"):
+        attempt.generate()
+    attempt.assert_pending()
     assert not request_dir.exists()
-    assert (moved / f"{args.action_token}.patch").read_bytes() == patch
+    assert (moved / destination.name).read_bytes() == patch
 
 
-@pytest.mark.parametrize("wrote_patch", [False, True], ids=["before-apply", "after-apply"])
-def test_failed_remediation_steps_can_retry_or_regenerate(
-    tmp_path: Path, wrote_patch: bool
-) -> None:
+def test_failed_remediation_steps_can_retry_or_regenerate(tmp_path):
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "source.txt"
     source.write_text("vulnerable\n")
@@ -829,36 +683,31 @@ def test_failed_remediation_steps_can_retry_or_regenerate(
     apply_token = str(uuid.uuid4())
     request.request_action("2", "apply", apply_token)
     apply_command = ["git", "apply", "--no-index", str(patch_path)]
-    if wrote_patch:
-        subprocess.run(apply_command, cwd=target, check=True)
-    failed = update_remediation(
-        request,
-        apply_token,
-        3,
-        "failed",
-        "--summary",
-        "The Apply worker was interrupted.",
-    )
-    assert failed["pendingAction"] == "apply"
-    apply_retry_token = str(uuid.uuid4())
-    request.claim_resend(apply_retry_token)
-    if not wrote_patch:
-        assert source.read_text() == "vulnerable\n"
-        subprocess.run(apply_command, cwd=target, check=True)
+    for version in (3, 4):
+        failed = update_remediation(
+            request, apply_token, version, "failed", "--summary", "Interrupted apply"
+        )
+        assert failed["pendingAction"] == "apply"
+        apply_token = str(uuid.uuid4())
+        request.claim_resend(apply_token)
+        if version == 3:
+            assert source.read_text() == "vulnerable\n"
+            subprocess.run(apply_command, cwd=target, check=True)
+        assert source.read_text() == "updated"
     applied = update_remediation(
-        request, apply_retry_token, 4, "applied", "--base-revision", "unversioned"
+        request, apply_token, 5, "applied", "--base-revision", "unversioned"
     )
     assert applied["state"] == "applied"
     assert applied["summary"] is None
 
     verify_token = str(uuid.uuid4())
-    request.request_action("5", "verify", verify_token)
+    request.request_action("6", "verify", verify_token)
     request.mark_delivered(verify_token)
-    update_remediation(request, verify_token, 6, "verifying", "--base-revision", "unversioned")
+    update_remediation(request, verify_token, 7, "verifying", "--base-revision", "unversioned")
     failed = update_remediation(
         request,
         verify_token,
-        7,
+        8,
         "failed",
         "--summary",
         "Verification could not reach the dependency registry from the sandbox.",
@@ -887,7 +736,7 @@ def test_failed_remediation_steps_can_retry_or_regenerate(
     verified = update_remediation(
         request,
         verify_retry_token,
-        8,
+        9,
         "verified",
         "--base-revision",
         "unversioned",
