@@ -346,15 +346,23 @@ def bounded_json_value(
 
 def bounded_json_text(value: str, maximum_bytes: int) -> str:
     """Find the longest prefix that fits, counting quotes and JSON escapes. Default to empty."""
-    # ASCII JSON needs at most two six-byte Unicode escapes per code point.
-    if 12 * len(value) + 2 <= maximum_bytes:
+    # Excluding the quotes, each code point costs 1 to 12 ASCII-escaped bytes.
+    capacity = maximum_bytes - 2
+    if 12 * len(value) <= capacity:
         return value
-    if len(value) + 2 <= maximum_bytes and json_size(value) <= maximum_bytes:
-        return value
-    length = bisect_right(
-        range(min(len(value), maximum_bytes) + 1), maximum_bytes, key=lambda n: json_size(value[:n])
+    if capacity <= 0:
+        return ""
+    prefix = value[:capacity]
+    excess = json_size(prefix) - maximum_bytes
+    if excess <= 0:
+        return prefix
+    # The first capacity // 12 characters fit. Each removed character can
+    # save at most 12 bytes, so discard at least ceil(excess / 12) from the end.
+    upper = len(prefix) - (excess + 11) // 12
+    end = bisect_right(
+        range(upper + 1), maximum_bytes, lo=capacity // 12 + 1, key=lambda n: json_size(prefix[:n])
     )
-    return value[: max(0, length - 1)]
+    return prefix[: end - 1]
 
 
 if __name__ == "__main__":
