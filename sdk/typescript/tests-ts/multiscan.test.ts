@@ -135,6 +135,51 @@ second,${source.path},${source.revision}
     );
   });
 
+  test("recovers a task denied its first scan by an exhausted recovery budget", async () => {
+    const paths = await twoModes();
+    for (const task of ["standard", "deep"])
+      await mkdir(join(paths.output, "checkouts", task), { recursive: true });
+    const configured = options(
+      paths,
+      client(async (...args) =>
+        Object.assign(await completeRun(...args), {
+          cost: {
+            model: "gpt-5.6-sol",
+            inputTokens: 1,
+            cachedInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            outputTokens: 1,
+            estimatedUsd: 2,
+          },
+        }),
+      ),
+      { maxAttempts: 1, maxTotalCostUsd: 2 },
+    );
+    const initial = await runMultiscan(configured);
+    expect(initial.failed).toBe(2);
+    const recover = () =>
+      runMultiscan({ ...configured, recoverScan: async () => undefined });
+    expect(await recover()).toMatchObject({ completed: 1, failed: 1 });
+    const receipts = await results(initial.resultsPath);
+    const denied = receipts.at(-1)!;
+    expect(denied["error"]).toContain("invocation cost limit is exhausted");
+    expect(denied["attempt"]).toBe(2);
+
+    // Earlier recovery preflights recorded this failure as attempt zero.
+    denied["attempt"] = 0;
+    denied["outputDir"] = join(paths.output, "artifacts", "deep", "attempt-0");
+    await writeFile(
+      initial.resultsPath,
+      receipts.map((row) => JSON.stringify(row) + "\n").join(""),
+    );
+    expect(await recover()).toMatchObject({ completed: 2, failed: 0 });
+    expect((await results(initial.resultsPath)).at(-1)).toMatchObject({
+      id: "deep",
+      status: "completed",
+      attempt: 2,
+    });
+  });
+
   test("prepares shared prompt files once while missing sources remain row failures", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "prompt-source");

@@ -523,9 +523,9 @@ async function runCampaign(
       }
       for (let retry = 0; retry < options.maxAttempts; retry += 1) {
         options.signal?.throwIfAborted();
-        let attempt = maxAttempt;
-        if (options.recoverScan === undefined) attempt = nextAttempt();
-        else if (retry === 0) attempt = recoveryAttempt;
+        const recoverScan =
+          retry === 0 && recoveryAttempt > 0 ? options.recoverScan : undefined;
+        let attempt = recoverScan ? recoveryAttempt : nextAttempt();
         let scanDir = join(artifactRoot, `attempt-${attempt}`);
         let checkout: string | undefined;
         let protectedRoot = join(output, "checkouts", task.id);
@@ -564,12 +564,7 @@ async function runCampaign(
                   alreadyCompleted?: boolean;
                 })
             | undefined;
-          if (
-            options.recoverScan !== undefined &&
-            retry === 0 &&
-            attempt > 0 &&
-            !rejectedCompleted.has(scanDir)
-          ) {
+          if (recoverScan && !rejectedCompleted.has(scanDir)) {
             const existing = await lstat(scanDir).catch(undefinedIfMissingFile);
             if (existing !== undefined) {
               await ensureOutputDirectory(scanDir);
@@ -597,7 +592,7 @@ async function runCampaign(
                 knowledgeBaseFailure = true;
                 throw knowledge.failure.error;
               }
-              result = await options.recoverScan(scanDir, {
+              result = await recoverScan(scanDir, {
                 ...options,
                 ...(options.maxTotalCostUsd === undefined
                   ? {}
@@ -612,8 +607,10 @@ async function runCampaign(
             }
           }
           if (result === undefined) {
-            if (options.recoverScan !== undefined) attempt = nextAttempt();
-            scanDir = join(artifactRoot, `attempt-${attempt}`);
+            if (recoverScan) {
+              attempt = nextAttempt();
+              scanDir = join(artifactRoot, `attempt-${attempt}`);
+            }
             notifyProgress(options, {
               repository: task.id,
               attempt,
@@ -1224,7 +1221,15 @@ function parseReceipt(
   const taskId = campaignIds.get(saved.id.toLowerCase());
   if (taskId === undefined)
     throw new Error("Receipt task id is absent from the campaign manifest");
-  if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
+  const legacyPreflightFailure =
+    saved.status === "failed" &&
+    saved.attempt === 0 &&
+    typeof saved.error === "string" &&
+    saved.policyFailed === undefined;
+  if (
+    !legacyPreflightFailure &&
+    (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
+  )
     throw new Error("Expected a positive integer receipt attempt");
   if (saved.status === "completed_with_incomplete_coverage")
     saved.status = "completed";
@@ -1294,6 +1299,8 @@ async function readReceipts(
         { cause },
       );
     }
+    // Older recovery preflights could fail before allocating their first attempt.
+    if (receipt.attempt === 0) continue;
     const id = receipt.id.toLowerCase();
     const previous = receipts.get(id);
     receipts.set(id, {

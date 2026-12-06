@@ -1712,7 +1712,9 @@ failed or interrupted attempt:
 
 Each nonempty committed line in `results.jsonl` must be a JSON object with a task
 ID from the manifest, a supported status, and a positive safe integer attempt
-number. Its absolute output directory must end with the corresponding
+number. Older recovery runs could record a failure as attempt zero before the
+first scan started. Resume validates that record and skips it when selecting
+a scan to recover. Each absolute output directory must end with the corresponding
 `artifacts/<task-id>/attempt-<number>` path. An occupied checkout or knowledge base
 failure happens before scanning, so its receipt must have failed status and omit
 the policy verdict. Resume evaluates the campaign severity threshold against the sealed
