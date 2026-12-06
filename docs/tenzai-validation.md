@@ -69,8 +69,10 @@ Scan completion writes `validation.md` and `validation.json`.
 - When `restartRequired` is true, inspect the test in Tenzai and resolve the
   blocker. Automatic validation, plugin rejoins and commands without finding
   IDs reuse the saved test. To authorize a **new paid test** for that finding,
-  include its occurrence ID in the `validate --scan` command above. Unknown or
-  conflicting results always retain the original receipt.
+  include its occurrence ID in the `validate --scan` command above. Codex
+  checks the original test again before submitting its replacement. If the
+  current result is definitive, Codex reports it. If the result is unknown
+  or conflicting, Codex keeps the original receipt for another poll.
 - If a submission loses its response, the service may still have accepted it.
   Codex blocks automatic resubmission. Check the application before removing
   the indicated pending receipt. Remove it only to authorize a new test.

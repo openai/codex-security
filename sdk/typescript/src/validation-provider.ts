@@ -31,7 +31,7 @@ export interface ValidationItemRecord {
   scoringArtifactId?: string;
   /** True when a completed validation is still waiting for a linked issue score. */
   scoringPending?: boolean;
-  /** Explicit retry will start a replacement test after a terminal failure. */
+  /** An explicit retry may replace this test if the service confirms the failure. */
   restartRequired?: true;
   /** The local serializer rejected the input before any upload. */
   invalidInput?: boolean;

@@ -80,7 +80,8 @@ const receipt = z.object({
   submittedAt: z.iso.datetime(),
   restartRequired: z.literal(true).optional(),
 });
-type Submission = z.infer<typeof receipt> & {
+type Receipt = z.infer<typeof receipt>;
+type Submission = Receipt & {
   setRestartRequired: (required?: true) => Promise<void>;
 };
 
@@ -127,6 +128,7 @@ function prepareClaim(item: AnyFinding | string, target: string) {
   }
 }
 type Claim = ReturnType<typeof prepareClaim>;
+type PreparedClaim = Extract<Claim, { lead: TenzaiLeadRequest }>;
 
 /**
  * Describe one finding as a Tenzai single-issue test request. Tenzai receives
@@ -329,7 +331,11 @@ export class TenzaiValidationProvider implements ValidationProvider {
         continue;
       }
       try {
-        const submission = await submit(claim.itemId, claim.lead);
+        const submission = await submit(claim);
+        if ("disposition" in submission) {
+          results[i] = submission;
+          continue;
+        }
         pending.set(i, submission);
         results[i] = this.#pending(claim, waiting, submission);
       } catch (error) {
@@ -393,9 +399,9 @@ export class TenzaiValidationProvider implements ValidationProvider {
     );
     requireOutputOutsideRepositories([repository, ...roots], state, "state");
     return async (
-      occurrenceId: string,
-      lead: TenzaiLeadRequest,
-    ): Promise<Submission> => {
+      claim: PreparedClaim,
+    ): Promise<Submission | ValidationProviderAssessment> => {
+      const { itemId: occurrenceId, lead } = claim;
       const key = hash(
         "sha256",
         JSON.stringify([
@@ -421,11 +427,20 @@ export class TenzaiValidationProvider implements ValidationProvider {
       };
       const accepted = await locked(async () => {
         const previous = await read();
-        if (
-          previous &&
-          (!previous.restartRequired || !approvedRetries.has(occurrenceId))
-        )
-          return previous;
+        if (previous) {
+          if (!previous.restartRequired || !approvedRetries.has(occurrenceId))
+            return previous;
+          // A delayed poll may have saved a failure after a newer result.
+          // Verify the accepted test while holding the lock for its replacement.
+          const refreshed = await this.#poll(claim, previous, api).catch(
+            (error) => this.#pending(claim, error, previous),
+          );
+          if (!refreshed?.record?.restartRequired) {
+            const { restartRequired, ...current } = previous;
+            await writeAtomicJson(path, current);
+            return refreshed ?? current;
+          }
+        }
         const submittedAt = now().toISOString();
         // The POST has no idempotency key. Preserve uncertainty across lost responses and crashes.
         await writeAtomicJson(path, { pending: true, submittedAt });
@@ -457,6 +472,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
           throw error;
         }
       });
+      if ("disposition" in accepted) return accepted;
       const submission: Submission = {
         ...accepted,
         async setRestartRequired(restartRequired) {
@@ -474,7 +490,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     };
   }
 
-  #record({ itemId, severity }: Claim, submission?: Submission) {
+  #record({ itemId, severity }: Claim, submission?: Receipt) {
     return {
       itemId,
       provider: this.name,
@@ -491,7 +507,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
   #pending(
     claim: Claim,
     error: unknown,
-    submission?: Submission,
+    submission?: Receipt,
   ): ValidationProviderAssessment {
     const assessment = unavailableAssessment(this, error);
     if (submission) assessment.provenance.referenceId = submission.testId;
@@ -508,7 +524,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
 
   async #poll(
     claim: Claim,
-    submission: Submission,
+    submission: Receipt,
     api: Api,
   ): Promise<ValidationProviderAssessment | undefined> {
     const { testId, submittedAt } = submission;

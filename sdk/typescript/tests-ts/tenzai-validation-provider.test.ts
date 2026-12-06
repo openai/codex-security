@@ -611,23 +611,32 @@ test("only an explicit retry can replace a paid blocked test, even with concurre
   expect(started(service)).toHaveLength(2);
 });
 
-test("a refreshed result clears an earlier request for a paid restart", async () => {
-  const service = tenzai({
-    outcome: () => ({ status: "ERROR", lead: { status: "BLOCKED" } }),
-  });
-  const { validate } = await fixture(service);
-  expect((await validate()).record?.restartRequired).toBe(true);
-  for (const state of service.tests.values()) {
-    state.status = "SUCCESS";
-    state.lead = { status: "INVALIDATED" };
-  }
-  expect((await validate()).disposition).toBe("suppressed");
-  const result = await validate({
-    restartFailedOccurrences: new Set([finding().occurrenceId]),
-  });
-  expect(started(service)).toHaveLength(1);
-  expect(result.disposition).toBe("suppressed");
-});
+test.each([
+  ["INVALIDATED", "suppressed"],
+  ["MATERIALIZED", "deferred"],
+] as const)(
+  "a paid restart refreshes the original test and handles %s as %s",
+  async (status, disposition) => {
+    const service = tenzai({
+      outcome: () => ({ status: "ERROR", lead: { status: "BLOCKED" } }),
+    });
+    const { validate } = await fixture(service);
+    const blocked = await validate();
+    expect(blocked.record?.restartRequired).toBe(true);
+    for (const state of service.tests.values()) {
+      state.status = "SUCCESS";
+      state.lead = { status };
+      if (status === "MATERIALIZED") state.finding = { leadId: appId };
+    }
+    const result = await validate({
+      restartFailedOccurrences: new Set([finding().occurrenceId]),
+    });
+    expect(started(service)).toHaveLength(1);
+    expect(result.disposition).toBe(disposition);
+    expect(result.provenance.referenceId).toBe(blocked.provenance.referenceId);
+    expect(result.record?.restartRequired).toBeUndefined();
+  },
+);
 
 test.each(["permission", "rejection"])(
   "retains the failed receipt after a replacement %s failure",
