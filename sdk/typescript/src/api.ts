@@ -324,6 +324,7 @@ import {
 } from "./runtime.js";
 import {
   enclosingGitWorktreeRoot,
+  pathAncestors,
   normalizeRepository,
   normalizeTarget,
   normalizeExcludedPaths,
@@ -1107,12 +1108,7 @@ export class CodexSecurity {
         await this.#operationTelemetry?.activatePersistence(
           inputs.protectedRoots,
         );
-      const temporaryRoot = await realpath(tmpdir());
-      requireOutputOutsideRepositories(
-        inputs.protectedRoots,
-        temporaryRoot,
-        "temporary",
-      );
+      const temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
       if (snapshot !== undefined) {
         knowledgeBase = await prepareKnowledgeBase(snapshot, signal);
       }
@@ -1185,11 +1181,7 @@ export class CodexSecurity {
       const privateStatePaths: string[] = [];
       const outputRoot =
         inputs.outputDir === null
-          ? await preparePersistentOutputRoot(
-              inputs.stateDirectory,
-              "validations",
-              basename(inputs.repository),
-            )
+          ? await prepareDefaultArtifactRoot(inputs, "validations")
           : temporaryRoot;
       const knowledgeBasePath = knowledgeBase?.path;
       // Codex resolves file-backed instructions in its validation working directory.
@@ -1222,17 +1214,14 @@ export class CodexSecurity {
           join(runtime.codexHome, "AGENTS.override.md"),
           join(runtime.codexHome, "AGENTS.md"),
         ];
-        let directory = await canonicalConfigPath(
+        const location = await canonicalConfigPath(
           inputs.outputDir ?? outputRoot,
         );
-        for (;;) {
+        for (const directory of pathAncestors(location)) {
           candidates.push(
             join(directory, ".codex", "config.toml"),
             ...names.map((name) => join(directory, name)),
           );
-          const parent = dirname(directory);
-          if (parent === directory) break;
-          directory = parent;
         }
         for (const path of candidates) {
           try {
@@ -1600,12 +1589,7 @@ export class CodexSecurity {
       );
       repository = inputs.repository;
       throwIfPatchAborted(signal, repository);
-      const temporaryRoot = await realpath(tmpdir());
-      requireOutputOutsideRepository(
-        inputs.protectedRoot,
-        temporaryRoot,
-        "temporary",
-      );
+      const temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
       const session = await this.#prepareSession(
         inputs,
         options,
@@ -1963,12 +1947,7 @@ export class CodexSecurity {
         signal,
         inputs.gitMetadataPaths,
       );
-      const temporaryRoot = await realpath(tmpdir());
-      requireOutputOutsideRepositories(
-        inputs.protectedRoots,
-        temporaryRoot,
-        "temporary",
-      );
+      const temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
       const session = await this.#prepareSession(
         inputs,
         options,
@@ -2405,12 +2384,7 @@ export class CodexSecurity {
         this.#runtime === null ||
         options.knowledgeBasePaths?.length
       ) {
-        temporaryRoot = await realpath(tmpdir());
-        requireOutputOutsideRepository(
-          protectedRoot,
-          temporaryRoot,
-          "temporary",
-        );
+        temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
       }
       if (options.knowledgeBasePaths?.length) {
         if (
@@ -2490,19 +2464,10 @@ export class CodexSecurity {
       const scanOutputRoot =
         requestedOutput === null &&
         this.#dependencies.prepareOutputDir === undefined
-          ? await preparePersistentOutputRoot(
-              stateDirectory,
-              "scans",
-              basename(repo),
-            )
+          ? await prepareDefaultArtifactRoot(inputs, "scans")
           : temporaryRoot;
-      if (scanOutputRoot !== undefined) {
-        requireOutputOutsideRepository(
-          protectedRoot,
-          scanOutputRoot,
-          scanOutputRoot === temporaryRoot ? "temporary" : "output",
-        );
-      }
+      if (scanOutputRoot !== undefined && scanOutputRoot !== temporaryRoot)
+        requireOutputOutsideRepository(protectedRoot, scanOutputRoot);
       scanDir =
         options.resumeScanId !== undefined
           ? requestedOutput!
@@ -2588,16 +2553,7 @@ export class CodexSecurity {
       const canonicalShellPluginRoot = await realpath(
         runtime.plugin.pluginRoot,
       );
-      const pluginRelativeToHome = relative(
-        runtimeHome,
-        canonicalShellPluginRoot,
-      );
-      if (
-        pluginRelativeToHome === "" ||
-        (!pluginRelativeToHome.startsWith(`..${sep}`) &&
-          pluginRelativeToHome !== ".." &&
-          !isAbsolute(pluginRelativeToHome))
-      ) {
+      if (isWithin(runtimeHome, canonicalShellPluginRoot)) {
         throw new OutputDirectoryError(
           `Shell-visible plugin root must be outside CODEX_HOME: ${canonicalShellPluginRoot}`,
         );
@@ -5562,12 +5518,7 @@ export class CodexSecurity {
       ...local.prompts,
       excludePaths: local.excludePaths,
     };
-    const temporaryRoot = await realpath(tmpdir());
-    requireOutputOutsideRepository(
-      local.protectedRoot,
-      temporaryRoot,
-      "temporary",
-    );
+    const temporaryRoot = await checkedTemporaryRoot(local.protectedRoots);
     const workspace = await mkdtemp(
       join(temporaryRoot, "codex-security-mock-"),
     );
@@ -5609,11 +5560,7 @@ export class CodexSecurity {
       }
       const outputRoot =
         local.outputDir === null
-          ? await preparePersistentOutputRoot(
-              local.stateDirectory,
-              "scans",
-              basename(local.repository),
-            )
+          ? await prepareDefaultArtifactRoot(local, "scans")
           : undefined;
       scanDir = await prepareScanRegistrationOutput(
         local.outputDir ?? undefined,
@@ -6775,6 +6722,25 @@ async function prepareScanOutputDir(
   );
   if (output !== null) validateLocation(output);
   return output;
+}
+
+async function checkedTemporaryRoot(
+  protectedRoots: readonly string[],
+): Promise<string> {
+  const path = await realpath(tmpdir());
+  requireOutputOutsideRepositories(protectedRoots, path, "temporary");
+  return path;
+}
+
+function prepareDefaultArtifactRoot(
+  { stateDirectory, repository }: LocalScanInputs,
+  category: "scans" | "validations",
+): Promise<string> {
+  return preparePersistentOutputRoot(
+    stateDirectory,
+    category,
+    basename(repository),
+  );
 }
 
 function turnPricingMetadata(context?: ScanPricingContext) {
