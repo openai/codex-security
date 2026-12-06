@@ -873,7 +873,7 @@ async function runCampaign(
           snapshotDigest = result.manifest.scan.target.snapshotDigest;
           attemptPolicyFailed = failsSeverityPolicy(
             result.findings,
-            options.scanOptionsByMode?.[task.mode]?.failureSeverity,
+            scanSettings?.failureSeverity,
           );
           if (result.manifest.scan.status !== "completed")
             throw new Error(`Multiscan scan ${result.manifest.scan.status}.`);
