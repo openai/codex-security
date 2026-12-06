@@ -35,22 +35,21 @@ test("Markdown attaches the missing check and scoped exclusion to their respecti
 test("Markdown retains repository and stack searches separately from report limitations", () => {
   const detail = "Could not inspect the installed version.";
   const limitation = "The optional workspace was outside the review scope.";
-  const raw = repositoryReport({ ...report([]), limitations: [limitation] });
-  const issue = raw.vulnerabilities[0]!;
-  const coverage = issue.analyses[0]!.coverage!;
   const startedAt = "2099-02-01T00:30:00Z";
   const search = partialSearch({
     source: "Checkout trace graph",
     tool: "trace_codex_security_code",
     scope: ["searched=lib/__init__.py", "C:\\sample\\trace`copy.ts"],
     startedAt,
-    finishedAt: "2099-02-01T01:00:00Z",
     details: [detail],
     evidenceReferences: ["receipt:lookup", "", "<span>`ref"],
   });
-  coverage.searches.push(search);
+  const input = report([]);
+  input.limitations.push(limitation);
+  input.searches.push(search);
+  const raw = repositoryReport(input);
   const stackDetail = "No scheduled-job stack was captured.";
-  issue.analyses.push({
+  raw.vulnerabilities[0]!.analyses.push({
     analyzer: "stacks",
     status: "complete",
     coverage: {

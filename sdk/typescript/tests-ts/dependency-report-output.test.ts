@@ -15,6 +15,7 @@ import {
 import { prepareDependencyReport } from "../src/exploitability/report/model.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
+  partialSearch,
   repositoryReport,
   repositoryBatch,
   reviewed,
@@ -25,23 +26,17 @@ import {
 const signal = new AbortController().signal;
 
 test("failed synthesis retains completed searches and its reason when another analyzer was skipped", async () => {
-  const batch = repositoryBatch(report([]));
-  const search = {
-    source: "Dependency discovery",
-    tool: "lookup_dependencies",
-    scope: ["sample-codec"],
-    startedAt: null,
-    finishedAt: "2099-02-01T01:00:00Z",
-    result: "unknown" as const,
-    completeness: "partial" as const,
-    details: ["Could not inspect the installed version."],
-    evidenceReferences: ["receipt:lookup"],
-  };
-  batch.vulnerabilities[0]!.analyses[0]!.coverage!.searches.push(search);
+  const detail = "Could not inspect the installed version.";
+  const ref = "receipt:lookup";
+  const input = report([]);
+  input.searches.push(
+    partialSearch({ details: [detail], evidenceReferences: [ref] }),
+  );
+  const batch = repositoryBatch(input);
   const reason = "Synthesis unavailable";
   const output = await runPreparedAnalyzers(
     [{ name: "repository", run: async () => batch }],
-    "CVE-2099-44001",
+    input.cve,
     () => {},
     signal,
     {
@@ -61,8 +56,8 @@ test("failed synthesis retains completed searches and its reason when another an
     await writeDependencyReportFile(path, output, signal, format);
     const saved = await readFile(path, "utf8");
     expect(saved).toContain(reason);
-    expect(saved).toContain(search.details[0]!);
-    expect(saved).toContain(search.evidenceReferences[0]!);
+    expect(saved).toContain(detail);
+    expect(saved).toContain(ref);
   }
 });
 
