@@ -825,13 +825,20 @@ def begin_deep_scan_for_scan(
             scan["target_inode"],
         )
 
+    # An observer reads ownership and the result from the same SQLite snapshot.
+    connection.execute("BEGIN")
+    with connection:
+        scan, workspace, run = owned_state()
+        if run is not None and not (resume_interrupted and resumable_interruption(run, scan)):
+            return deep_scan_result(connection, scan_id, start_disposition="joined")
+        if run is None and args.join_only and workspace["deep_scan_config_json"] is None:
+            return {"newScanTarget": scan["target_path"]}
+
     verified = None
-    if resume_interrupted:
-        scan, _, run = owned_state()
-        if run is not None and resumable_interruption(run, scan):
-            # Hash the checkout before taking the database-wide writer lock.
-            require_resume_target(scan)
-            verified = resume_identity(scan, run)
+    if run is not None:
+        # Release the read snapshot before hashing and recheck ownership under the writer lock.
+        require_resume_target(scan)
+        verified = resume_identity(scan, run)
 
     connection.execute("BEGIN IMMEDIATE")
     with connection:
@@ -839,14 +846,15 @@ def begin_deep_scan_for_scan(
         if run is not None:
             resume = resumable_interruption(run, scan) and verified == resume_identity(scan, run)
             if resume:
-                recover_expired_coordinator(connection, run, dependencies().now())
+                timestamp = dependencies().now()
+                recover_expired_coordinator(connection, run, timestamp)
                 connection.execute(
                     "UPDATE deep_scan_runs SET status = 'running', cancel_requested = 0, "
                     "error_message = NULL, completed_at = NULL, "
                     "quota_resume_generation = coordinator_generation + 1, "
                     "coordinator_generation = coordinator_generation + 1, updated_at = ? "
                     "WHERE scan_id = ?",
-                    (dependencies().now(), scan_id),
+                    (timestamp, scan_id),
                 )
             return {
                 **deep_scan_result(connection, scan_id, start_disposition="joined"),

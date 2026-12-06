@@ -21,8 +21,7 @@ export class DeepScanCoordinatorRegistry {
   get(scan: string | DeepScanRunState): DeepScanCoordinator | undefined {
     if (typeof scan === "string") return this.coordinators.get(scan);
     const coordinator = this.coordinators.get(scan.scanId);
-    return coordinator?.snapshot().coordinatorGeneration ===
-      scan.coordinatorGeneration
+    return coordinator?.generation === scan.coordinatorGeneration
       ? coordinator
       : undefined;
   }

@@ -2053,9 +2053,18 @@ def test_quota_resume_hashes_without_blocking_a_newer_interruption(
     monkeypatch.setattr(module, "require_resume_target", concurrent_resume)
     with closing(deep.db()) as db:
         db.row_factory = sqlite3.Row
-        result = module.begin_deep_scan_for_scan(
-            db, deep.id, thread, argparse.Namespace(claim_token=None)
+        db.execute("PRAGMA busy_timeout=0")
+        join = partial(
+            module.begin_deep_scan_for_scan,
+            db,
+            deep.id,
+            thread,
+            argparse.Namespace(claim_token=None),
         )
+        with closing(deep.db()) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            assert join(resume_interrupted=False)["deepScan"]["error"] == "First interruption"
+        result = join()
     assert result["deepScan"]["status"] == "interrupted"
     assert result["deepScan"]["error"] == "Second interruption"
     assert "coordinatorDisposition" not in result

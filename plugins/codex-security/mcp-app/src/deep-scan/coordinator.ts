@@ -192,6 +192,10 @@ export class DeepScanCoordinator {
     });
   }
 
+  get generation(): number | undefined {
+    return this.state.coordinatorGeneration;
+  }
+
   snapshot(): DeepScanRunState {
     return cloneState(this.state);
   }
