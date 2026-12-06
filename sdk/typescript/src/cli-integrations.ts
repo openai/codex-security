@@ -6,6 +6,10 @@ import { parseArgs } from "node:util";
 import { registerMcp } from "./cli-mcp.js";
 
 const cliName = "codex-security";
+const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
+export const cliOutputFormats = (
+  dependencyReport: boolean,
+): readonly string[] => (dependencyReport ? [...formats, "html"] : formats);
 export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
 const depth = z
   .number()
@@ -49,14 +53,33 @@ const formatOptions = {
   "token-limit": string,
   "token-offset": string,
 };
-const outputOptions = {
-  ...formatOptions,
+const inspectionOptions = {
   help: { ...boolean, short: "h" },
   schema: boolean,
   version: boolean,
   llms: boolean,
   "llms-full": boolean,
 };
+
+export const OUTPUT_OPTION = new RegExp(
+  `^(--(?:${Object.keys(formatOptions).join("|")}))(?:=(.*))?$`,
+  "su",
+);
+
+function formatFlags(type: "boolean" | "string") {
+  return Object.entries(formatOptions)
+    .filter(([, option]) => option.type === type)
+    .map(([key]) => "--" + key);
+}
+export const FRAMEWORK_VALUE_OPTIONS = new Set(formatFlags("string"));
+export const OUTPUT_SWITCHES = formatFlags("boolean");
+export const INSPECTION_FLAGS = Object.entries(inspectionOptions).flatMap(
+  ([key, option]) => {
+    const flag = "--" + key;
+    return "short" in option ? ["-" + option.short, flag] : [flag];
+  },
+);
+const outputOptions = { ...formatOptions, ...inspectionOptions };
 const options = {
   ...outputOptions,
   depth: string,
@@ -216,7 +239,7 @@ function integrationGroups(
         const result = await registerMcp(
           cliName,
           options,
-          cliOptions.mcp!.command!,
+          cliOptions.mcp ? (cliOptions.mcp.command ?? "") : "",
           projectScope(options),
         );
         if (plain)
@@ -260,17 +283,23 @@ export function completeCli(
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
   integrationGroups(cli, cliOptions);
-  const candidates = Completions.complete(
-    Cli.toCommands.get(cli)!,
-    undefined,
-    words,
-    index,
-    {
-      schema: z.object({
-        format: z.enum(["toon", "json", "yaml", "md", "jsonl"]),
-      }),
-    },
-  );
+  const commands = Cli.toCommands.get(cli)!;
+  // Ask the completion engine which options the current leaf accepts.
+  // Only report-producing operations offer HTML as an output format.
+  const reportFormat =
+    words[index - 1] === "--format" &&
+    words.slice(0, index).includes("exploitability") &&
+    Completions.complete(
+      commands,
+      undefined,
+      [...words.slice(0, index), "--report-file"],
+      index,
+    ).some((candidate) => candidate.value === "--report-file");
+  const candidates = Completions.complete(commands, undefined, words, index, {
+    schema: z.object({
+      format: z.enum(cliOutputFormats(reportFormat)),
+    }),
+  });
   return Completions.format(shell, candidates);
 }
 
