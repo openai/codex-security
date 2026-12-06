@@ -33,8 +33,9 @@ const published = new Date("2026-01-01T12:00:00.000Z");
 test("identifies malformed feature declarations before checking registry pins", async () => {
   await using root = await scopedTemporaryDirectory("cooldown-");
   await mkdir(join(root.path, ".devcontainer"));
-  await writeFile(join(root.path, ".devcontainer/devcontainer-lock.json"), "{");
   const path = ".devcontainer/devcontainer.json";
+  const lock = ".devcontainer/devcontainer-lock.json";
+  await writeFile(join(root.path, lock), "{");
   for (const [source, diagnostic] of [
     ['{"features": { "feature": {}": {} }}', "JSON5:"],
     ["[]", "the manifest must be an object"],
@@ -46,6 +47,10 @@ test("identifies malformed feature declarations before checking registry pins", 
       configuredFeatureChanges(root.path, 7, () => previous, [path]),
     ).rejects.toThrow(`${path}: ${diagnostic}`);
   }
+  await writeFile(join(root.path, path), "{}");
+  await expect(
+    configuredFeatureChanges(root.path, 7, () => previous, [lock]),
+  ).rejects.toThrow(`${lock}:`);
 });
 
 test("selects a changed Ona pin against its own previous lock and enforces the cooldown boundary", async () => {

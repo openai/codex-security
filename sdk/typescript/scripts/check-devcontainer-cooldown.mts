@@ -23,22 +23,12 @@ type Lockfile = { features: Record<string, Feature> };
 type PackageVersion = { name: string; created_at?: string };
 type Request = (url: string, init: RequestInit) => Promise<Response>;
 
-export function configuredFeatures(
-  source: string,
-  path = "devcontainer.json",
-): string[] {
-  let manifest: unknown;
-  try {
-    manifest = JSON5.parse(source);
-  } catch (cause) {
-    if (!(cause instanceof SyntaxError)) throw cause;
-    throw new SyntaxError(`${path}: ${cause.message}`, { cause });
-  }
+export function configuredFeatures(source: string): string[] {
+  const manifest: unknown = JSON5.parse(source);
   if (!isRecord(manifest))
-    throw new Error(`${path}: the manifest must be an object.`);
+    throw new SyntaxError("the manifest must be an object.");
   const { features = {} } = manifest;
-  if (!isRecord(features))
-    throw new Error(`${path}: features must be an object.`);
+  if (!isRecord(features)) throw new SyntaxError("features must be an object.");
   return Object.keys(features).filter(
     (name) =>
       !name.startsWith("./") &&
@@ -121,19 +111,22 @@ export async function configuredFeatureChanges(
     features: Array<[string, Feature]>;
   }> = [];
   if (days === 0) return changes;
-  const readConfig = (path: string) =>
-    readFile(join(root, path), "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return '{"features":{}}';
-      throw error;
-    });
+  async function readConfig<T>(path: string, decode: (source: string) => T) {
+    try {
+      return decode(await readFile(join(root, path), "utf8"));
+    } catch (cause) {
+      if (isRecord(cause) && cause["code"] === "ENOENT")
+        return decode('{"features":{}}');
+      if (cause instanceof SyntaxError)
+        throw new SyntaxError(`${path}: ${cause.message}`, { cause });
+      throw cause;
+    }
+  }
   for (const directory of configurationDirectories) {
     const manifestPath = `${directory}/devcontainer.json`;
     const lockPath = `${directory}/devcontainer-lock.json`;
-    const configured = configuredFeatures(
-      await readConfig(manifestPath),
-      manifestPath,
-    );
-    const current: Lockfile = JSON.parse(await readConfig(lockPath));
+    const configured = await readConfig(manifestPath, configuredFeatures);
+    const current = await readConfig<Lockfile>(lockPath, JSON.parse);
     const features = featuresToCheck(
       previousLock(lockPath),
       current,
