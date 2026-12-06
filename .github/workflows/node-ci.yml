@@ -350,7 +350,7 @@ jobs:
     steps:
       - *checkout-repository
       - name: Install plugin dependencies and compile source checks
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        if: matrix.os == 'ubuntu-latest'
         uses: ./.github/actions/setup-tools
         with:
           compile: true
@@ -375,6 +375,12 @@ jobs:
       - name: Test source compatibility checker
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: node --test .github/scripts/test_check_plugin_source_compatibility.mjs
+      - name: Test Python-backed workbench diagnostics and rendering
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: plugins/codex-security/mcp-app
+        run: >-
+          node --experimental-strip-types --test --test-name-pattern="diagnostic|Python"
+          tests/test_deep_scan_store_integration.ts tests/test_threat_model_render.ts
       - name: Test the native Python report gate
         if: matrix.python == '3.12'
         run: python -m pytest -q .github/scripts/test_require_native_python_report.py
