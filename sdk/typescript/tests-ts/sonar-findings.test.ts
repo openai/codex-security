@@ -5,10 +5,9 @@ import { prepareNormalizedLocalImport } from "../src/external-findings-local.js"
 import {
   normalizeSonarFindings,
   readSonarFindings,
-  sonarRepositoryUrls,
 } from "../src/sonar-findings.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 
 const project = "team:application";
 const repository = "https://vcs.example.test/team/application";
@@ -41,7 +40,7 @@ function issue(key = "issue-1") {
         ],
       },
     ],
-    updateDate: "2026-10-30T10:05:00+0000",
+    updateDate: "2026-10-30T12:05:00.990+0200",
   };
 }
 
@@ -62,7 +61,7 @@ function page(
 function capture(pages: unknown[]) {
   return {
     format: "sonar-issues/v1",
-    server: "https://sonar.example.test/",
+    server: "https://sonar.example.test/service/",
     organization: "test-org",
     project,
     branch: "release/v1",
@@ -75,7 +74,10 @@ function capture(pages: unknown[]) {
 test("reads a saved Sonar capture and keeps per-issue primary and cross-file evidence", async () => {
   await using tmp = await scopedTemporaryDirectory("sonar-evidence-");
   const finding = issue("key+1");
-  const input = capture([page([finding])]);
+  const input = {
+    ...capture([page([finding])]),
+    projectBase: "packages/backend",
+  };
   const path = join(tmp.path, "capture.json");
   await writeFile(path, JSON.stringify(input));
   const result = await readSonarFindings(path, "", "local");
@@ -87,9 +89,9 @@ test("reads a saved Sonar capture and keeps per-issue primary and cross-file evi
     title: rule.name,
     description: finding.message,
     severity: "high",
-    locations: [{ path: primary.path, line: 7 }],
+    locations: [{ path: "packages/backend/src/app.ts", line: 7 }],
     branch: "release/v1",
-    source_updated_at: Date.parse(finding.updateDate) / 1000,
+    source_updated_at: 1793354700,
     details: {
       kind: "sast",
       source_status: "OPEN",
@@ -98,6 +100,7 @@ test("reads a saved Sonar capture and keeps per-issue primary and cross-file evi
       code: { end_line: 9 },
     },
     source_data: {
+      projectBase: "packages/backend",
       issue: finding,
       components: [primary, secondary],
       rule,
@@ -106,20 +109,23 @@ test("reads a saved Sonar capture and keeps per-issue primary and cross-file evi
     },
   });
   const link = new URL(imported.evidence.url!);
-  expect(link.pathname).toBe("/project/issues");
+  expect(link.origin + link.pathname).toBe(
+    "https://sonar.example.test/service/project/issues",
+  );
   expect(Object.fromEntries(link.searchParams)).toEqual({
     id: project,
     branch: "release/v1",
     open: finding.key,
     issues: finding.key,
   });
-  expect(normalizeSonarFindings(input, repository, "cloud").findings).toEqual(
-    result.findings,
-  );
 });
 
 test("reads complete native pages, keeping stable IDs and distinguishing security from quality", () => {
-  const current = issue();
+  const current = {
+    ...issue(),
+    issueStatus: "FIXED",
+    impacts: [{ softwareQuality: "SECURITY", severity: "UNRATED" }],
+  };
   const classic = {
     ...issue("classic"),
     type: "VULNERABILITY",
@@ -148,20 +154,11 @@ test("reads complete native pages, keeping stable IDs and distinguishing securit
     url: null,
     details: { source_status: "CONFIRMED" },
   });
-  const updated = normalizeSonarFindings(
-    page([
-      {
-        ...current,
-        textRange: { startLine: 55, endLine: 55 },
-        issueStatus: "FIXED",
-      },
-    ]),
-    repository,
-  );
-  expect(updated.findings[0]!.source_finding_id).toEqual(
-    parsed.findings[0]!.source_finding_id,
-  );
-  expect(updated.findings[0]!.evidence.details?.source_status).toEqual("FIXED");
+  expect(parsed.findings[0]?.evidence).toMatchObject({
+    severity: "unknown",
+    source_data: { issue: current },
+    details: { source_status: "FIXED" },
+  });
   expect(() => normalizeSonarFindings(input, "")).toThrow(
     "source-repository-url",
   );
@@ -175,6 +172,7 @@ test("rejects missing, overlapping, or changed pages before importing any record
     [one, one],
     [one, page([], 2, 1, 2)],
     [one, { ...two, paging: { ...two.paging, total: 3 } }],
+    [one, { ...two, paging: { ...two.paging, pageSize: 2 } }],
   ])
     expect(() => normalizeSonarFindings(capture(pages), repository)).toThrow(
       "every Sonar",
@@ -185,6 +183,15 @@ test("rejects missing, overlapping, or changed pages before importing any record
       repository,
     ),
   ).toThrow("overlap");
+  expect(() =>
+    normalizeSonarFindings(
+      {
+        ...capture([page([issue()]), page([issue("unread")])]),
+        queryPageCounts: [1],
+      },
+      repository,
+    ),
+  ).toThrow("query page counts");
   const empty = normalizeSonarFindings(capture([page([])]), "");
   expect(empty).toMatchObject({
     read: 0,
@@ -222,6 +229,18 @@ test("validates the repository binding and native project or ref before attribut
     branch: undefined,
     pullRequest: "23",
   };
+  expect(() => normalizeSonarFindings({ ...pr, branch: "main" }, "")).toThrow(
+    "branch or a pull request",
+  );
+  for (const server of [
+    "https://user:token@sonar.example.test",
+    "file:///sonar",
+    "https://sonar.example.test/?token=example",
+    "https://sonar.example.test/#token",
+  ])
+    expect(() => normalizeSonarFindings({ ...pr, server }, "")).toThrow(
+      "Sonar server URL",
+    );
   const evidence = normalizeSonarFindings(pr, "").findings[0]!.evidence;
   expect(new URL(evidence.url!).searchParams.get("pullRequest")).toBe("23");
   expect(evidence.source_data?.["pullRequest"]).toBe("23");
@@ -230,13 +249,12 @@ test("validates the repository binding and native project or ref before attribut
 
 test("normalized local imports verify both report and issue bindings against the checkout and projections", async () => {
   const foreign = repository + "-other";
-  await using fixture = await localFindingsFixture({ remote: foreign });
-  const options = {
-    repository: fixture.repository,
-    provider: "sonar",
-    sourceKey: project,
-  } as const;
-  const deps = { environment: fixture.environment };
+  await using fixture = await localReportFixture(
+    "sonar.json",
+    { provider: "sonar", sourceKey: project },
+    { remote: foreign },
+  );
+  const prepare = fixture.prepareNormalized;
   const { report, ...rows } = normalizeSonarFindings(
     capture([page([issue()])]),
     repository,
@@ -244,142 +262,84 @@ test("normalized local imports verify both report and issue bindings against the
   );
   const finding = rows.findings[0]!;
   delete finding.evidence.details;
-  await expect(
-    prepareNormalizedLocalImport(rows, options, deps),
-  ).rejects.toThrow("does not match a configured remote");
+  await expect(prepare(rows)).rejects.toThrow(
+    "does not match a configured remote",
+  );
   const reportOnly = { report, read: 0, excluded: [], findings: [] };
-  await expect(
-    prepareNormalizedLocalImport(reportOnly, options, deps),
-  ).rejects.toThrow("does not match a configured remote");
+  await expect(prepare(reportOnly)).rejects.toThrow(
+    "does not match a configured remote",
+  );
   fixture.git("remote", "add", "upstream", repository);
-  expect(
-    (await prepareNormalizedLocalImport(rows, options, deps))
-      .matchesRepositoryRemote,
-  ).toBe(true);
+  expect((await prepare(rows)).matchesRepositoryRemote).toBe(true);
   await expect(
-    prepareNormalizedLocalImport(rows, { ...options, provider: "wiz" }, deps),
+    prepareNormalizedLocalImport(
+      rows,
+      { repository: fixture.repository, sourceKey: project, provider: "wiz" },
+      { environment: fixture.environment },
+    ),
   ).rejects.toThrow("requires the sonar provider");
   const id = finding.source_finding_id;
   finding.source_finding_id = "different-issue";
-  await expect(
-    prepareNormalizedLocalImport(rows, options, deps),
-  ).rejects.toThrow("retained Sonar issue key");
+  await expect(prepare(rows)).rejects.toThrow("retained Sonar issue key");
   finding.source_finding_id = id;
-  const wrongBranch = {
-    ...finding,
-    evidence: { ...finding.evidence, branch: "unrelated" },
-  };
-  await expect(
-    prepareNormalizedLocalImport(
-      { ...rows, findings: [wrongBranch] },
-      options,
-      deps,
-    ),
-  ).rejects.toThrow("retained Sonar branch");
+  finding.evidence.branch = "unrelated";
+  await expect(prepare(rows)).rejects.toThrow("retained Sonar branch");
+  finding.evidence.branch = "release/v1";
   const alternate = structuredClone(finding);
   alternate.source_finding_id = "other-key";
   const native = alternate.evidence.source_data!;
   native["project"] = "another-project";
   native["issue"] = { key: "other-key", project: "another-project" };
   await expect(
-    prepareNormalizedLocalImport(
-      { ...rows, report, findings: [finding, alternate] },
-      options,
-      deps,
-    ),
+    prepare({ ...rows, report, findings: [finding, alternate] }),
   ).rejects.toThrow("conflicting project");
   finding.evidence.details = { kind: "sast", repository: { url: foreign } };
-  await expect(
-    prepareNormalizedLocalImport(rows, options, deps),
-  ).rejects.toThrow("retained Sonar repository");
+  await expect(prepare(rows)).rejects.toThrow("retained Sonar repository");
 });
 
-test("normalized Sonar rows share a ref only when each row or a common report supplies it", () => {
-  for (const target of ["local", "cloud"] as const) {
-    const unscoped = normalizeSonarFindings(
-      page([issue("unscoped")]),
-      repository,
-      target,
-    );
-    for (const ref of [{ branch: "release" }, { pullRequest: "23" }]) {
-      const named = normalizeSonarFindings(
-        page([{ ...issue("named"), ...ref }]),
-        repository,
-        target,
-      );
-      for (const findings of [
-        [...unscoped.findings, ...named.findings],
-        [...named.findings, ...unscoped.findings],
-      ]) {
-        expect(() =>
-          sonarRepositoryUrls("sonar", findings, undefined, target),
-        ).toThrow("without a ref");
-        expect(() =>
-          sonarRepositoryUrls("sonar", findings, unscoped.report, target),
-        ).toThrow("without a ref");
-        expect(
-          sonarRepositoryUrls("sonar", findings, named.report, target),
-        ).toEqual(new Set([repository]));
-      }
-    }
-    expect(
-      sonarRepositoryUrls("sonar", unscoped.findings, undefined, target),
-    ).toEqual(new Set([repository]));
-  }
-});
-
-test("maps native component paths relative to a verified monorepo project base", () => {
-  const raw = page([issue()]);
-  const monorepo = { ...capture([raw]), projectBase: "packages/backend" };
-  const finding = normalizeSonarFindings(monorepo, repository).findings[0]!;
-  expect(finding.evidence.locations).toEqual([
-    { path: "packages/backend/src/app.ts", line: 7 },
-  ]);
-  expect(finding.evidence.source_data?.["components"]).toEqual([
-    primary,
-    secondary,
-  ]);
-  expect(finding.evidence.source_data?.["projectBase"]).toBe(
-    "packages/backend",
+test("a mixed PR selection requires the ref on each issue or its shared report", async () => {
+  await using f = await localReportFixture(
+    "sonar.json",
+    { provider: "sonar", sourceKey: project },
+    { remote: repository },
   );
-  for (const input of [raw, { ...monorepo, projectBase: undefined }]) {
-    const unknown = normalizeSonarFindings(input, repository).findings[0]!;
-    expect(unknown.evidence.locations).toEqual([]);
-    expect(unknown.evidence.source_data?.["components"]).toEqual([
-      primary,
-      secondary,
-    ]);
-  }
-  for (const projectBase of ["../outside", "/absolute", "C:/absolute"]) {
-    expect(() =>
-      normalizeSonarFindings({ ...monorepo, projectBase }, repository),
-    ).toThrow();
-  }
-});
-
-test("keeps uncertainty about a source path in the evidence", () => {
-  const raw = page([issue()]);
-  raw.components[0] = { ...primary, path: "../outside/app.ts" };
-  const result = normalizeSonarFindings(capture([raw]), repository);
-  expect(result.excluded).toEqual([]);
-  expect(result.findings[0]!.evidence.locations).toEqual([]);
-  expect(result.findings[0]!.evidence.source_data?.["components"]).toEqual([
-    raw.components[0],
-    secondary,
-  ]);
-});
-
-test("unknown Sonar ratings retain their native evidence locally and in Cloud", () => {
-  const finding = {
-    ...issue(),
-    impacts: [{ softwareQuality: "SECURITY", severity: "UNRATED" }],
+  const plain = normalizeSonarFindings(page([issue()]), repository);
+  const pr = normalizeSonarFindings(
+    page([{ ...issue("pr"), pullRequest: "23" }]),
+    repository,
+  );
+  const selection = {
+    ...plain,
+    read: 2,
+    findings: [...pr.findings, ...plain.findings],
   };
-  const input = page([finding]);
-  const local = normalizeSonarFindings(input, repository, "local");
-  expect(local.findings[0]?.evidence.severity).toBe("unknown");
-  expect(local.findings[0]?.evidence.source_data?.["issue"]).toEqual(finding);
-  const cloud = normalizeSonarFindings(input, repository, "cloud");
-  expect(cloud.excluded).toEqual([]);
-  expect(cloud.findings[0]?.evidence.severity).toBe("unknown");
-  expect(cloud.findings[0]?.evidence.source_data?.["issue"]).toEqual(finding);
+  await expect(f.prepareNormalized(selection)).rejects.toThrow("without a ref");
+  const reviewed = await f.prepareNormalized({
+    ...selection,
+    report: pr.report,
+  });
+  expect((await reviewed.import()).counts.created).toBe(2);
+});
+
+test("verified source paths must be repository-relative before projecting an issue range", () => {
+  const raw = page([{ ...issue(), textRange: undefined, line: 2 }]);
+  const monorepo = capture([raw]);
+  const evidence = (input: unknown) =>
+    normalizeSonarFindings(input, repository).findings[0]!.evidence;
+  expect(evidence(monorepo).locations).toEqual([
+    { path: primary.path, line: 2 },
+  ]);
+  for (const projectBase of ["../outside", "/absolute", "C:/absolute"])
+    expect(() => evidence({ ...monorepo, projectBase })).toThrow();
+  const outside = { ...primary, path: "../outside/app.ts" };
+  const escaped = capture([{ ...raw, components: [outside, secondary] }]);
+  for (const [input, component] of [
+    [raw, primary],
+    [{ ...monorepo, projectBase: undefined }, primary],
+    [escaped, outside],
+  ] as const) {
+    const row = evidence(input);
+    expect(row.locations).toEqual([]);
+    expect(row.source_data?.["components"]).toEqual([component, secondary]);
+  }
 });

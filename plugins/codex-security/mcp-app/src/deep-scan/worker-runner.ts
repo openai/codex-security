@@ -11,11 +11,15 @@ import {
   DeepScanNonRetryableError,
   confirmedOwnershipChange,
 } from "./errors.js";
-import { renderDiscoveryPrompt } from "./templates.js";
+import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
 import {
   writeWorkerUsageReceipt,
   type WorkerUsageReceipt,
 } from "./usage-receipt.js";
+import {
+  isMissingWorkerResult,
+  standardScanCompletionContinuation,
+} from "./worker-recovery.js";
 import type {
   CodexWorkerExecutor,
   CodexWorkerDiagnostic,
@@ -125,7 +129,12 @@ export class DeepScanWorkerRunner {
       attempt: 1,
     };
     await this.options.store.updateWorker(worker);
-    const outcome = await this.runAttempts(worker, workerLabel, resultPath);
+    const outcome = await this.runAttempts(
+      worker,
+      workerLabel,
+      resultPath,
+      feedback,
+    );
     if (outcome.status !== "validated") {
       // Cancellation can arrive after validation. Preserve that completed artifact.
       if (outcome.status === "failed" || !outcome.validated) {
@@ -195,6 +204,7 @@ export class DeepScanWorkerRunner {
     worker: DeepScanWorkerMutation,
     workerLabel: string,
     resultPath: string,
+    feedbackPath?: string,
   ): Promise<WorkerAttemptOutcome> {
     const { artifacts, run, signal } = this.options;
     const { id: workerId, scanId, kind, artifactDir, promptPath } = worker;
@@ -326,9 +336,14 @@ export class DeepScanWorkerRunner {
           },
           resumeThreadId: resumableThreadId,
           continuationPrompt:
-            resumePrompt && run.severityRubric
-              ? `${resumePrompt}\nApply the saved rubric when assigning severity.\n${JSON.stringify({ severityRubric: run.severityRubric })}`
-              : resumePrompt,
+            resumePrompt &&
+            [
+              resumePrompt,
+              reviewInstructions(run.severityRubric, feedbackPath),
+              ...(run.severityRubric
+                ? [JSON.stringify({ severityRubric: run.severityRubric })]
+                : []),
+            ].join("\n"),
           artifactContext: {
             root: artifactDir,
             layout: "worker",
@@ -552,31 +567,6 @@ function withWorkerDiagnostics(
     writable: false,
   });
   return combined;
-}
-
-function isMissingWorkerResult(error: Error, artifactDir: string): boolean {
-  const diagnosed = error as NodeJS.ErrnoException;
-  const original =
-    (diagnosed.code === "artifact_tool_failed" ||
-      diagnosed.code === "worker_error") &&
-    error.cause instanceof Error
-      ? (error.cause as NodeJS.ErrnoException)
-      : diagnosed;
-  return (
-    original.code === "ENOENT" &&
-    original.path === join(artifactDir, "result.json")
-  );
-}
-
-function standardScanCompletionContinuation(attempt: number): string {
-  return [
-    `Continue the existing Standard security scan after attempt ${attempt} ended without its semantic result.`,
-    "Preserve completed source analysis and finish any remaining review before submitting complete:true with",
-    "record_codex_security_scan_draft({ scanId, complete, scope?, threatModel?, findings, reviewState }).",
-    "If source access or execution blocks the audit, save complete:false with the blocker in reviewState.deferred and stop.",
-    "If the tool rejects the arguments, correct them and retry the same submission until it succeeds.",
-    "Return immediately after the submission succeeds.",
-  ].join("\n");
 }
 
 function transientExecutionContinuation(attempt: number): string {
