@@ -343,8 +343,7 @@ a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
 
 For Morse, save this profile in `$CODEX_HOME/morse.config.toml`
-(default `~/.codex/morse.config.toml`). Morse serves the Responses API at the
-same base URL as its Chat Completions API.
+(default `~/.codex/morse.config.toml`).
 
 ```toml
 model_provider = "morse"
@@ -358,9 +357,11 @@ wire_api = "responses"
 env_key = "MORSE_API_KEY"
 ```
 
-Set `MORSE_API_KEY` in your environment and run
-`codex-security scan . --codex 'profile="morse"'`. Choose a model that supports
-tool calling and streaming.
+Set `MORSE_API_KEY` and check the selected model and credential source with
+`codex-security scan . --codex 'profile="morse"' --dry-run --json`. Omit
+`--dry-run --json` to start a scan. A live scan also requires streaming and
+support for Codex Security's namespaced completion tool. End-to-end completion
+with this model remains unverified.
 See [Morse's Codex setup guide](https://trymorse.ai/inference/docs/tools/codex).
 
 ### xAI Responses API through a local gateway
