@@ -1872,18 +1872,20 @@ def test_patch_digest_accepts_file_becoming_read_only(tmp_path: Path, monkeypatc
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize(
-    ("patch", "expected", "truncated"),
+    ("suffix", "expected"),
     [
-        ("a€".encode(), "a", True),
-        ("€".encode(), "€", False),
-        ("€!".encode(), "€", True),
-        (b"a\xe2", "a�", False),
-        (b"\xffabc", "�ab", True),
+        ("a€".encode(), "a"),
+        ("🧪".encode(), ""),
+        ("€".encode(), "€"),
+        ("€!".encode(), "€"),
+        (b"a\xe2", "a�"),
+        (b"\xffabc", "�ab"),
     ],
 )
-def test_patch_preview_utf8_boundary(tmp_path, workbench_api, patch, expected, truncated):
+def test_patch_preview_utf8_boundary(tmp_path, workbench_api, suffix, expected):
     prefix = "x" * (workbench_api["remediation_state"].PATCH_PREVIEW_BYTES - 3)
-    patch = prefix.encode() + patch
+    patch = prefix.encode() + suffix
+    truncated = len(suffix) > 3
     (tmp_path / "remediation.patch").write_bytes(patch)
     digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
     preview, stats = workbench_api["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
