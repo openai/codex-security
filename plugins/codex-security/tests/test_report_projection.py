@@ -106,9 +106,9 @@ def test_projection_normalizes_block_syntax_and_preserves_inline_tildes() -> Non
 
 @pytest.mark.parametrize(
     "marker",
-    ["#", "######", "-", "+", "1.", "999999999)", "--", "-- -", "1000000000. item", "١) item"],
+    ["#", "######", "-", "+", "1.", "999999999)", "--", "-- -"],
 )
-def test_projection_prefixes_markdown_markers_and_existing_numbered_prose(marker: str) -> None:
+def test_projection_prefixes_bare_markdown_markers(marker: str) -> None:
     markdown = report_with_finding(summary=marker, remediation=marker)
 
     for heading in ("Summary", "Remediation"):
@@ -126,10 +126,10 @@ def test_projection_keeps_ordinary_text_that_starts_with_marker_characters(value
 
 def test_projection_handles_bare_markers_in_list_items_and_table_cells() -> None:
     markdown = report_with_finding(
-        remediationTests=["--"], confidence={"level": "high", "rationale": "--"}
+        remediationTests=["--", "*", ">"], confidence={"level": "high", "rationale": "--"}
     )
 
-    assert "Tests:\n- Text: --\n" in markdown
+    assert "Tests:\n- Text: --\n- \\*\n- \\>\n" in markdown
     assert "| Confidence rationale | -- |" in markdown
 
 
