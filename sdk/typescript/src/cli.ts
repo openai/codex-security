@@ -2158,6 +2158,7 @@ async function runCodexSkillProcess(
         await releaseCredentialHome?.();
       adapter = await startXaiAdapter(providerConfiguration, selected);
       if (adapter && typeof provider === "string") {
+        args = [...args, "--config", "features.incremental_tools=false"];
         // Include only explicit CLI settings. Native Codex loads ambient
         // credentials from its home and merges this endpoint over them.
         const overrides = mergeCodexOverrides(resolved.overrides, {

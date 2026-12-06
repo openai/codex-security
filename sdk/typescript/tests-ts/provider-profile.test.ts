@@ -838,6 +838,7 @@ test("private profiles adapt only the selected direct xAI HTTP endpoint", async 
     const written = parse(await readFile(profile.path, "utf8")) as {
       model_providers: typeof providers;
     };
+    expect(written).toMatchObject({ features: { incremental_tools: false } });
     const proxyUrl = written.model_providers.xai.base_url;
     expect(proxyUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]+\/v1$/);
     expect(written.model_providers).toEqual({

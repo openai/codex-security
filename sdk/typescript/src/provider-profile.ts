@@ -145,7 +145,11 @@ export async function createProviderProfile(
   const adapter = await startXaiAdapter(definition, options.environment);
   if (adapter && isRecord(definition)) definition["base_url"] = adapter.baseUrl;
   try {
-    await writeCodexConfig(path, { model_providers: definitions });
+    await writeCodexConfig(path, {
+      model_providers: definitions,
+      // Translation needs the complete active tool catalog on each request.
+      ...(adapter && { features: { incremental_tools: false } }),
+    });
   } catch (error) {
     await adapter?.close();
     throw error;

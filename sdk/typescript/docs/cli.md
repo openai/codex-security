@@ -353,10 +353,9 @@ turns start their own adapter for the duration of the command. It translates dec
 restores tool calls, and replays plaintext subagent messages as assistant text
 with the sender and recipient. It rejects encrypted subagent messages.
 The adapter uses the scan’s proxy and bypass settings and trusts the CA bundle
-from `CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` for upstream requests. If your
-model catalog enables Responses Lite, start the scan with
-`--codex 'features.incremental_tools=false'` to send the complete tool catalog
-on each turn.
+from `CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` for upstream requests. The private
+profile sets `features.incremental_tools=false` so Responses Lite sends the
+complete tool catalog on each turn.
 
 Set `XAI_API_KEY` in your environment. Try the command in a repository you
 can share with xAI. Standard and resumed Deep scans have been tested with
