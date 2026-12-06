@@ -9,7 +9,7 @@ import {
 } from "./python_command.js";
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
-import { sameFile } from "./helpers/inventory-paths.js";
+import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { codexSecurityStateDirectory } from "./workbench/state-directory.js";
 
 const execFileAsync = promisify(execFile);
@@ -31,8 +31,7 @@ export async function scanRoot(): Promise<string> {
   // The workbench expands relative paths from PLUGIN_ROOT and follows links
   // before '..'. Use the shared state selector for normalized absolute inputs.
   if (
-    typeof __dirname === "string" &&
-    sameFile(PLUGIN_ROOT, resolve(__dirname, "..")) &&
+    usesLoadedWorkbench() &&
     base &&
     resolve(base) === base &&
     (!windows || /^[a-z]:\\/i.test(base))
