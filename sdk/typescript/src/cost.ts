@@ -2352,11 +2352,15 @@ export class ScanCostTracker {
         await this.#refreshUsage(polling);
       } catch (error) {
         const previous = this.#snapshot.measurement;
+        const warnings = new Set(previous.warnings);
+        if (this.#overflowedThreads.size > 0)
+          warnings.add("token_usage_overflow");
         this.#setSnapshot(
           {
             ...previous,
             complete: false,
             missingThreadCount: Math.max(1, previous.missingThreadCount),
+            ...(warnings.size > 0 && { warnings: [...warnings] }),
           },
           previous.cost,
         );
@@ -2417,7 +2421,7 @@ export class ScanCostTracker {
     return this.#snapshot;
   }
 
-  public fallbackSnapshot<T>(usage: T) {
+  public fallbackSnapshot(usage: unknown): ScanCostSnapshot {
     const { measurement } = this.#snapshot;
     if (measurement.warnings?.includes("token_usage_overflow"))
       return this.#snapshot;

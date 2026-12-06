@@ -702,6 +702,21 @@ test.each([
   },
 );
 
+test("failed collection preserves a newly overflowed thread before any successful refresh", async () => {
+  const tracker = costTracker(await codexHome(), {
+    readBudgetUsage: async () => {
+      throw new Error("Read failed");
+    },
+  });
+  const fallback = basicUsage(30, 10);
+  tracker.start(scanThreadId);
+  tracker.recordUsage(basicUsage(Number.MAX_SAFE_INTEGER, 1));
+  await expect(tracker.stop(fallback)).rejects.toThrow("Read failed");
+  const snapshot = tracker.fallbackSnapshot(fallback);
+  expect(snapshot.cost).toBeNull();
+  expect(snapshot.measurement.warnings).toContain("token_usage_overflow");
+});
+
 test("an overflowed inherited baseline makes the child usage unknown", async () => {
   const home = await codexHome();
   await writeSession(home, scanThreadId, ownedSdkUsage);
