@@ -2314,8 +2314,55 @@ def test_copy_skips_index_paths_under_a_directory_replaced_by_a_file(tmp_path: P
     assert (destination / "config").read_text() == "replacement file\n"
 
 
-def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) -> None:
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("replacement", ["file-to-directory", "gitlink-to-file"])
+def test_reviewed_patch_keeps_replaced_index_paths(tmp_path: Path, replacement: str) -> None:
     target = tmp_path / "target"
+    revision = initialize_git_repository(target)
+    if replacement == "gitlink-to-file":
+        add_submodule_gitlink(target, revision, ".")
+        git_in(target, "commit", "-qm", "record gitlink")
+        revision = workbench_target.git_revision(target)
+        child = target / "submodule"
+    else:
+        tracked = target / "README.md"
+        tracked.unlink()
+        tracked.mkdir()
+        child = tracked / "settings.py"
+    child.write_text("replacement = True\n")
+    verify = prepare_reviewed_change(target, tmp_path, revision=revision)
+    assert verify() == workbench_target.worktree_content_digest(target)
+    child.write_text("replacement = False\n")
+    with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
+        verify()
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("kind", ["gitlink", "bare"])
+def test_reviewed_patch_rejects_an_uninspectable_nested_checkout(tmp_path: Path, kind: str) -> None:
+    target = tmp_path / "target"
+    revision = initialize_git_repository(target)
+    verify = prepare_reviewed_change(target, tmp_path, revision=revision)
+    hidden = target / "hidden"
+    if kind == "gitlink":
+        git_in(target, "update-index", "--add", "--cacheinfo", f"160000,{revision},hidden")
+        hidden.mkdir()
+    else:
+        hidden.touch()
+        git_in(target, "add", "hidden")
+        hidden.unlink()
+        git_in(target, "init", "--bare", "hidden")
+    (hidden / "extra.py").write_text("unreviewed = True\n")
+    with pytest.raises(SystemExit, match="Could not inspect .*: hidden"):
+        verify()
+
+
+@pytest.mark.cross_platform
+def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) -> None:
+    outer = tmp_path / "outer"
+    revision = initialize_git_repository(outer)
+    verify = prepare_reviewed_change(outer, tmp_path, revision=revision)
+    target = outer / "target"
     unrelated = tmp_path / "unrelated"
     initialize_git_repository(target)
     unrelated.mkdir()
@@ -2328,6 +2375,12 @@ def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) ->
     with pytest.raises(SystemExit, match="inside its Git working tree"):
         workbench_target.copy_git_worktree_files(target, destination, ())
     assert not destination.exists()
+    with pytest.raises(SystemExit, match="nested Git working tree"):
+        workbench_target.copy_git_worktree_files(outer, destination, ())
+    # The target lies within this configured root, so only replay catches the redirect.
+    git_in(target, "config", "core.worktree", outer.as_posix())
+    with pytest.raises(SystemExit, match="nested Git working tree"):
+        verify()
 
 
 @pytest.mark.cross_platform

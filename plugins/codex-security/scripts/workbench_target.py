@@ -932,19 +932,22 @@ def git_submodule_entries(target: Path) -> tuple[tuple[Path, str], ...]:
         if mode != b"160000":
             continue
         relative_path = Path(os.fsdecode(raw_path)).relative_to(pathspec)
-        entries.append((target / relative_path, object_id.decode("ascii")))
+        # Git omits children of populated gitlinks from its ordinary file listing.
+        # A file replacing the gitlink belongs to that listing and must be replayed.
+        submodule = target / relative_path
+        try:
+            with os.scandir(submodule) as children:
+                if next(children, None) is None:
+                    continue
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        entries.append((submodule, object_id.decode("ascii")))
     return tuple(entries)
 
 
 def require_clean_submodule_worktrees(target: Path) -> None:
     for submodule, expected_revision in git_submodule_entries(target):
         relative_path = str(submodule.relative_to(target))
-        if not submodule.exists():
-            continue
-        try:
-            (submodule / ".git").lstat()
-        except FileNotFoundError:
-            continue
         root = git_output(submodule, "rev-parse", "--show-toplevel")
         try:
             is_initialized = root is not None and Path(root).samefile(submodule)
@@ -1420,6 +1423,14 @@ def copy_git_worktree_files(
         elif stat.S_ISREG(metadata.st_mode):
             shutil.copy2(source_path, destination_path, follow_symlinks=False)
         elif stat.S_ISDIR(metadata.st_mode):
+            nested_root = git_output(source_path, "rev-parse", "--show-toplevel")
+            if nested_root is None:
+                raise SystemExit(f"Could not inspect nested Git working tree: {relative}")
+            if not Path(nested_root).samefile(source_path):
+                if raw_path.endswith(b"/") or os.path.lexists(source_path / ".git"):
+                    raise SystemExit(f"Unexpected root for nested Git working tree: {relative}")
+                # The outer listing already includes children of a replaced index path.
+                continue
             nested_git_dir = git_output(source_path, "rev-parse", "--absolute-git-dir")
             if nested_git_dir is None:
                 raise SystemExit(f"Could not inspect nested Git working tree: {relative}")
