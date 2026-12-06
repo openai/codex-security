@@ -1,3 +1,4 @@
+import check from "node:assert/strict";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join, posix, resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -36,10 +37,6 @@ export interface SavedExperiment extends ExperimentConfig {
   };
 }
 
-function check(condition: boolean, message: string): asserts condition {
-  if (!condition) throw new Error(message);
-}
-
 function digest(value: string) {
   check(
     typeof value === "string" && /^[\da-f]{64}$/u.test(value),
@@ -48,12 +45,15 @@ function digest(value: string) {
   return value;
 }
 
-export function hashSnapshotMap(files: Snapshot) {
+function snapshotEntries(files: Snapshot) {
   // Stable across host locales and insertion order.
-  const entries = Object.keys(files)
+  return Object.keys(files)
     .sort()
-    .map((path) => [path, digest(files[path]!)]);
-  return hashText(JSON.stringify(entries));
+    .map((path) => [path, digest(files[path]!)] as const);
+}
+
+export function hashSnapshotMap(files: Snapshot) {
+  return hashText(JSON.stringify(snapshotEntries(files)));
 }
 
 function stringMap(values: Snapshot): Snapshot {
@@ -292,9 +292,7 @@ function checkedRuns(
 function projectExperiment(experiment: SavedExperiment) {
   const { source, evaluator, plugin, sdk, codexExecutable } = experiment;
   return {
-    ...validateExperiment(experiment),
-    evaluator,
-    source,
+    ...experiment,
     reasoningEffort: experiment.reasoningEffort ?? null,
     packageVersions: experiment.packageVersions ?? {},
     digests: {
@@ -319,8 +317,9 @@ export function createReleaseBaseline({
   const files = Object.fromEntries(
     Object.entries(fixture.files).map(([path, text]) => [path, hashText(text)]),
   );
-  check(
-    isDeepStrictEqual(files, experiment.source),
+  check.deepEqual(
+    files,
+    experiment.source,
     "Experiment hashes do not match fixture.files.",
   );
   const cases = (entries: SourceCase[]) =>
@@ -423,15 +422,9 @@ function diffEntries<T>(before: Map<string, T>, after: Map<string, T>) {
 
 function diffCorpus(base: ReleaseBaseline, cand: ReleaseBaseline) {
   const byId = (cases: BaselineCase[]) => new Map(cases.map((c) => [c.id, c]));
-  const files = (s: Snapshot) =>
-    new Map(
-      Object.keys(s)
-        .sort()
-        .map((name) => [name, s[name]]),
-    );
   const { comparable, ...changes } = diffEntries(
-    files(base.experiment.source),
-    files(cand.experiment.source),
+    new Map(snapshotEntries(base.experiment.source)),
+    new Map(snapshotEntries(cand.experiment.source)),
   );
   return {
     positives: diffEntries(
@@ -702,8 +695,16 @@ export function compareBaselines(
   baselineInput: ReleaseBaseline,
   candidateInput: ReleaseBaseline,
 ) {
-  const baseline = validateReleaseBaseline(baselineInput);
-  const candidate = validateReleaseBaseline(candidateInput);
+  return compareValidated(
+    validateReleaseBaseline(baselineInput),
+    validateReleaseBaseline(candidateInput),
+  );
+}
+
+function compareValidated(
+  baseline: ReleaseBaseline,
+  candidate: ReleaseBaseline,
+) {
   const corpus = diffCorpus(baseline, candidate);
   const fixtureIdentical = Object.values(corpus).every(
     ({ added, removed, changed }) =>
@@ -754,7 +755,7 @@ async function main([command, ...args]: string[]) {
   const result =
     inputs === 1
       ? baseline
-      : compareBaselines(baseline, await loadBaseline(args[1]!));
+      : compareValidated(baseline, await loadBaseline(args[1]!));
   const text = JSON.stringify(result, null, 2) + "\n";
   const output = args[inputs];
   if (output === undefined) process.stdout.write(text);
