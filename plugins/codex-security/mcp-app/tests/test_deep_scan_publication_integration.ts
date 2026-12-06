@@ -67,9 +67,12 @@ const {
 } = host;
 
 test("three Standard scans publish two distinct findings with their original evidence", async (t) => {
-  const { run, store, completeScan, runWorkbench } = await createFixture(t, {
-    cap: 3,
-  });
+  const { run, store, completeScan, runWorkbench, call } = await createFixture(
+    t,
+    {
+      cap: 3,
+    },
+  );
   const { run: claimed } = await store.claimCoordinator({
     scanId: run.scanId,
     threadId: owner,
@@ -77,12 +80,26 @@ test("three Standard scans publish two distinct findings with their original evi
   const context = await createScanArtifactContext(run.scanId, runWorkbench, {
     requireRunning: true,
   });
+  const feed = async (afterCursor = 0) => {
+    const result = await call(
+      "list_codex_security_finding_updates",
+      { scanId: run.scanId, afterCursor },
+      { "openai/threadId": "independent-reader" },
+    );
+    assertSuccess(result);
+    return result.structuredContent as {
+      nextCursor: number;
+      updates: { findingId: string; kind: string }[];
+    };
+  };
+  const pages: Awaited<ReturnType<typeof feed>>[] = [];
   const coordinator = new DeepScanCoordinator({
     run: claimed,
     store,
     pluginRoot,
     executor: {
       async run(request) {
+        pages.push(await feed());
         const label = path.basename(path.dirname(request.workingDirectory));
         const sink =
           label === "discovery-0002"
@@ -136,6 +153,20 @@ test("three Standard scans publish two distinct findings with their original evi
   assert.equal(terminal.dispatchedCount, 3);
   assertSuccess(await completeScan());
   const { findings } = await readJson(run.scanDir, "findings.json");
+  const ids = findings.map((f: { findingId: string }) => f.findingId);
+  const reviewed = pages.map((p) =>
+    p.updates.filter((u) => u.kind === "reviewed").map((u) => u.findingId),
+  );
+  assert.deepEqual(reviewed, [[], ids.slice(0, 1), ids]);
+  const terminalPage = await feed(pages[2].nextCursor);
+  assert.deepEqual(
+    terminalPage.updates
+      .filter((u) => u.kind === "finalized")
+      .map((u) => u.findingId)
+      .sort(),
+    [...ids].sort(),
+  );
+  assert.deepEqual((await feed(terminalPage.nextCursor)).updates, []);
   type Saved = {
     title: string;
     provenance: {

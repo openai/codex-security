@@ -80,6 +80,7 @@ from workbench_constants import (
 )
 from workbench_feedback import FALSE_POSITIVE_FEEDBACK_PATH, get_scan_feedback
 from workbench_finding_index import index_findings
+from workbench_finding_updates import list_finding_updates, record_final_finding_updates
 from workbench_finding_workflows import finding_workflow, register_workflow_scan
 from workbench_scan_start import (
     archive_scan,
@@ -1486,6 +1487,7 @@ def complete_scan_locked(
                 )
         connection.execute("DELETE FROM finding_occurrences WHERE scan_id = ?", (scan["id"],))
         index_findings(connection, scan["id"], findings, timestamp)
+        record_final_finding_updates(connection, scan, manifest, findings, warnings)
         finding_count = len(findings.get("findings", []))
         connection.execute(
             """
@@ -1724,7 +1726,7 @@ def register_cli_scan(
                 launch_kind=launch_kind,
                 hosted=hosted,
             )
-            if hosted and mode == "standard" and launch_kind == "scan":
+            if hosted and launch_kind == "scan":
                 recipe["_codexSecurityHostedScanId"] = scan_id
             connection.execute(
                 "UPDATE scans SET recipe_json = ?, parent_scan_id = ?, user_context = ? WHERE id = ?",
@@ -3252,6 +3254,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
                     "get-scan",
                     "read-scan-usage",
                     "list-scans",
+                    "list-finding-updates",
                     "database-info",
                     "update-progress",
                 },
@@ -3290,6 +3293,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             "list-global-findings": native_indexes.list_global_findings,
             "list-repositories": native_indexes.list_repositories,
             "list-findings": list_findings,
+            "list-finding-updates": partial(list_finding_updates, _WORKBENCH_DB_CONTEXT),
             "complete-budget-exhausted-scan": complete_budget_exhausted_scan,
             "set-finding-triage": set_finding_triage,
             "request-finding-remediation": request_finding_remediation,

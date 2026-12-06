@@ -1054,3 +1054,102 @@ test("only the live continuation can read and update a deep scan's saved invento
   assert.equal(await readFile(ledger, "utf8"), saved);
   assert.equal(await readFile(inventory, "utf8"), originalInventory);
 });
+
+test("an independent client can resume a reviewed finding feed after revisions and sealing", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  const { workspace } = await tools.call<WorkspaceResult>(
+    "start_codex_security_prompt_only_scan",
+    {
+      targetPath: repo,
+      scope: ".",
+      mode: "standard",
+    },
+  );
+  const { scanId } = workspace.results;
+  type Update = {
+    title: string;
+    findingId: string;
+    kind: string;
+    changedFields?: string[];
+  };
+  type Page = {
+    status: string;
+    nextCursor: number;
+    hasMore: boolean;
+    updates: Update[];
+  };
+  let cursor = 0;
+  async function replay(status: string) {
+    const reader = await connect();
+    const updates: Update[] = [];
+    let more: boolean;
+    do {
+      const { text, value } = await reader.reply<Page>(
+        "list_codex_security_finding_updates",
+        { scanId, afterCursor: cursor, limit: 1 },
+        null,
+      );
+      assert.deepEqual(JSON.parse(text!), value);
+      assert.equal(value.status, status);
+      assert.equal(value.updates.length, 1);
+      assert.equal(value.nextCursor, ++cursor);
+      more = value.hasMore;
+      updates.push(...value.updates);
+    } while (more);
+    return updates;
+  }
+  const validation = {
+    method: "Static review",
+    summary: "Reviewed the source and caller.",
+  };
+  const kept = { ...finding("kept", fixtureFile), validation };
+  const removed = {
+    ...finding("removed", fixtureFile),
+    validation,
+    provenance: { source: "local_plugin", candidateId: "removed" },
+  };
+  const draft = { ...workerDraft([kept, removed]), scanId, complete: false };
+  await tools.call(recordDraft, draft);
+  const initial = await replay("running");
+  assert.deepEqual(
+    initial.map((u) => u.kind),
+    ["reviewed", "reviewed"],
+  );
+  const keptId = initial.find((u) => u.title === kept.title)!.findingId;
+  const removedId = initial.find((u) => u.title === removed.title)!.findingId;
+  const revision = {
+    ...draft,
+    findings: [{ ...kept, severity: { level: "medium" } }],
+    reviewState: {
+      ...draft.reviewState,
+      surfaces: [
+        {
+          label: "Reviewed second observation",
+          disposition: "rejected",
+          candidateId: "removed",
+          notes: "The second observation was rejected after review.",
+        },
+      ],
+    },
+  };
+  await tools.call(recordDraft, revision);
+  await tools.call(recordDraft, revision);
+  await tools.call(recordDraft, { ...revision, complete: true });
+  await tools.call(complete, { scanId });
+  const changes = await replay("complete");
+  assert.deepEqual(
+    changes.map((u) => [u.kind, u.findingId]),
+    [
+      ["updated", keptId],
+      ["withdrawn", removedId],
+      ["finalized", keptId],
+    ],
+  );
+  assert.deepEqual(changes[0].changedFields, ["severity"]);
+  const saved = await tools.call<CompletedResult>(getCompleted, { scanId });
+  assert.deepEqual(
+    saved.findings.findings.map((f) => f.findingId),
+    [keptId],
+  );
+});
