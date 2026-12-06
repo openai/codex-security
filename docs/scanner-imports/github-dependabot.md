@@ -43,7 +43,8 @@ Request `GET /repos/OWNER/REPO/dependabot/alerts?per_page=100` on the selected
 host's API. Omit `state` and `classification` for all alerts the deployment
 exposes. If the response omits classification and you need to identify malware
 alerts, repeat the request with `classification=malware` when the deployment
-supports it, keeping the same repository and other filters. Match the results by
+supports it, keeping the same repository and other filters. Keep these lookup
+pages separate from the report so each alert appears once. Match results by
 alert number and leave unresolved classifications unknown. Reject redirects and
 rebuild each page request on the same API origin and repository endpoint with
 the original filters. [Dependabot alerts endpoint](https://docs.github.com/en/rest/dependabot/alerts#list-dependabot-alerts-for-a-repository).

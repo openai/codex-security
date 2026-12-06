@@ -23,7 +23,7 @@ inputs:
   model:
     description: Model used for the scan. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model.
   cyber-access-program:
-    description: 'Cyber access program: standard, daybreak_blue, or daybreak_red. Unset preserves CLI defaults. Daybreak requires organization approval and access enabled for the API project; model access is checked separately.'
+    description: 'Cyber access program for the OpenAI provider: standard, daybreak_blue, or daybreak_red. Unset preserves CLI defaults. Daybreak requires organization approval and access enabled for the API project. Model access is checked separately.'
   effort:
     description: 'Reasoning effort passed to Codex; supported values depend on the model and provider.'
     default: xhigh

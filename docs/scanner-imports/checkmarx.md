@@ -27,7 +27,7 @@ and retries. [Save or publish and verify](README.md#save-or-publish-and-verify).
 
 ## Collect an existing scan with Codex
 
-In a trusted Codex session with the Security plugin enabled, ask
+In a trusted Codex session with the Codex Security plugin enabled, ask
 `$publish-findings` to collect the full scan. The collector needs a native Python
 3.10+ interpreter and vendor tools installed outside the scanned source tree.
 

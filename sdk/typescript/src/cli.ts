@@ -559,15 +559,15 @@ function runtimeOptions(value: typeof optionValue) {
       .describe(CODEX_OVERRIDE_DESCRIPTION),
   };
 }
+const AUTH_DESCRIPTION =
+  "Use chatgpt, api-key (e.g. OPENAI_API_KEY or CODEX_API_KEY), or auto";
 const SCAN_AUTH_OPTION = ScanSettingsSchema.shape.auth.describe(
-  "Authentication mode: ChatGPT, an API key from OPENAI_API_KEY or CODEX_API_KEY, or automatic selection (default: auto).",
+  `${AUTH_DESCRIPTION} (default: auto).`,
 );
 const SKILL_AUTH_OPTION = z
   .enum(SCAN_AUTH_MODES)
   .default("auto")
-  .describe(
-    "Authentication mode: ChatGPT, an API key from OPENAI_API_KEY or CODEX_API_KEY, or automatic selection",
-  );
+  .describe(AUTH_DESCRIPTION);
 const VERIFICATION_MODE_OPTION = VerificationModeSchema.optional().describe(
   "Use static source review or standard verification (default: standard).",
 );
@@ -594,7 +594,7 @@ const VERBOSE_OPTION = optInFlag(
   "Print additional scan diagnostics to stderr.",
 );
 const SHOW_COST_OPTION = optInFlag(
-  "Show estimated cost in USD (always shown when a cost limit is set).",
+  "Show the estimated cost in USD when available. Setting a cost limit enables this option.",
 );
 const CREATE_PR_OPTION = optInFlag(
   "Create a draft GitHub pull request or GitLab merge request after verified patches.",

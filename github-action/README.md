@@ -237,7 +237,7 @@ After organization approval, enable the required program for the API project
 and use a key from that project. Daybreak reduces some refusals but does not
 remove every safeguard or guarantee that a scan will complete.
 
-To explicitly select an approved Cyber access program, add
+To select an approved Cyber access program with the OpenAI provider, add
 `cyber-access-program: daybreak_blue` to the scan step's `with` settings.
 The input also accepts `standard` and `daybreak_red`; choose a program supported
 by your model and API project. Leaving it unset preserves CLI defaults.
@@ -657,7 +657,7 @@ Inputs are strings. Quote booleans and use newline-separated literal paths for l
 | `mode` | `standard` | standard or deep. Deep supports repository scans, including selected paths; not diff scans. |
 | `provider` | `openai` | Inference provider: openai, openrouter, fireworks, or amazon-bedrock. Pass its credentials to the scan step. |
 | `model` | Unset | Model used for the scan. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model. |
-| `cyber-access-program` | Unset | Cyber access program: standard, daybreak_blue, or daybreak_red. Unset preserves CLI defaults. Daybreak requires organization approval and access enabled for the API project; model access is checked separately. |
+| `cyber-access-program` | Unset | Cyber access program for the OpenAI provider: standard, daybreak_blue, or daybreak_red. Unset preserves CLI defaults. Daybreak requires organization approval and access enabled for the API project. Model access is checked separately. |
 | `effort` | `xhigh` | Reasoning effort passed to Codex; supported values depend on the model and provider. |
 | `max-cost` | Unset | Estimated cost limit in USD for the scan. Must be positive; in-flight requests can exceed it. Unset means no cost limit. |
 | `max-time-hours` | Unset | Deep discovery budget in hours, greater than 0 and at most 96. Unset uses the CLI default. Finalization can take longer; the job timeout still applies. |
