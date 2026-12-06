@@ -41,7 +41,11 @@ afterEach(async () => {
   await coordinatorDirectories.cleanup();
 });
 
-async function fixture(t: TestContext, onAbort?: () => void) {
+async function fixture(
+  t: TestContext,
+  deepScanConfig = config,
+  onAbort?: () => void,
+) {
   t.after(replaceEnvironment({ FAKE_CODEX_MARKER: undefined }));
   const fake = await fakeCodexFixture(null);
   t.after(
@@ -61,22 +65,19 @@ async function fixture(t: TestContext, onAbort?: () => void) {
       if (onAbort) signal.addEventListener("abort", onAbort, { once: true });
     }),
   );
+  const executor = new CodexSdkWorkerExecutor({
+    parentSandbox: trustedParentSandbox,
+    deepScanConfig,
+  });
   let sequence = 0;
   return {
     root: fake.root,
     signals,
-    async run(
-      events: unknown[],
-      request?: Partial<CodexWorkerRequest>,
-      limit = 2,
-    ) {
+    async run(events: unknown[], request?: Partial<CodexWorkerRequest>) {
       const promptPath = path.join(fake.root, `events-${++sequence}.md`);
       const continuationPrompt = "STREAM_EVENTS\n" + JSON.stringify(events);
       await writeFile(promptPath, continuationPrompt);
-      return new CodexSdkWorkerExecutor({
-        parentSandbox: trustedParentSandbox,
-        deepScanConfig: { ...config, stopAfterConsecutiveErrors: limit },
-      }).run(
+      return executor.run(
         workerRequest(promptPath, fake.root, {
           ...request,
           promptPath,
@@ -174,15 +175,15 @@ test("a persisted submission resets the count and unrelated failures are ignored
   assert.equal((await readJson(f.root, "result.json")).findings.length, 1);
 });
 
-test("concurrent resumed turns enforce their own limits", async (t) => {
-  const f = await fixture(t);
-  const events = [submission("failed"), submission("failed")];
+test("resumed turns sharing an executor count their own submission failures", async (t) => {
+  const f = await fixture(t, { ...config, stopAfterConsecutiveErrors: 3 });
+  const failed = submission("failed");
   const [, result] = await Promise.all([
     assert.rejects(
-      f.run(events, { resumeThreadId: "first" }, 2),
-      /2 consecutive failed/,
+      f.run([failed, failed, failed], { resumeThreadId: "first" }),
+      /3 consecutive failed/,
     ),
-    f.run(events, { resumeThreadId: "second" }, 3),
+    f.run([failed, failed], { resumeThreadId: "second" }),
   ]);
   assert.equal(result.threadId, "second");
   assert.equal(f.signals.filter((s) => s.aborted).length, 1);
@@ -190,16 +191,18 @@ test("concurrent resumed turns enforce their own limits", async (t) => {
 
 for (const outcome of ["succeeded", "failed", "canceled"] as const) {
   test(`coordinator retains checkpoints when a submission attempt stops (${outcome})`, async (t) => {
+    const settings = {
+      ...config,
+      maxDiscoveryRuns: outcome === "failed" ? 3 : 1,
+    };
     const f = await fixture(
       t,
+      settings,
       outcome === "canceled"
         ? () => coordinator.cancel("user cancellation")
         : undefined,
     );
-    const { fixture: scan, store } = await coordinatorFixture({
-      ...config,
-      maxDiscoveryRuns: outcome === "failed" ? 3 : 1,
-    });
+    const { fixture: scan, store } = await coordinatorFixture(settings);
     const { drafts, onComplete } = captureDrafts();
     const resumes: (string | undefined)[] = [];
     const coordinator = createCoordinator(
@@ -220,14 +223,9 @@ for (const outcome of ["succeeded", "failed", "canceled"] as const) {
             ...(!first && complete && { findings: [] }),
           });
           assert.equal(saved.item.status, "completed");
-          const events = [saved];
-          // After the successful retry, malformed duplicate calls hit the limit
-          // again. The validated complete draft should finish the review.
-          if (!complete || outcome === "succeeded") {
-            const failure = await submit({ threatModel: "{}" });
-            events.push(failure, failure);
-          }
-          return f.run(events, request);
+          // A complete draft survives even when malformed duplicates hit the limit.
+          const failure = await submit({ threatModel: "{}" });
+          return f.run([saved, failure, failure], request);
         },
       },
       { retryDelaysMs: [0], onComplete },
