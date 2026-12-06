@@ -680,6 +680,7 @@ async function runSshPreflight(
     ...hostnameEnvironment,
   };
   let hostnameCommand: string | undefined;
+  let gitInvoked = false;
   const model = mock(async () => 0);
   const outcome = await runSavedPublication(
     selected,
@@ -691,6 +692,7 @@ async function runSshPreflight(
         if (command === "gh" && args[0] === "repo")
           return "https://127.0.0.1/team/repository";
         if (command !== "git") return "[]";
+        gitInvoked = true;
         const phase = args.includes("codex-security-ssh-config")
           ? "hostname"
           : args.includes("ls-remote")
@@ -723,7 +725,12 @@ async function runSshPreflight(
     },
   );
   expect(model).not.toHaveBeenCalled();
-  return { invoked: invoked.trim(), stderr: outcome.stderr, hostnameCommand };
+  return {
+    invoked: invoked.trim(),
+    stderr: outcome.stderr,
+    hostnameCommand,
+    gitInvoked,
+  };
 }
 
 test.each([
@@ -731,10 +738,11 @@ test.each([
   "home via checkout",
   ".cshrc",
   ".tcshrc",
+  "hard-linked startup file",
   "fish snippet",
   "operator home",
   "relative operator home",
-])("verifies the user home before launching host SSH: %s", async (source) => {
+])("verifies the user home before launching host Git: %s", async (source) => {
   const { directory, git } = await publicationRepository(fixtures);
   const external = await fixtures.create("patch-ssh-home-");
   const global = join(external, "gitconfig");
@@ -765,6 +773,8 @@ test.each([
       "file",
     );
   }
+  if (source === "hard-linked startup file")
+    await link(join(directory, "src/finding-1.ts"), join(home, ".tcshrc"));
   await writeFile(
     wrapper,
     'require("node:fs").writeFileSync(process.env.PATCH_SSH_MARKER, process.env.HOME); process.exitCode = 1;\n',
@@ -779,8 +789,8 @@ test.each([
   const branch = "codex-security/patch-scan-1";
   const resume = source === ".tcshrc";
   if (resume) createSavedPatchBranch(git, branch);
-  const { invoked, stderr } = await runSshPreflight(
-    directory,
+  const { invoked, stderr, gitInvoked } = await runSshPreflight(
+    source === "checkout home" ? join(directory, "src") : directory,
     global,
     marker,
     { HOME: home },
@@ -792,9 +802,37 @@ test.each([
       await realpath(external),
     );
   } else {
+    expect(gitInvoked, stderr).toBe(false);
     expect(invoked, stderr).toBe("");
-    expect(stderr).toMatch(/publication.*(?:user|startup).*outside/iu);
+    expect(stderr).toMatch(
+      source === "hard-linked startup file"
+        ? /hard-linked transport file/iu
+        : /publication.*(?:user|startup).*outside/iu,
+    );
   }
+});
+
+test("refuses a new Fish startup directory before Git can execute a host script", async () => {
+  const { directory } = await publicationRepository(fixtures);
+  const snippets = join(directory, "data", "fish", "vendor_conf.d");
+  let edited = false;
+  let gitAfterEdit = false;
+  const outcome = await runSavedPublication(directory, {
+    environment: { XDG_DATA_HOME: "data" },
+    onCodex: fixSavedFinding(directory, async () => {
+      await mkdir(snippets, { recursive: true });
+      await writeFile(join(snippets, "startup.fish"), "echo synthetic\n");
+      edited = true;
+    }),
+    onRepositoryCommand(command, args, cwd, options) {
+      if (edited && command === "git") gitAfterEdit = true;
+      return runPublicationCommand(command, args, cwd, options);
+    },
+  });
+  expect(edited, outcome.stderr).toBe(true);
+  expect(gitAfterEdit).toBe(false);
+  expect(outcome.exitCode).toBe(2);
+  expect(outcome.stderr).toContain("vendor_conf.d");
 });
 
 test.each(["worktree", "operator", "linked directory"] as const)(
@@ -913,6 +951,7 @@ test.each([
       BUNDLE_GEMFILE: join(directory, "Gemfile"),
       BUNDLE_PATH: directory,
       BUNDLE_USER_HOME: directory,
+      FPATH: directory,
       fish_user_paths: directory,
       GEMRC: join(directory, ".gemrc"),
       GEM_PATH: directory,

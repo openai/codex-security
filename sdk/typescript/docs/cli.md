@@ -3043,7 +3043,8 @@ directories granted to patch turns for writing. Install those tools outside
 the patch's writable roots.
 
 Automatic publication checks the host's user home and configuration directories
-before contacting the remote, including on resume. Keep these directories, C
+before launching Git, including on resume. It checks the paths again against
+the discovered checkout before contacting the remote. Keep these directories, C
 shell startup files such as `.cshrc` and `.tcshrc`, and Fish user configuration
 and snippets outside the checkout and the patch's writable roots. The check
 follows symlinks. A relative home must also be safe from the volume root,
@@ -3067,7 +3068,8 @@ and set `BUNDLE_GEMFILE` to its absolute Gemfile path before loading
 `bundler/setup`. Bundler otherwise searches the working directory and its
 parents for a Gemfile, and hosting clients run in the checkout.
 They point `ZDOTDIR` at the system null device so Zsh wrappers skip user startup
-files such as `~/.zshenv`. Put required settings in the trusted wrapper.
+files such as `~/.zshenv` and clear `FPATH` to avoid user-selected autoload
+functions. Put required settings in the trusted wrapper.
 R wrappers start with `RHOME` and inherited `R_*` settings cleared. The CLI
 points `R_ENVIRON_USER` and `R_PROFILE_USER` at the null device so R skips
 `.Renviron` and `.Rprofile` in the checkout and home directory.

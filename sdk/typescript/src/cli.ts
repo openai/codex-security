@@ -2023,6 +2023,7 @@ interface PatchTransportAccess {
   >;
   readonly writable: Set<string>;
   readonly invocations: Map<string, string>;
+  readonly absentStartup: Set<string>;
   readonly implicitLaunchers: Map<string, string | null>;
   readonly afterHook: Set<string>;
   readonly pushHooks: boolean;
@@ -2240,7 +2241,7 @@ function isPatchStartupOverride(name: string): boolean {
     /^fish_user_paths$/iu.test(name) ||
     /^(?:RHOME$|R_)/iu.test(name) ||
     /^(?:AWKPATH|AWKLIBPATH|GAWK_PERSIST_FILE)$/iu.test(name) ||
-    /^(?:PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEMRC|GEM_(?:HOME|PATH|VENDOR)|BASH_ENV|ENV|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
+    /^(?:PERL(?:5?LIB|5OPT)|GITPERLLIB|RUBY(?:LIB|OPT)|RUBYGEMS_GEMDEPS|GEMRC|GEM_(?:HOME|PATH|VENDOR)|BASH_ENV|ENV|FPATH|ZDOTDIR|BASH_FUNC_.+%%)$/iu.test(
       name,
     ) ||
     /^(?:PHPRC|PHP_INI_SCAN_DIR|LUA_(?:INIT|C?PATH)(?:_\d+_\d+)?|DOTNET_STARTUP_HOOKS|(?:JAVA_TOOL|JDK_JAVA|_JAVA)_OPTIONS|CLASSPATH)$/iu.test(
@@ -3845,6 +3846,7 @@ export async function main(
   const patchTransportAccess: PatchTransportAccess = {
     writable: new Set(),
     invocations: new Map(),
+    absentStartup: new Set(),
     implicitLaunchers: new Map(),
     afterHook: new Set(),
     get pushHooks() {
@@ -3928,6 +3930,9 @@ export async function main(
       return parentDependencies.runCodex(args, output, environment, input);
     },
     async runRepositoryCommand(command, args, repository, options) {
+      for (const path of patchTransportAccess.absentStartup)
+        if (lstatSync(path, { throwIfNoEntry: false }))
+          throw writablePatchTransportError(path);
       options = {
         ...options,
         verifyHostExecutable,
@@ -9404,6 +9409,8 @@ export async function main(
           }
           const directory = dependencies.currentDirectory();
           const repository = directory;
+          if (options.createPr)
+            await verifyPatchStartup(directory, dependencies);
           const gitRepository =
             options.assessPatchRisk || options.createPr
               ? await patchRepositoryRoot(directory, dependencies)
@@ -12034,15 +12041,35 @@ async function patchPreflightRemoteSettings(
   return settings;
 }
 
-async function requirePatchPublicationSources(
+// Git itself can be a shell script. Identify the checkout without invoking
+// it, then repeat the check with Git's authoritative roots during transport.
+async function verifyPatchStartup(
   repository: string,
   dependencies: CliDependencies,
 ) {
-  const { protectedRoots, directory } = await publicationToolDirectories(
-    repository,
-    dependencies,
-    true,
-  );
+  const directory = await realpath(repository);
+  const protectedRoots = [
+    (await gitMarkerRoot(directory, undefined, "nearest")) ?? directory,
+  ];
+  const selected = environmentEntry(dependencies.environment, "GIT_WORK_TREE");
+  if (selected)
+    protectedRoots.push(
+      await canonicalConfigPath(resolveGitControlPath(directory, selected)),
+    );
+  await bindPatchStartupPaths(repository, dependencies, {
+    directory,
+    protectedRoots,
+  });
+}
+
+async function bindPatchStartupPaths(
+  repository: string,
+  dependencies: CliDependencies,
+  {
+    directory,
+    protectedRoots,
+  }: { directory: string; protectedRoots: string[] },
+) {
   const host = await trustedHostPathResolver(directory, [
     ...protectedRoots,
     ...processRelativePaths,
@@ -12067,11 +12094,16 @@ async function requirePatchPublicationSources(
   // Fish loads scripts from these directories even in noninteractive mode.
   // Inspect links that could expose a writable file under a trusted directory.
   for (const path of snippets) {
-    if (!lstatSync(path, { throwIfNoEntry: false })) continue;
+    // Keep legacy relative config selectors when the untrusted interpretation
+    // has no snippets. Recheck before each host command in case a turn adds them.
+    if (!host(path) && !lstatSync(path, { throwIfNoEntry: false })) {
+      access?.absentStartup.add(path);
+      continue;
+    }
     const target = check(path);
     if (!lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) continue;
     for (const name of await readdir(target)) {
-      if (name !== "fish_variables" && !name.endsWith(".fish")) continue;
+      if (!/(?:^fish_variables|\.fish)$/iu.test(name)) continue;
       const file = join(target, name);
       const item = lstatSync(file, { throwIfNoEntry: false });
       if (item && (item.isSymbolicLink() || item.nlink > 1)) files.add(file);
@@ -12080,24 +12112,30 @@ async function requirePatchPublicationSources(
   for (const path of files) {
     const target = check(path);
     if (existsSync(target)) {
+      const info = await stat(target, { bigint: true });
+      if (access && info.isFile() && info.nlink > 1n)
+        await requireProtectedTransportLinks(target, info, {
+          ...access,
+          writable: new Set([...protectedRoots, ...access.writable]),
+        });
       await bindPatchTransportFile(target, "file", dependencies);
       access?.afterHook.add(target);
     }
   }
-  await requirePatchDestinationSources(
-    repository,
-    directory,
-    dependencies,
-    host,
-  );
+  return host;
 }
 
-async function requirePatchDestinationSources(
+async function requirePatchPublicationSources(
   repository: string,
-  directory: string,
   dependencies: CliDependencies,
-  host: (path: string) => string | null,
 ) {
+  const roots = await publicationToolDirectories(
+    repository,
+    dependencies,
+    true,
+  );
+  const host = await bindPatchStartupPaths(repository, dependencies, roots);
+  const { directory } = roots;
   const entries = await patchScopedConfig(
     "^(remote\\..*\\.url|remote\\.origin\\.pushurl|url\\..*\\.(insteadof|pushinsteadof)|include(if\\..*)?\\.path)$",
     repository,
@@ -15309,6 +15347,7 @@ async function resumePatchPullRequest(
   dependencies: CliDependencies,
   prepareHooks: () => Promise<void>,
 ): Promise<{ branch: string; url: string }> {
+  await verifyPatchStartup(repository, dependencies);
   const run = (args: string[]) =>
     dependencies.runRepositoryCommand("git", args, repository);
   const commit = await run([
@@ -17151,6 +17190,8 @@ async function runFindingPatches(
     stderr.write("No matching open findings to patch.\n");
     return { patches: [], exitCode: 0, files: [], preparationCompleted: true };
   }
+  if (options.automaticPublication)
+    await verifyPatchStartup(selected.repository, dependencies);
 
   stderr.write(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
@@ -19321,6 +19362,8 @@ async function executeScan(
     const repositoryPath = arguments_.validate
       ? resolveInputPath(repository, directory)
       : resolveRepositoryPath(repository, directory);
+    if (arguments_.createPr)
+      await verifyPatchStartup(repositoryPath, dependencies);
     if (arguments_.validate || repositoryPath.split(sep).includes("..")) {
       repository = await normalizeRepository(
         repositoryPath,

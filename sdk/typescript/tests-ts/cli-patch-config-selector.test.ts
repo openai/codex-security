@@ -345,8 +345,8 @@ for (const selected of [
       async () => {
         const root = await fixtures.create("patch-missing-config-");
         const remote = await fixtures.create("patch-missing-config-remote-");
-        const home = join(root, "synthetic-config", "home");
-        await mkdir(home, { recursive: true });
+        const home = await fixtures.create("patch-config-home-");
+        await mkdir(join(root, "synthetic-config"));
         const environment: NodeJS.ProcessEnv = {
           ...process.env,
           HOME: home,
@@ -373,11 +373,7 @@ for (const selected of [
           control = join(home, ".gitconfig");
         } else if (selected === "xdg") {
           environment["GIT_CONFIG_GLOBAL"] = undefined;
-          environment["XDG_CONFIG_HOME"] = join(
-            root,
-            "synthetic-config",
-            "xdg",
-          );
+          environment["XDG_CONFIG_HOME"] = join(home, "xdg");
           control = join(environment["XDG_CONFIG_HOME"], "git", "config");
         } else if (selected.includes("system")) {
           environment["GIT_CONFIG_SYSTEM"] = control;

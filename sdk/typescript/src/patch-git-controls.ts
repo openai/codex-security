@@ -736,8 +736,15 @@ export function publicationStartupPaths(
   const contexts = [caller, directory, volume];
   const windows = process.platform === "win32";
   function add(paths: Set<string>, path: string, roots = contexts) {
+    // Leading ../ components walk from the process's working directory.
+    // Keep later components literal so link/.. retains its filesystem meaning.
+    const climb = path.match(/^(?:\.{1,2}(?:\/+|$))+/u)?.[0] ?? "";
     for (const cwd of roots)
-      paths.add(windows ? resolve(cwd, path) : relativeFile(cwd, path));
+      paths.add(
+        windows
+          ? resolve(cwd, path)
+          : relativeFile(resolve(cwd, climb), path.slice(climb.length)),
+      );
     if (windows && msysDrive.test(path))
       paths.add(path.replace(msysDrive, "$1:/"));
   }
