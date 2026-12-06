@@ -1,285 +1,285 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { Writable } from "node:stream";
+import { once } from "node:events";
+import {
+  cp,
+  mkdir,
+  readFile,
+  realpath,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { packageEnvironment } from "./package-environment.mjs";
 
 const [installedRoot, consumer] = process.argv.slice(2);
-const sdk = await import(
-  pathToFileURL(join(installedRoot, "dist", "index.js")).href
-);
+const { sdk } = await import(pathToFileURL(join(consumer, "consumer.js")));
 const { runWorkbench } = await import(
-  pathToFileURL(join(installedRoot, "dist", "runtime.js")).href
+  pathToFileURL(join(installedRoot, "dist/runtime.js"))
 );
 const { main } = await import(
-  pathToFileURL(join(installedRoot, "dist", "cli.js")).href
+  pathToFileURL(join(installedRoot, "dist/cli.js"))
 );
-const pluginRoot = join(installedRoot, "_bundled_plugin");
-const pluginManifest = JSON.parse(
-  await readFile(join(pluginRoot, ".codex-plugin", "plugin.json"), "utf8"),
-);
+const bundled = join(installedRoot, "_bundled_plugin");
 const repository = join(consumer, "behavior-repository");
-const codexHome = join(consumer, "behavior-runtime");
-const bootstrapWorkspace = join(consumer, "behavior-bootstrap");
+const home = join(consumer, "behavior-home");
 await mkdir(repository, { mode: 0o700 });
-await mkdir(codexHome, { mode: 0o700 });
-await mkdir(bootstrapWorkspace, { mode: 0o700 });
-await writeFile(join(repository, "README.md"), "# Synthetic repository\n");
-const environment = {
-  ...packageEnvironment(codexHome),
-  CODEX_SECURITY_STATE_DIR: join(consumer, "behavior-state"),
-  OPENAI_API_KEY: "synthetic-package-behavior-key",
-};
+await mkdir(home, { mode: 0o700 });
+await writeFile(join(repository, "example.py"), "print('synthetic fixture')\n");
 
-async function writeCompletedScan(env) {
-  const directory = env.CODEX_SECURITY_SCAN_DIR;
-  await cp(join(pluginRoot, "examples", "completed-scan"), directory, {
-    recursive: true,
-  });
-  const manifest = JSON.parse(
-    await readFile(join(directory, "scan-manifest.json"), "utf8"),
-  );
-  manifest.scan.id = env.CODEX_SECURITY_SCAN_ID;
-  manifest.scan.producer.version = pluginManifest.version;
-  delete manifest.scan.artifacts;
-  manifest.scan.target = {
+const read = async (path) => JSON.parse(await readFile(path, "utf8"));
+const save = (path, value) => writeFile(path, JSON.stringify(value));
+const { version } = await read(join(bundled, ".codex-plugin/plugin.json"));
+const followUp = "Summarize the completed scan.";
+
+async function writeDraft(env, legacy) {
+  const output = env.CODEX_SECURITY_SCAN_DIR;
+  const example = legacy ? "legacy-completed-scan" : "completed-scan";
+  await cp(join(bundled, "examples", example), output, { recursive: true });
+
+  const path = join(output, "scan-manifest.json");
+  const manifest = await read(path);
+  const scan = manifest.scan;
+  delete scan.artifacts;
+  scan.id = env.CODEX_SECURITY_SCAN_ID;
+  scan.producer.version = version;
+  scan.target = {
     kind: env.CODEX_SECURITY_TARGET_KIND,
     targetId: env.CODEX_SECURITY_TARGET_ID,
     displayName: env.CODEX_SECURITY_TARGET_DISPLAY_NAME,
     snapshotDigest: env.CODEX_SECURITY_TARGET_SNAPSHOT_DIGEST,
   };
-  for (const name of ["findings.json"]) {
-    const path = join(directory, name);
-    const document = JSON.parse(await readFile(path, "utf8"));
-    document.scanId = manifest.scan.id;
-    for (const finding of document.findings ?? []) {
-      delete finding.findingId;
-      delete finding.occurrenceId;
-      delete finding.fingerprints;
-    }
-    await writeFile(path, `${JSON.stringify(document)}\n`);
+
+  const findingsPath = join(output, "findings.json");
+  const findings = await read(findingsPath);
+  findings.scanId = scan.id;
+  const [finding] = findings.findings;
+  delete finding.findingId;
+  delete finding.occurrenceId;
+  delete finding.fingerprints;
+  await save(findingsPath, findings);
+
+  if (legacy) {
+    scan.scope.context = "Synthetic archive review.";
+    scan.threatModel = {
+      summary: "Archive input",
+      assumptions: ["Archive entry names are untrusted."],
+    };
+    const coveragePath = join(output, "coverage.json");
+    const coverage = await read(coveragePath);
+    coverage.scanId = scan.id;
+    coverage.openQuestions = ["What deployment controls apply?"];
+    const [surface] = coverage.surfaces;
+    surface.riskArea = "filesystem";
+    surface.notes = "Archive handling was reviewed.";
+    delete surface.receiptRefs;
+    await save(coveragePath, coverage);
   }
-  await writeFile(
-    join(directory, "scan-manifest.json"),
-    `${JSON.stringify(manifest)}\n`,
-  );
+  await save(path, manifest);
 }
 
-const turns = [];
-const finished = new Set();
-// Replace model output and runtime installation only. The installed SDK still
-// prepares output, registers scans, validates artifacts, and updates real SQLite.
-const client = new sdk.CodexSecurity(
-  { pythonPath: process.env.PYTHON },
-  {
-    environment,
-    prepareRuntime: async () => ({
-      codexHome,
-      bootstrapWorkspace,
-      environment,
-      credentialsAvailable: true,
-      plugin: {
-        pluginRoot,
-        marketplaceRoot: pluginRoot,
-        installedRoot: pluginRoot,
-        marketplaceName: "codex-security-sdk",
-        name: pluginManifest.name,
-        version: pluginManifest.version,
+function fixture(pluginPath) {
+  const turns = [];
+  async function* events(env, prompt, signal) {
+    const turn = { env, drained: false };
+    turns.push(turn);
+    try {
+      yield { type: "thread.started", thread_id: "behavior-thread" };
+      if (turns.length === 1) {
+        await writeDraft(env, Boolean(pluginPath));
+      } else if (pluginPath) {
+        assert.equal(prompt, followUp);
+        const { scan } = await read(
+          join(env.CODEX_SECURITY_SCAN_DIR, "scan-manifest.json"),
+        );
+        assert.equal(scan.status, "completed");
+        assert.ok(scan.artifacts.length);
+        await readFile(join(env.CODEX_SECURITY_SCAN_DIR, "report.md"));
+      } else {
+        if (!signal.aborted) await once(signal, "abort");
+        signal.throwIfAborted();
+      }
+      yield { type: "turn.completed", usage: null };
+    } finally {
+      turn.drained = true;
+    }
+  }
+  const client = new sdk.CodexSecurity(
+    { pythonPath: process.env.PYTHON, pluginPath },
+    {
+      environment: {
+        ...packageEnvironment(home),
+        CODEX_SECURITY_STATE_DIR: join(
+          consumer,
+          pluginPath ? "legacy-state" : "behavior-state",
+        ),
+        OPENAI_API_KEY: "synthetic-key",
       },
-    }),
-    createCodex({ env }) {
-      const index = turns.push(env) - 1;
-      return {
-        startThread() {
-          return {
-            id: null,
-            async runStreamed(_prompt, { signal }) {
-              return {
-                events: (async function* () {
-                  try {
-                    yield {
-                      type: "thread.started",
-                      thread_id: `fixture-${index}`,
-                    };
-                    if (index === 0) {
-                      await writeCompletedScan(env);
-                      yield {
-                        type: "turn.completed",
-                        usage: {
-                          input_tokens: 10,
-                          cached_input_tokens: 0,
-                          output_tokens: 3,
-                        },
-                      };
-                    } else {
-                      if (!signal.aborted) {
-                        await new Promise((resolve) =>
-                          signal.addEventListener("abort", resolve, {
-                            once: true,
-                          }),
-                        );
-                      }
-                      signal.throwIfAborted();
-                    }
-                  } finally {
-                    finished.add(index);
-                  }
-                })(),
-              };
-            },
-          };
-        },
-      };
+      probeCodexSandbox: async () => {},
+      createCodex: ({ env }) => ({
+        startThread: () => ({
+          id: null,
+          runStreamed: async (prompt, { signal }) => ({
+            events: events(env, prompt, signal),
+          }),
+        }),
+      }),
     },
-  },
-);
-
-async function savedScan(index) {
-  const env = turns[index];
-  return (
-    await runWorkbench({ python: env.PYTHON, pluginRoot, environment: env }, [
-      "get-scan",
-      "--scan-id",
-      env.CODEX_SECURITY_SCAN_ID,
-    ])
-  ).scan;
+  );
+  return { client, turns };
 }
 
+async function persistedStatus({ env, drained }) {
+  assert.ok(drained, "scan must drain the model stream");
+  const { scan } = await runWorkbench(
+    {
+      python: env.PYTHON,
+      pluginRoot: bundled,
+      environment: env,
+    },
+    ["get-scan", "--scan-id", env.CODEX_SECURITY_SCAN_ID],
+  );
+  return scan.progress.status;
+}
+
+const { client, turns } = fixture();
 let completed;
 try {
   completed = await client.run(repository, {
-    outputDir: join(consumer, "behavior-complete"),
+    outputDir: join(consumer, "complete"),
   });
+  assert.equal(await persistedStatus(turns[0]), "complete");
+  assert.equal(completed.threadId, "behavior-thread");
   assert.equal(completed.manifest.scan.status, "completed");
-  assert.equal(completed.threadId, "fixture-0");
   assert.equal(completed.findings.findings.length, 1);
-  assert.equal((await savedScan(0)).progress.status, "complete");
-  assert.equal(finished.has(0), true);
+  const env = turns[0].env;
+  const workspace = dirname(env.CODEX_SECURITY_CONFIG_PATH);
+  assert.ok((await stat(workspace)).isDirectory());
 
   const controller = new AbortController();
   await assert.rejects(
     client.run(repository, {
-      outputDir: join(consumer, "behavior-cancel"),
+      outputDir: join(consumer, "cancel"),
       signal: controller.signal,
       onScanStarted: () => controller.abort(),
     }),
     sdk.ScanInterruptedError,
   );
-  assert.equal((await savedScan(1)).progress.status, "canceled");
-  assert.equal(finished.has(1), true);
+  assert.equal(await persistedStatus(turns[1]), "canceled");
 
   let closing;
   await assert.rejects(
     client.run(repository, {
-      outputDir: join(consumer, "behavior-close"),
+      outputDir: join(consumer, "close"),
       onScanStarted: () => {
         closing = client.close();
       },
     }),
     /CodexSecurity is closed/u,
   );
-  assert.ok(closing);
   await closing;
-  assert.equal((await savedScan(2)).progress.status, "canceled");
-  assert.equal(finished.has(2), true);
-  assert.equal(turns.length, 3);
+  assert.equal(await persistedStatus(turns[2]), "canceled");
   await assert.rejects(client.run(repository), /CodexSecurity is closed/u);
-  await assert.rejects(stat(bootstrapWorkspace), { code: "ENOENT" });
-  assert.equal((await stat(codexHome)).isDirectory(), true);
-  assert.equal(
-    (await stat(join(completed.scanDir, "report.md"))).isFile(),
-    true,
-  );
+  await assert.rejects(stat(workspace), { code: "ENOENT" });
+  assert.ok((await stat(env.CODEX_HOME)).isDirectory());
+  await readFile(join(completed.scanDir, "report.md"));
 } finally {
   await client.close();
 }
 
-function capture() {
-  let text = "";
-  return {
-    stream: new Writable({
-      write(chunk, _encoding, callback) {
-        text += chunk.toString();
-        callback();
-      },
-    }),
-    text: () => text,
-  };
+// Older selected plugins have CLI helpers and lack the SDK admission export.
+const selected = join(consumer, "selected-plugin");
+await cp(bundled, selected, { recursive: true });
+const helper = join(selected, "mcp/helpers.mjs");
+const source = await readFile(helper, "utf8");
+await writeFile(
+  helper,
+  source.replace("export default runtimeModule.exports;", ""),
+);
+assert.equal((await import(pathToFileURL(helper))).default, undefined);
+const legacy = fixture(selected);
+try {
+  const result = await legacy.client.run(repository, {
+    outputDir: join(consumer, "legacy"),
+    postScanPrompt: followUp,
+  });
+  const [scanTurn, summaryTurn] = legacy.turns;
+  assert.equal(
+    await realpath(scanTurn.env.CODEX_SECURITY_PLUGIN_ROOT),
+    await realpath(selected),
+  );
+  assert.equal(legacy.turns.length, 2);
+  assert.equal(await persistedStatus(summaryTurn), "complete");
+  await assert.rejects(stat(join(result.scanDir, "coverage.json")), {
+    code: "ENOENT",
+  });
+  assert.deepEqual(result.review, { excludedPaths: [] });
+  const { scan } = result.manifest;
+  assert.equal(scan.coverageRef, undefined);
+  assert.equal(scan.reviewState, undefined);
+  assert.equal(scan.scope.context, "Synthetic archive review.");
+  assert.deepEqual(scan.threatModel.assumptions, [
+    "Archive entry names are untrusted.",
+  ]);
+  assert.equal(result.findings.findings.length, 1);
+  const [location] = result.findings.findings[0].locations;
+  assert.equal(location.path, "src/extract.py");
+  assert.equal(location.role, "sink");
+} finally {
+  await legacy.client.close();
 }
 
-const output = capture();
-const errors = capture();
-const signalCounts = ["SIGINT", "SIGTERM"].map((signal) =>
-  process.listenerCount(signal),
-);
+const validUrl = "https://linear.app/example/issue/SEC-401";
 const created = [
   {
     issueIdentifier: "\u001b[31mSEC-400\u001b[0m\n\u009fsafe",
     url: "javascript:alert(1)",
   },
-  {
-    issueIdentifier: "SEC-401",
-    url: "https://linear.app/example/issue/SEC-401",
-  },
+  { issueIdentifier: "SEC-401", url: validUrl },
   {
     issueIdentifier: "SEC-402",
-    url: "https://user:synthetic-password@linear.app/example/issue/SEC-402",
+    url: "https://user:private@linear.app/example/issue/SEC-402",
   },
+  { issueIdentifier: "SEC-403", url: validUrl + "?token=private" },
+];
+const output = new PassThrough();
+const errors = new PassThrough();
+const listeners = () =>
+  ["SIGINT", "SIGTERM"].map((name) => process.listenerCount(name));
+const before = listeners();
+const code = await main(
+  [
+    "publish",
+    "scan",
+    completed.scanDir,
+    "--to",
+    "linear",
+    "--linear-team",
+    "example-team",
+  ],
+  output,
+  errors,
   {
-    issueIdentifier: "SEC-403",
-    url: "https://linear.app/example/issue/SEC-403?token=synthetic-token",
+    environment: {},
+    currentDirectory: () => consumer,
+    addSignalListener: process.on.bind(process),
+    removeSignalListener: process.off.bind(process),
+    publishScan: async () => ({ created, failed: [] }),
   },
-].map((issue, index) => ({
-  findingId: `finding-${index}`,
-  occurrenceId: `occurrence-${index}`,
-  ...issue,
-}));
-assert.equal(
-  await main(
-    [
-      "publish",
-      "scan",
-      completed.scanDir,
-      "--to",
-      "linear",
-      "--linear-team",
-      "example-team",
-    ],
-    output.stream,
-    errors.stream,
-    {
-      environment: {},
-      currentDirectory: () => consumer,
-      addSignalListener: (signal, listener) => process.on(signal, listener),
-      removeSignalListener: (signal, listener) => process.off(signal, listener),
-      // The publisher is controlled; this contract never creates external issues.
-      publishScan: async () => ({
-        scanId: completed.manifest.scan.id,
-        uploadId: completed.manifest.scan.id,
-        destination: { type: "linear", teamId: "example-team" },
-        created,
-        failed: [],
-        counts: {
-          findings: created.length,
-          created: created.length,
-          failed: 0,
-        },
-      }),
-    },
-  ),
-  0,
-  errors.text(),
 );
-assert.equal(errors.text(), "");
-assert.match(output.text(), /\n {2}SEC-400 safe\n/u);
-assert.ok(output.text().includes("https://linear.app/example/issue/SEC-401"));
-assert.doesNotMatch(
-  output.text(),
-  /[\u001b\u009f]|javascript:|synthetic-password|synthetic-token/u,
+assert.equal(errors.read(), null);
+assert.equal(code, 0);
+const text = output.read().toString();
+const issueRows = text.split("\n").filter((line) => line.startsWith("  SEC-"));
+assert.deepEqual(issueRows, [
+  "  SEC-400 safe",
+  `  SEC-401  ${validUrl}`,
+  "  SEC-402",
+  "  SEC-403",
+]);
+assert.doesNotMatch(text, /[\u001b\u009f]|javascript:|private/u);
+assert.deepEqual(listeners(), before);
+console.log(
+  "Validated installed lifecycle, selected plugin compatibility, and terminal output.",
 );
-assert.deepEqual(
-  ["SIGINT", "SIGTERM"].map((signal) => process.listenerCount(signal)),
-  signalCounts,
-);
-console.log("Native Node package lifecycle and terminal contracts passed.");
