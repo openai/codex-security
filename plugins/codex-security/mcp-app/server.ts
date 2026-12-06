@@ -533,6 +533,13 @@ const findingsPageSchema = {
 };
 const globalFindingsPageSchema = {
   ...findingCollectionFiltersSchema,
+  findingIdSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .describe(
+      "Match the lowercase SHA-256 hex digest of the current UTF-8 findingId for each group. This filter uses the returned findingId, excluding historical matchedFindingIds.",
+    )
+    .optional(),
   limit: positiveInteger.max(20).optional(),
   offset: nonnegativeInteger.optional(),
   targetId: requiredText.max(256).optional(),

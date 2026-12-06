@@ -1677,6 +1677,22 @@ test("native indexes filter before paging and exports point to the selected scan
     offset: 1,
     nextOffset: null,
   });
+  for (const [id, expected] of [
+    [secondary.findingId, page2.findings],
+    ["missing-finding", []],
+  ]) {
+    const page = await read(listGlobalFindings, {
+      findingIdSha256: hash("sha256", id),
+      limit: 1,
+    });
+    assert.deepEqual(page.findings, expected);
+    assert.equal(page.nextOffset, null);
+  }
+  await server.reject(
+    listGlobalFindings,
+    { findingIdSha256: "A".repeat(64) },
+    /findingIdSha256/,
+  );
   const local = await read(listFindings, { scanId, limit: 1 });
   assert.deepEqual(occurrences(local.findingsPage), [primary.occurrenceId]);
   assert.equal(local.findingsPage.total, 2);

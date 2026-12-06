@@ -1,5 +1,6 @@
 """Check cross-scan finding identity, repository counts and checkout availability."""
 
+import hashlib
 import json
 import sqlite3
 from functools import partial
@@ -222,8 +223,8 @@ def test_linked_renames_carry_review_decisions_until_reopened(linked_scans):
             ),
         )
 
-    def findings():
-        return call_workbench(state, "list-global-findings", "--repository", str(linked))[
+    def findings(*filters):
+        return call_workbench(state, "list-global-findings", "--repository", str(linked), *filters)[
             "findings"
         ]
 
@@ -243,6 +244,14 @@ def test_linked_renames_carry_review_decisions_until_reopened(linked_scans):
         assert set(row["matchedFindingIds"]) == {
             versions[reason]["findingId"] for versions in [original, renamed, current]
         }
+
+    def by_digest(row):
+        digest = hashlib.sha256(row["findingId"].encode()).hexdigest()
+        return findings("--finding-id-sha256", digest)
+
+    latest = current["false_positive"]
+    assert by_digest(latest) == [representatives[latest["findingId"]]]
+    assert by_digest(original["false_positive"]) == []
 
     [dismissed] = feedback()
     assert dismissed["findingId"] == original["false_positive"]["findingId"]
