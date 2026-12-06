@@ -1295,12 +1295,14 @@ async function preserveVerifiedHandoff(
     current,
     publication,
   )) {
-    if (
-      status === "success" &&
-      missing.get(ownerFindingId)?.issueIdentifier ===
-        resolution.issueIdentifier
-    )
-      missing.delete(ownerFindingId);
+    if (status !== "success") continue;
+    const verified = missing.get(ownerFindingId);
+    if (!verified) continue;
+    const combined = resolveClaims([
+      ...resolution.claims,
+      ...resolvePublicationClaims(verified).claims,
+    ]);
+    if (combined.state === "resolved") missing.delete(ownerFindingId);
   }
   const records = publication.issues.flatMap((issue) => {
     const result = missing.get(issue.findingId);
