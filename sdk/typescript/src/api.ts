@@ -1,5 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
-import { POLICY_REFUSAL_MESSAGES } from "./native-policy-refusals.js";
+import { isNativePolicyRefusal } from "./native-policy-refusals.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
@@ -3753,13 +3753,15 @@ export class CodexSecurity {
             return;
           }
           // A refusal can close the stream on error before turn.failed.
-          const refused =
+          if (
             !hosted &&
             mode === "standard" &&
-            message !== undefined &&
-            POLICY_REFUSAL_MESSAGES.has(message);
-          if (status === "error" && !refused) return;
-          if (refused) runPostScan = null;
+            isNativePolicyRefusal(message)
+          ) {
+            runPostScan = null;
+          } else if (status === "error") {
+            return;
+          }
           scanTurnStatus = "failed";
           // A later caller abort during iterator cleanup cannot undo a reported failure.
           if (!hosted && !directDeepScan && !signal.aborted) {
