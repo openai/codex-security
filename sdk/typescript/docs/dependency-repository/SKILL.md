@@ -13,7 +13,7 @@ Honor explicit `callerScope` boundaries and label supplied assumptions. A scope 
 
 ## Shared evidence
 
-For npm, follow the consuming package to its resolved lock entry. A literal `*` or empty request can select a locked prerelease such as `2.0.0-beta.3`. Cite that version and check other requests under their own range rules.
+For npm, follow the consuming package to its resolved lock entry. npm accepts a locked `2.0.0-beta.3` for a literal `*` or empty request. A range such as `2.x` excludes that prerelease. Cite the request and the resolved entry together.
 
 When a conclusion depends on a Git copy, cite evidence linking it to `gitRepository`. A matching package or directory name alone cannot establish that link.
 
