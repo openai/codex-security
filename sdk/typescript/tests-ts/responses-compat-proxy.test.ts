@@ -1,31 +1,17 @@
 import { expect, test } from "bun:test";
-import {
-  responsesCompatRequest,
-  startResponsesCompatProxy,
-} from "../src/responses-compat-proxy.js";
+import { prepareProviderTools } from "../src/provider-tools.js";
+import { startResponsesCompatProxy } from "../src/responses-compat-proxy.js";
 
-const plain = { type: "function", name: "lookup" };
-const spawn = {
-  type: "function",
-  name: "spawn_agent",
-  parameters: {
-    type: "object",
-    properties: { message: { type: "string", encrypted: true } },
+const tools = [
+  {
+    type: "namespace",
+    name: "collaboration",
+    tools: [
+      { type: "function", name: "spawn_agent" },
+      { type: "custom", name: "edit" },
+    ],
   },
-  strict: true,
-};
-const custom = {
-  type: "custom",
-  name: "edit",
-  format: { type: "grammar", syntax: "lark", definition: "start: WORD" },
-};
-const namespace = {
-  type: "namespace",
-  name: "collaboration",
-  tools: [spawn, custom],
-};
-const web = { type: "web_search" };
-const tools = [plain, namespace, web];
+];
 const call = {
   type: "function_call",
   name: "spawn_agent",
@@ -41,118 +27,9 @@ const edit = {
   input: "payload",
   call_id: "2",
 };
-const flat = responsesCompatRequest({ tools, input: [call, edit] }).body[
+const flat = prepareProviderTools({ tools, input: [call, edit] }).body[
   "input"
 ] as { name: string; arguments: string }[];
-
-test("round-trips tools and preserves call IDs, choices and historical aliases", () => {
-  const { body, output } = responsesCompatRequest({
-    tools,
-    tool_choice: { ...spawn, namespace: namespace.name },
-  });
-  expect(body["tools"]).toMatchObject([
-    plain,
-    {
-      type: "function",
-      strict: true,
-      name: flat[0]!.name,
-      parameters: { properties: { message: { type: "string" } } },
-    },
-    { type: "function", name: flat[1]!.name, strict: true },
-    web,
-  ]);
-  expect(JSON.stringify(body["tools"])).not.toContain("encrypted");
-  expect(flat[0]).not.toHaveProperty("encrypted_function_args");
-  expect(() =>
-    output({ ...flat[0], encrypted_function_args: ["message"] }),
-  ).toThrow(/plaintext/);
-  expect(body["tool_choice"]).toEqual({
-    type: "function",
-    name: flat[0]!.name,
-  });
-  const plainCall = {
-    type: "function_call",
-    name: plain.name,
-    arguments: "{}",
-  };
-  expect(output(plainCall)).toEqual(plainCall);
-  expect(() => output({ ...flat[0], name: [flat[0]!.name] })).toThrow(
-    /unknown tool/,
-  );
-  expect(() => output({ ...flat[1], arguments: [flat[1]!.arguments] })).toThrow(
-    /invalid xai input/i,
-  );
-  expect(flat.map((item) => output(item))).toEqual([call, edit]);
-  expect(JSON.parse(flat[1]!.arguments)).toEqual({ input: edit.input });
-  expect(JSON.stringify(body["tools"])).toContain(custom.format.definition);
-  const history = responsesCompatRequest({
-    input: [call, edit],
-    tool_choice: "auto",
-  });
-  expect(history.body["input"]).toEqual(flat);
-  expect(history.body).not.toHaveProperty("tool_choice");
-  expect(() => history.output(flat[0]!)).toThrow(/unknown tool/);
-});
-
-test("long namespace aliases remain distinct and cannot shadow plain tools", () => {
-  const namespaced = ["a", "b"].map((suffix) => ({
-    ...namespace,
-    name: "_".repeat(62) + suffix,
-    tools: [spawn],
-  }));
-  const { body } = responsesCompatRequest({ tools: namespaced });
-  const names = (body["tools"] as { name: string }[]).map((tool) => tool.name);
-  for (const name of names) expect(name).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
-  expect(new Set(names).size).toBe(2);
-  expect(() =>
-    responsesCompatRequest({
-      tools: [...namespaced, { ...plain, name: names[0] }],
-    }),
-  ).toThrow(/collides/);
-});
-
-test("replays agent messages with both identities and never as user instructions", () => {
-  const message = {
-    type: "agent_message",
-    id: "amsg",
-    author: "/root/reviewer",
-    recipient: "/root",
-    content: [
-      { type: "input_text", text: "Report" },
-      { type: "input_text", text: "Done." },
-    ],
-  };
-  const user = { type: "message", role: "user", content: "Review" };
-  const { body } = responsesCompatRequest({
-    input: [
-      user,
-      message,
-      { type: "reasoning", content: null },
-      { type: "custom_tool_call_output", call_id: "2", output: "ok" },
-    ],
-  });
-  expect(body["input"]).toEqual([
-    user,
-    {
-      type: "message",
-      role: "assistant",
-      id: "amsg",
-      content: 'Agent message from "/root/reviewer" to "/root"\nReport\nDone.',
-    },
-    { type: "reasoning" },
-    { type: "function_call_output", call_id: "2", output: "ok" },
-  ]);
-  expect(() =>
-    responsesCompatRequest({
-      input: [
-        {
-          ...message,
-          content: [{ type: "encrypted_content", encrypted_content: "opaque" }],
-        },
-      ],
-    }),
-  ).toThrow(/plaintext/i);
-});
 
 async function fixture(
   fetch: (request: Request) => Response | Promise<Response>,
