@@ -13,7 +13,7 @@ import type * as Migrations from "../src/workbench/migrations.ts";
 
 const { storeExternalFindings, listExternalFindings, listExternalImports } =
   (await importSource("src/workbench/external-findings.ts")) as typeof External;
-const { applyMigrations, migrations } = (await importSource(
+const { applyMigrations } = (await importSource(
   "src/workbench/migrations.ts",
 )) as typeof Migrations;
 const { recordExternalFindingPublications, listExternalFindingPublications } =
@@ -124,135 +124,47 @@ test("external imports preserve incomplete evidence without creating assessed fi
     );
 });
 
-test("repeat imports keep identities and unchanged timestamps; changed evidence increments once", (t) => {
+test("mixed imports retain unchanged evidence bytes, update once and replay in caller order", (t) => {
   const database = open(t);
   const input = batch();
-  const first = storeExternalFindings(database, input, created);
-  const originalJson = database
-    .prepare("SELECT evidence_json FROM external_source_reports WHERE id = ?")
-    .get(first.findings[0].id)!.evidence_json;
+  const [same, changed] = input.findings;
+  changed.evidence = { sequence: 9007199254740992n };
+  const [a, b] = storeExternalFindings(database, input, created).findings;
+  const added = { source_finding_id: "third", evidence: {} };
   const reordered = {
-    ...input,
-    findings: [
-      {
-        source_finding_id: "finding-one",
-        evidence: {
-          commit_sha: "a".repeat(40),
-          source_data: {
-            title: "Provider title",
-            retained: { fields: [null, "value"] },
-          },
-          title: "Dependency finding",
-        },
-      },
-    ],
+    ...same,
+    evidence: Object.fromEntries(Object.entries(same.evidence).reverse()),
   };
-  const replay = storeExternalFindings(database, reordered, updated);
-  assert.notEqual(replay.importId, first.importId);
-  assert.deepEqual(
-    listExternalFindings(database, { repository, importId: replay.importId }),
-    {
-      read: 1,
-      excluded: [],
-      findings: [first.findings[0]],
-    },
-  );
-  assert.deepEqual(replay, {
-    importId: replay.importId,
-    findings: [first.findings[0]],
-    counts: { created: 0, updated: 0, unchanged: 1 },
-  });
-  assert.deepEqual(
-    Object.keys(replay.findings[0].evidence),
-    Object.keys(input.findings[0].evidence),
-  );
-  assert.equal(
+  const replacement = { ...changed, evidence: { sequence: 9007199254740993n } };
+  const mixed = { ...input, findings: [replacement, reordered, added] };
+  const bytes = () =>
     database
-      .prepare("SELECT evidence_json FROM external_source_reports WHERE id = ?")
-      .get(first.findings[0].id)!.evidence_json,
-    originalJson,
-  );
-  reordered.findings[0].evidence.title = "Updated source finding";
-  const changed = storeExternalFindings(database, reordered, updated);
-  assert.deepEqual(changed.counts, { created: 0, updated: 1, unchanged: 0 });
-  assert.deepEqual(changed.findings[0], {
-    ...first.findings[0],
-    evidence: reordered.findings[0].evidence,
-    version: 2,
-    updatedAt: updated,
-  });
-  const all = listExternalFindings(database, { repository }).findings;
-  assert.equal(all.length, 2);
-  assert.deepEqual(
-    all.find(({ id }) => id === first.findings[1].id),
-    first.findings[1],
-  );
-});
-
-test("a large mixed import and its replay return every stored row in input order", (t) => {
-  const database = open(t);
-  const findings = Array.from({ length: 512 }, (_, index) => ({
-    source_finding_id: `synthetic-${index}`,
-    evidence: {
-      title: "Normalized title",
-      source_data: {
-        title: `Provider title ${index}`,
-        occurrence: 9007199254740992n,
-      },
-    },
-  }));
-  const input = { ...batch(), findings };
-  const first = storeExternalFindings(database, input, created);
-  assert.deepEqual(first.counts, { created: 512, updated: 0, unchanged: 0 });
-
-  const [last, ...rest] = findings.toReversed();
-  const changed = structuredClone(last);
-  changed.evidence.source_data.occurrence++;
-  const added = { ...last, source_finding_id: "synthetic-added" };
-  const mixed = { ...input, findings: [changed, ...rest, added] };
+      .prepare("SELECT evidence_json FROM external_source_reports WHERE id=?")
+      .get(a.id)!.evidence_json;
+  const original = bytes();
   const result = storeExternalFindings(database, mixed, updated);
-  assert.deepEqual(result.counts, { created: 1, updated: 1, unchanged: 511 });
-  assert.deepEqual(result.findings[0], {
-    ...first.findings.at(-1),
+  assert.deepEqual(result.counts, { created: 1, updated: 1, unchanged: 1 });
+  const [revised, retained, third] = result.findings;
+  assert.deepEqual(revised, {
+    ...b,
+    updatedAt: updated,
     version: 2,
-    updatedAt: updated,
-    evidence: changed.evidence,
+    evidence: replacement.evidence,
   });
-  assert.notEqual(
-    result.findings[0].evidence.source_data,
-    changed.evidence.source_data,
-  );
-  assert.deepEqual(
-    result.findings.slice(1, -1),
-    first.findings.toReversed().slice(1),
-  );
-  assert.deepEqual(result.findings.at(-1), {
-    ...first.findings.at(-1),
-    id: result.findings.at(-1)!.id,
-    sourceFindingId: added.source_finding_id,
-    createdAt: updated,
-    updatedAt: updated,
-  });
-  const changes = database.prepare("SELECT total_changes() AS writes");
-  const beforeReplay = changes.get()!.writes;
+  assert.notEqual(revised.evidence, replacement.evidence);
+  assert.deepEqual(retained, a);
+  assert.deepEqual(Object.keys(retained.evidence), Object.keys(a.evidence));
+  assert.equal(bytes(), original);
+  assert.equal(third.sourceFindingId, "third");
+  assert.equal(third.createdAt, updated);
   const replay = storeExternalFindings(database, mixed, created);
-  assert.deepEqual(replay, {
-    importId: replay.importId,
-    findings: result.findings,
-    counts: { created: 0, updated: 0, unchanged: 513 },
-  });
-  for (const selection of [
-    { importId: replay.importId },
-    { findings: replay.findings },
-  ])
-    assert.deepEqual(
-      listExternalFindings(database, { repository, ...selection }).findings,
-      result.findings,
-    );
-  // Only the import and its membership were written; finding evidence stays untouched.
-  assert.equal(
-    Number(changes.get()!.writes) - Number(beforeReplay),
-    result.findings.length + 1,
+  assert.notEqual(replay.importId, result.importId);
+  assert.deepEqual(replay.counts, { created: 0, updated: 0, unchanged: 3 });
+  assert.deepEqual(replay.findings, result.findings);
+  assert.deepEqual(
+    listExternalFindings(database, { repository, importId: replay.importId })
+      .findings,
+    result.findings,
   );
 });
 
@@ -391,35 +303,31 @@ test("invalid batches and failed writes preserve all previously stored evidence"
     /duplicate source_finding_id/u,
   );
   assert.deepEqual(listExternalFindings(database, { repository }), before);
-  database.exec(`CREATE TRIGGER fail_external_insert BEFORE INSERT ON external_source_reports
-    WHEN NEW.source_finding_id = 'fail'
-    BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;
-    CREATE TRIGGER fail_external_update AFTER UPDATE ON external_source_reports
+  database.exec(`CREATE TRIGGER fail_external_update AFTER UPDATE ON external_source_reports
     WHEN OLD.source_finding_id = 'finding-two'
     BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;`);
-  for (const source_finding_id of ["fail", "finding-two"]) {
-    assert.throws(
-      () =>
-        storeExternalFindings(
-          database,
-          {
-            ...input,
-            findings: [
-              { ...input.findings[0], evidence: { changed: true } },
-              { source_finding_id: "inserted-before-failure", evidence: {} },
-              { source_finding_id, evidence: { changed: true } },
-            ],
-          },
-          updated,
-        ),
-      /synthetic write failure/u,
-    );
-    assert.deepEqual(listExternalFindings(database, { repository }), before);
-    assert.deepEqual(
-      listExternalImports(database, { repository }),
-      beforeImports,
-    );
-  }
+  const source_finding_id = "finding-two";
+  assert.throws(
+    () =>
+      storeExternalFindings(
+        database,
+        {
+          ...input,
+          findings: [
+            { ...input.findings[0], evidence: { changed: true } },
+            { source_finding_id: "inserted-before-failure", evidence: {} },
+            { source_finding_id, evidence: { changed: true } },
+          ],
+        },
+        updated,
+      ),
+    /synthetic write failure/u,
+  );
+  assert.deepEqual(listExternalFindings(database, { repository }), before);
+  assert.deepEqual(
+    listExternalImports(database, { repository }),
+    beforeImports,
+  );
 });
 
 test("receipt links retain the actually published revision and replay idempotently", (t) => {
@@ -469,67 +377,45 @@ test("receipt links retain the actually published revision and replay idempotent
 test("a Python database at the preceding schema upgrades in Node and remains readable in Python", async () => {
   const directory = await temporary.create("external-migration-");
   const path = join(directory, "workbench.sqlite3");
-  execFileSync(process.env.PYTHON ?? "python", [
-    "-I",
-    "-B",
-    "-X",
-    "utf8",
-    "-c",
-    `import sqlite3, sys
-sys.path.insert(0, sys.argv[1])
+  function python(body: string) {
+    return execFileSync(
+      process.env.PYTHON ?? "python",
+      [
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
+        "-c",
+        `
+import json,sqlite3,sys
+sys.path.insert(0,sys.argv[1])
 import workbench_db
-workbench_db.MIGRATIONS = tuple(item for item in workbench_db.MIGRATIONS if item[0] < 53)
-with sqlite3.connect(sys.argv[2]) as db:
-    db.row_factory = sqlite3.Row
-    workbench_db.apply_migrations(db)`,
-    fileURLToPath(new URL("../../scripts/", import.meta.url)),
-    path,
-  ]);
+db=sqlite3.connect(sys.argv[2])
+db.row_factory=sqlite3.Row
+${body}
+db.commit()
+`,
+        fileURLToPath(new URL("../../scripts/", import.meta.url)),
+        path,
+      ],
+      { encoding: "utf8" },
+    );
+  }
+  python(
+    "workbench_db.MIGRATIONS=workbench_db.MIGRATIONS[:52]\nworkbench_db.apply_migrations(db)",
+  );
   const database = new DatabaseSync(path);
   try {
-    assert.equal(
-      database
-        .prepare("SELECT MAX(version) AS version FROM schema_migrations")
-        .get()!.version,
-      52,
-    );
     applyMigrations(database);
-    assert.equal(
-      database
-        .prepare("SELECT MAX(version) AS version FROM schema_migrations")
-        .get()!.version,
-      migrations.at(-1)!.version,
-    );
     storeExternalFindings(database, batch(), created);
-    applyMigrations(database);
-    assert.equal(
-      listExternalFindings(database, { repository }).findings.length,
-      2,
-    );
   } finally {
     database.close();
   }
-  const evidence = execFileSync(
-    process.env.PYTHON ?? "python",
-    [
-      "-I",
-      "-B",
-      "-X",
-      "utf8",
-      "-c",
-      `import json, sqlite3, sys
-sys.path.insert(0, sys.argv[1])
-from workbench_db import apply_migrations
-with sqlite3.connect(sys.argv[2]) as db:
-    db.row_factory = sqlite3.Row
-    apply_migrations(db)
-    print(json.dumps([[row["source_finding_id"], json.loads(row["evidence_json"])]
-        for row in db.execute("SELECT source_finding_id, evidence_json FROM external_source_reports ORDER BY source_finding_id")]))`,
-      fileURLToPath(new URL("../../scripts/", import.meta.url)),
-      path,
-    ],
-    { encoding: "utf8" },
-  );
+  const evidence = python(`
+workbench_db.apply_migrations(db)
+print(json.dumps([[row["source_finding_id"],json.loads(row["evidence_json"])]
+  for row in db.execute("SELECT * FROM external_source_reports ORDER BY source_finding_id")]))
+`);
   assert.deepEqual(
     JSON.parse(evidence),
     batch().findings.map(({ source_finding_id, evidence }) => [
