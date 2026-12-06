@@ -122,6 +122,11 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
             if mail_start is None or re.match(_GIT_FILE_METADATA, following):
                 files += 1
             continue
+        if remaining <= 0 and line.startswith((b"--- ", b"+++ ")):
+            if not git_header and line.startswith(b"--- ") and following.startswith(b"+++ "):
+                files += 1
+            git_header = False
+            continue
         if mail_start is not None and files == mail_start[2]:
             continue
         if hunk := _HUNK_HEADER.match(line):
@@ -136,11 +141,6 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
             remaining -= 1 if line.startswith((b"+", b"-")) else 2
         elif mail_start is not None and line == b"-- ":
             signature = True
-            continue
-        elif line.startswith((b"--- ", b"+++ ")):
-            if not git_header and line.startswith(b"--- ") and following.startswith(b"+++ "):
-                files += 1
-            git_header = False
             continue
         elif not git_header or mail_start is not None:
             # Legacy previews can contain changes immediately after a bare Git header.

@@ -1958,6 +1958,17 @@ def test_patch_preview_counts_a_unified_file_after_a_git_hunk_without_path_heade
 
 
 @pytest.mark.cross_platform
+def test_patch_preview_counts_plain_unified_patch_in_mail(tmp_path, workbench_api):
+    patch = (
+        b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\n"
+        b"Subject: [PATCH] Change\n\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
+    )
+    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
+    _, stats = saved_patch_preview(workbench_api, tmp_path, patch)
+    assert stats == {"fileCount": 1, "deletions": 1, "additions": 1, "previewTruncated": False}
+
+
+@pytest.mark.cross_platform
 def test_patch_preview_counts_each_commit_in_a_format_patch_series(tmp_path, workbench_api):
     repo = tmp_path / "repo"
     initialize_git_repository(repo)
