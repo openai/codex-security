@@ -44,7 +44,7 @@ with npm and Python matches.
 
 ## Repeat an import
 
-The reader identifies a match by ecosystem, advisory, package name and the sorted set of artifact paths. Directory paths use the normalized checkout location when available. A new severity, installed version or fix updates the same occurrence. A
-different advisory, package or set of paths is a separate finding. Two matches with
+The reader identifies a match by ecosystem, advisory, package name, architecture when available (`artifact.architecture` or the PURL’s `arch`), and the sorted set of artifact paths. Directory paths use the normalized checkout location when available. A new severity, installed version or fix updates the same occurrence. A
+different advisory, package, architecture or set of paths is a separate finding. Two matches with
 the same identity are excluded as a group, even if their versions differ. Keep the same source key for one
 project and branch.

@@ -84,6 +84,30 @@ test("a different advisory, package or manifest is a separate occurrence", () =>
   ).toBe(4);
 });
 
+test("separates architectures sharing a package database across upgrades", () => {
+  const deb = (arch: string, version: string, architecture?: string) => ({
+    vulnerability: { id: "CVE-2099-0001" },
+    artifact: {
+      name: "parser",
+      version,
+      architecture,
+      purl: `pkg:deb/debian/parser@${version}?arch=${arch}`,
+      locations: [{ path: "/var/lib/dpkg/status" }],
+    },
+  });
+  const ids = (...matches: unknown[]) => {
+    const result = normalizeGrypeFindings({
+      source: { type: "image" },
+      matches,
+    });
+    expect(result.excluded).toEqual([]);
+    return result.findings.map((row) => row.source_finding_id);
+  };
+  const original = ids(deb("amd64", "1", "amd64"), deb("i386", "1", "i386"));
+  expect(new Set(original).size).toBe(2);
+  expect(ids(deb("amd64", "2"), deb("i386", "2"))).toEqual(original);
+});
+
 test("location order preserves identity and different location sets stay distinct", () => {
   const a = match();
   a.artifact.locations.push({ path: "a/lock.json" });

@@ -132,11 +132,15 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
     },
     (value) => {
       const { artifact, advisory, name, ecosystem } = matchFields(value);
+      const architecture =
+        text(artifact["architecture"]) ??
+        URL.parse(text(artifact["purl"]) ?? "")?.searchParams.get("arch");
       return stableId("grype", [
         ecosystem,
         advisory,
         name,
         artifactPaths(artifact, directory),
+        ...(architecture ? [architecture] : []),
       ]);
     },
     "local",
