@@ -1,6 +1,7 @@
 import type { TestContext } from "node:test";
 import {
   coordinatorFixture,
+  createCoordinator,
   startCoordinator,
   DeepScanCoordinatorRegistry,
   FakeExecutor,
@@ -24,6 +25,9 @@ export async function testDeepScanLifecycle(context: TestContext) {
     maxDiscoveryRuns: 1,
   };
   for (const check of [
+    refusalBeforeStartSkipsSetup,
+    onlyTheInitiatingRequestCanFailDiscovery,
+    refusalStopsPublicationButPreservesCommittedSuccess,
     unavailableParentReadPermitsRetry,
     cancellationWaitsForPublicationAndPersistence,
     externalFailureDuringPublicationWins,
@@ -43,6 +47,92 @@ export async function testDeepScanLifecycle(context: TestContext) {
     ancestorNamesDoNotChooseWorkerSequence,
   ]) {
     await context.test(check.name, check);
+  }
+
+  async function refusalBeforeStartSkipsSetup(t: TestContext) {
+    const refusal = "Request blocked by cyberPolicy.";
+    const { fixture, store } = await coordinatorFixture(config);
+    const checkFreshTarget = t.mock.fn(async () => {});
+    const executor = new FakeExecutor();
+    const coordinator = createCoordinator(fixture, store, executor, {
+      checkFreshTarget,
+    });
+    coordinator.start(AbortSignal.abort(refusal));
+    const result = await coordinator.settled();
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, refusal);
+    assert.equal(checkFreshTarget.mock.callCount(), 0);
+    assert.equal(executor.discoveryCalls, 0);
+  }
+
+  async function onlyTheInitiatingRequestCanFailDiscovery() {
+    const refusal = "This content was flagged for possible cybersecurity risk.";
+    for (const [parent, reason, failed] of [
+      [true, refusal, true],
+      [true, "This content was flagged for possible biological risk.", true],
+      [true, "The input was rejected by the content policy.", true],
+      [true, "MCP request cancelled by caller", false],
+      [true, `Command failed: ${refusal}`, false],
+      [false, refusal, false],
+    ] as const) {
+      const { fixture, store } = await coordinatorFixture({
+        ...config,
+        stopAfterNoNew: 2,
+        maxDiscoveryRuns: 2,
+      });
+      const executor = new FakeExecutor({
+        discoveryCandidateId: "saved-candidate",
+      });
+      const request = new AbortController();
+      const coordinator = createCoordinator(fixture, store, executor);
+      coordinator.start(parent ? request.signal : undefined);
+      await store.iterationCommitted.promise;
+      request.abort(reason);
+      await assert.rejects(coordinator.wait(request.signal), {
+        name: "AbortError",
+        cause: reason,
+      });
+      const stopped = await coordinator.settled();
+      assert.equal(stopped.status, failed ? "failed" : "succeeded");
+      assert.deepEqual(store.failureMessages, failed ? [reason] : []);
+      assert.equal(store.iterations.length, failed ? 1 : 2);
+      assert.equal(executor.discoveryCalls, failed ? 1 : 2);
+    }
+  }
+
+  async function refusalStopsPublicationButPreservesCommittedSuccess() {
+    const refusal = "Request blocked by cyberPolicy.";
+    for (const during of ["publication", "committed", "lost-response"]) {
+      const { fixture, store } = await coordinatorFixture(config);
+      const gate = pausePoint();
+      const finish = store.finish.bind(store);
+      store.finish = async (input) => {
+        const committed = await finish(input);
+        await gate.pause();
+        if (during === "lost-response") throw new Error("Finish response lost");
+        return committed;
+      };
+      const caller = new AbortController();
+      const executor = new FakeExecutor();
+      const coordinator = createCoordinator(fixture, store, executor, {
+        threadId: "fixture-owner",
+        onComplete: () =>
+          during === "publication" ? gate.pause() : Promise.resolve(),
+      });
+      coordinator.start(caller.signal);
+      const waiter = coordinator.wait(caller.signal);
+      await gate.entered;
+      // Queue publication's continuation, then cancel before it can start finish.
+      gate.release();
+      caller.abort(refusal);
+      await assert.rejects(waiter, { name: "AbortError", cause: refusal });
+      const stopped = await coordinator.settled();
+      const failed = during === "publication";
+      assert.equal(stopped.status, failed ? "failed" : "succeeded");
+      assert.equal(stopped.status, store.run.status);
+      assert.equal(stopped.manifestPath, store.run.manifestPath);
+      assert.deepEqual(store.failureMessages, failed ? [refusal] : []);
+    }
   }
 
   async function unavailableParentReadPermitsRetry(t: TestContext) {

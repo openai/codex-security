@@ -1187,6 +1187,9 @@ export function createCodexSecurityServer(): McpServer {
         };
         const started = await startDeepScanEngine({
           run: begun,
+          initialRequest: begun.created
+            ? abortSignalFromExtra(extra)
+            : undefined,
           registry: deepScanCoordinators,
           store: deepScanStore,
           runWorkbench,

@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
+import { isNativePolicyRefusal } from "../native-policy-refusals.js";
 import {
   writeWorkerUsageReceipt,
   type WorkerUsageReceipt,
@@ -171,16 +172,33 @@ export class DeepScanCoordinator {
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
   }
 
-  start(): void {
+  start(initialRequest?: AbortSignal): void {
     if (this.started) return;
     this.started = true;
+    const onAbort = () => {
+      if (this.terminal) return;
+      // The MCP SDK stringifies the reason, prefixing an Error with "Error: ".
+      const reason: unknown = initialRequest?.reason;
+      if (typeof reason !== "string" && !(reason instanceof Error)) return;
+      const message =
+        typeof reason === "string"
+          ? reason.replace(/^Error: /, "")
+          : reason.message;
+      if (!isNativePolicyRefusal(message)) return;
+      this.abortController.abort(new DeepScanNonRetryableError(message));
+      this.publicationAbortController.abort(message);
+    };
+    if (initialRequest?.aborted) onAbort();
+    else initialRequest?.addEventListener("abort", onAbort, { once: true });
     this.log({ event: "coordinator_started", scanId: this.state.scanId });
     this.scheduleDiscoveryDeadline();
     this.scheduleHeartbeat();
-    void this.run().catch((error: unknown) => {
-      this.logFailure("coordinator_unhandled_error", error);
-      if (this.stopLocally()) this.terminalResult.reject(error);
-    });
+    void this.run()
+      .catch((error: unknown) => {
+        this.logFailure("coordinator_unhandled_error", error);
+        if (this.stopLocally()) this.terminalResult.reject(error);
+      })
+      .finally(() => initialRequest?.removeEventListener("abort", onAbort));
   }
 
   snapshot(): DeepScanRunState {
@@ -339,6 +357,7 @@ export class DeepScanCoordinator {
     try {
       // A replacement coordinator must honor a worker failure committed before handoff.
       if (this.state.error) throw new Error(this.state.error);
+      this.abortController.signal.throwIfAborted();
       await ensureDeepScanDirectories(this.artifacts);
       if (this.canceled || this.externallyFailed) return;
 
@@ -387,6 +406,7 @@ export class DeepScanCoordinator {
         },
       );
       if (this.canceled || this.externallyFailed) return;
+      this.abortController.signal.throwIfAborted();
       const completed = await this.options.store.finish({
         scanId: this.state.scanId,
         reason: loopResult.reason,

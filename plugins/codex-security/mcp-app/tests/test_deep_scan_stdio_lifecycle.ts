@@ -37,6 +37,7 @@ import { readOnlyParentSandboxState } from "./sandbox-state.ts";
 import { finding } from "./scan-draft-fixture.ts";
 import { jsonLineInputSource } from "./support/json-line-input-source.ts";
 import { jsonLines, readJson } from "./support/json.ts";
+import { startMcpClient } from "./support/mcp-client.ts";
 import { fixturePython } from "./support/python.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -104,6 +105,58 @@ function lifecycle(name: string, body: (fixture: Fixture) => Promise<void>) {
     },
   );
 }
+
+const policyRefusal =
+  "This request has been flagged for possible cybersecurity risk.";
+
+lifecycle(
+  "an explicit initiating refusal stops the worker",
+  async (fixture) => {
+    await fixture.workerMode("wait");
+    const client = await startMcpClient(
+      {
+        command: process.execPath,
+        args: [fixture.serverPath, "--stdio"],
+        cwd: pluginRoot,
+        env: fixture.env,
+      },
+      "parent-turn-refusal",
+    );
+    try {
+      const parent = new AbortController();
+      const params = {
+        name: startTool,
+        _meta: {
+          "openai/threadId": threadId,
+          [sandboxMetadata]: fixture.sandbox,
+        },
+      };
+      const pending = client.callTool(
+        { ...params, arguments: { targetPath: fixture.targetPath } },
+        undefined,
+        { signal: parent.signal },
+      );
+      const [worker] = await fixture.workers(1);
+      const { scanId } = worker.context;
+      parent.abort(new Error(policyRefusal));
+      await assert.rejects(pending);
+      const joined = await client.callTool({
+        ...params,
+        arguments: { scanId },
+      });
+      assert.equal(joined.isError, true);
+      assert.ok(JSON.stringify(joined.content).includes(policyRefusal));
+      const state = await fixture.deep(scanId);
+      assert.equal(state.status, "failed");
+      assert.equal(state.error, policyRefusal);
+      assert.equal(state.workers.length, 1);
+      assert.ok(!["queued", "running"].includes(state.workers[0].status));
+      assert.throws(() => process.kill(worker.pid, 0), { code: "ESRCH" });
+    } finally {
+      await client.close();
+    }
+  },
+);
 
 lifecycle(
   "an expired deadline produces a report before discovery starts",
@@ -302,7 +355,7 @@ lifecycle(
     assert.equal(progress.phase, "discovery");
     assert.equal(progress.coverage.worklistRows, 6);
 
-    server.detach(id);
+    server.detach(id, "MCP request cancelled by caller");
     const waiters = [
       server.send(startTool, request),
       server.send(startTool, { scanId }),
@@ -525,7 +578,7 @@ lifecycle(
       [turnMetadata]: after,
       "codex/turn-service-tier": "fast",
     });
-    next.detach(request.id);
+    next.detach(request.id, policyRefusal);
     const sealed = await waitFor("completion after detaching", async () => {
       const scan = await fixture.scan(scanId);
       if (scan.progress.status === "complete") return scan;
@@ -992,8 +1045,8 @@ async function initializeServer(
     assertNoError(answer);
     return answer.result.structuredContent;
   }
-  const detach = (requestId: number) =>
-    rpc.notify("notifications/cancelled", { requestId });
+  const detach = (requestId: number, reason?: string) =>
+    rpc.notify("notifications/cancelled", { requestId, reason });
   const events = (name: string) =>
     rpc.stderrEvents().filter((e) => e.event === name);
   async function start(
