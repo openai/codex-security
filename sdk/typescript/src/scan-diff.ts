@@ -18,7 +18,7 @@ export const SCAN_DIFF_IDENTITY_FIELD = "findingId" as const;
 export const SCAN_DIFF_IDENTITY_RULE =
   "Findings are the same issue when they share findingId. That ID is derived from the scan target, ruleId, identity.anchor, and optional identity.instance. Title and summary are not part of the identity.";
 
-export type ScanDiffStatus = "new" | "not_observed" | "unchanged";
+export type ScanDiffStatus = "new" | "not_observed" | "persisting";
 
 export type ScanDiffFinding = {
   findingId?: unknown;
@@ -31,6 +31,7 @@ export type ScanDiffFinding = {
 
 export interface ScanDiffInput {
   scanId: string;
+  targetId?: string;
   findings: readonly ScanDiffFinding[];
 }
 
@@ -60,7 +61,7 @@ export interface ScanDiffResult {
 const STATUS_ORDER: readonly ScanDiffStatus[] = [
   "new",
   "not_observed",
-  "unchanged",
+  "persisting",
 ];
 
 export function findingIdentityKey(
@@ -77,6 +78,9 @@ export function diffScanFindings(
   if (before.scanId === after.scanId) {
     throw new CodexSecurityError("Select two different scans to diff.");
   }
+  if (before.targetId && after.targetId && before.targetId !== after.targetId) {
+    throw new CodexSecurityError("Select scans of the same target to diff.");
+  }
   const beforeGroups = groupByIdentity(before.findings);
   const afterGroups = groupByIdentity(after.findings);
   const identities = new Set([...beforeGroups.keys(), ...afterGroups.keys()]);
@@ -84,14 +88,14 @@ export function diffScanFindings(
   const summary: Record<ScanDiffStatus, number> = {
     new: 0,
     not_observed: 0,
-    unchanged: 0,
+    persisting: 0,
   };
   for (const identity of identities) {
     const previous = beforeGroups.get(identity) ?? [];
     const current = afterGroups.get(identity) ?? [];
     const status: ScanDiffStatus =
       previous.length > 0 && current.length > 0
-        ? "unchanged"
+        ? "persisting"
         : current.length > 0
           ? "new"
           : "not_observed";
@@ -155,7 +159,11 @@ export async function tryLoadScanDiffFromPath(
     });
     if (manifest.scan.status !== "completed")
       throw new CodexSecurityError(`Scan ${reference} is not complete.`);
-    return { scanId: findings.scanId, findings: findings.findings };
+    return {
+      scanId: findings.scanId,
+      targetId: manifest.scan.target.targetId,
+      findings: findings.findings,
+    };
   }
   if (!stats.isFile() || !isFindingsFileName(path))
     throw new CodexSecurityError(

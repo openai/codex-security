@@ -49,7 +49,7 @@ describe("CLI scans diff", () => {
         field: SCAN_DIFF_IDENTITY_FIELD,
         rule: SCAN_DIFF_IDENTITY_RULE,
       },
-      summary: { new: 1, not_observed: 1, unchanged: 1 },
+      summary: { new: 1, not_observed: 1, persisting: 1 },
       findings: [
         {
           status: "new",
@@ -68,7 +68,7 @@ describe("CLI scans diff", () => {
           beforeOccurrenceId: "occ_bbbbbbbbbbbbbbbbbbbbbbbb",
         },
         {
-          status: "unchanged",
+          status: "persisting",
           findingId: "csf_852f90d6e1177502ff113d4a",
           title: "Archive extraction writes outside the output directory",
           severity: "high",
@@ -80,7 +80,7 @@ describe("CLI scans diff", () => {
     });
   });
 
-  test("keeps rewritten descriptions unchanged when diffing saved scan IDs", async () => {
+  test("matches rewritten descriptions when diffing saved scan IDs", async () => {
     const calls: Array<readonly string[]> = [];
     const stdout = captureCli(main, "stdout");
     const beforeFindings = [
@@ -130,10 +130,10 @@ describe("CLI scans diff", () => {
     expect(JSON.parse(stdout.text())).toMatchObject({
       beforeScanId: "scan-before",
       afterScanId: "scan-after",
-      summary: { new: 0, not_observed: 0, unchanged: 1 },
+      summary: { new: 0, not_observed: 0, persisting: 1 },
       findings: [
         {
-          status: "unchanged",
+          status: "persisting",
           findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
           title: "Completely rewritten title",
         },
@@ -155,7 +155,7 @@ describe("CLI scans diff", () => {
     ).toBe(0);
     expect(stdout.text()).toContain("SCAN DIFF");
     expect(stdout.text()).toContain("findingId");
-    for (const status of ["new", "not observed", "unchanged"]) {
+    for (const status of ["new", "not observed", "persisting"]) {
       expect(stdout.text()).toContain(`1 ${status}`);
     }
     expect(stdout.text()).toContain(
@@ -187,6 +187,25 @@ describe("CLI scans diff", () => {
     expect(code).toBe(0);
     expect(stdout.text()).toContain("Legacy finding");
     expect(stdout.text()).not.toContain("undefined");
+  });
+
+  test("rejects saved scans from different targets", async () => {
+    const stderr = captureCli(main, "stderr");
+    const code = await stderr.run(
+      ["scans", "diff", "before", "after", "--json"],
+      dependencies({
+        onWorkbench: (args) => ({
+          scan: {
+            scanId: args[2]!,
+            contract: { target: { targetId: args[2]! } },
+            progress: { status: "complete" },
+            findings: [],
+          },
+        }),
+      }),
+    );
+    expect(code).toBe(2);
+    expect(stderr.text()).toContain("same target");
   });
 
   test("reports an incomplete saved scan without calling the model", async () => {
@@ -266,7 +285,7 @@ describe("CLI scans diff", () => {
     expect(JSON.parse(stdout.text()).summary).toEqual({
       new: 0,
       not_observed: 0,
-      unchanged: 1,
+      persisting: 1,
     });
   });
 });

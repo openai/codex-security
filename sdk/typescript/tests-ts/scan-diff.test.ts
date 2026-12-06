@@ -52,10 +52,10 @@ describe("diffScanFindings", () => {
         ],
       },
     );
-    expect(diff.summary).toEqual({ new: 0, not_observed: 0, unchanged: 1 });
+    expect(diff.summary).toEqual({ new: 0, not_observed: 0, persisting: 1 });
     expect(diff.findings).toEqual([
       {
-        status: "unchanged",
+        status: "persisting",
         findingId: "csf_aaaaaaaaaaaaaaaaaaaaaaaa",
         title: "Completely rewritten title",
         severity: "high",
@@ -82,9 +82,9 @@ describe("diffScanFindings", () => {
         ],
       },
     );
-    expect(diff.summary.unchanged).toBe(1);
+    expect(diff.summary.persisting).toBe(1);
     expect(diff.findings[0]).toMatchObject({
-      status: "unchanged",
+      status: "persisting",
       beforeOccurrenceIds: ["occ_a1", "occ_a2"],
       afterOccurrenceId: "occ_b1",
     });
@@ -110,7 +110,7 @@ describe("diffScanFindings", () => {
         findings: [{ occurrenceId: "occ_only_after", title: "Orphan" }],
       },
     );
-    expect(diff.summary).toEqual({ new: 1, not_observed: 1, unchanged: 0 });
+    expect(diff.summary).toEqual({ new: 1, not_observed: 1, persisting: 0 });
   });
 });
 

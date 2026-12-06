@@ -2583,7 +2583,8 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 Use `scans diff BEFORE AFTER` to compare two already-saved scans without calling
 the model. Each argument is a completed scan ID, a sealed scan directory, or
 an explicit `findings.json` path. For directories, the CLI verifies the seal
-and completed status. An explicit file compares only the records provided.
+and completed status. If both scans have recorded target IDs, they must match.
+An explicit file compares only the records provided.
 
 Findings match when they share `findingId`. That ID is derived from the scan
 target, `ruleId`, `identity.anchor`, and optional `identity.instance`. Title and
@@ -2596,7 +2597,7 @@ Each status describes the presence of a finding identity in the supplied records
 - **new** appears only in AFTER.
 - **not observed** (`not_observed` in JSON) appears only in BEFORE. A narrower
   scope or incomplete coverage can explain an absence.
-- **unchanged** appears in both, including when the description changed.
+- **persisting** appears in both, including when the severity or description changed.
 
 Use comparable targets and scopes, and use `scans compare` for lifecycle
 decisions backed by review and closure evidence.

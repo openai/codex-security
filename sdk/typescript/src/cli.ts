@@ -3690,7 +3690,13 @@ export async function main(
         `Could not read findings for scan ${scan.scanId}.`,
       );
     }
-    return { scanId: scan.scanId, findings };
+    const target = asRecord(scan["contract"])?.["target"];
+    const targetId = asRecord(target)?.["targetId"];
+    return {
+      scanId: scan.scanId,
+      findings,
+      ...(typeof targetId === "string" && { targetId }),
+    };
   };
   const reportPublicationError = (error: unknown, signal: unknown): void => {
     if (signal === "SIGINT" || signal === "SIGTERM") {

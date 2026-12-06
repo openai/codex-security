@@ -319,7 +319,7 @@ try {
     { scanId: "before", findings: [{ findingId: "csf_1", title: "Old" }] },
     { scanId: "after", findings: [{ findingId: "csf_1", title: "New title" }] },
   );
-  assert.equal(diff.summary.unchanged, 1);
+  assert.equal(diff.summary.persisting, 1);
   assert.equal(diff.summary.new, 0);
   const input = {
     scan: { mode: "deep", deep: { subagents_per_worker: 0 } },
