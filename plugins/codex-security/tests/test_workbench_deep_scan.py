@@ -890,6 +890,15 @@ def test_default_deep_config_with_limited_parallelism(tmp_path):
     }
 
 
+@pytest.mark.cross_platform
+def test_largest_safe_discovery_count_survives_registration(tmp_path: Path) -> None:
+    count = 2**53 - 1
+    begin = target_request(tmp_path)
+    write_deep_config(tmp_path / "codex-home", f"[deep_scan]\nmax_discovery_runs = {count}\n")
+    assert begin()["deepScan"]["config"]["maxDiscoveryRuns"] == count
+
+
+@pytest.mark.cross_platform
 @pytest.mark.parametrize("count", (str(2**53), "1e30"))
 def test_unsafe_discovery_count_fails_before_scan_creation(tmp_path: Path, count: str) -> None:
     begin = target_request(tmp_path)
