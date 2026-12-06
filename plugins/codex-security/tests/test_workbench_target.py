@@ -2314,21 +2314,26 @@ def test_copy_skips_index_paths_under_a_directory_replaced_by_a_file(tmp_path: P
     assert (destination / "config").read_text() == "replacement file\n"
 
 
-def test_copy_keeps_a_directory_that_replaced_a_tracked_file(tmp_path: Path) -> None:
+@pytest.mark.cross_platform
+def test_reviewed_patch_keeps_a_directory_that_replaced_a_tracked_file(tmp_path: Path) -> None:
     target = tmp_path / "target"
-    initialize_git_repository(target)
+    revision = initialize_git_repository(target)
     tracked = target / "README.md"
     tracked.unlink()
     tracked.mkdir()
-    (tracked / "settings.py").write_text("replacement = True\n")
-    destination = tmp_path / "copied"
-    workbench_target.copy_git_worktree_files(target, destination, ())
-    assert (destination / tracked.name / "settings.py").read_text() == "replacement = True\n"
-    assert not (destination / tracked.name / ".git").exists()
+    child = tracked / "settings.py"
+    child.write_text("replacement = True\n")
+    verify = prepare_reviewed_change(target, tmp_path, revision=revision)
+    assert verify() == workbench_target.worktree_content_digest(target)
+    child.write_text("replacement = False\n")
+    with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
+        verify()
 
 
 def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) -> None:
-    target = tmp_path / "target"
+    outer = tmp_path / "outer"
+    initialize_git_repository(outer)
+    target = outer / "target"
     unrelated = tmp_path / "unrelated"
     initialize_git_repository(target)
     unrelated.mkdir()
@@ -2341,6 +2346,8 @@ def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) ->
     with pytest.raises(SystemExit, match="inside its Git working tree"):
         workbench_target.copy_git_worktree_files(target, destination, ())
     assert not destination.exists()
+    with pytest.raises(SystemExit, match="nested Git working tree"):
+        workbench_target.copy_git_worktree_files(outer, destination, ())
 
 
 @pytest.mark.cross_platform

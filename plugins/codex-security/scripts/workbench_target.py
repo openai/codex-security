@@ -1422,7 +1422,9 @@ def copy_git_worktree_files(
         elif stat.S_ISDIR(metadata.st_mode):
             nested_root = git_output(source_path, "rev-parse", "--show-toplevel")
             if nested_root is not None and not Path(nested_root).samefile(source_path):
-                # A directory that replaced a tracked file lists its own untracked files.
+                if (source_path / ".git").exists():
+                    raise SystemExit(f"Unexpected root for nested Git working tree: {relative}")
+                # The outer listing already includes children of a replaced index path.
                 continue
             nested_git_dir = git_output(source_path, "rev-parse", "--absolute-git-dir")
             if nested_git_dir is None:
