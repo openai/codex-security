@@ -4,7 +4,6 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
-import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import { importSource } from "./import-module.ts";
 import {
   DeepScanCoordinatorRegistry,
@@ -17,7 +16,6 @@ import { draftFixture } from "./scan-draft-recovery-fixture.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
 
 const { startDeepScanEngine } = await importSource("src/deep-scan/engine.ts", {
-  loader: { ".md": "text" },
   define: {
     "import.meta.url": JSON.stringify(
       new URL("../src/deep-scan/engine.ts", import.meta.url).href,
