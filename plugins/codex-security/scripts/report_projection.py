@@ -38,13 +38,16 @@ URL_TOKEN_RE = re.compile(
     r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 )
 PUNCTUATION = r"[\\`*_\[\]<>]"
-MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
 # Match complete, plain web links without consuming Markdown syntax or parenthetical wrappers.
-WEB_LINK_RE = r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+'
+WEB_LINK_RE = (
+    r'(?ai:(?<![a-z])https?://|(?<![^\s("\x27])www\.)[A-Za-z0-9.:-]+[/?#][^\s<>\\`*[\]|"]+'
+)
 EMPHASIS_UNDERSCORE_RE = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
+MARKDOWN_ESCAPE_RE = re.compile(
+    rf"(?P<emphasis>{EMPHASIS_UNDERSCORE_RE.pattern})|{PUNCTUATION}|{ENTITY_AMP_RE}"
+)
 MARKDOWN_SPAN_RE = re.compile(
-    rf"(?P<code>{INLINE_CODE_RE})|(?P<link>{WEB_LINK_RE})|(?P<emphasis>{EMPHASIS_UNDERSCORE_RE.pattern})"
-    rf"|{MARKDOWN_ESCAPE_RE.pattern}"
+    rf"(?P<code>{INLINE_CODE_RE})|(?P<link>{WEB_LINK_RE})|{MARKDOWN_ESCAPE_RE.pattern}"
 )
 
 
@@ -66,18 +69,31 @@ def _escape_markdown(value: str, *, link_label: bool = False) -> str:
     urls = URL_TOKEN_RE.finditer(value)
     current = None
 
-    def escape(match: re.Match[str]) -> str:
+    def literal(match: re.Match[str], offset: int = 0) -> str:
         nonlocal current
+        # GFM autolinks retain backslashes literally, including in query strings.
+        # An underscore between ASCII letters or digits cannot delimit emphasis.
+        if match[0] in "&_" and match.lastgroup != "emphasis":
+            position = offset + match.start()
+            while current is None or current.end() <= position:
+                current = next(urls, None)
+                if current is None:
+                    break
+            if current and current.start() <= position:
+                return match[0]
+        return "\\" + match[0]
+
+    def escape(match: re.Match[str]) -> str:
         if match.lastgroup == "code":
             return match[0]
         if match.lastgroup == "link":
             token = match[0]
-            if not EMPHASIS_UNDERSCORE_RE.search(token):
-                return token
             # Consume the whole prefix before testing the terminator. A lookahead
             # would rescan every embedded scheme on a malformed link.
             if match.end() < len(value) and value[match.end()] not in ' "':
-                return EMPHASIS_UNDERSCORE_RE.sub(r"\\_", token)
+                return MARKDOWN_ESCAPE_RE.sub(lambda part: literal(part, match.start()), token)
+            if not EMPHASIS_UNDERSCORE_RE.search(token):
+                return token
             # Parentheses can occur in a URL or wrap it in prose.
             extra = token.count(")") - token.count("(")
             end = len(token)
@@ -96,16 +112,7 @@ def _escape_markdown(value: str, *, link_label: bool = False) -> str:
                 return label + token[end:]
             target = "http://" + url if url.lower().startswith("www.") else url
             return f"[{label}](<{target.replace('&', '&amp;')}>)" + token[end:]
-        # GFM autolinks retain backslashes literally, including in query strings.
-        # An underscore between ASCII letters or digits cannot delimit emphasis.
-        if match[0] in "&_" and match.lastgroup != "emphasis":
-            while current is None or current.end() <= match.start():
-                current = next(urls, None)
-                if current is None:
-                    break
-            if current and current.start() <= match.start():
-                return match[0]
-        return "\\" + match[0]
+        return literal(match)
 
     return MARKDOWN_SPAN_RE.sub(escape, value)
 

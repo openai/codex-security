@@ -19,9 +19,13 @@ const webLink =
 const emphasisUnderscore = /(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/gu;
 const inlineCode = /(?<!`)`[^`\n]+`(?!`)/u;
 const punctuation = /[\\`*_\[\]<>]/u;
+const literals = new RegExp(
+  `(${emphasisUnderscore.source})|${punctuation.source}|${entityAmp.source}`,
+  "g",
+);
 // ASCII case folding keeps the web link scheme and host in sync with Python.
 const markdown = new RegExp(
-  `${inlineCode.source}|(${webLink.source})|(${emphasisUnderscore.source})|${punctuation.source}|${entityAmp.source}`,
+  `${inlineCode.source}|(${webLink.source})|${literals.source}`,
   "gi",
 );
 const linkLabel = new RegExp("[_~]|" + entityAmp.source, "gu");
@@ -33,12 +37,21 @@ function escapeMarkdown(value: string): string {
   for (const match of value.matchAll(urlTokens)) {
     inUrl.fill(1, match.index, match.index + match[0].length);
   }
+  function literal(char: string, emphasis: string | undefined, offset: number) {
+    return (char === "&" || char === "_") &&
+      emphasis === undefined &&
+      inUrl[offset]
+      ? char
+      : "\\" + char;
+  }
   return value.replace(markdown, (match, link, emphasis, offset: number) => {
     if (link !== undefined) {
-      if (match.search(emphasisUnderscore) === -1) return match;
       const next = value[offset + match.length];
       if (next && next !== " " && next !== '"')
-        return match.replace(emphasisUnderscore, "\\_");
+        return match.replace(literals, (char, marker, index: number) =>
+          literal(char, marker, offset + index),
+        );
+      if (match.search(emphasisUnderscore) === -1) return match;
       let extra = 0;
       for (const char of match) {
         if (char === ")") extra++;
@@ -58,12 +71,7 @@ function escapeMarkdown(value: string): string {
       const target = /^www\./iu.test(url) ? "http://" + url : url;
       return `[${label}](<${target.replaceAll("&", "&amp;")}>)${match.slice(end)}`;
     }
-    return match.length > 1 ||
-      ((match === "&" || match === "_") &&
-        emphasis === undefined &&
-        inUrl[offset])
-      ? match
-      : "\\" + match;
+    return match.length > 1 ? match : literal(match, emphasis, offset);
   });
 }
 

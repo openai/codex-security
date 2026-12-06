@@ -147,6 +147,7 @@ equivalent(
 );
 equivalent("footer URL underscores", markdownModel, {
   target:
+    'src/read("www.example.org/path?kind=&copy;[abc]") ' +
     "https://example.org/a_b/".repeat(8) +
     "_tail[tag] " +
     "See 'https://example.com/O'Reilly/__init__.py', 'www.example.com/_end_'. " +

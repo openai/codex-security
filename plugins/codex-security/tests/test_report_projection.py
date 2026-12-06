@@ -789,3 +789,9 @@ def test_projection_distinguishes_adjacent_url_and_prose_entities() -> None:
 def test_projection_preserves_literals_after_repeated_schemes() -> None:
     url = "https://example.org/a_b/" * 8
     assert url + r"\_tail\[tag\]" in report_with_finding(summary=url + "_tail[tag]")
+
+
+def test_projection_preserves_entities_in_quoted_source_references() -> None:
+    source = 'src/read("www.example.org/path?kind=&copy;[abc]")'
+    expected = r'src/read("www.example.org/path?kind=\&copy;\[abc\]")'
+    assert expected in report_with_finding(summary=source)
