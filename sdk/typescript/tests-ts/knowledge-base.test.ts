@@ -368,9 +368,9 @@ test.each([
   ],
   [
     "field markers in hidden runs",
-    '<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="begin"><w:fldData>QUJD</w:fldData></w:fldChar></w:r>' +
+    '<w:p xmlns:x="urn:extension"><w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="begin"><w:fldData>QUJD</w:fldData></w:fldChar></w:r>' +
       "<w:r><w:instrText>AUTHOR</w:instrText></w:r>" +
-      '<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r>' +
+      '<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar x:fldCharType="begin" w:fldCharType="separate"/></w:r>' +
       "<w:r><w:t>Policy owner</w:t></w:r>" +
       '<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>' +
       "<w:r><w:t>.</w:t></w:r></w:p>",

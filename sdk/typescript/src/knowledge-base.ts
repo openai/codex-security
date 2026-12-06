@@ -383,13 +383,14 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       localName: string,
       wordOnly = false,
     ) => {
-      const key = Object.keys(attributes).find(
-        (name) =>
-          local(name) === localName &&
-          (!wordOnly ||
-            (name.includes(":") && wordNamespaces.has(namespace(name)))),
-      );
-      return decodeXml(key === undefined ? "" : attributes[key]!);
+      let fallback: string | undefined;
+      for (const [name, value] of Object.entries(attributes)) {
+        if (local(name) !== localName) continue;
+        if (name.includes(":") && wordNamespaces.has(namespace(name)))
+          return decodeXml(value);
+        if (!wordOnly) fallback ??= value;
+      }
+      return decodeXml(fallback ?? "");
     };
     const enabled = (attributes: Record<string, string>, wordOnly = false) =>
       !["0", "false", "off"].includes(
