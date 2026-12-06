@@ -16,6 +16,7 @@ from typing import Any, Callable, TypeVar
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import filesystem_identity
 from finalize_scan_contract import (
     ContractError,
     _prepare_scan_finalization,
@@ -37,7 +38,6 @@ from workbench_target_state import (
     RepositoryIdentityCache,
     _timestamp_ns,
     repository_relative_path,
-    repository_volume_uuid,
     same_repository_worktree,
     scan_repository_generation,
 )
@@ -180,13 +180,13 @@ def cli_scan_resume(
         revision, digest, device, inode = scan_target_identity(
             repository, None, expected_digest=scan["target_snapshot_digest"]
         )
-        expected_device = scan["target_device"]
-        if "target_volume_uuid" in scan.keys() and scan["target_volume_uuid"] is not None:
-            device, expected_device = repository_volume_uuid(repository), scan["target_volume_uuid"]
-        if (revision, digest, device, inode) != (
+        saved_uuid = scan["target_volume_uuid"] if "target_volume_uuid" in scan.keys() else None
+        device_matches = device == scan["target_device"]
+        if saved_uuid is not None:
+            device_matches = filesystem_identity.volume_uuid(repository) == saved_uuid
+        if not device_matches or (revision, digest, inode) != (
             scan["target_revision"],
             scan["target_snapshot_digest"],
-            expected_device,
             scan["target_inode"],
         ):
             raise SystemExit("Cannot resume: the original checkout revision or contents changed.")

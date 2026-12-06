@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import filesystem_identity
 import workbench_saved_results as saved_results
 from deep_scan_config import resolve_deep_scan_setup
 from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
@@ -26,7 +27,7 @@ from workbench.storage import (
 )
 from workbench_constants import PHASES
 from workbench_source_scopes import capture_source_scopes
-from workbench_target_state import repository_volume_uuid, require_scan_checkout_owner
+from workbench_target_state import require_scan_checkout_owner
 from workbench_validation import (
     optional_text,
     reject_non_finite_json,
@@ -687,7 +688,7 @@ def terminal_deep_scan_for_target_snapshot(
             project_path,
             revision,
             snapshot_digest,
-            repository_volume_uuid(target_path),
+            filesystem_identity.volume_uuid(Path(target_path)),
             target_device,
             target_inode,
             thread_id,

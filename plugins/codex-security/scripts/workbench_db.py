@@ -36,6 +36,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import deep_scan_workbench as deep_scan
+import filesystem_identity
 import workbench_native_indexes as native_indexes
 import workbench_progress as progress
 import workbench_publication as publication
@@ -154,7 +155,6 @@ from workbench_target_state import (
     backfill_security_targets,
     ensure_security_target,
     register_security_target,
-    repository_volume_uuid,
     require_scan_checkout_owner,
 )
 from workbench_validation import (
@@ -967,7 +967,7 @@ def _start_prompt_driven_scan(
                     target_summary,
                     *diff_identity,
                     *target_identity[:2],
-                    repository_volume_uuid(target_path),
+                    filesystem_identity.volume_uuid(target),
                     *target_identity[2:],
                     int(headless_standard),
                     int(headless_standard),

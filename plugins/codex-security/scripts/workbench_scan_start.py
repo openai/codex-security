@@ -20,7 +20,7 @@ from typing import Any
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from filesystem_identity import serialize_filesystem_identity
+import filesystem_identity
 from finalize_scan_contract import write_scan_local_bytes
 from workbench.storage import (
     archive_source_directory,
@@ -35,7 +35,6 @@ from workbench_target import (
     git_revision,
     worktree_content_digest,
 )
-from workbench_target_state import repository_volume_uuid
 from workbench_validation import optional_text, read_json_object, reject_non_finite_json
 
 
@@ -109,8 +108,8 @@ def scan_target_identity(
     return (
         revision,
         snapshot_digest,
-        serialize_filesystem_identity(metadata.st_dev),
-        serialize_filesystem_identity(metadata.st_ino),
+        filesystem_identity.serialize_filesystem_identity(metadata.st_dev),
+        filesystem_identity.serialize_filesystem_identity(metadata.st_ino),
     )
 
 
@@ -473,7 +472,7 @@ def insert_running_scan(
             repository_generation,
             str(target),
             *target_identity,
-            repository_volume_uuid(target) if repository_generation else None,
+            filesystem_identity.volume_uuid(target) if repository_generation is not None else None,
             json.dumps(source_scopes, allow_nan=False, separators=(",", ":"), sort_keys=True),
             scope,
             workspace["default_mode"],
