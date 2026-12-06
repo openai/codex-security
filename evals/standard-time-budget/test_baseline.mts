@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -115,6 +115,8 @@ test("CLI round-trips saved runs, omits source and host fields, and preserves fa
   const file = join(root, "baseline.json");
   const exported = cli("export", root, file);
   assert.equal(exported.status, 0, exported.stderr);
+  if (process.platform !== "win32")
+    assert.equal((await stat(file)).mode & 0o077, 0);
   const text = await readFile(file, "utf8");
   assert.doesNotMatch(text, /\/local\/|scanDir|reportPath|requests\.head/);
   const baseline = await loadBaseline(file);

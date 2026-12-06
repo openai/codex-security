@@ -756,7 +756,7 @@ async function main([command, ...args]: string[]) {
   const text = JSON.stringify(result, null, 2) + "\n";
   const output = args[inputs];
   if (output === undefined) process.stdout.write(text);
-  else await writeFile(output, text, { flag: "wx" });
+  else await writeFile(output, text, { flag: "wx", mode: 0o600 });
 }
 
 if (
