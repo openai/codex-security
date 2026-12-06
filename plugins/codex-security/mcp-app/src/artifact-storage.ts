@@ -15,6 +15,7 @@ import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
+import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 const locationShape = {
@@ -47,12 +48,20 @@ export async function standaloneArtifactContext(
   scanRoot: string,
   storage: ArtifactLocation["storage"],
 ): Promise<ArtifactContext> {
-  const target = await runWorkbench(
-    workbenchArgs("inspect-target", { targetPath }),
-  );
-  if (typeof target.targetPath !== "string")
-    throw new Error("Missing artifact target.");
-  const repoRoot = await fs.realpath(target.targetPath);
+  let repoRoot = usesLoadedWorkbench()
+    ? await requireArtifactRoot(targetPath, "Standalone target").catch(
+        () => undefined,
+      )
+    : undefined;
+  // Only skip workbench path expansion and resolution for an already canonical directory.
+  if (repoRoot !== targetPath) {
+    const target = await runWorkbench(
+      workbenchArgs("inspect-target", { targetPath }),
+    );
+    if (typeof target.targetPath !== "string")
+      throw new Error("Missing artifact target.");
+    repoRoot = await fs.realpath(target.targetPath);
+  }
   const name =
     basename(repoRoot).replace(/[^a-zA-Z0-9._-]+/g, "-") || "repository";
   const identity = createHash("sha256").update(repoRoot).digest("hex");
