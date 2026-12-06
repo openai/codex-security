@@ -141,31 +141,6 @@ export function scanModelConfiguration(
   return { model, reasoningEffort };
 }
 
-// The SDK emits leaf paths and empty tables as CLI overrides. Native Codex
-// splits on the first equals sign and trims Unicode White_Space in each segment.
-function* nativeOverridePaths(
-  config: JsonObject,
-  setting: string,
-  prefix = "",
-): Generator<string> {
-  for (const [key, value] of Object.entries(config)) {
-    const name = prefix + key;
-    // Count the setting itself once, even when its value is an invalid table.
-    if (name !== setting && isObject(value) && Object.keys(value).length > 0) {
-      yield* nativeOverridePaths(value, setting, name + ".");
-    } else {
-      yield name
-        .split("=", 1)[0]!
-        .split(".")
-        .map((part) =>
-          part.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ""),
-        )
-        .filter(Boolean)
-        .join(".");
-    }
-  }
-}
-
 /** Parent session capacity in a resolved Codex profile, including its root thread. */
 export function configuredParentSessionThreadLimit(
   resolved: Readonly<JsonObject>,
@@ -176,12 +151,30 @@ export function configuredParentSessionThreadLimit(
   const capacity = isObject(agents) ? agents[key] : undefined;
   if (capacity === undefined) return undefined;
   const setting = `features.multi_agent_v2.${key}`;
-  let matches = 0;
-  for (const path of nativeOverridePaths(resolved, setting)) {
-    if (path === setting && ++matches > 1) return undefined;
-    if (setting.startsWith(path + ".") || path.startsWith(setting + "."))
-      return undefined;
+  function hasCompetingOverride(table: JsonObject, prefix = ""): boolean {
+    return Object.entries(table).some(([name, value]) => {
+      if (table === agents && name === key) return false;
+      const path = prefix + name;
+      // The SDK emits leaf paths and empty tables as CLI overrides.
+      if (isObject(value) && Object.keys(value).length > 0)
+        return hasCompetingOverride(value, path + ".");
+      // Codex splits at the first equals sign and trims each segment.
+      const nativePath = path
+        .split("=", 1)[0]!
+        .split(".")
+        .map((part) =>
+          part.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ""),
+        )
+        .filter(Boolean)
+        .join(".");
+      return (
+        setting === nativePath ||
+        setting.startsWith(nativePath + ".") ||
+        nativePath.startsWith(setting + ".")
+      );
+    });
   }
+  if (hasCompetingOverride(resolved)) return undefined;
   if (!isSafeNonNegativeInteger(capacity) || capacity === 0) {
     throw new ConfigurationError(`${setting} must be a positive integer.`);
   }
