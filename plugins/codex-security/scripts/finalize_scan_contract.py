@@ -3226,11 +3226,8 @@ def _prepare_scan_finalization(
     )
     if was_sealed:
         _validate_sealed_coverage_receipts(scan, coverage)
-        _validate_manifest(manifest)
-        validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
         # Readers only need the validated seal. Render its derived report at publication.
         report_markdown_bytes = None
-        _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
     else:
         findings_bytes = _contract_json_bytes("findings.json", findings)
         coverage_bytes = _contract_json_bytes("coverage.json", coverage)
@@ -3238,7 +3235,6 @@ def _prepare_scan_finalization(
             scan.update(inline_review)
             scan.pop("reviewState", None)
         report_markdown_bytes = _generate_report_projection(manifest, findings, coverage)
-        _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
         scan["artifacts"] = [
             _artifact_record(scan_dir, "findings.json", "application/json", findings_bytes),
             *(
@@ -3251,8 +3247,10 @@ def _prepare_scan_finalization(
                 for ref in _supplementary_artifact_refs(scan, coverage)
             ],
         ]
-        _validate_manifest(manifest)
-        validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
+    _validate_manifest(manifest)
+    validate_against_schema(manifest, schema_dir / "scan-manifest.schema.json")
+    _validate_scan_local_output_path(scan_dir, scan_dir / "report.md", "report.md")
+    if not was_sealed:
         _contract_json_bytes("scan-manifest.json", manifest)
     return PreparedScanFinalization(
         scan_dir=scan_dir,

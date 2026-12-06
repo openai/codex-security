@@ -229,13 +229,13 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
 
 
 def _recovery_source_digests(
-    db: Any, connection: Any, scan: Any, *, check_frozen_only: bool = False
+    db: Any, connection: Any, scan: Any, *, verified_manifest: dict[str, Any] | None = None
 ) -> tuple[dict[str, str], bool, dict[str, str | None]]:
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
     retained = _retained_source_state(scan["retained_source_digests_json"])
     frozen_sources = retained.get("sources")
     include_parent = frozen_sources is None
-    if not check_frozen_only and retained.get("sourceTimes") is not None:
+    if verified_manifest is None and retained.get("sourceTimes") is not None:
         _restore_frozen_model_capture(
             scan_dir,
             scan["id"],
@@ -254,13 +254,16 @@ def _recovery_source_digests(
     if pending_recovery:
         return frozen_sources, False, checkpoint_heads
 
-    manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
-    if manifest_path is not None:
-        manifest = _read_scan_local_json(
-            scan_dir,
-            manifest_path.relative_to(scan_dir).as_posix(),
-            "Saved scan manifest",
-        )
+    manifest = verified_manifest
+    if manifest is None:
+        manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
+        if manifest_path is not None:
+            manifest = _read_scan_local_json(
+                scan_dir,
+                manifest_path.relative_to(scan_dir).as_posix(),
+                "Saved scan manifest",
+            )
+    if manifest is not None:
         manifest_scan = manifest.get("scan")
         if not isinstance(manifest_scan, dict):
             raise ContractError("Saved scan manifest has no scan object")
@@ -303,7 +306,7 @@ def _recovery_source_digests(
         if not _is_source_order_snapshot(relative):
             source_times.setdefault(relative, observed)
 
-    if check_frozen_only:
+    if verified_manifest is not None:
         return recovery_sources, include_parent, checkpoint_heads
 
     snapshot_error = None
@@ -384,7 +387,7 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
         db.verify_manifest_binding(scan, prepared.manifest)
         if not prepared.was_sealed:
             return False
-        _recovery_source_digests(db, connection, scan, check_frozen_only=True)
+        _recovery_source_digests(db, connection, scan, verified_manifest=prepared.manifest)
         return True
     except (ContractError, OSError, SystemExit, ValueError):
         return False
