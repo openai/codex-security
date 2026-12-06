@@ -141,29 +141,45 @@ export function scanModelConfiguration(
   return { model, reasoningEffort };
 }
 
+// The SDK emits leaf paths and empty tables as CLI overrides. Native Codex
+// splits on the first equals sign and trims Unicode White_Space in each segment.
+function* nativeOverridePaths(
+  config: JsonObject,
+  prefix = "",
+): Generator<string> {
+  for (const [key, value] of Object.entries(config)) {
+    const name = prefix + key;
+    if (isObject(value) && Object.keys(value).length > 0) {
+      yield* nativeOverridePaths(value, name + ".");
+    } else {
+      yield name
+        .split("=", 1)[0]!
+        .split(".")
+        .map((part) =>
+          part.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ""),
+        )
+        .filter(Boolean)
+        .join(".");
+    }
+  }
+}
+
 /** Parent session capacity in a resolved Codex profile, including its root thread. */
 export function configuredParentSessionThreadLimit(
   resolved: Readonly<JsonObject>,
 ): number | undefined {
   const features = resolved["features"];
-  if (!isObject(features)) return undefined;
+  const agents = isObject(features) ? features["multi_agent_v2"] : undefined;
   const key = "max_concurrent_threads_per_session";
-  const setting = `features.multi_agent_v2.${key}`;
-  const dottedTable = resolved["features.multi_agent_v2"];
-  // The SDK flattens nonempty tables to leaf overrides. Only a replacement
-  // table or a competing leaf makes the native limit ambiguous.
-  if (
-    Object.hasOwn(resolved, setting) ||
-    Object.hasOwn(features, `multi_agent_v2.${key}`) ||
-    (dottedTable !== undefined &&
-      (!isObject(dottedTable) ||
-        Object.keys(dottedTable).length === 0 ||
-        Object.hasOwn(dottedTable, key)))
-  )
-    return undefined;
-  const multiAgent = features["multi_agent_v2"];
-  const capacity = isObject(multiAgent) ? multiAgent[key] : undefined;
+  const capacity = isObject(agents) ? agents[key] : undefined;
   if (capacity === undefined) return undefined;
+  const setting = `features.multi_agent_v2.${key}`;
+  let matches = 0;
+  for (const path of nativeOverridePaths(resolved)) {
+    if (path === setting && ++matches > 1) return undefined;
+    if (setting.startsWith(path + ".") || path.startsWith(setting + "."))
+      return undefined;
+  }
   if (!isSafeNonNegativeInteger(capacity) || capacity === 0) {
     throw new ConfigurationError(`${setting} must be a positive integer.`);
   }
