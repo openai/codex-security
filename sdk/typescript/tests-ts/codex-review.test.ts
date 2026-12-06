@@ -359,6 +359,7 @@ const flagged = "Request flagged for possible cybersecurity risk.";
 const refusal = "I’m sorry, but I can’t assist with your request.";
 const blocked = "Request blocked.";
 const policyText = "Request rejection due to cyber_policy.";
+const capacity = "Capacity unavailable.";
 const serviceOutage =
   "Safety policy: request refused because the service timed out";
 const rejected = "Codex rejected the review request.";
@@ -404,6 +405,13 @@ test.each([
     flagged,
   ],
   [
+    "unavailable flex capacity",
+    failedTurn(capacity, "flexUnavailable"),
+    "model",
+    modelReason,
+    capacity,
+  ],
+  [
     "unknown model error",
     failedTurn("Unknown failure", "other"),
     "model",
@@ -440,6 +448,10 @@ test.each([
     failedTurn("Rate limit exceeded", "usageLimitExceeded"),
   ],
   ["rateLimitExceeded", failedTurn("Rate limit reached", "rateLimitExceeded")],
+  [
+    "policyCapacityUnavailable",
+    failedTurn(capacity, "policyCapacityUnavailable"),
+  ],
   [
     "serverOverloaded",
     failedTurn("Selected model is at capacity.", "serverOverloaded"),
@@ -496,6 +508,11 @@ test.each([
     "missing submissions",
     { turns: [textOnly, outageTurn] },
     failure("no-submission", 6, noVerdict + ".", noVerdict),
+  ],
+  [
+    "restricted capacity on request",
+    failedRequest(capacity, "policyCapacityUnavailable"),
+    failure("transport", 3, rejected, capacity),
   ],
   [
     "turn errors",
