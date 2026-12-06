@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from pathlib import Path
 
-import pytest
 from workbench_test_support import (
     RemediationRequest,
     empty_target_paths,
@@ -17,10 +15,7 @@ from workbench_test_support import (
 )
 
 
-@pytest.mark.parametrize("verification_started", [False, True])
-def test_cancel_finding_remediation_request_restores_previous_state(
-    tmp_path: Path, verification_started: bool
-) -> None:
+def test_cancel_finding_remediation_request_restores_previous_state(tmp_path):
     state_dir, target = empty_target_paths(tmp_path)
     source = target / "source.txt"
     source.write_text("vulnerable\n")
@@ -77,51 +72,44 @@ def test_cancel_finding_remediation_request_restores_previous_state(
         "unversioned",
     )["scan"]
 
-    verify_token = str(uuid.uuid4())
-    verify_requested = request.request_action(
-        str(applied["findings"][0]["remediationState"]["version"]), "verify", verify_token
-    )["scan"]["findings"][0]["remediationState"]
-    if verification_started:
-        request.mark_delivered(verify_token)
-        verify_requested = request.update(
-            verify_token,
-            str(verify_requested["version"]),
-            "verifying",
-            "--base-revision",
-            "unversioned",
-        )["scan"]["findings"][0]["remediationState"]
-    wrong_owner = run_workbench(
-        state_dir,
-        "cancel-finding-remediation-request",
-        "--occurrence-id",
-        occurrence_id,
-        "--request-id",
-        request.id,
-        "--action-token",
-        str(uuid.uuid4()),
-        check=False,
-    )
-    assert wrong_owner["returncode"] != 0
-    assert "owned by a different action token" in wrong_owner["stderr"]
-    canceled_verify = request.cancel(verify_token)["scan"]
-    restored_after_verify = canceled_verify["findings"][0]["remediationState"]
-    assert restored_after_verify["state"] == "applied"
-    assert restored_after_verify["pendingAction"] is None
-    assert restored_after_verify["actionClaimToken"] is None
-    assert restored_after_verify["actionClaimedAt"] is None
-    assert restored_after_verify["actionDeliveredAt"] is None
-    assert restored_after_verify["version"] == verify_requested["version"] + 1
-    assert restored_after_verify["patchPath"] == patch_path.name
-    assert restored_after_verify["patchDigest"] == verify_requested["patchDigest"]
-    assert source.read_text() == "fixed\n"
-    replayed_verify = request.cancel(verify_token)["scan"]["findings"][0]["remediationState"]
-    assert replayed_verify == restored_after_verify
+    state = applied["findings"][0]["remediationState"]
+    for verification_started in (False, True):
+        verify_token = str(uuid.uuid4())
+        verify_requested = request.request_action(str(state["version"]), "verify", verify_token)[
+            "scan"
+        ]["findings"][0]["remediationState"]
+        if verification_started:
+            request.mark_delivered(verify_token)
+            verify_requested = request.update(
+                verify_token,
+                str(verify_requested["version"]),
+                "verifying",
+                "--base-revision",
+                "unversioned",
+            )["scan"]["findings"][0]["remediationState"]
+        wrong_owner = request.cancel(str(uuid.uuid4()), check=False)
+        assert wrong_owner["returncode"] != 0
+        assert "owned by a different action token" in wrong_owner["stderr"]
+        canceled_verify = request.cancel(verify_token)["scan"]
+        restored_after_verify = canceled_verify["findings"][0]["remediationState"]
+        assert restored_after_verify["state"] == "applied"
+        assert restored_after_verify["pendingAction"] is None
+        assert restored_after_verify["actionClaimToken"] is None
+        assert restored_after_verify["actionClaimedAt"] is None
+        assert restored_after_verify["actionDeliveredAt"] is None
+        assert restored_after_verify["version"] == verify_requested["version"] + 1
+        assert restored_after_verify["patchPath"] == patch_path.name
+        assert restored_after_verify["patchDigest"] == verify_requested["patchDigest"]
+        assert source.read_text() == "fixed\n"
+        replayed_verify = request.cancel(verify_token)["scan"]["findings"][0]["remediationState"]
+        assert replayed_verify == restored_after_verify
 
-    stale_update = request.update(
-        verify_token, str(verify_requested["version"]), "failed", check=False
-    )
-    assert stale_update["returncode"] != 0
-    assert "This remediation request changed" in stale_update["stderr"]
+        stale_update = request.update(
+            verify_token, str(verify_requested["version"]), "failed", check=False
+        )
+        assert stale_update["returncode"] != 0
+        assert "This remediation request changed" in stale_update["stderr"]
+        state = restored_after_verify
     retried_verify = request.request_action(
         str(restored_after_verify["version"]), "verify", str(uuid.uuid4())
     )["scan"]["findings"][0]["remediationState"]

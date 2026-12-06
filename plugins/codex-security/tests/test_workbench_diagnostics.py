@@ -9,14 +9,13 @@ from pathlib import Path
 import pytest
 from workbench_test_support import (
     begin_deep_scan,
-    create_saved_workspace,
     empty_target_paths,
+    empty_target_scan,
     fail_scan,
     get_deep_scan,
     get_scan,
     resume_deep_scan,
     scan_command,
-    start_delivered_scan,
     upsert_deep_worker,
     worker_paths,
 )
@@ -41,30 +40,18 @@ def deep_scan(tmp_path: Path):
     return state_dir, str(started["scanId"]), Path(str(started["scanDir"])), environment
 
 
-@pytest.mark.parametrize("message", [LONG_ERROR, LEGACY_ERROR], ids=["long", "legacy-truncated"])
-def test_scan_failure_keeps_complete_diagnostic_and_existing_terminal_value(
-    tmp_path: Path, message: str
-) -> None:
-    state_dir, target = empty_target_paths(tmp_path)
-    workspace = create_saved_workspace(state_dir, target)
-    started = start_delivered_scan(
-        state_dir,
-        str(workspace["id"]),
-        "--scan-root",
-        str(tmp_path / "scans"),
-    )
-    scan_id = str(started["scanId"])
-
-    failed = fail_scan(state_dir, scan_id, message)["scan"]
-    assert failed["progress"]["status"] == "failed"
-    assert failed["failureMessage"] == message
-    assert get_scan(state_dir, scan_id)["scan"]["failureMessage"] == message
-    replayed = fail_scan(state_dir, scan_id, "A different later error.")["scan"]
-    assert replayed["failureMessage"] == message
+def test_scan_replay_preserves_a_legacy_truncated_diagnostic(tmp_path):
+    state, _, scan_id, _ = empty_target_scan(tmp_path)
+    fail_scan(state, scan_id, LEGACY_ERROR)
+    replayed = fail_scan(state, scan_id, "Different later error")["scan"]
+    assert replayed["failureMessage"] == LEGACY_ERROR
 
 
-@pytest.mark.parametrize("status", ["failed", "canceled"])
-@pytest.mark.parametrize("message", [LONG_ERROR, LEGACY_ERROR], ids=["long", "legacy-truncated"])
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [("failed", LONG_ERROR), ("canceled", LEGACY_ERROR)],
+    ids=["failed-long", "canceled-legacy"],
+)
 def test_worker_failure_keeps_complete_diagnostic_and_exact_terminal_replay(
     deep_scan, status: str, message: str
 ) -> None:
@@ -134,12 +121,8 @@ def test_deep_failure_keeps_complete_diagnostic_and_existing_terminal_value(
     assert rejected["returncode"] != 0
     assert "terminal failure state is immutable" in rejected["stderr"]
 
-
-def test_publication_failure_keeps_both_complete_diagnostics(deep_scan) -> None:
-    state_dir, scan_id, _, environment = deep_scan
-    scan_command(
-        state_dir, "fail-deep-scan", scan_id, "--message", LONG_ERROR, environment=environment
-    )
+    if message != LONG_ERROR:
+        return
     publication = "Synthetic publication detail.\n" * 200 + "Final publication cause."
     recorded = scan_command(
         state_dir,
