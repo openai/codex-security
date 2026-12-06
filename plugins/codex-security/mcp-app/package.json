@@ -17,12 +17,15 @@
     "@openai/codex-sdk": "0.174.0",
     "ajv": "8.20.0",
     "fzstd": "0.1.1",
+    "saxes": "6.0.0",
     "smol-toml": "1.9.1",
     "zod": "^4.6.7",
-    "yaml": "2.9.1"
+    "yaml": "2.9.1",
+    "yauzl": "3.4.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "@types/yauzl": "3.4.0",
     "esbuild": "^0.28.2",
     "prettier": "3.10.1",
     "typescript": "^7.0.2"

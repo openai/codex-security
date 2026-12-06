@@ -128,6 +128,14 @@ function runHelper(): void {
         process.exitCode = validatePatchRiskAssessmentCommand(args);
       },
     );
+  } else if (command === "collect-checkmarx") {
+    const modulePath = entryPath.endsWith(".ts")
+      ? "./src/helpers/checkmarx/collect.ts"
+      : "./collect-checkmarx.mjs";
+    void import(modulePath).then(async (module) => {
+      const { collectCheckmarxCommand } = module.default ?? module;
+      process.exitCode = await collectCheckmarxCommand(args);
+    });
   } else if (command === "validate-tracking-source") {
     void validateTrackingSourceCommand(args, posixHome).then((status) => {
       process.exitCode = status;
@@ -184,7 +192,7 @@ function runHelper(): void {
     });
   } else {
     console.error(
-      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
+      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | validate-tracking-source | collect-checkmarx | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
   }

@@ -12,6 +12,22 @@ launcher_dir=$(CDPATH= cd "$(command -p dirname "$0")" && pwd)
 server_path=$launcher_dir/../mcp/server.mjs
 if [ "${1:-}" = "--helper" ]; then
   server_path=$launcher_dir/../mcp/helpers.mjs
+  if [ "${2:-}" = collect-checkmarx ]; then
+    unset NODE_OPTIONS NODE_PATH NODE_COMPILE_CACHE NODE_V8_COVERAGE NODE_DEBUG
+    # Node initializes OpenSSL providers before the helper can check paths.
+    unset OPENSSL_CONF OPENSSL_CONF_INCLUDE OPENSSL_MODULES OPENSSL_ENGINES
+    # Node resets inherited signal dispositions at startup. A noninteractive
+    # shell cannot trap a signal inherited as ignored. Probe in a child shell
+    # before the background pipeline itself starts ignoring interrupts.
+    _CODEX_COLLECTOR_IGNORED=$(/bin/sh -c '
+      for sig in HUP INT; do
+        caught=
+        trap "caught=1" "$sig"
+        kill -s "$sig" "$$"
+        if [ -z "$caught" ]; then printf "SIG%s " "$sig"; fi
+      done')
+    export _CODEX_COLLECTOR_IGNORED
+  fi
 fi
 launch_node() {
   node_command=$1
@@ -57,6 +73,15 @@ codex_resources=
 case "${CODEX_CLI_PATH:-}" in
   */*) codex_resources=${CODEX_CLI_PATH%/*} ;;
 esac
+
+# Collection passes credentials to the caller-selected runtime. Never probe
+# another executable if that selection has become unavailable.
+if [ "${1:-}" = "--helper" ] && [ "${2:-}" = collect-checkmarx ] && [ "${CODEX_MCP_NODE_PATH+x}" ]; then
+  case "$CODEX_MCP_NODE_PATH" in
+    /*) launch_node "$CODEX_MCP_NODE_PATH" "$@" ;;
+    *) echo "Select a trusted absolute Node.js executable." >&2; exit 1 ;;
+  esac
+fi
 
 # An explicitly selected runtime remains authoritative.
 if [ -n "${CODEX_MCP_NODE_PATH:-}" ] && [ -x "$CODEX_MCP_NODE_PATH" ]; then
