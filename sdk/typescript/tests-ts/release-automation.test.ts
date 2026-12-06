@@ -429,10 +429,22 @@ ${script}`,
 }
 
 type LabelHistory = readonly (readonly [label: string, actor: string | null])[];
+const labelHead = {
+  repo: { id: 42 },
+  ref: "fix/$(whoami)",
+  sha: releaseCommit,
+};
+const labelPr = {
+  number: 17,
+  head: labelHead,
+  state: "open",
+  base: { ref: "main" },
+};
 async function runReleaseLabels(
   title: string,
   history: LabelHistory = [],
   race = false,
+  pulls = [labelPr],
 ) {
   const events = history.map(([name, login]) => ({
     event: "labeled",
@@ -457,7 +469,9 @@ gh() {
   if [[ "$1" == --method ]]; then method="$2"; shift 2; fi
   local endpoint="$1"
   case "$method $endpoint" in
-    "GET $issue") jq -r "$3" <<< "$ISSUE" ;;
+    "GET repos/test/codex-security/pulls")
+      [[ " $* " == *" head=$HEAD_FILTER "* ]] || return 65
+      echo "$PULLS" ;;
     "GET $issue/labels") jq -r "$3" <<< "$LABELS" ;;
     "GET $issue/timeline?per_page=100")
       [[ "$2" == --paginate ]] || return 65
@@ -472,12 +486,25 @@ gh() {
   esac
 }`;
   const cwd = directories.create("release labels ");
+  writeFileSync(
+    join(cwd, "event.json"),
+    JSON.stringify({
+      workflow_run: {
+        head_repository: { id: labelHead.repo.id, owner: { login: "fork" } },
+        head_branch: labelHead.ref,
+        head_sha: labelHead.sha,
+        pull_requests: [],
+        display_title: "feat: obsolete title",
+      },
+    }),
+  );
   const result = await runShell(
     `${mock}\n${script}`,
     {
       GITHUB_REPOSITORY: "test/codex-security",
-      PR_NUMBER: "17",
-      ISSUE: JSON.stringify({ title }),
+      GITHUB_EVENT_PATH: "event.json",
+      HEAD_FILTER: `fork:${labelHead.ref}`,
+      PULLS: JSON.stringify(pulls.map((pr) => ({ ...pr, title }))),
       LABELS: JSON.stringify(labels),
       EVENTS: JSON.stringify(events),
       LABEL_EXISTS: String(!race),
@@ -2065,12 +2092,42 @@ PATH="$RUNNER_TEMP:$PATH" verify`,
     expect(result.status, result.stderr).toBe(1);
   });
 
-  test("serializes label reconciliation per pull request", () => {
-    expect(releaseLabelsWorkflow).toMatchObject({
+  test("queues reconciliation per head after the PR title check", () => {
+    expect(releaseLabelsWorkflow.on).toEqual({
+      workflow_run: { workflows: ["Validate PR Title"], types: ["completed"] },
+    });
+    const { categorize } = releaseLabelsWorkflow.jobs;
+    expect(categorize.permissions).toEqual({ "pull-requests": "write" });
+    expect(categorize).toMatchObject({
       concurrency: {
-        group: "node-release-labels-${{ github.event.pull_request.number }}",
+        group:
+          "node-release-labels-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}",
+        queue: "max",
       },
     });
+  });
+
+  test("resolves a unique current fork PR targeting main before writing labels", async () => {
+    const others = [
+      { ...labelPr, head: { ...labelHead, repo: { id: 43 } } },
+      { ...labelPr, head: { ...labelHead, ref: "other" } },
+      { ...labelPr, head: { ...labelHead, sha: tagObject } },
+      { ...labelPr, base: { ref: "release" } },
+      { ...labelPr, state: "closed" },
+    ];
+    const reconcile = async (...pulls: (typeof labelPr)[]) => {
+      const result = await runReleaseLabels(
+        "fix: current title",
+        [],
+        false,
+        pulls,
+      );
+      expect(result.status, result.stderr).toBe(0);
+      return result.mutations;
+    };
+    expect(await reconcile(...others)).toEqual([]);
+    expect(await reconcile(...others, labelPr)).toEqual(["+bug"]);
+    expect(await reconcile(labelPr, labelPr)).toEqual([]);
   });
 
   const titleCheck = workflowStepShell(

@@ -1,25 +1,25 @@
 name: node-release-labels
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, edited, reopened]
+  workflow_run:
+    workflows: [Validate PR Title]
+    types: [completed]
 
-permissions:
-  contents: read
-
-concurrency:
-  group: node-release-labels-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
   categorize:
-    if: github.repository == 'openai/codex-security'
+    if: >-
+      github.repository == 'openai/codex-security' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow.path == '.github/workflows/validate-pr-title.yml' &&
+      github.event.workflow_run.conclusion == 'success'
     name: categorize release notes
     runs-on: ubuntu-latest
+    concurrency:
+      group: node-release-labels-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      queue: max
     permissions:
-      contents: read
-      issues: write
       pull-requests: write
 
     steps:
@@ -27,12 +27,30 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
 
+          # Fork runs can have an empty pull_requests array. Use GitHub's live
+          # PR metadata for both the target and its title, even on a rerun.
+          head="$(jq -r '.workflow_run | .head_repository.owner.login + ":" + .head_branch' "$GITHUB_EVENT_PATH")"
+          pr="$(
+            gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f "head=$head" -f base=main -f state=open --paginate |
+            jq -cs --slurpfile event "$GITHUB_EVENT_PATH" '
+              $event[0].workflow_run as $run |
+              [.[][] | select(
+                .base.ref == "main" and .state == "open" and
+                .head.repo.id != null and .head.repo.id == $run.head_repository.id and
+                .head.ref == $run.head_branch and .head.sha == $run.head_sha
+              ) | {number, title}] | if length == 1 then .[0] else empty end'
+          )"
+          if [[ -z "$pr" ]]; then
+            echo "No unique open PR targeting main matches this run."
+            exit 0
+          fi
+          PR_NUMBER="$(jq -r .number <<< "$pr")"
           # The suffix preserves trailing newlines through shell command substitution.
-          current_title="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER" --jq '.title + "."')"
+          current_title="$(jq -r '.title + "."' <<< "$pr")"
           current_title="${current_title%.}"
           conventional_title='^([a-z][a-z0-9-]*)(\([a-z0-9][a-z0-9._/-]*\))?(!)?:[ ]([^[:space:]].*[^[:space:]]|[^[:space:]])$'
           if [[ "$current_title" == *$'\n'* ||
