@@ -2670,7 +2670,8 @@ and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
 leading apostrophes; import removes the escape. Use JSON to recover ambiguous
 apostrophes from older CSV exports.
 
-HTML writes an offline report to `./findings.html` by default. It shows
+HTML writes an offline report to `./findings.html` by default. The header identifies
+the target and any recorded revision, revision range, or snapshot digest. It shows
 the severity, primary location, summary, and remediation for each finding.
 It lists scan warnings and reasons for deferred review, including when the scan
 reported zero findings. Consult `report.md` for detailed coverage and the

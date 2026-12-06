@@ -7,7 +7,7 @@ import argparse
 import json
 import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from html import escape
 from itertools import chain
 from typing import Any
@@ -94,7 +94,7 @@ def _escape_markdown(value: str) -> str:
     return re.sub(pattern, escape, value)
 
 
-def _text(value: Any, fallback: str) -> str:
+def _text(value: Any, fallback: str = "") -> str:
     candidate = value if isinstance(value, str) and value.strip() else fallback
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
@@ -525,24 +525,22 @@ def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
     )
 
 
-def _target_scope_lines(target: dict[str, Any]) -> list[str]:
-    lines = [
-        f"- Target kind: {_text(target.get('kind'), 'not recorded')}",
-        f"- Target ID: {_text(target.get('targetId'), 'not recorded')}",
-    ]
-    base_revision = _text(target.get("baseRevision"), "")
-    head_revision = _text(target.get("headRevision"), "")
-    if base_revision or head_revision:
-        lines.append(
-            f"- Revision range: {base_revision or 'unknown'}...{head_revision or 'unknown'}"
-        )
-    revision = _text(target.get("revision"), "")
-    if revision:
-        lines.append(f"- Revision: {revision}")
-    snapshot_digest = _text(target.get("snapshotDigest"), "")
-    if snapshot_digest:
-        lines.append(f"- Snapshot digest: {snapshot_digest}")
-    return lines
+def _target_fields(
+    target: dict[str, Any], render: Callable[[str], str]
+) -> Iterator[tuple[str, str]]:
+    def field(key: str) -> str:
+        value = target.get(key)
+        return render(value) if isinstance(value, str) and value.strip() else ""
+
+    yield "Target kind", field("kind") or "not recorded"
+    yield "Target ID", field("targetId") or "not recorded"
+    base, head = field("baseRevision"), field("headRevision")
+    if base or head:
+        yield "Revision range", f"{base or 'unknown'}...{head or 'unknown'}"
+    if revision := field("revision"):
+        yield "Revision", revision
+    if digest := field("snapshotDigest"):
+        yield "Snapshot digest", digest
 
 
 def _surface_notes(surface: dict[str, Any]) -> str:
@@ -866,7 +864,7 @@ def build_report_markdown(
         ),
         "",
         f"- Scan mode: {coverage['mode']}",
-        *_target_scope_lines(target),
+        *(f"- {label}: {value}" for label, value in _target_fields(target, _text)),
         f"- Included paths: {', '.join(include_paths) or 'none'}",
         f"- Excluded paths: {', '.join(exclude_paths) or 'none'}",
     ]
@@ -1092,6 +1090,10 @@ def build_html_projection(
         if scan["status"] != "completed":
             summary += ". The scan stopped before completing its review."
     meta = " · ".join(escape(scan[key]) for key in ("id", "status", "completedAt"))
+    target = "".join(
+        f"<dt>{label}</dt><dd>{value}</dd>"
+        for label, value in _target_fields(scan["target"], escape)
+    )
     rows: list[str] = []
     details: list[str] = []
     for index, finding in enumerate(items, start=1):
@@ -1134,7 +1136,7 @@ def build_html_projection(
 <style>{_HTML_EXPORT_STYLE}</style>
 </head>
 <body>
-<header><h1>{heading}</h1><p>{meta}</p>
+<header><h1>{heading}</h1><p>{meta}</p><dl>{target}</dl>
 <p>This sealed snapshot excludes triage status and detailed review coverage.</p><p>{summary}</p></header>
 {warnings}
 <table>
