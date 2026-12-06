@@ -89,64 +89,62 @@ def patch_artifact_preview(
 
 
 def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
+    first = next(lines, b"")
+    mail = bool(_FORMAT_PATCH_FROM.fullmatch(first))
     additions = deletions = files = remaining = 0
-    mail_start = None
-    separator = None
-    signature = git_header = False
-    for index, (raw, following) in enumerate(pairwise(chain(lines, [b""]))):
-        if (index == 0 or mail_start is not None) and _FORMAT_PATCH_FROM.fullmatch(raw):
-            mail_start = (additions, deletions, files)
-            separator = None
-            signature = git_header = False
-            remaining = 0
-            continue
+    added = removed = 0
+    git_header = pending_file = False
+    for raw, following in pairwise(chain([first], lines, [b""])):
         line = raw.rstrip(b"\r\n")
-        if mail_start is not None and separator != "body":
-            # Discard quoted examples when the generated diffstat ends the message.
-            if line == b"---":
-                separator = "stat"
-            elif separator and line.startswith(b" "):
-                if re.match(rb" [0-9]+ files? changed(?:,|$)", line):
-                    separator = "summary"
-            elif separator == "summary" and not line and following.startswith(b"diff --git "):
-                additions, deletions, files = mail_start
-                separator = "body"
-                signature = False
-            else:
-                separator = None
-        if signature:
-            continue
         if line.startswith(b"diff --git "):
-            remaining = 0
             git_header = True
-            if mail_start is None or re.match(_GIT_FILE_METADATA, following):
-                files += 1
-            continue
-        if remaining <= 0 and line.startswith((b"--- ", b"+++ ")):
-            if not git_header and line.startswith(b"--- ") and following.startswith(b"+++ "):
-                files += 1
-            git_header = False
-            continue
-        if mail_start is not None and files == mail_start[2]:
-            continue
-        if hunk := _HUNK_HEADER.match(line):
-            git_header = False
             remaining = 0
-            with suppress(ValueError):
-                remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
+            pending_file = mail
+            files += not mail
             continue
         if remaining > 0:
             if line.startswith(b"\\"):
                 continue
+            added += line.startswith(b"+")
+            removed += line.startswith(b"-")
             remaining -= 1 if line.startswith((b"+", b"-")) else 2
-        elif mail_start is not None and line == b"-- ":
-            signature = True
+            # A commit message may quote a diff. Git applies complete hunks
+            # even before the generated diffstat or after a signature.
+            if not mail or remaining == 0:
+                files += pending_file
+                pending_file = False
+                additions += added
+                deletions += removed
+                added = removed = 0
             continue
-        elif not git_header or mail_start is not None:
+        if hunk := _HUNK_HEADER.match(line):
+            added = removed = 0
+            with suppress(ValueError):
+                remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
+        elif line.startswith(b"--- ") and following.startswith(b"+++ "):
+            if not git_header:
+                pending_file = mail
+                files += not mail
+        elif git_header and re.match(_GIT_FILE_METADATA, line):
+            if line.startswith(
+                (
+                    b"new mode ",
+                    b"new file mode ",
+                    b"deleted file mode ",
+                    b"rename to ",
+                    b"copy to ",
+                    b"GIT binary patch",
+                )
+            ):
+                files += pending_file
+                pending_file = False
+            continue
+        elif git_header and not mail and line.startswith((b"+", b"-")):
             # Legacy previews can contain changes immediately after a bare Git header.
+            additions += line.startswith(b"+")
+            deletions += line.startswith(b"-")
             continue
-        additions += line.startswith(b"+")
-        deletions += line.startswith(b"-")
+        git_header = False
     return {"additions": additions, "deletions": deletions, "fileCount": files}
 
 
