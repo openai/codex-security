@@ -632,7 +632,7 @@ lines.on("line", (line) => {
     [["app.ts"], "1 file"],
     [["app.ts", "other.ts"], "2 files"],
   ] as const)(
-    "reports %j as %s changed when a saved-finding patch fails",
+    "reports %j as %s changed in terminal and JSON patch errors",
     async (paths, count) => {
       await using fixture = await repositoryFixture();
       const outcome = await fixture.patch(["--scan", "scan-1"], {
@@ -643,12 +643,16 @@ lines.on("line", (line) => {
           return 1;
         },
       });
+      const message = `${count} changed.`;
       expect(outcome.status).toBe(2);
       expect(outcome.result).toMatchObject({
         ok: false,
-        error: { code: "PATCH_FAILED" },
+        error: {
+          code: "PATCH_FAILED",
+          message: expect.stringContaining(message),
+        },
       });
-      expect(outcome.stderr).toContain(`${count} changed.`);
+      expect(outcome.stderr).toContain(message);
     },
   );
 
