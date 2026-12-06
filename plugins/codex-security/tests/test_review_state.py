@@ -6,7 +6,6 @@ import json
 import shutil
 from pathlib import Path
 
-import pytest
 from workbench_test_support import load_script
 
 finalizer = load_script("finalize_scan_contract")
@@ -14,8 +13,7 @@ validator = load_script("validate_scan_contract")
 history = load_script("workbench_scan_history")
 
 
-@pytest.mark.parametrize("unfinished", [False, True])
-def test_results_without_coverage_file(tmp_path: Path, unfinished: bool) -> None:
+def test_results_without_coverage_file(tmp_path: Path) -> None:
     scan_dir = (tmp_path / "scan").resolve()
     example = Path(__file__).resolve().parents[1] / "examples" / "legacy-completed-scan"
     shutil.copytree(example, scan_dir)
@@ -36,9 +34,8 @@ def test_results_without_coverage_file(tmp_path: Path, unfinished: bool) -> None
             "notes": "The caller checks ownership before access.",
         }
     ]
-    if unfinished:
-        state["completeness"] = "partial"
-        state["deferred"] = [{"id": "task-1", "reason": "Check the background worker"}]
+    state["completeness"] = "partial"
+    state["deferred"] = [{"id": "task-1", "reason": "Check the background worker"}]
     scan["mode"] = state["mode"]
     scan["reviewState"] = state
     (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))

@@ -11,11 +11,13 @@ function attempt(pair: number, variant: Variant) {
     variant,
     elapsedMs: 100,
     startedAt: "2026-01-01T00:00:00.000Z",
-    advisoryBudgetMinutes: variant === "time-aware" ? 5 : null,
+    advisoryBudgetMinutes: null,
     promptSha256: null,
     usage: null,
   };
 }
+
+const emptyReport = gradeResult({ findings: [] }, createFixture());
 
 function completed(
   pair: number,
@@ -27,158 +29,146 @@ function completed(
     status: "completed",
     usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20 },
     report: {
-      ...gradeResult({ findings: [] }, createFixture()),
-      recall: 0.5,
-      foundCount: 1,
+      ...emptyReport,
       expectedCount: 2,
-      safeControlFindings: 0,
-      unmatchedFindings: [],
-      evidenceErrors: [],
       ...overrides,
     },
   };
 }
 
-test("pairs runs by identifier and reports time-aware minus baseline", () => {
-  const result = summarizeRuns([
-    completed(2, "time-aware", { recall: 1, foundCount: 2 }),
-    completed(1, "baseline"),
+test("treatment deltas include only completed pairs, while arm totals include orphans", () => {
+  const matched = { recall: 1, foundCount: 2 };
+  const unknown = {
+    findingIndex: 0,
+    title: "unmatched",
+    reason: "unknown source",
+  };
+  const { arms, paired } = summarizeRuns([
+    completed(2, "time-aware", matched),
+    completed(3, "baseline", matched),
+    completed(1, "baseline", { recall: 0.5, foundCount: 1 }),
     completed(2, "baseline"),
     {
       ...completed(1, "time-aware", {
-        recall: 0,
-        foundCount: 0,
-        safeControlFindings: 1,
-        unmatchedFindings: [
-          { findingIndex: 0, title: "unmatched", reason: "unknown source" },
-        ],
+        safeControlFindings: 3,
+        unmatchedFindings: [unknown],
         evidenceErrors: [
           { reason: "bad source" },
           { reason: "missing evidence" },
         ],
       }),
       elapsedMs: 300,
+      usage: { input_tokens: 180, cached_input_tokens: 60, output_tokens: 60 },
     },
   ]);
-  assert.equal(result.arms.baseline.attempted, 2);
-  assert.equal(result.arms.baseline.successRate, 1);
-  assert.equal(result.arms["time-aware"].meanElapsedMs, 200);
-  assert.equal(result.arms["time-aware"].meanRecall, 0.5);
-  assert.equal(result.arms["time-aware"].foundCount, 2);
-  assert.equal(result.arms["time-aware"].expectedCount, 4);
-  assert.equal(result.arms["time-aware"].safeControlFindings, 1);
-  assert.equal(result.arms["time-aware"].unmatchedFindings, 1);
-  assert.equal(result.arms["time-aware"].evidenceErrors, 2);
-  assert.equal(result.paired.completedPairs, 2);
-  assert.equal(result.paired.excludedPairs, 0);
-  assert.equal(result.paired.meanDelta.recall, 0);
-  assert.equal(result.paired.meanDelta.elapsedMs, 100);
-  assert.equal(result.paired.meanDelta.safeControlFindings, 0.5);
-  assert.equal(result.paired.meanDelta.evidenceErrors, 1);
-});
-
-test("shows failures and missing arms alongside completed-pair improvements", () => {
-  const result = summarizeRuns([
-    completed(1, "baseline"),
-    completed(1, "time-aware", { recall: 1, foundCount: 2 }),
-    completed(2, "baseline"),
-    {
-      ...attempt(2, "time-aware"),
-      status: "failed",
-      error: "scan failed",
-      elapsedMs: 900,
+  assert.equal(arms.baseline.foundCount, 3);
+  assert.partialDeepStrictEqual(arms["time-aware"], {
+    attempted: 2,
+    successRate: 1,
+    meanElapsedMs: 200,
+    meanRecall: 0.5,
+    foundCount: 2,
+    expectedCount: 4,
+    safeControlFindings: 3,
+    unmatchedFindings: 1,
+    evidenceErrors: 2,
+    usage: {
+      input_tokens: 280,
+      cached_input_tokens: 100,
+      output_tokens: 80,
+      total_tokens: 360,
+      missingUsageRuns: 0,
     },
-    completed(3, "baseline"),
-  ]);
-  assert.equal(result.arms["time-aware"].attempted, 2);
-  assert.equal(result.arms["time-aware"].completed, 1);
-  assert.equal(result.arms["time-aware"].failed, 1);
-  assert.equal(result.arms["time-aware"].successRate, 0.5);
-  assert.equal(result.arms["time-aware"].meanElapsedMs, 500);
-  assert.equal(result.arms["time-aware"].meanRecall, 1);
-  assert.equal(result.paired.totalPairs, 3);
-  assert.equal(result.paired.completedPairs, 1);
-  assert.equal(result.paired.excludedPairs, 2);
-  assert.equal(result.paired.meanDelta.recall, 0.5);
-  assert.equal(result.arms["time-aware"].usage.input_tokens, null);
-  assert.equal(result.arms["time-aware"].usage.total_tokens, null);
-  assert.equal(result.arms["time-aware"].usage.missingUsageRuns, 1);
-});
-
-test("cached input tokens are a subset and never added to total tokens", () => {
-  const result = summarizeRuns([
-    completed(1, "baseline"),
-    {
-      ...completed(1, "time-aware"),
-      usage: { input_tokens: 150, cached_input_tokens: 80, output_tokens: 40 },
-    },
-  ]);
-  assert.deepEqual(result.arms.baseline.usage, {
-    input_tokens: 100,
-    cached_input_tokens: 40,
-    output_tokens: 20,
-    total_tokens: 120,
-    missingUsageRuns: 0,
   });
-  assert.equal(result.paired.meanDelta.input_tokens, 50);
-  assert.equal(result.paired.meanDelta.cached_input_tokens, 40);
-  assert.equal(result.paired.meanDelta.output_tokens, 20);
-  assert.equal(result.paired.meanDelta.total_tokens, 70);
-});
-
-test("missing usage remains unknown without discarding completed pairs", () => {
-  const result = summarizeRuns([
-    completed(1, "baseline"),
-    { ...completed(1, "time-aware"), usage: null },
-    completed(2, "baseline"),
-    completed(2, "time-aware"),
-  ]);
-  assert.equal(result.arms["time-aware"].usage.input_tokens, null);
-  assert.equal(result.arms["time-aware"].usage.cached_input_tokens, null);
-  assert.equal(result.arms["time-aware"].usage.output_tokens, null);
-  assert.equal(result.arms["time-aware"].usage.total_tokens, null);
-  assert.equal(result.arms["time-aware"].usage.missingUsageRuns, 1);
-  assert.equal(result.paired.completedPairs, 2);
-  assert.equal(result.paired.meanDelta.total_tokens, null);
-  assert.equal(result.paired.meanDelta.recall, 0);
-});
-
-test("a missing cache count does not hide known input and output totals", () => {
-  const result = summarizeRuns([
-    {
-      ...completed(1, "baseline"),
-      usage: { input_tokens: 100, output_tokens: 20 },
+  assert.partialDeepStrictEqual(paired, {
+    totalPairs: 3,
+    completedPairs: 2,
+    excludedPairs: 1,
+    meanDelta: {
+      recall: 0.25,
+      elapsedMs: 100,
+      foundCount: 0.5,
+      safeControlFindings: 1.5,
+      unmatchedFindings: 0.5,
+      evidenceErrors: 1,
+      input_tokens: 40,
+      cached_input_tokens: 10,
+      output_tokens: 20,
+      total_tokens: 60,
     },
-  ]);
-  assert.equal(result.arms.baseline.usage.input_tokens, 100);
-  assert.equal(result.arms.baseline.usage.cached_input_tokens, null);
-  assert.equal(result.arms.baseline.usage.total_tokens, 120);
-  assert.equal(result.arms.baseline.usage.missingUsageRuns, 1);
+  });
 });
 
-test("empty and entirely failed arms have no measured quality or deltas", () => {
-  const empty = summarizeRuns([]);
-  assert.equal(empty.arms.baseline.attempted, 0);
-  assert.equal(empty.arms.baseline.successRate, null);
-  assert.equal(empty.arms.baseline.meanElapsedMs, null);
-  assert.equal(empty.arms.baseline.usage.total_tokens, null);
-  assert.equal(empty.paired.totalPairs, 0);
-  assert.equal(empty.paired.meanDelta.recall, null);
-  const failed = summarizeRuns([
-    { ...attempt(1, "baseline"), status: "failed", error: "scan failed" },
+test("a failed run contributes known tokens and latency, and an unmetered success contributes recall", () => {
+  const { arms, paired } = summarizeRuns([
+    completed(1, "baseline"),
     {
-      ...attempt(1, "time-aware"),
+      ...completed(1, "time-aware", { recall: 1, foundCount: 2 }),
+      usage: null,
+    },
+    completed(2, "baseline", { recall: 0.5, foundCount: 1 }),
+    completed(2, "time-aware"),
+    {
+      ...attempt(3, "baseline"),
       status: "failed",
       error: "scan failed",
-      elapsedMs: 200,
+      elapsedMs: 700,
+      usage: { input_tokens: 10, output_tokens: 5 },
     },
+    completed(3, "time-aware"),
   ]);
-  assert.equal(failed.arms.baseline.successRate, 0);
-  assert.equal(failed.arms.baseline.meanRecall, null);
-  assert.equal(failed.arms.baseline.safeControlFindings, null);
-  assert.equal(failed.paired.completedPairs, 0);
-  assert.equal(failed.paired.excludedPairs, 1);
-  assert.equal(failed.paired.meanDelta.elapsedMs, null);
+  assert.partialDeepStrictEqual(arms.baseline, {
+    attempted: 3,
+    completed: 2,
+    failed: 1,
+    successRate: 2 / 3,
+    meanElapsedMs: 300,
+    meanRecall: 0.25,
+    expectedCount: 4,
+    usage: {
+      input_tokens: 210,
+      cached_input_tokens: null,
+      output_tokens: 45,
+      total_tokens: 255,
+      missingUsageRuns: 1,
+    },
+  });
+  assert.deepEqual(arms["time-aware"].usage, {
+    input_tokens: null,
+    cached_input_tokens: null,
+    output_tokens: null,
+    total_tokens: null,
+    missingUsageRuns: 1,
+  });
+  assert.partialDeepStrictEqual(paired, {
+    completedPairs: 2,
+    excludedPairs: 1,
+    meanDelta: { recall: 0.25, elapsedMs: 0, total_tokens: null },
+  });
+});
+
+test("an empty arm and an entirely failed arm have distinct success rates and no measured quality", () => {
+  const { arms, paired } = summarizeRuns([
+    { ...attempt(1, "time-aware"), status: "failed", error: "scan failed" },
+  ]);
+  assert.partialDeepStrictEqual(arms.baseline, {
+    attempted: 0,
+    successRate: null,
+    meanElapsedMs: null,
+    usage: { total_tokens: null },
+  });
+  assert.partialDeepStrictEqual(arms["time-aware"], {
+    successRate: 0,
+    meanRecall: null,
+    safeControlFindings: null,
+    usage: { total_tokens: null, missingUsageRuns: 1 },
+  });
+  assert.partialDeepStrictEqual(paired, {
+    completedPairs: 0,
+    excludedPairs: 1,
+    meanDelta: { recall: null, elapsedMs: null },
+  });
+  assert.equal(summarizeRuns([]).paired.totalPairs, 0);
 });
 
 test("duplicate arms cannot silently bias results", () => {

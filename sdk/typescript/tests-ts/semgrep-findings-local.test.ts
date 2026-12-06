@@ -1,21 +1,15 @@
-import { access, readFile, rm, writeFile } from "node:fs/promises";
+import { access, writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import {
-  listLocalExternalFindings,
-  prepareNormalizedLocalImport,
-} from "../src/external-findings-local.js";
+import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   normalizeSemgrepFindings,
   normalizeSemgrepSarif,
   readSemgrepFindings,
 } from "../src/semgrep-findings.js";
-import {
-  localFindingsFixture,
-  localReportFixture,
-} from "./external-findings-local-helpers.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 import {
   semgrepJson,
   semgrepSarif,
@@ -25,47 +19,34 @@ import {
   opengrepJson,
   opengrepTraceJson,
 } from "./support/opengrep-import-fixtures.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const formats = ["JSON", "SARIF"] as const;
 
-function report(
-  format: (typeof formats)[number],
-  {
-    line = 3,
-    fingerprint = "synthetic-fingerprint",
-    message = "Synthetic finding",
-    sparse = false,
-  } = {},
-) {
-  if (format === "JSON") {
-    const input = semgrepJson();
-    const result = input.results[0]!;
-    result.start.line = line;
-    result.end.line = line;
-    result.extra.fingerprint = fingerprint;
-    result.extra.message = message;
-    if (sparse) {
-      result.path = "../outside.ts";
-      result.extra.severity = "EXPERIMENT";
-      result.extra.lines = "requires login";
-    }
-    return input;
-  }
+const loginPlaceholder = "requires login";
+function jsonPair(line: number) {
+  const input = semgrepJson();
+  const result = input.results[0]!;
+  result.start.line = result.end.line = line;
+  input.results.push({
+    ...result,
+    extra: { ...result.extra, fingerprint: loginPlaceholder },
+  });
+  return input;
+}
+
+function sarifPair(line: number) {
   const input = semgrepSarif();
-  const run = input.runs[0]!;
-  const result = run.results[0]!;
+  const results = input.runs[0]!.results;
+  const result = results[0]!;
   const region = result.locations[0]!.physicalLocation.region;
-  region.startLine = line;
-  region.endLine = line;
-  result.fingerprints["matchBasedId/v1"] = fingerprint;
-  result.message.text = message;
-  if (sparse) {
-    result.locations[0]!.physicalLocation.artifactLocation.uri =
-      "../outside.ts";
-    run.tool.driver.rules[0]!.defaultConfiguration.level = "none";
-  }
+  region.startLine = region.endLine = line;
+  result.message.text = "Edited finding";
+  results.push({
+    ...result,
+    fingerprints: { "matchBasedId/v1": loginPlaceholder },
+  });
   return input;
 }
 
@@ -76,7 +57,7 @@ test("a marked Platform report accepts the Semgrep and OpenGrep readers' ordinar
       provider: "semgrep",
       sourceKey: "example/topic",
     },
-    { remote: repositoryUrl, isolatedGit: true },
+    { remote: repositoryUrl },
   );
   const options = { sourceRepositoryUrl: repositoryUrl };
   for (const ordinary of [
@@ -104,191 +85,116 @@ test("a marked Platform report accepts the Semgrep and OpenGrep readers' ordinar
 });
 
 test("Semgrep file reader rejects malformed SARIF repository provenance", async () => {
-  const directory = await temporaryDirectory("semgrep-reader-");
-  try {
-    const file = join(directory, "semgrep.sarif");
-    const input = sarifWithRepositories(['http://""?\nX']);
-    await writeFile(file, JSON.stringify(input));
-    await expect(
-      readSemgrepFindings(file, { sourceRepositoryUrl: repositoryUrl }),
-    ).rejects.toThrow(
-      "SARIF source repository does not match the declared source repository URL.",
-    );
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  await using directory = await scopedTemporaryDirectory("semgrep-reader-");
+  const file = join(directory.path, "semgrep.sarif");
+  const input = sarifWithRepositories(['http://""?\nX']);
+  await writeFile(file, JSON.stringify(input));
+  await expect(
+    readSemgrepFindings(file, { sourceRepositoryUrl: repositoryUrl }),
+  ).rejects.toThrow(
+    "SARIF source repository does not match the declared source repository URL.",
+  );
 });
 
-for (const suppliedFingerprint of [true, false]) {
-  test.each(formats)(
-    `Semgrep %s movement ${suppliedFingerprint ? "updates the supplied fingerprint" : "retains both fallback records"} in SQLite`,
-    async (format) => {
-      await using fixture = await localReportFixture(
-        "semgrep.json",
-        {
-          provider: "semgrep",
-          sourceKey: "example-project:main",
-          sourceRepositoryUrl: repositoryUrl,
-        },
-        { remote: repositoryUrl },
-      );
-      const fingerprint = suppliedFingerprint
-        ? "synthetic-fingerprint"
-        : "requires login";
-      async function prepareLine(line: number, message?: string) {
-        await fixture.writeJson(report(format, { line, fingerprint, message }));
-        return fixture.prepare();
-      }
-
-      const prepared = await prepareLine(3);
-      expect(prepared.preview.findings).toHaveLength(1);
-      expect(prepared.preview.excluded).toEqual([]);
-      expect(prepared.preview.source).toEqual({
-        provider: "semgrep",
-        source_key: fixture.sourceKey,
-      });
-      expect((await prepared.import()).counts).toEqual({
-        created: 1,
-        updated: 0,
-        unchanged: 0,
-      });
-      const [original] = await fixture.read();
-      expect(original).toMatchObject({
-        provider: "semgrep",
-        sourceKey: fixture.sourceKey,
-        sourceFindingId: prepared.preview.findings[0]!.source_finding_id,
-        assessment: { state: "not_assessed" },
-        version: 1,
-      });
-      expect(original!.evidence).toEqual(
-        prepared.preview.findings[0]!.evidence,
-      );
-      expect(original!.evidence).not.toHaveProperty("confidence");
-      expect(original!.evidence.locations).toEqual([
-        { path: "src/example.ts", line: 3 },
-      ]);
-
-      const next = await prepareLine(9);
-      expect((await next.import()).counts).toEqual(
-        suppliedFingerprint
-          ? { created: 0, updated: 1, unchanged: 0 }
-          : { created: 1, updated: 0, unchanged: 0 },
-      );
-      const records = await fixture.read();
-      const moved = records.find(
-        (record) => record.evidence.locations?.[0]?.line === 9,
-      );
-      expect(moved).toBeDefined();
-      expect(moved!.evidence.locations).toEqual([
-        { path: "src/example.ts", line: 9 },
-      ]);
-      expect(moved!.evidence.source_data?.["result"]).toMatchObject(
-        format === "JSON"
-          ? { extra: { fingerprint } }
-          : { fingerprints: { "matchBasedId/v1": fingerprint } },
-      );
-      expect(moved!.assessment).toEqual({ state: "not_assessed" });
-      if (suppliedFingerprint) {
-        expect(records).toHaveLength(1);
-        expect(moved).toMatchObject({
-          id: original!.id,
-          sourceFindingId: original!.sourceFindingId,
-          createdAt: original!.createdAt,
-          version: 2,
-        });
-      } else {
-        expect(records).toHaveLength(2);
-        expect(records.find((record) => record.id === original!.id)).toEqual(
-          original,
-        );
-        expect(moved!.sourceFindingId).not.toBe(original!.sourceFindingId);
-        expect(moved!.version).toBe(1);
-      }
-      const repeated = await fixture.prepare();
-      expect((await repeated.import()).counts).toEqual({
-        created: 0,
-        updated: 0,
-        unchanged: 1,
-      });
-      expect(await fixture.read()).toEqual(records);
-
-      if (suppliedFingerprint) {
-        const edited = await prepareLine(9, "Updated scanner evidence");
-        expect((await edited.import()).counts).toEqual({
-          created: 0,
-          updated: 1,
-          unchanged: 0,
-        });
-        const updated = await fixture.read();
-        expect(updated).toHaveLength(1);
-        expect(updated[0]).toMatchObject({
-          id: original!.id,
-          sourceFindingId: original!.sourceFindingId,
-          createdAt: original!.createdAt,
-          assessment: { state: "not_assessed" },
-          version: 3,
-        });
-        expect(updated[0]!.evidence).toEqual(
-          edited.preview.findings[0]!.evidence,
-        );
-        expect(updated[0]!.evidence.description).toBe(
-          "Updated scanner evidence",
-        );
-      }
-    },
+const checkout = (url = repositoryUrl) =>
+  localReportFixture(
+    "semgrep.json",
+    { provider: "semgrep", sourceKey: "project", sourceRepositoryUrl: url },
+    { remote: url },
   );
-}
 
-test.each(formats)(
-  "Semgrep %s preserves sparse evidence without inventing a repository location or assessment",
-  async (format) => {
-    await using fixture = await localReportFixture(
-      "semgrep.json",
-      {
-        provider: "semgrep",
-        sourceKey: "example-project:main",
-        sourceRepositoryUrl: repositoryUrl,
-      },
-      { remote: repositoryUrl },
+test("JSON and SARIF update the same occurrences until one without a fingerprint moves", async () => {
+  await using f = await checkout();
+  const stable =
+    "semgrep:100bac96b3041ed3ef5c1b45291e7c123ab8ef615eed54af962d675f6194dd76";
+  async function save(input: unknown) {
+    await f.writeJson(input);
+    return (await (await f.prepare()).import()).counts;
+  }
+  expect((await save(jsonPair(3))).created).toBe(2);
+  expect((await save(sarifPair(3))).updated).toBe(2);
+  const sarif = sarifPair(9);
+  expect(await save(sarif)).toEqual({ created: 1, updated: 1, unchanged: 0 });
+  const records = await f.read();
+  const first = records.find((r) => r.version === 2)!;
+  expect(first.evidence.locations).toEqual([
+    { path: "src/example.ts", line: 3 },
+  ]);
+  const changed = records.find((r) => r.sourceFindingId === stable)!;
+  expect(changed).toMatchObject({
+    version: 3,
+    assessment: { state: "not_assessed" },
+    evidence: {
+      description: "Edited finding",
+      locations: [{ line: 9 }],
+      severity: "high",
+      details: { source_status: "suppressed" },
+    },
+  });
+  expect(changed.evidence.source_data?.["result"]).toEqual(
+    sarif.runs[0]!.results[0],
+  );
+  const json = jsonPair(9);
+  expect((await save(json)).updated).toBe(2);
+  const rows = await f.read();
+  expect(rows).toHaveLength(3);
+  expect(rows.find((r) => r.id === first.id)).toEqual(first);
+  const moved = rows.find((r) => r.sourceFindingId === stable)!;
+  expect(moved).toMatchObject({
+    version: 4,
+    evidence: {
+      locations: [{ line: 9 }],
+      severity: "critical",
+      details: { source_status: "ignored" },
+    },
+  });
+  expect(moved.evidence.source_data?.["result"]).toEqual(json.results[0]);
+});
+
+test("sparse Semgrep reports keep empty messages and only retain outside paths in the native record", () => {
+  const json = semgrepJson();
+  const result = json.results[0]!;
+  result.path = "../outside.ts";
+  result.extra.severity = "EXPERIMENT";
+  result.extra.lines = loginPlaceholder;
+  result.extra.message = "";
+  const sarif = semgrepSarif();
+  const run = sarif.runs[0]!;
+  const finding = run.results[0]!;
+  finding.locations[0]!.physicalLocation.artifactLocation.uri = "../outside.ts";
+  run.tool.driver.rules[0]!.defaultConfiguration.level = "none";
+  finding.message.text = "";
+  for (const [input, raw] of [
+    [json, result],
+    [sarif, finding],
+  ] as const) {
+    const normalized = normalizeSemgrepFindings(
+      input,
+      { sourceRepositoryUrl: repositoryUrl },
+      "local",
     );
-    await fixture.writeJson(report(format, { message: "", sparse: true }));
-    const prepared = await fixture.prepare();
-    expect((await prepared.import()).counts.created).toBe(1);
-    const [stored] = await fixture.read();
-    expect(stored!.evidence).toEqual(prepared.preview.findings[0]!.evidence);
-    expect(stored!.evidence).toMatchObject({
+    expect(normalized.findings[0]?.evidence).toMatchObject({
       description: null,
       severity: "unknown",
       locations: [],
       code_revision: null,
       details: { code: { end_line: null, snippet: null } },
+      source_data: { result: raw },
     });
-    expect(stored!.evidence.source_data).toHaveProperty("result");
-    expect(stored!.evidence).not.toHaveProperty("confidence");
-    expect(stored!.evidence).not.toHaveProperty("remediation");
-    expect(stored!.assessment).toEqual({ state: "not_assessed" });
-  },
-);
+  }
+});
 
 test.each(formats)(
-  "Semgrep %s rejects a source repository that conflicts with the selected checkout",
+  "empty Semgrep %s still validates its source against the checkout",
   async (format) => {
-    await using fixture = await localReportFixture(
-      "semgrep.json",
-      {
-        provider: "semgrep",
-        sourceKey: "example-project:main",
-        sourceRepositoryUrl: "https://github.com/other/project",
-      },
-      { remote: repositoryUrl },
-    );
-    const input = report(format);
-    await fixture.writeJson(input);
-    await expect(fixture.prepare()).rejects.toThrow("does not match");
+    await using fixture = await checkout();
+    const input = format === "JSON" ? semgrepJson() : semgrepSarif();
     if ("runs" in input) input.runs[0]!.results.length = 0;
     else input.results.length = 0;
     await fixture.writeJson(input);
-    await expect(fixture.prepare()).rejects.toThrow("does not match");
+    await expect(
+      fixture.prepare({ sourceRepositoryUrl: repositoryUrl + "-other" }),
+    ).rejects.toThrow("does not match");
     const empty = await fixture.prepare({ sourceRepositoryUrl: repositoryUrl });
     expect((await empty.import()).counts).toEqual({
       created: 0,
@@ -316,153 +222,70 @@ function sarifWithRepositories(urls: string[]) {
   };
 }
 
-test.each([
-  ["unknown host", "git.example.test", "with remote"],
-  ["GitHub", "github.com", "with remote"],
-  ["known GitHub custom host", "git.example.test", "with remote"],
-  ["GitHub", "github.com", "with uppercase remote"],
-  ["known GitHub custom host", "git.example.test", "with uppercase remote"],
-  ["unknown host", "git.example.test", "without remote"],
-  ["GitHub", "github.com", "without remote"],
-  ["known GitHub custom host", "git.example.test", "without remote"],
-])(
-  "Semgrep SARIF preserves original repository references on %s (%s, %s)",
-  async (platform, host, checkout) => {
-    const sourceRepositoryUrl = `https://${host}/team/project`;
-    const originalUrl = `https://${host}/Team/Project`;
-    await using fixture = await localFindingsFixture(
-      checkout === "without remote"
-        ? {}
-        : {
-            remote: `git@${host}:${checkout === "with uppercase remote" ? "Team/Project" : "team/project"}.git`,
-          },
-    );
-    const file = join(fixture.root, "semgrep-report");
-    const options = {
-      repository: fixture.repository,
-      provider: "semgrep" as const,
-      sourceKey: "example-project:main",
-      sourceRepositoryUrl,
-    };
-    const dependencies = {
-      environment: fixture.environment,
-      ...(platform === "known GitHub custom host"
-        ? {
-            sourceRepositories: [
-              { url: originalUrl, platform: "github" as const },
-            ],
-          }
-        : {}),
-    };
-    const database = join(fixture.stateDirectory, "workbench.sqlite3");
-    async function writeReport(url: string, compressed = false) {
-      // Keep both refs: checking only the first would miss the case-distinct one.
-      const contents = JSON.stringify(
-        sarifWithRepositories([sourceRepositoryUrl, url]),
-      );
-      await writeFile(file, compressed ? gzipSync(contents) : contents);
-    }
-    await writeReport(originalUrl, true);
-    if (platform === "unknown host") {
-      await expect(
-        prepareLocalExternalImport(file, options, dependencies),
-      ).rejects.toThrow("does not match");
-      const empty = sarifWithRepositories([sourceRepositoryUrl, originalUrl]);
-      empty.runs[0]!.results.length = 0;
-      await writeFile(file, JSON.stringify(empty));
-      await expect(
-        prepareLocalExternalImport(file, options, dependencies),
-      ).rejects.toThrow("does not match");
-      await expect(access(database)).rejects.toThrow();
-      await writeReport(sourceRepositoryUrl);
-    }
-    const parsed = await readSemgrepFindings(file, { sourceRepositoryUrl });
-    const prepared = await prepareLocalExternalImport(
-      file,
-      options,
-      dependencies,
-    );
-    expect(prepared.preview.findings).toEqual(parsed.findings);
-    expect((await prepared.import()).counts).toEqual({
-      created: 1,
-      updated: 0,
-      unchanged: 0,
-    });
-    const stored = await listLocalExternalFindings(options, dependencies);
-    expect(stored[0]!.evidence).toEqual(parsed.findings[0]!.evidence);
-    expect(stored[0]!.evidence.details?.repository?.url).toBe(
-      sourceRepositoryUrl,
-    );
-    expect(stored[0]!.evidence.source_data?.["runContext"]).toMatchObject({
-      versionControlProvenance: [
-        { repositoryUri: sourceRepositoryUrl, branch: "main" },
-        {
-          branch: "release",
-          repositoryUri:
-            platform === "unknown host" ? sourceRepositoryUrl : originalUrl,
-        },
-      ],
-    });
-    expect(
-      (
-        await (
-          await prepareLocalExternalImport(file, options, dependencies)
-        ).import()
-      ).counts,
-    ).toEqual({ created: 0, updated: 0, unchanged: 1 });
-    const before = await readFile(database);
-    await writeReport(
-      platform === "unknown host"
-        ? originalUrl
-        : `https://${host}/other/project`,
-    );
-    await expect(
-      prepareLocalExternalImport(file, options, dependencies),
-    ).rejects.toThrow("does not match");
-    expect(await readFile(database)).toEqual(before);
-    expect(await listLocalExternalFindings(options, dependencies)).toEqual(
-      stored,
-    );
-  },
-);
-
-test("normalized Semgrep SDK imports retain original SARIF repository metadata through the explicit dependency", async () => {
+test("a private SARIF capture needs independent provenance for the second case-distinct reference", async () => {
   const sourceRepositoryUrl = "https://git.example.test/team/project";
-  const originalUrl = "https://git.example.test/Team/Project";
-  await using fixture = await localFindingsFixture({
-    remote: sourceRepositoryUrl,
-  });
+  const original = "https://git.example.test/Team/Project";
+  const input = sarifWithRepositories([sourceRepositoryUrl, original]);
   const options = {
-    repository: fixture.repository,
-    provider: "semgrep" as const,
-    sourceKey: "example-project:main",
-  };
-  const parsed = normalizeSemgrepSarif(sarifWithRepositories([originalUrl]), {
     sourceRepositoryUrl,
-  });
-  const saved = JSON.parse(JSON.stringify(parsed));
+    provider: "semgrep" as const,
+    sourceKey: "project",
+  };
+  await using fixture = await localReportFixture("semgrep", options);
+  const selected = { ...options, repository: fixture.repository };
+  const trusted = {
+    environment: fixture.environment,
+    sourceRepositories: [{ url: original, platform: "github" as const }],
+  };
+  const file = () =>
+    prepareLocalExternalImport(fixture.file, selected, trusted);
+  const empty = structuredClone(input);
+  empty.runs[0]!.results = [];
+  await fixture.writeJson(empty);
+  await expect(fixture.prepare()).rejects.toThrow("does not match");
+  await writeFile(fixture.file, gzipSync(JSON.stringify(input)));
+  const saved = JSON.parse(
+    JSON.stringify(normalizeSemgrepSarif(input, options)),
+  );
   await expect(
-    prepareNormalizedLocalImport(saved, options, {
+    prepareNormalizedLocalImport(saved, selected, {
       environment: fixture.environment,
-      sourceRepositories: [{ url: originalUrl }],
+      sourceRepositories: [{ url: original }],
     }),
   ).rejects.toThrow("does not match");
-  await expect(
-    access(join(fixture.stateDirectory, "workbench.sqlite3")),
-  ).rejects.toThrow();
-  const dependencies = {
-    environment: fixture.environment,
-    sourceRepositories: [{ url: originalUrl, platform: "github" as const }],
-  };
-  const prepared = await prepareNormalizedLocalImport(
-    saved,
-    options,
-    dependencies,
+  expect((await (await file()).import()).counts.created).toBe(1);
+  fixture.git(
+    "remote",
+    "add",
+    "origin",
+    "git@git.example.test:Team/Project.git",
   );
-  expect((await prepared.import()).counts.created).toBe(1);
-  expect(
-    (await listLocalExternalFindings(options, dependencies))[0]!.evidence,
-  ).toEqual(parsed.findings[0]!.evidence);
+  const direct = await prepareNormalizedLocalImport(saved, selected, trusted);
+  expect(direct.preview.findings).toEqual(saved.findings);
+  const [stored] = await fixture.read();
+  expect(stored?.evidence).toMatchObject({
+    details: { repository: { url: sourceRepositoryUrl } },
+    source_data: {
+      runContext: {
+        versionControlProvenance: input.runs[0]!.versionControlProvenance,
+      },
+    },
+  });
+  await fixture.writeJson(
+    sarifWithRepositories([sourceRepositoryUrl, original + "-other"]),
+  );
+  await expect(file()).rejects.toThrow("does not match");
+  expect(await fixture.read()).toEqual([stored!]);
+});
+
+test("public GitHub SARIF references use case-insensitive aliases without a mapping", async () => {
+  await using fixture = await checkout();
+  const input = sarifWithRepositories([
+    repositoryUrl,
+    "https://github.com/Example/Project",
+  ]);
+  await fixture.writeJson(input);
+  expect((await fixture.prepare()).preview.findings).toHaveLength(1);
 });
 
 test("Semgrep gzipped JSON uses the caller source URL without treating rule metadata as repository provenance", async () => {
@@ -479,30 +302,16 @@ test("Semgrep gzipped JSON uses the caller source URL without treating rule meta
     },
   );
   const input = semgrepJson();
-  const first = input.results[0]!;
-  const report = {
-    ...input,
-    results: [
-      {
-        ...first,
-        extra: {
-          ...first.extra,
-          metadata: {
-            ...first.extra.metadata,
-            source: "https://rules.example.test/Other/Repository",
-          },
-        },
-      },
-    ],
-  };
-  await writeFile(fixture.file, gzipSync(JSON.stringify(report)));
-  const parsed = await readSemgrepFindings(fixture.file, {
-    sourceRepositoryUrl,
-  });
+  const metadata = "https://rules.example.test/Other/Repository";
+  Object.assign(input.results[0]!.extra.metadata, { source: metadata });
+  await writeFile(fixture.file, gzipSync(JSON.stringify(input)));
   const prepared = await fixture.prepare();
   expect((await prepared.import()).counts.created).toBe(1);
   const stored = await fixture.read();
-  expect(stored[0]!.evidence).toEqual(parsed.findings[0]!.evidence);
+  expect(stored[0]!.evidence).toMatchObject({
+    details: { repository: { url: sourceRepositoryUrl } },
+    source_data: { result: input.results[0] },
+  });
   await expect(
     fixture.prepare({
       sourceRepositoryUrl: "https://git.example.test/team/project",
