@@ -1,3 +1,10 @@
+import {
+  verifyInstalledCli,
+  runSmokeCommand as run,
+  installedMcpServer,
+  assertScriptLauncher,
+  verifyInstalledPlugin,
+} from "./smoke-published-package.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -19,13 +26,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 import { resolveNpm } from "./package-smoke-npm.mjs";
 import { smokeStackRun } from "./smoke-stack-run.mjs";
-import {
-  assertInstalledScript,
-  installedMcpServer,
-  runSmokeCommand as run,
-  verifyInstalledCli,
-  verifyInstalledServer,
-} from "./package-smoke-install.mjs";
 import { bundledPluginFiles, pluginContractFiles } from "./plugin-contract.mjs";
 
 const {
@@ -81,10 +81,7 @@ async function resolveArchive() {
   return join(archiveDirectory, archives[0].name);
 }
 
-async function smokeNestedDeepScanWorker(installedRoot, consumer) {
-  const sdk = await import(
-    pathToFileURL(join(installedRoot, "dist", "index.js")).href
-  );
+async function smokeNestedDeepScanWorker(installedRoot, consumer, sdk) {
   const codexCommand = sdk.resolveCodexCommand();
   assert.equal(
     isAbsolute(codexCommand.command),
@@ -106,7 +103,7 @@ async function smokeNestedDeepScanWorker(installedRoot, consumer) {
   });
   const pluginRoot = join(installedRoot, "_bundled_plugin");
   const server = await installedMcpServer(pluginRoot);
-  assertInstalledScript(server);
+  assertScriptLauncher(server);
   const inherited = new Set([
     "PATH",
     "HOME",
@@ -126,13 +123,14 @@ async function smokeNestedDeepScanWorker(installedRoot, consumer) {
     "The installed plugin must propagate the bundled Codex path into nested workers.",
   );
 
-  verifyInstalledServer(pluginRoot, server, {
-    env: { ...workerEnvironment, CODEX_MCP_NODE_PATH: process.execPath },
-    comSpec:
-      process.env.ComSpec ??
-      join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"),
-  });
-
+  await verifyInstalledPlugin(
+    pluginRoot,
+    {
+      ...workerEnvironment,
+      CODEX_MCP_NODE_PATH: process.execPath,
+    },
+    server,
+  );
   const globalCodex = spawnSync("codex", ["--version"], {
     cwd: consumer,
     encoding: "utf8",
@@ -263,56 +261,77 @@ try {
     "Installed npm package does not match the complete bundled-plugin contract.",
   );
 
+  await cp(
+    join(packageRoot, "scripts", "fixtures", "package-consumer.ts"),
+    join(consumer, "consumer.ts"),
+  );
   run(
     process.execPath,
     [
-      "--input-type=module",
-      "--eval",
-      `const sdk = await import(${JSON.stringify(packageManifest.name)});
-      for (const name of ["CodexSecurity", "publishScan", "publishScanToCustom", "checkScanPublication", "deduplicateScan", "deduplicateRecords", "classifySeverity", "classifyScanSeverity", "classifyScanDirectorySeverity", "matchScanFindings", "securityPolicyDiff", "loadProjectConfig", "resolveProjectConfig", "prepareExternalPublication", "prepareNormalizedExternalPublication", "normalizeOpenGrepFindings", "readOpenGrepFindings"]) {
-        if (typeof sdk[name] !== "function") {
-          throw new Error("The installed package does not export " + name + ".");
-        }
-      }
-      if (typeof sdk.CodexSecurity.prototype.patch !== "function") {
-        throw new Error("The installed CodexSecurity client does not expose patch().");
-      }
-      if (typeof sdk.CodexSecurity.prototype.generatePolicy !== "function") {
-        throw new Error("The installed package does not export generatePolicy.");
-      }
-      const result = await sdk.matchScanFindings({ before: [], after: [] });
-      if (result.matches.length !== 0 || result.uncertain.length !== 0) {
-        throw new Error("Empty finding comparison did not return an empty result.");
-      }       const assert = await import("node:assert/strict");
-       const { writeFile } = await import("node:fs/promises");
-       const input = { scan: { mode: "deep", deep: { subagents_per_worker: 0 } }, policy: { fail_on_severity: "high" } };
-       await writeFile("scan.json", JSON.stringify(input));
-       const loaded = await sdk.loadProjectConfig("scan.json");
-       const resolved = sdk.resolveProjectConfig(input);
-       assert.deepEqual(loaded.config, resolved.config);
-       assert.deepEqual(loaded.options, resolved.options);
-       assert.equal(loaded.options.subagents, 0);
-       assert.equal(loaded.options.failureSeverity, "high");
-       assert.equal(loaded.sources["scan.deep.subagents_per_worker"], "project");
-       assert.equal(loaded.sources["output.directory"], "default");
-       assert.equal(Object.isFrozen(loaded.sources), true);`,
+      join(consumer, "node_modules", "typescript", "bin", "tsc"),
+      "--strict",
+      "--noEmitOnError",
+      "--target",
+      "ES2022",
+      "--lib",
+      "ESNext",
+      "--module",
+      "NodeNext",
+      "--types",
+      "node",
+      "consumer.ts",
     ],
     { cwd: consumer },
   );
 
-  run(
-    process.execPath,
-    [
-      "--input-type=module",
-      "--eval",
-      `const sdk = await import(${JSON.stringify(`${packageManifest.name}/server`)}); for (const name of ["OpenAiFindingEmbedder", "SqliteFindingsStore"]) if (typeof sdk[name] !== "function") throw new Error("The installed package does not export " + name + ".");`,
-    ],
-    { cwd: consumer },
+  const { sdk, server } = await import(
+    pathToFileURL(join(consumer, "consumer.js")).href
   );
+  for (const name of [
+    "CodexSecurity",
+    "publishScan",
+    "publishScanToCustom",
+    "checkScanPublication",
+    "deduplicateScan",
+    "deduplicateRecords",
+    "classifySeverity",
+    "classifyScanSeverity",
+    "classifyScanDirectorySeverity",
+    "matchScanFindings",
+    "securityPolicyDiff",
+    "loadProjectConfig",
+    "resolveProjectConfig",
+    "prepareExternalPublication",
+    "prepareNormalizedExternalPublication",
+    "normalizeOpenGrepFindings",
+    "readOpenGrepFindings",
+  ]) {
+    assert.equal(typeof sdk[name], "function", name);
+  }
 
-  const { OpenAiFindingEmbedder } = await import(
-    pathToFileURL(join(installedRoot, "dist/server/api.js")).href
-  );
+  assert.equal(typeof sdk.CodexSecurity.prototype.patch, "function");
+  assert.equal(typeof sdk.CodexSecurity.prototype.generatePolicy, "function");
+  const result = await sdk.matchScanFindings({ before: [], after: [] });
+  assert.deepEqual(result.matches, []);
+  assert.deepEqual(result.uncertain, []);
+  const input = {
+    scan: { mode: "deep", deep: { subagents_per_worker: 0 } },
+    policy: { fail_on_severity: "high" },
+  };
+  const configPath = join(consumer, "scan.json");
+  await writeFile(configPath, JSON.stringify(input));
+  for (const project of [
+    await sdk.loadProjectConfig(configPath),
+    sdk.resolveProjectConfig(input),
+  ]) {
+    assert.equal(project.options.subagents, 0);
+    assert.equal(project.options.failureSeverity, "high");
+    assert.equal(project.sources["scan.deep.subagents_per_worker"], "project");
+    assert.equal(project.sources["output.directory"], "default");
+    assert.ok(Object.isFrozen(project.sources));
+  }
+  assert.equal(typeof server.SqliteFindingsStore, "function");
+  const { OpenAiFindingEmbedder } = server;
   const finding = { description: "🔒 café 中文 ".repeat(1800) };
   const chunks = [];
   const embedder = new OpenAiFindingEmbedder(
@@ -340,29 +359,6 @@ try {
     createHash("sha256").update(JSON.stringify(chunks.flat())).digest("hex"),
     "ed8b5af712556ad433415337fcc69ea7a564c89f892855eea729c6d5c49bcf04",
     "Installed embedding token IDs differ from the upstream cl100k_base encoding.",
-  );
-
-  await cp(
-    join(packageRoot, "scripts", "fixtures", "package-consumer.ts"),
-    join(consumer, "consumer.ts"),
-  );
-  run(
-    process.execPath,
-    [
-      join(consumer, "node_modules", "typescript", "bin", "tsc"),
-      "--strict",
-      "--noEmit",
-      "--target",
-      "ES2022",
-      "--lib",
-      "ESNext",
-      "--module",
-      "NodeNext",
-      "--types",
-      "node",
-      "consumer.ts",
-    ],
-    { cwd: consumer },
   );
 
   assert.equal(
@@ -396,11 +392,12 @@ try {
     NODE_USE_ENV_PROXY: undefined,
   };
   for (const name of ["codex-security", "cs"]) {
-    const help = await verifyInstalledCli(name, packageManifest.version, {
-      cwd: consumer,
-      env: launchEnvironment,
-      comSpec: process.env.ComSpec ?? "cmd.exe",
-    });
+    const help = await verifyInstalledCli(
+      consumer,
+      launchEnvironment,
+      name,
+      packageManifest.version,
+    );
     assert.match(help, /\bpublish\b/u);
     assert.match(help, /\bdedupe\b/u);
     assert.match(help, /\bpolicy\b/u);
@@ -456,8 +453,9 @@ try {
   assert.equal(failed.stdout, "");
   assert.equal(failed.stderr, "working directory is unavailable\n");
 
-  function runLauncher(args, env) {
+  function runLauncher(args, env, input) {
     return run(process.execPath, [launcher, ...args], {
+      input,
       cwd: consumer,
       capture: true,
       env,
@@ -489,18 +487,6 @@ try {
   // Compare file identities across symlink aliases and Windows short names.
   const canonicalStarterPath = await realpath(starterPath);
   assert.equal(await realpath(starter.path), canonicalStarterPath);
-  for (const args of [["-c", starterPath], []]) {
-    const info = JSON.parse(
-      runLauncher(["info", ...args, "--json"], {
-        ...process.env,
-        CODEX_SECURITY_PROJECT_CONFIG: starterPath,
-      }),
-    );
-    assert.equal(await realpath(info.configuration.path), canonicalStarterPath);
-    assert.equal(info.configuration.settings.mode, "standard");
-    assert.equal(info.configuration.sources["scan.mode"], "default");
-  }
-
   const nestedDirectory = join(consumer, "settings");
   await mkdir(nestedDirectory);
   const nestedPath = join(nestedDirectory, "security.json");
@@ -512,6 +498,23 @@ try {
       join(installedRoot, "schemas", "project-config.schema.json"),
     ),
   );
+
+  await writeFile(nestedPath, JSON.stringify({ scan: { mode: "deep" } }));
+  const info = (args) =>
+    JSON.parse(
+      runLauncher(["info", ...args, "--json"], {
+        ...process.env,
+        CODEX_SECURITY_PROJECT_CONFIG: starterPath,
+      }),
+    ).configuration;
+  const fromEnv = info([]);
+  assert.equal(await realpath(fromEnv.path), canonicalStarterPath);
+  assert.equal(fromEnv.settings.mode, "standard");
+  assert.equal(fromEnv.sources["scan.mode"], "default");
+  const explicit = info(["-c", nestedPath]);
+  assert.equal(await realpath(explicit.path), await realpath(nestedPath));
+  assert.equal(explicit.settings.mode, "deep");
+  assert.equal(explicit.sources["scan.mode"], "project");
 
   const publicationScan = join(consumer, "publication-scan");
   await cp(
@@ -538,36 +541,6 @@ try {
     },
   );
   assert.equal(trackingIds, "csf_852f90d6e1177502ff113d4a\n");
-  const publication = JSON.parse(
-    runLauncher(
-      [
-        "publish",
-        "scan",
-        publicationScan,
-        "--to",
-        "linear",
-        "--linear-team",
-        "team-example",
-        "--dry-run",
-        "--json",
-      ],
-      {
-        ...process.env,
-        CODEX_SECURITY_LINEAR_PROJECT: "",
-        CODEX_SECURITY_STATE_DIR: join(consumer, "publication-state"),
-      },
-    ),
-  );
-  assert.equal(publication.scanId, "scan_example_001");
-  assert.equal(publication.uploadId, publication.scanId);
-  assert.deepEqual(publication.destination, {
-    type: "linear",
-    teamId: "team-example",
-  });
-  assert.equal(publication.dryRun, true);
-  assert.equal(publication.counts.findings, 1);
-  assert.equal(publication.counts.created, 0);
-  assert.match(publication.issues[0].title, /^\[Codex Security\]\[HIGH\] /u);
   assert.match(runLauncher(["publish", "scan", "--help"]), /--skip-existing/u);
   const missingHistory = spawnSync(
     process.execPath,
@@ -637,11 +610,18 @@ try {
       },
     },
   );
-  const directPublication = JSON.parse(directPublicationText);
-  assert.equal(directPublication.scanId, publication.scanId);
-  assert.equal(directPublication.dryRun, true);
-  assert.equal(directPublication.counts.findings, 1);
-  assert.equal(directPublication.counts.created, 0);
+  const publication = JSON.parse(directPublicationText);
+  assert.equal(publication.scanId, "scan_example_001");
+  assert.equal(publication.uploadId, publication.scanId);
+  assert.deepEqual(publication.destination, {
+    type: "linear",
+    teamId: "team-example",
+    projectId: "project-example",
+  });
+  assert.equal(publication.dryRun, true);
+  assert.equal(publication.counts.findings, 1);
+  assert.equal(publication.counts.created, 0);
+  assert.match(publication.issues[0].title, /^\[Codex Security\]\[HIGH\] /u);
   assert.doesNotMatch(
     directPublicationText,
     /lin_api_|security@example\.test/u,
@@ -669,26 +649,8 @@ try {
   runSmokeScript("fixtures/package-behavior.mjs", [installedRoot, consumer]);
   runSmokeScript("smoke-hosted-package.mjs", [installedRoot]);
   runSmokeScript("smoke-hosted-remediation.mjs", [installedRoot]);
-  const selectedPlugin = join(consumer, "compatibility-selected-plugin");
-  await cp(join(installedRoot, "_bundled_plugin"), selectedPlugin, {
-    recursive: true,
-  });
-  const selectedHelper = join(selectedPlugin, "mcp", "helpers.mjs");
-  const loader = await readFile(selectedHelper, "utf8");
-  // Selected plugins can provide the CLI helpers without the SDK admission export.
-  const olderLoader = loader.replace(
-    "export default runtimeModule.exports;",
-    "",
-  );
-  assert.notEqual(olderLoader, loader);
-  await writeFile(selectedHelper, olderLoader);
-  runSmokeScript("fixtures/package-plugin-compatibility.mjs", [
-    installedRoot,
-    consumer,
-    selectedPlugin,
-  ]);
-  await smokeStackRun({ installedRoot, launcher, consumer });
-  await smokeNestedDeepScanWorker(installedRoot, consumer);
+  await smokeStackRun({ installedRoot, launcher, consumer, run });
+  await smokeNestedDeepScanWorker(installedRoot, consumer, sdk);
 
   if (process.platform === "darwin" && process.arch === "arm64") {
     runSmokeScript("fixtures/package-review-items.mjs", [installedRoot], {

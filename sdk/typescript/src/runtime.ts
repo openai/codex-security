@@ -2651,15 +2651,15 @@ export async function bootstrapPlugin(
   });
   function parseReceipt(raw: string) {
     const data = asRecord(JSON.parse(raw));
+    const path = data?.["installedPath"];
     if (
       data?.["version"] !== version ||
-      typeof data["installedPath"] !== "string"
+      typeof path !== "string" ||
+      !path ||
+      path.includes("\0")
     )
       return null;
-    return {
-      path: data["installedPath"],
-      migration: data["nativeCommandMigration"],
-    };
+    return { path, migration: data["nativeCommandMigration"] };
   }
 
   const installRecord = join(marketplace, "installed-plugin.json");
@@ -2900,43 +2900,52 @@ function pluginContentsMatch(
   policy: PluginMatchPolicy = "exact",
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const children = Map.groupBy(files.keys(), dirname);
+  const children = new Map<string, Set<string>>();
+  for (let path of files.keys()) {
+    while (path !== ".") {
+      const parent = dirname(path);
+      const names = children.get(parent) ?? new Set<string>();
+      names.add(basename(path));
+      children.set(parent, names);
+      path = parent;
+    }
+  }
   const commandDirectory = migratedCommands(installedRoot);
   const commandParent = dirname(commandDirectory);
 
-  async function visit(path: string, added?: ProjectedFile): Promise<boolean> {
+  async function visit(path: string, fromSource: boolean): Promise<boolean> {
     const source = path === "." ? root : join(root, path);
     const destination =
       path === "." ? installedRoot : join(installedRoot, path);
 
-    if (!added) throwIfSignalAborted(signal);
-    const metadata = added ? null : await lstat(source);
+    throwIfSignalAborted(signal);
+    const metadata = fromSource ? await lstat(source) : undefined;
     const installed = await lstat(destination).catch((error: unknown) => {
       const code = nodeErrorCode(error);
-      if (code === "ENOENT" || (!added && code === "ENOTDIR")) return null;
+      if (code === "ENOENT" || code === "ENOTDIR") return null;
       throw error;
     });
-    if (installed?.isFile() && (added || metadata?.isFile())) {
-      const projected = added ?? files.get(path);
+    if (!installed) return false;
+    const projected = files.get(path);
+    if (projected || metadata?.isFile()) {
+      if ((metadata && !metadata.isFile()) || !installed.isFile()) return false;
       if (!projected && metadata?.size !== installed.size) return false;
       const mode = projected?.mode ?? metadata?.mode ?? 0o644;
       const checkMode =
         process.platform !== "win32" ||
-        (!added && projected?.mode === undefined);
+        (fromSource && projected?.mode === undefined);
       if (checkMode && (mode & 0o111) !== (installed.mode & 0o111))
         return false;
-      if (added)
-        return added.contents.equals(await readFile(destination, { signal }));
-      // Re-read physical source files even when the SDK projects replacement contents.
       const [selected, actual] = await Promise.all([
-        readFile(source, { signal }),
+        fromSource ? readFile(source, { signal }) : projected!.contents,
         readFile(destination, { signal }),
       ]);
       return (projected?.contents ?? selected).equals(actual);
     }
-    if (!metadata?.isDirectory() || !installed?.isDirectory()) return false;
+    if ((metadata && !metadata.isDirectory()) || !installed.isDirectory())
+      return false;
 
-    let entries = await readdir(source);
+    const entries = new Set(fromSource ? await readdir(source) : []);
     let nativeOutputs = 0;
     if (
       policy === "regeneratedCommands" &&
@@ -2950,8 +2959,7 @@ function pluginContentsMatch(
       const original = await lstat(commandsPath).catch(nullIfMissingFileError);
       if (original?.isSymbolicLink()) return false;
       if (original) {
-        const name = basename(await realpath(commandsPath));
-        entries = entries.filter((entry) => entry !== name);
+        entries.delete(basename(await realpath(commandsPath)));
       }
       const commands = await lstat(commandDirectory).catch(
         nullIfMissingFileError,
@@ -2960,24 +2968,21 @@ function pluginContentsMatch(
       nativeOutputs = commands ? 1 : 0;
     }
 
-    const additions =
-      children.get(path)?.filter((name) => !entries.includes(basename(name))) ??
-      [];
+    const projectedChildren = children.get(path);
+    const expected = projectedChildren
+      ? entries.union(projectedChildren)
+      : entries;
     if (
       policy !== "allowRuntimeFiles" &&
-      entries.length + additions.length + nativeOutputs !==
-        (await readdir(destination)).length
+      expected.size + nativeOutputs !== (await readdir(destination)).length
     )
       return false;
-    for (const name of additions) {
-      if (!(await visit(name, files.get(name)))) return false;
-    }
-    for (const entry of entries) {
-      if (!(await visit(join(path, entry)))) return false;
+    for (const entry of expected) {
+      if (!(await visit(join(path, entry), entries.has(entry)))) return false;
     }
     return true;
   }
-  return visit(".");
+  return visit(".", true);
 }
 
 export async function pluginMetadata(
