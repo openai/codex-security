@@ -57,18 +57,22 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
 def _escape_markdown(value: str) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
-    # Index only entity ampersands in URLs, where GFM would keep a literal backslash.
-    url_entities = set()
-    if ENTITY_AMP_RE.search(value):
-        url_entities = {
-            entity.start()
-            for url in URL_TOKEN_RE.finditer(value)
-            for entity in ENTITY_AMP_RE.finditer(value, url.start(), url.end())
-        }
+    url_entities: set[int] | None = None
 
     def escape(match: re.Match[str]) -> str:
-        if match.lastgroup == "code" or match.start() in url_entities:
+        nonlocal url_entities
+        if match.lastgroup == "code":
             return match[0]
+        if match[0] == "&":
+            # GFM keeps a literal backslash inside URLs. Locate their entities on first use.
+            if url_entities is None:
+                url_entities = {
+                    entity.start()
+                    for url in URL_TOKEN_RE.finditer(value)
+                    for entity in ENTITY_AMP_RE.finditer(value, url.start(), url.end())
+                }
+            if match.start() in url_entities:
+                return "&"
         return "\\" + match[0]
 
     return MARKDOWN_SPAN_RE.sub(escape, value)
