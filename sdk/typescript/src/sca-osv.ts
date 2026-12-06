@@ -1279,7 +1279,7 @@ export async function runOsvScan(
   const reconciledSources = new Set<string>();
   const rawSources: unknown[] = [];
   const stderrOutputs: string[] = [];
-  const emptyOutputPaths = new Set<string>();
+  let effectiveExitCode: number | null | undefined;
   let unresolvedPackages = 0;
   const consumeOutput = (raw: unknown, stderr: string, input: ScaInput) => {
     const normalized = normalizeOsvOutput(raw, {
@@ -1415,23 +1415,17 @@ export async function runOsvScan(
       const emptyInput =
         output.exitCode === 128 && output.stderr.includes(emptyInputReceipt);
       if (emptyInput) {
-        emptyOutputPaths.add(invocation.rawOutputPath);
         input.reason = "OSV extracted no packages from this lockfile.";
+      } else if (
+        effectiveExitCode === undefined ||
+        effectiveExitCode === 0 ||
+        (effectiveExitCode === 1 && output.exitCode !== 0)
+      ) {
+        // Keep the first execution error, otherwise prefer findings (1) over clean (0).
+        effectiveExitCode = output.exitCode;
       }
-      const effectiveCodes = scanner
-        .invocations!.filter(
-          (call) => !emptyOutputPaths.has(call.rawOutputPath),
-        )
-        .map((call) => call.exitCode);
-      const errorCode = effectiveCodes.find((code) => code !== 0 && code !== 1);
       scanner.exitCode =
-        errorCode !== undefined
-          ? errorCode
-          : effectiveCodes.length === 0
-            ? 128
-            : effectiveCodes.includes(1)
-              ? 1
-              : 0;
+        effectiveExitCode === undefined ? 128 : effectiveExitCode;
       await Promise.all([
         writeFile(invocation.rawOutputPath, output.stdout),
         writeFile(invocation.stderrPath, output.stderr),
