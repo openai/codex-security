@@ -7,13 +7,12 @@ import addFormats from "ajv-formats";
 import type { ValidateFunction } from "ajv";
 import Ajv2020 from "ajv/dist/2020.js";
 import * as z from "zod/v4";
-import { importSource } from "./import-module.ts";
+import { isRfc3339 } from "../src/contract-date-time.ts";
 import { evidence, reviewSurface, workerDraft } from "./scan-draft-fixture.ts";
 import { readJson, readText } from "./support/json.ts";
 
-const { validRfc3339DateTime } = await importSource("src/sealed-contract.ts");
 const ajv = addFormats(new Ajv2020({ strict: false, validateSchema: false }));
-ajv.addFormat("date-time", validRfc3339DateTime);
+ajv.addFormat("date-time", isRfc3339);
 ajv.addFormat("uuid", z.regexes.guid);
 const examples = join(import.meta.dirname, "../../examples");
 const current = join(examples, "completed-scan");

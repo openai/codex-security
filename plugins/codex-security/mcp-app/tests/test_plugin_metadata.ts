@@ -4,13 +4,12 @@ import { join, sep } from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
 import * as z from "zod/v4";
-import { importSource } from "./import-module.ts";
+import { hasRequiredFindingText } from "../src/contract-values.ts";
 import { readJson, readText } from "./support/json.ts";
 
 const root = join(import.meta.dirname, "../..");
 const skills = join(root, "skills");
 const yaml = (source: string) => parse(source, { version: "1.1" });
-const { hasRequiredFindingText } = await importSource("src/contract-values.ts");
 const nonBlank = z.string().refine(hasRequiredFindingText);
 const texts = z.array(nonBlank).min(1);
 const https = z.string().startsWith("https://");
