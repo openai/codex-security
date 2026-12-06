@@ -26,6 +26,7 @@ from finalize_scan_contract import (
     _read_saved_threat_model,
     _read_scan_local_json,
     _read_scan_local_json_bytes,
+    _read_sealed_scan,
     _recover_unsealed_coverage,
     _recover_unsealed_findings,
     _remove_scan_local_file_if_exists,
@@ -139,7 +140,7 @@ def refresh_completed_scan(
     return db.scan_context(connection, scan["id"])
 
 
-def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
+def _saved_results_need_publication(db: Any, connection: Any, scan: Any) -> bool:
     try:
         scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
         manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
@@ -223,19 +224,34 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
                         checkpoint_heads[directory] = previous_head
             except (ContractError, OSError, ValueError):
                 _restore_checkpoint_head(checkpoint_heads, published_heads, published_sources, path)
-        return current_sources != published_sources or checkpoint_heads != published_heads
+        if current_sources != published_sources or checkpoint_heads != published_heads:
+            return True
+        # Only a missing derived report can be regenerated from the seal.
+        try:
+            (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        db.require_recorded_manifest_digest(scan, scan_dir)
+        manifest, _, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+        db.verify_manifest_binding(scan, manifest)
+        if coverage["mode"] != db.expected_coverage_mode(scan):
+            return False
+        _recovery_source_digests(db, connection, scan, verified_manifest=manifest)
+        return True
     except (ContractError, OSError, SystemExit, ValueError):
         return False
 
 
 def _recovery_source_digests(
-    db: Any, connection: Any, scan: Any
+    db: Any, connection: Any, scan: Any, *, verified_manifest: dict[str, Any] | None = None
 ) -> tuple[dict[str, str], bool, dict[str, str | None]]:
     scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
     retained = _retained_source_state(scan["retained_source_digests_json"])
     frozen_sources = retained.get("sources")
     include_parent = frozen_sources is None
-    if retained.get("sourceTimes") is not None:
+    if verified_manifest is None and retained.get("sourceTimes") is not None:
         _restore_frozen_model_capture(
             scan_dir,
             scan["id"],
@@ -254,13 +270,16 @@ def _recovery_source_digests(
     if pending_recovery:
         return frozen_sources, False, checkpoint_heads
 
-    manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
-    if manifest_path is not None:
-        manifest = _read_scan_local_json(
-            scan_dir,
-            manifest_path.relative_to(scan_dir).as_posix(),
-            "Saved scan manifest",
-        )
+    manifest = verified_manifest
+    if manifest is None:
+        manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
+        if manifest_path is not None:
+            manifest = _read_scan_local_json(
+                scan_dir,
+                manifest_path.relative_to(scan_dir).as_posix(),
+                "Saved scan manifest",
+            )
+    if manifest is not None:
         manifest_scan = manifest.get("scan")
         if not isinstance(manifest_scan, dict):
             raise ContractError("Saved scan manifest has no scan object")
@@ -302,6 +321,9 @@ def _recovery_source_digests(
             raise ContractError("checkpoint changed after the scan stopped")
         if not _is_source_order_snapshot(relative):
             source_times.setdefault(relative, observed)
+
+    if verified_manifest is not None:
+        return recovery_sources, include_parent, checkpoint_heads
 
     snapshot_error = None
     captured_records = {}
@@ -352,7 +374,7 @@ def _recovery_source_digests(
 
 
 def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
-    """Return whether a failed, uncanceled scan has a publication error or saved evidence to recover."""
+    """Return whether a failed, uncanceled scan needs its saved results published again."""
     if scan["status"] != "failed" or scan["canceled_at"] is not None:
         return False
     warnings = json.loads(scan["completion_warnings_json"])
@@ -364,7 +386,7 @@ def scan_results_recovery_needed(db: Any, connection: Any, scan: Any) -> bool:
     ).fetchone()
     if publication_error is not None and publication_error["publication_error_message"]:
         return True
-    return _saved_results_changed(db, connection, scan)
+    return _saved_results_need_publication(db, connection, scan)
 
 
 def _read_optional_draft_file(scan_dir: Path, filename: str, context: str) -> bytes | None:
