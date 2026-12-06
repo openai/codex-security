@@ -67,6 +67,19 @@ function gitScanSource(scan: string) {
   };
 }
 
+function gitScanDirectory(encoded: string) {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(encoded);
+  } catch {
+    return null;
+  }
+  let end = decoded.length;
+  while (end && decoded[end - 1] === "/") end--;
+  const path = decoded.slice(0, end);
+  return path === "" || path === "." ? "" : repositoryFilePath(path);
+}
+
 // FCS writes paths relative to its working directory. A git:: scan writes them
 // from the scan root, after a slash or after the scan path.
 function detectionPath(detection: NativeRecord, scan: string | undefined) {
@@ -177,12 +190,7 @@ export async function crowdstrikeCheckout(
     }
     claims.push(source.url);
     if (cloudPrefix === undefined) return;
-    const directory = decodeURIComponent(source.directory).replace(/\/+$/u, "");
-    const expected =
-      directory === "" || directory === "."
-        ? ""
-        : repositoryFilePath(directory);
-    if (expected !== cloudPrefix)
+    if (gitScanDirectory(source.directory) !== cloudPrefix)
       throw new CodexSecurityError(
         "Select the scanned Git directory named by the CrowdStrike report.",
       );
