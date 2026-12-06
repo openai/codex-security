@@ -333,6 +333,7 @@ async function checkReviewed(source: "inline" | "native") {
             {
               ...output!.appServer!,
               linkedEvidence: undefined,
+              onPermissions: undefined,
               cyberAccessProgram: blue
                 ? output!.appServer!.cyberAccessProgram
                 : "standard",

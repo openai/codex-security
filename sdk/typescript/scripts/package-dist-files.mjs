@@ -20,6 +20,10 @@ const distModules = [
   "cli-integrations",
   "cli-mcp",
   "cli-scan-logs-json",
+  "patch-byte-path",
+  "patch-git-controls",
+  "patch-publication-hooks",
+  "patch-ssh-config",
   "cli-signals",
   "cli-token-view",
   "classify-severity",
@@ -253,6 +257,7 @@ const distModules = [
   "trusted-executable",
   "value",
   "version",
+  "windows-git-config",
   "windows-path",
   "worker-progress",
 ];

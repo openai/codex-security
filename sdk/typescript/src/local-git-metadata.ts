@@ -1,4 +1,5 @@
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { environmentEntry } from "./auth.js";
 import { abortReason } from "./errors.js";
@@ -36,19 +37,48 @@ async function bareMetadataRoots(
   return roots;
 }
 
+// Fall back to Git for large, special or changing metadata.
+async function readStartupMetadata(path: string, size: number) {
+  if (size > 1024 * 1024) return null;
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!(await file.stat()).isFile()) return null;
+    const buffer = Buffer.alloc(size + 1);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    return bytesRead === size ? buffer.subarray(0, size) : null;
+  } finally {
+    await file.close();
+  }
+}
+
+interface MetadataContext {
+  directory: string;
+  environment: NodeJS.ProcessEnv;
+  startup?: boolean;
+}
+
 async function metadataPointer(
   path: string,
   prefix: string,
-  context: { directory: string; environment: NodeJS.ProcessEnv },
+  context: MetadataContext,
   signal?: AbortSignal,
 ): Promise<string | null> {
   const metadata = await readIfPresent(() => stat(path), signal);
   if (!metadata?.isFile()) return null;
-  const text = await abortable(() => readFile(path, "utf8"), signal);
-  if (!text.startsWith(prefix) || (prefix === "" && text.length === 0))
+  const text = context.startup
+    ? (await readStartupMetadata(path, metadata.size))?.toString("utf8")
+    : await abortable(() => readFile(path, "utf8"), signal);
+  if (!text?.startsWith(prefix) || (prefix === "" && text.length === 0))
     return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
   if (prefix !== "" && payload.length === 0) return null;
+  if (
+    context.startup &&
+    (/[\u0000\ufffd]/u.test(payload) ||
+      (process.platform === "win32" &&
+        /^(?:[a-z]:(?![\\/])|[\\/](?![\\/]))/iu.test(payload)))
+  )
+    return null;
   // Git checks emptiness before consuming the path as a NUL-terminated string.
   const value = payload.split("\0", 1)[0]!;
   // Preserve filesystem traversal through links before '..'.
@@ -68,7 +98,7 @@ async function metadataPointer(
 
 async function metadataStorage(
   directory: string,
-  context: { directory: string; environment: NodeJS.ProcessEnv },
+  context: MetadataContext,
   signal?: AbortSignal,
 ): Promise<string | null> {
   const head = await readIfPresent(
@@ -90,6 +120,52 @@ async function metadataStorage(
     if (!metadata?.isDirectory()) return null;
   }
   return storage;
+}
+
+// Before running a PATH-selected Git launcher, establish whether normal
+// marker discovery is sufficient. Git setup reads core.worktree directly
+// from the common config and optional per-worktree config without includes.
+export async function needsNativeWorktreeDiscovery(
+  directory: string,
+  environment: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"])
+    if (environmentEntry(environment, key) !== undefined) return true;
+  try {
+    const cwd = await realpath(directory);
+    if ((await bareMetadataRoots(cwd)).length) return true;
+    const root = await gitMarkerRoot(cwd, undefined, "nearest");
+    if (!root) return false;
+    if (root !== (await gitMarkerRoot(cwd, undefined, "outermost")))
+      return true;
+    const context = { directory: cwd, environment, startup: true };
+    const marker = join(root, ".git");
+    const gitdir = (await stat(marker)).isDirectory()
+      ? await realpath(marker)
+      : await metadataPointer(marker, "gitdir: ", context);
+    if (!gitdir) return true;
+    const common = await metadataStorage(gitdir, context);
+    if (!common) return true;
+    for (const file of [
+      join(common, "config"),
+      join(gitdir, "config.worktree"),
+    ]) {
+      const metadata = await readIfPresent(() => stat(file));
+      if (!metadata) continue;
+      if (!metadata.isFile()) return true;
+      // A Git key is an unescaped ASCII token. Leave its value grammar to Git.
+      const content = await readStartupMetadata(file, metadata.size);
+      if (
+        !content ||
+        content.includes(0) ||
+        /\bworktree\s*=/i.test(content.toString("latin1"))
+      )
+        return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 export async function localGitProtectionRoots(
