@@ -260,13 +260,16 @@ def _append_previous_finding(
     if not isinstance(item.get("previousFindings"), list):
         item["previousFindings"] = []
     history = item["previousFindings"]
-    if not any(
-        isinstance(previous, dict)
-        and _finding_key(previous) == _finding_key(finding)
-        and _finding_content(previous) == _finding_content(finding)
-        for previous in history
-    ):
-        history.append(copy.deepcopy(finding) if clone else finding)
+    if history:
+        key, content = _finding_key(finding), _finding_content(finding)
+        if any(
+            isinstance(previous, dict)
+            and _finding_key(previous) == key
+            and _finding_content(previous) == content
+            for previous in history
+        ):
+            return
+    history.append(copy.deepcopy(finding) if clone else finding)
 
 
 def same_raw_finding(
@@ -293,13 +296,13 @@ def same_raw_finding(
         # At a different site the same anchor can describe a separate report.
         if not same_identity or raw_scope(left) == raw_scope(right):
             return same_identity
-    pairs = list(zip(_report_ids(left), _report_ids(right), strict=True))
-    if any(a is not None for a, _ in pairs) and any(b is not None for _, b in pairs):
-        if not any(a is not None and b is not None for a, b in pairs) or any(
-            a is not None and b is not None and a != b for a, b in pairs
-        ):
-            return False
-    return True
+    left_ids, right_ids = _report_ids(left), _report_ids(right)
+    if left_ids == (None, None) or right_ids == (None, None):
+        return True
+    shared = [
+        (a, b) for a, b in zip(left_ids, right_ids, strict=True) if a is not None and b is not None
+    ]
+    return bool(shared) and all(a == b for a, b in shared)
 
 
 def index_candidate_reports(

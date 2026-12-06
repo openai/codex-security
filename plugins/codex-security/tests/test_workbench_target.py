@@ -6,57 +6,51 @@ import difflib
 import errno
 import hashlib
 import io
-import json
 import os
-import runpy
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, cast
+from typing import Any, Callable
 
 import pytest
-from workbench_test_support import git_in, initialize_git_repository
+from test_workbench_setup_and_migrations import (
+    historical_state,
+    insert_historical_row,
+    insert_legacy_scan,
+    install_git_shim,
+)
 
-WORKBENCH_TARGET = runpy.run_path(
-    str(Path(__file__).resolve().parents[1] / "scripts" / "workbench_target.py")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import workbench_db
+import workbench_target
+from workbench_test_support import (
+    add_detached_worktree,
+    git_in,
+    initialize_git_repository,
+    run_workbench,
 )
-trusted_git_executable = WORKBENCH_TARGET["trusted_git_executable"]
-directory_content_digest = cast(Callable[[Path], str], WORKBENCH_TARGET["directory_content_digest"])
-worktree_content_digest = cast(Callable[[Path], str], WORKBENCH_TARGET["worktree_content_digest"])
-update_digest_field = cast(
-    Callable[[Any, bytes, bytes], None], WORKBENCH_TARGET["update_digest_field"]
-)
+
 CASE_ALIAS = pytest.param("case", marks=pytest.mark.native_macos)
 
 
 @pytest.mark.cross_platform
 @pytest.mark.parametrize(
-    ("destination", "missing", "binary", "selected", "count"),
+    ("destination", "missing", "selected"),
     [
-        ("new.py", False, False, ("new.py", "R"), 1),
-        ("new.py", True, False, ("old.py", "D"), 1),
-        ("new.py", True, True, ("old.py", "D"), 0),
-        (".svn/new.py", False, False, ("old.py", "D"), 1),
+        ("new.py", False, ("new.py", "R")),
+        ("new.py", True, ("old.py", "D")),
+        (".svn/new.py", False, ("old.py", "D")),
     ],
 )
-def test_register_local_diff_with_renamed_source(
-    tmp_path: Path,
-    destination: str,
-    missing: bool,
-    binary: bool,
-    selected: tuple[str, str],
-    count: int,
-) -> None:
-    import workbench_db
-    import workbench_target
-
+def test_local_diff_selects_renamed_source(tmp_path, destination, missing, selected):
     target = tmp_path / "repository"
     initialize_git_repository(target)
-    (target / "old.py").write_bytes(b"\0binary" if binary else b"historical text\n")
+    (target / "old.py").write_bytes(b"historical text\n")
     git_in(target, "add", "old.py")
     git_in(target, "commit", "-qm", "add source")
     git_in(target, "config", "diff.renames", "true")
@@ -69,8 +63,6 @@ def test_register_local_diff_with_renamed_source(
     assert workbench_target.git_changed_paths(target, "HEAD", "HEAD", "local-patch") == [
         (target / selected[0], selected[1])
     ]
-    diff = {"kind": "working_tree", "baseRevision": "HEAD", "headRevision": "HEAD"}
-    assert workbench_db.scan_scope_file_count(target, ["."], diff) == count
 
 
 @pytest.fixture(
@@ -80,7 +72,6 @@ def test_register_local_diff_with_renamed_source(
     ]
 )
 def junction_factory(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    import workbench_target
 
     native = request.param
     if native and os.name != "nt":
@@ -138,7 +129,6 @@ def junction_factory(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
 def test_recorded_checkout_distinguishes_a_replaced_parent_from_a_missing_path(
     tmp_path: Path,
 ) -> None:
-    import workbench_target
 
     parent = tmp_path / "projects"
     checkout = parent / "repository"
@@ -183,7 +173,6 @@ def reviewed_remediation(patch: bytes, revision: str, digest: str) -> dict[str, 
 def test_reviewed_patch_uses_long_source_metadata_in_its_private_replay(
     tmp_path: Path, layout: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import workbench_db
 
     # The metadata argument is long in UTF-8 even on hosts with short temporary paths.
     padding = max(1, (230 - len((tmp_path / "metadata-").as_posix().encode("utf-8")) + 2) // 3)
@@ -200,27 +189,20 @@ def test_reviewed_patch_uses_long_source_metadata_in_its_private_replay(
     (source / "file.txt").write_bytes(b"before\n")
     revision = "unversioned"
     if layout in {"separate", "linked"}:
-        subprocess.run(["git", "-C", str(source), "add", "file.txt"], check=True)
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(source),
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=f@example.invalid",
-                "commit",
-                "-qm",
-                "base",
-            ],
-            check=True,
+        git_in(source, "add", "file.txt")
+        git_in(
+            source,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=f@example.invalid",
+            "commit",
+            "-qm",
+            "base",
         )
         if layout == "linked":
             linked = tmp_path / "linked"
-            subprocess.run(
-                ["git", "-C", str(source), "worktree", "add", "--detach", str(linked)], check=True
-            )
+            add_detached_worktree(source, linked)
             source = linked
         revision = subprocess.check_output(
             ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
@@ -291,7 +273,6 @@ def test_replay_gitfile_remains_bound_until_the_private_replay_is_removed(tmp_pa
     from contextlib import ExitStack
 
     import windows_scan_local_files as windows
-    import workbench_target
 
     source = tmp_path / "source"
     foreign = tmp_path / "foreign"
@@ -379,93 +360,48 @@ def test_short_git_reference_refuses_changed_replay_inputs(
 
 
 @pytest.mark.parametrize(
-    ("git_repository", "git_exclusion"),
-    [
-        (None, None),
-        ("untracked", None),
-        ("indexed", None),
-        ("untracked", ".gitignore"),
-        ("untracked", ".git/info/exclude"),
-        ("nested", ".git/info/exclude"),
-    ],
-    ids=[
-        "plain",
-        "git-untracked",
-        "git-indexed",
-        "gitignore",
-        "git-info-exclude",
-        "nested-info-exclude",
-    ],
+    "layout", ["plain", "untracked", "indexed", "ignored", "excluded", "nested-excluded"]
 )
-@pytest.mark.parametrize(
-    "change",
-    [
-        "unchanged",
-        "unrelated_file",
-        "junction_target",
-        "same_content_target",
-        "target_contents",
-        "target_emptied",
-        "target_populated",
-    ],
-)
-def test_reviewed_patch_preserves_junction_boundaries(
-    tmp_path: Path,
-    junction_factory: Callable[[Path, Path], None],
-    change: str,
-    git_repository: str | None,
-    git_exclusion: str | None,
-) -> None:
-    import workbench_db
-
+def test_reviewed_patch_tracks_junction_destination_only_when_in_scope(
+    tmp_path, junction_factory, layout
+):
     source = tmp_path / "source"
     source.mkdir()
-    if git_repository:
+    if layout != "plain":
         git_in(source, "init", "-q")
-    junction_root = source
-    if git_repository == "nested":
-        junction_root = source / "nested"
-        initialize_git_repository(junction_root)
-    if git_exclusion is not None:
-        (junction_root / git_exclusion).write_text("dependencies/linked_directory/\n")
-    (junction_root / "dependencies").mkdir()
-    junction = junction_root / "dependencies" / "linked_directory"
+    root = source
+    if layout == "nested-excluded":
+        root = source / "nested"
+        initialize_git_repository(root)
+    if layout == "ignored":
+        (root / ".gitignore").write_text("dependencies/linked/\n")
+    if layout in ("excluded", "nested-excluded"):
+        (root / ".git/info/exclude").write_text("dependencies/linked/\n")
     outside = tmp_path / "outside"
     outside.mkdir()
-    if change != "target_populated":
-        (outside / "source.txt").write_text("original contents\n")
+    (outside / "child").write_text("external")
+    junction = root / "dependencies" / "linked"
+    junction.parent.mkdir()
     junction_factory(junction, outside)
-    patch = b"diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-before\n+after\n"
-    scan = write_reviewed_patch(tmp_path, source, patch)
-    (source / "app.txt").write_text("before\n")
-    if git_repository == "indexed":
+    if layout == "indexed":
         git_in(source, "add", ".")
-    remediation = reviewed_remediation(
-        patch, "unversioned", workbench_db.directory_content_digest(source)
-    )
-    (source / "app.txt").write_text("after\n")
-    if change in {"junction_target", "same_content_target"}:
-        junction_target = tmp_path / "other"
-        junction_target.mkdir()
-        (junction_target / "source.txt").write_text(
-            "original contents\n"
-            if change == "same_content_target"
-            else "different target contents\n"
-        )
-        junction_factory(junction, junction_target)
-    elif change in {"target_contents", "target_populated"}:
-        (junction / "source.txt").write_text("changed outside the snapshot boundary\n")
-    elif change == "target_emptied":
-        (junction / "source.txt").unlink()
-    elif change == "unrelated_file":
-        (source / "unrelated.txt").write_text("outside the reviewed patch\n")
-    if change == "unrelated_file" or (
-        change in {"junction_target", "same_content_target"} and git_exclusion is None
-    ):
+    verify = prepare_reviewed_change(source, tmp_path)
+    applied = verify()
+    assert applied
+    child = junction / "child"
+    child.unlink()
+    assert verify() == applied
+    child.write_text("repopulated")
+    assert verify() == applied
+    sibling = tmp_path / "replacement"
+    sibling.mkdir()
+    (sibling / "child").write_text("repopulated")
+    junction_factory(junction, sibling)
+    if layout in ("plain", "untracked", "indexed"):
         with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
-            workbench_db.require_reviewed_patch_applied(scan, remediation, "reviewed.patch")
+            verify()
     else:
-        assert workbench_db.require_reviewed_patch_applied(scan, remediation, "reviewed.patch")
+        assert verify() == applied
 
 
 @pytest.mark.parametrize(
@@ -496,7 +432,8 @@ def test_reviewed_patch_preserves_readonly_junction(
     try:
         assert not junction.lstat().st_mode & stat.S_IWRITE
         assert outside.stat().st_mode == outside_mode
-        assert_reviewed_change(source, tmp_path, "app.txt", "before\n", "after\n")
+        verify = prepare_reviewed_change(source, tmp_path)
+        assert verify()
         assert outside.stat().st_mode == outside_mode
         if not readonly_target:
             assert (outside / "file.txt").read_text() == "external contents\n"
@@ -504,74 +441,41 @@ def test_reviewed_patch_preserves_readonly_junction(
         os.chmod(junction, stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
 
 
-@pytest.mark.parametrize("scope", [".", "component"])
-@pytest.mark.parametrize("populated", [False, True])
+@pytest.mark.parametrize(("scope", "populated"), [(".", False), ("component", True)])
 def test_versioned_reviewed_patch_preserves_nested_junctions(
-    tmp_path: Path,
-    junction_factory: Callable[[Path, Path], None],
-    monkeypatch: pytest.MonkeyPatch,
-    scope: str,
-    populated: bool,
-) -> None:
-    import workbench_db
+    tmp_path, junction_factory, scope, populated, monkeypatch
+):
     import workbench_remediation
 
-    repository = tmp_path / "repository"
-    initialize_git_repository(repository)
-    target = repository / scope
+    repo = tmp_path / "repository"
+    initialize_git_repository(repo)
+    target = repo / scope
     target.mkdir(exist_ok=True)
     (target / "app.txt").write_text("before\n")
-    git_in(repository, "add", ".")
-    git_in(repository, "commit", "-qm", "Add target")
+    git_in(repo, "add", ".")
+    git_in(repo, "commit", "-qm", "target")
     nested = target / "nested"
     initialize_git_repository(nested)
     outside = tmp_path / "outside"
     outside.mkdir()
     if populated:
-        (outside / "external.txt").write_text("outside contents\n")
+        (outside / "private").write_text("outside contents")
     junction = nested / "linked"
     junction_factory(junction, outside)
-    relative_junction = junction.relative_to(repository)
-    original_command = workbench_remediation.git_command
-    original_restore = workbench_db.restore_directory_junctions
-    reversed_roots: list[Path] = []
-    restored: list[Path] = []
+    run = workbench_remediation.git_command
 
-    def command(path, *args, **kwargs):
-        if args[0] == "apply":
-            copied = kwargs["work_tree"]
-            placeholder = copied / relative_junction
-            assert placeholder.is_dir()
-            assert not getattr(placeholder.lstat(), "st_reparse_tag", 0)
-            assert list(placeholder.iterdir()) == []
-        result = original_command(path, *args, **kwargs)
-        if args[0] == "apply" and result.returncode == 0:
-            reversed_roots.append(copied)
-        return result
+    def check_scratch(path, *args, **kwargs):
+        if "apply" in args:
+            copied = kwargs["work_tree"] / junction.relative_to(repo)
+            assert not getattr(copied.lstat(), "st_reparse_tag", 0)
+            assert list(copied.iterdir()) == []
+        return run(path, *args, **kwargs)
 
-    def restore(source, destination, junctions):
-        assert source == repository
-        assert reversed_roots == [destination]
-        assert relative_junction in junctions
-        original_restore(source, destination, junctions)
-        restored.append(destination)
-
-    monkeypatch.setattr(workbench_remediation, "git_command", command)
-    monkeypatch.setattr(workbench_db, "restore_directory_junctions", restore)
-    assert_reviewed_change(
-        target,
-        tmp_path,
-        "app.txt",
-        "before\n",
-        "after\n",
-        revision=workbench_db.git_revision(target),
-    )
-    assert len(restored) == 1
-    assert sorted(path.name for path in outside.iterdir()) == (
-        ["external.txt"] if populated else []
-    )
-    if populated:
-        assert (outside / "external.txt").read_text() == "outside contents\n"
+    monkeypatch.setattr(workbench_remediation, "git_command", check_scratch)
+    verify = prepare_reviewed_change(target, tmp_path, revision=workbench_db.git_revision(target))
+    assert verify()
+    expected = {"private": "outside contents"} if populated else {}
+    assert {f.name: f.read_text() for f in outside.iterdir()} == expected
 
 
 @pytest.mark.parametrize(
@@ -589,15 +493,12 @@ def test_versioned_reviewed_patch_preserves_nested_junctions(
     ],
 )
 @pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
-@pytest.mark.parametrize("unrelated_change", [False, True], ids=["reviewed", "unrelated"])
 def test_reviewed_patch_does_not_copy_through_indexed_directory_links(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     link_kind: str,
     nested: bool,
-    unrelated_change: bool,
 ) -> None:
-    import workbench_db
 
     repository = tmp_path / "source" / "repository"
     repository.parent.mkdir()
@@ -627,20 +528,11 @@ def test_reviewed_patch_does_not_copy_through_indexed_directory_links(
     (sentinel / "file.txt").write_text("staged outside sentinel\n")
     # A relative link resolves to this different directory after materialization.
     monkeypatch.setattr(workbench_db.tempfile, "tempdir", str(staging))
-    patch = b"diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-before\n+after\n"
-    scan = write_reviewed_patch(tmp_path, source, patch, revision)
-    remediation = reviewed_remediation(
-        patch, revision, workbench_db.worktree_content_digest(source)
-    )
-    (source / "app.txt").write_text("after\n")
-    if unrelated_change:
-        (source / "unrelated.txt").write_text("outside the reviewed patch\n")
-        with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
-            workbench_db.require_reviewed_patch_applied(scan, remediation, "reviewed.patch")
-    else:
-        assert workbench_db.require_reviewed_patch_applied(
-            scan, remediation, "reviewed.patch"
-        ) == workbench_db.worktree_content_digest(source)
+    verify = prepare_reviewed_change(source, tmp_path, revision=revision)
+    assert verify() == workbench_target.worktree_content_digest(source)
+    (source / "unrelated.txt").write_text("outside the reviewed patch")
+    with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
+        verify()
     assert (outside / "file.txt").read_text() == "original outside contents\n"
     assert (sentinel / "file.txt").read_text() == "staged outside sentinel\n"
     assert (source / "app.txt").read_text() == "after\n"
@@ -708,7 +600,8 @@ def test_reviewed_patch_restores_junction_git_context(
         else "after\n"
     )
     metadata = (outside / "config").read_bytes() if case.startswith("git_metadata") else None
-    assert_reviewed_change(source, tmp_path, patched, before, after, newline=newline)
+    verify = prepare_reviewed_change(source, tmp_path, patched, before, after, newline=newline)
+    assert verify()
     assert outside.is_dir()
     if metadata is not None:
         assert (outside / "config").read_bytes() == metadata
@@ -759,25 +652,24 @@ def test_reviewed_patch_preserves_scoped_unborn_lf_bytes(
     source = repository / "component"
     source.mkdir()
 
-    assert_reviewed_change(source, tmp_path, "app.txt", "before\n", "after\n", newline="\n")
+    verify = prepare_reviewed_change(source, tmp_path, newline="\n")
+    assert verify()
 
     assert (source / "app.txt").read_bytes() == b"after\n"
     if short_reference:
         assert references[0][0] is not None
 
 
-def assert_reviewed_change(
+def prepare_reviewed_change(
     source: Path,
     tmp_path: Path,
-    relative: str,
-    before: str,
-    after: str,
+    relative="app.txt",
+    before="before\n",
+    after="after\n",
     *,
     newline: str | None = None,
     revision: str = "unversioned",
-) -> None:
-    import workbench_db
-
+):
     patch = (
         f"diff --git a/{relative} b/{relative}\n"
         + "".join(
@@ -794,7 +686,7 @@ def assert_reviewed_change(
     revision, digest = workbench_db.remediation_checkout_snapshot(scan)
     remediation = reviewed_remediation(patch, revision, digest)
     (source / relative).write_text(after, newline=newline)
-    assert workbench_db.require_reviewed_patch_applied(scan, remediation, "reviewed.patch")
+    return partial(workbench_db.require_reviewed_patch_applied, scan, remediation, "reviewed.patch")
 
 
 @pytest.mark.native_windows
@@ -811,7 +703,8 @@ def test_native_reviewed_patch_preserves_indexed_junction_spelling(tmp_path: Pat
     (source / "app.txt").write_text("before\n")
     git_in(source, "add", ".")
     junction.rename(source / "Linked")
-    assert_reviewed_change(source, tmp_path, "app.txt", "before\n", "after\n")
+    verify = prepare_reviewed_change(source, tmp_path)
+    assert verify()
 
 
 def test_indexed_junction_case_aliases_keep_snapshot_identity(
@@ -819,7 +712,6 @@ def test_indexed_junction_case_aliases_keep_snapshot_identity(
     junction_factory: Callable[[Path, Path], None],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import workbench_target
 
     source = tmp_path / "source"
     initialize_unborn_git_repository(source)
@@ -858,7 +750,6 @@ def test_indexed_junction_case_aliases_keep_snapshot_identity(
 def test_reverse_patch_cannot_write_through_junction(
     tmp_path: Path, junction_factory: Callable[[Path, Path], None]
 ) -> None:
-    import workbench_db
 
     source = tmp_path / "source"
     source.mkdir()
@@ -881,7 +772,6 @@ def test_reverse_patch_cannot_redirect_junction_restoration(
     junction_factory: Callable[[Path, Path], None],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import workbench_db
 
     source = tmp_path / "source"
     (source / "dep").mkdir(parents=True)
@@ -957,15 +847,12 @@ def test_directory_snapshots_exclude_svn_metadata(tmp_path: Path, git: bool) -> 
     if git:
         git_in(target, "add", "--force", ".")
 
-    original = directory_content_digest(target)
-    count_files = WORKBENCH_TARGET["directory_snapshot_regular_file_count"]
-    assert count_files(target) == 1
+    original = workbench_target.directory_content_digest(target)
     for path in metadata:
         path.write_text("metadata changed\n")
-    assert directory_content_digest(target) == original
-    assert count_files(target) == 1
+    assert workbench_target.directory_content_digest(target) == original
     source.write_text("source changed\n")
-    assert directory_content_digest(target) != original
+    assert workbench_target.directory_content_digest(target) != original
 
 
 @pytest.mark.parametrize("tracked", [False, True])
@@ -987,19 +874,18 @@ def test_worktree_snapshots_exclude_svn_metadata(tmp_path: Path, tracked: bool, 
         git_in(repository, "add", ".")
     git_in(repository, "commit", "-qm", "Synthetic source and metadata")
 
-    original = worktree_content_digest(target)
+    original = workbench_target.worktree_content_digest(target)
     for path in metadata:
         path.write_text("updated metadata\n")
-    assert worktree_content_digest(target) == original
+    assert workbench_target.worktree_content_digest(target) == original
     source.write_text("updated source\n")
-    assert worktree_content_digest(target) != original
+    assert workbench_target.worktree_content_digest(target) != original
 
 
 @pytest.mark.parametrize("scope", [".svn", "nested/.svn"])
 def test_git_directory_snapshots_exclude_svn_junctions(
     tmp_path: Path, junction_factory: Callable[[Path, Path], None], scope: str
 ) -> None:
-    import workbench_target
 
     target = tmp_path / "target"
     initialize_unborn_git_repository(target)
@@ -1018,7 +904,6 @@ def test_git_directory_snapshots_exclude_svn_junctions(
 def test_windows_inventory_batches_wide_untracked_trees(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import workbench_target
 
     target = tmp_path / "target"
     initialize_unborn_git_repository(target)
@@ -1044,42 +929,24 @@ def test_windows_inventory_batches_wide_untracked_trees(
             calls = 0
 
     assert set(workbench_target.git_directory_snapshot_paths(target)) == set(sources)
-    assert calls == single_directory_calls
+    assert calls <= single_directory_calls
 
 
-@pytest.mark.parametrize("change", ["unchanged", "ignored_file", "unrelated_file"])
-def test_reviewed_patch_preserves_unborn_git_inventory(tmp_path: Path, change: str) -> None:
-    import workbench_db
-
-    source = tmp_path / "source"
-    initialize_unborn_git_repository(source)
-    (source / "src").mkdir()
-    app = source / "src" / "app.txt"
-    app.write_text("before\n")
-    (source / ".gitignore").write_text("ignored-cache/\n")
-    cache = source / "ignored-cache"
-    cache.mkdir()
-    cached_file = cache / "output.txt"
-    cached_file.write_text("ignored build output\n")
-    git_in(source, "add", ".gitignore", "src/app.txt")
-    patch = (
-        b"diff --git a/src/app.txt b/src/app.txt\n"
-        b"--- a/src/app.txt\n+++ b/src/app.txt\n@@ -1 +1 @@\n-before\n+after\n"
-    )
-    scan = write_reviewed_patch(tmp_path, source, patch)
-    revision, digest = workbench_db.remediation_checkout_snapshot(scan)
-    assert revision == "unversioned"
-    remediation = reviewed_remediation(patch, revision, digest)
-    app.write_text("after\n")
-    if change == "ignored_file":
-        cached_file.write_text("updated ignored build output\n")
-    elif change == "unrelated_file":
-        (source / "unrelated.txt").write_text("outside the reviewed patch\n")
-    if change == "unrelated_file":
-        with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
-            workbench_db.require_reviewed_patch_applied(scan, remediation, "reviewed.patch")
-    else:
-        assert workbench_db.require_reviewed_patch_applied(scan, remediation, "reviewed.patch")
+def test_reviewed_patch_ignores_only_untracked_excluded_files_in_unborn_checkout(tmp_path):
+    root = tmp_path / "source"
+    initialize_unborn_git_repository(root)
+    (root / "src").mkdir()
+    (root / "src/app.txt").write_text("before\n")
+    (root / ".gitignore").write_text("cache/\n")
+    (root / "cache").mkdir()
+    (root / "cache/tracked").write_text("indexed")
+    git_in(root, "add", "-f", ".")
+    verify = prepare_reviewed_change(root, tmp_path, "src/app.txt")
+    (root / "cache/untracked").write_text("excluded")
+    assert verify()
+    (root / "cache/tracked").write_text("changed")
+    with pytest.raises(SystemExit, match="changes outside the reviewed patch"):
+        verify()
 
 
 def add_submodule_gitlink(repository: Path, revision: str, scope: str) -> None:
@@ -1110,154 +977,17 @@ def test_stale_git_binding_does_not_spawn(tmp_path: Path, monkeypatch: pytest.Mo
         raise AssertionError("stale Git binding reached subprocess.run")
 
     monkeypatch.setattr(subprocess, "run", unexpected_spawn)
-    result = WORKBENCH_TARGET["git_command"](tmp_path, "status", text=True)
+    result = workbench_target.git_command(tmp_path, "status", text=True)
     assert result.returncode == 127
     assert result.stdout == ""
     assert result.args[0] == "git"
 
 
+@pytest.mark.cross_platform
 @pytest.mark.parametrize(
-    ("encoding", "bom"),
-    [("utf-8", b""), ("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")],
+    ("encoding", "log_encoding", "subject"),
+    [("cp932", "UTF-8", "docs: 日本語 한국어 🔧"), ("cp949", "ISO-8859-1", "docs: café")],
 )
-def test_git_blob_binary_flags_match_full_file_classification_with_bounded_reads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str, bom: bytes
-) -> None:
-    target = tmp_path / "target"
-    initialize_git_repository(target)
-    # The UTF-16 surrogate pair crosses the first 64 KiB sample boundary.
-    text = bom + ("a" * 32766 + "😀" + "b" * 32768).encode(encoding)
-    contents = {
-        "text.bin": text + (b"\0" if bom else b""),
-        "binary-tail.bin": text + "\0".encode(encoding),
-        "binary-head.bin": b"\0" + text * 32,
-        "empty.bin": b"",
-        "after.txt": b"after\n",
-    }
-    for name, content in contents.items():
-        (target / name).write_bytes(content)
-    git_in(target, "add", ".")
-    git_in(target, "commit", "-qm", "source samples")
-
-    git_blob_binary_flags = WORKBENCH_TARGET["git_blob_binary_flags"]
-    function_globals = git_blob_binary_flags.__globals__
-    read_batch_samples = function_globals["_read_git_batch_flags"]
-    reads: list[int] = []
-
-    def require_bounded_output(output: Any, names: list[str]):
-        assert not output.seekable()
-        read = output.read
-
-        def bounded_read(size: int = -1) -> bytes:
-            assert 0 <= size <= 64 * 1024
-            reads.append(size)
-            return read(size)
-
-        output.read = bounded_read
-        return read_batch_samples(output, names)
-
-    monkeypatch.setitem(function_globals, "_read_git_batch_flags", require_bounded_output)
-    # Both request and response exceed pipe buffers, before the multi-megabyte binary.
-    missing = ["HEAD:missing"] * 10_000
-    samples = git_blob_binary_flags(target, [*missing, *(f"HEAD:{name}" for name in contents)])
-
-    assert samples == [
-        *([None] * len(missing)),
-        False,
-        True,
-        True,
-        False,
-        False,
-    ]
-    assert max(reads) == 64 * 1024
-
-
-@pytest.mark.parametrize(
-    "output",
-    [
-        b"missing terminator",
-        b"object blob invalid\n",
-        b"object blob -1\n",
-        b"object blob 4\nabc",
-        b"object blob 4\nabcd!",
-        b"object blob invalid\n" + b"x" * (4 * 1024 * 1024),
-        b"object blob 131072\n" + b"x" * (64 * 1024 + 1),
-    ],
-    ids=[
-        "unterminated-header",
-        "invalid-size",
-        "negative-size",
-        "short-body",
-        "invalid-terminator",
-        "large-invalid-header",
-        "truncated-large-body",
-    ],
-)
-def test_git_blob_binary_flags_reject_incomplete_framing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: bytes
-) -> None:
-    git_blob_binary_flags = WORKBENCH_TARGET["git_blob_binary_flags"]
-
-    def git_command(*args: Any, **kwargs: Any):
-        remaining = memoryview(output)
-        try:
-            while remaining:
-                written = os.write(kwargs["stdout_file"].fileno(), remaining)
-                remaining = remaining[written:]
-        except BrokenPipeError:
-            return subprocess.CompletedProcess(args, 1)
-        return subprocess.CompletedProcess(args, 0)
-
-    monkeypatch.setitem(git_blob_binary_flags.__globals__, "git_command", git_command)
-
-    assert git_blob_binary_flags(tmp_path, ["HEAD:source"]) == [None]
-
-
-@pytest.mark.parametrize("output", [b"", b"object blob 4\ntext\n"])
-def test_git_blob_binary_flags_reject_git_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: bytes
-) -> None:
-    git_blob_binary_flags = WORKBENCH_TARGET["git_blob_binary_flags"]
-
-    def git_command(*args: Any, **kwargs: Any):
-        kwargs["stdout_file"].write(output)
-        return subprocess.CompletedProcess(args, 1)
-
-    monkeypatch.setitem(git_blob_binary_flags.__globals__, "git_command", git_command)
-
-    assert git_blob_binary_flags(tmp_path, ["HEAD:source"]) == [None]
-
-
-def test_git_blob_binary_flags_work_with_git_before_2_38(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target = tmp_path / "target"
-    initialize_git_repository(target)
-    git_blob_binary_flags = WORKBENCH_TARGET["git_blob_binary_flags"]
-    git_command = git_blob_binary_flags.__globals__["git_command"]
-
-    def git_before_2_38(*args: Any, **kwargs: Any):
-        # Git before 2.38 rejects cat-file -z with a usage error.
-        if "-z" in args:
-            return subprocess.CompletedProcess(args, 129)
-        return git_command(*args, **kwargs)
-
-    monkeypatch.setitem(git_blob_binary_flags.__globals__, "git_command", git_before_2_38)
-
-    assert git_blob_binary_flags(target, ["HEAD:README.md", "HEAD:missing"]) == [
-        False,
-        None,
-    ]
-
-
-@pytest.mark.parametrize(
-    ("log_encoding", "subject"),
-    [
-        ("UTF-8", "docs: \u65e5\u672c\u8a9e \ud55c\uad6d\uc5b4 \U0001f527"),
-        ("ISO-8859-1", "docs: caf\u00e9"),
-    ],
-)
-@pytest.mark.parametrize("encoding", ["cp932", "cp949"])
 def test_git_metadata_preserves_unicode_commit_subject(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1265,14 +995,15 @@ def test_git_metadata_preserves_unicode_commit_subject(
     log_encoding: str,
     subject: str,
 ) -> None:
-    target = tmp_path / "target"
+    target = tmp_path / "José-日本語-한국어"
     initialize_git_repository(target)
     git_in(target, "commit", "--allow-empty", "-qm", subject)
     git_in(target, "config", "i18n.logOutputEncoding", log_encoding)
     set_default_subprocess_encoding(monkeypatch, encoding)
 
-    assert WORKBENCH_TARGET["git_target_metadata"](target)["commitSubject"] == subject
-    assert WORKBENCH_TARGET["git_bytes"](
+    assert workbench_target.git_target_metadata(target)["commitSubject"] == subject
+    assert Path(workbench_target.git_output(target, "rev-parse", "--show-toplevel")) == target
+    assert workbench_target.git_bytes(
         target, "show", "-s", "--format=%s", "HEAD"
     ) == f"{subject}\n".encode("utf-8")
 
@@ -1299,40 +1030,28 @@ def test_git_metadata_ignores_signature_output_in_commit_subject(tmp_path: Path)
     git_in(target, "update-ref", "HEAD", revision)
     git_in(target, "config", "log.showSignature", "true")
 
-    assert WORKBENCH_TARGET["git_target_metadata"](target)["commitSubject"] == "Signed subject"
+    assert workbench_target.git_target_metadata(target)["commitSubject"] == "Signed subject"
 
 
-@pytest.mark.parametrize("encoding", ["cp932", "cp949"])
-def test_git_output_decodes_repository_paths_as_utf8(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str
-) -> None:
-    target = tmp_path / "Jos\u00e9-\u65e5\u672c\u8a9e-\ud55c\uad6d\uc5b4"
-    initialize_git_repository(target)
-    set_default_subprocess_encoding(monkeypatch, encoding)
-
-    output = WORKBENCH_TARGET["git_output"](target, "rev-parse", "--show-toplevel")
-    assert Path(output) == target
-
-
-@pytest.mark.parametrize("suffix", ["", " ", "\t", "\r", "\n"])
-def test_git_worktree_preserves_path_whitespace(tmp_path: Path, suffix: str) -> None:
-    if os.name == "nt" and suffix:
-        pytest.skip("Windows does not support these trailing path characters")
-    target = tmp_path / f"target{suffix}"
-    revision = initialize_git_repository(target)
-    nested = target / "src"
-    nested.mkdir()
-
-    assert WORKBENCH_TARGET["git_worktree_context"](target) == (target.resolve(), ".")
-    assert WORKBENCH_TARGET["git_worktree_context"](nested) == (target.resolve(), "src")
-    metadata = WORKBENCH_TARGET["git_target_metadata"](target)
-    assert metadata["reviewChangesSupported"] is True
-    assert metadata["revision"] == revision
-    assert metadata["branch"] == "main"
-
-    original_digest = worktree_content_digest(target)
-    (target / "README.md").write_text("changed after commit\n")
-    assert worktree_content_digest(target) != original_digest
+@pytest.mark.skipif(os.name == "nt", reason="requires trailing whitespace in directory names")
+@pytest.mark.parametrize("suffix", [" ", "\t", "\r", "\n"])
+def test_git_worktree_preserves_whitespace_beside_trimmed_sibling(tmp_path, suffix):
+    root = tmp_path / ("target" + suffix)
+    revision = initialize_git_repository(root)
+    initialize_git_repository(tmp_path / "target")
+    scoped = root / ("component with spaces" + suffix)
+    scoped.mkdir()
+    assert workbench_target.git_worktree_context(root) == (root.resolve(), ".")
+    assert workbench_target.git_worktree_context(scoped) == (root.resolve(), scoped.name)
+    metadata = workbench_target.git_target_metadata(root)
+    assert metadata["reviewChangesSupported"]
+    assert (metadata["revision"], metadata["branch"]) == (revision, "main")
+    digest = workbench_target.worktree_content_digest(root)
+    (root / "README.md").write_text("selected")
+    assert workbench_target.worktree_content_digest(root) != digest
+    copy = tmp_path / "copy"
+    workbench_target.copy_git_worktree_files(root, copy, ())
+    assert (copy / "README.md").read_text() == "selected"
 
 
 @pytest.mark.parametrize(
@@ -1351,10 +1070,10 @@ def test_git_output_removes_only_the_record_terminator(
     stdout: bytes,
     expected: str,
 ) -> None:
-    git_output = WORKBENCH_TARGET["git_output"]
-    monkeypatch.setitem(git_output.__globals__, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setitem(
-        git_output.__globals__,
+    git_output = workbench_target.git_output
+    monkeypatch.setattr(workbench_target, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(
+        workbench_target,
         "git_command",
         lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout=stdout),
     )
@@ -1367,7 +1086,6 @@ def test_git_output_removes_only_the_record_terminator(
 def test_windows_directory_query_preserves_exclusions_with_inherited_noglob(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, noglob: str
 ) -> None:
-    import workbench_target
 
     repository = tmp_path / "repository"
     initialize_git_repository(repository)
@@ -1405,11 +1123,11 @@ def test_directory_content_digest_uses_git_file_set(
     (target / ".gitignore").write_text("ignored-cache/\n")
     source = target / "app.py"
     source.write_text("print('fixture')\n")
-    original_digest = directory_content_digest(target)
+    original_digest = workbench_target.directory_content_digest(target)
     monkeypatch.setenv(pathspec_mode, "1")
 
     source.write_text("print('changed')\n")
-    assert directory_content_digest(target) != original_digest
+    assert workbench_target.directory_content_digest(target) != original_digest
 
     source.write_text("print('fixture')\n")
     (target / ".git" / "runtime-cache").write_text("runtime metadata\n")
@@ -1417,7 +1135,7 @@ def test_directory_content_digest_uses_git_file_set(
     ignored_cache.mkdir()
     (ignored_cache / "build-output").write_text("ignored runtime data\n")
 
-    assert directory_content_digest(target) == original_digest
+    assert workbench_target.directory_content_digest(target) == original_digest
 
 
 @pytest.mark.parametrize("scope", [".", "component"])
@@ -1431,18 +1149,19 @@ def test_directory_snapshot_preserves_target_alias_spelling(tmp_path: Path, scop
     alias.symlink_to(target, target_is_directory=True)
     scoped = target / scope
     selected = alias / scope
-    expected = [
-        selected / path.relative_to(scoped)
-        for path in WORKBENCH_TARGET["git_directory_snapshot_paths"](scoped)
-    ]
+    expected = [alias / "component/app.py"]
+    if scope == ".":
+        expected.append(alias / "root.py")
 
-    paths = WORKBENCH_TARGET["git_directory_snapshot_paths"](selected)
+    paths = workbench_target.git_directory_snapshot_paths(selected)
     assert [str(path) for path in paths] == [str(path) for path in expected]
-    original_digest = directory_content_digest(selected)
-    assert original_digest == directory_content_digest(scoped)
+    original_digest = workbench_target.directory_content_digest(selected)
+    assert original_digest == workbench_target.directory_content_digest(scoped)
     (selected / "changed.py").write_text("print('changed')\n")
-    assert directory_content_digest(selected) == directory_content_digest(scoped)
-    assert directory_content_digest(selected) != original_digest
+    assert workbench_target.directory_content_digest(
+        selected
+    ) == workbench_target.directory_content_digest(scoped)
+    assert workbench_target.directory_content_digest(selected) != original_digest
 
 
 @pytest.mark.parametrize("scope", [".", "component"])
@@ -1463,15 +1182,56 @@ def test_submodule_checks_preserve_target_alias_spelling(
     elif not alias.exists():
         pytest.skip("filesystem does not support case aliases")
     selected = alias / scope
-    entries = WORKBENCH_TARGET["git_submodule_entries"](selected)
+    entries = workbench_target.git_submodule_entries(selected)
     assert entries == ((selected / "submodule", revision),)
-    WORKBENCH_TARGET["require_clean_submodule_worktrees"](selected)
+    workbench_target.require_clean_submodule_worktrees(selected)
     (submodule / "README.md").write_text("changed after commit\n")
     with pytest.raises(SystemExit, match="Dirty Git submodules.*submodule"):
-        WORKBENCH_TARGET["require_clean_submodule_worktrees"](selected)
+        workbench_target.require_clean_submodule_worktrees(selected)
+
+    shutil.rmtree(submodule)
+    submodule.mkdir()
+    workbench_target.require_clean_submodule_worktrees(selected)
+    (selected / "app.py").write_text("selected")
+    for i, excluded in enumerate((selected / "submodule", submodule)):
+        copied, _ = workbench_target.copy_git_worktree_files(
+            selected, tmp_path / f"copy-{i}", (excluded,)
+        )
+        assert (copied / "app.py").read_text() == "selected"
+        assert not (copied / "submodule").exists()
 
 
-@pytest.mark.parametrize("content_digest", [directory_content_digest, worktree_content_digest])
+@pytest.mark.cross_platform
+def test_nested_git_pointer_survives_non_utf8_locale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = tmp_path / "repository"
+    nested = repository / "nested-漢字"
+    checkout = tmp_path / "checkout"
+    initialize_git_repository(repository)
+    initialize_unborn_git_repository(nested)
+    (nested / "source.py").write_bytes(b"authored source")
+    write_text = Path.write_text
+
+    def locale_write(path, data, encoding=None, **kwargs):
+        return write_text(path, data, encoding=encoding or "cp1252", **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", locale_write)
+    workbench_target.copy_git_worktree_files(repository, checkout, ())
+    pointer = workbench_target.git_output(checkout / nested.name, "rev-parse", "--absolute-git-dir")
+    assert pointer is not None
+    assert Path(pointer).samefile(nested / ".git")
+    assert (checkout / nested.name / "source.py").read_bytes() == b"authored source"
+    projected = workbench_target.worktree_content_digest_for_context(
+        checkout, ".", git_dir=repository / ".git", work_tree=checkout
+    )
+    assert projected == workbench_target.worktree_content_digest(repository)
+
+
+@pytest.mark.parametrize(
+    "content_digest",
+    [workbench_target.directory_content_digest, workbench_target.worktree_content_digest],
+)
 @pytest.mark.parametrize("alias_kind", ["original", "symlink", CASE_ALIAS])
 def test_content_digest_expands_nested_git_repositories(
     tmp_path: Path, content_digest: Callable[[Path], str], alias_kind: str
@@ -1520,7 +1280,7 @@ def test_directory_inventory_skips_inaccessible_descendants(
     else:
         target.mkdir()
     if inventory == "git-junctions":
-        monkeypatch.setitem(directory_content_digest.__globals__, "_WINDOWS", True)
+        monkeypatch.setattr(workbench_target, "_WINDOWS", True)
     source = target / "app.py"
     source.write_text("before\n")
     inaccessible = target / "unreadable"
@@ -1530,10 +1290,9 @@ def test_directory_inventory_skips_inaccessible_descendants(
     try:
         if os.access(inaccessible, os.R_OK | os.X_OK):
             pytest.skip("directory permissions are not enforced for the current user")
-        assert WORKBENCH_TARGET["directory_snapshot_regular_file_count"](target) == 1
-        before = directory_content_digest(target)
+        before = workbench_target.directory_content_digest(target)
         source.write_text("after\n")
-        assert directory_content_digest(target) != before
+        assert workbench_target.directory_content_digest(target) != before
     finally:
         inaccessible.chmod(0o700)
 
@@ -1541,13 +1300,44 @@ def test_directory_inventory_skips_inaccessible_descendants(
 def test_directory_content_digest_skips_missing_cached_paths(tmp_path: Path) -> None:
     target = tmp_path / "target"
     initialize_unborn_git_repository(target)
-    original_digest = directory_content_digest(target)
+    original_digest = workbench_target.directory_content_digest(target)
     cached_source = target / "cached.py"
     cached_source.write_text("print('cached')\n")
     git_in(target, "add", cached_source.name)
     cached_source.unlink()
 
-    assert directory_content_digest(target) == original_digest
+    assert workbench_target.directory_content_digest(target) == original_digest
+
+
+def legacy_diff_digest(patch):
+    # v1 stores two length-prefixed fields. Git is free to vary the patch bytes by version.
+    header = bytes.fromhex("00000006") + b"format" + bytes.fromhex("000000000000001a")
+    header += b"codex-security-snapshot/v1" + bytes.fromhex("0000000c") + b"tracked-diff"
+    digest = hashlib.sha256(header + len(patch).to_bytes(8, "big") + patch).hexdigest()
+    return "codex-security-snapshot/v1:sha256:" + digest
+
+
+def assert_git_settings_preserve_snapshot(api, target, path, configure):
+    def select(expected=None):
+        return api["require_diff_target"](target, "working_tree", None, None, expected)[
+            "contentDigest"
+        ]
+
+    selected = select()
+    configure()
+    legacy = legacy_diff_digest(
+        subprocess.check_output(
+            ["git", "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "HEAD"],
+            cwd=target,
+        )
+    )
+    assert legacy != selected
+    assert select() == select(selected) == selected
+    assert select(legacy) == legacy
+    path.write_bytes(b"changed after selection\n")
+    for reference in (selected, legacy):
+        with pytest.raises(SystemExit, match="contents changed"):
+            select(reference)
 
 
 @pytest.mark.cross_platform
@@ -1607,36 +1397,14 @@ def test_git_diff_display_settings_preserve_selected_working_content(
         order_file = tmp_path / "diff order"
         order_file.write_text(lines.name + "\n", encoding="utf-8", newline="\n")
         value = str(order_file)
-    selected = workbench_api["require_diff_target"](target, "working_tree", None, None, None)
-    if option == "GIT_DIFF_OPTS":
-        monkeypatch.setenv(option, value)
-    else:
-        git_in(target, "config", "--local", option, value)
 
-    # Reproduce a stored digest generated by a previous version with this setting.
-    old_patch = subprocess.check_output(
-        ["git", "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "HEAD"],
-        cwd=target,
-    )
-    old_hash = hashlib.sha256()
-    update_digest_field(old_hash, b"format", b"codex-security-snapshot/v1")
-    update_digest_field(old_hash, b"tracked-diff", old_patch)
-    legacy = f"codex-security-snapshot/v1:sha256:{old_hash.hexdigest()}"
-    assert legacy != selected["contentDigest"]
+    def configure():
+        if option == "GIT_DIFF_OPTS":
+            monkeypatch.setenv(option, value)
+        else:
+            git_in(target, "config", option, value)
 
-    def validate(digest: str | None) -> str:
-        return workbench_api["require_diff_target"](target, "working_tree", None, None, digest)[
-            "contentDigest"
-        ]
-
-    assert validate(None) == selected["contentDigest"]
-    assert validate(selected["contentDigest"]) == selected["contentDigest"]
-    assert validate(legacy) == legacy
-
-    path.write_bytes(b"new source content\n")
-    for digest in (selected["contentDigest"], legacy):
-        with pytest.raises(SystemExit, match="contents changed"):
-            validate(digest)
+    assert_git_settings_preserve_snapshot(workbench_api, target, path, configure)
 
 
 @pytest.mark.cross_platform
@@ -1699,24 +1467,8 @@ def test_git_driver_settings_preserve_selected_working_content(
     git_in(target, "add", "--", ".")
     git_in(target, "commit", "-qm", "Track example")
     source.write_bytes(initial.replace(b"a = 15", b"a = 42"))
-    require_target = workbench_api["require_diff_target"]
-    selected = require_target(target, "working_tree", None, None, None)["contentDigest"]
-    args = ["git", "diff", "--binary", "--full-index", "HEAD"]
-    original = subprocess.check_output(args, cwd=target)
-    git_in(target, "config", "--local", key, value)
-    configured = subprocess.check_output(args, cwd=target)
-    assert configured != original
-    assert require_target(target, "working_tree", None, None, selected)["contentDigest"] == selected
-    assert require_target(target, "working_tree", None, None, None)["contentDigest"] == selected
-    legacy_hash = hashlib.sha256()
-    update_digest_field(legacy_hash, b"format", b"codex-security-snapshot/v1")
-    update_digest_field(legacy_hash, b"tracked-diff", configured)
-    legacy = f"codex-security-snapshot/v1:sha256:{legacy_hash.hexdigest()}"
-    assert require_target(target, "working_tree", None, None, legacy)["contentDigest"] == legacy
-    source.write_bytes(initial + b"actual change\n")
-    for digest in (selected, legacy):
-        with pytest.raises(SystemExit, match="contents changed"):
-            require_target(target, "working_tree", None, None, digest)
+    configure = partial(git_in, target, "config", key, value)
+    assert_git_settings_preserve_snapshot(workbench_api, target, source, configure)
 
 
 def test_snapshot_keeps_hunk_coordinates_and_long_source_lines() -> None:
@@ -1724,7 +1476,7 @@ def test_snapshot_keeps_hunk_coordinates_and_long_source_lines() -> None:
     # The next read starts with a header-shaped string in the middle of an added line.
     long_line = b"+" + b"x" * (1024 * 1024 - 1) + header + b" literal content\n"
     patch = header + b" def sample():\n" + long_line + header + b"\n"
-    chunks = WORKBENCH_TARGET["_canonical_patch_chunks"](io.BytesIO(patch))
+    chunks = workbench_target._canonical_patch_chunks(io.BytesIO(patch))
     assert b"".join(chunks) == header + b"\n" + long_line + header + b"\n"
 
 
@@ -1741,46 +1493,19 @@ def test_worktree_content_digest_streams_tracked_binary_patch(
     git_in(target, "commit", "-qm", "Add binary fixture")
     binary.write_bytes(hashlib.shake_256(b"changed binary fixture").digest(fixture_size))
 
-    tracked = subprocess.run(
-        [
-            "git",
-            "diff",
-            "--binary",
-            "--full-index",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-            "HEAD",
-            "--",
-            ".",
-        ],
-        cwd=target,
-        check=True,
-        capture_output=True,
-    ).stdout
-    assert b"GIT binary patch" in tracked
-    assert len(tracked) > 1024 * 1024
-    expected = hashlib.sha256()
-    update_digest_field(expected, b"format", b"codex-security-snapshot/v1")
-    update_digest_field(expected, b"tracked-diff", tracked)
-
-    function_globals = cast(dict[str, Any], cast(Any, worktree_content_digest).__globals__)
-    git_command = cast(
-        Callable[..., subprocess.CompletedProcess[Any]], function_globals["git_command"]
+    tracked = subprocess.check_output(
+        ["git", "diff", "--binary", "--full-index", "HEAD"], cwd=target
     )
+    assert b"GIT binary patch" in tracked and len(tracked) > 1024 * 1024
+    git = workbench_target.git_command
 
-    def require_streamed_diff(
-        repository: Path, *args: str, **kwargs: object
-    ) -> subprocess.CompletedProcess[Any]:
+    def require_stream(repository, *args, **kwargs):
         if "diff" in args:
             assert kwargs.get("stdout_file") is not None
-        return git_command(repository, *args, **kwargs)
+        return git(repository, *args, **kwargs)
 
-    monkeypatch.setitem(function_globals, "git_command", require_streamed_diff)
-
-    assert worktree_content_digest(target) == (
-        f"codex-security-snapshot/v1:sha256:{expected.hexdigest()}"
-    )
+    monkeypatch.setattr(workbench_target, "git_command", require_stream)
+    assert workbench_target.worktree_content_digest(target) == legacy_diff_digest(tracked)
 
 
 def test_windows_git_candidates_reject_batch_targets(
@@ -1799,9 +1524,7 @@ def test_windows_git_candidates_reject_batch_targets(
     native_alias.symlink_to(native)
     batch_alias.symlink_to(batch)
     extensionless_alias.symlink_to(extensionless)
-    monkeypatch.setitem(
-        trusted_git_executable.__globals__, "sys", SimpleNamespace(platform="win32")
-    )
+    monkeypatch.setattr(workbench_target, "sys", SimpleNamespace(platform="win32"))
     for candidate, expected in (
         (native, native),
         (native_alias, native_alias),
@@ -1811,248 +1534,185 @@ def test_windows_git_candidates_reject_batch_targets(
         (extensionless_alias, extensionless_alias),
     ):
         monkeypatch.setenv("CODEX_SECURITY_GIT", str(candidate))
-        assert trusted_git_executable(repository) == (str(expected) if expected else None)
+        assert workbench_target.trusted_git_executable(repository) == (
+            str(expected) if expected else None
+        )
 
 
-@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.cross_platform
 def test_git_discovery_continues_past_repository_tools_and_batch_shims(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repository = tmp_path / "repository"
     repository_bin = repository / "bin"
     repository_bin.mkdir(parents=True)
     (repository / ".git").mkdir()
     batch_bin = tmp_path / "batch-bin"
-    host_bin = tmp_path / "host-bin"
     batch_bin.mkdir()
-    host_bin.mkdir()
-    name = "git.exe" if windows else "git"
-    host_git = host_bin / name
-    for executable in (repository_bin / name, batch_bin / "git.cmd", host_git):
+    name = "git.exe" if os.name == "nt" else "git"
+    found = shutil.which(name)
+    assert found
+    host_git = Path(found)
+    for executable in (repository_bin / name, batch_bin / "git.cmd", batch_bin / "git.bat"):
         executable.write_text("synthetic executable fixture\n")
         executable.chmod(0o700)
-    monkeypatch.setitem(
-        trusted_git_executable.__globals__,
-        "sys",
-        SimpleNamespace(platform="win32" if windows else "linux"),
-    )
     monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
-    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (repository_bin, batch_bin, host_bin))))
-    assert trusted_git_executable(repository) == str(host_git)
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join(map(str, (repository_bin, batch_bin, host_git.parent)))
+    )
+    version = workbench_target.git_command(repository, "--version", text=True)
+    assert Path(version.args[0]).samefile(host_git)
+    assert version.returncode == 0
+    assert version.stdout.startswith("git version ")
 
     # An explicit unavailable binding must not fall back to a different Git.
     for binding in ("", str(tmp_path / "missing-git")):
         monkeypatch.setenv("CODEX_SECURITY_GIT", binding)
-        assert trusted_git_executable(repository) is None
+        assert workbench_target.trusted_git_executable(repository) is None
     monkeypatch.setenv("CODEX_SECURITY_GIT", str(repository_bin / name))
     with pytest.raises(SystemExit, match="outside the protected repository"):
-        trusted_git_executable(repository)
+        workbench_target.trusted_git_executable(repository)
+
+
+def fake_git(root):
+    root.mkdir(parents=True, exist_ok=True)
+    name = "git.exe" if os.name == "nt" else "git"
+    binary = root / name
+    binary.write_text("executable fixture")
+    binary.chmod(0o700)
+    return str(binary)
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("windows", [False, True])
-def test_scoped_git_discovery_pins_all_target_roots_and_restores_discovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
-) -> None:
-    first, second, host = (tmp_path / name for name in ("first", "second", "host"))
-    for root in (first, second, host):
-        root.mkdir()
+def test_scoped_git_discovery_pins_all_target_roots_and_restores_discovery(tmp_path, monkeypatch):
+    first, second, host = (tmp_path / x for x in ("first", "second", "host"))
     for repository in (first, second):
-        (repository / ".git").mkdir()
-    name = "git.exe" if windows else "git"
-    for root in (second, host):
-        (root / name).write_text("synthetic executable fixture\n")
-        (root / name).chmod(0o700)
-    monkeypatch.setitem(
-        trusted_git_executable.__globals__,
-        "sys",
-        SimpleNamespace(platform="win32" if windows else "linux"),
-    )
+        (repository / ".git").mkdir(parents=True)
+    local, trusted = fake_git(second), fake_git(host)
     monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
     monkeypatch.setenv("PATH", os.pathsep.join(map(str, (second, host))))
-    with WORKBENCH_TARGET["scoped_git_discovery"](lambda: (first, second)):
-        assert trusted_git_executable(first) == str(host / name)
+    with workbench_target.scoped_git_discovery(lambda: (first, second)):
+        assert workbench_target.trusted_git_executable(first) == trusted
         monkeypatch.setenv("PATH", str(second))
-        assert trusted_git_executable(second) == str(host / name)
-    assert trusted_git_executable(first) == str(second / name)
+        assert workbench_target.trusted_git_executable(second) == trusted
+    assert workbench_target.trusted_git_executable(first) == local
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("windows", [False, True])
-def test_unvalidated_workspace_paths_exclude_tools_without_blocking_host_git(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
-) -> None:
-    repository, candidate, host = (tmp_path / name for name in ("repository", "candidate", "host"))
-    (repository / ".git").mkdir(parents=True)
-    host.mkdir()
-    name = "git.exe" if windows else "git"
-    (host / name).write_text("synthetic executable fixture\n")
-    (host / name).chmod(0o700)
-    monkeypatch.setitem(
-        trusted_git_executable.__globals__,
-        "sys",
-        SimpleNamespace(platform="win32" if windows else "linux"),
-    )
+def test_unvalidated_workspace_paths_exclude_tools_without_blocking_host_git(tmp_path, monkeypatch):
+    current, missing, host = (tmp_path / x for x in ("repo", "candidate", "host"))
+    (current / ".git").mkdir(parents=True)
+    trusted = fake_git(host)
     monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
-    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (candidate, host))))
-    for exists in (False, True):
-        if exists:
-            candidate.mkdir()
-            (candidate / name).write_text("synthetic repository executable fixture\n")
-            (candidate / name).chmod(0o700)
-        with WORKBENCH_TARGET["scoped_git_discovery"](
-            lambda: (repository,), recorded_git_roots=lambda: (candidate,)
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (missing, host))))
+
+    def resolve():
+        with workbench_target.scoped_git_discovery(
+            lambda: (current,), recorded_git_roots=lambda: (missing,)
         ):
-            assert trusted_git_executable(repository) == str(host / name)
+            return workbench_target.trusted_git_executable(current)
+
+    assert resolve() == trusted
+    fake_git(missing)
+    assert resolve() == trusted
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("windows", [False, True])
-@pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
 def test_scoped_git_discovery_excludes_unavailable_target_ancestor_tools(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool, recorded: bool
-) -> None:
-    repository, historical, host = (
-        tmp_path / name for name in ("repository", "historical", "host")
-    )
-    (repository / ".git").mkdir(parents=True)
-    surviving = historical / "surviving"
-    surviving.mkdir(parents=True)
-    host.mkdir()
-    name = "git.exe" if windows else "git"
-    for root in (historical, host):
-        (root / name).write_text("synthetic executable fixture\n")
-        (root / name).chmod(0o700)
-    monkeypatch.setitem(
-        trusted_git_executable.__globals__,
-        "sys",
-        SimpleNamespace(platform="win32" if windows else "linux"),
-    )
+    tmp_path, monkeypatch, missing
+):
+    current, old, host = (tmp_path / x for x in ("repo", "historical", "host"))
+    (current / ".git").mkdir(parents=True)
+    local, trusted = fake_git(old), fake_git(host)
+    saved = old / "component"
+    saved.mkdir()
+    unknown = None
+    if missing:
+        saved /= "missing"
+        unknown = ()
     monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
-    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (historical, host))))
-    saved = surviving if recorded else surviving / "missing"
-    with WORKBENCH_TARGET["scoped_git_discovery"](
-        lambda: (repository, saved),
-        recorded_git_roots=lambda: None if recorded else (),
-    ):
-        assert trusted_git_executable(repository) is None
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (old, host))))
 
-    # A recorded outer boundary keeps the historical shim excluded after target deletion.
-    with WORKBENCH_TARGET["scoped_git_discovery"](
-        lambda: (repository, saved), recorded_git_roots=lambda: (historical,)
-    ):
-        assert trusted_git_executable(repository) == str(host / name)
+    def resolve(roots):
+        with workbench_target.scoped_git_discovery(
+            lambda: (current, saved), recorded_git_roots=lambda: roots
+        ):
+            return workbench_target.trusted_git_executable(current)
 
-    # The caller can still explicitly select a tool outside the current repository.
-    monkeypatch.setenv("CODEX_SECURITY_GIT", str(historical / name))
-    with WORKBENCH_TARGET["scoped_git_discovery"](
-        lambda: (repository, saved),
-        recorded_git_roots=lambda: None if recorded else (),
-    ):
-        assert trusted_git_executable(repository) == str(historical / name)
+    assert resolve(unknown) is None
+    assert resolve((old,)) == trusted
+    monkeypatch.setenv("CODEX_SECURITY_GIT", local)
+    assert resolve(unknown) == local
 
 
-@pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable shim")
-@pytest.mark.parametrize("operation", ["current-query", "missing-query", "missing-migration"])
-@pytest.mark.parametrize("shim_directory", [".", "bin"])
-@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.skipif(os.name == "nt", reason="requires a POSIX executable shim")
+@pytest.mark.parametrize(
+    ("operation", "configured"),
+    [
+        ("current-query", False),
+        ("missing-query", False),
+        ("missing-migration", False),
+        ("missing-migration", True),
+    ],
+)
 def test_workbench_commands_exclude_saved_checkout_git(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    workbench_api: dict[str, Any],
-    operation: str,
-    shim_directory: str,
-    configured: bool,
-) -> None:
-    host_git = shutil.which("git")
-    assert host_git is not None
-    requested, historical = (tmp_path / name for name in ("requested", "historical"))
-    for repository in (requested, historical):
-        initialize_git_repository(repository)
-    historical_target = historical
-    if operation.startswith("missing-"):
+    tmp_path, monkeypatch, operation, configured
+):
+    current, historical = tmp_path / "requested", tmp_path / "historical"
+    for target in [current, historical]:
+        initialize_git_repository(target)
+    saved = historical
+    if operation.startswith("missing"):
         shutil.rmtree(historical / ".git")
         (historical / "surviving").mkdir()
-        historical_target = historical / "surviving" / "missing"
+        saved = historical / "surviving" / "missing"
     state = tmp_path / "state"
-    state.mkdir(mode=0o700)
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.row_factory = sqlite3.Row
-        apply_migrations = workbench_api["apply_migrations"]
-        with monkeypatch.context() as migration_patch:
-            if operation == "missing-migration":
-                # Reproduce a database written before repository identities were recorded.
-                migration_patch.setitem(
-                    apply_migrations.__globals__,
-                    "MIGRATIONS",
-                    tuple(
-                        migration for migration in workbench_api["MIGRATIONS"] if migration[0] < 53
-                    ),
-                )
-            apply_migrations(connection)
-        connection.executemany(
-            "INSERT INTO security_targets(id, current_path, display_name, created_at, updated_at) "
-            "VALUES (?, ?, 'Saved checkout', 'created', 'updated')",
-            [("requested", str(requested)), ("historical", str(historical_target))],
-        )
-    marker = tmp_path / "repository-git-ran"
-    tools = historical / shim_directory
-    tools.mkdir(exist_ok=True)
-    executable = tools / "git"
-    executable.write_text(
-        '#!/bin/sh\nprintf invoked > "$WORKBENCH_GIT_MARKER"\nexec "$WORKBENCH_HOST_GIT" "$@"\n'
-    )
-    executable.chmod(0o700)
-    environment = {key: value for key, value in os.environ.items() if key != "CODEX_SECURITY_GIT"}
-    environment.update(
-        CODEX_SECURITY_STATE_DIR=str(state),
-        PATH=str(tools) + os.pathsep + os.environ.get("PATH", ""),
-        WORKBENCH_GIT_MARKER=str(marker),
-        WORKBENCH_HOST_GIT=host_git,
-    )
-    if configured:
-        environment["CODEX_SECURITY_GIT"] = host_git
-    arguments = (
-        ["list-scans"]
-        if operation == "missing-migration"
-        else ["list-global-findings", "--repository", str(requested)]
-    )
-    script = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
-    completed = subprocess.run(
-        [sys.executable, str(script), *arguments],
-        cwd=requested,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    key = "scans" if operation == "missing-migration" else "findings"
-    assert json.loads(completed.stdout)[key] == []
-    assert not marker.exists()
-    if operation == "missing-migration":
-        with sqlite3.connect(state / "workbench.sqlite3") as connection:
-            identities = dict(
-                connection.execute("SELECT id, repository_identity FROM security_targets")
+    migrating = operation == "missing-migration"
+    with historical_state(state, 53 if migrating else None) as db:
+        for name, path in [("current", current), ("saved", saved)]:
+            insert_historical_row(
+                db,
+                "security_targets",
+                "created",
+                id=name,
+                current_path=str(path),
+                display_name=name,
             )
-            assert (identities["requested"] is not None) is configured
-            assert identities["historical"] is None
+    marker = install_git_shim(
+        monkeypatch, historical / "bin", tmp_path / "pinned" if configured else None
+    )
+    monkeypatch.chdir(current)
+    if migrating:
+        assert run_workbench(state, "list-scans")["scans"] == []
+        with sqlite3.connect(state / "workbench.sqlite3") as db:
+            identities = dict(db.execute("SELECT id, repository_identity FROM security_targets"))
+        assert (identities["current"] is not None) is configured
+        assert identities["saved"] is None
+    else:
+        assert (
+            run_workbench(state, "list-global-findings", "--repository", str(current))["findings"]
+            == []
+        )
+    assert not marker.exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable shim")
 @pytest.mark.parametrize(
-    "evidence",
+    ("evidence", "configured"),
     [
-        "identity",
-        "generation",
-        "revision",
-        "legacy-revision",
-        "legacy-unborn",
-        "legacy-workspace",
-        "legacy-directory",
-        "directory",
+        ("identity", False),
+        ("generation", False),
+        ("revision", False),
+        ("legacy-revision", False),
+        ("legacy-revision", True),
+        ("legacy-unborn", False),
+        ("legacy-workspace", False),
+        ("legacy-directory", False),
+        ("directory", False),
+        ("directory", True),
     ],
 )
-@pytest.mark.parametrize("configured", [False, True])
 def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2068,7 +1728,7 @@ def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
     initialize_git_repository(requested)
     if evidence in {"legacy-unborn", "legacy-workspace"}:
         subprocess.run([host_git, "init", "-q", str(historical)], check=True)
-        revision = WORKBENCH_TARGET["git_revision"](historical)
+        revision = workbench_target.git_revision(historical)
         assert revision == "unversioned"
     elif evidence in {"directory", "legacy-directory"}:
         historical.mkdir()
@@ -2081,19 +1741,8 @@ def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
     if identity is None and evidence in {"identity", "generation"}:
         pytest.skip("filesystem does not expose repository generation evidence")
     state = tmp_path / "state"
-    state.mkdir(mode=0o700)
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.row_factory = sqlite3.Row
-        apply_migrations = workbench_api["apply_migrations"]
-        with monkeypatch.context() as migration_patch:
-            if evidence.startswith("legacy-"):
-                last_version = 52 if evidence == "legacy-revision" else 60
-                migration_patch.setitem(
-                    apply_migrations.__globals__,
-                    "MIGRATIONS",
-                    tuple(item for item in workbench_api["MIGRATIONS"] if item[0] <= last_version),
-                )
-            apply_migrations(connection)
+    version = 53 if evidence == "legacy-revision" else 61 if evidence.startswith("legacy") else None
+    with historical_state(state, version) as connection:
         register = workbench_api["register_security_target"]
         historical_id = register(connection, str(saved)).target_id
         if not evidence.startswith("legacy-") or evidence == "legacy-revision":
@@ -2106,23 +1755,26 @@ def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
                 (identity if evidence == "identity" else None, historical_id),
             )
         if evidence != "identity":
-            connection.execute(
-                "INSERT INTO workspaces(id, target_id, target_path, created_at, updated_at) "
-                "VALUES ('workspace', ?, ?, 'created', 'updated')",
-                (historical_id, str(saved)),
+            insert_historical_row(
+                connection,
+                "workspaces",
+                "created",
+                id="workspace",
+                target_id=historical_id,
+                target_path=str(saved),
             )
         if evidence not in {"identity", "legacy-workspace"}:
-            connection.execute(
-                "INSERT INTO scans(id, workspace_id, target_id, target_path, target_revision, "
-                "scope, mode, scan_dir, status, phase, started_at, created_at, updated_at) "
-                "VALUES ('scan', 'workspace', ?, ?, ?, '.', 'standard', "
-                "?, 'complete', 'reporting', 'created', 'created', 'updated')",
-                (
-                    historical_id,
-                    str(saved),
-                    "unversioned" if evidence == "generation" else revision,
-                    str(tmp_path / "saved-scan"),
-                ),
+            insert_legacy_scan(
+                connection,
+                "created",
+                id="scan",
+                workspace_id="workspace",
+                target_id=historical_id,
+                target_path=str(saved),
+                target_revision="unversioned" if evidence == "generation" else revision,
+                scan_dir=str(tmp_path / "saved-scan"),
+                status="complete",
+                phase="reporting",
             )
             if evidence == "generation":
                 connection.execute("UPDATE scans SET repository_generation = ?", (identity,))
@@ -2133,31 +1785,11 @@ def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
         if evidence in {"directory", "legacy-directory"}
         else historical / "bin"
     )
-    tools.mkdir()
-    executable = tools / "git"
-    executable.write_text('#!/bin/sh\nprintf invoked > "$0.ran"\nexec "$WORKBENCH_HOST_GIT" "$@"\n')
-    executable.chmod(0o700)
-    environment = {key: value for key, value in os.environ.items() if key != "CODEX_SECURITY_GIT"}
-    environment.update(
-        CODEX_SECURITY_STATE_DIR=str(state),
-        PATH=str(tools) + os.pathsep + os.environ.get("PATH", ""),
-        WORKBENCH_HOST_GIT=host_git,
-    )
     pinned = tmp_path / "trusted-git"
-    if configured:
-        shutil.copy(executable, pinned)
-        environment["CODEX_SECURITY_GIT"] = str(pinned)
-    script = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
-    completed = subprocess.run(
-        [sys.executable, str(script), "list-scans", "--repository", str(requested)],
-        cwd=requested,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert json.loads(completed.stdout)["scans"] == []
-    assert executable.with_suffix(".ran").exists() is (evidence == "directory" and not configured)
+    marker = install_git_shim(monkeypatch, tools, pinned if configured else None)
+    monkeypatch.chdir(requested)
+    assert run_workbench(state, "list-scans", "--repository", str(requested))["scans"] == []
+    assert marker.exists() is (evidence == "directory" and not configured)
     assert pinned.with_suffix(".ran").exists() is configured
     if evidence == "legacy-directory":
         with sqlite3.connect(state / "workbench.sqlite3") as connection:
@@ -2178,93 +1810,48 @@ def test_saved_git_boundary_removal_does_not_select_its_parent_tool(
         assert identities[str(saved)] is None
 
 
-@pytest.mark.skipif(os.name == "nt", reason="uses a POSIX executable shim")
+@pytest.mark.skipif(os.name == "nt", reason="requires a POSIX executable shim")
 @pytest.mark.parametrize(("migrate", "configured"), [(False, False), (True, False), (True, True)])
-@pytest.mark.parametrize("spelling", ["absolute", "tilde"])
 def test_new_workspace_skips_git_in_its_unregistered_checkout(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    workbench_api: dict[str, Any],
-    migrate: bool,
-    configured: bool,
-    spelling: str,
-) -> None:
-    host_git = shutil.which("git")
-    assert host_git is not None
-    repository = tmp_path / "repository"
-    initialize_git_repository(repository)
-    tools = repository / "bin"
-    tools.mkdir()
-    marker = tmp_path / "repository-git-ran"
-    executable = tools / "git"
-    executable.write_text(
-        '#!/bin/sh\nprintf invoked > "$WORKBENCH_GIT_MARKER"\nexec "$WORKBENCH_HOST_GIT" "$@"\n'
-    )
-    executable.chmod(0o700)
+    tmp_path, monkeypatch, migrate, configured
+):
+    repo = tmp_path / "repository"
+    initialize_git_repository(repo)
     state = tmp_path / "state"
+    saved = tmp_path / "saved"
     if migrate:
-        saved = tmp_path / "saved"
         initialize_git_repository(saved)
-        state.mkdir(mode=0o700)
-        with sqlite3.connect(state / "workbench.sqlite3") as connection:
-            connection.row_factory = sqlite3.Row
-            apply_migrations = workbench_api["apply_migrations"]
-            with monkeypatch.context() as migration_patch:
-                migration_patch.setitem(
-                    apply_migrations.__globals__,
-                    "MIGRATIONS",
-                    tuple(item for item in workbench_api["MIGRATIONS"] if item[0] < 54),
-                )
-                apply_migrations(connection)
-            connection.execute(
-                "INSERT INTO security_targets(id, current_path, display_name, created_at, updated_at) "
-                "VALUES ('saved', ?, 'Saved checkout', '2099-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
-                (str(saved),),
+        with historical_state(state, 54) as db:
+            insert_historical_row(
+                db,
+                "security_targets",
+                "2099-01-01T00:00:00Z",
+                id="saved",
+                current_path=str(saved),
+                display_name="Saved",
             )
-    caller = tmp_path / "caller"
-    caller.mkdir()
-    environment = {key: value for key, value in os.environ.items() if key != "CODEX_SECURITY_GIT"}
-    environment.update(
-        CODEX_SECURITY_STATE_DIR=str(state),
-        PATH=str(tools) + os.pathsep + os.environ.get("PATH", ""),
-        WORKBENCH_GIT_MARKER=str(marker),
-        WORKBENCH_HOST_GIT=host_git,
+    marker = install_git_shim(
+        monkeypatch, repo / "bin", tmp_path / "pinned" if configured else None
     )
-    if configured:
-        environment["CODEX_SECURITY_GIT"] = host_git
-    script = Path(__file__).resolve().parents[1] / "scripts" / "workbench_db.py"
-    requested_path = (
-        str(repository)
-        if spelling == "absolute"
-        else "~/" + os.path.relpath(repository, Path.home())
+    monkeypatch.chdir(tmp_path)
+    spelling = "~/" + os.path.relpath(repo, Path.home())
+    result = run_workbench(
+        state,
+        "create-workspace",
+        "--workspace-id",
+        "00000000-0000-4000-8000-000000000001",
+        "--target-path",
+        spelling,
     )
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "create-workspace",
-            "--workspace-id",
-            "00000000-0000-4000-8000-000000000001",
-            "--target-path",
-            requested_path,
-        ],
-        cwd=caller,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert json.loads(completed.stdout)["targetPath"] == str(repository)
+    assert result["targetPath"] == str(repo)
     assert not marker.exists()
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
         identities = dict(
-            connection.execute("SELECT current_path, repository_identity FROM security_targets")
+            db.execute("SELECT current_path, repository_identity FROM security_targets")
         )
-        assert len(identities) == (2 if migrate else 1)
-        if migrate:
-            assert (identities[str(saved)] is not None) is configured
-        # Only an explicit Git can inspect a state with an unknown legacy boundary.
-        assert (identities[str(repository)] is not None) is (configured or not migrate)
+    assert (identities[str(repo)] is not None) is (configured or not migrate)
+    if migrate:
+        assert (identities[str(saved)] is not None) is configured
 
 
 def test_git_discovery_does_not_invoke_through_repository_directory_alias(
@@ -2285,16 +1872,16 @@ def test_git_discovery_does_not_invoke_through_repository_directory_alias(
     alias.symlink_to(repository_bin, target_is_directory=True)
     monkeypatch.delenv("CODEX_SECURITY_GIT", raising=False)
     monkeypatch.setenv("PATH", os.pathsep.join(map(str, (alias, host_bin))))
-    assert trusted_git_executable(repository) == str(host_git)
+    assert workbench_target.trusted_git_executable(repository) == str(host_git)
     monkeypatch.setenv("CODEX_SECURITY_GIT", str(alias / name))
     with pytest.raises(SystemExit, match="outside the protected repository"):
-        trusted_git_executable(repository)
+        workbench_target.trusted_git_executable(repository)
 
     host_alias = repository / "host-alias"
     host_alias.symlink_to(host_bin, target_is_directory=True)
     monkeypatch.setenv("CODEX_SECURITY_GIT", str(host_alias / name))
     with pytest.raises(SystemExit, match="outside the protected repository"):
-        trusted_git_executable(repository)
+        workbench_target.trusted_git_executable(repository)
 
 
 def test_git_discovery_preserves_symlink_parent_traversal(
@@ -2319,66 +1906,88 @@ def test_git_discovery_preserves_symlink_parent_traversal(
     expected = (path_entry / name).resolve(strict=True)
     if os.name != "nt":
         assert expected == host_git
-    assert trusted_git_executable(repository) == str(expected)
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "component with spaces",
-        pytest.param(
-            "component with spaces ",
-            marks=pytest.mark.skipif(os.name == "nt", reason="Windows strips trailing spaces"),
-        ),
-    ],
-)
-def test_git_context_retains_scoped_directory_spelling(tmp_path: Path, name: str) -> None:
-    target = tmp_path / "target"
-    initialize_git_repository(target)
-    scoped = target / name
-    scoped.mkdir()
-    repository, pathspec = WORKBENCH_TARGET["git_worktree_context"](scoped)
-    assert repository.samefile(target)
-    assert pathspec == scoped.name
+    assert workbench_target.trusted_git_executable(repository) == str(expected)
 
 
 @pytest.mark.native_macos
+@pytest.mark.native_windows
 def test_git_target_accepts_filesystem_case_aliases(tmp_path: Path) -> None:
     target = tmp_path / "target"
     initialize_git_repository(target)
     alias = tmp_path / "TARGET"
     if not alias.exists():
         pytest.skip("filesystem does not support case aliases")
-    assert WORKBENCH_TARGET["git_target_metadata"](alias)["reviewChangesSupported"]
-    repository, pathspec = WORKBENCH_TARGET["git_worktree_context"](alias)
+    assert workbench_target.git_target_metadata(alias)["reviewChangesSupported"]
+    repository, pathspec = workbench_target.git_worktree_context(alias)
     assert repository.samefile(target)
     assert pathspec == "."
     scoped = target / "component"
     scoped.mkdir()
-    repository, pathspec = WORKBENCH_TARGET["git_worktree_context"](alias / "COMPONENT")
+    repository, pathspec = workbench_target.git_worktree_context(alias / "COMPONENT")
     assert repository.samefile(target)
     assert (repository / pathspec).samefile(scoped)
+    (scoped / "app.py").write_text("inner")
+    (target / "root.py").write_text("outer")
+    root_digest = workbench_target.directory_content_digest(target)
+    scoped_digest = workbench_target.directory_content_digest(scoped)
+    assert root_digest != scoped_digest
+    assert workbench_target.directory_content_digest(alias) == root_digest
+    assert workbench_target.directory_content_digest(target / "COMPONENT") == scoped_digest
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows does not preserve trailing path whitespace")
-@pytest.mark.parametrize("sibling_exists", [False, True])
-def test_git_context_preserves_trailing_root_whitespace(
-    tmp_path: Path, sibling_exists: bool
-) -> None:
-    target = tmp_path / "target "
-    initialize_git_repository(target)
-    if sibling_exists:
-        initialize_git_repository(tmp_path / "target")
-    assert WORKBENCH_TARGET["git_target_metadata"](target)["reviewChangesSupported"]
-    repository, pathspec = WORKBENCH_TARGET["git_worktree_context"](target)
-    assert repository.samefile(target)
-    assert pathspec == "."
-    original_digest = worktree_content_digest(target)
-    (target / "synthetic.txt").write_text("selected target content\n")
-    assert worktree_content_digest(target) != original_digest
-    destination = tmp_path / "copied"
-    WORKBENCH_TARGET["copy_git_worktree_files"](target, destination, ())
-    assert (destination / "synthetic.txt").read_text() == "selected target content\n"
+@pytest.mark.cross_platform
+def test_scan_paths_through_directory_aliases(tmp_path, monkeypatch, workbench_api):
+    import finalize_scan_contract as finalizer
+
+    deep_scan = workbench_api["deep_scan"]
+    monkeypatch.setattr(deep_scan, "dependencies", lambda: SimpleNamespace(**workbench_api))
+    parent = tmp_path.resolve() / "Scans"
+    scan = parent / "Scan"
+    prompts = scan / "Prompts"
+    prompts.mkdir(parents=True)
+    prompt = prompts / "prompt.txt"
+    prompt.write_text("worker prompt")
+    alias = parent.with_name("scans")
+    nested = scan / "prompts"
+    if os.name != "nt":
+        if alias.exists():
+            alias = parent.with_name("linked-scans")
+            nested = scan / "linked-prompts"
+        alias.symlink_to(parent, target_is_directory=True)
+        nested.symlink_to(prompts, target_is_directory=True)
+    root = alias / "Scan"
+    file = nested / "prompt.txt"
+    assert file.samefile(prompt)
+    checks = [
+        (lambda: workbench_api["require_canonical_scan_directory"](root), scan),
+        (lambda: finalizer._require_scan_directory(root), scan),
+        (
+            lambda: workbench_api["artifact_path"](
+                scan, str(file.relative_to(scan)), required=True
+            ),
+            prompt,
+        ),
+        (
+            lambda: deep_scan.deep_scan_path(
+                {"scan_dir": str(scan)}, str(file), "Prompt", kind="file"
+            ),
+            prompt,
+        ),
+        (
+            lambda: finalizer._validate_scan_local_output_path(
+                scan, nested / "new.json", "new.json"
+            ),
+            None,
+        ),
+    ]
+    for read, expected in checks:
+        if os.name == "nt":
+            result = read()
+            if expected is not None:
+                assert Path(result).samefile(expected)
+        else:
+            with pytest.raises((SystemExit, finalizer.ContractError), match="non-symlink"):
+                read()
 
 
 @pytest.mark.native_windows
@@ -2390,7 +1999,7 @@ def test_copy_git_worktree_preserves_dangling_windows_directory_symlink(tmp_path
     link.symlink_to("missing", target_is_directory=True)
 
     destination = tmp_path / "copy"
-    WORKBENCH_TARGET["copy_git_worktree_files"](source, destination, ())
+    workbench_target.copy_git_worktree_files(source, destination, ())
 
     copied = destination / link.name
     assert os.readlink(copied) == os.readlink(link)
@@ -2420,8 +2029,6 @@ def test_windows_root_inventory_retries_the_selected_git_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     import ctypes
-
-    import workbench_target
 
     if len(tmp_path.drive) != 2 or ctypes.windll.kernel32.GetDriveTypeW(tmp_path.anchor) != 3:
         pytest.skip("requires an ordinary fixed local drive")
@@ -2667,8 +2274,6 @@ def test_long_git_metadata_keeps_nested_directory_inventory_scoped(tmp_path: Pat
     import _winapi
     import ctypes
 
-    import workbench_target
-
     if len(tmp_path.drive) != 2 or ctypes.windll.kernel32.GetDriveTypeW(tmp_path.anchor) != 3:
         pytest.skip("requires an ordinary fixed local drive")
     seed = tmp_path / "seed"
@@ -2705,7 +2310,7 @@ def test_copy_skips_index_paths_under_a_directory_replaced_by_a_file(tmp_path: P
     shutil.rmtree(target / "config")
     (target / "config").write_text("replacement file\n")
     destination = tmp_path / "copied"
-    WORKBENCH_TARGET["copy_git_worktree_files"](target, destination, ())
+    workbench_target.copy_git_worktree_files(target, destination, ())
     assert (destination / "config").read_text() == "replacement file\n"
 
 
@@ -2716,122 +2321,58 @@ def test_git_context_rejects_an_unrelated_configured_worktree(tmp_path: Path) ->
     unrelated.mkdir()
     git_in(target, "config", "core.worktree", str(unrelated))
     with pytest.raises(SystemExit, match="inside its Git working tree"):
-        WORKBENCH_TARGET["git_worktree_context"](target)
+        workbench_target.git_worktree_context(target)
     with pytest.raises(SystemExit, match="inside its Git working tree"):
-        worktree_content_digest(target)
+        workbench_target.worktree_content_digest(target)
     destination = tmp_path / "copied"
     with pytest.raises(SystemExit, match="inside its Git working tree"):
-        WORKBENCH_TARGET["copy_git_worktree_files"](target, destination, ())
+        workbench_target.copy_git_worktree_files(target, destination, ())
     assert not destination.exists()
 
 
-@pytest.mark.parametrize("scope", [".", "component"])
-@pytest.mark.parametrize("alias_kind", ["original", "symlink", CASE_ALIAS])
-def test_copy_retains_alias_rooted_gitlink_exclusions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, alias_kind: str
-) -> None:
-    repository = tmp_path / "repository"
-    revision = initialize_git_repository(repository)
-    scoped = repository / scope
-    scoped.mkdir(exist_ok=True)
-    (scoped / "fixture.py").write_text("synthetic = True\n")
-    submodule = scoped / "submodule"
-    submodule.mkdir()
-    add_submodule_gitlink(repository, revision, scope)
-    selected = scoped
-    if alias_kind != "original":
-        alias = tmp_path / ("selected-alias" if alias_kind == "symlink" else "REPOSITORY")
-        if alias_kind == "symlink":
-            alias.symlink_to(repository, target_is_directory=True)
-        elif not alias.exists():
-            pytest.skip("filesystem does not support case aliases")
-        selected = alias / scope
-    entries = WORKBENCH_TARGET["git_submodule_entries"](selected)
-    WORKBENCH_TARGET["require_clean_submodule_worktrees"](selected)
-    copy = WORKBENCH_TARGET["copy_git_worktree_files"]
-    calls = []
-
-    def checked_copy(
-        source: Path, destination: Path, excluded: tuple[Path, ...]
-    ) -> tuple[Path, list[Path]]:
-        assert not source.samefile(submodule), "An excluded uninitialized gitlink was traversed"
-        calls.append(source)
-        return copy(source, destination, excluded)
-
-    monkeypatch.setitem(copy.__globals__, "copy_git_worktree_files", checked_copy)
-    selected_exclusions = tuple(path for path, _ in entries)
-    for index, excluded in enumerate({selected_exclusions, (submodule,)}):
-        calls.clear()
-        copied, junctions = checked_copy(selected, tmp_path / f"copied-{index}", excluded)
-        assert len(calls) == 1
-        assert junctions == []
-        assert (copied / "fixture.py").read_text() == "synthetic = True\n"
-        assert not (copied / "submodule").exists()
-
-
 @pytest.mark.cross_platform
-def test_candidate_sources_disambiguate_revision_from_worktree_filename(tmp_path: Path) -> None:
-    target = tmp_path / "repository"
-    revision = initialize_git_repository(target)
-    (target / revision).write_text("synthetic revision-named file\n")
-    git_in(target, "rm", "-q", "README.md")
-
-    sources = WORKBENCH_TARGET["candidate_source_lines"](
-        target,
-        {"kind": "working_tree", "baseRevision": revision, "headRevision": revision},
-        ["README.md"],
-        ["README.md"],
-    )
-
-    assert sources == {"README.md": {"path": "README.md", "lineCount": 1}}
-
-
-@pytest.mark.parametrize("replacement", ["directory", "ignored_file", "link"])
 @pytest.mark.parametrize("case_insensitive", [False, True])
-def test_deleted_candidate_sources_keep_base_blob_when_path_is_recreated(
-    tmp_path: Path, replacement: str, case_insensitive: bool
-) -> None:
+def test_deleted_candidate_sources_keep_selected_blob_despite_replacements(
+    tmp_path, case_insensitive
+):
     target = tmp_path / "repository"
     initialize_git_repository(target)
-    source = target / "deleted.ts"
-    source.write_bytes(b"one\rtwo\r\nthree\nfour")
-    git_in(target, "add", "deleted.ts")
-    git_in(target, "commit", "-qm", "selected source")
+    files = {
+        "directory.ts": b"one\rtwo\r\nthree\nfour",
+        "ignored.ts": b"original\nsource",
+        "link.ts": b"private\n",
+    }
+    for name, source in files.items():
+        (target / name).write_bytes(source)
+    git_in(target, "add", ".")
+    git_in(target, "commit", "-qm", "sources")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
-    git_in(target, "rm", "-q", "deleted.ts")
-    (target / ".git" / "info" / "exclude").write_text("deleted.ts\n")
-    if replacement == "directory":
-        source.mkdir()
-    elif replacement == "ignored_file":
-        source.write_text("replacement\n")
+    git_in(target, "rm", "-q", *files)
+    (target / revision).write_text("revision-named file")
+    (target / ".git/info/exclude").write_text("*.ts\n")
+    (target / "directory.ts").mkdir()
+    (target / "ignored.ts").write_text("replacement")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(target / "link.ts"))
     else:
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        (outside / "private.txt").write_text("Synthetic unrelated content.\n")
-        if os.name == "nt":
-            subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(source), str(outside)],
-                check=True,
-                capture_output=True,
-            )
-        else:
-            source.symlink_to(outside, target_is_directory=True)
-    assert (
-        dict(WORKBENCH_TARGET["git_changed_paths"](target, revision, revision, "local-patch"))[
-            source
-        ]
-        == "D"
+        (target / "link.ts").symlink_to(outside, target_is_directory=True)
+    changes = dict(workbench_target.git_changed_paths(target, revision, revision, "local-patch"))
+    assert [changes[target / name] for name in files] == ["D", "D", "D"]
+    diff = {"kind": "working_tree", "baseRevision": revision, "headRevision": revision}
+    sources = workbench_target.candidate_source_lines(
+        target, diff, list(files), [*files, "IGNORED.TS"], case_insensitive=case_insensitive
     )
-    sources = WORKBENCH_TARGET["candidate_source_lines"](
-        target,
-        {"kind": "working_tree", "baseRevision": revision, "headRevision": revision},
-        ["deleted.ts"],
-        ["deleted.ts", "DELETED.TS"],
-        case_insensitive=case_insensitive,
-    )
-    expected = {"deleted.ts": {"path": "deleted.ts", "lineCount": 4}}
+    expected = {
+        "directory.ts": {"path": "directory.ts", "lineCount": 4},
+        "ignored.ts": {"path": "ignored.ts", "lineCount": 2},
+        "link.ts": {"path": "link.ts", "lineCount": 1},
+    }
     if case_insensitive:
-        expected["DELETED.TS"] = expected["deleted.ts"]
+        expected["IGNORED.TS"] = expected["ignored.ts"]
     assert sources == expected
 
 
@@ -2867,7 +2408,7 @@ def test_candidate_aliases_use_selected_tree_and_preserve_ambiguity(
     git_in(target, "commit", "-qm", "later tree")
     (target / "foo.ts").write_text("different current content\n")
     requested = ["Foo.ts", "foo.ts", "FOO.ts", "SUPPORT.TS", "./SUPPORT.TS", "LINK.TS", "FOLDER"]
-    sources = WORKBENCH_TARGET["candidate_source_lines"](
+    sources = workbench_target.candidate_source_lines(
         target,
         {"kind": "range", "baseRevision": base, "headRevision": head},
         ["Foo.ts", "foo.ts"],

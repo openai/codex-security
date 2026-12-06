@@ -7,19 +7,20 @@ import re
 import sqlite3
 from itertools import permutations
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
 from test_workbench_standard_deep_results import (
-    FAIL_PUBLICATION,
     accepted_standard_worker,
     committed_standard_reducer,
     deep_scan_fixture,
-    workbench_with_fault,
 )
 from workbench_test_support import (
+    call_workbench,
     create_saved_workspace,
     get_scan,
+    interrupt_publication,
     read_review_state,
     run_workbench,
     saved_draft,
@@ -70,19 +71,16 @@ def unseal_draft(scan_dir):
     return coverage
 
 
-def stop_draft(tmp_path, state, home, scan_id, *, deep=False, retry=False):
+def stop_draft(state, home, scan_id, *, deep=False, retry=False):
     command = "fail-deep-scan" if deep else "fail-scan"
     args = ("--message", "Stopped for test")
     if retry:
-        run = workbench_with_fault(
-            tmp_path / "fault.py",
-            state,
-            home,
-            scan_id,
-            FAIL_PUBLICATION,
-        )
-        failed = run(command, *args)
-        assert failed.returncode == 0
+        with patch(
+            "workbench_saved_results._write_prepared_scan_finalization", interrupt_publication
+        ):
+            call_workbench(
+                state, command, "--scan-id", scan_id, *args, environment={"CODEX_HOME": str(home)}
+            )
         assert get_scan(state, scan_id)["scan"]["resultsRecoveryNeeded"]
         command, args = "recover-scan-results", ()
     run_workbench(
@@ -129,7 +127,7 @@ def test_recovered_parent_checkpoint_preserves_scope_filter(
         )
         select_checkpoint(scan_dir, checkpoint)
         remove_draft(scan_dir)
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
     scan = get_scan(state, scan_id)["scan"]
     # Frozen replay preserves the same authoritative canonical document.
     retained = location.startswith("src/") or parent == "canonical"
@@ -153,7 +151,7 @@ def test_stopped_scan_keeps_history_after_an_opaque_checkpoint(tmp_path: Path, e
     finding["provenance"]["previousFindings"] = history
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id)
+    stop_draft(state, home, scan_id)
 
     (sealed,) = json.loads(path.read_text())["findings"]
     assert sealed["provenance"]["previousFindings"] == history
@@ -176,7 +174,7 @@ def test_stopped_scan_retains_a_distinct_checkpoint_identity(tmp_path: Path):
     parent["provenance"]["previousFindings"] = [{"summary": "Earlier observation"}]
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id)
+    stop_draft(state, home, scan_id)
     (saved,) = json.loads(path.read_text())["findings"]
     assert saved["identity"] == parent["identity"]
     assert any(
@@ -186,6 +184,8 @@ def test_stopped_scan_retains_a_distinct_checkpoint_identity(tmp_path: Path):
 
 
 def test_checkpoint_history_recovery_reuses_repeated_observations(tmp_path: Path):
+    from workbench import retained_coverage
+
     calls = []
     for length in (5, 10):
         case = tmp_path / str(length)
@@ -206,28 +206,24 @@ def test_checkpoint_history_recovery_reuses_repeated_observations(tmp_path: Path
                 {**saved_draft(scan_id, findings=[finding]), "coverage": coverage},
             )
         select_checkpoint(scan_dir, checkpoint)
-        count_path = case / "recovery-count.txt"
-        run = workbench_with_fault(
-            case / "count.py",
-            state,
-            home,
-            scan_id,
-            "import atexit, pathlib\nfrom workbench import retained_coverage\n"
-            "calls = 0\n"
-            "original = retained_coverage._recover_unsealed_findings\n"
-            "def counted(*args, **kwargs):\n"
-            "    global calls\n"
-            "    calls += 1\n"
-            "    return original(*args, **kwargs)\n"
-            "retained_coverage._recover_unsealed_findings = counted\n"
-            f"atexit.register(lambda: pathlib.Path({str(count_path)!r}).write_text(str(calls)))\n",
-        )
-        result = run("fail-scan", "--message", "Stopped for test")
-        assert result.returncode == 0, result.stderr
+        with patch.object(
+            retained_coverage,
+            "_recover_unsealed_findings",
+            wraps=retained_coverage._recover_unsealed_findings,
+        ) as recover:
+            call_workbench(
+                state,
+                "fail-scan",
+                "--scan-id",
+                scan_id,
+                "--message",
+                "Stopped for test",
+                environment={"CODEX_HOME": str(home)},
+            )
         scan = get_scan(state, scan_id)["scan"]
         assert scan["findingCount"] == 1
         assert not scan["resultsRecoveryNeeded"]
-        calls.append(int(count_path.read_text()))
+        calls.append(recover.call_count)
     # Doubling the retained history must not repeatedly validate its shared prefix.
     assert 0 < calls[0] <= calls[1] <= 2 * calls[0]
 
@@ -251,7 +247,7 @@ def test_empty_artifact_inventory_remains_an_unsealed_draft(tmp_path: Path, oper
         environment=environment,
     )
     if operation in ("recover", "fail-scan"):
-        stop_draft(tmp_path, state, home, scan_id, retry=operation == "recover")
+        stop_draft(state, home, scan_id, retry=operation == "recover")
     else:
         run_workbench(state, operation, "--scan-id", scan_id, environment=environment)
     scan = get_scan(state, scan_id)["scan"]
@@ -308,7 +304,7 @@ def test_stopped_results_recover_valid_findings_beside_malformed_coverage(
         coverage["completeness"] = invalid
         (scan_dir / "coverage.json").write_text(json.dumps(coverage))
     result_path.write_text(json.dumps(draft))
-    stop_draft(tmp_path, state, home, scan_id, deep=True)
+    stop_draft(state, home, scan_id, deep=True)
     scan = get_scan(state, scan_id)["scan"]
     assert scan["findingCount"] == 1
     if field == "disposition":
@@ -327,7 +323,7 @@ def test_missing_finding_identity_is_stable_across_publication_retry(tmp_path: P
         del document["findings"][0]["identity"]
         document["findings"][0]["provenance"]["candidateId"] = "candidate-a"
         path.write_text(json.dumps(document))
-        stop_draft(root, state, home, scan_id, deep=True, retry=retry)
+        stop_draft(state, home, scan_id, deep=True, retry=retry)
         findings = get_scan(state, scan_id)["scan"]["findings"]
         assert len(findings) == 1
         identities.append(findings[0]["identity"])
@@ -384,7 +380,7 @@ def test_worker_report_identities_survive_new_worker_uuid_order(
             document["findings"] = [finding]
             result_path.write_text(json.dumps(document))
 
-        stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+        stop_draft(state, home, scan_id, deep=True, retry=retry)
 
         scan = get_scan(state, scan_id)["scan"]
         assert scan["findingCount"] == 2
@@ -414,7 +410,7 @@ def test_stopped_parent_recovers_an_unidentified_sibling_on_publication_retry(tm
         document["findings"].append(sibling)
         path.write_text(json.dumps(document))
 
-        stop_draft(tmp_path, state, home, scan_id, retry=retry)
+        stop_draft(state, home, scan_id, retry=retry)
 
         scan = get_scan(state, scan_id)["scan"]
         assert scan["findingCount"] == 2
@@ -443,7 +439,7 @@ def test_stopped_scan_keeps_distinct_identities_restored_from_history(tmp_path: 
         document["findings"].append(finding)
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id)
+    stop_draft(state, home, scan_id)
     saved = get_scan(state, scan_id)["scan"]["findings"]
     assert sorted((row["summary"], row["identity"]["anchor"]) for row in saved) == [
         ("First report", "one"),
@@ -462,7 +458,7 @@ def test_legacy_checkpoint_keeps_its_published_identity(tmp_path: Path):
     path.write_text(json.dumps(document))
     raw = {key: value for key, value in finding.items() if key != "identity"}
     write_checkpoint(scan_dir / "checkpoints", saved_draft(scan_id, findings=[raw]))
-    stop_draft(tmp_path, state, home, scan_id)
+    stop_draft(state, home, scan_id)
     findings = get_scan(state, scan_id)["scan"]["findings"]
     assert len(findings) == 1
     assert findings[0]["identity"] == finding["identity"]
@@ -485,7 +481,7 @@ def test_stopped_finding_keeps_explicit_identity_across_line_move(
     finding["locations"][0].update(startLine=2, endLine=2)
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
 
     findings = json.loads(path.read_text())["findings"]
     assert len(findings) == 1
@@ -542,7 +538,7 @@ def test_checkpoint_reconciles_relabelled_authored_finding(tmp_path: Path, coexi
         os.utime(scan_dir / name, ns=(100, 100))
     os.utime(checkpoint, ns=(120, 120))
 
-    stop_draft(tmp_path, state, home, scan_id, retry=True)
+    stop_draft(state, home, scan_id, retry=True)
     findings = json.loads(path.read_text())["findings"]
     if coexist:
         assert {row["provenance"]["candidateId"] for row in findings} == {
@@ -582,7 +578,7 @@ def test_explicit_replay_preserves_child_report_identity(
     finding["locations"][0].update(startLine=2, endLine=2)
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
 
     findings = json.loads(path.read_text())["findings"]
     assert len(findings) == (2 if independent else 1)
@@ -621,7 +617,7 @@ def test_parent_candidates_keep_their_own_moved_checkpoint_history(tmp_path: Pat
     document["findings"] = parents
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
 
     findings = json.loads(path.read_text())["findings"]
     assert len(findings) == 2
@@ -678,7 +674,7 @@ def test_worker_source_uses_its_disambiguated_parent_position(
     document["findings"] = [observation]
     result_path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
 
     scan = get_scan(state, scan_id)["scan"]
     assert not scan["resultsRecoveryNeeded"]
@@ -725,7 +721,7 @@ def test_source_reused_identity_keeps_independent_locations(tmp_path: Path, retr
     finding["locations"][0].update(startLine=2, endLine=2)
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
 
     findings = json.loads(path.read_text())["findings"]
     assert len(findings) == 3
@@ -759,7 +755,7 @@ def test_ambiguous_parent_identity_keeps_stronger_independent_observation(
     document["findings"] = parents
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
 
     findings = json.loads(path.read_text())["findings"]
     assert len(findings) == 3
@@ -789,7 +785,7 @@ def test_represented_worker_finding_preserves_structured_provenance(tmp_path: Pa
     worker["findings"] = [worker_finding]
     result_path.write_text(json.dumps(worker))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
 
     scan = get_scan(state, scan_id)["scan"]
     assert not scan["resultsRecoveryNeeded"]
@@ -823,7 +819,7 @@ def test_older_worker_attempt_keeps_newer_parent_location(tmp_path: Path, retry:
     for name in ("findings.json", "coverage.json", "scan-manifest.json"):
         os.utime(scan_dir / name, ns=(200, 200))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
 
     findings = json.loads(path.read_text())["findings"]
     assert len(findings) == 1
@@ -867,7 +863,7 @@ def test_reducer_fallback_retains_observation_chronology(
     os.utime(checkpoint, ns=(modified, modified))
     os.utime(result_path, ns=(100, 100))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
 
     scan = get_scan(state, scan_id)["scan"]
     assert not scan["resultsRecoveryNeeded"]
@@ -909,7 +905,7 @@ def test_tied_parent_checkpoint_keeps_identityless_semantic_rows(tmp_path: Path,
     ):
         os.utime(saved, ns=(200, 200))
 
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
 
     findings = json.loads(path.read_text())["findings"]
     assert len(findings) == 2
@@ -1012,7 +1008,7 @@ def test_stopped_worker_candidates_remain_distinct(tmp_path: Path, separate_work
         finding["provenance"]["candidateId"] = f"candidate-{0 if separate_workers else index}"
         document["findings"].append(finding)
         result_path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, deep=True)
+    stop_draft(state, home, scan_id, deep=True)
     findings = get_scan(state, scan_id)["scan"]["findings"]
     assert len(findings) == 2
 
@@ -1064,7 +1060,7 @@ def test_candidate_normalization_does_not_merge_distinct_findings(tmp_path: Path
         for index, candidate in enumerate(candidate_ids)
     ]
     result_path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, deep=True)
+    stop_draft(state, home, scan_id, deep=True)
     findings = get_scan(state, scan_id)["scan"]["findings"]
     assert {finding["title"] for finding in findings} == {
         "Independent issue 0",
@@ -1102,7 +1098,7 @@ def test_retained_identityless_worker_source_is_not_republished(
             result_path.parent / "checkpoints",
             {**document, "complete": False, "findings": [historical]},
         )
-    stop_draft(tmp_path, state, home, scan_id, deep=True)
+    stop_draft(state, home, scan_id, deep=True)
     findings = get_scan(state, scan_id)["scan"]["findings"]
     assert len(findings) == 1
     assert findings[0]["identity"] == reduced["identity"]
@@ -1149,7 +1145,7 @@ def test_reduced_source_history_does_not_replace_another_workers_finding(tmp_pat
     source_b = {**original, "provenance": {**original["provenance"], "candidateId": "local"}}
     worker_b = record_worker("discovery-b", source_b)
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True)
+    stop_draft(state, home, scan_id, deep=True)
 
     assert json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]["artifacts"]
     scan = get_scan(state, scan_id)["scan"]
@@ -1197,7 +1193,7 @@ def test_canonical_worker_update_keeps_independent_alias_sibling(
     worker["findings"] = [historical]
     result_path.write_text(json.dumps(worker))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
 
     findings = get_scan(state, scan_id)["scan"]["findings"]
     assert len(findings) == 2
@@ -1233,7 +1229,7 @@ def test_worker_update_preserves_structured_historical_identity(
     worker["findings"] = [updated]
     result_path.write_text(json.dumps(worker))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
 
     scan = get_scan(state, scan_id)["scan"]
     assert scan["findingCount"] == 1
@@ -1273,7 +1269,7 @@ def test_exact_worker_location_precedes_a_canonical_candidate_alias(
     worker["findings"] = [current]
     result_path.write_text(json.dumps(worker))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
 
     findings = get_scan(state, scan_id)["scan"]["findings"]
     assert len(findings) == 2
@@ -1320,7 +1316,7 @@ def test_canonical_worker_slot_survives_a_stronger_replacement(
     worker["findings"] = [current]
     result_path.write_text(json.dumps(worker))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
 
     findings = get_scan(state, scan_id)["scan"]["findings"]
     assert len(findings) == 1
@@ -1385,7 +1381,7 @@ def test_frozen_recovery_preserves_worker_ownership_and_explicit_identity_priori
             findings[1], findings[2] = findings[2], findings[1]
         document["findings"] = findings
         finding_path.write_text(json.dumps(document))
-        stop_draft(directory, state, home, scan_id, retry=retry)
+        stop_draft(state, home, scan_id, retry=retry)
         recovered = get_scan(state, scan_id)["scan"]["findings"]
         expected = 3 if case == "foreign-owner" else 2
         assert len(recovered) == expected
@@ -1434,7 +1430,7 @@ def test_recovered_identity_does_not_depend_on_worker_assignment(tmp_path: Path)
         document = json.loads(result_path.read_text())
         document["findings"] = [finding]
         result_path.write_text(json.dumps(document))
-        stop_draft(tmp_path, state, home, scan_id, deep=True)
+        stop_draft(state, home, scan_id, deep=True)
         findings = get_scan(state, scan_id)["scan"]["findings"]
         assert len(findings) == 1
         finding_ids.append(findings[0]["findingId"])
@@ -1454,7 +1450,7 @@ def test_recovery_reserves_every_generated_sibling_identity(tmp_path: Path):
         finding["locations"][0].update(startLine=1 + index % 2, endLine=1 + index % 2)
         document["findings"].append(finding)
     result_path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, deep=True)
+    stop_draft(state, home, scan_id, deep=True)
     findings = get_scan(state, scan_id)["scan"]["findings"]
     assert {finding["provenance"]["candidateId"] for finding in findings} == {
         f"candidate-{index}" for index in range(4)
@@ -1489,7 +1485,7 @@ def test_restored_identity_keeps_an_independent_identityless_observation(
         document["findings"] = [weaker, stronger] if reverse else [stronger, weaker]
         path.write_text(json.dumps(document))
         write_checkpoint(scan_dir / "checkpoints", saved_draft(scan_id, findings=[raw]))
-        stop_draft(root, state, home, scan_id, retry=retry)
+        stop_draft(state, home, scan_id, retry=retry)
         findings = get_scan(state, scan_id)["scan"]["findings"]
         assert len(findings) == 2
         observed = {
@@ -1593,7 +1589,7 @@ def test_saved_identity_reuse_preserves_independent_worker_findings(
     document = json.loads(result_path.read_text())
     document["findings"] = [first, second]
     result_path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, deep=source == "worker")
+    stop_draft(state, home, scan_id, deep=source == "worker")
     findings = get_scan(state, scan_id)["scan"]["findings"]
     assert len(findings) == 2
     if discriminator == "saved anchor":
@@ -1645,7 +1641,7 @@ def test_stopped_recovery_keeps_reviewed_outcome_over_historical_observation(
         )
         os.utime(checkpoint, ns=(100, 100))
     path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, deep=history == "worker source", retry=retry)
+    stop_draft(state, home, scan_id, deep=history == "worker source", retry=retry)
     saved = get_scan(state, scan_id)["scan"]
     assert saved["findingCount"] == 1
     assert saved["findings"][0]["severity"]["level"] == "medium"
@@ -1675,7 +1671,7 @@ def test_interleaved_candidate_observations_reuse_identities(tmp_path: Path, fir
             finding["severity"]["level"] = severity
             document["findings"].append(finding)
         path.write_text(json.dumps(document))
-        stop_draft(root, state, home, scan_id, retry=retry)
+        stop_draft(state, home, scan_id, retry=retry)
         findings = get_scan(state, scan_id)["scan"]["findings"]
         assert len(findings) == 2
         by_candidate = {
@@ -1714,7 +1710,7 @@ def test_same_candidate_siblings_do_not_borrow_identities(
             document = json.loads(path.read_text())
         document["findings"] = [second, first] if explicit_first else [first, second]
         path.write_text(json.dumps(document))
-        stop_draft(root, state, home, scan_id, deep=source == "worker", retry=retry)
+        stop_draft(state, home, scan_id, deep=source == "worker", retry=retry)
         findings = get_scan(state, scan_id)["scan"]["findings"]
         assert {finding["title"]: finding["identity"] for finding in findings} == {
             "Alpha": {"anchor": "shared-candidate"},
@@ -1733,7 +1729,7 @@ def test_recovered_observation_keeps_the_worker_that_reported_it(tmp_path: Path)
     del strong["provenance"]["workerId"]
     remove_draft(scan_dir)
     write_checkpoint(scan_dir / "checkpoints", saved_draft(scan_id, findings=[weak, strong]))
-    stop_draft(tmp_path, state, home, scan_id, retry=True)
+    stop_draft(state, home, scan_id, retry=True)
     (finding,) = json.loads((scan_dir / "findings.json").read_text())["findings"]
     assert finding["severity"]["level"] == "high"
     assert "workerId" not in finding["provenance"]
@@ -1770,7 +1766,7 @@ def test_unlabelled_checkpoint_observation_respects_authored_instance(
             {**unknown, "severity": known["severity"], "extensions": {report_field: "report-b"}}
         )
     write_checkpoint(scan_dir / "checkpoints", saved_draft(scan_id, findings=observations))
-    stop_draft(tmp_path, state, home, scan_id, retry=True)
+    stop_draft(state, home, scan_id, retry=True)
     findings = get_scan(state, scan_id)["scan"]["findings"]
     (retained,) = [row for row in findings if row["provenance"].get("candidateId") == "candidate-a"]
     assert retained["identity"] == known["identity"]
@@ -1816,7 +1812,7 @@ def test_restored_identity_does_not_absorb_a_sibling_without_candidate(
         )
         document["findings"] = [second, first] if reverse else [first, second]
         path.write_text(json.dumps(document))
-        stop_draft(root, state, home, scan_id, deep=source == "worker", retry=retry)
+        stop_draft(state, home, scan_id, deep=source == "worker", retry=retry)
         findings = get_scan(state, scan_id)["scan"]["findings"]
         assert {finding["title"] for finding in findings} == {"Alpha", "Beta"}
 
@@ -1852,7 +1848,7 @@ def test_restored_history_uses_normalized_identity(
             second["locations"][0]["endLine"] += 1
         draft["findings"] = [first, second]
         path.write_text(json.dumps(draft))
-        stop_draft(root, state, home, scan_id, deep=True, retry=retry)
+        stop_draft(state, home, scan_id, deep=True, retry=retry)
         scan = get_scan(state, scan_id)["scan"]
         findings = scan["findings"]
         assert len(findings) == 2
@@ -1899,7 +1895,7 @@ def test_candidate_less_identity_preserves_ambiguous_candidates(
                 items.append(finding)
             draft["findings"] = [items[index] for index in order]
             path.write_text(json.dumps(draft))
-            stop_draft(root, state, home, scan_id, retry=retry)
+            stop_draft(state, home, scan_id, retry=retry)
             findings = get_scan(state, scan_id)["scan"]["findings"]
             if candidate_count == 1:
                 assert len(findings) == 1
@@ -1976,7 +1972,7 @@ def test_identity_restoration_matches_retained_history(tmp_path: Path, worker_hi
     later = path.stat().st_mtime + 1
     os.utime(raw, (later, later))
     if worker_history:
-        stop_draft(tmp_path, state, home, scan_id, deep=True, retry=True)
+        stop_draft(state, home, scan_id, deep=True, retry=True)
     else:
         run_workbench(state, "complete-scan", "--scan-id", scan_id)
     findings = get_scan(state, scan_id)["scan"]["findings"]
@@ -2010,7 +2006,7 @@ def test_saved_identity_reuse_preserves_explicit_sibling(
     worker = json.loads(result_path.read_text())
     worker["findings"] = [second, first] if explicit_first else [first, second]
     result_path.write_text(json.dumps(worker))
-    stop_draft(tmp_path, state, home, scan_id, deep=source == "worker")
+    stop_draft(state, home, scan_id, deep=source == "worker")
     for retry in (False, True):
         if retry:
             run_workbench(state, "recover-scan-results", "--scan-id", scan_id)
@@ -2052,7 +2048,7 @@ def test_stopped_recovery_keeps_first_position_when_a_duplicate_is_later(
     worker = json.loads(result_path.read_text())
     worker["findings"] = [first, middle, explicit]
     result_path.write_text(json.dumps(worker))
-    stop_draft(tmp_path, state, home, scan_id, deep=True)
+    stop_draft(state, home, scan_id, deep=True)
     for retry in (False, True):
         if retry:
             run_workbench(state, "recover-scan-results", "--scan-id", scan_id)
@@ -2093,7 +2089,7 @@ def test_saved_identity_collision_across_workers_preserves_explicit_sibling(
         worker = json.loads(result_path.read_text())
         worker["findings"] = [finding]
         result_path.write_text(json.dumps(worker))
-    stop_draft(tmp_path, state, home, scan_id, deep=True)
+    stop_draft(state, home, scan_id, deep=True)
     for retry in (False, True):
         if retry:
             run_workbench(state, "recover-scan-results", "--scan-id", scan_id)
@@ -2147,7 +2143,7 @@ def test_raw_checkpoint_preserves_explicit_sibling_identity(
     document["findings"] = [first, second]
     write_checkpoint(result_path.parent / "checkpoints", saved_draft(scan_id, findings=earlier))
     result_path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
     published_ids = None
     for replay in (False, True):
         if replay:
@@ -2195,7 +2191,7 @@ def test_restored_identity_does_not_reserve_another_candidates_alias(
     else:
         document["findings"].append(independent)
     path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=True)
+    stop_draft(state, home, scan_id, deep=True, retry=True)
     for replay in (False, True):
         if replay:
             run_workbench(state, "recover-scan-results", "--scan-id", scan_id)
@@ -2231,7 +2227,7 @@ def test_saved_collision_reserves_finalizer_identity_with_optional_metadata(
     document["findings"] = [first, second, reserved]
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
     saved = get_scan(state, scan_id)["scan"]
     assert not saved["resultsRecoveryNeeded"]
     assert saved["findingCount"] == 3
@@ -2261,7 +2257,7 @@ def test_saved_collision_uses_recovered_identity_for_allocation(tmp_path, retry,
     second["summary"] = "Second independent candidate."
     document["findings"] = [first, second]
     path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
     saved = get_scan(state, scan_id)["scan"]
     assert not saved["resultsRecoveryNeeded"]
     assert saved["findingCount"] == 2
@@ -2283,7 +2279,7 @@ def test_repeated_collision_observations_keep_their_original_identity(tmp_path, 
     second["locations"][0].update(startLine=2, endLine=2)
     document["findings"] = [first, second, copy.deepcopy(first if repeat == "first" else second)]
     path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
     saved = get_scan(state, scan_id)["scan"]
     assert not saved["resultsRecoveryNeeded"]
     assert saved["findingCount"] == 2
@@ -2309,7 +2305,7 @@ def test_saved_identity_metadata_does_not_allocate_another_logical_finding(
         second["identity"]["note"] = "Later metadata."
     document["findings"] = [first, second]
     path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
     saved = get_scan(state, scan_id)["scan"]
     assert not saved["resultsRecoveryNeeded"]
     assert saved["findingCount"] == 1
@@ -2352,7 +2348,7 @@ def test_saved_alias_metadata_preserves_explicit_worker_siblings(
     document["findings"] = [first, second]
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
     scan = get_scan(state, scan_id)["scan"]
     expected = 1 if current_identity == "same" and candidate != "independent" else 2
     assert not scan["resultsRecoveryNeeded"]
@@ -2397,7 +2393,7 @@ def test_stopped_explicit_replay_ignores_optional_identity_metadata(
         finding["identity"]["note"] = "Later metadata."
     path.write_text(json.dumps(document))
 
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
 
     findings = json.loads(path.read_text())["findings"]
     assert len(findings) == 1
@@ -2439,7 +2435,7 @@ def test_parent_alias_metadata_preserves_independent_worker(
     worker_document["findings"] = [second]
     worker_path.write_text(json.dumps(worker_document))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
     scan = get_scan(state, scan_id)["scan"]
     expected = 1 if current_identity == "same" and candidate == "shared" else 2
     assert not scan["resultsRecoveryNeeded"]
@@ -2481,7 +2477,7 @@ def test_parent_history_preserves_opaque_provenance_during_worker_recovery(
     worker_document["findings"] = [worker]
     worker_path.write_text(json.dumps(worker_document))
 
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
     scan = get_scan(state, scan_id)["scan"]
     assert not scan["resultsRecoveryNeeded"]
     assert scan["findingCount"] == 1
@@ -2525,7 +2521,7 @@ def test_saved_optional_worker_metadata_keeps_bound_sibling_owners(
             finding.pop("identity", None)
         document["findings"] = [finding]
         path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
     scan = get_scan(state, scan_id)["scan"]
     assert not scan["resultsRecoveryNeeded"]
     assert scan["findingCount"] == 2
@@ -2569,7 +2565,7 @@ def test_stronger_checkpoint_keeps_restored_published_identity(
     for name in ("findings.json", "coverage.json", "scan-manifest.json"):
         os.utime(scan_dir / name, ns=(200, 200))
     os.utime(later, ns=(300, 300))
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
     scan = get_scan(state, scan_id)["scan"]
     [retained] = scan["findings"]
     assert retained["summary"] == finding["summary"]
@@ -2645,7 +2641,7 @@ def test_findings_only_reducer_retains_headless_parent_coverage(
         head.write_text(json.dumps({"checkpoint": checkpoint.name}))
         os.utime(head, ns=(150, 150))
     os.utime(reducer_path, ns=(200, 200))
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
     coverage = read_review_state(state, scan_dir)
     assert any(row.get("reason") == "Synthetic review remains" for row in coverage["deferred"])
     assert any(row.get("label") == "Synthetic pending surface" for row in coverage["surfaces"])
@@ -2690,7 +2686,7 @@ def test_bound_worker_identity_restoration_ignores_stale_raw_ownership(
         document = json.loads(path.read_text())
         document["findings"] = observations if layout == "same-owner" else [observations[index]]
         path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, deep=True, retry=retry)
+    stop_draft(state, home, scan_id, deep=True, retry=retry)
     scan = get_scan(state, scan_id)["scan"]
     assert not scan["resultsRecoveryNeeded"]
     expected = 2 if layout == "independent" else 1
@@ -2721,7 +2717,7 @@ def test_unbound_parent_history_retains_each_saved_worker_context(tmp_path: Path
     current.pop("identity")
     document["findings"] = [parent, current]
     path.write_text(json.dumps(document))
-    stop_draft(tmp_path, state, home, scan_id, retry=retry)
+    stop_draft(state, home, scan_id, retry=retry)
     scan = get_scan(state, scan_id)["scan"]
     assert not scan["resultsRecoveryNeeded"]
     assert scan["findingCount"] == 2
