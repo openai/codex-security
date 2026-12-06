@@ -985,17 +985,12 @@ async function mutationGuard(output: string) {
   return sqliteDatabaseOpener()(path);
 }
 
-async function claimSupervisor(output: string, path: string, owner: string) {
+async function claimSupervisor(path: string, owner: string) {
   try {
     await mkdir(path, { mode: 0o700 });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const existing = await inspectLock(path);
-    if (!existing.stale) {
-      throw new Error(LOCK_BUSY_MESSAGE);
-    }
-    const stale = await recoverLock(output, path, existing.owner);
-    await rm(stale, { recursive: true, force: true });
+    await removeStaleLock(path);
     await mkdir(path, { mode: 0o700 });
   }
   // Windows file IDs can exceed JavaScript's safe integer range.
@@ -1052,7 +1047,7 @@ async function acquireLock(
     // The guard stores no data. A crash must not leave a recovery journal.
     guard.exec("PRAGMA journal_mode = MEMORY");
     guard.exec("BEGIN EXCLUSIVE");
-    await claimSupervisor(output, path, owner);
+    await claimSupervisor(path, owner);
     guard.exec("ROLLBACK");
   } catch (error) {
     guard.close();
@@ -1181,43 +1176,39 @@ async function inspectLock(
   };
 }
 
-async function recoverLock(
-  output: string,
-  path: string,
-  expectedOwner: string | undefined,
-): Promise<string> {
+async function removeStaleLock(path: string): Promise<void> {
+  const previous = await inspectLock(path);
+  if (!previous.stale) throw new Error(LOCK_BUSY_MESSAGE);
+
+  // Claim the legacy recovery marker under the SQLite guard so supervisors
+  // still using the file protocol also see that recovery is in progress.
   const recoveryPath = join(path, ".recovering");
-  let claim;
+  const marker = await lstat(recoveryPath).catch(undefinedIfMissingFile);
+  if (marker && Date.now() - marker.mtimeMs > LOCK_LEASE_MS)
+    await rm(recoveryPath, { force: true });
   try {
-    claim = await open(recoveryPath, "wx", 0o600);
+    await writeFile(recoveryPath, "", { flag: "wx", mode: 0o600 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      if (Date.now() - (await lstat(recoveryPath)).mtimeMs > LOCK_LEASE_MS) {
-        await rm(recoveryPath, { force: true });
-        return await recoverLock(output, path, expectedOwner);
-      }
+    if ((error as NodeJS.ErrnoException).code === "EEXIST")
       throw new Error(LOCK_BUSY_MESSAGE);
-    }
     throw error;
   }
-  await claim.close();
 
-  let moved = false;
+  const stale = `${path}.stale-${randomUUID()}`;
   try {
     const current = await inspectLock(path);
+    // Creating the marker updates the directory timestamp for an ownerless lock.
     if (
-      current.owner !== expectedOwner ||
-      (expectedOwner !== undefined && !current.stale)
-    ) {
+      current.owner !== previous.owner ||
+      (current.owner !== undefined && !current.stale)
+    )
       throw new Error(LOCK_BUSY_MESSAGE);
-    }
-    const stale = join(output, `.lock.stale-${randomUUID()}`);
     await rename(path, stale);
-    moved = true;
-    return stale;
-  } finally {
-    if (!moved) await rm(recoveryPath, { force: true });
+  } catch (error) {
+    await rm(recoveryPath, { force: true });
+    throw error;
   }
+  await rm(stale, { recursive: true, force: true });
 }
 
 async function ensureManifest(
