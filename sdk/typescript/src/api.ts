@@ -1729,10 +1729,7 @@ export class CodexSecurity {
       tracker = null;
       const snapshot = await activeTracker.stop(turn.usage).catch((error) => {
         reportTrackingError(error);
-        return {
-          usage: turn.usage,
-          cost: estimateScanCost(model, turn.usage, pricingContext),
-        };
+        return activeTracker.fallbackSnapshot(turn.usage);
       });
       return {
         ...outcome,
