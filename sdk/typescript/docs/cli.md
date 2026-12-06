@@ -1453,9 +1453,14 @@ Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 
 On Windows, the CLI creates `codex-home` inside its state directory using
-normal filesystem permissions. The state directory controls who can access
-stored credentials. Staged plugin files inherit permissions from their
-containing directory.
+normal filesystem permissions. Staged plugin files inherit permissions from
+their containing directory.
+
+Audit explicit and inherited access to credential files and check who can
+replace the state directory or its ancestors. In an allow entry on a
+filesystem directory, SDDL `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation.
+`DT` (`0x40`, `FILE_DELETE_CHILD`) permits deleting even a child with
+private permissions. Restrict that right to trusted accounts.
 
 ### Progress and cost
 
