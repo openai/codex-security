@@ -566,7 +566,8 @@ sys.stdout.buffer.write(b"B")
       try {
         const pending = runArtifactHelper([pidFile], { output, pluginRoot });
         if (outcome === "failure") {
-          await expect(pending).rejects.toThrow(error.message);
+          const failure = await pending.catch((reason: unknown) => reason);
+          expect(failure).toBe(error);
           expect(received).toBe("A");
         } else {
           await pending;
