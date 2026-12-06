@@ -10,7 +10,6 @@ import {
   stepEnabled,
   type WorkflowStep,
 } from "./support/workflow.js";
-import { resolvePluginPython } from "../src/runtime.js";
 
 const workflow = loadWorkflow("invoice-desk-scan");
 const job = workflow.jobs["scan"]!;
@@ -79,20 +78,11 @@ function runStep(
   step: WorkflowStep,
   directory: string,
   overrides: Record<string, string> = {},
-  python?: string,
 ) {
   const root = directory.replaceAll("\\", "/");
   const result = spawnSync(
     workflowBashCommand(),
-    [
-      "--noprofile",
-      "--norc",
-      "-e",
-      "-o",
-      "pipefail",
-      "-c",
-      `${python ? 'python3() { "$WORKFLOW_TEST_PYTHON" "$@"; }\n' : ""}${step.run}`,
-    ],
+    ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step.run!],
     {
       cwd: join(directory, "invoice-desk"),
       encoding: "utf8",
@@ -113,7 +103,6 @@ function runStep(
         SCAN_ELAPSED_SECONDS: "12",
         PREVIOUS_CACHE_HIT: "false",
         SCAN_CACHE_HIT: "true",
-        WORKFLOW_TEST_PYTHON: python?.replaceAll("\\", "/"),
         ...overrides,
       },
     },
@@ -216,19 +205,21 @@ test("only completed scans export SARIF while failures still produce metrics", (
   );
 });
 
-async function measure(dir: string, status: string) {
-  return runStep(
-    metrics,
-    dir,
-    { SCAN_EXIT_CODE: status },
-    await resolvePluginPython(),
-  );
+const metricsSource = readFileSync(
+  new URL("../../../.github/scripts/invoice-desk-metrics.mts", import.meta.url),
+  "utf8",
+);
+function measure(dir: string, status: string) {
+  return runStep(metrics, dir, {
+    SCAN_EXIT_CODE: status,
+    METRICS_SOURCE: metricsSource,
+  });
 }
 const saved = (dir: string) =>
   JSON.parse(read(dir, "invoice-desk-metrics.json"));
 const summary = (dir: string) => read(dir, "summary.md");
 
-test("Invoice Desk stores the assessed scope, severity counts and measured cost", async () => {
+test("Invoice Desk stores the assessed scope, severity counts and measured cost", () => {
   const dir = fixture();
   mkdirSync(join(dir, "invoice-desk-scan"));
   const json = (name: string, value: unknown) =>
@@ -244,7 +235,7 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
     findings: ["high", "high", "low"].map((level) => ({ severity: { level } })),
   });
   json("invoice-desk-scan/coverage.json", scope);
-  expect((await measure(dir, "0")).status).toBe(0);
+  expect(measure(dir, "0").status).toBe(0);
   expect(saved(dir)).toMatchObject({
     schemaVersion: 2,
     sourceSha,
@@ -267,13 +258,15 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
   expect(summary(dir)).toContain('"app/generated/"');
 });
 
-test("missing artifacts prevent success metrics and produce explicit unknowns on failure", async () => {
+test("missing artifacts prevent success metrics and produce explicit unknowns on failure", () => {
   const dir = fixture();
   writeFileSync(join(dir, "invoice-desk-result.json"), "{}");
-  expect((await measure(dir, "0")).status).not.toBe(0);
+  expect(measure(dir, "0").status).not.toBe(0);
   expect(existsSync(join(dir, "invoice-desk-metrics.json"))).toBe(false);
   expect(existsSync(join(dir, "summary.md"))).toBe(false);
-  expect((await measure(dir, "2")).status).toBe(0);
+  const partial = Buffer.from('{"coverage":{"includePaths":["résumé');
+  writeFileSync(join(dir, "invoice-desk-result.json"), partial.subarray(0, -1));
+  expect(measure(dir, "2").status).toBe(0);
   expect(saved(dir)).toMatchObject({
     completed: false,
     exitCode: 2,
