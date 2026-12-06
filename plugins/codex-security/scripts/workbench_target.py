@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import sqlite3
 import stat
@@ -17,7 +16,7 @@ import unicodedata
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, BinaryIO, Callable, cast
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
@@ -348,174 +347,6 @@ def git_command(
         # any other failed Git probe so the target falls back to a directory snapshot.
         empty_output = "" if text else b""
         return subprocess.CompletedProcess(full_command, 127, empty_output, empty_output)
-
-
-def run_git_changed_paths(repo: Path, diff_args: list[str]) -> list[tuple[str, str, str | None]]:
-    """Return changed regular files from the selected side of each change."""
-    result = git_command(
-        repo,
-        "diff",
-        "--ignore-submodules=all",
-        "--raw",
-        "-z",
-        "--diff-filter=ACMRDT",
-        *diff_args,
-        "--",
-        text=False,
-        offline=True,
-    )
-    result.check_returncode()
-    fields = result.stdout.split(b"\0")
-    if fields and not fields[-1]:
-        fields.pop()
-
-    changed: list[tuple[str, str, str | None]] = []
-    index = 0
-    while index < len(fields):
-        metadata = fields[index].split()
-        status = chr(metadata[-1][0])
-        index += 1
-        rename_source = os.fsdecode(fields[index]) if status == "R" else None
-        if status in {"C", "R"}:
-            index += 1
-        path = os.fsdecode(fields[index])
-        index += 1
-        selected_mode = metadata[0].removeprefix(b":") if status == "D" else metadata[1]
-        if selected_mode.startswith(b"100"):
-            changed.append((path, status, rename_source))
-    return changed
-
-
-def git_changed_paths(repo: Path, base: str, head: str, mode: str) -> list[tuple[Path, str]]:
-    if mode == "revisions":
-        return [
-            (repo / name, status)
-            for name, status, _ in run_git_changed_paths(repo, [f"{base}..{head}"])
-        ]
-    if mode == "local-patch":
-        unstaged = run_git_changed_paths(repo, [base])
-        staged = run_git_changed_paths(repo, ["--cached", base])
-        untracked = git_command(
-            repo,
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            text=False,
-            offline=True,
-        )
-        untracked.check_returncode()
-        combined = {name: (status, source) for name, status, source in [*staged, *unstaged]}
-        selected: dict[str, str] = {}
-        linked_prefixes: dict[str, bool] = {}
-
-        def local_status(name: str, status: str) -> str | None:
-            if not SOURCE_METADATA_DIRECTORIES.isdisjoint(PurePosixPath(name).parts):
-                return None
-            if status == "D":
-                return status
-            path = repo / name
-            try:
-                if (
-                    status in {"M", "R"}
-                    and _directory_link_boundary(repo, path, linked_prefixes) != path
-                ):
-                    return "D" if status == "M" else None
-                return status if stat.S_ISREG(path.lstat().st_mode) else None
-            except (FileNotFoundError, NotADirectoryError):
-                return None
-
-        for name, (status, source) in combined.items():
-            if chosen := local_status(name, status):
-                selected[name] = chosen
-            elif source is not None and local_status(source, "D"):
-                selected.setdefault(source, "D")
-        for relative in untracked.stdout.split(b"\0"):
-            if relative and not relative.endswith(b"/"):
-                name = os.fsdecode(relative)
-                if local_status(name, "A"):
-                    selected[name] = "A"
-        return sorted((repo / name, status) for name, status in selected.items())
-    raise SystemExit(f"Unknown diff mode: {mode}")
-
-
-def candidate_source_lines(
-    target: Path,
-    diff_target: dict[str, str],
-    paths: list[str],
-    locations: list[str],
-    case_insensitive: bool = False,
-) -> dict[str, dict[str, Any]]:
-    """Resolve candidate sources in the same selected view as the diff inventory."""
-    base, head = diff_target["baseRevision"], diff_target["headRevision"]
-    local = diff_target["kind"] == "working_tree"
-    changed = {
-        path.relative_to(target).as_posix(): status
-        for path, status in git_changed_paths(
-            target, base, head, "local-patch" if local else "revisions"
-        )
-    }
-    selected_names = set(changed)
-    aliases: dict[str, str | None] = {}
-    if case_insensitive:
-        if not local:
-            tree = git_command(target, "ls-tree", "-r", "-t", "-z", "--name-only", head, text=False)
-            tree.check_returncode()
-            selected_names.update(os.fsdecode(name) for name in tree.stdout.split(b"\0") if name)
-        for name in selected_names:
-            key = name.lower()
-            aliases[key] = None if key in aliases and aliases[key] != name else name
-    location_set = set(locations)
-    result: dict[str, dict[str, Any]] = {}
-    counts: dict[str, int] = {}
-    for raw in dict.fromkeys([*paths, *locations]):
-        path = PurePosixPath(raw)
-        if not raw or path.is_absolute() or ".." in path.parts or "\0" in raw:
-            raise ValueError("path: expected a repository-relative path without traversal")
-        name = path.as_posix()
-        if case_insensitive and name not in selected_names:
-            selected = aliases.get(name.lower(), name)
-            if selected is None:
-                result[raw] = {"error": "missing"}
-                continue
-            name = selected
-        deleted = changed.get(name) == "D"
-        if local and not deleted:
-            continue
-        revision = base if deleted else head
-        if name not in changed:
-            entry = git_command(target, "ls-tree", "-z", revision, "--", name, text=False)
-            entry.check_returncode()
-            metadata = next(
-                (
-                    row.partition(b"\t")[0].split()
-                    for row in entry.stdout.split(b"\0")
-                    if row.partition(b"\t")[2] == os.fsencode(name)
-                ),
-                [],
-            )
-            if not metadata or not metadata[0].startswith(b"100"):
-                result[raw] = {"error": "not_file" if metadata else "missing"}
-                continue
-        source: dict[str, Any] = {"path": name}
-        if raw in location_set:
-            if name not in counts:
-                blob = git_command(
-                    target,
-                    "cat-file",
-                    "blob",
-                    f"{revision}:{name}",
-                    text=False,
-                    offline=True,
-                )
-                blob.check_returncode()
-                data = blob.stdout
-                counts[name] = len(re.split(rb"\r\n|[\r\n]", data)) - int(
-                    not data or data.endswith((b"\r", b"\n"))
-                )
-            source["lineCount"] = counts[name]
-        result[raw] = source
-    return result
 
 
 def _update_digest_field_header(digest: Any, label: bytes, value_size: int) -> None:

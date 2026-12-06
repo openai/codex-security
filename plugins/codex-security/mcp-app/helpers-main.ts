@@ -55,7 +55,16 @@ if (
   realpathSync(invokedPath) === realpathSync(entryPath)
 ) {
   if (isMainThread) runHelper();
-  else parentPort!.postMessage(normalizeCandidateBatch(workerData));
+  else {
+    normalizeCandidateBatch(workerData).then(
+      (rows) => parentPort!.postMessage(rows),
+      (error) => {
+        queueMicrotask(() => {
+          throw error;
+        });
+      },
+    );
+  }
 }
 
 function runHelper(): void {

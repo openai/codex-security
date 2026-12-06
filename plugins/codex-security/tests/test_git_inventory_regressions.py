@@ -36,64 +36,6 @@ def test_root_commit_message_does_not_supply_diff_parent(
     assert git(target, "diff", "--name-only", empty_tree, diff["headRevision"]) == b"README.md"
 
 
-@pytest.mark.cross_platform
-def test_candidate_source_lines_follow_the_selected_git_replacement_view(
-    tmp_path: Path, monkeypatch
-) -> None:
-    target = tmp_path / "target"
-    base = initialize_git_repository(target)
-    (target / "added.py").write_text("text\n")
-    git(target, "add", ".")
-    git(target, "commit", "-qm", "Add text file")
-    original = git(target, "rev-parse", "HEAD:added.py").decode()
-    replacement = git(target, "hash-object", "-w", "--stdin", input=b"\0binary\nlines\n").decode()
-    git(target, "replace", original, replacement)
-    diff = {"kind": "range", "baseRevision": base, "headRevision": "HEAD"}
-    reader = load_script("workbench_target")
-
-    def line_count():
-        return reader.candidate_source_lines(target, diff, [], ["added.py"])["added.py"][
-            "lineCount"
-        ]
-
-    monkeypatch.delenv("GIT_NO_REPLACE_OBJECTS", raising=False)
-    assert line_count() == 2
-    monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", "1")
-    assert line_count() == 1
-
-
-@pytest.mark.cross_platform
-def test_working_tree_uses_base_source_below_a_replaced_directory(tmp_path: Path) -> None:
-    target = tmp_path / "target"
-    initialize_git_repository(target)
-    parent = target / "nested"
-    parent.mkdir()
-    name = "nested/source.py"
-    (target / name).write_text("base line one\nbase line two\n")
-    git(target, "add", ".")
-    git(target, "commit", "-qm", "Add base file")
-    base = git(target, "rev-parse", "HEAD").decode()
-    (target / name).write_text("changed\n")
-    git(target, "commit", "-qam", "Modify file")
-    head = git(target, "rev-parse", "HEAD").decode()
-    git(target, "update-index", "--skip-worktree", name)
-    (target / name).unlink()
-    parent.rmdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "source.py").write_bytes(b"\0binary")
-    if os.name == "nt":
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(parent), str(outside)], check=True)
-    else:
-        parent.symlink_to(outside, target_is_directory=True)
-
-    reader = load_script("workbench_target")
-    diff = {"kind": "working_tree", "baseRevision": base, "headRevision": head}
-    assert reader.candidate_source_lines(target, diff, [], [name]) == {
-        name: {"path": name, "lineCount": 2}
-    }
-
-
 def test_plain_directory_inventory_ignores_nested_git_metadata(tmp_path: Path) -> None:
     target = tmp_path / "sources"
     target.mkdir()

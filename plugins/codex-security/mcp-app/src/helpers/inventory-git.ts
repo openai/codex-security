@@ -1,5 +1,6 @@
 import {
   environmentValue,
+  windowsEnvironmentKey,
   isMissingPathError,
   readChunks,
   resolvedPathText as canonical,
@@ -783,9 +784,7 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
       ...additional,
       ...toolConfiguration,
     ].flatMap((name) => {
-      const key = windows
-        ? (keys.find((key) => key.toUpperCase() === name.toUpperCase()) ?? name)
-        : name;
+      const key = windows ? windowsEnvironmentKey(keys, name) : name;
       const value = environmentValue(key);
       return value === undefined ? [] : [[name, value]];
     }),
@@ -957,7 +956,7 @@ function gitLine(data: Buffer): string {
 function paths(data: Buffer): string[] {
   return decodeGitPath(data).split("\0").filter(Boolean);
 }
-function requireSuccess(result: ToolResult): Buffer {
+export function requireSuccess(result: ToolResult): Buffer {
   if (result.status !== 0)
     throw new Error(
       result.stderr.trim() ||

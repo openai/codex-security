@@ -113,14 +113,12 @@ test("reports the candidate field that invalidates the second batch row", async 
     [{ context: " " }, "context: expected a non-empty string"],
     [{ instance: false }, "instance: expected a non-empty string"],
   ] as const) {
-    assert.throws(
-      () =>
-        normalizeCandidateBatch({
-          repoRoot: root,
-          scopePath,
-          allowMissing: false,
-          candidates: [valid, { ...valid, ...change }],
-        }),
+    await assert.rejects(
+      normalizeCandidateBatch({
+        repoRoot: root,
+        scopePath,
+        candidates: [valid, { ...valid, ...change }],
+      }),
       { message: `discovery candidates: candidate input row 2: ${error}` },
     );
   }
