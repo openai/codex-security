@@ -16,6 +16,7 @@ from typing import Any, Callable, TypeVar
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import filesystem_identity
 from finalize_scan_contract import (
     ContractError,
     _prepare_scan_finalization,
@@ -176,12 +177,16 @@ def cli_scan_resume(
             raise SystemExit(
                 "Cannot resume: the original checkout is missing or was replaced."
             ) from exc
-        if scan_target_identity(
+        revision, digest, device, inode = scan_target_identity(
             repository, None, expected_digest=scan["target_snapshot_digest"]
-        ) != (
+        )
+        saved_uuid = scan["target_volume_uuid"] if "target_volume_uuid" in scan.keys() else None
+        device_matches = device == scan["target_device"]
+        if saved_uuid is not None:
+            device_matches = filesystem_identity.volume_uuid(repository) == saved_uuid
+        if not device_matches or (revision, digest, inode) != (
             scan["target_revision"],
             scan["target_snapshot_digest"],
-            scan["target_device"],
             scan["target_inode"],
         ):
             raise SystemExit("Cannot resume: the original checkout revision or contents changed.")

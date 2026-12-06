@@ -601,5 +601,10 @@
       "ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;",
       "ALTER TABLE scans ADD COLUMN completed_scope_file_count INTEGER CHECK (completed_scope_file_count >= 0);"
     ]
+  },
+  {
+    "version": 91,
+    "name": "stabilize macOS repository generations",
+    "statements": ["ALTER TABLE scans ADD COLUMN target_volume_uuid TEXT;"]
   }
 ]

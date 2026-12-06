@@ -20,10 +20,7 @@ from urllib.parse import urlsplit
 
 # Some plugin hosts launch Python with safe-path isolation enabled.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from filesystem_identity import (
-    serialize_filesystem_identity,
-    stored_filesystem_identity_matches,
-)
+import filesystem_identity as filesystem
 from workbench_target import (
     _protected_repository_root,
     git_bytes,
@@ -220,6 +217,9 @@ class GitRepositoryIdentity:
     birth_time_ns: int
     object_birth_time_ns: int
     previous_value: str | None = None
+    common_volume_uuid: str | None = None
+    previous_device: int | str | None = None
+    volume_creation_ns: int | None = None
 
     @property
     def legacy_value(self) -> str:
@@ -255,7 +255,9 @@ def same_repository_worktree(before: Path, after: Path) -> bool:
     )
 
 
-def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | None:
+def _repository_identity_details(
+    target: Path | str, legacy_scans: list[sqlite3.Row] | None = None
+) -> GitRepositoryIdentity | None:
     target = Path(target)
     location = _repository_worktree_location(target)
     if location is None:
@@ -278,17 +280,23 @@ def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | 
     object_birth_time_ns = _repository_birth_time_ns(str(object_directory), object_metadata)
     if birth_time_ns is None or object_birth_time_ns is None:
         return None
-    device = serialize_filesystem_identity(metadata.st_dev)
-    inode = serialize_filesystem_identity(metadata.st_ino)
-    material = (
-        f"git-generation-v2\0{canonical_directory}\0{device}\0{inode}\0"
-        f"{birth_time_ns}\0{object_directory}\0"
-        f"{serialize_filesystem_identity(object_metadata.st_dev)}\0"
-        f"{serialize_filesystem_identity(object_metadata.st_ino)}\0"
-        f"{object_birth_time_ns}\0{relative}"
-    )
+    device = filesystem.serialize_filesystem_identity(metadata.st_dev)
+    inode = filesystem.serialize_filesystem_identity(metadata.st_ino)
+    object_inode = filesystem.serialize_filesystem_identity(object_metadata.st_ino)
+
+    def digest(version: int, common_id: int | str, objects_id: int | str) -> str:
+        return _identity_digest(
+            f"git-generation-v{version}\0{canonical_directory}\0{common_id}\0{inode}\0"
+            f"{birth_time_ns}\0{object_directory}\0{objects_id}\0{object_inode}\0"
+            f"{object_birth_time_ns}\0{relative}",
+            "repository_sha256_" if version == 2 else "repository_v3_sha256_",
+        )
+
     previous_value = None
-    value = _identity_digest(material)
+    common_uuid = None
+    previous_device = None
+    volume_creation_ns = None
+    value = digest(2, device, filesystem.serialize_filesystem_identity(object_metadata.st_dev))
     if sys.platform == "linux":
         try:
             common_filesystem = os.statvfs(common_directory).f_fsid
@@ -296,13 +304,23 @@ def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | 
         except OSError:
             return None
         previous_value = value
-        value = _identity_digest(
-            f"git-generation-v3\0{canonical_directory}\0{common_filesystem}\0{inode}\0"
-            f"{birth_time_ns}\0{object_directory}\0{object_filesystem}\0"
-            f"{serialize_filesystem_identity(object_metadata.st_ino)}\0"
-            f"{object_birth_time_ns}\0{relative}",
-            "repository_v3_sha256_",
-        )
+        value = digest(3, common_filesystem, object_filesystem)
+    elif sys.platform == "darwin":
+        common = filesystem.volume_identity(common_directory)
+        objects = filesystem.volume_identity(object_directory)
+        if common and objects:
+            common_uuid = common[0]
+            volume_creation_ns = max(common[1], objects[1])
+            previous_device = device
+            previous_value, value = value, digest(3, common_uuid, objects[0])
+            if common == objects and legacy_scans:
+                digests = {device: previous_value}
+                for generation, saved_device in legacy_scans:
+                    if saved_device not in digests:
+                        digests[saved_device] = digest(2, saved_device, saved_device)
+                    if digests[saved_device] == generation:
+                        previous_value, previous_device = generation, saved_device
+                        break
     return GitRepositoryIdentity(
         value,
         relative,
@@ -312,6 +330,9 @@ def _repository_identity_details(target: Path | str) -> GitRepositoryIdentity | 
         birth_time_ns,
         object_birth_time_ns,
         previous_value,
+        common_uuid,
+        previous_device,
+        volume_creation_ns,
     )
 
 
@@ -369,6 +390,7 @@ class RepositoryTargetState:
     has_historical_scans: bool = False
     missing: bool = False
     previous_generation: str | None = None
+    target_volume_uuid: str | None = None
 
     @property
     def live_identity(self) -> str | None:
@@ -401,6 +423,46 @@ class RepositoryTargetState:
             )
 
 
+def _identity_for_history(
+    connection: sqlite3.Connection, target: Path, stored: str | None, scan_columns: set[str]
+) -> GitRepositoryIdentity | None:
+    if sys.platform != "darwin":
+        return _repository_identity_details(target)
+    scans = []
+    if {"repository_generation", "target_device"} <= scan_columns and (
+        stored is None or str(stored).startswith("repository_sha256_")
+    ):
+        # A new linked worktree can discover the shared generation through a peer.
+        scans = connection.execute(
+            "SELECT DISTINCT repository_generation, target_device FROM scans "
+            "WHERE repository_generation GLOB ? AND typeof(target_device) = 'integer'",
+            (stored or "repository_sha256_*",),
+        ).fetchall()
+    identity = (
+        _repository_identity_details(target, scans)
+        if scans
+        else _repository_identity_details(target)
+    )
+    if identity is None or identity.volume_creation_ns is None:
+        return identity
+    # APFS restores copy directory birth times and may reuse the device number.
+    # Both Git volumes must already have existed for every scan of the matched generation.
+    if {"target_id", "created_at"} <= scan_columns and supports_repository_identity(connection):
+        generation = "repository_generation" if "repository_generation" in scan_columns else "NULL"
+        dates = connection.execute(
+            f"SELECT created_at FROM scans WHERE {generation} = ?1 OR ({generation} IS NULL "
+            "AND target_id IN (SELECT id FROM security_targets WHERE repository_identity = ?1))",
+            (identity.previous_value,),
+        )
+        if all(
+            (timestamp := _timestamp_ns(date)) is not None
+            and identity.volume_creation_ns <= timestamp
+            for (date,) in dates
+        ):
+            return identity
+    return replace(identity, previous_value=None, previous_device=None)
+
+
 def _inspect_repository_target(
     connection: sqlite3.Connection,
     target_id: str,
@@ -429,9 +491,10 @@ def _inspect_repository_target(
         return RepositoryTargetState(
             target_id, target_path, stored_identity, resolved_path=resolved_path
         )
-    repository = _repository_identity_details(target)
     if scan_columns is None:
         scan_columns = {row["name"] for row in connection.execute("PRAGMA table_info(scans)")}
+    repository = _identity_for_history(connection, target, stored_identity, scan_columns)
+    target_uuid = filesystem.volume_uuid(target)
     historical_scan = False
     recorded_owner = False
     malformed_owner = False
@@ -472,9 +535,10 @@ def _inspect_repository_target(
                 ", started_at, created_at" if {"started_at", "created_at"} <= scan_columns else ""
             )
             revisions = ", target_revision" if "target_revision" in scan_columns else ""
+            volume = "target_volume_uuid" if "target_volume_uuid" in scan_columns else "NULL"
             scans = connection.execute(
                 f"""
-                SELECT target_device, target_inode{timestamps}{revisions} FROM scans
+                SELECT {volume} AS volume, target_device, target_inode{timestamps}{revisions} FROM scans
                 WHERE target_id = ? OR target_path = ?
                 """,
                 (target_id, target_path),
@@ -498,10 +562,23 @@ def _inspect_repository_target(
                     strict_owner_matches = False
                     continue
                 recorded_owner = True
-                if not stored_filesystem_identity_matches(device, metadata.st_dev):
+                expected_uuid = scan["volume"]
+                if (
+                    expected_uuid is None
+                    and repository
+                    and device == repository.previous_device
+                    and recorded_generations == {repository.previous_value}
+                ):
+                    expected_uuid = repository.common_volume_uuid
+                device_matches = (
+                    expected_uuid == target_uuid
+                    if expected_uuid is not None
+                    else filesystem.stored_filesystem_identity_matches(device, metadata.st_dev)
+                )
+                if not device_matches:
                     strict_owner_matches = False
                     mismatch = mismatch or sys.platform != "linux"
-                if not stored_filesystem_identity_matches(inode, metadata.st_ino):
+                if not filesystem.stored_filesystem_identity_matches(inode, metadata.st_ino):
                     mismatch = True
                     strict_owner_matches = False
             stored_matches = repository is not None and (
@@ -564,6 +641,7 @@ def _inspect_repository_target(
         generation_predates_history,
         historical_scan,
         previous_generation=previous_generation,
+        target_volume_uuid=target_uuid if "target_volume_uuid" in scan_columns else None,
     )
 
 
@@ -764,10 +842,8 @@ def require_scan_checkout_owner(connection: sqlite3.Connection, scan: sqlite3.Ro
         raise SystemExit("The saved scan no longer matches the selected repository checkout.")
 
 
-def upgrade_linux_repository_generations(connection: sqlite3.Connection) -> None:
-    """Convert only old digests authenticated before their device evidence changes."""
-    if sys.platform != "linux":
-        return
+def upgrade_repository_generations(connection: sqlite3.Connection) -> None:
+    """Convert old digests authenticated against an existing checkout."""
     targets = connection.execute(
         "SELECT id, current_path, repository_identity FROM security_targets "
         "WHERE repository_identity GLOB 'repository_sha256_*' OR EXISTS ("
@@ -797,6 +873,27 @@ def _upgrade_repository_generation(
         or not state.strict_owner_matches
     ):
         return state
+    if identity.common_volume_uuid is not None:
+        if state.target_volume_uuid is None:
+            return state
+        connection.execute(
+            "UPDATE scans SET target_volume_uuid = ? WHERE target_path = ? AND target_volume_uuid IS NULL",
+            (state.target_volume_uuid, state.target_path),
+        )
+        if state.previous_generation:
+            # Peers on the device authenticated by the old digest shared the
+            # Git volume. Include earlier unbound scans of the same checkout.
+            connection.execute(
+                """
+                UPDATE scans SET target_volume_uuid = ?1 WHERE target_volume_uuid IS NULL
+                  AND (repository_generation = ?2 OR repository_generation IS NULL)
+                  AND (target_path, target_device, target_inode) IN (
+                    SELECT target_path, target_device, target_inode FROM scans
+                    WHERE repository_generation = ?2 AND target_device = ?3
+                  )
+                """,
+                (identity.common_volume_uuid, state.previous_generation, identity.previous_device),
+            )
     connection.execute(
         "UPDATE security_targets SET repository_identity = ? WHERE repository_identity = ?",
         (identity.value, identity.previous_value),
@@ -829,8 +926,8 @@ def _pre_release_repository_identities(identity: GitRepositoryIdentity) -> set[s
         identities.add(
             _identity_digest(
                 f"{prefix}git-description\0"
-                f"{serialize_filesystem_identity(generation.st_dev)}\0"
-                f"{serialize_filesystem_identity(generation.st_ino)}\0"
+                f"{filesystem.serialize_filesystem_identity(generation.st_dev)}\0"
+                f"{filesystem.serialize_filesystem_identity(generation.st_ino)}\0"
                 f"{generation.st_ctime_ns}\0{relative}"
             )
         )

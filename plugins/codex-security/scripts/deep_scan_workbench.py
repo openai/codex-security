@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import filesystem_identity
 import workbench_saved_results as saved_results
 from deep_scan_config import resolve_deep_scan_setup
 from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
@@ -662,7 +663,8 @@ def terminal_deep_scan_for_target_snapshot(
             AND scans.recipe_json IS NULL
             AND scans.target_revision = ?
             AND scans.target_snapshot_digest = ?
-            AND scans.target_device = ?
+            AND (scans.target_volume_uuid = ?
+                 OR (scans.target_volume_uuid IS NULL AND scans.target_device = ?))
             AND scans.target_inode = ?
             AND scans.handoff_status = 'delivered'
             AND scans.handoff_claim_token IS NULL
@@ -686,6 +688,7 @@ def terminal_deep_scan_for_target_snapshot(
             project_path,
             revision,
             snapshot_digest,
+            filesystem_identity.volume_uuid(Path(target_path)),
             target_device,
             target_inode,
             thread_id,

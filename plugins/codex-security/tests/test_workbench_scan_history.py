@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import sqlite3
 import subprocess
@@ -16,6 +17,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from time import time_ns
 from typing import Any
 
 import pytest
@@ -48,6 +50,7 @@ from workbench_test_support import (
 )
 
 sys.path.insert(0, str(SCRIPT.parent))
+import filesystem_identity
 from finalize_scan_contract import finalize_scan
 
 
@@ -2180,6 +2183,78 @@ def change_repository_metadata(
     monkeypatch.setattr(target_state, "_repository_birth_time_ns", birth)
 
 
+@pytest.mark.native_macos
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin getattrlist")
+def test_darwin_volume_uuid_matches_diskutil_for_nested_path(tmp_path):
+    volume = Path("/System/Volumes/Data")
+    if not volume.is_dir():
+        pytest.skip("requires the macOS Data volume")
+    info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", volume]))
+    nested = filesystem_identity.volume_identity(volume / "Users")
+    assert nested is not None
+    assert nested == filesystem_identity.volume_identity(volume)
+    assert nested[0] == uuid.UUID(info["VolumeUUID"]).hex
+    assert filesystem_identity.volume_identity(tmp_path / "missing") is None
+
+
+@pytest.mark.native_macos
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume identity")
+def test_cli_resume_checks_the_recorded_volume_after_a_remount(tmp_path, monkeypatch):
+    _, linked, _ = linked_checkouts(tmp_path)
+    state = tmp_path / "state"
+    scan_id = create_cli_scan(state, tmp_path / "results", linked, complete=False)["scanId"]
+    scan_command(state, "set-scan-thread", scan_id, "--thread-id", "original-thread")
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute(
+            "UPDATE scans SET target_device=target_device+1, target_volume_uuid=?", ("ab" * 16,)
+        )
+    monkeypatch.setattr(filesystem_identity, "volume_uuid", lambda path: "ab" * 16)
+    resume = partial(call_workbench, state, "get-cli-scan-resume", "--scan-id", scan_id)
+    assert resume()["threadId"] == "original-thread"
+    monkeypatch.setattr(filesystem_identity, "volume_uuid", lambda path: "cd" * 16)
+    with pytest.raises(SystemExit, match="checkout"):
+        resume()
+
+
+def disable_volume_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use device-based Darwin identities for fixtures that predate UUID support."""
+    monkeypatch.setattr(filesystem_identity, "volume_identity", lambda _: None)
+
+
+@pytest.mark.native_macos
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume identity")
+def test_macos_recognizes_linked_diff_checkout_after_remount(tmp_path, monkeypatch):
+    repository, linked, state = tmp_path / "repository", tmp_path / "linked", tmp_path / "state"
+    head = commit_source_fixture(repository, b"updated fixture\n")
+    add_detached_worktree(repository, linked)
+    target = {"kind": "refs", "base": "HEAD^", "head": head, "paths": []}
+    launch = partial(
+        create_cli_scan, state, tmp_path / "results", linked, target=target, complete=False
+    )
+    with monkeypatch.context() as legacy:
+        disable_volume_identity(legacy)
+        saved = {launch()["scanId"]}
+
+    # An APFS restore can preserve directory metadata on a newly created volume.
+    restored = ("ab" * 16, time_ns())
+    with monkeypatch.context() as restore:
+        restore.setattr(filesystem_identity, "volume_identity", lambda _: restored)
+        with pytest.raises(SystemExit, match="no longer matches"):
+            launch()
+
+    for _ in range(2):
+        change_repository_metadata(monkeypatch, tmp_path, "device")
+        for checkout in (linked, repository):
+            scans = call_workbench(state, "list-scans", "--repository", str(checkout))["scans"]
+            assert {scan["scanId"] for scan in scans} == saved
+        saved.add(launch()["scanId"])
+
+    _, created = filesystem_identity.volume_identity(linked)
+    monkeypatch.setattr(filesystem_identity, "volume_identity", lambda _: ("ab" * 16, created))
+    with pytest.raises(SystemExit, match="no longer matches"):
+        launch()
+
+
 @pytest.mark.parametrize(
     "change",
     (
@@ -2200,6 +2275,7 @@ def test_repository_history_distinguishes_linux_remount_from_replacement(
     import workbench_scan_history as history
     import workbench_target_state as target_state
 
+    disable_volume_identity(monkeypatch)
     repository = tmp_path / "repository"
     revision = initialize_git_repository(repository)
     state = tmp_path / "state"
@@ -2283,6 +2359,7 @@ def test_repository_generation_upgrade_requires_the_original_v2_digest(
     import workbench_db as workbench
     import workbench_target_state as target_state
 
+    disable_volume_identity(monkeypatch)
     repository = tmp_path / "repository"
     revision = initialize_git_repository(repository)
     state = tmp_path / "state"
@@ -2331,6 +2408,7 @@ def test_repository_generation_migration_preserves_null_history(
     import workbench_db as workbench
     import workbench_target_state as target_state
 
+    disable_volume_identity(monkeypatch)
     repository = tmp_path / "repository"
     revision = initialize_git_repository(repository)
     state = tmp_path / "state"
@@ -2402,6 +2480,7 @@ def test_repository_generation_migration_is_atomic_and_preserves_shared_history(
     import workbench_db as workbench
     import workbench_target_state as target_state
 
+    disable_volume_identity(monkeypatch)
     git = shutil.which("git")
     assert git is not None
     # Keep Git available when the linked checkout below is temporarily absent.
