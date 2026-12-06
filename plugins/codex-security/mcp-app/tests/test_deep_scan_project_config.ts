@@ -40,6 +40,9 @@ test("explicit BOM-prefixed JSON retains zero subagents, equivalent time limits 
     await readDeepScanProjectConfig("../security.json", join(root, "nested")),
     {
       path,
+      ...(process.platform === "win32"
+        ? {}
+        : { selectedPath: join(root, "nested") + "/../security.json" }),
       settings: { maxTimeHours: 0.5, subagents: 0 },
       validation,
     },
