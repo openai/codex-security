@@ -30,10 +30,15 @@ DISPOSITION_LABELS = {
 }
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
-ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
-WWW_LINK_RE = r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+ENTITY_AMP_RE = re.compile(r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)")
+# Whole tokens with // or a dotted host and /, ? or #. A bare www link can also
+# start just inside Markdown punctuation.
+URL_TOKEN_RE = re.compile(
+    r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
+    r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+)
 PUNCTUATION = r"[\\`*_\[\]<>]"
-MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE}")
+MARKDOWN_ESCAPE_RE = re.compile(f"{PUNCTUATION}|{ENTITY_AMP_RE.pattern}")
 MARKDOWN_SPAN_RE = re.compile(f"(?P<code>{INLINE_CODE_RE})|{MARKDOWN_ESCAPE_RE.pattern}")
 
 
@@ -49,29 +54,21 @@ def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     return None
 
 
-def _url_spans(value: str) -> list[tuple[int, int]]:
-    # Locate whole URLs before matching code spans: a URL can contain backticks.
-    urls = [match.span() for match in re.finditer(WWW_LINK_RE, value)]
-    # Preserve protocol-relative and fuzzy links without a domain/TLD table.
-    for match in re.finditer(r"[^\s<>]+", value):
-        token = match[0]
-        dot = token.split("/", 1)[0].find(".")
-        if "//" in token or (dot >= 0 and re.search(r"[/?#]", token[dot + 1 :])):
-            urls.append(match.span())
-    return urls
-
-
 def _escape_markdown(value: str) -> str:
     if MARKDOWN_ESCAPE_RE.search(value) is None:
         return value
-    urls = _url_spans(value) if "&" in value else []
+    # Index only entity ampersands in URLs, where GFM would keep a literal backslash.
+    url_entities = set()
+    if ENTITY_AMP_RE.search(value):
+        url_entities = {
+            entity.start()
+            for url in URL_TOKEN_RE.finditer(value)
+            for entity in ENTITY_AMP_RE.finditer(value, url.start(), url.end())
+        }
 
     def escape(match: re.Match[str]) -> str:
-        if match.lastgroup == "code":
+        if match.lastgroup == "code" or match.start() in url_entities:
             return match[0]
-        # GFM autolinks retain backslashes literally, including in query strings.
-        if match[0] == "&" and any(start <= match.start() < end for start, end in urls):
-            return "&"
         return "\\" + match[0]
 
     return MARKDOWN_SPAN_RE.sub(escape, value)
@@ -105,7 +102,7 @@ def _path_label(value: str, *, ensure_ascii: bool = False) -> str:
 
 def _path_text(value: str, *, ensure_ascii: bool = False) -> str:
     label = _path_label(value, ensure_ascii=ensure_ascii)
-    if label != value or re.search(ENTITY_AMP_RE, value):
+    if label != value or ENTITY_AMP_RE.search(value):
         marker = _code_fence(label, minimum=1)
         padding = " " if label.startswith("`") or label.endswith("`") else ""
         return f"{marker}{padding}{label}{padding}{marker}"

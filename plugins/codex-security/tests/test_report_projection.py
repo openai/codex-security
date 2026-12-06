@@ -754,11 +754,7 @@ def test_projection_normalizes_invalid_legacy_code_evidence_bounds(
     assert rendered_location in markdown
 
 
-def test_only_ampersands_need_url_discovery(monkeypatch) -> None:
-    monkeypatch.setattr(PROJECTION, "_url_spans", None)
-    assert PROJECTION._escape_markdown("plain text") == "plain text"
-    assert (
-        PROJECTION._escape_markdown("https://example.com/?a=1&b=2")
-        == "https://example.com/?a=1&b=2"
-    )
-    assert PROJECTION._escape_markdown("*marker*") == r"\*marker\*"
+def test_projection_distinguishes_adjacent_url_and_prose_entities() -> None:
+    source = "&lt; (www.example.com?x=&lt;&y=&gt;) &gt; //host/path?x=&amp;"
+    expected = r"\&lt; (www.example.com?x=&lt;&y=&gt;) \&gt; //host/path?x=&amp;"
+    assert expected in report_with_finding(summary=source)
