@@ -606,7 +606,17 @@ def list_repositories(
     connection: sqlite3.Connection,
     args: argparse.Namespace | None = None,
 ) -> dict[str, Any]:
-    """Return tracked targets with scan summaries, finding counts, and current checkout availability."""
+    """Read target summaries and their finding counts from a single database snapshot."""
+    connection.execute("SAVEPOINT repository_index")
+    try:
+        return _list_repositories(connection, args)
+    finally:
+        connection.execute("RELEASE repository_index")
+
+
+def _list_repositories(
+    connection: sqlite3.Connection, args: argparse.Namespace | None
+) -> dict[str, Any]:
     identities = RepositoryIdentityCache(connection)
     by_target: dict[str, dict[str, Any]] = {}
     scans_by_target: dict[str, list[sqlite3.Row]] = {}

@@ -23,7 +23,7 @@ export async function runCliDeepScan(): Promise<void> {
   const controller = new AbortController();
   const store = new WorkbenchDeepScanStore(runWorkbench, {
     pluginRoot: PLUGIN_ROOT,
-    roleDigests: deepRoleDigests(),
+    roleDigests: deepRoleDigests,
     signal: controller.signal,
   });
   let scanId: string | undefined;

@@ -574,7 +574,7 @@ export function createCodexSecurityServer(): McpServer {
   const deepScanStartLock = new AsyncLock();
   const deepScanStore = new WorkbenchDeepScanStore(runWorkbench, {
     pluginRoot: PLUGIN_ROOT,
-    roleDigests: deepRoleDigests(),
+    roleDigests: deepRoleDigests,
     signal: deepScanHost.signal,
   });
   const authenticatedArtifactClaims = new Map<

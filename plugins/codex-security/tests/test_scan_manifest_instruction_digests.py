@@ -8,16 +8,18 @@ from pathlib import Path
 import pytest
 from test_workbench_completion_binding import (
     _seal_draft,
-    _start_deep_scan_with_draft_findings,
     register_cli_scan,
 )
 from workbench_test_support import (
+    call_workbench,
     empty_target_paths,
     mark_deep_coordinator_succeeded,
-    run_workbench,
-    scan_command,
     write_completed_contract,
 )
+
+
+def scan_command(state, command, scan_id, *args, **kwargs):
+    return call_workbench(state, command, "--scan-id", scan_id, *args, **kwargs)
 
 
 @pytest.mark.parametrize("recipe_kind", ["standard", "import", "mock", "unbound"])
@@ -43,7 +45,7 @@ def test_standard_seals_the_selected_registration_bundle(tmp_path: Path, recipe_
         recipe["import"] = {"format": "sarif", "sourcePath": "report.sarif"}
     if recipe_kind == "mock":
         recipe["mock"] = True
-    scan_id = run_workbench(
+    scan_id = call_workbench(
         state,
         "register-cli-scan",
         "--repository",
@@ -69,7 +71,10 @@ def test_standard_seals_the_selected_registration_bundle(tmp_path: Path, recipe_
 
 @pytest.mark.parametrize("unknown_worker", [False, True])
 def test_deep_seal_collects_only_started_workers(tmp_path: Path, unknown_worker: bool) -> None:
-    state, scan_id, output = _start_deep_scan_with_draft_findings(tmp_path)
+    from test_workbench_completion_binding import _deep_draft
+
+    draft = _deep_draft(tmp_path)
+    state, scan_id, output = draft.state, draft.scan_id, draft.directory
     parent, first_worker, later_worker = ("sha256:" + digit * 64 for digit in "acb")
     with sqlite3.connect(state / "workbench.sqlite3") as db:
         db.execute("UPDATE scans SET instruction_digest = ? WHERE id = ?", (parent, scan_id))
@@ -179,9 +184,8 @@ def test_rejected_legacy_seal_does_not_pin_an_absent_instruction_digest(
     report = output / "report.md"
     report.write_text("Existing projection")
 
-    rejected = scan_command(state, command, scan_id, check=False)
-    assert rejected["returncode"] != 0
-    assert "sealed scan manifest changed" in rejected["stderr"]
+    with pytest.raises(SystemExit, match="sealed scan manifest changed"):
+        scan_command(state, command, scan_id)
     assert path.read_bytes() == minified
     with sqlite3.connect(state / "workbench.sqlite3") as db:
         measured, pin, receipt = db.execute(
@@ -220,9 +224,8 @@ def test_completed_seal_receipt_authenticates_legacy_producer(
     assert path.read_bytes() == original
     manifest["scan"]["producer"]["instructionDigests"] = ["sha256:" + "f" * 64]
     path.write_bytes((json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode())
-    rejected = scan_command(state, "complete-scan", scan_id, check=False)
-    assert rejected["returncode"] != 0
-    assert "sealed scan manifest changed after completion" in rejected["stderr"]
+    with pytest.raises(SystemExit, match="sealed scan manifest changed after completion"):
+        scan_command(state, "complete-scan", scan_id)
 
 
 @pytest.mark.parametrize(
@@ -270,16 +273,15 @@ def test_completed_legacy_row_checks_restored_draft_before_writing(
         for p in (path, findings, coverage, output / "report.md", output / "report.html")
     }
 
-    result = scan_command(state, command, scan_id, check=False)
     if claim != "forged":
-        assert result["returncode"] == 0, result["stderr"]
+        scan_command(state, command, scan_id)
         assert json.loads(path.read_bytes())["scan"]["artifacts"]
         return
     if command == "list-findings":
-        assert result["returncode"] == 0  # Finding history tolerates unavailable canonical details.
+        scan_command(state, command, scan_id)
     else:
-        assert result["returncode"] != 0
-        assert "instructionDigests" in result["stderr"]
+        with pytest.raises(SystemExit, match="instructionDigests"):
+            scan_command(state, command, scan_id)
     assert {p: p.read_bytes() for p in previous} == previous
     with sqlite3.connect(state / "workbench.sqlite3") as db:
         assert db.execute(
@@ -310,12 +312,11 @@ def test_rejects_unsupported_instruction_digests_in_a_first_seen_seal(
         report = output / "report.md"
         report.write_text("Existing projection")
         scan_command(state, "fail-scan", scan_id, "--message", "Stopped by host")
-        rejected = scan_command(state, "recover-scan-results", scan_id, check=False)
+        command = "recover-scan-results"
     else:
         command = "complete-scan" if case == "unmeasured" else "prepare-scan-completion"
-        rejected = scan_command(state, command, scan_id, check=False)
-    assert rejected["returncode"] != 0
-    assert "instructionDigests" in rejected["stderr"]
+    with pytest.raises(SystemExit, match="instructionDigests"):
+        scan_command(state, command, scan_id)
     assert path.read_bytes() == sealed
     if case == "stopped":
         assert report.read_text() == "Existing projection"
@@ -368,9 +369,8 @@ def test_resuming_deep_scan_rejects_an_unmeasured_sealed_producer(
     _seal_draft(output, target)
     sealed = path.read_bytes()
 
-    rejected = scan_command(state, "get-cli-scan-resume", scan_id, check=False)
-    assert rejected["returncode"] != 0
-    assert "instructionDigests" in rejected["stderr"]
+    with pytest.raises(SystemExit, match="instructionDigests"):
+        scan_command(state, "get-cli-scan-resume", scan_id)
     assert path.read_bytes() == sealed
 
 
@@ -389,17 +389,15 @@ def test_completion_rejects_changed_prepared_instruction_digests(
 ) -> None:
     state, _, output, scan_id = register_draft(tmp_path, monkeypatch, measured=edit != "add")
     if interrupted_command:
-        from test_workbench_standard_deep_results import workbench_with_fault
+        import workbench_db
 
-        run = workbench_with_fault(
-            tmp_path / "interrupt_after_seal.py",
-            state,
-            tmp_path / "codex-home",
-            scan_id,
-            "import os\nworkbench_db.published_manifest_digest = lambda *_: os._exit(75)\n",
-        )
-        interrupted = run(interrupted_command)
-        assert interrupted.returncode == 75, interrupted.stderr
+        def interrupted(*_):
+            raise RuntimeError("interrupted after seal")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(workbench_db, "published_manifest_digest", interrupted)
+            with pytest.raises(RuntimeError, match="interrupted after seal"):
+                call_workbench(state, interrupted_command, "--scan-id", scan_id)
     else:
         scan_command(state, "prepare-scan-completion", scan_id)
     manifest = output / "scan-manifest.json"
@@ -413,9 +411,8 @@ def test_completion_rejects_changed_prepared_instruction_digests(
         producer["instructionDigests"] = ["sha256:" + "f" * 64]
     manifest.write_bytes((json.dumps(document, indent=2, sort_keys=True) + "\n").encode())
     for command in ("complete-scan", "prepare-scan-completion"):
-        rejected = scan_command(state, command, scan_id, check=False)
-        assert rejected["returncode"] != 0
-        assert "producer" in rejected["stderr"]
+        with pytest.raises(SystemExit, match="producer"):
+            scan_command(state, command, scan_id)
 
     manifest.write_bytes(prepared)
     scan_command(state, "complete-scan", scan_id)
@@ -429,13 +426,22 @@ def test_completion_rejects_changed_prepared_instruction_digests(
 def test_stop_preserves_the_prepared_instruction_digests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, edit: str | None
 ) -> None:
-    from test_workbench_prompt_only_scan import start_headless_standard_scan
-
     state, target = empty_target_paths(tmp_path)
     (target / "fixture.py").write_text("value = 1\n")
     monkeypatch.setenv("_CODEX_SECURITY_INSTRUCTION_ROOT", str(Path(__file__).resolve().parents[1]))
     thread = "owner"
-    scan = start_headless_standard_scan(state, target, tmp_path / "scans", thread_id=thread)["scan"]
+    scan = call_workbench(
+        state,
+        "start-headless-standard-scan",
+        "--thread-id",
+        thread,
+        "--target-path",
+        str(target),
+        "--scope",
+        ".",
+        "--scan-root",
+        str(tmp_path / "scans"),
+    )["scan"]
     scan_id, folder = scan["scanId"], Path(scan["scanDir"])
     token = ("--claim-token", scan["handoffClaimToken"])
     write_completed_contract(folder, scan_id, target)

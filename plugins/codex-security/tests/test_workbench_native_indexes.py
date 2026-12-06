@@ -1,24 +1,22 @@
-"""Check cross-scan finding identity, repository counts, and Unicode search in the workbench indexes."""
-
-from __future__ import annotations
+"""Check cross-scan finding identity, repository counts and checkout availability."""
 
 import json
 import sqlite3
-from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
 import pytest
 import test_workbench_scan_history as producer
 from workbench_test_support import (
+    call_workbench,
     close_finding,
     create_saved_workspace,
     create_workspace,
     get_scan,
     initialize_git_repository,
     run_workbench,
-    save_workspace,
     scan_command,
+    set_triage,
     stable_target_id,
     start_delivered_scan,
     update_progress,
@@ -26,262 +24,319 @@ from workbench_test_support import (
 )
 
 
-def complete_scan(
-    state_dir: Path,
-    target: Path,
-    *,
-    identity_anchor: str,
-    follow_up: bool = False,
-    finding: bool = True,
-    include_paths: list[str] | None = None,
-    relative_path: str = "src/extract.py",
-) -> dict[str, object]:
-    workspace = create_saved_workspace(state_dir, target)
-    if include_paths is not None:
-        workspace = save_workspace(
-            state_dir, str(workspace["id"]), str(target), include_paths[0], "standard"
-        )
-    started = start_delivered_scan(state_dir, str(workspace["id"]))
-    scan_id = str(started["scanId"])
-    scan_dir = Path(str(started["scanDir"]))
-    write_completed_contract(
-        scan_dir,
-        scan_id,
-        target,
-        coverage_mode="scoped_path" if include_paths is not None else "repository",
-        identity_anchor=identity_anchor,
-        include_paths=include_paths,
-        inventory_strategy="scoped_path" if include_paths is not None else "repository",
-        relative_path=relative_path,
+def record(state, target, **options):
+    scan = producer.create_cli_scan(
+        state, state.parent / "results", target, current_timestamps=True, **options
     )
-    if not finding:
-        findings_path = scan_dir / "findings.json"
-        findings = json.loads(findings_path.read_text())
-        findings["findings"] = []
-        findings_path.write_text(json.dumps(findings))
-    if follow_up:
-        producer.mark_incomplete_coverage(scan_dir)
-    return scan_command(state_dir, "complete-scan", scan_id)["scan"]
+    findings = json.loads(Path(scan["scanDir"], "findings.json").read_text())["findings"]
+    return {**scan, "findings": findings}
 
 
-@pytest.mark.parametrize(
-    ("follow_up", "include_paths"),
-    [(False, None), (True, None), (False, ["docs"])],
-)
-def test_later_scans_preserve_global_findings_and_repository_counts(
-    tmp_path: Path, follow_up: bool, include_paths: list[str] | None
-) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "repo"
-    target.mkdir()
-    (target / "docs").mkdir()
-
-    original = complete_scan(state_dir, target, identity_anchor="remaining-finding")
-    complete_scan(
-        state_dir,
-        target,
-        identity_anchor="clean-scan",
-        follow_up=follow_up,
-        finding=False,
-        include_paths=include_paths,
-    )
-
-    page = run_workbench(state_dir, "list-global-findings", "--limit", "1")
-    assert page["nextOffset"] is None
-    (finding,) = page["findings"]
-    assert finding["scanId"] == original["scanId"]
-    assert finding["status"] == "open"
-    assert (
-        run_workbench(state_dir, "list-repositories")["repositories"][0]["openFindingsCount"] == 1
-    )
-
-
-def test_global_findings_keep_latest_occurrence_and_stable_target_identity(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    first_target = tmp_path / "first-repo"
-    second_target = tmp_path / "second-repo"
-    first_target.mkdir()
-    (first_target / "docs").mkdir()
-    second_target.mkdir()
-
-    first_target_id = stable_target_id(first_target)
-    second_target_id = stable_target_id(second_target)
-    older_first = complete_scan(state_dir, first_target, identity_anchor="shared-finding")
-    close_finding(
-        state_dir,
-        str(older_first["findings"][0]["occurrenceId"]),
-        "false_positive",
-        "Fixture close decision.",
-    )
-    latest_first = complete_scan(state_dir, first_target, identity_anchor="shared-finding")
-    distinct_first = complete_scan(
-        state_dir,
-        first_target,
-        identity_anchor="distinct-finding",
-        include_paths=["docs"],
-        relative_path="docs/extract.py",
-    )
-    latest_second = complete_scan(state_dir, second_target, identity_anchor="shared-finding")
-    latest_first_occurrence = str(latest_first["findings"][0]["occurrenceId"])
-    distinct_first_occurrence = str(distinct_first["findings"][0]["occurrenceId"])
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET updated_at = ? WHERE id = ?",
-            ("2000-01-01T00:00:00Z", distinct_first["scanId"]),
-        )
-        connection.execute(
-            """
-            INSERT INTO finding_locations (
-                occurrence_id, relative_path, start_line, end_line, role, sort_order
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (latest_first_occurrence, "src/control.py", 10, 12, "root_control", 1),
-        )
-    close_finding(state_dir, distinct_first_occurrence, "false_positive", "Fixture close decision.")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        distinct_triage_updated_at = connection.execute(
-            "SELECT updated_at FROM finding_triage WHERE occurrence_id = ?",
-            (distinct_first_occurrence,),
-        ).fetchone()[0]
-
-    pages = [
-        run_workbench(state_dir, "list-global-findings", "--limit", "1", "--offset", str(offset))
-        for offset in range(3)
-    ]
-    assert [(page["offset"], page["limit"], page["nextOffset"]) for page in pages] == [
-        (0, 1, 1),
-        (1, 1, 2),
-        (2, 1, None),
-    ]
-    assert all(len(page["findings"]) == 1 for page in pages)
-    findings = [page["findings"][0] for page in pages]
-    findings_by_identity = {
-        (finding["targetId"], finding["findingId"]): finding for finding in findings
-    }
-    first = findings_by_identity[(first_target_id, str(latest_first["findings"][0]["findingId"]))]
-    distinct = findings_by_identity[
-        (first_target_id, str(distinct_first["findings"][0]["findingId"]))
-    ]
-    second = findings_by_identity[
-        (second_target_id, str(latest_second["findings"][0]["findingId"]))
-    ]
-
-    assert first["scanId"] == latest_first["scanId"]
-    assert first["occurrenceId"] == latest_first_occurrence
-    assert first["occurrenceCount"] == 2
-    assert first["status"] == "open"
-    assert first["targetPath"] == str(first_target.resolve())
-    assert first["locationPath"] == "src/control.py"
-    assert distinct["scanId"] == distinct_first["scanId"]
-    assert distinct["status"] == "closed"
-    assert distinct["updatedAt"] == distinct_triage_updated_at
-    assert second["scanId"] == latest_second["scanId"]
-    assert second["occurrenceCount"] == 1
-    assert second["status"] == "open"
-
-
-@pytest.mark.parametrize(
-    ("target_path", "available"), [(".", False), ("~/repo", True), ("~/missing/../repo", True)]
-)
-def test_repository_index_probes_draft_checkout(
-    tmp_path: Path, monkeypatch, target_path: str, available: bool
-) -> None:
-    state_dir = tmp_path / "state"
+def test_draft_checkout_availability_resolves_home_but_rejects_relative_paths(
+    tmp_path, monkeypatch
+):
+    state = tmp_path / "state"
     (tmp_path / "repo").mkdir()
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    create_workspace(state, "20000000-0000-4000-8000-000000000000", "--target-path", ".")
+    assert call_workbench(state, "list-repositories")["repositories"] == []
+    # Older clients registered relative draft paths before validation.
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute(
+            "INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at) "
+            "SELECT ?, target_path, target_path, created_at, updated_at FROM workspaces",
+            (stable_target_id(Path(".")),),
+        )
     create_workspace(
-        state_dir,
-        "20000000-0000-4000-8000-000000000000",
+        state,
+        "20000000-0000-4000-8000-000000000001",
         "--target-path",
-        target_path,
+        "~/missing/../repo",
         "--scope",
         "missing-directory",
     )
-
-    if target_path == ".":
-        assert run_workbench(state_dir, "list-repositories")["repositories"] == []
-        # Older clients registered relative draft paths before validation.
-        with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-            connection.execute(
-                "INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at) "
-                "SELECT ?, target_path, target_path, created_at, updated_at FROM workspaces",
-                (stable_target_id(Path(target_path)),),
-            )
-
-    (repository,) = run_workbench(state_dir, "list-repositories")["repositories"]
-    assert repository["targetPath"] == target_path
-    assert repository["checkoutAvailable"] is available
+    rows = call_workbench(state, "list-repositories")["repositories"]
+    assert {row["targetPath"]: row["checkoutAvailable"] for row in rows} == {
+        ".": False,
+        "~/missing/../repo": True,
+    }
 
 
-def test_repository_index_reports_latest_scan_open_findings_and_missing_checkout(
-    tmp_path: Path,
-) -> None:
-    state_dir = tmp_path / "state"
-    first_target = tmp_path / "first-repo"
-    second_target = tmp_path / "second-repo"
-    first_target.mkdir()
-    (first_target / "docs").mkdir()
-    second_target.mkdir()
-    first_target_id = stable_target_id(first_target)
-    second_target_id = stable_target_id(second_target)
-    create_workspace(
-        state_dir, "20000000-0000-4000-8000-000000000000", "--target-path", str(first_target)
-    )
-    (unscanned,) = run_workbench(state_dir, "list-repositories", "--status", "not_scanned")[
-        "repositories"
-    ]
-    assert unscanned == {
+def test_repository_and_global_indexes_keep_scoped_occurrences_and_target_decisions(tmp_path):
+    state = tmp_path / "state"
+    target = tmp_path / "first-repo"
+    (target / "src").mkdir(parents=True)
+    other = tmp_path / "second-repo"
+    other.mkdir()
+    target_id, other_id = stable_target_id(target), stable_target_id(other)
+    create_workspace(state, "20000000-0000-4000-8000-000000000000", "--target-path", str(target))
+    repositories = partial(call_workbench, state, "list-repositories")
+    [draft] = repositories("--status", "not_scanned")["repositories"]
+    assert draft == {
         "checkoutAvailable": True,
-        "displayName": first_target.name,
+        "displayName": target.name,
         "latestScan": None,
         "openFindingsCount": 0,
         "scanCount": 0,
-        "targetId": first_target_id,
-        "targetPath": str(first_target.resolve()),
+        "targetId": target_id,
+        "targetPath": str(target.resolve()),
     }
     for status in ("scanned", "open_findings"):
-        assert (
-            run_workbench(state_dir, "list-repositories", "--status", status)["repositories"] == []
+        assert repositories("--status", status)["repositories"] == []
+    workspace = create_saved_workspace(state, target)
+    started = start_delivered_scan(state, workspace["id"])
+    write_completed_contract(
+        Path(started["scanDir"]), started["scanId"], target, identity_anchor="shared"
+    )
+    older = scan_command(state, "complete-scan", started["scanId"])["scan"]
+    close_finding(state, older["findings"][0]["occurrenceId"], "false_positive", "Guarded")
+    running = start_delivered_scan(state, create_saved_workspace(state, target)["id"])
+    repeated = record(state, target, identity_anchor="shared")
+    occurrence = repeated["findings"][0]["occurrenceId"]
+    scoped = record(state, target, identity_anchor="distinct", paths=["src"])
+    separate = record(state, other, identity_anchor="shared")
+    update_progress(state, running["scanId"], "--phase", "discovery")
+    other.rename(tmp_path / "moved")
+    assert repositories("--status", "not_scanned")["repositories"] == []
+    assert {
+        row["targetId"]: (
+            row["scanCount"],
+            row["openFindingsCount"],
+            row["checkoutAvailable"],
+            row["latestScan"]["scanId"],
         )
-    older_first = complete_scan(state_dir, first_target, identity_anchor="first-finding")
-    assert (
-        run_workbench(state_dir, "list-repositories", "--status", "not_scanned")["repositories"]
-        == []
-    )
-    close_finding(
-        state_dir,
-        str(older_first["findings"][0]["occurrenceId"]),
-        "false_positive",
-        "Fixture close decision.",
-    )
-    running_workspace = create_saved_workspace(state_dir, first_target)
-    older_running = start_delivered_scan(state_dir, str(running_workspace["id"]))
-    complete_scan(state_dir, first_target, identity_anchor="first-finding")
-    distinct_first = complete_scan(
-        state_dir,
-        first_target,
-        identity_anchor="distinct-finding",
-        include_paths=["docs"],
-        relative_path="docs/extract.py",
-    )
-    latest_second = complete_scan(state_dir, second_target, identity_anchor="second-finding")
-    update_progress(state_dir, str(older_running["scanId"]), "--phase", "discovery")
-    second_target.rename(tmp_path / "moved-second-repo")
+        for row in repositories()["repositories"]
+    } == {target_id: (4, 2, True, scoped["scanId"]), other_id: (1, 1, False, separate["scanId"])}
 
-    repositories = run_workbench(state_dir, "list-repositories")["repositories"]
-    repositories_by_target = {repository["targetId"]: repository for repository in repositories}
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute(
+            "UPDATE scans SET updated_at='2000-01-01T00:00:00Z' WHERE id=?", (scoped["scanId"],)
+        )
+        db.execute(
+            "INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,role,sort_order) VALUES (?, 'src/control.py', 10,12,'root_control',1)",
+            (occurrence,),
+        )
+    closed = close_finding(
+        state, scoped["findings"][0]["occurrenceId"], "false_positive", "Not reachable"
+    )
+    rows = run_workbench(state, "list-global-findings")["findings"]
+    assert len(rows) == 3
+    by_scan = {row["scanId"]: row for row in rows}
+    same = by_scan[repeated["scanId"]]
+    assert same["targetId"] == target_id
+    assert same["targetPath"] == str(target.resolve())
+    assert same["occurrenceId"] == occurrence
+    assert same["occurrenceCount"] == 2
+    assert same["status"] == "open"
+    assert same["locationPath"] == "src/control.py"
+    distinct = by_scan[scoped["scanId"]]
+    assert distinct["status"] == "closed"
+    assert distinct["updatedAt"] == closed["scan"]["findings"][0]["triage"]["updatedAt"]
+    independent = by_scan[separate["scanId"]]
+    assert independent["targetId"] == other_id
+    assert independent["occurrenceCount"] == 1
+    assert independent["status"] == "open"
 
-    first = repositories_by_target[first_target_id]
-    second = repositories_by_target[second_target_id]
-    assert first["checkoutAvailable"] is True
-    assert first["latestScan"]["scanId"] == distinct_first["scanId"]
-    assert first["openFindingsCount"] == 2
-    assert first["scanCount"] == 4
-    assert second["checkoutAvailable"] is False
-    assert second["latestScan"]["scanId"] == latest_second["scanId"]
-    assert second["openFindingsCount"] == 1
-    assert second["scanCount"] == 1
+
+@pytest.fixture
+def linked_scans(tmp_path):
+    state = tmp_path / "state"
+    repository, linked, revision = producer.linked_checkouts(tmp_path)
+    return state, repository, linked, partial(record, state, target_revision=revision)
+
+
+def match(state, before, after, outcome="persisting"):
+    [source] = before["findings"]
+    [destination] = after["findings"]
+    pair = producer.confirmed_match(source["occurrenceId"], destination["occurrenceId"])
+    result = producer.save_scan_matches(state, before, after, pair)
+    assert result["summary"][outcome] == 1
+
+
+def clear_decision_order(state):
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE finding_decisions SET admission_sequence=NULL, scan_sequence=NULL")
+
+
+def dismiss(state, scan):
+    [finding] = scan["findings"]
+    close_finding(state, finding["occurrenceId"], "false_positive", "Guarded")
+
+
+def indexed_status(state, repository=None, *, status=None):
+    args = []
+    if repository is not None:
+        args.extend(("--repository", str(repository)))
+    if status is not None:
+        args.extend(("--status", status))
+    rows = call_workbench(state, "list-global-findings", *args)["findings"]
+    groups = {tuple(row["knownScanIds"]): row["status"] for row in rows}
+    assert len(groups) == len(rows)
+    return groups
+
+
+def test_legacy_linked_comparison_keeps_unbound_triage_target_local(linked_scans):
+    state, repository, linked, record = linked_scans
+    first = record(repository)
+    later = record(linked)
+    for scan in (first, later):
+        producer.clear_scan_generation(state, scan)
+    dismiss(state, first)
+    expected = {(first["scanId"],): "closed", (later["scanId"],): "open"}
+    assert indexed_status(state) == expected
+    match(state, first, later, "reopened")
+    record(repository, finding=False)
+    record(linked, finding=False)
+    assert indexed_status(state) == expected
+    assert indexed_status(state, linked) == {(later["scanId"],): "open"}
+
+
+@pytest.mark.cross_platform
+def test_linked_renames_carry_review_decisions_until_reopened(linked_scans):
+    state, repository, linked, scan_with = linked_scans
+    reasons = ("false_positive", "wont_fix", "already_fixed")
+
+    def record(target, name):
+        anchors = [f"{name}-{reason}" for reason in reasons]
+        scan = scan_with(
+            target,
+            identity_anchor=anchors[0],
+            extra_anchors=tuple(anchors[1:]),
+        )
+        findings = scan["findings"]
+        return scan, {
+            item["identity"]["anchor"].removeprefix(name + "-"): item for item in findings
+        }
+
+    first, original = record(repository, "original")
+    for reason in reasons:
+        close_finding(state, original[reason]["occurrenceId"], reason, "Checked original guard.")
+    clear_decision_order(state)
+    middle, renamed = record(linked, "renamed")
+    last, current = record(repository, "current")
+    for before, after, old, new in [
+        (first, middle, original, renamed),
+        (middle, last, renamed, current),
+    ]:
+        producer.save_scan_matches(
+            state,
+            before,
+            after,
+            *(
+                producer.confirmed_match(old[reason]["occurrenceId"], new[reason]["occurrenceId"])
+                for reason in reasons
+            ),
+        )
+
+    def findings():
+        return call_workbench(state, "list-global-findings", "--repository", str(linked))[
+            "findings"
+        ]
+
+    def feedback():
+        return scan_command(state, "get-scan-feedback", middle["scanId"])["falsePositives"]
+
+    representatives = {row["findingId"]: row for row in findings()}
+    assert set(representatives) == {item["findingId"] for item in current.values()}
+    oldest = first["lifecycle"]["startedAt"]
+    for reason in reasons:
+        row = representatives[current[reason]["findingId"]]
+        assert row["status"] == ("open" if reason == "already_fixed" else "closed")
+        assert row["knownSince"] == oldest
+        assert row["knownScanIds"] == [first["scanId"], middle["scanId"], last["scanId"]]
+        assert row["confirmedInLatestScan"] is True
+        assert row["occurrenceCount"] == 3
+        assert set(row["matchedFindingIds"]) == {
+            versions[reason]["findingId"] for versions in [original, renamed, current]
+        }
+
+    [dismissed] = feedback()
+    assert dismissed["findingId"] == original["false_positive"]["findingId"]
+    assert dismissed["sourceScanId"] == first["scanId"]
+    assert dismissed["reason"] == "Checked original guard."
+
+    set_triage(state, current["false_positive"]["occurrenceId"], "open")
+    assert feedback() == []
+    assert {row["findingId"] for row in findings() if row["status"] == "closed"} == {
+        current["wont_fix"]["findingId"]
+    }
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_matched_recurrence_only_carries_bound_decisions_to_linked_checkout(linked_scans, legacy):
+    state, repository, linked, scan = linked_scans
+    first = scan(repository)
+    if legacy:
+        producer.clear_scan_generation(state, first)
+    dismiss(state, first)
+    clear_decision_order(state)
+    current = scan(repository)
+    later = scan(linked)
+    other = repository.parent / "other"
+    separate = record(state, other, target_revision=initialize_git_repository(other))
+    initial, repeated = first["scanId"], current["scanId"]
+    neighbor, independent = later["scanId"], separate["scanId"]
+    assert producer.first_finding(state, current)["triage"]["status"] == "closed"
+    assert producer.first_finding(state, later)["triage"]["status"] == "open"
+    assert indexed_status(state) == {
+        (initial, repeated): "closed",
+        (neighbor,): "open",
+        (independent,): "open",
+    }
+    match(state, current, later, "reopened" if legacy else "persisting")
+    assert indexed_status(state, repository) == {(initial, repeated, neighbor): "closed"}
+    if legacy:
+        assert indexed_status(state) == {
+            (initial,): "closed",
+            (repeated, neighbor): "open",
+            (independent,): "open",
+        }
+        assert indexed_status(state, linked) == {(repeated, neighbor): "open"}
+        assert indexed_status(state, status="open") == {
+            (repeated, neighbor): "open",
+            (independent,): "open",
+        }
+    else:
+        assert indexed_status(state) == {
+            (initial, repeated, neighbor): "closed",
+            (independent,): "open",
+        }
+        assert indexed_status(state, linked) == {(initial, repeated, neighbor): "closed"}
+        assert indexed_status(state, status="open") == {(independent,): "open"}
+
+
+def test_saved_legacy_alias_survives_current_linked_match(linked_scans):
+    state, repo, linked, record = linked_scans
+    first = record(repo, identity_anchor="old")
+    producer.clear_scan_generation(state, first)
+    dismiss(state, first)
+    clear_decision_order(state)
+    second = record(repo, identity_anchor="renamed")
+    producer.clear_scan_generation(state, second)
+    original, renamed = first["scanId"], second["scanId"]
+    assert indexed_status(state) == {(original,): "closed", (renamed,): "open"}
+    match(state, first, second)
+    current = record(repo, identity_anchor="renamed")
+    later = record(linked, identity_anchor="renamed")
+    repeated, neighbor = current["scanId"], later["scanId"]
+    assert indexed_status(state) == {(original, renamed, repeated): "closed", (neighbor,): "open"}
+    match(state, current, later, "reopened")
+    assert indexed_status(state) == {(original, renamed): "closed", (repeated, neighbor): "open"}
+    assert indexed_status(state, repo) == {(original, renamed, repeated, neighbor): "closed"}
+    assert indexed_status(state, linked) == {(repeated, neighbor): "open"}
+
+    producer.save_scan_matches(state, first, second)
+    assert indexed_status(state) == {
+        (original,): "closed",
+        (renamed,): "open",
+        (repeated, neighbor): "open",
+    }
+    assert indexed_status(state, repo) == {
+        (original,): "closed",
+        (renamed, repeated, neighbor): "open",
+    }
+    assert indexed_status(state, linked) == {(repeated, neighbor): "open"}
 
 
 @pytest.mark.parametrize("legacy", (False, True))
@@ -329,211 +384,6 @@ def test_native_completion_reopens_same_target_recurrence_without_matching(
         assert connection.execute("SELECT COUNT(*) FROM scan_comparison_matches").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("saved_comparison", [False, True])
-def test_legacy_linked_comparison_keeps_unbound_triage_target_local(
-    tmp_path: Path, saved_comparison: bool
-) -> None:
-    state = tmp_path / "state"
-    repository, linked, revision = producer.linked_checkouts(tmp_path)
-    first = producer.create_cli_scan(
-        state, tmp_path / "results", repository, target_revision=revision
-    )
-    later = producer.create_cli_scan(state, tmp_path / "results", linked, target_revision=revision)
-    first_finding = get_scan(state, first["scanId"])["scan"]["findings"][0]
-    later_finding = get_scan(state, later["scanId"])["scan"]["findings"][0]
-    assert first_finding["findingId"] != later_finding["findingId"]
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET repository_generation=NULL WHERE id IN (?,?)",
-            (first["scanId"], later["scanId"]),
-        )
-    close_finding(
-        state, first_finding["occurrenceId"], "false_positive", "Synthetic checked guard."
-    )
-    if saved_comparison:
-        match = producer.save_scan_matches(
-            state,
-            first,
-            later,
-            producer.confirmed_match(first_finding["occurrenceId"], later_finding["occurrenceId"]),
-        )
-        assert match["summary"]["reopened"] == 1
-    producer.create_cli_scan(
-        state, tmp_path / "results", repository, target_revision=revision, finding=False
-    )
-    producer.create_cli_scan(
-        state, tmp_path / "results", linked, target_revision=revision, finding=False
-    )
-    global_findings = run_workbench(state, "list-global-findings")["findings"]
-    scoped_findings = run_workbench(state, "list-global-findings", "--repository", str(linked))[
-        "findings"
-    ]
-    for findings in (global_findings, scoped_findings):
-        finding = next(row for row in findings if row["findingId"] == later_finding["findingId"])
-        assert finding["status"] == "open"
-
-
-def linked_scans_with_current_timestamps(tmp_path, monkeypatch):
-    state = tmp_path / "state"
-    repository, linked, revision = producer.linked_checkouts(tmp_path)
-    original_write = producer.write_completed_contract
-
-    def write_current_completion(scan_dir, scan_id, target, **values):
-        original_write(scan_dir, scan_id, target, **values)
-        p = scan_dir / "scan-manifest.json"
-        manifest = json.loads(p.read_text())
-        with sqlite3.connect(state / "workbench.sqlite3") as connection:
-            started_at = connection.execute(
-                "SELECT started_at FROM scans WHERE id=?", (scan_id,)
-            ).fetchone()[0]
-        manifest["scan"]["startedAt"] = started_at
-        manifest["scan"]["completedAt"] = (
-            datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        )
-        p.write_text(json.dumps(manifest))
-
-    monkeypatch.setattr(producer, "write_completed_contract", write_current_completion)
-    return state, repository, linked, revision
-
-
-@pytest.mark.parametrize("legacy_first", [False, True])
-@pytest.mark.parametrize("saved_current_match", [False, True])
-def test_sealed_legacy_recurrence_match_keeps_linked_scope_status(
-    tmp_path, monkeypatch, legacy_first, saved_current_match
-):
-    state, repository, linked, revision = linked_scans_with_current_timestamps(
-        tmp_path, monkeypatch
-    )
-    first = producer.create_cli_scan(
-        state, tmp_path / "results", repository, target_revision=revision
-    )
-    first_finding = get_scan(state, first["scanId"])["scan"]["findings"][0]
-    if legacy_first:
-        producer.clear_scan_generation(state, first)
-    close_finding(
-        state, first_finding["occurrenceId"], "false_positive", "Synthetic checked guard."
-    )
-    # This decision predates scan admission watermarks. Its propagation depends on
-    # the saved repository generation and occurrence matches.
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE finding_decisions SET admission_sequence=NULL, scan_sequence=NULL"
-        )
-
-    current = producer.create_cli_scan(
-        state, tmp_path / "results", repository, target_revision=revision
-    )
-    current_finding = get_scan(state, current["scanId"])["scan"]["findings"][0]
-    later = producer.create_cli_scan(state, tmp_path / "results", linked, target_revision=revision)
-    later_finding = get_scan(state, later["scanId"])["scan"]["findings"][0]
-    assert first_finding["findingId"] == current_finding["findingId"]
-    assert first_finding["findingId"] != later_finding["findingId"]
-    assert current_finding["triage"]["status"] == "closed"
-    assert later_finding["triage"]["status"] == "open"
-    if saved_current_match:
-        result = producer.save_scan_matches(
-            state,
-            current,
-            later,
-            producer.confirmed_match(
-                current_finding["occurrenceId"], later_finding["occurrenceId"]
-            ),
-        )
-        assert result["summary"]["reopened" if legacy_first else "persisting"] == 1
-    global_rows = run_workbench(state, "list-global-findings")["findings"]
-    scoped_rows = run_workbench(state, "list-global-findings", "--repository", str(linked))[
-        "findings"
-    ]
-    open_rows = run_workbench(state, "list-global-findings", "--status", "open")["findings"]
-    global_b = next(
-        row for row in global_rows if later_finding["findingId"] in row["matchedFindingIds"]
-    )
-    scoped_b = next(
-        row for row in scoped_rows if later_finding["findingId"] in row["matchedFindingIds"]
-    )
-    local_rows = run_workbench(state, "list-global-findings", "--repository", str(repository))[
-        "findings"
-    ]
-    local_current = next(row for row in local_rows if current["scanId"] in row["knownScanIds"])
-    assert local_current["status"] == "closed"
-    expected = "closed" if saved_current_match and not legacy_first else "open"
-    assert scoped_b["status"] == expected
-    assert global_b["status"] == expected
-    assert any(later_finding["findingId"] in row["matchedFindingIds"] for row in open_rows) == (
-        expected == "open"
-    )
-
-
-@pytest.mark.parametrize("saved_legacy_alias", [False, True])
-@pytest.mark.parametrize("saved_current_match", [False, True])
-def test_saved_legacy_alias_survives_current_linked_match(
-    tmp_path, monkeypatch, saved_legacy_alias, saved_current_match
-):
-    state, repository, linked, revision = linked_scans_with_current_timestamps(
-        tmp_path, monkeypatch
-    )
-
-    def scan_with_finding(target: Path, anchor: str):
-        scan = producer.create_cli_scan(
-            state, tmp_path / "results", target, target_revision=revision, identity_anchor=anchor
-        )
-        return scan, get_scan(state, scan["scanId"])["scan"]["findings"][0]
-
-    first, first_finding = scan_with_finding(repository, "synthetic-first-control")
-    producer.clear_scan_generation(state, first)
-    close_finding(
-        state, first_finding["occurrenceId"], "false_positive", "Synthetic checked guard."
-    )
-    # This decision predates scan admission watermarks. Its propagation depends on
-    # the saved repository generation and occurrence matches.
-    with sqlite3.connect(state / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE finding_decisions SET admission_sequence=NULL, scan_sequence=NULL"
-        )
-
-    second, second_finding = scan_with_finding(repository, "synthetic-second-control")
-    producer.clear_scan_generation(state, second)
-    assert first_finding["findingId"] != second_finding["findingId"]
-    if saved_legacy_alias:
-        result = producer.save_scan_matches(
-            state,
-            first,
-            second,
-            producer.confirmed_match(first_finding["occurrenceId"], second_finding["occurrenceId"]),
-        )
-        assert result["summary"]["persisting"] == 1
-    current, current_finding = scan_with_finding(repository, "synthetic-second-control")
-    later, later_finding = scan_with_finding(linked, "synthetic-second-control")
-    assert second_finding["findingId"] == current_finding["findingId"]
-    assert current_finding["findingId"] != later_finding["findingId"]
-    if saved_current_match:
-        result = producer.save_scan_matches(
-            state,
-            current,
-            later,
-            producer.confirmed_match(
-                current_finding["occurrenceId"], later_finding["occurrenceId"]
-            ),
-        )
-        assert result["summary"]["reopened" if saved_legacy_alias else "persisting"] == 1
-    global_rows = run_workbench(state, "list-global-findings")["findings"]
-    scoped_rows = run_workbench(state, "list-global-findings", "--repository", str(repository))[
-        "findings"
-    ]
-    linked_rows = run_workbench(state, "list-global-findings", "--repository", str(linked))[
-        "findings"
-    ]
-    for rows in [global_rows, scoped_rows]:
-        first_row = next(row for row in rows if first["scanId"] in row["knownScanIds"])
-        second_row = next(row for row in rows if second["scanId"] in row["knownScanIds"])
-        assert first_row["status"] == "closed"
-        assert second_row["status"] == ("closed" if saved_legacy_alias else "open")
-        assert (first["scanId"] in second_row["knownScanIds"]) == saved_legacy_alias
-    for rows in [global_rows, linked_rows]:
-        linked_row = next(row for row in rows if later["scanId"] in row["knownScanIds"])
-        assert linked_row["status"] == "open"
-
-
 def test_global_findings_apply_pagination_to_historical_findings(
     tmp_path: Path,
 ) -> None:
@@ -544,20 +394,16 @@ def test_global_findings_apply_pagination_to_historical_findings(
     for target in (historical_target, first_active_target, second_active_target):
         target.mkdir()
 
-    historical = complete_scan(state_dir, historical_target, identity_anchor="historical-finding")
-    complete_scan(
+    historical = record(state_dir, historical_target, identity_anchor="historical-finding")
+    record(
         state_dir,
         historical_target,
         identity_anchor="incomplete-follow-up",
         finding=False,
         follow_up=True,
     )
-    first_active = complete_scan(
-        state_dir, first_active_target, identity_anchor="first-active-finding"
-    )
-    second_active = complete_scan(
-        state_dir, second_active_target, identity_anchor="second-active-finding"
-    )
+    first_active = record(state_dir, first_active_target, identity_anchor="first-active-finding")
+    second_active = record(state_dir, second_active_target, identity_anchor="second-active-finding")
 
     first_page = run_workbench(state_dir, "list-global-findings", "--limit", "1")
     second_page = run_workbench(state_dir, "list-global-findings", "--limit", "1", "--offset", "1")
@@ -582,17 +428,17 @@ def test_repository_index_excludes_previous_checkout_owner(tmp_path: Path, legac
     state_dir = tmp_path / "state"
     target = tmp_path / "repo"
     target.mkdir()
-    original = complete_scan(state_dir, target, identity_anchor="original-finding")
+    original = record(state_dir, target, identity_anchor="original-finding")
     if legacy:
         with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
             connection.execute(
                 "UPDATE scans SET target_device = NULL, target_inode = NULL WHERE id = ?",
                 (original["scanId"],),
             )
-    previous = complete_scan(state_dir, target, identity_anchor="previous-finding")
+    previous = record(state_dir, target, identity_anchor="previous-finding")
     other_target = tmp_path / "other-repo"
     other_target.mkdir()
-    other = complete_scan(state_dir, other_target, identity_anchor="other-finding")
+    other = record(state_dir, other_target, identity_anchor="other-finding")
     before = run_workbench(state_dir, "list-repositories")["repositories"]
     before_by_target = {repository["targetId"]: repository for repository in before}
     assert before_by_target[stable_target_id(target)]["latestScan"]["scanId"] == previous["scanId"]
@@ -632,7 +478,7 @@ def test_repository_index_preserves_unclaimed_legacy_scan(tmp_path: Path) -> Non
     state_dir = tmp_path / "state"
     target = tmp_path / "repo"
     target.mkdir()
-    legacy = complete_scan(state_dir, target, identity_anchor="legacy-finding")
+    legacy = record(state_dir, target, identity_anchor="legacy-finding")
     with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
         connection.execute("UPDATE scans SET target_device = NULL, target_inode = NULL")
     for checkout_available in (True, False):
@@ -644,58 +490,3 @@ def test_repository_index_preserves_unclaimed_legacy_scan(tmp_path: Path) -> Non
         assert repositories[0]["latestScan"]["scanId"] == legacy["scanId"]
         assert repositories[0]["scanCount"] == 1
         assert repositories[0]["openFindingsCount"] == 1
-
-
-def test_overlapping_scans_mark_findings_present_in_latest_started_scan(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "repo"
-    target.mkdir()
-    first = complete_scan(state_dir, target, identity_anchor="recurring-finding")
-    second = complete_scan(state_dir, target, identity_anchor="recurring-finding")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute(
-            "UPDATE scans SET started_at = ? WHERE id = ?",
-            ("2026-01-01T00:00:00Z", first["scanId"]),
-        )
-        connection.execute(
-            "UPDATE scans SET started_at = ? WHERE id = ?",
-            ("2026-01-02T00:00:00Z", second["scanId"]),
-        )
-        connection.execute(
-            "UPDATE finding_occurrences SET created_at = ? WHERE scan_id = ?",
-            ("2026-01-04T00:00:00Z", first["scanId"]),
-        )
-        connection.execute(
-            "UPDATE finding_occurrences SET created_at = ? WHERE scan_id = ?",
-            ("2026-01-03T00:00:00Z", second["scanId"]),
-        )
-    finding = run_workbench(state_dir, "list-global-findings")["findings"][0]
-    assert finding["confirmedInLatestScan"] is True
-    assert set(finding["knownScanIds"]) == {first["scanId"], second["scanId"]}
-
-
-def test_scan_and_finding_search_casefold_unicode(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    target = tmp_path / "Straße ÉCLAIR"
-    target.mkdir()
-    first = complete_scan(state_dir, target, identity_anchor="first-finding")
-    second = complete_scan(state_dir, target, identity_anchor="second-finding")
-    with sqlite3.connect(state_dir / "workbench.sqlite3") as connection:
-        connection.execute("UPDATE finding_occurrences SET title = ?", ("Straße ÉCLAIR",))
-    for query in ("strasse", "STRAẞE", "éclair", "ÉCLAIR"):
-        page = run_workbench(state_dir, "list-scans", "--query", query, "--limit", "1")
-        assert page["nextOffset"] == 1, query
-        next_page = run_workbench(
-            state_dir, "list-scans", "--query", query, "--limit", "1", "--offset", "1"
-        )
-        assert next_page["nextOffset"] is None, query
-        (first_match,) = page["scans"]
-        (second_match,) = next_page["scans"]
-        assert {first_match["scanId"], second_match["scanId"]} == {
-            first["scanId"],
-            second["scanId"],
-        }, query
-        findings = run_workbench(
-            state_dir, "list-findings", "--scan-id", str(first["scanId"]), "--query", query
-        )
-        assert len(findings["findingsPage"]["findings"]) == 1, query

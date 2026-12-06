@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import runpy
 import sqlite3
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -12,8 +11,7 @@ from test_workbench_setup_and_migrations import (
     EXPECTED_MIGRATIONS,
     SCHEMA,
     apply_historical_migrations,
-    create_historical_database,
-    create_migration_history,
+    historical_database,
     insert_historical_row,
     insert_legacy_scan,
     record_migration,
@@ -240,7 +238,9 @@ def test_decision_history_upgrade_preserves_published_sequences(
     with sqlite3.connect(":memory:") as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
-        create_migration_history(connection)
+        connection.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+        )
         apply_historical_migrations(connection, historical, timestamp)
         decision_columns = (
             "id, occurrence_id, status, close_reason, note, created_at, decision_sequence"
@@ -344,8 +344,7 @@ def test_stopped_phase_receipt_preserves_progress_and_decision_history(
     timestamp = "2026-08-01T00:00:00Z"
     phase = json.dumps({"phase": "discovery", "observedAt": timestamp})
     compact_timestamp = "2026-07-01T00:00:00Z"
-    source, _ = create_historical_database(67 if compact_history else 73)
-    with closing(source), source:
+    with historical_database(67 if compact_history else 73, path=database) as source:
         insert_historical_row(source, "workspaces", timestamp, id="legacy-workspace")
         insert_legacy_scan(
             source, timestamp, status="failed", phase="reporting", seal_manifest_digest="saved"
@@ -388,8 +387,6 @@ def test_stopped_phase_receipt_preserves_progress_and_decision_history(
         )
         record_migration(source, 74, receipt, timestamp)
         source.commit()
-        with closing(sqlite3.connect(database)) as destination:
-            source.backup(destination)
 
     for _ in range(2):
         result = run_workbench(state, "database-info", check=False)
