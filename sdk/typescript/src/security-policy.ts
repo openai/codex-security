@@ -819,11 +819,9 @@ async function runStages(
   const { target, outputDir, signal } = options;
   const directory = pinned ?? outputDir;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
-  await writePolicyArtifact(
-    join(directory, ORIGINAL_NAME),
-    previousContent ?? "",
-    signal,
-  );
+  const write = (path: string, content: string) =>
+    writePolicyArtifact(join(directory, basename(path)), content, signal);
+  await write(ORIGINAL_NAME, previousContent ?? "");
   const specificationPath = join(outputDir, "project-spec.md");
   const threatModelPath = join(outputDir, "threatmodel.md");
   const draftPath = join(outputDir, "SECURITY.md");
@@ -852,8 +850,7 @@ async function runStages(
   const run = async (
     stage: SecurityPolicyStage,
     instructions: string,
-    path: string,
-    save?: (result: SecurityPolicyStageResult) => Promise<void>,
+    save: (result: SecurityPolicyStageResult) => Promise<void>,
   ) => {
     signal.throwIfAborted();
     options.onStage?.(stage);
@@ -865,13 +862,7 @@ async function runStages(
     const hasDocument = result.markdown.trim().length > 0;
     if (hasDocument) {
       validatePolicyContent(result.markdown, stage);
-      if (save === undefined)
-        await writePolicyArtifact(
-          join(directory, basename(path)),
-          result.markdown,
-          signal,
-        );
-      else await save(result);
+      await save(result);
     }
     if (result.blockedReason !== null) {
       throw new CodexSecurityError(
@@ -892,7 +883,7 @@ async function runStages(
       "Use the provided policy guidance, listed policies, and relevant ownership or deployment documents. Follow supporting code only to explain an in-scope boundary. Distinguish production and privileged workflows from tests and examples. Do not enumerate final threats or assign severity yet.",
       `Return every owner question whose answer materially changes exposure, scope, or security policy. The host asks them in groups of at most ${OWNER_QUESTION_BATCH_SIZE}. Do not ask the user to restate facts available in source.`,
     ].join("\n"),
-    specificationPath,
+    ({ markdown }) => write(specificationPath, markdown),
   );
   const answers: { questions: string[]; answer: string }[] = [];
   const answerQuestions = options.answerQuestions;
@@ -1011,7 +1002,6 @@ async function runStages(
       "Produce the full standalone Markdown model described by the shared threat-model guide. Derive realistic attacker stories from the established boundaries, including starting capabilities, meaningful capability gained, prerequisites, existing controls, mitigations, evidence, and uncertainty. Label unvalidated scenarios as hypotheses, not findings.",
       "Do not read or replace a shared repository-model cache. This model is specific to the selected component and supplied context.",
     ].join("\n"),
-    threatModelPath,
     async (result) => {
       retainedThreatModel.content = result.markdown;
       manifest.status =
@@ -1036,7 +1026,7 @@ async function runStages(
       "Preserve useful existing guidance, private-reporting instructions, and confirmed owner decisions. Write concise, source-backed scope, trust boundaries, named security invariants, reportability and severity context, owner-confirmed exclusions, limitations, and open decisions. Do not copy the full threat model, exploit narratives, or private artifact paths into SECURITY.md.",
       "Mark new or changed policy decisions as requiring owner review. Never turn an assumption or missing evidence into permission to suppress findings. List new exclusions, accepted risks, severity changes, and material unanswered questions in reviewNotes.",
     ].join("\n"),
-    draftPath,
+    ({ markdown }) => write(draftPath, markdown),
   );
   const reviewNotes = [
     ...new Set([
