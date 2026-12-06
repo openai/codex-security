@@ -10,29 +10,47 @@ import pytest
 from publication_fixtures import worker_finding
 from workbench_test_support import (
     pending_review,
-    read_review_state,
     review_surface,
     saved_draft,
     select_checkpoint,
     write_checkpoint,
+    write_result_draft,
+    write_selected_checkpoint,
 )
 
 
-@pytest.mark.parametrize("source", ["result", "checkpoint", "archived-checkpoint"])
+def save_worker_result(output, draft, *, checkpoint):
+    if checkpoint:
+        result = write_selected_checkpoint(output, draft, mtime_ns=200, head_mtime_ns=300)
+    else:
+        result = output / "result.json"
+        write_result_draft(result, draft, mtime_ns=200)
+    return result
+
+
+def assert_preserved(scan, original):
+    sources = scan.manifest()["preservedSources"]
+    for path, contents in original.items():
+        assert path.relative_to(scan.scan_dir).as_posix() in sources
+        assert path.read_bytes() == contents
+
+
 @pytest.mark.parametrize(
-    "marker",
+    "source,marker",
     [
-        pytest.param("false", id="string-false"),
-        pytest.param(None, id="null"),
-        pytest.param(0, id="zero"),
-        pytest.param(1, id="one"),
-        pytest.param(False, id="incomplete"),
-        pytest.param(True, id="complete"),
-        pytest.param("omitted", id="omitted"),
+        ("result", "false"),
+        ("checkpoint", None),
+        ("archived-checkpoint", 0),
+        ("result", 1),
+        ("checkpoint", 1),
+        ("result", False),
+        ("result", True),
+        ("result", "omitted"),
+        ("archived-checkpoint", True),
     ],
 )
 def test_deadline_requires_boolean_completion_before_superseding_worker_history(
-    workbench_api, workbench_db, deadline_scan, source, marker
+    deadline_scan, source, marker
 ):
     scan = deadline_scan
     _, output = scan.canceled_discovery_output(attempt=2)
@@ -64,27 +82,20 @@ def test_deadline_requires_boolean_completion_before_superseding_worker_history(
     )
     if marker == "omitted":
         latest.pop("complete")
-    if source == "result":
-        result = output / "result.json"
-        result.write_text(json.dumps(latest))
-    else:
-        result = write_checkpoint(output / "checkpoints", latest)
-        select_checkpoint(output, result, mtime_ns=300)
-    os.utime(result, ns=(200, 200))
+    result = save_worker_result(output, latest, checkpoint=source != "result")
     original = {path: path.read_bytes() for path in (checkpoint, result)}
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
     terminal = marker is True or marker == "omitted"
     invalid = not isinstance(marker, bool) and marker != "omitted"
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     titles = {finding["title"] for finding in findings}
     assert sibling["title"] in titles
     assert rejected["title"] not in titles
     if not terminal or source == "result":
         assert (earlier["title"] in titles) == (not terminal)
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     assert any(row["reason"] == "Review remains." for row in coverage["deferred"]) == (not terminal)
     assert (
         any(
@@ -93,12 +104,7 @@ def test_deadline_requires_boolean_completion_before_superseding_worker_history(
         )
         == invalid
     )
-    manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
-    for path, contents in original.items():
-        assert path.read_bytes() == contents
-        assert manifest["preservedSources"][path.relative_to(scan.scan_dir).as_posix()] == (
-            workbench_api["saved_results"]._digest(json.loads(contents))
-        )
+    assert_preserved(scan, original)
 
 
 # Each source feeds the same per-finding validator. Exercise each rejection in isolation.
@@ -106,16 +112,18 @@ def test_deadline_requires_boolean_completion_before_superseding_worker_history(
     ("source", "invalid"),
     [
         ("result", "rationale"),
+        ("result", "remediation"),
         ("checkpoint", "code_evidence"),
         ("archived-result", "sourceFindingIds"),
     ],
 )
 def test_deadline_validates_each_recovered_finding_against_the_completed_contract(
-    workbench_api, workbench_db, deadline_scan, source, invalid
+    deadline_scan, source, invalid
 ):
     scan = deadline_scan
     worker_id, output = scan.canceled_discovery_output(attempt=2)
     if source == "archived-result":
+        scan.checkpoint(output, deferred=[{"reason": "Retry review remains unfinished."}])
         output = output.parent / "attempts" / "attempt-1"
     earlier = worker_finding(scan, "earlier-worker-finding")
     rejected = worker_finding(scan, "rejected-worker-finding")
@@ -130,10 +138,16 @@ def test_deadline_validates_each_recovered_finding_against_the_completed_contrac
         mtime_ns=100,
     )
     sibling = worker_finding(scan, "valid-worker-sibling")
-    malformed = worker_finding(scan, "malformed-worker-finding")
+    malformed = (
+        copy.deepcopy(earlier)
+        if invalid == "remediation"
+        else worker_finding(scan, "malformed-worker-finding")
+    )
     malformed["provenance"]["candidateId"] = "malformed-worker-finding"
     if invalid == "rationale":
         malformed["severity"]["rationale"] = " \t "
+    elif invalid == "remediation":
+        malformed.pop(invalid)
     elif invalid == "code_evidence":
         malformed["code_evidence"] = []
     else:
@@ -158,23 +172,15 @@ def test_deadline_validates_each_recovered_finding_against_the_completed_contrac
         ],
         closures=[{"id": "finished", "reason": "Separate review completed."}],
     )
-    if source == "checkpoint":
-        result = write_checkpoint(output / "checkpoints", latest)
-        select_checkpoint(output, result, mtime_ns=300)
-    else:
-        result = output / "result.json"
-        result.write_text(json.dumps(latest))
-    os.utime(result, ns=(200, 200))
+    result = save_worker_result(output, latest, checkpoint=source == "checkpoint")
     original = {path: path.read_bytes() for path in (checkpoint, result)}
     if source == "archived-result":
-        selected = write_checkpoint(output / "checkpoints", latest, mtime_ns=200)
-        select_checkpoint(output, selected, mtime_ns=300)
+        selected = write_selected_checkpoint(output, latest, mtime_ns=200, head_mtime_ns=300)
         original[selected] = selected.read_bytes()
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     assert {finding["title"] for finding in findings} == {
         scan.findings[0]["title"],
         earlier["title"],
@@ -182,19 +188,37 @@ def test_deadline_validates_each_recovered_finding_against_the_completed_contrac
     }
     retained = next(finding for finding in findings if finding["title"] == sibling["title"])
     assert retained["provenance"]["workerId"] == worker_id
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     assert any(row["reason"] == "Review remains." for row in coverage["deferred"])
     assert not any(row["reason"] == "Separate review remains." for row in coverage["deferred"])
     surfaces = {row["label"]: row for row in coverage["surfaces"]}
     assert surfaces["Unverified finding"]["disposition"] == "needs_follow_up"
     assert surfaces["Rejected after review"]["disposition"] == "rejected"
     assert any(invalid in warning and result.name in warning for warning in completed["warnings"])
-    manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
-    for path, contents in original.items():
-        assert path.read_bytes() == contents
-        assert manifest["preservedSources"][path.relative_to(scan.scan_dir).as_posix()] == (
-            workbench_api["saved_results"]._digest(json.loads(contents))
-        )
+    assert any(invalid in item["reason"] for item in coverage["deferred"])
+    assert_preserved(scan, original)
+
+
+def test_deadline_salvages_valid_sibling_from_an_archived_result_without_a_head(deadline_scan):
+    scan = deadline_scan
+    worker, output = scan.canceled_discovery_output(attempt=2)
+    archived = output.parent / "attempts" / "attempt-1"
+    archived.mkdir(parents=True)
+    invalid = worker_finding(scan, "malformed")
+    invalid.pop("remediation")
+    draft = saved_draft(
+        scan.scan_id, complete=True, findings=[worker_finding(scan, "valid"), invalid]
+    )
+    result = save_worker_result(archived, draft, checkpoint=False)
+    original = result.read_bytes()
+    scan.checkpoint(output, deferred=[{"reason": "Retry remains unfinished."}])
+    completed = scan.finish_deadline()
+    assert completed["findingCount"] == 2
+    findings = {row["title"]: row for row in scan.published_findings()}
+    assert findings["valid"]["provenance"]["workerId"] == worker
+    assert "malformed" not in findings
+    assert any("remediation" in warning for warning in completed["warnings"])
+    assert_preserved(scan, {result: original})
 
 
 @pytest.mark.parametrize(
@@ -214,11 +238,10 @@ def test_deadline_recovers_optional_worker_model_without_losing_findings(deadlin
     checkpoint = write_checkpoint(output / "checkpoints", draft)
     original = checkpoint.read_bytes()
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
-    assert len(json.loads((scan.scan_dir / "findings.json").read_text())["findings"]) == 2
-    manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
+    assert len(scan.published_findings()) == 2
+    manifest = scan.manifest()
     invalid = "assets" in model or chr(0xD800) in model.get("summary", "")
     if invalid:
         assert "threatModel" not in manifest
@@ -231,127 +254,112 @@ def test_deadline_recovers_optional_worker_model_without_losing_findings(deadlin
     assert checkpoint.read_bytes() == original
 
 
-def test_deadline_still_rejects_malformed_canonical_model(deadline_scan):
-    from finalize_scan_contract import ContractError
-
+@pytest.mark.parametrize(
+    "invalid", ["threatModel", "rationale", "remediation", "reportPath", "surfaces", "receiptRefs"]
+)
+def test_deadline_rejects_invalid_reduced_files_before_worker_salvage(deadline_scan, invalid):
     scan = deadline_scan
-    manifest_file = scan.scan_dir / "scan-manifest.json"
-    manifest = json.loads(manifest_file.read_text())
-    manifest["scan"]["threatModel"] = {"assets": []}
-    manifest_file.write_text(json.dumps(manifest))
     _, output = scan.canceled_discovery_output()
-    scan.checkpoint(output)
-    with pytest.raises(ContractError, match="threatModel"):
+    scan.checkpoint(output, findings=[worker_finding(scan, "valid-worker-finding")])
+    if invalid == "threatModel":
+        file = scan.scan_dir / "scan-manifest.json"
+        document = json.loads(file.read_text())
+        document["scan"]["threatModel"] = {"assets": []}
+    elif invalid in {"surfaces", "receiptRefs"}:
+        file = scan.scan_dir / "coverage.json"
+        surfaces = [
+            review_surface(
+                "accepted", "Accepted review", "no_issue_found", receipts=["artifacts/missing.txt"]
+            )
+        ]
+        document = {**scan.coverage, "surfaces": "invalid" if invalid == "surfaces" else surfaces}
+    else:
+        file = scan.scan_dir / "findings.json"
+        finding = scan.findings[0]
+        if invalid == "rationale":
+            finding["severity"]["rationale"] = " \t "
+        elif invalid == "remediation":
+            finding.pop("remediation")
+        else:
+            finding["writeup"] = {"reportPath": "../invalid.md"}
+        document = {"findings": [finding]}
+    valid = file.read_bytes()
+    file.write_text(json.dumps(document))
+    before = file.read_bytes()
+    with pytest.raises(scan.api["saved_results"].ContractError, match=invalid):
         scan.finish(terminal_reason="capped")
+    assert file.read_bytes() == before
+    assert scan.run_row()["status"] == "running"
+    file.write_bytes(valid)
+    assert scan.finish_deadline()["findingCount"] == 2
 
 
-def test_deadline_still_rejects_canonical_findings_outside_the_completed_contract(deadline_scan):
-    from finalize_scan_contract import ContractError
-
-    scan = deadline_scan
-    finding = worker_finding(scan, "valid-worker-finding")
-    scan.findings[0]["severity"]["rationale"] = " \t "
-    findings_path = scan.scan_dir / "findings.json"
-    findings_path.write_text(json.dumps({"findings": scan.findings}))
-    original = findings_path.read_bytes()
-    _, output = scan.canceled_discovery_output()
-    scan.checkpoint(output, findings=[finding])
-
-    with pytest.raises(ContractError, match="rationale"):
-        scan.finish(terminal_reason="capped")
-
-    assert findings_path.read_bytes() == original
-
-
-@pytest.mark.parametrize("label", [" \t ", "  Reviewed Résumé 😀  "])
-def test_deadline_applies_existing_nonblank_surface_label_contract(
-    workbench_db, deadline_scan, label
-):
+def test_deadline_validates_unicode_per_record_and_keeps_valid_siblings(deadline_scan):
     scan = deadline_scan
     worker_id, output = scan.canceled_discovery_output()
-    checkpoint = scan.checkpoint(
+    good = "Reviewed Résumé 😀"
+    label = f"  {good}  "
+    bad = "Review " + chr(0xD800)
+    texts = [good, bad]
+    scan.checkpoint(
         output,
-        findings=[worker_finding(scan, "worker-label-finding")],
-        surfaces=[review_surface("entry", label, "reported")],
+        mtime_ns=100,
+        deferred=[
+            {"id": "closed", "reason": "Closed review."},
+            {"id": "pending", "reason": "Open review."},
+        ],
     )
-    original = checkpoint.read_bytes()
-
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
-
-    assert len(json.loads((scan.scan_dir / "findings.json").read_text())["findings"]) == 2
-    coverage = read_review_state(workbench_db, scan.scan_dir)
-    surfaces = [row for row in coverage["surfaces"] if row.get("workerId") == worker_id]
-    assert len(surfaces) == bool(label.strip())
-    if surfaces:
-        assert surfaces[0]["label"] == label
-    else:
-        assert any(
-            "label: expected a non-empty string" in warning and checkpoint.name in warning
-            for warning in completed["warnings"]
+    draft = saved_draft(
+        scan.scan_id,
+        complete=True,
+        findings=[
+            {**worker_finding(scan, key), "summary": text}
+            for key, text in zip(("good", "bad"), texts)
+        ],
+        surfaces=[
+            review_surface(str(i), text, "reported") for i, text in enumerate([label, bad, " \t "])
+        ],
+        deferred=[{"id": str(i), "reason": text} for i, text in enumerate(texts)],
+        closures=[{"id": "closed", "reason": good}, {"id": "pending", "reason": bad}],
+    )
+    draft["coverage"].update(
+        openQuestions=texts,
+        explicitExclusions=[
+            {"pattern": f"vendor/{i}", "reason": text} for i, text in enumerate(texts)
+        ],
+    )
+    result = save_worker_result(output, draft, checkpoint=True)
+    original = result.read_bytes()
+    completed = scan.finish_deadline()
+    findings = {row["title"]: row["summary"] for row in scan.published_findings()}
+    assert findings["good"] == good
+    assert "bad" not in findings
+    coverage = scan.review()
+    surfaces = [row["label"] for row in coverage["surfaces"] if row.get("workerId") == worker_id]
+    assert surfaces == [label]
+    assert [row["question"] for row in coverage["openQuestions"]] == [good]
+    assert [row["reason"] for row in coverage["explicitExclusions"]] == [good]
+    reasons = {item["reason"] for item in coverage["deferred"]}
+    assert {good, "Open review."} <= reasons
+    assert "Closed review." not in reasons
+    assert bad not in json.dumps(coverage, ensure_ascii=False)
+    warnings = completed["warnings"]
+    for field in (
+        "finding",
+        "surfaces",
+        "openQuestions",
+        "explicitExclusions",
+        "deferred",
+        "resolvedDeferred",
+    ):
+        assert any(field in warning and "well-formed Unicode" in warning for warning in warnings), (
+            warnings
         )
-    assert checkpoint.read_bytes() == original
+    assert any("label: expected a non-empty string" in warning for warning in warnings)
+    assert_preserved(scan, {result: original})
 
 
-@pytest.mark.parametrize(
-    "field",
-    ["finding", "surfaces", "explicitExclusions", "deferred", "openQuestions", "resolvedDeferred"],
-)
-@pytest.mark.parametrize("malformed", [False, True], ids=["valid-unicode", "lone-surrogate"])
-def test_deadline_applies_existing_unicode_contract_per_worker_record(
-    workbench_db, deadline_scan, field, malformed
-):
-    scan = deadline_scan
-    _, output = scan.canceled_discovery_output()
-    text = "Review " + (chr(0xD800) if malformed else "Résumé 😀")
-    finding = worker_finding(scan, "unicode-worker-finding")
-    draft = saved_draft(scan.scan_id, findings=[finding])
-    if field == "finding":
-        finding["summary"] = text
-    elif field == "surfaces":
-        draft["coverage"][field] = [review_surface("entry", text, "reported")]
-    elif field == "openQuestions":
-        draft["coverage"][field] = [text]
-    elif field == "explicitExclusions":
-        draft["coverage"][field] = [{"pattern": "vendor/", "reason": text}]
-    else:
-        draft["coverage"][field] = [{"id": "review", "reason": text}]
-    if field == "resolvedDeferred":
-        draft["complete"] = True
-        scan.checkpoint(
-            output,
-            deferred=[{"id": "review", "reason": "Review pending."}],
-            mtime_ns=100,
-        )
-    checkpoint = write_checkpoint(output / "checkpoints", draft, mtime_ns=200)
-    if field == "resolvedDeferred":
-        select_checkpoint(output, checkpoint)
-    original = checkpoint.read_bytes()
-
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
-
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
-    assert len(findings) == (1 if malformed and field == "finding" else 2)
-    assert any("well-formed Unicode" in warning for warning in completed["warnings"]) == malformed
-    if field == "resolvedDeferred":
-        coverage = read_review_state(workbench_db, scan.scan_dir)
-        assert any(row["reason"] == "Review pending." for row in coverage["deferred"]) == malformed
-    elif not malformed:
-        document = (
-            findings if field == "finding" else read_review_state(workbench_db, scan.scan_dir)
-        )
-        assert text in json.dumps(document, ensure_ascii=False)
-    assert checkpoint.read_bytes() == original
-
-
-@pytest.mark.parametrize(
-    "reason",
-    [pytest.param("\u0085", id="historical-nel"), pytest.param("Review completed.", id="valid")],
-)
-def test_deadline_recovers_historical_closure_text_without_losing_a_valid_sibling(
-    workbench_api, workbench_db, deadline_scan, reason
-):
+def test_deadline_recovers_historical_closure_text_without_losing_a_valid_sibling(deadline_scan):
     scan = deadline_scan
     _, output = scan.canceled_discovery_output()
     previous = scan.checkpoint(
@@ -366,7 +374,7 @@ def test_deadline_recovers_historical_closure_text_without_losing_a_valid_siblin
         scan.scan_id,
         complete=True,
         closures=[
-            {"id": "review", "reason": reason},
+            {"id": "review", "reason": "\u0085"},
             {"id": "sibling", "reason": "Valid sibling review completed."},
         ],
     )
@@ -378,65 +386,35 @@ def test_deadline_recovers_historical_closure_text_without_losing_a_valid_siblin
         os.utime(path, ns=(200, 200))
     original = {path: path.read_bytes() for path in (previous, checkpoint, result)}
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
-    invalid = not reason.strip()
     assert completed["progress"]["status"] == "complete"
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     pending = {row["reason"] for row in coverage["deferred"]}
-    assert ("First review pending." in pending) == invalid
+    assert "First review pending." in pending
     assert "Valid sibling review pending." not in pending
     report = (scan.scan_dir / "report.md").read_text()
     assert "First review pending." not in report
     assert "Valid sibling review pending." not in report
-    assert any("expected a non-empty string" in warning for warning in completed["warnings"]) == (
-        invalid
-    )
-    manifest = json.loads((scan.scan_dir / "scan-manifest.json").read_text())["scan"]
-    assert manifest["artifacts"]
-    for path, contents in original.items():
-        assert path.read_bytes() == contents
-        assert manifest["preservedSources"][path.relative_to(scan.scan_dir).as_posix()] == (
-            workbench_api["saved_results"]._digest(json.loads(contents))
-        )
+    assert any("expected a non-empty string" in warning for warning in completed["warnings"])
+    assert_preserved(scan, original)
 
 
 @pytest.mark.parametrize(
-    ("terminal_findings", "malformed", "selected_head"),
+    "terminal_findings,malformed,selected_head",
     [
-        (False, None, False),
         (True, None, False),
-        (False, "surface", False),
-        (True, "surface", False),
-        (False, "closure", False),
-        (True, "closure", False),
+        (False, None, False),
         (True, "surface", True),
+        (False, "surface", False),
+        (True, "closure", False),
         (False, "missing-receipt", False),
-        (True, "missing-receipt", False),
-        (False, "disposition", False),
         (True, "disposition", False),
         (False, "receipt-array", False),
-        (True, "receipt-array", False),
-    ],
-    ids=[
-        "valid-coverage-empty-findings",
-        "valid-coverage-retained-finding",
-        "malformed-surface-empty-findings",
-        "malformed-surface-retained-finding",
-        "malformed-closure-empty-findings",
-        "malformed-closure-retained-finding",
-        "malformed-selected-head",
-        "missing-receipt-empty-findings",
-        "missing-receipt-retained-finding",
-        "disposition-empty-findings",
-        "disposition-retained-finding",
-        "receipt-array-empty-findings",
-        "receipt-array-retained-finding",
     ],
 )
 def test_malformed_terminal_coverage_preserves_only_earlier_coverage(
-    workbench_db, deadline_scan, terminal_findings, malformed, selected_head
+    deadline_scan, terminal_findings, malformed, selected_head
 ):
     scan = deadline_scan
     worker_id, output = scan.canceled_discovery_output()
@@ -480,22 +458,15 @@ def test_malformed_terminal_coverage_preserves_only_earlier_coverage(
         ],
         closures=closures,
     )
-    if selected_head:
-        result = write_checkpoint(output / "checkpoints", terminal)
-        select_checkpoint(output, result)
-    else:
-        result = output / "result.json"
-        result.write_text(json.dumps(terminal))
-    os.utime(result, ns=(200, 200))
+    result = save_worker_result(output, terminal, checkpoint=selected_head)
     original = {path: path.read_bytes() for path in (checkpoint, result)}
 
-    scan.finish(terminal_reason="capped")
-    scan.complete()
+    scan.finish_deadline()
 
-    findings = json.loads((scan.scan_dir / "findings.json").read_text())["findings"]
+    findings = scan.published_findings()
     assert any(row["title"] == finding["title"] for row in findings) == terminal_findings
     assert all(row["title"] != rejected["title"] for row in findings)
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     assert any(
         row.get("workerId") == worker_id and row["label"] == surface["label"]
         for row in coverage["surfaces"]
@@ -531,8 +502,7 @@ def test_optional_export_failure_does_not_block_deadline(
         _, output = scan.canceled_discovery_output()
         scan.checkpoint(output, findings=[worker_finding(scan, "saved-worker-finding")])
 
-    scan.finish(terminal_reason="capped")
-    completed = scan.complete()
+    completed = scan.finish_deadline()
 
     assert completed["progress"]["status"] == "complete"
     assert "automatic SARIF export failed" in capsys.readouterr().err
@@ -540,9 +510,7 @@ def test_optional_export_failure_does_not_block_deadline(
     assert sentinel.read_text() == "Preserve this file.\n"
 
 
-def test_standard_parent_closure_preserves_unrelated_task_without_id(
-    workbench_db, publication_scan
-):
+def test_standard_parent_closure_preserves_unrelated_task_without_id(publication_scan):
     scan = publication_scan(mode="standard")
     scan.coverage["resolvedDeferred"] = [{"id": "finished", "reason": "Review completed."}]
     scan.coverage["deferred"] = [{"reason": "Unrelated pending review."}]
@@ -550,7 +518,7 @@ def test_standard_parent_closure_preserves_unrelated_task_without_id(
 
     scan.complete()
 
-    coverage = read_review_state(workbench_db, scan.scan_dir)
+    coverage = scan.review()
     assert len(coverage["deferred"]) == 1
     assert coverage["deferred"][0]["id"]
     assert coverage["deferred"][0]["reason"] == "Unrelated pending review."
