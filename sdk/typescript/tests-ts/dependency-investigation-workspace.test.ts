@@ -1,0 +1,157 @@
+import { expect, test } from "bun:test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import { createInvestigationWorkspace } from "../src/exploitability/investigation-workspace.js";
+import { git } from "./git-fixture.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
+
+const sharedWorkspace =
+  "independent workspace connections retain source work and the original graph inputs";
+test(sharedWorkspace, async () => {
+  if (runTestInSubprocess(import.meta.filename, sharedWorkspace)) return;
+  await using tmp = await scopedTemporaryDirectory("investigation-workspace-");
+  const repository = join(tmp.path, "repo");
+  await mkdir(repository);
+  const file = "package.json",
+    paths = [file];
+  const manifest =
+    '{"name":"example-app","dependencies":{"example-codec":"1.2.3"}}';
+  await writeFile(join(repository, file), manifest);
+  git(repository, "init", "--quiet");
+  git(repository, "add", file);
+  git(
+    repository,
+    "-c",
+    "commit.gpgSign=false",
+    "commit",
+    "--quiet",
+    "-m",
+    "Fixture",
+  );
+  const revision = git(repository, "rev-parse", "HEAD");
+  const receipt = {
+    sha256: "receipt",
+    server: "example",
+    tool: "sample",
+    arguments: {},
+    result: {
+      structuredContent: {
+        format: "codex-security-graph-evidence/v1",
+        frame_order: "root_first",
+        observations: [
+          {
+            id: "sample",
+            kind: "sampled_stack",
+            scope: {},
+            frames: [
+              { kind: "symbol", name: "caller" },
+              { kind: "symbol", name: "decode" },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  function connect() {
+    const store = new DependencyAttemptStore(join(tmp.path, "state.sqlite"));
+    store.bindIdentity({ repo: repository, sha: revision });
+    const workspace = createInvestigationWorkspace({
+      store,
+      repository,
+      revision,
+      getRecord: () => receipt,
+    });
+    return {
+      ...workspace,
+      async [Symbol.asyncDispose]() {
+        await workspace.close();
+        store.close();
+      },
+    };
+  }
+  await using a = connect();
+  await using b = connect();
+  const { call: write } = await a.tools(),
+    { call: read } = await b.tools();
+  const update = "update-graph",
+    query = "query-graph";
+  const plan = { plan: [{ step: "Check caller", status: "in_progress" }] };
+  await write("update-plan", plan);
+  const roster = {
+    operation: "append_roster_page",
+    id: "apps",
+    owner: "one",
+    paths,
+    search: "manifests",
+    sourceRefs: [],
+    gaps: [],
+    declaredComplete: true,
+  };
+  await write(update, { sourceWork: roster });
+  const assign = {
+    operation: "assign_partition",
+    id: "app",
+    rosterId: "apps",
+    owner: "one",
+    paths,
+  };
+  await write(update, { sourceWork: assign });
+  expect(b.coverage()).toMatchObject({
+    plan,
+    sourceWork: { remainingFileCount: 1 },
+  });
+  await expect(
+    read(update, { sourceWork: { ...assign, id: "duplicate" } }),
+  ).rejects.toThrow(/owner/);
+  await read(update, {
+    sourceWork: { operation: "record_examined", partitionId: "app", paths },
+  });
+  expect(a.coverage().limitations).toEqual([]);
+  // Reading a file for one question must not close a separate search.
+  await read(update, {
+    sourceWork: { ...roster, id: "versions", search: "selected versions" },
+  });
+  await write(update, {
+    sourceWork: { ...assign, id: "pins", rosterId: "versions" },
+  });
+  expect(
+    await read(query, {
+      sourceWork: {
+        partitionId: "pins",
+        page: { view: "remaining", limit: 1 },
+      },
+    }),
+  ).toMatchObject({ source_work: { page: { items: paths } } });
+  const saved = (await write(update, {
+    note: {
+      claim: "App declares codec",
+      question: "Which build?",
+      scope: "app",
+      evidence: [{ path: file, startLine: 1, endLine: 1 }],
+    },
+  })) as { note: { id: string } };
+  expect(await read(query, { note: saved.note })).toMatchObject({
+    note: { value: { kind: "note", sources: [{ excerpt: manifest }] } },
+  });
+
+  await write("trace-code", {
+    package: "example-codec",
+    files: paths,
+    max_hops: 0,
+    time_budget_ms: 25_000,
+  });
+  await write("ingest-graph-evidence", {
+    receiptId: receipt.sha256,
+    textBlock: null,
+  });
+  const graph = await write(query, {});
+  expect(graph).toMatchObject({ witnesses_found: 1, observed_calls_found: 1 });
+  const facts = await write(query, { search: "example-codec" });
+  expect(facts).toMatchObject({ matches_found: 1 });
+  // The next connection recovers static facts without rescanning changed files.
+  await writeFile(join(repository, file), "{}");
+  expect(await read(query, {})).toEqual(graph);
+  expect(await read(query, { search: "example-codec" })).toEqual(facts);
+});
