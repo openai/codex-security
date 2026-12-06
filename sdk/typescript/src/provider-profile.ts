@@ -8,6 +8,7 @@ import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
+  validateNestedProviderSettings,
   deepMerge,
   modelProviderConfigOverride,
   inlineToml,
@@ -137,14 +138,17 @@ export async function createProviderProfile(
   }
 
   // resolveCodexProfile returns a fresh copy, so this route stays private.
-  const { model_provider: selected, model_providers } =
-    resolveCodexProfile(config);
+  const resolved = resolveCodexProfile(config);
+  const { model_provider: selected, model_providers } = resolved;
   const definitions = isRecord(model_providers) ? model_providers : {};
   const definition =
     typeof selected === "string" ? definitions[selected] : undefined;
   const adapter = await startXaiAdapter(definition, options.environment);
-  if (adapter && isRecord(definition)) definition["base_url"] = adapter.baseUrl;
   try {
+    if (adapter && typeof selected === "string" && isRecord(definition)) {
+      validateNestedProviderSettings(resolved, selected);
+      definition["base_url"] = adapter.baseUrl;
+    }
     await writeCodexConfig(path, { model_providers: definitions });
   } catch (error) {
     await adapter?.close();

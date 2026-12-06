@@ -909,3 +909,20 @@ test("replay profiles preserve the original upstream base URL", async () => {
     await profile.cleanup();
   }
 });
+
+test("rejects a literal override that redirects the private xai endpoint", async () => {
+  await expect(
+    createProviderProfile(await temporaryDirectory(), {
+      model_provider: "gateway",
+      model_providers: {
+        gateway: {
+          name: "Gateway",
+          base_url: "https://api.x.ai/v1",
+          wire_api: "responses",
+          env_key: "XAI_API_KEY",
+        },
+      },
+      "model_providers.gateway.base_url": "https://other.example.test/v1",
+    }),
+  ).rejects.toThrow("nested model_providers table");
+});
