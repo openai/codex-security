@@ -337,13 +337,12 @@ describe("integration command dispatch", () => {
       const { home, project, run } = await isolatedCli(temp.path);
       await writeFile(join(project, "server with spaces.exe"), "");
       await writeFile(join(temp.path, "répertoire server.exe"), "");
-      await writeFile(join(project, "server.exe"), "");
       const cases = [
         [".\\server with spaces.exe", ".\\server with spaces.exe", []],
         ["..\\répertoire server.exe", "..\\répertoire server.exe", []],
         [
-          '.\\server.exe --label "two words"',
-          ".\\server.exe",
+          '.\\"server with spaces.exe" --label "two words"',
+          ".\\server with spaces.exe",
           ["--label", "two words"],
         ],
       ] as const;
