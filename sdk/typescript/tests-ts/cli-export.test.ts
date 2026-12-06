@@ -54,24 +54,22 @@ function exportJsonWithSdk(
   source: { directory: string } | { scanId: string },
   env = process.env,
 ) {
-  return spawnSync(
-    process.execPath,
-    [
-      "-e",
-      `import assert from "node:assert/strict";
-         import { exportArtifact, CodexSecurityError } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
-         try {
-           const result = await exportArtifact({source: JSON.parse(process.argv[1]), format: "json", output: "-"});
-           assert.deepEqual(result, {path: null, provenance: null});
-         } catch (error) {
-           if (!(error instanceof CodexSecurityError)) throw error;
-           console.error(error.message);
-           process.exitCode = 2;
-         }`,
-      JSON.stringify(source),
-    ],
-    { env },
-  );
+  const sdk = new URL("../src/index.ts", import.meta.url);
+  const script = `
+    import assert from "node:assert/strict";
+    import { exportArtifact, CodexSecurityError } from ${JSON.stringify(sdk)};
+    try {
+      const result = await exportArtifact({source: JSON.parse(process.argv[1]), format: "json", output: "-"});
+      assert.deepEqual(result, {path: null, provenance: null});
+    } catch (error) {
+      if (!(error instanceof CodexSecurityError)) throw error;
+      console.error(error.message);
+      process.exitCode = 2;
+    }
+  `;
+  return spawnSync(process.execPath, ["-e", script, JSON.stringify(source)], {
+    env,
+  });
 }
 
 describe("CLI", () => {
@@ -98,21 +96,15 @@ describe("CLI", () => {
       const finding = findings.findings[0];
       finding.validation = { evidence_refs: [null, "historical 雪"] };
       if (scenario === "invalid identity") finding.identity.anchor = "changed";
-      const json = JSON.stringify(findings, null, "\t").replaceAll(
-        "\n",
-        "\r\n",
-      );
-      const bytes = Buffer.from(`\ufeff ${json}\r\n \t`);
+      const bytes = Buffer.from(`\ufeff ${JSON.stringify(findings)}\r\n \t`);
       await writeFile(findingsPath, bytes);
       if (scenario !== "historical sealedAt") delete manifest.scan.sealedAt;
-      if (scenario === "unlisted, absent report") {
-        await rm(reportPath);
-      } else {
+      if (scenario === "unlisted, absent report") await rm(reportPath);
+      else
         manifest.scan.artifacts.push({
           path: "report.md",
           mediaType: "text/markdown",
         });
-      }
       if (scenario === "unsealed manifest") manifest.scan.artifacts = [];
       if (scenario === "incomplete scan marked completed")
         manifest.scan.complete = false;
@@ -122,20 +114,10 @@ describe("CLI", () => {
         await writeFile(reportPath, "Changed");
       if (scenario === "missing coverage")
         await rm(join(directory, "coverage.json"));
-      if (scenario === "modified findings") await writeFile(findingsPath, json);
+      if (scenario === "modified findings")
+        await writeJson(findingsPath, findings);
 
-      const reference = spawnSync(await resolvePluginPython(), [
-        "-I",
-        "-B",
-        join(PLUGIN_ROOT, "scripts", "finalize_scan_contract.py"),
-        "--scan-dir",
-        directory,
-        "--export-format",
-        "json",
-      ]);
-      expect(reference.status, reference.stderr.toString()).toBe(status);
-      expect(reference.stdout).toEqual(status === 0 ? bytes : Buffer.alloc(0));
-      const cli = createCliTest(main);
+      const expected = status === 0 ? bytes : Buffer.alloc(0);
       const args = [
         "export",
         directory,
@@ -144,11 +126,20 @@ describe("CLI", () => {
         "--output",
         "-",
       ];
-      expect(await cli.runCli(args, undefined), cli.stderr.text()).toBe(status);
-      expect(Buffer.from(cli.stdout.text())).toEqual(reference.stdout);
+      for (const interpreter of [
+        [],
+        ["--python", await resolvePluginPython()],
+      ]) {
+        const cli = createCliTest(main);
+        expect(
+          await cli.runCli(args.concat(interpreter), undefined),
+          cli.stderr.text(),
+        ).toBe(status);
+        expect(Buffer.from(cli.stdout.text())).toEqual(expected);
+      }
       const sdk = exportJsonWithSdk({ directory });
       expect(sdk.status, sdk.stderr.toString()).toBe(status);
-      expect(sdk.stdout).toEqual(reference.stdout);
+      expect(sdk.stdout).toEqual(expected);
     },
   );
 

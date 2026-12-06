@@ -7078,9 +7078,8 @@ export async function main(
             currentDirectory,
           );
           let scanDir = args.scanDir;
-          const explicitDirectory = scanDir !== undefined;
+          let scanId = options.scan;
           if (scanDir === undefined) {
-            let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               const scans = await latestScans(1, "complete", {
                 pythonPath: options.python,
@@ -7110,7 +7109,7 @@ export async function main(
           const prepared = await resolveArtifactExportOutput(
             {
               scanDir: resolveInputPath(scanDir, currentDirectory),
-              explicitDirectory,
+              scanId,
               artifact: options.artifact,
               format,
               output: outputPath,

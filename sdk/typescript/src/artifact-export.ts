@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
-import { readSealedFindingsExport } from "./contract.js";
+import { loadContractWithScanDirectory } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   abortable,
@@ -45,7 +45,7 @@ export type ExportArtifactKind = "findings" | "threat-model";
 
 export interface ArtifactExportArguments {
   scanDir: string;
-  explicitDirectory?: boolean;
+  scanId?: string;
   artifact?: ExportArtifactKind;
   format: ExportFormat;
   output: string;
@@ -252,7 +252,7 @@ export async function runArtifactExport(
   const artifact = arguments_.artifact ?? "findings";
   resolveArtifactFormat(artifact, arguments_.format, arguments_.avitTemplate);
   if (
-    arguments_.explicitDirectory &&
+    arguments_.scanId === undefined &&
     artifact === "findings" &&
     arguments_.format === "json" &&
     arguments_.output === "-" &&
@@ -263,15 +263,16 @@ export async function runArtifactExport(
         "source-root is only supported for SARIF exports",
       );
     }
-    const bytes = await readSealedFindingsExport(
-      arguments_.scanDir,
-      arguments_.signal,
+    const { scanDir, signal } = arguments_;
+    const { findingsBytes } = await loadContractWithScanDirectory(
+      scanDir,
+      { signal },
+      "findings-export",
     );
-    if (output === undefined) return bytes.toString("utf8");
-    const signal = arguments_.signal;
+    if (output === undefined) return findingsBytes.toString("utf8");
     // Let the writer handle its pending callback and any late stream error.
     await abortable(
-      () => writeArtifactOutput(output, findingsChunks(bytes, signal)),
+      () => writeArtifactOutput(output, findingsChunks(findingsBytes, signal)),
       signal,
     );
     return;
@@ -446,10 +447,9 @@ export async function exportArtifact(
     CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(),
   };
   let directory: string;
-  const source = options.source;
-  const explicitDirectory = source.directory !== undefined;
-  if (explicitDirectory) {
-    directory = resolveInputPath(source.directory);
+  const { directory: scanDir, scanId } = options.source;
+  if (scanDir !== undefined) {
+    directory = resolveInputPath(scanDir);
   } else {
     const python = await resolvePluginPython({
       configuredPath: options.pythonPath,
@@ -458,26 +458,23 @@ export async function exportArtifact(
       signal: options.signal,
     });
     const pluginRoot = await bundledPluginRoot();
-    directory = await resolveSavedArtifactDirectory(
-      source.scanId,
-      artifact,
-      (args) =>
-        runWorkbench(
-          {
-            python,
-            pluginRoot,
-            environment,
-            signal: options.signal,
-            failureMessage: "Could not export Codex Security scan artifacts",
-          },
-          args,
-        ),
+    directory = await resolveSavedArtifactDirectory(scanId, artifact, (args) =>
+      runWorkbench(
+        {
+          python,
+          pluginRoot,
+          environment,
+          signal: options.signal,
+          failureMessage: "Could not export Codex Security scan artifacts",
+        },
+        args,
+      ),
     );
   }
   const arguments_ = await resolveArtifactExportOutput(
     {
       scanDir: directory,
-      explicitDirectory,
+      scanId,
       artifact,
       format,
       output:

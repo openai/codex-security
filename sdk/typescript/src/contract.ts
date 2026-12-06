@@ -90,13 +90,17 @@ export async function loadContract(
   return (await loadContractWithScanDirectory(scanDirectory, options)).contract;
 }
 
-export async function loadContractWithScanDirectory(
+export async function loadContractWithScanDirectory<
+  Profile extends "findings-export" | undefined = undefined,
+>(
   scanDirectory: string,
-  options: LoadContractOptions,
-): Promise<{ contract: LoadedContract; scanDirectory: string }> {
+  options: Partial<LoadContractOptions>,
+  profile?: Profile,
+) {
   return translateContractError(async () => {
     const helper = await contractHelper();
     const result = (await helper.loadSealedContract(scanDirectory, {
+      profile,
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
       expectedManifestDigest: options.expectedManifestDigest,
@@ -105,6 +109,7 @@ export async function loadContractWithScanDirectory(
       contract: LoadedContract;
       scanDirectory: string;
       fileDigests: ReadonlyMap<string, string>;
+      findingsBytes: Profile extends "findings-export" ? Buffer : undefined;
     };
     if (options.expectation !== undefined)
       validateExpectation(
@@ -114,10 +119,7 @@ export async function loadContractWithScanDirectory(
         options.workbenchValidated === true,
       );
     validatedFileDigests.set(result.contract.manifest, result.fileDigests);
-    return {
-      contract: result.contract,
-      scanDirectory: result.scanDirectory,
-    };
+    return result;
   }, options.signal);
 }
 
@@ -137,20 +139,6 @@ export async function requireScanFile(
       ),
     signal,
   );
-}
-
-export async function readSealedFindingsExport(
-  scanDirectory: string,
-  signal?: AbortSignal,
-): Promise<Buffer> {
-  return translateContractError(async () => {
-    const helper = await contractHelper();
-    const { findingsBytes } = await helper.loadSealedContract(scanDirectory, {
-      profile: "findings-export",
-      signal,
-    });
-    return findingsBytes;
-  }, signal);
 }
 
 export async function readScanFile(
