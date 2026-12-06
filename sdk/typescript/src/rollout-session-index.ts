@@ -290,11 +290,12 @@ async function writePinnedRolloutIndex(
           fileURLToPath(new URL("./rollout-publish.js", import.meta.url)),
           identity,
           stage,
+          root,
         ],
         { SystemRoot: process.env["SystemRoot"] },
         JSON.stringify(pending),
         undefined,
-        { cwd: root },
+        { cwd: fileURLToPath(new URL(".", import.meta.url)) },
       );
       if (!result.success)
         throw new CodexSecurityError(

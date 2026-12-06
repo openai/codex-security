@@ -8,9 +8,10 @@ import {
   requireTrustedRolloutArtifacts,
 } from "./runtime.js";
 
-// The OS pins the child's working directory at launch. Relative writes continue
-// to address that directory after an archive, even when its old name is reused.
-const [, , expected, stage] = process.argv;
+// Load the runtime in the SDK directory before entering the scan output.
+// Relative writes stay rooted here even after an archive reuses the old path.
+const [, , expected, stage, output] = process.argv;
+process.chdir(output);
 // Match the parent’s handle lookup. Windows path and handle lookups can
 // report different volume serial widths for the same directory.
 const cwd = await open(".", constants.O_RDONLY);

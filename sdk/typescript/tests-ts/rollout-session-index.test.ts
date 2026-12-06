@@ -57,6 +57,12 @@ const interrupted = {
 
 test("indexes lineage without reading rollout contents by default", async () => {
   const scanDir = await temporaryDirectory();
+  // Publisher startup must use the SDK's runtime configuration.
+  await writeFile(join(scanDir, "bunfig.toml"), 'preload = ["./local.js"]');
+  await writeFile(
+    join(scanDir, "local.js"),
+    'throw new Error("local preload");',
+  );
   expect(await readRolloutSessionIndex(scanDir, scanId)).toBeNull();
   const lineage = [
     {
