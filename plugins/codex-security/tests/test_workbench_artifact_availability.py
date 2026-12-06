@@ -6,8 +6,8 @@ import pytest
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("probe", ["resolve", "is_file"])
-def test_get_scan_keeps_results_when_sarif_probe_is_denied(
+@pytest.mark.parametrize("probe", ["resolve", "is_file", "regular_file"])
+def test_get_scan_keeps_results_when_sarif_is_inaccessible(
     workbench_api, workbench_db, publication_scan, monkeypatch, probe
 ):
     scan = publication_scan(mode="standard")
@@ -18,40 +18,34 @@ def test_get_scan_keeps_results_when_sarif_probe_is_denied(
     context = workbench_api["scan_context"]
     before = context(workbench_db, scan.scan_id)["scan"]
     assert before["artifacts"]["sarifReport"] == str(sarif)
-    original = getattr(Path, probe)
 
-    def denied(path, *args, **kwargs):
-        if path == sarif:
-            raise PermissionError("Synthetic access denied while probing an export")
-        return original(path, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, probe, denied)
+    def check_unavailable():
         after = context(workbench_db, scan.scan_id)["scan"]
+        expected = dict(before["artifacts"])
+        expected.pop("sarifReport")
+        assert after["artifacts"] == expected
+        assert after["findings"] == before["findings"]
+        assert after["progress"] == before["progress"]
 
-    assert "sarifReport" not in after["artifacts"]
-    assert after["artifacts"]["markdownReport"] == before["artifacts"]["markdownReport"]
-    assert after["findings"] == before["findings"]
-    assert after["progress"] == before["progress"]
+    if probe == "regular_file":
+        moved = sarif.parent.rename(scan.scan_dir / "moved")
+        sarif.parent.touch()
+        check_unavailable()
+        sarif.parent.unlink()
+        moved.rename(sarif.parent)
+    else:
+        original = getattr(Path, probe)
+
+        def denied(path, *args, **kwargs):
+            if path == sarif:
+                raise PermissionError("Synthetic export access failure")
+            return original(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, probe, denied)
+            check_unavailable()
+
     assert context(workbench_db, scan.scan_id)["scan"]["artifacts"] == before["artifacts"]
-
-
-@pytest.mark.cross_platform
-def test_get_scan_keeps_results_when_exports_is_a_file(
-    workbench_api, workbench_db, publication_scan
-):
-    scan = publication_scan(mode="standard")
-    before = scan.complete()
-    exports = scan.scan_dir / "exports"
-    if exports.exists():
-        exports.rename(scan.scan_dir / "previous-exports")
-    exports.write_text("This is now a regular file.", encoding="utf-8")
-
-    after = workbench_api["scan_context"](workbench_db, scan.scan_id)["scan"]
-
-    assert "sarifReport" not in after["artifacts"]
-    assert after["artifacts"]["markdownReport"] == before["artifacts"]["markdownReport"]
-    assert after["findings"] == before["findings"]
 
 
 @pytest.mark.cross_platform
