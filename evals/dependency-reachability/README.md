@@ -1,6 +1,6 @@
 # Dependency reachability eval
 
-Run the installed dependency exploitability CLI against two small Git projects. One supplies measured stack evidence for a synthetic availability bug. The other tests whether the reviewed workflow distinguishes two deployments of the same public dependency. The grader stays outside both checkouts.
+Run the dependency exploitability CLI against two small Git projects: one supplies measured stack evidence for a synthetic availability bug, and the other tests whether the investigator distinguishes two deployments of the same public dependency. The grader stays outside both checkouts.
 
 | Case              | Inputs and deciding outcome                                                                                                                                                                                                                                                                                                                           |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -47,7 +47,7 @@ node "$runner" benchmark --cli "$CLI" --packets "$outputs/observed/packets" --ou
 
 Both live runners save `stderr.log` in each case's output directory. If the CLI exits unsuccessfully, they also save its stdout byte-for-byte in `stdout.log`, even when it produced no report. Both logs use file mode `0600`. Successful CLI runs save the finalized JSON for grading. The grader checks scope, original frame indices, Git source and capture citations, exact claim revisions, and the deciding evidence. For a live stack check it verifies the review decision for the assessment, the linked observation and the original frames selected as evidence. For a repository or package check it also checks independent claim approval and each service's selected lockfile. The suite exits nonzero for an execution failure or a failed grade. A valid `unknown` conclusion is an assessment and is graded against its case. See `results.json` for the per-case status, source and fixture fingerprints and elapsed time.
 
-The benchmark initializes five fresh SQLite investigations. Each timed trial writes one batch of ten source-backed claims and reads them back in another CLI process. It checks all ten IDs, revisions, hashes and statements and records the median, including CLI startup time. Fixture preparation and state initialization take place before timing.
+The benchmark initializes five fresh SQLite investigations. In each timed trial, it writes ten source-backed claims and reads them back in another CLI process, checking every ID, revision, hash, and statement. The reported median includes CLI startup time but excludes case preparation and state initialization.
 
 ## Pinned upstream suites
 

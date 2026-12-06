@@ -1,6 +1,6 @@
 # SastBench triage-finding eval
 
-This Promptfoo evaluation scores the checkout’s triage decisions on scanner findings supplied by public SastBench v0.1. Each case uses the [triage-finding skill](../../../plugins/codex-security/skills/triage-finding/SKILL.md).
+Use this Promptfoo evaluation to score the checkout’s [triage-finding skill](../../../plugins/codex-security/skills/triage-finding/SKILL.md) against scanner findings supplied by public SastBench v0.1.
 
 SastBench contains 2,737 findings: 299 labeled true positive and 2,438 labeled false positive. The [evaluation design](DESIGN.md#label-boundary) explains how the runner keeps labels out of the model's working directory.
 
@@ -43,7 +43,7 @@ Use the representative sample to compare quality; one case only tests execution.
 
 Use the representative sample while iterating on `triage-finding`. It runs 100 of the 2,737 benchmark cases: 40 ground-truth `true_positive` cases and 60 ground-truth `false_positive` cases. In SastBench terminology, `false_positive` is the negative class: the supplied scanner alert is expected to be benign.
 
-The sample reuses the full eval's pinned dataset, hydrated repositories, prompt, provider, assertions, extension, and derived metrics. The sample config inherits the full config and replaces only its description, tag, and test generator.
+The sample inherits the full evaluation's pinned dataset, hydrated repositories, prompt, provider, assertions, extension, and derived metrics. Its config changes only the description, tag, and test generator.
 
 Validate and run it from the repository root:
 

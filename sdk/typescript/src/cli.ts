@@ -3632,7 +3632,7 @@ export async function main(
     }
   };
   const publication = Cli.create("publish", {
-    description: "Publish Codex Security findings.",
+    description: "Publish scan findings or import vendor reports.",
   }).command("scan", {
     description: "Publish findings from a completed scan.",
     examples: [
@@ -5912,7 +5912,7 @@ export async function main(
     .command(createScanCommands())
     .command("install-hook", {
       description:
-        "Install a hook that scans staged and unstaged changes and blocks commits on errors or findings at the selected severity.",
+        "Install a hook that scans staged, unstaged, and untracked changes and blocks commits on errors or findings at the selected severity.",
       examples: [
         { args: { repository: "." }, options: { failOnSeverity: "high" } },
       ],
@@ -6182,7 +6182,7 @@ export async function main(
         concurrency: positiveInteger
           .default(DEFAULT_DEDUPE_CONCURRENCY)
           .describe(
-            "Maximum concurrent dedupe jobs across Luna and Sol; use 1 for serial execution",
+            "Maximum concurrent screening and pair-review jobs; use 1 to run them serially",
           ),
         records: optInFlag(
           "Run the versioned records JSON-RPC protocol on stdin/stdout; use alone.",

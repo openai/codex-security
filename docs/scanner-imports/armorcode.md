@@ -2,8 +2,9 @@
 
 Import a saved response from ArmorCode's `POST /api/findings` endpoint into the
 local workbench. The response can use the API's `data.findings` envelope or an
-exported report's top-level `findings` array. Each finding needs a stable numeric
-or string `id` and a `title`. Reuse the source key for repeat imports from the
+exported report's top-level `findings` array. Each finding needs a stable string
+or safe-integer ID (`source_finding_id`, `findingId`, `id`, or `finding_id`) and a
+title (`title`, `name`, or `findingName`). Reuse the source key for repeat imports from the
 same organization and finding selection. Cloud publication is unverified.
 
 Choose SAST findings for one repository in ArmorCode. Set `ARMORCODE_QUERY` to
@@ -36,8 +37,9 @@ A conflicting repository in the report causes the import to fail.
 The import preserves the complete source record as evidence. It maps severity,
 description, mitigation, finding URLs, CVE identifiers, file path and line
 number, and the last-updated timestamp when present. The evidence URL uses the
-source scanner's `url` when present. ArmorCode's `findingUrl` remains in the
-retained source record. Findings whose `scanType` contains `SAST` also expose
+source scanner's `url`, or ArmorCode's `findingUrl` when `url` is absent or null; the original
+record retains whichever fields ArmorCode supplied. Findings whose `scanType` array includes `SAST`
+(case-insensitive) also expose
 their source status, scanner origin and verdict, rule IDs, CWE IDs, and
 mitigation as typed SAST details. A record's `sourceRepositoryUrl`,
 `repositoryUrl`, or repository URL is projected when present. Unknown severities
@@ -48,5 +50,6 @@ the same provider, source key and finding ID update the existing observation.
 Review the preview's findings, exclusions, repository and source key. Remove
 `--dry-run` to save the findings, then run
 `codex-security findings imported . --format json` to read them back.
-Records omitted from a later import remain stored. Use the normalized field
-names above when an export uses different field names.
+Records omitted from a later import remain stored. For an export with other
+field names, use a parser and the normalized import API; the native reader does
+not infer arbitrary mappings.

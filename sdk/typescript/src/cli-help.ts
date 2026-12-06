@@ -112,6 +112,12 @@ const VALUE_LABELS: Record<string, string> = {
 
 const OUTPUT_FLAGS = ["format", "json", "filter-output", "full-output"];
 
+const INTEGRATION_HELP: Record<string, string> = {
+  completions: "Generate a shell completion script.",
+  mcp: "Register or check the read-only info MCP server.",
+  skills: "Install or list generated CLI guidance for agents.",
+};
+
 const OUTPUT_GROUPS: readonly Group[] = [
   ["Help and version", ["help", "version"]],
   ["Output", OUTPUT_FLAGS],
@@ -418,6 +424,10 @@ export function formatCliHelp(
     ) {
       const rows = parseRows(lines).map((row) => ({
         ...row,
+        description:
+          title === "Integrations:"
+            ? (INTEGRATION_HELP[row.label] ?? row.description)
+            : row.description,
         label:
           title === "Arguments:"
             ? row.label.replace(/([a-z])([A-Z])/gu, "$1-$2").toLowerCase()

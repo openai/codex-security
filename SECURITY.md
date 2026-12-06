@@ -28,12 +28,12 @@ with a synthetic example that can be shared publicly.
 Codex Security runs under your local account. Scan only repositories you trust
 and have permission to assess.
 
-On Windows, the CLI and SDK trust the local machine and its storage. Files
-and folders created through Node inherit the permissions of their parent.
-This includes login credentials, staged plugin code, reports and publication
-checkpoints. We accept the access granted by those permissions. Anyone with
-read access may be able to read stored tokens and findings. Anyone with
-write access may be able to replace plugin code or modify saved results.
+On Windows, the CLI and SDK trust the local machine and its storage. Files and
+folders created through Node inherit their parent's permissions, including login
+credentials, staged plugin code, reports, and publication checkpoints. Treat that
+access as trusted: anyone with read access may be able to read stored tokens and
+findings, and anyone with write access may be able to replace plugin code or
+modify saved results.
 
 Deep Scan workers use read-only execution to prevent concurrent workspace writes.
 Read-only execution does not isolate workers from each other or the host. They

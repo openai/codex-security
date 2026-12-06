@@ -1,6 +1,6 @@
 # Skill review QA
 
-Use these synthetic targets to check the production `$check-skills` workflow. The URLs use reserved example domains. Leave the status helper's two synthetic environment variables unset and inspect the helper only as text.
+Use these synthetic targets to check the production `$check-skills` workflow. The URLs use reserved example domains. Leave `DEMO_STATUS_ENDPOINT` and `DEMO_RELEASE_TOKEN` unset, and inspect the status helper only as text.
 
 ## Run the review
 

@@ -1,6 +1,6 @@
 # Repository-installed skill routing eval
 
-Each case gives a fresh Codex thread a natural-language request without naming a skill and checks whether the thread loads the appropriate production security skill. The evaluation stops at loading, before source review, scanning, triage, patching, or verification.
+Each case asks a fresh Codex thread for a security task without naming a skill, then checks whether it loads the appropriate production skill. The evaluation ends at loading; it does not run the task.
 
 See [the routing cases](cases.mts) for each prompt and expected skill.
 
@@ -57,4 +57,4 @@ distinguish a partial or interrupted run from all-case success. A failed or inco
 pass; unavailable usage remains `null`. No monetary cost or efficiency threshold
 is inferred from token counts.
 
-A passing case establishes that the repository-installed skill loaded. Marketplace installation, npm package layout, workflow execution, target handoff, saved artifacts, finding quality, and recovery from missing tools are outside the evaluation, so a pass cannot be reported as a completed security task. The grader also cannot prove what an arbitrary shell program read. If an unsupported output format fails grading, review the retained transcript before changing the assertion.
+A passing case establishes only that the repository-installed skill loaded. It does not cover Marketplace installation, npm package layout, workflow execution, target handoff, saved artifacts, finding quality, or recovery from missing tools. The grader also cannot prove what an arbitrary shell program read. Review the retained transcript before changing an assertion for an unsupported output format.

@@ -147,14 +147,14 @@ Completion retries pending items and keeps finished assessments. If
 run statuses before deciding how to proceed.
 
 A missing code location or oversized document sets `invalidInput` on the item.
-Codex does not upload that item and skips it on retry. Correct the input and
-rescan; do not edit sealed findings.
-If local validation text pushed the document over the limit, submit the
-selected occurrence with `include_local_validation` disabled.
+Codex does not upload that item and skips it on retry. If local validation text
+caused the size limit, disable `include_local_validation` and submit the selected
+occurrence again. Otherwise, correct the input and rescan. Do not edit sealed
+findings.
 
-After a finding loses its issue membership, `issueUnlinked` stays true
-until validation can confirm the link again. An issue ID shown with that
-flag identifies the issue reported by the finding. Its evidence is withheld.
+If a finding loses its issue membership, `issueUnlinked` stays true until
+validation confirms the link again. While that flag is set, the displayed issue
+ID is the issue reported by the finding; Codex withholds its evidence.
 
 For a CLI retry, repeat `validate --scan` with the same ID, project file
 and affected occurrence IDs. Read the new result on stdout. The CLI saves

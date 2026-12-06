@@ -1,11 +1,11 @@
 # triage-finding calibration dataset
 
-Use these public repository cases to calibrate `$codex-security:triage-finding` beyond the synthetic fixture app.
+Use these cases to calibrate `$codex-security:triage-finding` against pinned revisions of public repositories, in addition to the synthetic app.
 
 Each case records:
 
 - the repository and pinned commit or commit pair to inspect
-- the supplied finding text shape
+- the format of the supplied finding
 - the expected triage verdict
 - evidence obligations the agent must satisfy, such as reading `SECURITY.md`,
   checking a lockfile version, or comparing vulnerable and fixed commits
@@ -26,7 +26,7 @@ A public advisory identifies the reported vulnerability. Each pair labels the vu
 
 ## Scoring
 
-Use this dataset to score more than final verdict accuracy:
+Score the verdict and its supporting evidence separately:
 
 - exact verdict match
 - severe error class, especially `confirmed` misclassified as `not_actionable`

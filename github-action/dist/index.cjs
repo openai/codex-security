@@ -98152,7 +98152,7 @@ function resultTitle(result, inputs) {
   if (result.scanStatus !== "completed") return "Scan could not complete.";
   if (result.reportStatus === "failed") return "Scan completed, but required reporting failed.";
   if (result.policyStatus === "failed") return "Scan completed. Findings meet the configured failure threshold.";
-  if (inputs.failOnSeverity === "none") return "Scan completed. Findings are reported without failing the job.";
+  if (inputs.failOnSeverity === "none") return "Scan completed. Findings are report-only.";
   return "Scan completed. No findings meet the failure threshold.";
 }
 function resultSummary(result, inputs, target, artifactUrl) {

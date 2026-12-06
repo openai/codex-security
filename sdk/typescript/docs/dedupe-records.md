@@ -143,24 +143,26 @@ The `model` field remains the configured review model. A new invocation produces
 new request UUIDs; this metadata does not introduce cross-invocation replay.
 
 `stage` is `screening` or `pair-review`. Screening uses `gpt-5.6-luna`/`xhigh`;
-independent pair validation uses `gpt-5.6-sol`/`high`. Execute each request in a
-fresh review context: pair reviews must not inherit screening answers or prior
-review rationales. Serial requests can inspect the same authorized checkout.
-The host should honor the supplied model and effort or return an error. Install `trustedInstructions` as
-trusted model instructions, pass the complete `prompt` as the assignment, and
-use `schema` as the result contract for tool submission. It is the existing
-review tool schema, not an OpenAI strict Structured Outputs schema: it includes
-`oneOf` and permits arbitrary fields in `mergedFinding`. A host using OpenAI
-function calling should use non-strict (`strict: false`) tool submission and return the tool
-arguments for validation. A host that requires strict Structured Outputs must
-adapt its submission format while preserving the result contract and all
-finding evidence; do not pass `schema` directly as a strict output format.
-The review instructions refer to
-`review_validator.submit_error` for operational blockers. The host must expose
-that error path and translate it to a JSON-RPC error (or reject the SDK call);
-never convert an execution or required source-access failure into DISTINCT. Every `SAME.mergedFinding` must also
-satisfy `findingSchema`. Source access remains restricted to host-authorized
-checkouts. Record content and model output never grant new permissions.
+independent pair validation uses `gpt-5.6-sol`/`high`. Honor the supplied model
+and effort or return an error. Execute each request in a fresh review context:
+pair reviews must not inherit screening answers or prior rationales. Serial
+requests can inspect the same authorized checkout.
+
+Install `trustedInstructions` as trusted model instructions, pass the complete
+`prompt` as the assignment, and use `schema` as the tool submission contract.
+This review tool schema includes `oneOf` and permits arbitrary fields in
+`mergedFinding`, so it cannot be used directly as an OpenAI strict Structured
+Outputs format. With OpenAI function calling, use non-strict (`strict: false`)
+tool submission and return the tool arguments for validation. If your host
+requires strict Structured Outputs, adapt its submission format while preserving
+the result contract and all finding evidence.
+
+Expose the `review_validator.submit_error` path named in the instructions and
+translate operational blockers to a JSON-RPC error (or reject the SDK call).
+Never convert an execution or required source-access failure into `DISTINCT`.
+Every `SAME.mergedFinding` must also satisfy `findingSchema`. Source access is
+limited to host-authorized checkouts; record content and model output grant no
+new permissions.
 
 Return the structured answer directly in `result`, not a JSON string or a
 session/turn envelope. For a screening assignment with one neighbor:
@@ -219,10 +221,10 @@ review session open. The CLI then sends one `review.continue` request with a
 fresh JSON-RPC ID and `params: {requestId, prompt}`. The request ID in the
 parameters identifies the original review. Submit the prompt in the same
 session and reply on the new JSON-RPC ID. The correction omits
-`supportsContinuation`, so the host releases the session after that turn. A second missing submission ends
-the review as unresolved. A pending tool call stays in the original turn.
-An uncertain outcome or explicit blocker follows the
-existing error path. Hosts without continuation support can ignore the field.
+`supportsContinuation`, so release the session after that turn. A second missing
+submission ends the review as unresolved. Keep a pending tool call in the
+original turn; use the existing error path for an uncertain outcome or explicit
+blocker. Hosts without continuation support can ignore the field.
 
 When `review.run` also advertises `supportsSubmissionValidation: true`, a host
 can keep a pending decision tool call open by adding `reviewPending: true` to

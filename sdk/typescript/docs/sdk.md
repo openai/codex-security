@@ -203,18 +203,19 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 
-Set `ownerSuggestions: true` or run `codex-security scan --owner-suggestions`
-to write `owner-suggestions.json` beside a completed committed Git scan. Project
-files can set `scan.owner_suggestions: true`. The report uses the scan's finding
-IDs and frozen revision; it does not change the sealed findings or assign users.
-Owner failures leave the base scan completed and appear as
-`result.ownerSuggestionsError`; successful reports set `result.ownerSuggestionsPath`.
-The scan records optional owner hints within its existing session and budget.
-Report finalization applies CODEOWNERS and validates Git evidence without another
-model call, including when `maxCostUsd` is set. Missing hints abstain and invalid
-hints produce per-finding errors. Working-tree and directory snapshots are
-unsupported. Explicit owner-only analysis remains available through `suggestOwners`
-and `suggest-owners`, sharing the same evidence validation and report code.
+Set `ownerSuggestions: true`, run `codex-security scan --owner-suggestions`, or
+configure `scan.owner_suggestions: true` in the project file. A completed
+committed Git scan then writes `owner-suggestions.json` using its finding IDs and
+frozen revision. The report does not alter sealed findings or assign users.
+Working-tree and directory snapshots are unsupported.
+
+The scan gathers optional owner hints within its existing session and budget.
+Report finalization applies CODEOWNERS and validates Git evidence without a new
+model call, including when `maxCostUsd` is set. Missing hints abstain; invalid
+hints produce per-finding errors. A report failure leaves the scan completed and
+sets `result.ownerSuggestionsError`; success sets `result.ownerSuggestionsPath`.
+For owner-only analysis, use `suggestOwners` or `suggest-owners`. Both use the
+same evidence validation and report code.
 
 ### Use a validation provider
 
@@ -772,14 +773,16 @@ console.log(
 );
 ```
 
-Show the user all destinations, findings and exclusions together. For each
-approved group, retain its selection and review ID, then call
-`group.publish(approvedReviewId)`. Check the returned status, receipts and
-per-item errors before proceeding. If a submission is interrupted, reprepare
-that group and subsequent unstarted groups from their saved selections and use
-the original review IDs. Report a terminal partial result with its exclusions
-and errors. If the approved ID was lost or the preview changed, show the new
-preview for review.
+Show all destinations, findings, and exclusions together for review. Save each
+approved group's selection and review ID, then call
+`group.publish(approvedReviewId)`. Check its status, receipts, and per-item
+errors before continuing.
+
+If submission is interrupted, prepare that group and any unstarted groups again
+from their saved selections, using the original review IDs. Report a terminal
+partial result with its exclusions and errors. If you lose an approved ID or the
+preview changes, show the new preview for review.
+
 `listLocalFindingPublications({ repository, id })` returns receipts for a
 stored version, including completed private inbox job IDs. Local imports support
 custom provider names and Tenable. Cloud eligibility depends on the provider
@@ -825,10 +828,11 @@ finding evidence does not include the surrounding inventory.
 
 #### Collect and normalize scanner evidence
 
-To collect selected Sonar issues, pass their keys to `collectSonarIssues` in `options.issueKeys`.
-Omit `issueKeys` to collect the project's open security issues. An empty list is rejected.
-If you know the source repository, pass its Git URL in `options.sourceRepositoryUrl`
-to check the Sonar binding before fetching issues.
+To collect selected Sonar issues, pass their keys in `options.issueKeys` to
+`collectSonarIssues`. Omit the option to collect the project's open security
+issues. An empty list is rejected. If you know the source repository, set
+`options.sourceRepositoryUrl` to its Git URL so the collector checks the Sonar
+binding before fetching issues.
 
 For AWS Continuum, use `readContinuumFindings(path, sourceRepositoryUrl)` with a
 saved issue export, single-finding capture, or native finding response. Use

@@ -7,15 +7,6 @@ Start with [Where to make a change](#where-to-make-a-change) for source location
 Start in the module that implements the behavior. Follow its callers if the
 change affects another process, stored state, or package.
 
-Keep evidence criteria, scope, and user choices in the skill. If the executor
-or caller knows which instructions apply, pass them when invoking the skill.
-Native skills and the SDK share the
-[runtime instruction selector](plugins/codex-security/references/skill-runtime.md).
-Add a command topic to the selector and to both [shell catalogs](plugins/codex-security/templates/skill-runtime/).
-Use a level-two heading for each topic. Text before the first heading applies
-to every topic in that catalog. Exercise the command on its supported platforms.
-For scan workflow changes, check SDK custom validation against the installed skill.
-
 | Change                                          | Source to start with                                                                                                                                                                                                                   | Relevant checks                                                                                                                                                                                                                                         |
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Documentation                                   | [User guides](docs/), [SDK and CLI guides](sdk/typescript/docs/sdk.md), and [examples](examples/README.md)                                                                                                                             | Run `node sdk/typescript/scripts/check-markdown.mjs` after [installing the SDK dependencies](sdk/typescript/TESTING.md#install-dependencies). Check examples from their stated working directory.                                                       |
@@ -27,6 +18,16 @@ For scan workflow changes, check SDK custom validation against the installed ski
 | Public CLI and SDK behavior                     | [CLI adapter](sdk/typescript/src/cli.ts), [SDK API](sdk/typescript/src/api.ts), and adjacent modules                                                                                                                                   | [SDK tests](sdk/typescript/tests-ts/) and the [installed-package checks](sdk/typescript/TESTING.md)                                                                                                                                                     |
 | Markdown report rendering                       | [Scan report projection](plugins/codex-security/scripts/report_projection.py) and [threat-model projection](plugins/codex-security/scripts/threat_model_projection.py)                                                                 | [Report tests](plugins/codex-security/tests/test_report_projection.py) and [threat-model tests](plugins/codex-security/tests/test_threat_model_projection.py)                                                                                           |
 | Packaged plugin contents                        | [Plugin manifest](plugins/codex-security/plugin-files.json) and [SDK plugin builder](sdk/typescript/scripts/build-plugin.mjs)                                                                                                          | [Package inspection and installed consumers](sdk/typescript/TESTING.md)                                                                                                                                                                                 |
+
+For skill changes, keep evidence criteria, scope, and user choices in the skill.
+If the executor or caller knows which instructions apply, pass them when invoking
+it. Native skills and the SDK share the
+[runtime instruction selector](plugins/codex-security/references/skill-runtime.md).
+When adding or changing a command topic, update the selector and both
+[shell catalogs](plugins/codex-security/templates/skill-runtime/). Use a
+level-two heading for each topic; text before the first heading applies to every
+topic in the catalog. Exercise the command on its supported platforms. For scan
+workflow changes, check SDK custom validation against the installed skill.
 
 The SDK routes some stored-finding and classification commands to the Node
 helper. Scan lifecycle commands use the Python workbench. Trace the command you
@@ -41,7 +42,9 @@ Security plugin.
 
 To inspect the bundled npm plugin, run `pnpm --dir sdk/typescript run build:plugin` from the repository root. The build writes `sdk/typescript/_bundled_plugin/`. Packaging also generates this directory during `prepack`. Edit the plugin source and leave generated files out of commits.
 
-Compact artifact contracts live in `plugins/codex-security/mcp-app/src/artifact-contracts.ts`, with shared finding and threat-model definitions in `finding-detail-schemas.ts` and `threat-model-schema.ts`. The canonical findings, scan-manifest, and coverage exports are in `mcp-app/scripts/canonical-schemas.mts`. Patch-risk exports and their static type are in `mcp-app/src/patch-risk-schema.ts`. Runtime validation uses the selected plugin's JSON schemas. [`artifact-schema-loader.ts`](plugins/codex-security/mcp-app/src/artifact-schema-loader.ts) projects model-facing MCP schemas.
+For compact artifact contracts, edit `plugins/codex-security/mcp-app/src/artifact-contracts.ts`. Shared finding and threat-model definitions are in `finding-detail-schemas.ts` and `threat-model-schema.ts`. [`artifact-schema-loader.ts`](plugins/codex-security/mcp-app/src/artifact-schema-loader.ts) projects model-facing MCP schemas.
+
+The canonical findings, scan-manifest, and coverage exports are in `mcp-app/scripts/canonical-schemas.mts`; patch-risk exports and their static type are in `mcp-app/src/patch-risk-schema.ts`. Runtime validation uses the selected plugin's JSON schemas.
 
 After changing a contract, run `node plugins/codex-security/mcp-app/scripts/generate-artifact-schemas.mjs`. MCP `typecheck` verifies that generated resources are current. SDK models are generated from the canonical JSON exports.
 

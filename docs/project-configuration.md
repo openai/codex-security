@@ -2,17 +2,7 @@
 
 Save reusable scan settings in a YAML or JSON file. Select it with `-c FILE`
 (or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, or `info`.
-Scan commands still take their own target arguments; `info` needs no target.
-
-For [experimental dependency investigations](../sdk/typescript/docs/cli.md#experimental-dependency-investigations),
-`cs exploitability check CVE-2099-0001 --config FILE` runs each analyzer with
-the inputs it needs. Use `exploitability.analyzers` to restrict the eligible
-analyzers. Set `exploitability.analyzers.stacks.input` to a capture file, directory
-or glob such as `./profiles/**/stacks.json`. Paths resolve relative to the config file.
-A one-run override such as `--analyzer-input stacks=./capture` resolves relative
-to the working directory. Quote globs on the command line so the CLI expands them.
-
-Set sources and sinks for each investigation with `cs exploitability check --sources handle --sinks decode`. Repeat either flag to investigate several functions.
+Scan commands take their own target arguments; `info` needs no target.
 
 **Choose a file you trust.** Native Codex settings in the file can start MCP
 servers and select where model requests go. In CI, keep the configuration in an
@@ -105,6 +95,23 @@ the schema in this checkout. For a copy at your project root with
 `@openai/codex-security` installed locally, change the hint to
 `./node_modules/@openai/codex-security/schemas/project-config.schema.json`.
 You can also omit the hint. The CLI validates the file using its bundled schema.
+
+### Configure an experimental dependency investigation
+
+Set `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` to enable
+[experimental dependency investigations](../sdk/typescript/docs/cli.md#experimental-dependency-investigations).
+Then run `cs exploitability check CVE-2099-0001 --config FILE` to investigate a
+subject with each eligible analyzer that has input. Use
+`exploitability.analyzers` to restrict which analyzers are eligible. For the
+stacks analyzer, set `exploitability.analyzers.stacks.input` to a capture file,
+directory, or glob such as `./profiles/**/stacks.json`. Paths in the file resolve
+relative to that file. A one-run override such as
+`--analyzer-input stacks=./capture` resolves from the working directory; quote
+command-line globs so the CLI can expand them.
+
+To narrow an investigation, use
+`cs exploitability check CVE-2099-0001 --config FILE --sources handle --sinks decode`. Repeat
+either flag to investigate several functions.
 
 ## Standard scans and change reviews in the plugin
 
@@ -235,22 +242,24 @@ insert defaults; the adapter and AWS CLI apply them at runtime.
 
 Issue links use the Region from the AWS issue ARN.
 
-Set `include_local_validation: true` in the selected project file to append
-each finding's local `validation.method` and `validation.summary` to the
-descriptions sent to AWS. The default is `false`. SDK callers can set
-`includeLocalValidation` on `ContinuumValidationProvider`. AWS stores the
-text verbatim, including any secrets. For a local review, run the CLI scan
-without `--validate`. Then use
-`codex-security export --scan SCAN_ID --export-format json --output -`
-to inspect the full fields for each occurrence. `scans show` can shorten
-them. Pass the selected occurrence IDs to `validate --scan`. Omitting the
-IDs selects all open findings. Plugin scans send automatically if a provider
-is configured.
+By default, local validation text stays on the host. Set
+`include_local_validation: true` in the selected project file to append each
+finding's `validation.method` and `validation.summary` to the descriptions sent
+to AWS. SDK callers can use `includeLocalValidation` on
+`ContinuumValidationProvider`. AWS stores the text verbatim, including any
+secrets.
+
+To review the text before sending it, run the CLI scan without `--validate` and
+inspect each occurrence's full fields with
+`codex-security export --scan SCAN_ID --export-format json --output -`;
+`scans show` can shorten them. Pass selected occurrence IDs to `validate --scan`.
+Omitting IDs selects all open findings. Plugin scans submit automatically when a
+provider is configured in the explicitly selected project file.
 
 Changing this setting can create a new AWS finding. Unacknowledged requests
 retain the submitted text in private host state until a receipt is saved.
 The adapter rejects descriptions over 65,536 characters or documents over 256 KiB
-before saving the request. [AWS document limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_CreateCodeFinding.html)
+before saving the request. See the [AWS document limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_CreateCodeFinding.html)
 and [field limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_FindingVulnerability.html).
 
 `--validate=NAME` overrides the provider name, not its settings. Without a

@@ -2,11 +2,11 @@
 
 This Promptfoo suite checks that `$codex-security:triage-finding` accepts supported input sources and returns a valid `triage-finding/v0` JSON result. When no finding is supplied, the skill should ask for one in a supported format. GitHub intake cases check repository-source selection, app, CLI and REST routing, and source-specific endpoints without querying live GitHub.
 
-The suite uses the Promptfoo Codex SDK provider because it only needs final assistant output and deterministic assertions. The common runner stages the checkout's triage skill and policy helper in a throwaway directory, with ambient plugins and memory disabled. The default suite can also read the synthetic fixtures; calibration cases can read their own hydrated checkout. Dataset labels, assertions, and calibration Git history stay outside those readable roots. The eval directory owns a small pinned pnpm environment so new cases can be added and run without a separate scratch setup.
+The suite uses Promptfoo's Codex SDK provider to grade the final assistant output with deterministic assertions. Its runner stages the checkout's triage skill and policy helper in a temporary directory, with ambient plugins and memory disabled. The default suite can read the synthetic fixtures; calibration cases can read their own hydrated checkout. Dataset labels, assertions, and calibration Git history remain outside those readable roots. The eval has its own pinned pnpm environment.
 
 ## Set up the runner
 
-Use Node.js 22.22.0 or newer. From the repository root, install the SDK dependencies and set up the eval. Setup installs the eval and MCP app dependencies and type-checks the eval sources.
+With Node.js 22.22.0 or newer, run these commands from the repository root. Setup installs the eval and MCP app dependencies and type-checks the eval sources:
 
 ```bash
 pnpm --dir sdk/typescript install --frozen-lockfile

@@ -32,7 +32,7 @@ inputs:
   max-time-hours:
     description: Deep discovery budget in hours, greater than 0 and at most 96. Unset uses the CLI default. Finalization can take longer; the job timeout still applies.
   fail-on-severity:
-    description: 'none, low, medium, high, or critical. Fails on reported findings at or above the selected severity. Scanner and required reporting errors also fail.'
+    description: 'none reports findings without failing the Action. Select low, medium, high, or critical to fail on findings at or above that severity. Scanner and required reporting errors also fail the Action.'
     default: none
   verbose:
     description: Stream CLI diagnostics to the job log. Set false for lifecycle and elapsed-time messages only.
@@ -47,7 +47,7 @@ inputs:
     description: Emit up to 50 finding annotations. Full findings remain in reports.
     default: 'true'
   upload-artifacts:
-    description: Upload only validated reports and link the artifact from the job summary. Reports may contain source code and vulnerability details.
+    description: Upload only validated reports. If the summary input is enabled, the job summary links to the artifact. Reports may contain source code and vulnerability details.
     default: 'false'
   artifact-name:
     description: Report artifact name; choose distinct names for matrix jobs and multiple invocations.

@@ -47,9 +47,10 @@ usage. The result includes the built-in revision and SHA-256 of its exact
 Markdown. A custom rubric replaces the default and keeps the revision and hash
 you supplied.
 
-Reuse a cached classification only when the rubric hash matches. Save the default
-snapshot from the review prompt with its returned revision and hash. A default
-revision refers to the bundled policy, not a workspace rubric revision.
+A cached classification requires a matching rubric hash and the record and
+review bindings described below. Save the default snapshot from the review
+prompt with its returned revision and hash. A default revision refers to the
+bundled policy, not a workspace rubric revision.
 
 `findingJson` is the exact JSON text of an object with nonblank `findingId`,
 `title`, and `summary`. `findingId` must equal the canonical `id`. Optional
@@ -57,17 +58,19 @@ revision refers to the bundled policy, not a workspace rubric revision.
 Other report fields are preserved as evidence. Missing legacy titles or summaries
 must be resolved by the caller; do not invent evidence or scan metadata.
 
-Both hashes are lowercase SHA-256 hex of the exact UTF-8 string bytes, without
-normalizing newlines, whitespace, Unicode, object key order, or JSON numbers.
-Compute `inputSha256` from `findingJson`, not from its parsed/reserialized object.
-For example, Node uses `createHash("sha256").update(text, "utf8").digest("hex")`;
-Python uses `hashlib.sha256(text.encode("utf-8")).hexdigest()`.
-The CLI recomputes supplied hashes before requesting any review. Rubric revisions are
-positive safe integers; record revisions are nonnegative safe integers. Duplicate
-canonical IDs and invalid records reject the entire input before host work.
-The implementation snapshots caller input before awaiting model execution and
-preserves the validated report JSON text verbatim in the model prompt, including
-numeric evidence that JavaScript cannot represent exactly.
+Compute both hashes as lowercase SHA-256 hex over the exact UTF-8 string bytes.
+Do not normalize newlines, whitespace, Unicode, object key order, or JSON numbers.
+Hash `findingJson` itself, not a parsed and reserialized object. Node can use
+`createHash("sha256").update(text, "utf8").digest("hex")`; Python can use
+`hashlib.sha256(text.encode("utf-8")).hexdigest()`.
+
+The CLI recomputes supplied hashes before requesting a review. Rubric revisions
+must be positive safe integers; record revisions must be nonnegative safe
+integers. Duplicate canonical IDs or invalid records reject the whole input
+before host work begins.
+The implementation snapshots caller input before awaiting model execution. It
+preserves the validated report JSON verbatim in the prompt, including numeric
+evidence that JavaScript cannot represent exactly.
 
 ## CLI diagnostic records
 
@@ -101,18 +104,19 @@ Each review request drains the events produced since the preceding write. The fi
 
 ## Host execution contract
 
-The `classificationRuns` SDK option or CLI `--runs N` flag accepts
-an integer from 1 through 10 (default: 3), validated before any host work.
-For each record the CLI emits that many sequential `method: "review.run"` requests,
-each with a unique request ID and params containing `requestId`, `stage: "severity-classification"`, explicit
-`model` and `effort`, `trustedInstructions`, untrusted report/rubric `prompt`, and
-an output JSON `schema`. The SDK and CLI forward the `effort` string unchanged.
-The host must authorize the requested model and effort,
-create a fresh independent review context, preserve the instruction/data boundary,
-and disable tools, repository access, browsing, and source inspection.
-A managed-agent host can execute this request directly in its existing session
-infrastructure; it does not need a repository checkout. The CLI does not provide
-credentials, create sessions, or select an authentication fallback.
+Set SDK `classificationRuns` or CLI `--runs N` to an integer from 1 through 10
+(default: 3). The value is checked before host work begins. For each record, the
+CLI sends that many sequential `method: "review.run"` requests. Each has a unique
+request ID and params containing `requestId`, `stage: "severity-classification"`,
+`model`, `effort`, `trustedInstructions`, an untrusted report/rubric `prompt`,
+and an output JSON `schema`. The SDK and CLI forward `effort` unchanged.
+
+The host must authorize the requested model and effort, create a fresh,
+independent review context, keep instructions separate from untrusted data, and
+disable tools, repository access, browsing, and source inspection. A managed-agent
+host can use its existing session infrastructure; no repository checkout is needed.
+The CLI does not provide credentials, create sessions, or choose an
+authentication fallback.
 
 Reply with the same JSON-RPC ID and `result` set to the schema-conforming assessment
 object. Do not wrap the assessment in a string or an array. An assessment contains
@@ -136,16 +140,19 @@ host execution error.
 ## Results and persistence
 
 A completed result contains `version: 1`, `status: "completed"`, the rubric's
-`revision` and `sha256`, `classificationRuns`, and `assessments`. Each assessment replaces model-provided
-`findingId` with the verified canonical `id`, `revision`, and `inputSha256`.
+`revision` and `sha256`, `classificationRuns`, and `assessments`. Each assessment
+replaces model-provided `findingId` with the verified canonical `id`, `revision`,
+and `inputSha256`.
 The original report and severity are never rewritten.
 
 Invalid or mismatched model output and host failures return `status: "unresolved"`,
 an empty `assessments` array, and an error with `recordId` and stable code
-`invalid_assessment` or `review_failed`. All requested reviews must succeed; partial
-votes and earlier assessments in that invocation are discarded. Invalid input,
-protocol errors, and cancellation use JSON-RPC error responses. Exit codes are 0 for completion, 1 for unresolved review, and 2 for
-input/protocol failure (130/143 for SIGINT/SIGTERM).
+`invalid_assessment` or `review_failed`. All requested reviews must succeed;
+partial votes and earlier assessments in that invocation are discarded.
+
+Invalid input, protocol errors, and cancellation use JSON-RPC error responses.
+Exit codes are 0 for completion, 1 for an unresolved review, and 2 for an input
+or protocol failure (130/143 for SIGINT/SIGTERM).
 
 If the host needs independent retries or partial success, send one canonical
 record per invocation. Save immutable rubric and report snapshots, and compare

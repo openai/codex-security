@@ -18,7 +18,8 @@ the `@openai/codex-security` TypeScript SDK.
 - Review scan history, classify severity with your own rubric, and suggest
   owners from source code and Git history.
 - Preview third-party findings and save them locally. For supported report formats,
-  you can also publish findings to Codex Security Cloud. [Scanner import guides](docs/scanner-imports/README.md)
+  you can also publish findings to Codex Security Cloud; see the
+  [scanner import guides](docs/scanner-imports/README.md).
 - [Track findings](docs/plugin-connectors.md) in Linear, Jira, or GitHub, or
   export findings as SARIF, JSON, or CSV.
 - Run scans across repositories and components, in CI, or in containers.
@@ -57,8 +58,9 @@ Open the Markdown file at the **REPORT** path printed in your terminal. The
 report contains the findings, and the manifest records requested and additional
 path exclusions. Review reports and logs before sharing them because they can
 contain source code, credentials, and vulnerability details. To return to the
-latest completed scan, run `cs scans show` from the same repository.
-[Scan scope and follow-up work](sdk/typescript/docs/cli.md#understand-scan-scope-and-follow-up-work)
+latest completed scan, run `cs scans show` from the same repository. See
+[scan scope and follow-up work](sdk/typescript/docs/cli.md#understand-scan-scope-and-follow-up-work)
+for how to interpret the result.
 
 `cs` and `codex-security` run the same CLI. If the short name conflicts with
 another command, use `codex-security`. To skip the global install, or if npm
@@ -129,11 +131,6 @@ try {
 
 The [SDK guide](sdk/typescript/docs/sdk.md) includes deep-scan configuration,
 validation, severity classification, owner suggestions, and result handling.
-
-Linked Git worktrees can [share scan history and saved findings](sdk/typescript/docs/cli.md#scan-history-and-reruns)
-when their scans record the same repository generation in the same state
-database. Keep `CODEX_SECURITY_STATE_DIR` stable to retain history and sign-in
-scope.
 
 ## Read existing Cloud findings
 
@@ -209,6 +206,11 @@ endpoint with `publish scan --to custom` and `--findings-url`; see the
 [findings guide](sdk/typescript/docs/findings-service.md). The local `serve` command and
 browser dashboard are no longer available; existing databases and scan artifacts
 remain accessible.
+
+Linked Git worktrees can [share scan history and saved findings](sdk/typescript/docs/cli.md#scan-history-and-reruns)
+when their scans record the same repository generation in the same state
+database. Keep `CODEX_SECURITY_STATE_DIR` stable to retain history and sign-in
+scope.
 
 ## Other providers
 

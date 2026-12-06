@@ -2,13 +2,9 @@
 
 ## Source collection
 
-Directory discovery collects every matching filename, including tracked files that match ignore rules, and analyzes the files in batches of 16.
-Exact file lists use the same batches; dependency manifests are inspected separately.
-Collection has no total count cutoff for files, calls, scopes, evidence, or expansions.
-File and directory lists have no count cutoff.
-Complete source batches are cached until a file in the batch changes.
-Each source file has a 1 MiB limit.
-Native scan output, cancellation, requested time or hop budgets, and graph retention limits can leave coverage incomplete; a large file count alone cannot.
+Directory discovery collects every matching filename, including tracked files that match ignore rules, and analyzes files in batches of 16. Exact file lists use the same batch size; dependency manifests are inspected separately. Complete source batches stay cached until a file in the batch changes. Each source file has a 1 MiB limit.
+
+File and directory lists have no count cutoff. Collection does not cap the total number of files, calls, scopes, evidence items, or expansions. Native scan output, cancellation, requested time or hop budgets, and graph retention limits can leave coverage incomplete; a large file count alone cannot.
 
 The host graph and candidate registry receive the full collected results before the model's view is limited to pages of 128 items and 32 KiB.
 Paging does not discard candidates or mark completed collection incomplete.

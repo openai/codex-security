@@ -46,11 +46,10 @@ nonempty host ID and enough source evidence to assess it.
 }
 ```
 
-The `finding` value preserves the caller's format. Optional `context` supplies
-deployment facts or reviewer feedback. Optional `knowledgeBasePath` points to a
-directory already present in the host's review environment. Treat its contents
-and reviewer feedback as evidence to check against source. Optional `model`
-and `effort` override the SDK defaults.
+Each `finding` keeps the caller's format. Use `context` for deployment facts or
+reviewer feedback and `knowledgeBasePath` for a directory already available in
+the host's review environment. Check that material against source as evidence.
+Set `model` and `effort` to override the SDK defaults. All four fields are optional.
 
 ## Run the review
 

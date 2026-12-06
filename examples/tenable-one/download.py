@@ -1,4 +1,8 @@
-"""Download selected Tenable One Code Repository findings to a local selection file."""
+"""Download selected Tenable One Code Repository findings to a local selection file.
+
+Set TENABLE_ACCESS_KEY and TENABLE_SECRET_KEY for Inventory Export API access on
+cloud.tenable.com before running the download.
+"""
 
 import csv
 import http.client

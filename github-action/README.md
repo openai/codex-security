@@ -1,15 +1,15 @@
 # Codex Security GitHub Action
 
-Run Codex Security scans in GitHub Actions. Scan a repository or pull request,
-check findings against a severity threshold, and export JSON and SARIF reports.
+Scan a repository or pull request with Codex Security in GitHub Actions. You can
+set a severity threshold and export findings as JSON and, when available, SARIF.
 
 [Quick start](#quick-start) · [Pull requests](#scan-pull-requests) · [Inputs](#inputs) · [Outputs](#outputs) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
 
-Use a GitHub-hosted Ubuntu 24.04 x64 runner on GitHub.com or GitHub Enterprise
-Cloud on `*.ghe.com`, and an OpenAI API key
-with access to the selected model. OpenAI is the default provider. See
+Start with a GitHub-hosted Ubuntu 24.04 x64 runner on GitHub.com or GitHub
+Enterprise Cloud (`*.ghe.com`). OpenAI is the default provider, and the example
+needs an API key with access to the selected model. See
 [Inference providers](#inference-providers) for Bedrock, OpenRouter, and Fireworks.
 
 Add your API key as a repository secret named `CODEX_SECURITY_API_KEY`, then
@@ -253,10 +253,10 @@ use an approved model ID and AWS provisioning as described in
 
 Use the same API-key secret and Action commit as in the quick start. The
 [pull-request workflow](examples/pull-request.yml) checks out the PR head with
-full history and requires a completed scan of the event's snapshot (or a verified
-empty diff). In each protected target branch's
-merge policy, require the matching `Codex Security / <target-branch>` check
-from the GitHub Actions app; for example, require **Codex Security / main** on `main`.
+full history and requires a completed scan of the event's snapshot or a verified
+empty diff. For each protected target branch, require the matching
+`Codex Security / <target-branch>` check from the GitHub Actions app in the
+branch's merge policy. For example, require **Codex Security / main** on `main`.
 
 You also need an independent merge-time gate that requires a fresh scan whenever
 the live base changes, including after this check passes. GitHub can reuse a
@@ -453,7 +453,8 @@ two-hour job timeout.
 
 The Action lists the highest-severity findings first in the job summary and
 source annotations, preserving scan order within each severity level. Set
-`upload-artifacts: 'true'` to upload full reports and link them from the summary.
+`upload-artifacts: 'true'` to upload full reports. When the job summary is
+enabled, it links to the artifact.
 Anyone signed in to GitHub with read access to the repository can download the
 reports, which can contain source code and vulnerability details. Set
 `retention-days` to change the default of seven days.
@@ -469,7 +470,7 @@ appears as zero. Estimates are not billing totals.
 The Action reports through the normal Actions job check. The summary and final
 log message distinguish a severity-threshold failure from an incomplete scan or
 required reporting error. With `fail-on-severity: none`, findings are report-only;
-scanner and required reporting errors still fail the job.
+scanner and required reporting errors still fail the Action.
 
 A completed scan means the configured analysis produced a valid result. Scope
 exclusions, deferred investigations, and other coverage notes remain in the
@@ -499,7 +500,7 @@ SARIF is optional. If it cannot be produced, the Action warns and sets
 `report-status: partial` and `sarif-upload-ready: false`. Summaries, annotations,
 and JSON reports remain available, and the scan outcome is preserved. This report
 availability status does not describe scan coverage. A requested
-artifact upload that fails still fails the job.
+artifact upload that fails still fails the Action.
 
 ### GitHub code scanning
 
@@ -536,13 +537,13 @@ GitHub-hosted Ubuntu 24.04 VMs supply Node and Python. Codex uses the system
 Bubblewrap from `PATH`; see [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM
 setup and requirements for self-hosted runners and job containers.
 
-npm and Python are found on the runner's `PATH`; `actions/setup-node` and `actions/setup-python` can select installations.
-Python helpers preserve the selected virtual environment and library settings.
-The runner's process tracking marker is retained by the scan coordinator and Deep Scan workers.
-See [inference providers](#inference-providers) for the environment variables
-to pass to the scan step.
-Temporary runtime files are removed after the job; reports remain available to
-downstream steps.
+The Action finds npm and Python on the runner's `PATH`. Use `actions/setup-node`
+or `actions/setup-python` to select a different installation. Python helpers
+preserve the selected virtual environment and library settings, and the scan
+coordinator and Deep Scan workers retain the runner's process tracking marker.
+Pass the environment variables listed under [Inference providers](#inference-providers)
+to the scan step. Temporary runtime files are removed after the job; reports
+remain available to downstream steps.
 
 The Action uses the CLI’s validated JSON result for findings and scan status.
 If the CLI exits without a usable result, the Action reports failure and leaves
@@ -557,11 +558,11 @@ on model requests supported by the provider. This attribution contains no
 repository, workflow, run, actor, credential, or finding data.
 Native managed configuration may override the provider selection before inference.
 
-The Action continues to set `analytics.enabled=false`. Request metadata is
+The Action sets `analytics.enabled=false`. Request metadata is
 separate from native analytics and does not create an additional telemetry
 request or publish scan results to Codex Security Cloud. Requests sent to other
-providers do not establish OpenAI-side usage reporting. Summaries, annotations,
-and artifact uploads retain their existing controls.
+providers do not establish OpenAI-side usage reporting. Use the corresponding
+inputs to control summaries, annotations, and artifact uploads.
 
 ## Troubleshooting
 
@@ -569,7 +570,8 @@ and artifact uploads retain their existing controls.
   for PRs, and `persist-credentials: false`.
 - **Authentication errors:** for OpenAI, check the repository secret and model access.
   For Bedrock, check the AWS identity, session expiry, region, and permission to
-  invoke the exact model ID.
+  invoke the exact model ID. For OpenRouter or Fireworks, check the corresponding
+  API key and model ID in [Inference providers](#inference-providers).
 - **Sandbox startup errors:** for jobs running directly on GitHub-hosted Ubuntu
   24.04 VMs, inspect the package-install and AppArmor diagnostics. On self-hosted
   runners and in job containers, configure the sandbox before running the Action.
@@ -661,12 +663,12 @@ Inputs are strings. Quote booleans and use newline-separated literal paths for l
 | `effort` | `xhigh` | Reasoning effort passed to Codex; supported values depend on the model and provider. |
 | `max-cost` | Unset | Estimated cost limit in USD for the scan. Must be positive; in-flight requests can exceed it. Unset means no cost limit. |
 | `max-time-hours` | Unset | Deep discovery budget in hours, greater than 0 and at most 96. Unset uses the CLI default. Finalization can take longer; the job timeout still applies. |
-| `fail-on-severity` | `none` | none, low, medium, high, or critical. Fails on reported findings at or above the selected severity. Scanner and required reporting errors also fail. |
+| `fail-on-severity` | `none` | none reports findings without failing the Action. Select low, medium, high, or critical to fail on findings at or above that severity. Scanner and required reporting errors also fail the Action. |
 | `verbose` | `true` | Stream CLI diagnostics to the job log. Set false for lifecycle and elapsed-time messages only. |
 | `dry-run` | `false` | Validate local configuration without a scan or API key. Does not verify authentication or model access. Requires fail-on-severity: none; use a separate non-required job. |
 | `summary` | `true` | Write a human-readable job summary. |
 | `annotations` | `true` | Emit up to 50 finding annotations. Full findings remain in reports. |
-| `upload-artifacts` | `false` | Upload only validated reports and link the artifact from the job summary. Reports may contain source code and vulnerability details. |
+| `upload-artifacts` | `false` | Upload only validated reports. If the summary input is enabled, the job summary links to the artifact. Reports may contain source code and vulnerability details. |
 | `artifact-name` | `codex-security` | Report artifact name; choose distinct names for matrix jobs and multiple invocations. |
 | `retention-days` | `7` | Artifact retention, 1–90 days (subject to repository limits). |
 

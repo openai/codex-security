@@ -26,11 +26,12 @@ async function main(): Promise<number> {
       console.log(
         `Usage: node validate.mjs --output PATH [--mode vulnerable|repaired]
 
-Run the local HTTP validation test and save the evidence.
+Test invoice ownership over loopback HTTP and save the JSON evidence. No model
+access or sign-in is required.
 
 Options:
   --output PATH  Write the JSON evidence to PATH (required)
-  --mode MODE    Test the vulnerable or repaired fixture (default: vulnerable)
+  --mode MODE    Test the vulnerable or repaired app (default: vulnerable)
   -h, --help     Show this help`,
       );
       return 0;

@@ -97,10 +97,10 @@ Open `evals/standard-time-budget/reports/run-*/summary.json` for the paired comp
   semantic output, grading, usage, elapsed time, and exact failure text.
 - `runs.json` and `summary.json`: all attempts and the paired comparison.
 
-Elapsed time is monotonic and includes SDK setup, investigation, finalization,
-scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
-A canonical scan that misses a bug still completed successfully. The runner
-exits nonzero for execution failures, not low recall.
+Elapsed time uses a monotonic clock and includes SDK setup, investigation,
+finalization, scan archival, cleanup, and grading, but not subsequent evaluator
+JSON writing. A scan can complete successfully while missing a seeded bug. The
+runner exits nonzero for execution failures, not low recall.
 
 Automatic recall uses a finite set of accepted CWEs and source locations for
 each case. A `root_control` or `sink` location needs authentic source evidence.

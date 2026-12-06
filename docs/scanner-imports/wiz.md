@@ -158,7 +158,7 @@ original meanings.
 
 ## Convert CSV reports
 
-For SAST and repository-secret CSV, including gzipped CSV, map the actual
+For SAST, repository-secret, or IaC CSV, including gzipped CSV, map the actual
 column headers to normalized JSONL. Preserve each original row in
 `evidence.source_data` and set `evidence.details.kind` and
 `evidence.details.repository.url` after verifying the repository. Use the same

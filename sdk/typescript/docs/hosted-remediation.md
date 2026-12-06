@@ -65,14 +65,15 @@ verification are separate operations.
 Set `verificationMode: "static"` to review attack paths, bypasses, and legitimate
 behavior from source and diffs, without installing dependencies or executing
 builds, tests, reproducers, or the application. Select it for both `patch` and
-`verify` requests when both stages should be static. Use `"standard"` (the default) when runtime checks are appropriate.
+`verify` requests when both stages should be static. Use `"standard"` (the
+default) when runtime checks are appropriate.
 
-Static mode treats validation instructions as source-review questions. Missing
-runtime tooling alone is not a blocker; material proof gaps still produce
-`blocked` or `inconclusive`. Results must cite source evidence and state that
-runtime checks were not performed. Hosts should retain and display the selected
-mode with each attempt. This is an assessment policy; sandbox permissions remain
-unchanged and do not enforce the static scope.
+In static mode, treat validation instructions as questions to answer from source.
+Missing runtime tooling alone is not a blocker, but a material proof gap still
+requires `blocked` or `inconclusive`. Cite source evidence in the result and say
+that runtime checks were not performed. Retain and display the selected mode
+with each attempt. Static mode sets an assessment policy; it does not change
+sandbox permissions or enforce the scope itself.
 
 The executor receives one request with a unique `requestId`, operation,
 repository/revision, identity, finding ID, prompt, model, reasoning effort,

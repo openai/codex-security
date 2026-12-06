@@ -378,14 +378,12 @@ within the downstream resolver's 60-second completion wait. Progress-reporting
 failures do not block publication; workflow results remain authoritative.
 
 Monitor all three workflows and the final status in `node-github-release`.
-The automated release is complete when npm and GitHub publication, exact-version
-install checks, and applicable Action and container publication have succeeded.
-The final job summarizes each result and identifies Marketplace publication as a
-separate step. A successful workflow does not confirm a Marketplace listing.
-
-The npm package and CLI GitHub release become public before the installation and
-Action and container checks finish. Use the final workflow result before
-announcing that the automated release is complete.
+The npm package and CLI GitHub release become public before the installation,
+Action, and container checks finish. Announce the automated release as complete
+only after npm and GitHub publication, exact-version installation checks, and
+applicable Action and container publication have all succeeded. The final job
+summarizes each result. Marketplace publication is a separate step; a successful
+workflow does not confirm a Marketplace listing.
 
 For new scanner releases, `node-github-release` publishes the matching Action
 before starting the Debian and Wolfi builders. The Action distribution records
