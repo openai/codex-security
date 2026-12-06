@@ -379,3 +379,22 @@ test("resuming claims its new generation and retains the saved settings", async 
   assert.equal(claim.acquired, true);
   assert.equal(claim.run.coordinatorGeneration, 3);
 });
+
+test("a delayed interruption read retains the lease acquired by resume", async () => {
+  const interrupted = Promise.withResolvers<ReturnType<typeof state>>();
+  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+    if (args[0] === "get-deep-scan") return interrupted.promise;
+    return {
+      ...state({ coordinatorGeneration: 3 }),
+      startDisposition: "joined",
+      coordinatorDisposition: "claimed",
+    };
+  });
+  const previous = store.get(scanId, lease.threadId);
+  await store.begin(begin);
+  interrupted.resolve(
+    state({ coordinatorGeneration: 2, status: "interrupted" }),
+  );
+  await previous;
+  assert.equal(store.coordinatorGeneration(scanId), 3);
+});

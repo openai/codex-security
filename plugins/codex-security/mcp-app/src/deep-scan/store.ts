@@ -243,11 +243,12 @@ export class WorkbenchDeepScanStore {
     );
     const generation =
       this.coordinatorLeases.get(scanId)?.run.coordinatorGeneration;
+    if (generation === undefined) return run;
+    // Reads run concurrently with begin/claim and can return a pre-resume snapshot.
+    const observed = run.coordinatorGeneration ?? generation;
     if (
-      run.status !== "running" ||
-      (generation !== undefined &&
-        run.coordinatorGeneration !== undefined &&
-        run.coordinatorGeneration > generation)
+      observed > generation ||
+      (observed === generation && run.status !== "running")
     ) {
       this.coordinatorLeases.delete(scanId);
     }

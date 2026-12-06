@@ -971,6 +971,13 @@ def test_usage_limit_pause_rejects_changed_target_on_resume(tmp_path: Path) -> N
 def test_parent_failure_terminates_a_paused_deep_scan(tmp_path: Path) -> None:
     deep = start_target_scan(tmp_path)
     deep.command("fail-deep-scan", "--deep-status", "usage_limit", "--message", "Quota exceeded.")
+    paused = deep.read("thread-deep-scan")
+    assert deep.command("get-scan")["deepScanInterruption"] == "Quota exceeded."
+    cleanup = deep.command(
+        "fail-scan", "--preserve-deep-interruption", "--message", "Owner session failed."
+    )
+    assert cleanup["deepScanInterruption"] == "Quota exceeded."
+    assert deep.read("thread-deep-scan") == paused
     deep.command("fail-scan", "--message", "Owner session failed.")
     run = deep.read("thread-deep-scan")
     assert run["status"] == "failed"

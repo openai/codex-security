@@ -21,9 +21,11 @@ import type { JsonObject } from "../src/config.js";
 const { temporaryDirectory, cleanup } = createApiTestFixtures();
 afterEach(cleanup);
 
-test.each([true, false])(
-  "quota interruption keeps the scan resumable and skips follow-ups (direct: %p)",
-  async (direct) => {
+test.each(["direct", "owner", "locked owner read"] as const)(
+  "quota interruption keeps the scan resumable and skips follow-ups (%s)",
+  async (caller) => {
+    const direct = caller === "direct";
+    const locked = caller === "locked owner read";
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const codexHome = join(root, "codex-home");
@@ -60,22 +62,22 @@ test.each([true, false])(
         },
         runWorkbench: async (_options, args, input): Promise<JsonObject> => {
           commands.push(args[0]!);
-          if (args[0] === "get-scan")
+          if (args[0] === "get-scan") {
+            if (locked) throw new Error("database is locked");
             return {
+              deepScanInterruption: diagnostic,
               scan: {
                 mode: "deep",
                 continuationThreadId: "owner",
                 progress: { status: "running" },
               },
             };
-          if (args[0] === "get-deep-scan")
-            return {
-              deepScan: {
-                status: "interrupted",
-                resumeAvailable: true,
-                error: diagnostic,
-              },
-            };
+          }
+          if (
+            args[0] === "fail-scan" &&
+            args.includes("--preserve-deep-interruption")
+          )
+            return { deepScanInterruption: diagnostic };
           return mockWorkbench(args, input);
         },
       },
@@ -92,7 +94,7 @@ test.each([true, false])(
       expect((failure as Error).message).toContain(
         "scans resume scan_example_001",
       );
-      expect(commands).not.toContain("fail-scan");
+      expect(commands.includes("fail-scan")).toBe(locked);
       expect(commands).not.toContain("complete-scan");
       expect(followUp).not.toHaveBeenCalled();
     } finally {

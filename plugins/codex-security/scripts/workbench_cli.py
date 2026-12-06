@@ -364,6 +364,9 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     fail_scan.add_argument("--model-thread-id")
     fail_scan.add_argument("--claim-token")
     fail_scan.add_argument("--cost-json")
+    fail_scan.add_argument(
+        "--preserve-deep-interruption", action="store_true", help=argparse.SUPPRESS
+    )
 
     preserve_scan = add_command("preserve-scan-results", "--scan-id")
     preserve_scan.add_argument("--thread-id")

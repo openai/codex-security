@@ -385,6 +385,17 @@ def resumable_interruption(run: sqlite3.Row, scan: sqlite3.Row) -> bool:
     )
 
 
+def interruption_message(connection: sqlite3.Connection, scan: sqlite3.Row) -> str | None:
+    """Read a resumable quota pause without loading the worker artifacts."""
+    if scan["mode"] == "deep" and scan["status"] == "running":
+        run = connection.execute(
+            "SELECT status, error_message FROM deep_scan_runs WHERE scan_id = ?", (scan["id"],)
+        ).fetchone()
+        if run is not None and resumable_interruption(run, scan):
+            return run["error_message"]
+    return None
+
+
 def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
     """Return persisted orchestration state including settings, workers, artifacts, and deduplication inputs.
 

@@ -1254,6 +1254,11 @@ def fail_scan_locked(db: Any, connection: Any, args: Any) -> dict[str, Any]:
             connection.commit()
             record_stopped_scan_usage(db, connection, scan_id, cost_json)
             return db.scan_context(connection, scan["id"])
+        # SDK cleanup can race a quota pause or lose its earlier read.
+        if getattr(args, "preserve_deep_interruption", False):
+            interruption = db.deep_scan.interruption_message(connection, scan)
+            if interruption is not None:
+                return {"deepScanInterruption": interruption}
         message = db.optional_text(args.message)
         if not mark_running_scan_failed(connection, scan_id, message, timestamp):
             raise SystemExit("Only a running scan can be marked failed.")

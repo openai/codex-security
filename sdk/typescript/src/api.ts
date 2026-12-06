@@ -4297,6 +4297,10 @@ export class CodexSecurity {
           return result;
         } catch {}
       }
+      const preserveDeepInterruption =
+        options.mode === "deep" &&
+        !signal.aborted &&
+        !(failure instanceof ScanCostLimitExceededError);
       if (activeScan !== null && scanTurnStatus !== null) {
         try {
           const cleanupOptions = { ...activeScan.options, signal: undefined };
@@ -4320,42 +4324,21 @@ export class CodexSecurity {
                 terminalTurnStatus,
               );
           } else if (
-            isRecord(completedScan) &&
-            completedScan["mode"] === "deep" &&
-            typeof completedScan["continuationThreadId"] === "string" &&
-            !signal.aborted &&
-            !(failure instanceof ScanCostLimitExceededError)
+            preserveDeepInterruption &&
+            typeof saved["deepScanInterruption"] === "string" &&
+            !(failure instanceof DeepScanInterruptedError)
           ) {
-            const savedDeepScan = await workbench(
-              cleanupOptions,
-              workbenchArgs("get-deep-scan", {
-                scanId: activeScan.id,
-                threadId: completedScan["continuationThreadId"],
-              }),
+            const pause = saved["deepScanInterruption"];
+            const turnError = errorMessage(failure);
+            const diagnostic =
+              options.resumeScanId !== undefined && pause !== turnError
+                ? `${turnError}\nSaved Deep Scan interruption: ${pause}`
+                : pause;
+            failure = new DeepScanInterruptedError(
+              diagnostic,
+              activeScan.id,
+              scanDir,
             );
-            const deepScan = savedDeepScan["deepScan"];
-            if (
-              isRecord(deepScan) &&
-              deepScan["status"] === "interrupted" &&
-              deepScan["resumeAvailable"] === true
-            ) {
-              const turnError = errorMessage(failure);
-              const savedError = deepScan["error"];
-              let diagnostic =
-                typeof savedError === "string" ? savedError : turnError;
-              // A resumed owner turn can fail before it reactivates the paused coordinator.
-              if (
-                options.resumeScanId !== undefined &&
-                diagnostic !== turnError
-              ) {
-                diagnostic = `${turnError}\nSaved Deep Scan interruption: ${diagnostic}`;
-              }
-              failure = new DeepScanInterruptedError(
-                diagnostic,
-                activeScan.id,
-                scanDir,
-              );
-            }
           }
         } catch (cleanupError) {
           notifyObserver(
@@ -4413,7 +4396,7 @@ export class CodexSecurity {
           const measured =
             measuredScanCost(snapshot?.measurement ?? latestMeasurement) ??
             snapshot?.cost;
-          await stopRegisteredScan(
+          const pause = await stopRegisteredScan(
             workbench,
             activeScan,
             options,
@@ -4427,7 +4410,14 @@ export class CodexSecurity {
               (failure instanceof ScanCostLimitExceededError
                 ? failure.cost
                 : snapshot?.cost),
+            preserveDeepInterruption,
           );
+          if (pause !== undefined)
+            failure = new DeepScanInterruptedError(
+              pause,
+              activeScan.id,
+              scanDir,
+            );
           activeScan = null;
         } catch {}
       }
@@ -7142,7 +7132,8 @@ async function stopRegisteredScan(
   canceled: boolean,
   error: unknown,
   cost?: Readonly<ScanCost> | ReturnType<typeof measuredScanCost>,
-): Promise<void> {
+  preserveDeepInterruption = false,
+): Promise<string | undefined> {
   const cleanupOptions = { ...activeScan.options, signal: undefined };
   const costArgs = cost ? ["--cost-json", JSON.stringify(cost)] : [];
   if (canceled) {
@@ -7168,13 +7159,31 @@ async function stopRegisteredScan(
         throw cause;
     }
   }
-  const failed = await workbench(cleanupOptions, [
+  const args = [
     "fail-scan",
     "--scan-id",
     activeScan.id,
     `--message=${errorMessage(error)}`,
     ...costArgs,
-  ]);
+  ];
+  const flag = "--preserve-deep-interruption";
+  let failed;
+  try {
+    failed = await workbench(
+      cleanupOptions,
+      preserveDeepInterruption ? [...args, flag] : args,
+    );
+  } catch (cause) {
+    // External workbenches predating quota pauses still accept ordinary cleanup.
+    if (
+      !preserveDeepInterruption ||
+      !errorMessage(cause).includes(`unrecognized arguments: ${flag}`)
+    )
+      throw cause;
+    failed = await workbench(cleanupOptions, args);
+  }
+  if (typeof failed["deepScanInterruption"] === "string")
+    return failed["deepScanInterruption"];
   notifyScanLifecycle(options, failed["scan"], true);
 }
 

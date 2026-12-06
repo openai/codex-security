@@ -2538,6 +2538,9 @@ def scan_context(
         "scan": result,
         "workspace": workspace,
     }
+    interruption = deep_scan.interruption_message(connection, scan)
+    if interruption is not None:
+        context["deepScanInterruption"] = interruption
     scan_dir = Path(scan["scan_dir"])
     if (
         scan["status"] == "running"
