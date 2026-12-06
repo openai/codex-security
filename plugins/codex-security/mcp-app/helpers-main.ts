@@ -1,4 +1,5 @@
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
+export { scanRestorationIdentity } from "./src/scan-read-root.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 export {

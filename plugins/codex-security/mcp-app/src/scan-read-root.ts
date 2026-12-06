@@ -8,7 +8,7 @@ import {
   realpathSync,
   type BigIntStats,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fsPath } from "./helpers/helper-files.js";
 
 const linux = process.platform === "linux";
@@ -18,7 +18,7 @@ const noFollow =
   process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0);
 const fileFlags = constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
 // Linux O_PATH permits traversal through search-only directories.
-const directoryFlags =
+const searchDirectoryFlags =
   (linux ? 0x200000 | noFollow : fileFlags) | constants.O_DIRECTORY;
 const metadata = (path: string) => lstatSync(fsPath(path), { bigint: true });
 const identity = (fd: number) => fstatSync(fd, { bigint: true });
@@ -43,7 +43,10 @@ function heldFile(descriptor: number) {
   };
 }
 
-export function openScanReadRoot(path: string) {
+export function openScanReadRoot(path: string, readable = false) {
+  const directoryFlags = readable
+    ? fileFlags | constants.O_DIRECTORY
+    : searchDirectoryFlags;
   const bytes = fsPath(path);
   const root = metadata(path);
   if (!root.isDirectory()) throw new Error("Expected a scan directory");
@@ -138,4 +141,25 @@ export function openScanReadRoot(path: string) {
       closed = true;
     },
   };
+}
+
+export function scanRestorationIdentity(path: string) {
+  if (
+    (!linux && process.platform !== "darwin") ||
+    !path.isWellFormed() ||
+    resolve(path) !== path
+  )
+    return null;
+  const root = openScanReadRoot(path, true);
+  try {
+    const { dev, ino } = root.verify();
+    // Node's bigint stats can represent unsigned inode numbers as negative.
+    return [
+      path,
+      String(BigInt.asUintN(64, dev)),
+      String(BigInt.asUintN(64, ino)),
+    ];
+  } finally {
+    root.close();
+  }
 }

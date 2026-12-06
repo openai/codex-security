@@ -9,7 +9,7 @@ import type {
   ScanManifest,
 } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
-import { bundledPluginRoot } from "./runtime.js";
+import { bundledPluginRoot } from "./bundled-plugin.js";
 import { safeScopePath as sharedSafeScopePath } from "./contract-values.js";
 export {
   DEFERRED_PATH_LOCATION,
@@ -54,7 +54,7 @@ type LoadContractOptions = {
   signal?: AbortSignal;
 };
 
-async function contractHelper() {
+export async function contractHelper() {
   return (
     await import(
       pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
