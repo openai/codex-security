@@ -126,18 +126,12 @@ def test_parent_candidate_outcome_compares_headless_worker_chronology(
         head = select_checkpoint(result.parent, checkpoint, mtime_ns=300)
         originals.update({path: path.read_bytes() for path in (checkpoint, head)})
     (scan.scan_dir / "findings.json").write_text(json.dumps({"findings": []}))
-    rejection = {
-        **surface,
-        "id": "parent-rejection",
-        "label": "Parent reviewed candidate",
-        "disposition": "rejected",
-        "provenance": {
-            "workerId": worker_id,
-            "attempt": provenance_attempt,
-            "candidateId": candidate,
-            "sourceId": surface["id"],
-        },
-    }
+    rejection = projected_row(
+        worker_id,
+        {**surface, "label": "Parent reviewed candidate", "disposition": "rejected"},
+        "parent-rejection",
+        attempt=provenance_attempt,
+    )
     parent_coverage(
         scan,
         mtime_ns=400 if newer_parent else 200,
