@@ -11,15 +11,15 @@ const request = {
   body: "Verified with a synthetic regression test.",
 };
 
-test("targets the selected review project and recovers its browser URL after a lost create response", async () => {
+test("recovers a closed GitLab merge request in the selected project after a lost create response", async () => {
   const project = "https://forge.example.test/team/subgroup/project.git";
   const url = "https://reviews.example.test/review/42";
   const failure = new Error("Connection closed after creation");
   const pushBranch = mock(async (_branch: string) => {});
-  let existing = "";
+  let closedRequest = "";
   const create = mock(async () => {
     expect(pushBranch).toHaveBeenCalledWith(request.branch);
-    existing = url;
+    closedRequest = url;
     throw failure;
   });
   const publisher = createGitLabPatchPublisher({
@@ -28,9 +28,13 @@ test("targets the selected review project and recovers its browser URL after a l
       expect(command).toBe("glab");
       expect(args[args.indexOf("--repo") + 1]).toBe(project);
       expect(args[args.indexOf("--source-branch") + 1]).toBe(request.branch);
-      if (args[1] === "list") return existing;
+      if (args[1] === "list") {
+        expect(args[args.indexOf("--output") + 1]).toBe("json");
+        return args.includes("--all") ? closedRequest : "";
+      }
       expect(args.slice(0, 2)).toEqual(["mr", "create"]);
       expect(args).toContain("--draft");
+      expect(args).toContain("--yes");
       expect(args[args.indexOf("--head") + 1]).toBe(project);
       expect(args[args.indexOf("--title") + 1]).toBe(request.title);
       expect(args[args.indexOf("--description") + 1]).toContain(request.body);
