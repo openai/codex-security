@@ -9,6 +9,7 @@ import {
   deepScanErrorMessage,
   classifyCodexWorkerError as asError,
   DeepScanNonRetryableError,
+  DraftSubmissionLimitError,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
@@ -22,6 +23,7 @@ import {
 } from "./worker-recovery.js";
 import type {
   CodexWorkerExecutor,
+  CodexWorkerResult,
   CodexWorkerDiagnostic,
   DeepScanClock,
   DeepScanLogger,
@@ -311,7 +313,7 @@ export class DeepScanWorkerRunner {
         const resumePrompt = resumableThreadId
           ? (continuationPrompt ?? transientExecutionContinuation(attempt))
           : undefined;
-        const result = await this.options.executor.run({
+        const execution = this.options.executor.run({
           attemptId,
           workerUsageDirectory: run.workerUsageDirectory,
           kind: "discovery",
@@ -379,6 +381,14 @@ export class DeepScanWorkerRunner {
             });
           },
         });
+        // The writer may have accepted a complete draft before a duplicate
+        // was rejected. Validate it after the stopped process has settled.
+        let submissionError: DraftSubmissionLimitError | undefined;
+        const result = await execution.catch((error): CodexWorkerResult => {
+          if (!(error instanceof DraftSubmissionLimitError)) throw error;
+          submissionError = error;
+          return {};
+        });
         logStarted();
         activeThreadId = result.threadId ?? activeThreadId;
         receipt.threadId = activeThreadId;
@@ -387,7 +397,7 @@ export class DeepScanWorkerRunner {
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(activeThreadId);
         await persistUsage();
-        validationStarted = true;
+        validationStarted = submissionError === undefined;
         // Keep the validation promise boundary so a pending abort can precede acceptance.
         draft = await validateDiscoveryArtifacts(
           artifacts,
@@ -395,6 +405,7 @@ export class DeepScanWorkerRunner {
           scanId,
           run,
         ).catch((validationError) => {
+          if (submissionError) throw submissionError;
           throw withWorkerDiagnostics(validationError, result.diagnostics);
         });
         if (signal.aborted) return await cancel(activeThreadId);

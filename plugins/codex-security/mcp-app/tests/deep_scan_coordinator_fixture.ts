@@ -22,6 +22,7 @@ import { importModule } from "./import-module.ts";
 
 export const {
   DeepScanCoordinator,
+  CodexSdkWorkerExecutor,
   DeepScanCoordinatorRegistry,
   WorkbenchDeepScanStore,
   DeepScanNonRetryableError,
@@ -33,6 +34,7 @@ export const {
   stdin: {
     contents: `
       export * from "./registry.ts";
+      export { CodexSdkWorkerExecutor } from "./executor.ts";
       export { WorkbenchDeepScanStore } from "./store.ts";
       export { codexWorkerTurnError } from "./errors.ts";
       export { recordCodexSecurityWorkerScanDraft } from "../artifact-scan-draft.ts";

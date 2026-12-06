@@ -429,8 +429,10 @@ consecutive unsuccessful workers. Within a worker attempt, the same limit
 counts consecutive failed top-level `record_codex_security_scan_draft` calls
 reported by Codex, including schema, handler and transport errors. Only a
 successful draft resets the count. At the limit, the host interrupts the
-attempt and uses its normal retry policy with saved checkpoints and a fresh
-count. Setting the limit to 1 interrupts on the first rejected draft.
+attempt and validates its saved result. A valid complete draft finishes the
+review. An unfinished review uses the normal retry policy with saved
+checkpoints and a fresh count. Setting the limit to 1 interrupts on the first
+rejected draft.
 
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and

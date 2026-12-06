@@ -6,7 +6,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import {
-  CodexSdkWorkerExecutor,
   fakeCodexFixture,
   temporaryDirectories,
   workerRequest,
@@ -14,6 +13,7 @@ import {
 import { mockWorkerSpawn } from "./deep_scan_cancellation_cases.ts";
 import {
   captureDrafts,
+  CodexSdkWorkerExecutor,
   coordinatorFixture,
   createCoordinator,
   temporaryDirectories as coordinatorDirectories,
@@ -221,7 +221,9 @@ for (const outcome of ["succeeded", "failed", "canceled"] as const) {
           });
           assert.equal(saved.item.status, "completed");
           const events = [saved];
-          if (!complete) {
+          // After the successful retry, malformed duplicate calls hit the limit
+          // again. The validated complete draft should finish the review.
+          if (!complete || outcome === "succeeded") {
             const failure = await submit({ threatModel: "{}" });
             events.push(failure, failure);
           }

@@ -42,6 +42,7 @@ import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
   codexWorkerTurnError,
+  DraftSubmissionLimitError,
   DeepScanNonRetryableError,
 } from "./errors.js";
 import {
@@ -556,7 +557,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                 if (failedSubmissions >= submissionErrorLimit) {
                   const failure: CodexWorkerDiagnostic[] = [];
                   appendItemDiagnostic(failure, item);
-                  const error = new Error(
+                  const error = new DraftSubmissionLimitError(
                     `Deep Scan worker stopped after ${failedSubmissions} consecutive failed draft submissions: ${failure.map(({ message }) => message).join(" ")}`,
                   );
                   // Stop this attempt even if turn.completed is already buffered.
