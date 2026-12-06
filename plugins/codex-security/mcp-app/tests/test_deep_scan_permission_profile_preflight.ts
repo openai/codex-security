@@ -531,39 +531,6 @@ test(async function testStdioFailuresRemainRetryable() {
   }
 });
 
-test(async function testInvalidNativeConfigurationStopsRetries() {
-  const diagnostic =
-    "invalid configuration: invalid type: map, expected a boolean\nin `features`";
-  for (const context of ["worker", "parent"] as const) {
-    await withFakeCodex(
-      {
-        methodErrors: {
-          "config/read": { code: -32603, message: diagnostic },
-        },
-      },
-      async ({ codexPath, cwd, terminatedPath, children }) => {
-        const running =
-          context === "worker"
-            ? preflight(codexPath, cwd)
-            : readDeepScanRuntimeConfig({
-                codexPath,
-                cwd,
-                configOverrides: rawOverrides,
-                context: "parent-config",
-                signal: new AbortController().signal,
-              });
-        await assert.rejects(running, (error: Error) => {
-          assert.equal(error.name, "DeepScanNonRetryableError");
-          assert.ok(error.message.includes(diagnostic));
-          assert.deepEqual(error.cause, { code: -32603, message: diagnostic });
-          return true;
-        });
-        await assertPreflightStopped(children, terminatedPath);
-      },
-    );
-  }
-});
-
 test(async function testUnknownJsonRpcFailuresPreserveNativeDiagnostics() {
   for (const code of [-32602, undefined]) {
     await withFakeCodex(
@@ -594,24 +561,46 @@ test(async function testUnknownJsonRpcFailuresPreserveNativeDiagnostics() {
   }
 });
 
-test(async function testOtherRpcErrorsRemainRetryable() {
-  for (const [method, code, message] of [
-    ["config/read", -32602, "invalid configuration: invalid type: map"],
-    ["config/read", -32603, "transport error: invalid configuration: retry"],
-    ["config/read", -32603, "invalid configuration: remote lookup failed"],
+test(async function testOnlyInvalidConfigTypesStopRetries() {
+  // config/read with `model = 1` in a native config.toml.
+  const invalidType =
+    "invalid configuration: invalid type: integer `1`, expected a string\nin `model`\n";
+  for (const [method, code, message, terminal, caller] of [
+    ["config/read", -32603, invalidType, true],
+    ["config/read", -32603, invalidType, true, "parent"],
+    ["config/read", -32602, invalidType, false],
+    ["config/read", -32603, `transport error: ${invalidType}`, false],
     [
-      "permissionProfile/list",
+      "config/read",
       -32603,
-      "invalid configuration: invalid type: map",
+      "invalid configuration: remote lookup failed",
+      false,
     ],
+    ["permissionProfile/list", -32603, invalidType, false],
   ] as const) {
+    const cause = { code, message };
     await withFakeCodex(
-      { methodErrors: { [method]: { code, message } } },
+      { methodErrors: { [method]: cause } },
       async ({ codexPath, cwd, terminatedPath, children }) => {
-        await assert.rejects(preflight(codexPath, cwd), (error: Error) => {
-          assert.equal(error.name, "Error");
-          if (method === "config/read")
-            assert.ok(error.message.includes(message));
+        const running =
+          caller === "parent"
+            ? readDeepScanRuntimeConfig({
+                codexPath,
+                cwd,
+                configOverrides: rawOverrides,
+                context: "parent-config",
+                signal: new AbortController().signal,
+              })
+            : preflight(codexPath, cwd);
+        await assert.rejects(running, (error: Error) => {
+          assert.equal(
+            error.name,
+            terminal ? "DeepScanNonRetryableError" : "Error",
+          );
+          if (method === "config/read") {
+            assert.ok(error.message.includes(message.trimEnd()));
+            assert.deepEqual(error.cause, cause);
+          }
           return true;
         });
         await assertPreflightStopped(children, terminatedPath);
