@@ -356,13 +356,14 @@ def bounded_json_text(value: str, maximum_bytes: int) -> str:
     excess = json_size(prefix) - maximum_bytes
     if excess <= 0:
         return prefix
-    # The first capacity // 12 characters fit. Each removed character can
-    # save at most 12 bytes, so discard at least ceil(excess / 12) from the end.
+    # Removing k characters saves between k and 12*k bytes. When the
+    # excess is small this bounds the search to the tail of the prefix.
+    lower = max(capacity // 12, len(prefix) - excess)
     upper = len(prefix) - (excess + 11) // 12
-    end = bisect_right(
-        range(upper + 1), maximum_bytes, lo=capacity // 12 + 1, key=lambda n: json_size(prefix[:n])
+    length = bisect_right(
+        range(1, upper + 1), maximum_bytes, lo=lower, key=lambda n: json_size(prefix[:n])
     )
-    return prefix[: end - 1]
+    return prefix[:length]
 
 
 if __name__ == "__main__":
