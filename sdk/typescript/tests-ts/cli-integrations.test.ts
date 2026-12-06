@@ -49,6 +49,8 @@ async function isolatedCli(root: string, environment: NodeJS.ProcessEnv = {}) {
     project,
     env,
     run: (...args: string[]) => runFrom(project, env, ...args),
+    inSubprocess: (name: string) =>
+      runTestInSubprocess(import.meta.path, name, env, project),
   };
 }
 
@@ -276,12 +278,11 @@ describe("integration command dispatch", () => {
     expect(await readdir(home)).toEqual([]);
   });
 
-  const launchers =
-    "MCP registration preserves HTTP URLs and literal launcher arguments";
+  const launchers = "MCP registration preserves the selected launcher";
   test(launchers, async () => {
     await using temp = await scopedTemporaryDirectory("cli-mcp-launcher-");
-    const { project, env } = await isolatedCli(temp.path);
-    if (runTestInSubprocess(import.meta.path, launchers, env, project)) return;
+    const isolated = await isolatedCli(temp.path);
+    if (isolated.inSubprocess(launchers)) return;
     const home = homedir();
     const { expectCliExit } = await import("./support/cli-expect.js");
     const executable = String.raw`C:\Program Files\tool's "server".exe`;
@@ -360,15 +361,7 @@ describe("integration command dispatch", () => {
   test(grouping, async () => {
     await using temp = await scopedTemporaryDirectory("cli-skill-grouping-");
     const isolated = await isolatedCli(temp.path);
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        grouping,
-        isolated.env,
-        isolated.project,
-      )
-    )
-      return;
+    if (isolated.inSubprocess(grouping)) return;
     const project = process.cwd();
     const home = homedir();
     const { main } = await import("../src/cli.js");
