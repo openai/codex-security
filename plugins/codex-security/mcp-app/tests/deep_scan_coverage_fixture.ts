@@ -460,3 +460,10 @@ export async function publishCoverageFixture(
     terminal,
   };
 }
+
+export {
+  createScanArtifactContext,
+  DeepScanCoordinator,
+  recordCodexSecurityScanDraftViaWorkbench,
+  WorkbenchDeepScanStore,
+};

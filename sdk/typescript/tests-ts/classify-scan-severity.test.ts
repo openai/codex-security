@@ -35,7 +35,7 @@ import {
 } from "../src/publication.js";
 import { publishScanInternal } from "../src/publish.js";
 import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
-import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
+import { copyScanForResealing, PLUGIN_ROOT } from "./plugin-root.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -48,7 +48,7 @@ afterEach(cleanup);
 
 async function writeScanArtifacts(root: string, scanId?: string) {
   const scanDirectory = join(root, "scan");
-  await copyCompletedScanFixture(scanDirectory);
+  await copyScanForResealing(scanDirectory);
   if (process.platform !== "win32") await chmod(scanDirectory, 0o700);
   const manifest = JSON.parse(
     await readFile(join(scanDirectory, "scan-manifest.json"), "utf8"),

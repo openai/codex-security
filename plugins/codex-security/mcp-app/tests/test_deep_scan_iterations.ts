@@ -237,6 +237,9 @@ test("only dispatched comparisons create worker usage receipts", async () => {
   const reports = ["A", "B", "C"].map((title) => ({
     ...base,
     title,
+    codeEvidence: [
+      { ...base.codeEvidence![0], path: title + ".py", code: title },
+    ],
     remediation: (title === "A" ? "🔧" : "x").repeat(350_000),
   }));
   const pairs: string[][] = [];
@@ -452,6 +455,7 @@ test("a repair needs its own evidence index and a cited file in each report", as
   const independent = {
     ...base,
     title: "Separate caller",
+    codeEvidence: [],
     locations: caller.locations,
   };
   const missing = { ...base, title: "Missing evidence" };
@@ -512,8 +516,8 @@ test("the model sees validated attack paths, excludes suggested fixes as evidenc
   const second = {
     ...alias,
     locations: [site("fixture.py", "root_control"), site("db.py", "sink")],
-    validation: { summary: "Verified dispatch." },
-    attackPath: { steps: ["Dispatch calls the helper."] },
+    validation: { ...first.validation, summary: "Verified dispatch." },
+    attackPath: { ...first.attackPath, steps: ["Dispatch calls the helper."] },
   };
   const result = empty();
   await merge(

@@ -1,3 +1,4 @@
+import { completedFindingEvidence } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
 import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
@@ -315,14 +316,21 @@ for (const [fileScope, localReceipt] of [
             ref,
             "Unrelated local evidence\n",
           );
-        await saveScanDraftCheckpoint(
-          {
-            ...request.artifactContext,
-            scanId: fixture.run.scanId,
-            repoRoot: fixture.run.targetPath,
-          },
-          legacy.checkpoint,
+        const context = {
+          ...request.artifactContext,
+          scanId: fixture.run.scanId,
+          repoRoot: fixture.run.targetPath,
+        };
+        await saveScanDraftCheckpoint(context, legacy.checkpoint);
+        const retained = legacy.result.findings[0];
+        Object.assign(
+          retained,
+          completedFindingEvidence(retained.locations[0].path),
         );
+        await saveScanDraftCheckpoint(context, {
+          ...legacy.checkpoint,
+          findings: [retained, ...legacy.checkpoint.findings.slice(1)],
+        });
         await writeFile(
           path.join(request.workingDirectory, "result.json"),
           JSON.stringify(legacy.result),

@@ -5,7 +5,11 @@ import {
   recoverAndFinalize,
   dateDraftFiles,
 } from "./scan-identity-recovery-fixture.ts";
-import { apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
+import {
+  apiSurface,
+  reviewSurface,
+  completedFindingEvidence,
+} from "./scan-draft-fixture.ts";
 import { fixturePython } from "./support/python.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import assert from "node:assert/strict";
@@ -42,6 +46,7 @@ const close = (id: string, reason = "Review completed.") => ({ id, reason });
 
 const findingFor = (candidateId: string) =>
   finding("Synthetic review finding", {
+    ...completedFindingEvidence("src/example.py"),
     provenance: { source: "local_plugin", candidateId },
   });
 
@@ -1915,6 +1920,7 @@ for (const malformed of ["sourceFindingIds", "sourceFindings"]) {
     });
     const reported = {
       ...old,
+      ...completedFindingEvidence(old.locations[0]!.path),
       provenance: { source: "local_plugin", candidateId: "review" },
     };
     const input = f.findingsDraft([reported], { complete: true });

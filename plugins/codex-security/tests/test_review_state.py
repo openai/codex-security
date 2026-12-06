@@ -15,13 +15,12 @@ history = load_script("workbench_scan_history")
 
 def test_results_without_coverage_file(tmp_path: Path) -> None:
     scan_dir = (tmp_path / "scan").resolve()
-    example = Path(__file__).resolve().parents[1] / "examples" / "legacy-completed-scan"
+    example = Path(__file__).resolve().parents[1] / "examples" / "completed-scan"
     shutil.copytree(example, scan_dir)
     manifest = json.loads((scan_dir / "scan-manifest.json").read_text())
-    state = json.loads((scan_dir / "coverage.json").read_text())
     scan = manifest["scan"]
-    for key in ("coverageRef", "artifacts", "sealedAt"):
-        scan.pop(key)
+    state = finalizer.review_state(scan)
+    scan.pop("artifacts")
     state["explicitExclusions"] = [{"pattern": "vendor", "reason": "External code"}]
     state["openQuestions"] = ["Which runtime controls apply?"]
     state["surfaces"] = [
@@ -39,7 +38,6 @@ def test_results_without_coverage_file(tmp_path: Path) -> None:
     scan["mode"] = state["mode"]
     scan["reviewState"] = state
     (scan_dir / "scan-manifest.json").write_text(json.dumps(manifest))
-    (scan_dir / "coverage.json").unlink()
 
     finalizer.finalize_scan(scan_dir)
     result = validator.validate_contract(scan_dir)

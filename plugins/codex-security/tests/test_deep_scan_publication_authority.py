@@ -17,7 +17,7 @@ def stage_accepted_aggregate(scan, workflow="deep-security-scan/v1", *, generati
     result = scan.add_worker()
     with scan.connection:
         scan.connection.execute(
-            "UPDATE deep_scan_runs SET workflow_version = ?, coordinator_generation = ?, status='running' WHERE scan_id=?",
+            "UPDATE deep_scan_runs SET workflow_version = ?, coordinator_generation = ?, status='running', completed_at=NULL WHERE scan_id=?",
             (workflow, generation or 1, scan.scan_id),
         )
         scan.connection.execute(

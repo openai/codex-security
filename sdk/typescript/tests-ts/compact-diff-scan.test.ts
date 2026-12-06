@@ -201,6 +201,8 @@ const openQuestions = [
 ];
 const coverageNote =
   "The handler does not grant access to another caller's state (src/handler.py:1).";
+const archiveWrite =
+  "destination = output_dir / entry.name\ndestination.write_bytes(entry.content)";
 const finding = {
   ruleId: "path-traversal.archive-extraction",
   title: "Unsafe archive extraction",
@@ -211,7 +213,27 @@ const finding = {
     rationale: "Source evidence establishes reachability.",
   },
   taxonomy: { category: "path-traversal", cwe: ["CWE-22"] },
-  locations: [{ path: "src/handler.py", startLine: 1 }],
+  locations: [{ path: "src/handler.py", startLine: 2, endLine: 3 }],
+  codeEvidence: [
+    {
+      id: "archive-write",
+      label: "Unchecked archive destination",
+      path: "src/handler.py",
+      startLine: 2,
+      endLine: 3,
+      code: archiveWrite,
+      explanation: "The entry name reaches the write without containment.",
+    },
+  ],
+  rootCause: "The extractor does not check the joined destination path.",
+  validation: {
+    method: "source review",
+    summary: "An archive entry can escape the extraction root.",
+    evidence: ["The write uses the entry name without a containment check."],
+  },
+  attackPath: {
+    dataflow: "archive entry name -> destination path -> filesystem write",
+  },
   remediation: "Validate each output path before writing.",
   provenance: { source: "local_plugin" },
 };
@@ -231,7 +253,7 @@ test.each(["object", "Markdown"])(
     writeSource(repository, "src/handler.py", "value = 1\n");
     const baseRevision = commit(repository, "base");
     rmSync(join(repository, "src/guard.py"));
-    writeSource(repository, "src/handler.py", "value = 2\n");
+    writeSource(repository, "src/handler.py", `value = 2\n${archiveWrite}\n`);
     const headRevision = commit(repository, "changed");
     await using client = await startMcp(root);
     const { call, tool } = client;

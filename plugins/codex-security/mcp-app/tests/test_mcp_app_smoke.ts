@@ -534,7 +534,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   );
   assert.match(
     description(completeScan),
-    /If it fails, surface the exact error and stop the current response/,
+    /repair the same scan and retry.*For other failures, surface the exact error and stop the current response/,
   );
   assert.match(description(failScan), /terminal/);
   assert.match(description(failScan), /unrecoverable/);

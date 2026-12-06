@@ -1703,3 +1703,40 @@ test(testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead);
 test(testStaleMutationObservesReplacement);
 test(testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence);
 test(testTerminalFailureStopsDispatchBeforeWorkerShutdown);
+
+async function testIncompleteEvidenceRetriesBeforePublication() {
+  const { fixture, store } = await coordinatorFixture();
+  const executor = new FakeExecutor({ discoveryCandidateId: "candidate-1" });
+  const run = executor.run.bind(executor);
+  let rejected = false;
+  executor.run = async (request) => {
+    const result = await run(request);
+    if (!rejected) {
+      rejected = true;
+      const output = path.join(request.artifactContext!.root, "result.json");
+      const draft = await readJson(output);
+      delete draft.findings[0].validation;
+      await writeJson(output, draft);
+    }
+    return result;
+  };
+  const { drafts: completedDrafts, onComplete } = captureDrafts();
+  const terminal = await runCoordinator(fixture, store, executor, {
+    retryDelaysMs: [1],
+    onComplete,
+  });
+  assert.equal(terminal?.status, "succeeded", terminal?.error);
+  assert.equal(executor.discoveryCalls, 2);
+  assert.ok(
+    store.workerUpdates.some(
+      (update) =>
+        update.kind === "discovery" &&
+        update.error?.includes("validation.method"),
+    ),
+  );
+  assert.equal(completedDrafts.length, 1);
+  assert.ok(completedDrafts[0].findings[0].validation);
+  assert.equal(store.finishCalls.length, 1);
+}
+
+test(testIncompleteEvidenceRetriesBeforePublication);

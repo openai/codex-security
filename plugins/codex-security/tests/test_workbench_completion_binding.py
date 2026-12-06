@@ -1223,3 +1223,158 @@ def test_completion_recovers_malformed_hardening_portfolios(draft, hardening):
     assert warning.startswith("Skipped malformed hardening portfolio:")
     assert "../outside.md" not in warning
     assert "hardening" not in draft.manifest()
+
+
+@pytest.mark.parametrize(
+    ("draft", "field"),
+    [
+        ("standard", "codeEvidence"),
+        ("standard", "rootCause"),
+        ("standard", "attackPath.dataflow"),
+        ("deep", "validation.method"),
+        ("deep", "validation.summary"),
+        ("deep", "validation.evidenceRefs"),
+    ],
+    indirect=["draft"],
+)
+def test_completion_requires_evidence_and_keeps_the_scan_repairable(draft, field):
+    complete = draft.findings()[0]
+    finding = copy.deepcopy(complete)
+    owner = finding
+    *parents, key = field.split(".")
+    for parent in parents:
+        owner = owner[parent]
+    owner.pop(key)
+    if field == "codeEvidence":
+        for section in ("rootCause", "validation", "attackPath"):
+            finding[section].pop("evidenceRefs", None)
+    draft.set_findings(finding)
+    draft.reject_without_writes(field.removesuffix(".evidenceRefs"))
+    draft.set_findings(complete)
+    assert draft.run()["progress"]["status"] == "complete"
+
+
+def discovery_draft(draft):
+    return {
+        "manifest": draft.read("scan-manifest"),
+        "findings": draft.read("findings"),
+        "reviewState": draft.coverage(),
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("codeEvidence", None),
+        ("rootCause", None),
+        ("rootCause", "\ufeff"),
+        ("attackPath", None),
+        ("validation", None),
+        ("attackPath.dataflow", {"summary": " \t"}),
+        ("validation.evidence", " "),
+        ("validation.evidence", [" "]),
+        ("validation.evidenceRefs", [" "]),
+    ],
+)
+def test_discovery_handoff_requires_evidence_before_acceptance(draft, field, replacement) -> None:
+    state_dir, scan_id, scan_dir = draft.state, draft.scan_id, draft.directory
+    documents = discovery_draft(draft)
+    scan = documents["manifest"]["scan"]
+    scan["scope"]["validationMode"] = "custom_pending"
+    scan["complete"] = False
+    finding = documents["findings"]["findings"][0]
+    *parents, key = field.split(".")
+    owner = finding
+    for parent in parents:
+        owner = owner[parent]
+    original = owner.copy()
+    owner.pop(key, None)
+    if replacement is not None:
+        owner[key] = replacement
+    if field == "validation.evidence":
+        owner.pop("evidenceRefs", None)
+    elif field == "validation.evidenceRefs":
+        owner.pop("evidence", None)
+    drafts = scan_dir / "drafts"
+    drafts.mkdir(exist_ok=True)
+    staged = drafts / f"{uuid.uuid4()}.json"
+    staged.write_text(json.dumps(documents))
+    args = ("write-scan-draft", "--scan-id", scan_id, "--draft-path", str(staged))
+    assert run_workbench(state_dir, *args)["status"] == "draft_written"
+    names = ("scan-manifest.json", "findings.json", "checkpoint-head.json")
+    before = {name: (scan_dir / name).read_bytes() for name in names}
+
+    if replacement is None:
+        scan["complete"] = True
+    else:
+        scan.pop("complete")
+    staged.write_text(json.dumps(documents))
+    rejected = run_workbench(state_dir, *args, check=False)
+    assert rejected["returncode"] != 0
+    assert field.removesuffix(".evidence").removesuffix(".evidenceRefs") in rejected["stderr"]
+    assert {name: (scan_dir / name).read_bytes() for name in names} == before
+    assert get_scan(state_dir, scan_id)["scan"]["progress"]["status"] == "running"
+
+    owner.clear()
+    owner.update(original)
+    staged.write_text(json.dumps(documents))
+    assert run_workbench(state_dir, *args)["status"] == "draft_written"
+    assert "artifacts" not in json.loads((scan_dir / "scan-manifest.json").read_text())["scan"]
+
+
+@pytest.mark.parametrize(
+    ("recipe", "custom_pending", "accepted"),
+    [
+        ("standard", True, False),
+        ("diff", True, False),
+        ("custom", False, False),
+        ("custom", True, True),
+    ],
+)
+def test_sdk_discovery_handoff_uses_registered_validation_mode(
+    tmp_path: Path, recipe: str, custom_pending: bool, accepted: bool
+) -> None:
+    if recipe == "diff":
+        fixture, _ = _diff_draft(tmp_path, "range")
+    else:
+        target = tmp_path / "target"
+        target.mkdir()
+        state_dir, scan_dir = tmp_path / "state", tmp_path / "scan"
+        scan = register_cli_scan(
+            state_dir,
+            target,
+            scan_dir,
+            recipe_fields={"validationMode": "custom"} if recipe == "custom" else {},
+        )
+        write_completed_contract(scan_dir, scan["scanId"], target)
+
+        fixture = Draft(state_dir, scan["scanId"], scan_dir)
+    draft = discovery_draft(fixture)
+    if custom_pending:
+        draft["manifest"]["scan"]["scope"]["validationMode"] = "custom_pending"
+    del draft["findings"]["findings"][0]["validation"]
+    staged = fixture.directory / "drafts" / f"{uuid.uuid4()}.json"
+    staged.parent.mkdir(exist_ok=True)
+    staged.write_text(json.dumps(draft))
+    result = run_workbench(
+        fixture.state,
+        "write-scan-draft",
+        "--scan-id",
+        fixture.scan_id,
+        "--draft-path",
+        str(staged),
+        check=False,
+    )
+    assert (result["returncode"] == 0) is accepted, result["stderr"]
+    if not accepted:
+        assert "validation" in result["stderr"]
+
+
+def test_stopped_scan_preserves_findings_with_incomplete_evidence(draft):
+    finding = draft.findings()[0]
+    for key in ("codeEvidence", "rootCause", "validation", "attackPath"):
+        finding.pop(key)
+    draft.set_findings(finding)
+    assert draft.stop()["findingCount"] == 1
+    retained = draft.findings()[0]
+    assert all(retained[key] == value for key, value in finding.items())

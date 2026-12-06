@@ -1054,3 +1054,45 @@ test("only the live continuation can read and update a deep scan's saved invento
   assert.equal(await readFile(ledger, "utf8"), saved);
   assert.equal(await readFile(inventory, "utf8"), originalInventory);
 });
+
+test("a plugin-owned draft can checkpoint missing validation and repair it before completion", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  await writeFile(path.join(repo, fixtureFile), "return request.value\n");
+  const { claim, scanDir } = await startAppScan(tools, {
+    targetPath: repo,
+    scope: ".",
+    mode: "standard",
+  });
+  const report = finding("custom-discovery", fixtureFile);
+  const checkpoint = {
+    ...claim,
+    scope: { validationMode: "custom_pending" },
+    findings: [{ ...report, validation: undefined }],
+    reviewState: {
+      surfaces: [
+        {
+          id: "surface-custom",
+          label: "Request output",
+          disposition: "reported",
+        },
+      ],
+      explicitExclusions: [],
+      deferred: [],
+    },
+  };
+  await tools.call(recordDraft, { ...checkpoint, complete: false });
+  const before = await snapshotScanDraft(scanDir);
+  for (const complete of [true, undefined])
+    await tools.reject(recordDraft, { ...checkpoint, complete }, /validation/);
+  assert.deepEqual(await snapshotScanDraft(scanDir), before);
+  await tools.call(recordDraft, {
+    ...checkpoint,
+    scope: {},
+    findings: [report],
+  });
+  assert.deepEqual(
+    (await readJson(scanDir, "findings.json")).findings[0].validation,
+    report.validation,
+  );
+});
