@@ -33,6 +33,10 @@ def test_schema_patterns_preserve_literal_dollars_and_partial_matches(pattern: s
     FINALIZER._validate_schema_node("$\n", {"pattern": pattern}, "value")
 
 
-def test_schema_pattern_end_anchor_inside_alternation() -> None:
+@pytest.mark.parametrize(
+    ("pattern", "value"),
+    [(r"digest$|other", "digest\n"), (r"^artifacts/.+$", "artifacts/a\u2028b")],
+)
+def test_schema_pattern_line_terminators(pattern: str, value: str) -> None:
     with pytest.raises(FINALIZER.ContractError, match="schema pattern"):
-        FINALIZER._validate_schema_node("digest\n", {"pattern": r"digest$|other"}, "value")
+        FINALIZER._validate_schema_node(value, {"pattern": pattern}, "value")

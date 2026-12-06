@@ -42,11 +42,7 @@ const candidateId = z
   .string()
   .min(1)
   .max(512)
-  .regex(
-    new RegExp(
-      "^(?!\\.{1,2}$)(?!.*[\\u0000-\\u001f\\u007f])(?=.*\\S)[^/\\\\]+$",
-    ),
-  );
+  .regex(/^(?!\.{1,2}$)(?=.*\S)[^/\\\u0000-\u001f\u007f]+$/);
 
 const page = z.strictObject({
   cursor: z.string().regex(new RegExp("^(?:0|[1-9][0-9]*)$")).optional(),

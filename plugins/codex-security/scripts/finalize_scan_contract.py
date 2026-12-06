@@ -2100,9 +2100,10 @@ def _resolve_schema_reference(
 
 @cache
 def _schema_pattern(pattern: str) -> re.Pattern[str]:
-    # JSON Schema uses ECMAScript's strict end anchor. Preserve escaped tokens and classes.
-    tokens = r"(\\.|\[(?:\\.|[^\]\\])*\])|\$"
-    return re.compile(re.sub(tokens, lambda match: match[1] or r"\Z", pattern))
+    # Match ECMAScript line terminators and end anchors outside escapes and character classes.
+    tokens = r"\\.|\[(?:\\.|[^\]\\])*\]|[.$]"
+    replacements = {".": r"[^\r\n\u2028\u2029]", "$": r"\Z"}
+    return re.compile(re.sub(tokens, lambda match: replacements.get(match[0], match[0]), pattern))
 
 
 def _matches_sealed_path_exclusion(value: str, one_of: Any) -> bool:
