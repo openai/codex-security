@@ -347,7 +347,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     // declared Word namespace can make a run hidden.
     const parser = new SaxesParser({
       xmlns: true,
-      resolvePrefix: (prefix) => prefix,
+      resolvePrefix: (prefix: string) => prefix,
     });
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
