@@ -7293,7 +7293,7 @@ export async function main(
               await writeCliOutput(
                 output,
                 [
-                  `Supplemental validation ${status} (${items.length} findings).`,
+                  `Supplemental validation ${status} (${formatItemCount(items.length, "finding")}).`,
                   ...(results.length > 1 ? [validationSummary(results)] : []),
                   ...results.map(
                     (result, index) =>
@@ -12992,7 +12992,7 @@ async function executeScan(
           stopPresentation();
           try {
             progress?.stage(
-              `Validating ${validationInputs.length} scan findings`,
+              `Validating ${formatItemCount(validationInputs.length, "scan finding")}`,
             );
           } catch {}
           try {
