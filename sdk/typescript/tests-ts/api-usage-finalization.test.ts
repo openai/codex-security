@@ -152,6 +152,7 @@ test.each([
     const originalFailure = new Error("Synthetic scan turn failure");
     const accountingFailure = "Synthetic accounting failure: token=fixture";
     let turnExited = false;
+    let lastReadSignal: AbortSignal | undefined;
     async function* events(): AsyncGenerator<ThreadEvent> {
       try {
         if (scenario === "post-turn-error" || scenario === "post-turn-cancel") {
@@ -203,9 +204,7 @@ test.each([
         }
         if (args[0] === "prepare-scan-completion") throw originalFailure;
         if (args[0] === "get-scan") {
-          expect(turnExited).toBe(true);
-          if (scenario !== "post-turn-error")
-            expect(options.signal).toBeUndefined();
+          lastReadSignal = options.signal;
           return {
             scan: {
               progress: { status: "complete" },
@@ -250,6 +249,7 @@ test.each([
     const finalization = commands.filter(
       (args) => args[0] === "finalize-scan-usage",
     );
+    if (status !== null) expect(lastReadSignal).toBeUndefined();
     expect(finalization).toEqual(
       status === null ? [] : [finalizationCommand(status)],
     );

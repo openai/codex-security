@@ -75,21 +75,24 @@ async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
   const after: Record<string, () => Promise<void>> = {};
   const calls: string[] = [];
   let scanId: string;
-  let finished = false;
+  let publicationInterrupted = false;
   workbench.root = join(root, "scans");
-  workbench.run = async (args: string[]) => {
+  workbench.run = async (...parameters: Parameters<typeof run>) => {
+    const [args, , options] = parameters;
+    if (options?.operation === "select_finalization") return run(...parameters);
     const cmd = args[0];
     calls.push(cmd);
+    // Failed publication leaves the parent running after terminal discovery.
+    if (stage === "cleanup" && cmd === "complete-scan") {
+      publicationInterrupted = true;
+      throw new Error("publication interrupted");
+    }
     await before[cmd]?.();
-    const result = await run(args);
+    const result = await run(...parameters);
     if (cmd === "begin-deep-scan") scanId = result.deepScan.scanId;
-    if (cmd === "finish-deep-scan") finished = true;
-    if (
-      finished &&
-      ((stage === "finish" && cmd === "finish-deep-scan") ||
-        (stage === "cleanup" && cmd === "get-deep-scan"))
-    ) {
-      finished = false;
+    if (stage === "finish" && cmd === "finish-deep-scan") await held.pause();
+    if (publicationInterrupted && cmd === "get-deep-scan") {
+      publicationInterrupted = false;
       await held.pause();
     }
     await after[cmd]?.();
@@ -346,8 +349,6 @@ test(
   timeout,
   async (t) => {
     const scan = await scanAt(t, "cleanup");
-    const finishing = scan.gate();
-    scan.before["complete-scan"] = finishing.pause;
     // The host may find a coordinator whose terminal promise has resolved before registry eviction.
     const local = scan.coordinator.cancelAfterPersistence.bind(
       scan.coordinator,
@@ -365,8 +366,7 @@ test(
     assert.equal(late.mock.callCount(), 1);
     assert.equal(canceled.workspace.results.progress.status, "canceled");
     assert.equal((await scan.saved()).progress.status, "canceled");
-    finishing.release();
     assert.equal((await scan.coordinator.settled()).status, "succeeded");
-    rejected(await scan.started, "Only a running scan can be completed");
+    rejected(await scan.started, "publication interrupted");
   },
 );

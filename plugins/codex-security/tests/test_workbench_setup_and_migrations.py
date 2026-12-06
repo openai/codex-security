@@ -330,6 +330,27 @@ def assert_new_scan_model_is_independent(state_dir: Path, target: Path, scan_roo
 
 
 @pytest.mark.parametrize(
+    ("source", "destination", "name"),
+    [
+        (83, 89, "retain fixed revisions for finding triage decisions"),
+        (84, 90, "keep triage revisions consistent with recorded decisions"),
+        (83, 91, "stabilize macOS repository generations"),
+    ],
+)
+def test_overlapping_preview_receipts_survive_deep_scan_upgrade(source, destination, name):
+    with historical_database(1, SCHEMA.MIGRATIONS) as db:
+        db.execute("DELETE FROM schema_migrations WHERE version = ? OR name = ?", (source, name))
+        record_migration(db, source, name, "preview")
+        for _ in range(2):
+            apply_migrations(db)
+            saved = db.execute(
+                "SELECT version, name FROM schema_migrations WHERE applied_at = 'preview'"
+            )
+            assert dict(saved) == {destination: name}
+            assert migration_name_row(db, source)[0] == dict(EXPECTED_MIGRATIONS)[source]
+
+
+@pytest.mark.parametrize(
     "source_name",
     [
         b"source.sqlite3",
@@ -1268,7 +1289,14 @@ def test_deep_scan_table_and_index_repair_preserves_current_owner_and_workers(wo
     db = workbench_db
     insert_historical_row(db, "workspaces", "then", id="legacy-workspace", thread_id="workspace")
     insert_legacy_scan(db, "then", mode="deep", deep_scan_owner_thread_id="owner")
-    for table in ("deep_scan_dedup_inputs", "deep_scan_workers", "deep_scan_runs"):
+    for table in (
+        "deep_scan_attempt_sessions",
+        "deep_scan_merge_claims",
+        "deep_scan_attempts",
+        "deep_scan_dedup_inputs",
+        "deep_scan_workers",
+        "deep_scan_runs",
+    ):
         db.execute(f"DROP TABLE {table}")
     apply_migrations(db)
     assert db.execute("SELECT deep_scan_owner_thread_id FROM scans").fetchone()[0] == "owner"
@@ -1498,7 +1526,7 @@ def test_legacy_delivered_scan_waits_for_its_thread(
     previous_id = start_delivered_scan(state_dir, workspace["id"])["scanId"]
     fail_scan(state_dir, previous_id, "Earlier scan failed")
     scan_id = start_delivered_scan(state_dir, workspace["id"])["scanId"]
-    begin = ("--thread-id", "fixture-thread", "--workflow-version", "fixture")
+    begin = ("--thread-id", "fixture-thread", "--workflow-version", "deep-security-scan/v1")
 
     assert get_scan(state_dir, scan_id)["scan"]["scanId"] == scan_id
     for command, args in (
@@ -1560,7 +1588,7 @@ def test_legacy_delivered_scan_waits_for_its_thread(
         "--user-context",
         "Review the API.",
         "--workflow-version",
-        "fixture",
+        "deep-security-scan/v1",
     )
     pending = run_workbench(state_dir, *replacement_args)
     assert pending["confirmationRequired"] is True

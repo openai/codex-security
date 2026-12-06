@@ -12,14 +12,21 @@ import {
   stat,
 } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { createReadStream } from "node:fs";
+import { pipeline } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
-import { sessionLines } from "./session-lines.js";
+import {
+  compressedSessionThreadId,
+  sessionFiles,
+  sessionLines,
+} from "./session-lines.js";
+import { createZstdDecompress } from "./session-decompression.js";
 import {
   estimateScanCost,
+  estimateScanCostLowerBound,
   tokenUsage,
   type ScanCost,
   type ScanPricingContext,
@@ -34,10 +41,14 @@ import {
   type ScanActivity,
 } from "./scan-activity.js";
 import {
+  attributedScanThreads,
+  recordedScanCodexHome,
+  isAttributedScanEvent,
   isScanArtifactDirectory,
   sessionOwnsTurn,
   sessionParentThreadId,
   sessionStartedAt,
+  type ScanExecutionAttribution,
 } from "./scan-sessions.js";
 import {
   scanProgressUpdatesFromText,
@@ -45,6 +56,21 @@ import {
 } from "./worker-progress.js";
 
 export { estimateScanCost, formatUsd, type ScanCost } from "./cost-model.js";
+
+function workbenchTokens(
+  result: Record<string, unknown>,
+): ScanTokenUsage | null {
+  const counts = {
+    input_tokens: result["inputTokens"],
+    cached_input_tokens: result["cachedInputTokens"],
+    cache_write_input_tokens: result["cacheWriteInputTokens"],
+    output_tokens: result["outputTokens"],
+    reasoning_output_tokens: result["reasoningOutputTokens"],
+  };
+  return Object.values(counts).every(Number.isSafeInteger)
+    ? tokenUsage(counts)
+    : null;
+}
 
 export async function readScanBudgetUsage(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
@@ -56,16 +82,7 @@ export async function readScanBudgetUsage(
   const result = await workbench(
     workbenchArgs("read-scan-usage", { scanId, threadId, validationThreadId }),
   );
-  const counts = {
-    input_tokens: result["inputTokens"],
-    cached_input_tokens: result["cachedInputTokens"],
-    cache_write_input_tokens: result["cacheWriteInputTokens"],
-    output_tokens: result["outputTokens"],
-    reasoning_output_tokens: result["reasoningOutputTokens"],
-  };
-  const usage = Object.values(counts).every(Number.isSafeInteger)
-    ? tokenUsage(counts)
-    : null;
+  const usage = workbenchTokens(result);
   const scope = result["coverageScope"];
   const warnings = result["warnings"];
   const ownership = {
@@ -99,13 +116,31 @@ export async function readScanBudgetUsage(
     isRecord(workers) &&
     typeof workers["threadCount"] === "number" &&
     workers["threadCount"] > 0;
+  const parts = result["modelUsage"];
+  const modelUsage = Array.isArray(parts)
+    ? parts.map((part) => {
+        if (!isRecord(part)) return null;
+        const tokens = workbenchTokens(part);
+        if (!tokens || tokens.total_tokens !== part["totalTokens"]) return null;
+        return {
+          ...tokens,
+          model: part["model"],
+          ...(part["cacheWriteInputTokensReported"] === false
+            ? { cache_write_input_tokens_reported: false }
+            : {}),
+        };
+      })
+    : undefined;
   return {
     ...ownership,
     // Older workbenches sum cache writes without tracking omitted counters.
-    usage:
-      result["cacheWriteInputTokensReported"] === true
-        ? usage
-        : { ...usage, cache_write_input_tokens_reported: false },
+    usage: {
+      ...usage,
+      ...(result["cacheWriteInputTokensReported"] === true
+        ? {}
+        : { cache_write_input_tokens_reported: false }),
+      ...(modelUsage === undefined ? {} : { modelUsage }),
+    },
     complete: coverage === "complete" && (!requireWorkerUsage || hasWorkers),
     ...(requireWorkerUsage && !hasWorkers
       ? { missingThreadCount: Math.max(1, ownership.missingThreadCount ?? 0) }
@@ -318,13 +353,62 @@ interface StreamedProgressItem {
   after?: number;
 }
 
-type SessionUsage = ReturnType<typeof createSessionUsage> & {
+interface SessionUsage {
+  messages: ReturnType<typeof createMessageProjections>;
+  offset: number;
+  compressedSize: number | null;
+  pendingLine: Buffer[];
+  unreadable: boolean;
+  threadId: string | null;
+  parentThreadId: string | null;
+  workingDirectory: string | null;
+  startedAt: number | null;
+  inheritedUsage: ScanTokenUsage | null;
+  replaying: boolean;
+  usage: ScanTokenUsage | null;
+  tokensUpdatedAt: string | null;
+  accountRateLimits: Map<string, ScanAccountRateLimit> | null;
+  counterUsage: ScanTokenUsage | null;
+  model: string | null;
+  modelUsage: Map<string | null, ScanTokenUsage>;
+  counterModelUsage: Map<string | null, ScanTokenUsage>;
+  legacyTurnUsage: Map<string, Map<string | null, ScanTokenUsage>>;
+  usageAtCounterBoundary: ScanTokenUsage | null | undefined;
+  priorCounterEpochs: ScanTokenUsage | null;
+  currentTurnId: string | null;
+  turnModels: Map<string | null, string | null>;
+  previousUsage: ScanTokenUsage | null;
+  responseIds: Set<string>;
+  responseTurns: Set<string | null>;
+  confirmedLegacyPrefix: number;
+  responseTokens: number;
+  expectedResponseTokens: number | null;
+  responseRanges: { start: number; end: number; at: number | null }[];
+  responseBaseline: number;
+  responseEpochUsageObserved: boolean;
+  incompleteResponseEpoch: boolean;
+  regressedTurns: Set<string | null>;
+  calls: Map<string, ScanActivity>;
+  activities: SessionObservation<ScanActivity>[];
+  progress: SessionProgress[];
+  position: number;
+  completions: SessionCompletion[];
+  latestWorkerProgress: OrderedProgress | null;
+  pendingWorkerProgress: Map<number, { progress: ScanProgress; order: number }>;
+
+  filesCompleted: number;
+  filesTotal: number | null;
+  prose: Set<string>;
+  reasoning: SessionReasoning | null;
+  reasoningCount: number;
+  eventPosition: number;
   events?: SessionObservation<Record<string, unknown>>[];
-};
+}
 
 type WorkerReceipt = {
   threadId: string | null;
   usage: ScanTokenUsage | null;
+  comparison: boolean;
 };
 
 function sessionObservation<T>(
@@ -333,8 +417,6 @@ function sessionObservation<T>(
 ): SessionObservation<T> {
   return { position: session.eventPosition, value };
 }
-
-type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
 
 interface ScanCostTrackerOptions {
   codexHome: string;
@@ -351,6 +433,8 @@ interface ScanCostTrackerOptions {
   expectedFilesTotal?: number;
   /** Incomplete costs are measured subtotals, usable for spending limits only. */
   onCost?: (cost: Readonly<ScanCost>, complete: boolean) => void;
+  // Only reported when the full public estimate is unavailable.
+  onCostLowerBound?: (cost: Readonly<ScanCost>) => void;
   onUsage?: (usage: Readonly<ScanTokenUsage>) => void;
   onMeasurement?: (measurement: Readonly<ScanUsageMeasurement>) => void;
   onUsageObservation?: (observation: ScanUsageObservation) => void;
@@ -393,30 +477,44 @@ function createMessageProjections() {
   };
 }
 
-function createSessionUsage(observeUsage: boolean) {
+function createSessionUsage(observeUsage: boolean): SessionUsage {
   return {
     offset: 0,
-    decoder: new StringDecoder("utf8"),
-    pendingLine: [] as string[],
+    compressedSize: null,
+    pendingLine: [],
     unreadable: false,
-    compressedRead: false,
     threadId: null as string | null,
     parentThreadId: null as string | null,
     workingDirectory: null as string | null,
     startedAt: null as number | null,
     inheritedUsage: null as ScanTokenUsage | null,
     replaying: false,
-    usage: null as ScanTokenUsage | null,
-    tokensUpdatedAt: null as string | null,
-    accountRateLimits: observeUsage
-      ? new Map<string, ScanAccountRateLimit>()
-      : null,
-    responseUsage: null as ScanTokenUsage | null,
-    responseIds: new Set<string>(),
-    eventPosition: 0,
-    calls: new Map<string, ScanActivity>(),
-    activities: [] as SessionObservation<ScanActivity>[],
-    progress: [] as SessionProgress[],
+    usage: null,
+    tokensUpdatedAt: null,
+    accountRateLimits: observeUsage ? new Map() : null,
+    counterUsage: null,
+    model: null,
+    modelUsage: new Map(),
+    counterModelUsage: new Map(),
+    legacyTurnUsage: new Map(),
+    usageAtCounterBoundary: undefined,
+    priorCounterEpochs: null,
+    currentTurnId: null,
+    turnModels: new Map(),
+    previousUsage: null,
+    responseIds: new Set(),
+    responseTurns: new Set(),
+    confirmedLegacyPrefix: 0,
+    responseTokens: 0,
+    expectedResponseTokens: 0,
+    responseRanges: [],
+    responseBaseline: 0,
+    responseEpochUsageObserved: false,
+    incompleteResponseEpoch: false,
+    regressedTurns: new Set(),
+    calls: new Map(),
+    activities: [],
+    progress: [],
     position: 0,
     completions: [] as SessionCompletion[],
     latestWorkerProgress: null as OrderedProgress | null,
@@ -430,12 +528,14 @@ function createSessionUsage(observeUsage: boolean) {
     prose: new Set<string>(),
     reasoning: null as SessionReasoning | null,
     reasoningCount: 0,
+    eventPosition: 0,
   };
 }
 
 export class ScanCostTracker {
   readonly #options: ScanCostTrackerOptions;
   #lastBudgetPoll = -Infinity;
+  #indexedUsageUnavailable = false;
   readonly #sessions = new Map<string, SessionUsage>();
   readonly #receipts = new Map<string, ScanTokenUsage | null>();
   readonly #workerReceipts = new Map<string, WorkerReceipt>();
@@ -517,11 +617,18 @@ export class ScanCostTracker {
     },
   };
   #lastCost: string | null = null;
+  #lastCostLowerBound: string | null = null;
   #lastUsage: string | null = null;
   #lastMeasurement: string | null = null;
   #lastObservation: ScanUsageObservation | null = null;
   #highestFilesCompleted = 0;
   #expectedFilesTotal: number | undefined;
+  #attribution: ScanExecutionAttribution | null = null;
+  #readAttribution:
+    | ((
+        force?: boolean,
+      ) => Promise<ScanExecutionAttribution | null | undefined>)
+    | undefined;
   #parentTurnFilesTotal: number | undefined;
   #inventoryNeedsReconciliation = false;
 
@@ -539,6 +646,14 @@ export class ScanCostTracker {
     )
       this.#inventoryNeedsReconciliation = true;
     this.#expectedFilesTotal = filesTotal;
+  }
+
+  public setAttributionReader(
+    reader: (
+      force?: boolean,
+    ) => Promise<ScanExecutionAttribution | null | undefined>,
+  ): void {
+    this.#readAttribution = reader;
   }
 
   /** Called before launching a turn, after loading any resumed history. */
@@ -2294,7 +2409,14 @@ export class ScanCostTracker {
   public recordUsage(usage: unknown, threadId = this.#threadId): void {
     const normalized = tokenUsage(usage);
     if (threadId !== null) {
-      this.#receipts.set(threadId, normalized);
+      const previous = this.#receipts.get(threadId);
+      if (
+        previous == null ||
+        (normalized !== null &&
+          normalized.total_tokens >= previous.total_tokens)
+      ) {
+        this.#receipts.set(threadId, normalized);
+      }
     }
   }
 
@@ -2304,6 +2426,7 @@ export class ScanCostTracker {
     if (
       this.#options.maxCostUsd === undefined &&
       this.#options.onCost === undefined &&
+      this.#options.onCostLowerBound === undefined &&
       this.#options.onUsage === undefined &&
       this.#options.onMeasurement === undefined &&
       this.#options.onUsageObservation === undefined &&
@@ -2339,19 +2462,22 @@ export class ScanCostTracker {
     poll();
   }
 
-  public async refresh(polling = false): Promise<ScanCostSnapshot> {
+  public async refresh(
+    polling = false,
+    forceAttribution = false,
+  ): Promise<ScanCostSnapshot> {
     const update = this.#pending.then(async () => {
       try {
-        await this.#refreshUsage(polling);
+        await this.#refreshUsage(polling, forceAttribution);
       } catch (error) {
         const previous = this.#snapshot.measurement;
         this.#setSnapshot(
-          {
-            ...previous,
-            complete: false,
-            missingThreadCount: Math.max(1, previous.missingThreadCount),
-          },
+          previous.usage,
           previous.cost,
+          false,
+          previous.threadCount,
+          Math.max(1, previous.missingThreadCount),
+          previous,
         );
         throw error;
       }
@@ -2361,27 +2487,57 @@ export class ScanCostTracker {
     return this.#snapshot;
   }
 
-  async #refreshUsage(polling: boolean): Promise<void> {
+  async #refreshUsage(
+    polling: boolean,
+    forceAttribution: boolean,
+  ): Promise<void> {
     const { readBudgetUsage } = this.#options;
-    if (readBudgetUsage === undefined) return this.#readSessions();
+    if (readBudgetUsage === undefined) {
+      await this.#readSessions(false, forceAttribution);
+      return;
+    }
     if (this.#threadId === null) return;
+    // Read fresh indexed usage when stopping, even just after a live poll.
+    let measured;
+    if (!polling || performance.now() - this.#lastBudgetPoll >= 1_000) {
+      measured = await readBudgetUsage(this.#threadId);
+      this.#lastBudgetPoll = performance.now();
+      this.#indexedUsageUnavailable = measured.usage === null;
+    }
     if (
+      this.#readAttribution ||
       this.#options.onActivity ||
       this.#options.onProgress ||
       this.#options.onWorkerEvent ||
+      this.#options.onCostLowerBound ||
       this.#options.onSessionEvent ||
       this.#options.onUsageObservation
     ) {
-      await this.#readSessions().catch((error) =>
-        this.#options.onObservationError?.(error),
-      );
+      try {
+        if (
+          await this.#readSessions(
+            this.#indexedUsageUnavailable,
+            forceAttribution,
+          )
+        )
+          return;
+      } catch (error) {
+        // When the index is absent, attributed logs are the source for this
+        // budget. Losing an owned archive must stop work before replay.
+        if (this.#indexedUsageUnavailable && this.#attribution !== null)
+          throw error;
+        this.#options.onObservationError?.(error);
+      }
     }
-    // Reading the indexed graph is more expensive than tailing session activity.
-    // Always get fresh usage when stopping, even after a recent live poll.
-    if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
-    const measured = await readBudgetUsage(this.#threadId);
-    this.#lastBudgetPoll = performance.now();
-    this.#updateCost(measured);
+    if (measured === undefined) return;
+    this.#updateCost(
+      measured.usage,
+      measured.complete,
+      measured.threadCount ?? (measured.usage === null ? 0 : 1),
+      measured.missingThreadCount ??
+        (measured.complete || measured.warnings?.length ? 0 : 1),
+      measured,
+    );
   }
 
   public async stop(fallbackUsage?: unknown): Promise<ScanCostSnapshot> {
@@ -2389,29 +2545,57 @@ export class ScanCostTracker {
     this.#timer = null;
     if (fallbackUsage !== undefined) this.recordUsage(fallbackUsage);
     try {
-      await this.refresh();
+      await this.refresh(false, true);
     } finally {
       this.#observingWorkers = false;
     }
     if (
+      this.#attribution !== null ||
       this.#options.readBudgetUsage ||
       this.#receipts.size > 0 ||
       this.#snapshot.measurement.usage !== null ||
       this.#snapshot.measurement.missingThreadCount > 0
     )
       return this.#snapshot;
+    const cost = estimateScanCost(
+      this.#options.model,
+      fallbackUsage,
+      this.#options.pricingContext,
+    );
     const usage = tokenUsage(fallbackUsage);
-    this.#updateCost({
-      usage,
-      complete: usage !== null,
-      missingThreadCount: 0,
-    });
+    this.#setSnapshot(usage, cost, usage !== null, usage === null ? 0 : 1, 0);
+    this.#reportUsage(usage);
+    this.#reportCost(cost, usage);
     return this.#snapshot;
   }
 
-  async #readSessions(): Promise<void> {
-    if (this.#threadId === null) return;
+  async #readSessions(
+    allowRecoveredUsage: boolean,
+    forceAttribution: boolean,
+  ): Promise<boolean> {
+    if (this.#threadId === null) return false;
     const observeUsage = this.#options.onUsageObservation !== undefined;
+    let recordedAttribution = this.#attribution;
+    if (this.#readAttribution) {
+      const record = await this.#readAttribution(forceAttribution);
+      recordedAttribution = record ?? null;
+      const dedicated =
+        record?.owner.threadId != null &&
+        record.executionThreadIds.includes(record.owner.threadId);
+      const attribution =
+        record == null ||
+        (record.legacy && !(this.#options.readBudgetUsage && dedicated))
+          ? null
+          : record;
+      if (
+        attribution &&
+        (!this.#attribution ||
+          attribution.workerCodexHome !== this.#attribution.workerCodexHome ||
+          attribution.completedAt !== this.#attribution.completedAt)
+      )
+        this.#sessions.clear();
+      this.#attribution = attribution;
+    }
     const repository =
       this.#options.onActivity === undefined
         ? undefined
@@ -2426,45 +2610,67 @@ export class ScanCostTracker {
         this.#options.onSessionEvent !== undefined ||
         this.#options.onWorkerEvent !== undefined);
     const unreadable = new Map<SessionUsage, unknown>();
+    const unidentifiedArchives = new Map<string, unknown>();
     let blockingReadError: unknown;
-    directories: for (const directory of ["sessions", "archived_sessions"]) {
-      try {
-        for await (const path of sessionFiles(
-          join(this.#options.codexHome, directory),
-        )) {
-          let session = this.#sessions.get(path);
-          if (session === undefined) {
-            session = createSessionUsage(observeUsage);
-            this.#sessions.set(path, session);
-          }
-          try {
-            await readSessionUsage(
-              path,
-              session,
-              repository,
-              progressThread,
-              undefined,
-              true,
-            );
-          } catch (error) {
-            if (session.threadId !== null) unreadable.set(session, error);
-            else if (isRecord(error) && typeof error["syscall"] === "string") {
-              blockingReadError ??= error;
-              if (!observeHealthySessions || !isBlockedLogRead(error))
-                break directories;
-            } else if (
-              directory !== "archived_sessions" ||
-              !path.endsWith(".zst")
-            ) {
-              collectionErrors.push(error);
+    const homes = new Set([this.#options.codexHome]);
+    if (this.#options.scanDirectory !== undefined) {
+      const home = await recordedScanCodexHome(
+        this.#options.scanDirectory,
+        recordedAttribution,
+      );
+      if (home !== undefined) homes.add(home);
+    }
+
+    const directories = new Set<string>();
+    for (const home of homes) {
+      directories: for (const directory of ["sessions", "archived_sessions"]) {
+        try {
+          const requested = join(home, directory);
+          const location = await realpath(requested).catch((error: unknown) => {
+            if (!isMissingFile(error)) throw error;
+            return requested;
+          });
+          if (directories.has(location)) continue;
+          directories.add(location);
+          for await (const path of sessionFiles(location, true)) {
+            let session = this.#sessions.get(path);
+            if (session === undefined) {
+              session = createSessionUsage(observeUsage);
+              this.#sessions.set(path, session);
             }
-            // A damaged cold archive with no readable identity cannot be
-            // attributed to this scan. Registered threads still require usage.
+            try {
+              await readSessionUsage(
+                path,
+                session,
+                repository,
+                this.#attribution,
+                progressThread,
+                undefined,
+                true,
+              );
+            } catch (error) {
+              if (session.threadId !== null) unreadable.set(session, error);
+              else if (
+                isRecord(error) &&
+                typeof error["syscall"] === "string"
+              ) {
+                blockingReadError ??= error;
+                if (!observeHealthySessions || !isBlockedLogRead(error))
+                  break directories;
+              } else if (
+                directory !== "archived_sessions" ||
+                !path.endsWith(".zst")
+              ) {
+                collectionErrors.push(error);
+              } else if (this.#readAttribution) {
+                unidentifiedArchives.set(path, error);
+              }
+            }
           }
+        } catch (error) {
+          // Retain the blocking read if traversal also stops on a later entry.
+          if (blockingReadError === undefined) collectionErrors.push(error);
         }
-      } catch (error) {
-        // Retain the blocking read if traversal also stops on a later entry.
-        if (blockingReadError === undefined) collectionErrors.push(error);
       }
     }
 
@@ -2473,58 +2679,80 @@ export class ScanCostTracker {
       this.#workerReceipts,
     );
     collectionErrors.push(...workerReceipts.errors);
-    // A known thread without a receipt has unknown usage, not zero.
-    const usages = new Map<string, ScanTokenUsage | null>([
-      [this.#threadId, null],
-      ...this.#receipts,
-    ]);
-    for (const [threadId, receipt] of workerReceipts.usages) {
-      const current = usages.get(threadId);
-      if (
-        current == null ||
-        (receipt !== null && receipt.total_tokens > current.total_tokens)
-      )
-        usages.set(threadId, receipt);
-    }
-    if (this.#options.scanDirectory !== undefined) {
+    // Comparisons have protected per-scan receipts but no discovery-worker row.
+    const attribution =
+      this.#attribution && workerReceipts.comparisons.size > 0
+        ? {
+            ...this.#attribution,
+            executionThreadIds: [
+              ...this.#attribution.executionThreadIds,
+              ...workerReceipts.comparisons,
+            ],
+          }
+        : this.#attribution;
+    const included = attribution
+      ? attributedScanThreads(this.#sessions.values(), attribution)
+      : new Set([
+          this.#threadId,
+          ...this.#receipts.keys(),
+          ...workerReceipts.usages.keys(),
+        ]);
+    if (!this.#attribution && this.#options.scanDirectory !== undefined) {
       const scanStartedAt =
         [...this.#sessions.values()].find(
           (session) => session.threadId === this.#threadId,
         )?.startedAt ?? null;
       for (const session of this.#sessions.values()) {
         if (
-          session.threadId !== null &&
-          !usages.has(session.threadId) &&
-          session.parentThreadId === null &&
-          session.workingDirectory !== null &&
-          scanStartedAt !== null &&
-          session.startedAt !== null &&
-          session.startedAt >= scanStartedAt &&
+          session.threadId === null ||
+          session.parentThreadId !== null ||
+          session.workingDirectory === null ||
+          scanStartedAt === null ||
+          session.startedAt === null ||
+          session.startedAt < scanStartedAt
+        ) {
+          continue;
+        }
+        if (
           isScanArtifactDirectory(
             this.#options.scanDirectory,
             session.workingDirectory,
           )
         ) {
-          usages.set(session.threadId, null);
+          included.add(session.threadId);
         }
       }
     }
-    let previousSize: number;
-    do {
-      previousSize = usages.size;
+    let changed = this.#attribution === null;
+    while (changed) {
+      const previousSize = included.size;
       for (const session of this.#sessions.values()) {
         if (
           session.threadId !== null &&
           session.parentThreadId !== null &&
-          usages.has(session.parentThreadId) &&
-          !usages.has(session.threadId)
+          included.has(session.parentThreadId)
         ) {
-          usages.set(session.threadId, null);
+          included.add(session.threadId);
         }
       }
-    } while (usages.size !== previousSize);
+      changed = included.size !== previousSize;
+    }
+    for (const [path, error] of unidentifiedArchives) {
+      const threadId = compressedSessionThreadId(path);
+      // A decoded counterpart can identify an unrelated rollout. A filename
+      // alone cannot rule out an undiscovered descendant of a recovered worker.
+      if (
+        threadId === null ||
+        included.has(threadId) ||
+        !this.#sessions
+          .values()
+          .some((session) => session.threadId === threadId)
+      ) {
+        collectionErrors.push(error);
+      }
+    }
     for (const [session, error] of unreadable) {
-      if (session.threadId !== null && usages.has(session.threadId)) {
+      if (session.threadId !== null && included.has(session.threadId)) {
         if (isBlockedLogRead(error)) blockingReadError ??= error;
         else collectionErrors.push(error);
       }
@@ -2532,23 +2760,48 @@ export class ScanCostTracker {
     if (blockingReadError !== undefined)
       collectionErrors.unshift(blockingReadError);
 
+    const usages = new Map<string, ScanTokenUsage | null>(
+      [...included].map((threadId) => [
+        threadId,
+        attribution && !attribution.executionThreadIds.includes(threadId)
+          ? null
+          : (this.#receipts.get(threadId) ?? null),
+      ]),
+    );
+    for (const [threadId, receipt] of workerReceipts.usages) {
+      if (attribution && !attribution.executionThreadIds.includes(threadId))
+        continue;
+      const current = usages.get(threadId);
+      if (
+        receipt !== null &&
+        receipt.total_tokens > (current?.total_tokens ?? -1)
+      )
+        usages.set(threadId, receipt);
+    }
     // SDK totals retain measured usage when a rollout is unavailable.
     // Native rollouts also establish descendant coverage.
     const incomplete = new Set(workerReceipts.usages.keys());
+    const usageSessions = new Map<string, SessionUsage>();
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
-      if (threadId === null || !usages.has(threadId)) continue;
+      if (threadId === null || !included.has(threadId)) continue;
       let session = tracked;
       const observe =
         !unreadable.has(tracked) &&
         (blockingReadError === undefined || observeHealthySessions);
-      if (observe && path.endsWith(".zst") && !tracked.compressedRead) {
+      if (observe && path.endsWith(".zst") && tracked.compressedSize === null) {
         // The metadata pass associates this archive with the scan. A full read
         // starts at the beginning, including when retrying a partial decode.
         const archive: SessionUsage = createSessionUsage(observeUsage);
         if (this.#options.onSessionEvent !== undefined) archive.events = [];
         try {
-          await readSessionUsage(path, archive, repository, progressThread);
+          await readSessionUsage(
+            path,
+            archive,
+            repository,
+            this.#attribution,
+            progressThread,
+          );
         } catch (error) {
           collectionErrors.push(error);
         }
@@ -2573,6 +2826,7 @@ export class ScanCostTracker {
             path,
             replay,
             undefined,
+            this.#attribution,
             undefined,
             session.offset,
           );
@@ -2583,6 +2837,7 @@ export class ScanCostTracker {
                 path,
                 session,
                 repository,
+                this.#attribution,
                 progressThread,
                 "file-size",
               );
@@ -2591,23 +2846,21 @@ export class ScanCostTracker {
           collectionErrors.push(error);
         }
       }
-      const receipt = usages.get(threadId);
+      // Choose one copy using both receipts and cumulative lower bounds.
+      // Equal totals can still precede later corrections in the full log.
+      const previous = usageSessions.get(threadId);
+      const total = sessionUsageTotal(session);
+      const previousTotal = previous ? sessionUsageTotal(previous) : -1;
       if (
-        session.usage !== null &&
-        session.usage.total_tokens >=
-          (workerReceipts.usages.get(threadId)?.total_tokens ?? 0)
-      )
-        incomplete.delete(threadId);
-      if (
-        session.usage !== null &&
-        (session.usage.total_tokens > (receipt?.total_tokens ?? -1) ||
-          // Worker receipts retain field presence; the SDK may default to zero.
-          (session.usage.total_tokens === receipt?.total_tokens &&
-            (receipt.cache_write_input_tokens_reported === false ||
-              (receipt === this.#receipts.get(threadId) &&
-                receipt.cache_write_input_tokens === 0))))
+        previous === undefined ||
+        total > previousTotal ||
+        (total === previousTotal &&
+          (session.eventPosition > previous.eventPosition ||
+            (session.eventPosition === previous.eventPosition &&
+              session.pendingLine.length === 0 &&
+              previous.pendingLine.length > 0)))
       ) {
-        usages.set(threadId, session.usage);
+        usageSessions.set(threadId, session);
       }
       if (!observe) continue;
       let worker: number | undefined;
@@ -2724,6 +2977,69 @@ export class ScanCostTracker {
       }
       this.#reportedSessionPositions.set(eventStream, reported);
     }
+    // A native copy with at least the protected receipt's total confirms its coverage.
+    for (const [id, session] of usageSessions) {
+      if (
+        session.usage !== null &&
+        session.usage.total_tokens >=
+          (workerReceipts.usages.get(id)?.total_tokens ?? 0)
+      )
+        incomplete.delete(id);
+    }
+    const unconfirmedWorkerReceipt =
+      incomplete.size > 0 || workerReceipts.unknownAttempts > 0;
+    for (const [threadId, session] of usageSessions) {
+      if (
+        session.counterUsage &&
+        session.counterUsage.total_tokens >
+          (usages.get(threadId)?.total_tokens ?? -1)
+      ) {
+        usages.set(threadId, session.counterUsage);
+      }
+      const receipt = usages.get(threadId);
+      // A discovered thread without a receipt has unknown usage, not zero.
+      // Retain it so a parent-only subtotal cannot appear to be complete.
+      if (receipt === undefined) usages.set(threadId, null);
+      if (
+        session.usage !== null &&
+        (session.usage.total_tokens > (receipt?.total_tokens ?? -1) ||
+          // The SDK inserts zero when the final receipt omits cache writes.
+          (session.usage.total_tokens === receipt?.total_tokens &&
+            (receipt === session.counterUsage ||
+              receipt.cache_write_input_tokens_reported === false ||
+              (receipt === this.#receipts.get(threadId) &&
+                receipt.cache_write_input_tokens === 0))))
+      ) {
+        usages.set(threadId, session.usage);
+      }
+      if (!usages.has(threadId)) usages.set(threadId, null);
+      let selected = usages.get(threadId);
+      const counter = session.counterUsage;
+      if (selected && counter)
+        selected = addTokenUsage(
+          selected,
+          tokenUsageRemainder(counter, selected),
+        );
+      if (selected && session.usage) {
+        const remainder = tokenUsageRemainder(selected, session.usage);
+        if (remainder.total_tokens > 0) {
+          usages.set(threadId, addTokenUsage(session.usage, remainder));
+          if (
+            session.responseTurns.size > 0 &&
+            remainder.total_tokens > session.confirmedLegacyPrefix
+          )
+            incomplete.add(threadId);
+        }
+      }
+      if (
+        session.regressedTurns.size > 0 ||
+        session.incompleteResponseEpoch ||
+        missingResponseTokens(session)
+      )
+        incomplete.add(threadId);
+      if (session.pendingLine.length > 0 && !this.#receipts.get(threadId))
+        incomplete.add(threadId);
+    }
     let usage: ScanTokenUsage | null = null;
     let missingThreadCount = workerReceipts.unknownAttempts;
     let threadCount = 0;
@@ -2740,19 +3056,134 @@ export class ScanCostTracker {
       missingThreadCount = Math.max(1, missingThreadCount);
     const complete = missingThreadCount === 0 && usage !== null;
     if (observeUsage) this.#reportUsageObservation(usages, complete);
-    if (this.#options.readBudgetUsage === undefined)
+    if (
+      this.#options.readBudgetUsage &&
+      this.#options.onCostLowerBound &&
+      collectionErrors.length === 0
+    ) {
+      // Indexed usage owns the published total. Enforce a separately observed
+      // native floor only for registered threads and their attributable events.
+      const modelTotals = new Map<string, ScanTokenUsage>();
+      for (const [id, session] of usageSessions) {
+        if (
+          this.#attribution === null &&
+          id !== this.#threadId &&
+          !this.#receipts.has(id) &&
+          !workerReceipts.usages.has(id)
+        )
+          continue;
+        const value = usages.get(id);
+        const counterModels =
+          value && reconcileModelUsage(value, session.counterModelUsage);
+        const receiptModels =
+          value && reconcileModelUsage(value, session.modelUsage);
+        const counterCost = this.#priceObservedModels(
+          counterModels ?? undefined,
+        );
+        const receiptCost = this.#priceObservedModels(
+          receiptModels ?? undefined,
+        );
+        const selected =
+          counterCost !== null &&
+          counterCost.estimatedUsd > (receiptCost?.estimatedUsd ?? -1)
+            ? counterModels
+            : receiptModels;
+        for (const [model, tokens] of selected ?? []) {
+          if (model !== null)
+            modelTotals.set(
+              model,
+              addTokenUsage(modelTotals.get(model) ?? null, tokens),
+            );
+        }
+      }
+      const lowerBound = this.#priceObservedModels(modelTotals);
+      if (lowerBound !== null) this.#notifyCostLowerBound(lowerBound);
+    }
+    const recoveredUsage =
+      allowRecoveredUsage && this.#attribution !== null && usage !== null;
+    if (this.#options.readBudgetUsage === undefined || recoveredUsage) {
+      const modelUsage = new Map<string | null, ScanTokenUsage>();
+      const liveModelUsage = new Map<string | null, ScanTokenUsage>();
+      let observedModel = false;
+      for (const [threadId, value] of usages) {
+        if (value === null) continue;
+        const session = usageSessions.get(threadId);
+        for (const [model, tokens] of reconcileModelUsage(
+          value,
+          session?.modelUsage,
+        ) ?? []) {
+          if (model !== null) observedModel = true;
+          modelUsage.set(
+            model,
+            addTokenUsage(modelUsage.get(model) ?? null, tokens),
+          );
+        }
+        const remainder = session?.usage
+          ? subtractTokenUsage(value, session.usage)
+          : value;
+        if (remainder !== null && remainder.total_tokens > 0) {
+          const model =
+            (this.#attribution && threadId !== this.#threadId) ||
+            (session?.modelUsage.size ?? 0) > 0
+              ? null
+              : (session?.model ??
+                (threadId === this.#threadId ? this.#options.model : null));
+          modelUsage.set(
+            model,
+            addTokenUsage(modelUsage.get(model) ?? null, remainder),
+          );
+        }
+        const live =
+          (session?.counterUsage?.total_tokens ?? -1) >
+          (session?.usage?.total_tokens ?? -1);
+        const liveModels = reconcileModelUsage(
+          value,
+          live ? session?.counterModelUsage : session?.modelUsage,
+        );
+        let liveTokens: ScanTokenUsage | null = null;
+        for (const [model, tokens] of liveModels ?? []) {
+          liveModelUsage.set(
+            model,
+            addTokenUsage(liveModelUsage.get(model) ?? null, tokens),
+          );
+          liveTokens = addTokenUsage(liveTokens, tokens);
+        }
+        // Native cumulative totals can exceed the history with a known model.
+        // Keep that history priced and represent only the unassigned remainder.
+        const liveRemainder = liveTokens
+          ? subtractTokenUsage(value, liveTokens)
+          : value;
+        if (liveRemainder !== null && liveRemainder.total_tokens > 0)
+          liveModelUsage.set(
+            null,
+            addTokenUsage(liveModelUsage.get(null) ?? null, liveRemainder),
+          );
+      }
+      const reconciled =
+        usage !== null && (observedModel || this.#attribution !== null)
+          ? {
+              ...usage,
+              modelUsage: [...modelUsage].map(([model, tokens]) => ({
+                model,
+                ...tokens,
+              })),
+            }
+          : usage;
+      const measured =
+        reconciled && !complete
+          ? { ...reconciled, coverage: "partial" }
+          : reconciled;
       this.#updateCost(
+        measured,
+        complete,
+        threadCount,
+        missingThreadCount,
         {
-          usage,
-          complete,
-          threadCount,
-          missingThreadCount,
           coverageScope:
             collectionErrors.length === 0
               ? [
-                  ...Array.from(usages.keys(), (id) => `thread:${id}`),
-                  ...Array.from(
-                    workerReceipts.attemptIds,
+                  ...[...included].map((id) => `thread:${id}`),
+                  ...[...workerReceipts.attemptIds].map(
                     (id) => `worker-attempt:${id}`,
                   ),
                 ].sort()
@@ -2762,7 +3193,18 @@ export class ScanCostTracker {
         blockingReadError === undefined ||
           this.#receipts.size > 0 ||
           workerReceipts.usages.size > 0,
+        {
+          ...usage,
+          modelUsage: [...liveModelUsage].map(([model, tokens]) => ({
+            model,
+            ...tokens,
+          })),
+        },
+        !unconfirmedWorkerReceipt &&
+          collectionErrors.length === 0 &&
+          (this.#attribution !== null || threadCount === usages.size),
       );
+    }
     // Preserve measured usage and every diagnostic when several logs fail together.
     if (collectionErrors.length === 1) throw collectionErrors[0];
     if (collectionErrors.length > 1)
@@ -2770,49 +3212,64 @@ export class ScanCostTracker {
         collectionErrors,
         collectionErrors.map(errorMessage).join("\n"),
       );
+    return recoveredUsage;
   }
 
-  #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
+  #updateCost(
+    usage: ScanTokenUsage | null,
+    complete: boolean,
+    threadCount: number,
+    missingThreadCount: number,
+    details?: Pick<ScanUsageMeasurement, "coverageScope" | "warnings">,
+    reportCost = true,
+    liveUsage?: unknown,
+    retainPartial = false,
+  ): void {
     const cost = estimateScanCost(
       this.#options.model,
       usage,
       this.#options.pricingContext,
     );
-    this.#setSnapshot(measured, cost);
-    if (complete && usage !== null) {
-      const signature = JSON.stringify(usage);
-      if (signature !== this.#lastUsage) {
-        this.#lastUsage = signature;
-        this.#options.onUsage?.(usage);
-      }
-    }
-    if (reportCost && cost !== null) {
-      const signature = JSON.stringify([cost, complete]);
-      if (signature !== this.#lastCost) {
-        this.#lastCost = signature;
-        this.#options.onCost?.(cost, complete);
-      }
-    }
+    this.#setSnapshot(
+      usage,
+      cost,
+      complete,
+      threadCount,
+      missingThreadCount,
+      details,
+      retainPartial,
+    );
+    if (complete || retainPartial) this.#reportUsage(usage);
+    if (reportCost) this.#reportCost(cost, usage, liveUsage, complete);
   }
 
-  #setSnapshot(measured: MeasuredUsage, cost: ScanCost | null): void {
-    const { usage, complete, coverageScope, warnings } = measured;
+  #setSnapshot(
+    usage: ScanTokenUsage | null,
+    cost: ScanCost | null,
+    complete: boolean,
+    threadCount: number,
+    missingThreadCount: number,
+    details?: Pick<ScanUsageMeasurement, "coverageScope" | "warnings">,
+    retainPartial = false,
+  ): void {
     const data = {
       usage,
       cost,
       coverage:
         usage === null ? "unavailable" : complete ? "complete" : "partial",
-      threadCount: measured.threadCount ?? (usage === null ? 0 : 1),
-      missingThreadCount:
-        measured.missingThreadCount ?? (complete || warnings?.length ? 0 : 1),
-      ...(coverageScope === undefined ? {} : { coverageScope }),
-      ...(warnings === undefined ? {} : { warnings }),
+      threadCount,
+      missingThreadCount,
+      ...(details?.coverageScope === undefined
+        ? {}
+        : { coverageScope: details.coverageScope }),
+      ...(details?.warnings === undefined
+        ? {}
+        : { warnings: details.warnings }),
     } as const;
     const measurement = { ...data, observedAt: new Date().toISOString() };
     this.#snapshot = {
-      usage: complete ? usage : null,
-      cost: complete ? cost : null,
+      usage: complete || retainPartial ? usage : null,
+      cost: complete || retainPartial ? cost : null,
       measurement,
     };
     const signature = JSON.stringify(data);
@@ -2843,16 +3300,21 @@ export class ScanCostTracker {
           tokensUpdatedAt = session.tokensUpdatedAt;
       }
     }
-    if (!complete && this.#lastUsage !== null) {
+    if (
+      !complete &&
+      this.#lastUsage !== null &&
+      [...usages.values()].includes(null)
+    ) {
       // Keep the last complete total's time while a worker is unmeasured.
       tokensUpdatedAt = this.#lastObservation?.tokensUpdatedAt ?? null;
-    } else if (
-      usages
-        .entries()
-        .some(([id, usage]) => (usage?.total_tokens ?? 0) > 0 && !timed.has(id))
-    ) {
-      // A newer SDK fallback can supersede its thread's timestamped rollout receipt.
-      tokensUpdatedAt = null;
+    } else {
+      for (const [id, usage] of usages) {
+        if ((usage?.total_tokens ?? 0) > 0 && !timed.has(id)) {
+          // A newer SDK fallback can supersede its thread's timestamped rollout receipt.
+          tokensUpdatedAt = null;
+          break;
+        }
+      }
     }
     if (
       this.#lastObservation === null &&
@@ -3153,6 +3615,82 @@ export class ScanCostTracker {
       );
     }
   }
+
+  #priceObservedModels(
+    models?: ReadonlyMap<string | null, ScanTokenUsage>,
+  ): ScanCost | null {
+    let total: ScanTokenUsage | null = null;
+    const modelUsage = [];
+    for (const [model, tokens] of models ?? []) {
+      total = addTokenUsage(total, tokens);
+      modelUsage.push({ model, ...tokens });
+    }
+    if (total === null) return null;
+    return estimateScanCostLowerBound(
+      this.#options.model,
+      { ...total, modelUsage },
+      this.#options.pricingContext,
+    );
+  }
+
+  #notifyCostLowerBound(lowerBound: ScanCost): void {
+    const signature = JSON.stringify(lowerBound);
+    if (signature === this.#lastCostLowerBound) return;
+    this.#lastCostLowerBound = signature;
+    this.#options.onCostLowerBound?.(lowerBound);
+  }
+
+  #reportCost(
+    cost: ScanCost | null,
+    usage: unknown,
+    liveUsage?: unknown,
+    complete = true,
+  ): void {
+    if (cost === null || !complete) {
+      if (
+        this.#options.onCostLowerBound === undefined &&
+        this.#options.onCost === undefined
+      )
+        return;
+      const receiptCost = cost
+        ? { ...cost, coverage: "partial" as const }
+        : estimateScanCostLowerBound(
+            this.#options.model,
+            usage,
+            this.#options.pricingContext,
+          );
+      const liveCost = estimateScanCostLowerBound(
+        this.#options.model,
+        liveUsage,
+        this.#options.pricingContext,
+      );
+      const lowerBound =
+        liveCost && liveCost.estimatedUsd > (receiptCost?.estimatedUsd ?? -1)
+          ? liveCost
+          : receiptCost;
+      if (lowerBound === null) return;
+      this.#notifyCostLowerBound(lowerBound);
+      const costSignature = JSON.stringify([lowerBound, false]);
+      if (costSignature !== this.#lastCost) {
+        this.#lastCost = costSignature;
+        this.#options.onCost?.(lowerBound, false);
+      }
+      return;
+    }
+    const signature = JSON.stringify([cost, complete]);
+    if (signature === this.#lastCost) return;
+    this.#lastCost = signature;
+    if (!this.#options.readBudgetUsage) this.#lastCostLowerBound = null;
+    this.#options.onCost?.(cost, complete);
+  }
+
+  #reportUsage(usage: ScanTokenUsage | null): void {
+    if (usage === null) return;
+    const signature = JSON.stringify(usage);
+    if (signature === this.#lastUsage) return;
+    this.#lastUsage = signature;
+    this.#options.onUsage?.(usage);
+  }
 }
 
 async function readWorkerReceipts(
@@ -3161,6 +3699,7 @@ async function readWorkerReceipts(
 ): Promise<{
   usages: Map<string, ScanTokenUsage | null>;
   unknownAttempts: number;
+  comparisons: Set<string>;
   attemptIds: Set<string>;
   errors: unknown[];
 }> {
@@ -3169,6 +3708,7 @@ async function readWorkerReceipts(
   const result = {
     usages,
     unknownAttempts: 0,
+    comparisons: new Set<string>(),
     attemptIds: attempts,
     errors: [] as unknown[],
   };
@@ -3210,6 +3750,7 @@ async function readWorkerReceipts(
         threadId:
           typeof receipt["threadId"] === "string" ? receipt["threadId"] : null,
         usage: tokenUsage(receipt["usage"]),
+        comparison: receipt["kind"] === "compare",
       });
     }
   } catch (error) {
@@ -3217,12 +3758,13 @@ async function readWorkerReceipts(
   }
   // As with native sessions, a later read failure cannot erase observed usage.
   // Keep attempts separate so a worker's initial unknown identity can resolve.
-  for (const [attemptId, { threadId, usage }] of retained) {
+  for (const [attemptId, { threadId, usage, comparison }] of retained) {
     attempts.add(attemptId);
     if (threadId === null) {
       result.unknownAttempts += 1;
       continue;
     }
+    if (comparison) result.comparisons.add(threadId);
     const existing = usages.get(threadId) ?? null;
     // Native SDK completions include earlier turns of a resumed thread.
     usages.set(
@@ -3240,49 +3782,75 @@ async function readWorkerReceipts(
   return result;
 }
 
-export async function* sessionFiles(directory: string): AsyncGenerator<string> {
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (isMissingFile(error)) return;
-    throw error;
-  }
-  for (const entry of entries) {
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      yield* sessionFiles(path);
-    } else if (
-      entry.isFile() &&
-      (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst"))
-    ) {
-      yield path;
-    }
-  }
-}
-
 async function readSessionUsage(
   path: string,
   session: SessionUsage,
   repository?: string,
+  attribution: ScanExecutionAttribution | null = null,
   progressThread?: string,
   throughOffset?: number | "file-size",
   metadataOnly = false,
 ): Promise<void> {
   if (session.unreadable) return;
   if (path.endsWith(".zst")) {
-    if (session.compressedRead) return;
-    if (metadataOnly && session.threadId !== null) return;
+    let size: number;
     try {
-      for await (const line of sessionLines(path)) {
-        readSessionEvent(line, session, repository, progressThread);
-        if (metadataOnly && session.threadId !== null) return;
-      }
+      size = (await stat(path)).size;
     } catch (error) {
       if (isMissingFile(error)) return;
       throw error;
     }
-    session.compressedRead = true;
+    if (session.compressedSize === size) return;
+    if (metadataOnly) {
+      if (session.threadId === null) {
+        for await (const line of sessionLines(path)) {
+          readSessionEvent(
+            line,
+            session,
+            repository,
+            attribution,
+            progressThread,
+          );
+          if (session.threadId !== null) break;
+        }
+      }
+      session.compressedSize = null;
+      return;
+    }
+    Object.assign(
+      session,
+      createSessionUsage(session.accountRateLimits !== null),
+    );
+    const decoder = await createZstdDecompress();
+    const stream = pipeline(createReadStream(path), decoder, () => {});
+    try {
+      for await (const chunk of stream) {
+        const bytes =
+          typeof throughOffset === "number"
+            ? chunk.subarray(0, Math.max(0, throughOffset - session.offset))
+            : chunk;
+        readSessionChunk(
+          bytes,
+          session,
+          repository,
+          attribution,
+          progressThread,
+        );
+        session.offset += bytes.length;
+        if (
+          typeof throughOffset === "number" &&
+          session.offset >= throughOffset
+        )
+          break;
+      }
+      session.compressedSize = size;
+    } catch (error) {
+      session.unreadable = true;
+      session.pendingLine = [];
+      throw error;
+    } finally {
+      stream.destroy();
+    }
     return;
   }
   let file;
@@ -3309,19 +3877,13 @@ async function readSessionUsage(
       if (bytesRead === 0) return;
       session.offset += bytesRead;
       try {
-        const lines = session.decoder
-          .write(buffer.subarray(0, bytesRead))
-          .split("\n");
-        session.pendingLine.push(lines[0]!);
-        for (const line of lines.slice(1)) {
-          readSessionEvent(
-            session.pendingLine.join(""),
-            session,
-            repository,
-            progressThread,
-          );
-          session.pendingLine = [line];
-        }
+        readSessionChunk(
+          buffer.subarray(0, bytesRead),
+          session,
+          repository,
+          attribution,
+          progressThread,
+        );
       } catch (error) {
         session.unreadable = true;
         session.pendingLine = [];
@@ -3333,22 +3895,92 @@ async function readSessionUsage(
   }
 }
 
+function readSessionChunk(
+  contents: Buffer,
+  session: SessionUsage,
+  repository?: string,
+  attribution: ScanExecutionAttribution | null = null,
+  progressThread?: string,
+): void {
+  let lineStart = 0;
+  while (lineStart < contents.length) {
+    const newline = contents.indexOf(0x0a, lineStart);
+    const lineEnd = newline === -1 ? contents.length : newline;
+    const fragment = contents.subarray(lineStart, lineEnd);
+
+    if (newline === -1) {
+      if (fragment.length > 0) {
+        session.pendingLine.push(Buffer.from(fragment));
+      }
+      return;
+    }
+
+    if (session.pendingLine.length === 0) {
+      readSessionEvent(
+        fragment.toString("utf8"),
+        session,
+        repository,
+        attribution,
+        progressThread,
+      );
+    } else {
+      if (fragment.length > 0) session.pendingLine.push(Buffer.from(fragment));
+      readSessionEvent(
+        Buffer.concat(session.pendingLine).toString("utf8"),
+        session,
+        repository,
+        attribution,
+        progressThread,
+      );
+      session.pendingLine = [];
+    }
+    lineStart = newline + 1;
+  }
+}
+
+function modelForTurn(
+  session: SessionUsage,
+  turnId: string | null,
+  model: unknown,
+): string | null {
+  if (typeof model === "string") return model;
+  const recorded = session.turnModels.get(turnId);
+  // A known turn can have no model. Only use the running context for older logs.
+  return recorded === undefined ? session.model : recorded;
+}
+
+function updateSessionTurn(
+  session: SessionUsage,
+  turnId: unknown,
+  model?: unknown,
+): void {
+  if (typeof turnId === "string" && turnId !== session.currentTurnId) {
+    session.usageAtCounterBoundary = session.usage;
+    session.currentTurnId = turnId;
+  }
+  session.model = modelForTurn(session, session.currentTurnId, model);
+  session.turnModels.set(session.currentTurnId, session.model);
+}
+
 function readSessionEvent(
   line: string,
   session: SessionUsage,
   repository?: string,
+  attribution: ScanExecutionAttribution | null = null,
   progressThread?: string,
 ): void {
   if (line.length === 0) return;
   const event = parseJson(() => line);
   if (!isRecord(event) || !isRecord(event["payload"])) return;
-  session.eventPosition += 1;
   const payload = event["payload"];
+  session.eventPosition += 1;
   if (event["type"] === "session_meta") {
     if (session.threadId !== null) {
       session.replaying = payload["id"] !== session.threadId;
-      if (!session.replaying)
+      if (!session.replaying) {
+        session.usageAtCounterBoundary = session.usage;
         session.events?.push(sessionObservation(session, event));
+      }
       return;
     }
     if (typeof payload["id"] === "string") {
@@ -3357,6 +3989,7 @@ function readSessionEvent(
     if (typeof payload["cwd"] === "string") {
       session.workingDirectory = payload["cwd"];
     }
+    if (typeof payload["model"] === "string") session.model = payload["model"];
     session.startedAt = sessionStartedAt(payload["timestamp"]);
     session.parentThreadId = sessionParentThreadId(payload);
     session.events?.push(sessionObservation(session, event));
@@ -3366,48 +3999,173 @@ function readSessionEvent(
     if (event["type"] !== "event_msg") return;
     if (payload["type"] === "token_count" && isRecord(payload["info"])) {
       const usage = tokenUsage(payload["info"]["total_token_usage"]);
-      if (usage !== null) session.inheritedUsage = usage;
+      if (usage !== null) {
+        session.inheritedUsage = usage;
+        session.responseBaseline = usage.total_tokens;
+      }
     }
     if (
       payload["type"] === "task_started" &&
       sessionOwnsTurn(session, payload)
     ) {
       session.replaying = false;
+      updateSessionTurn(session, payload["turn_id"]);
       session.events?.push(sessionObservation(session, event));
     }
     return;
   }
-  session.events?.push(sessionObservation(session, event));
+  if (event["type"] === "compacted") {
+    session.usageAtCounterBoundary = session.usage;
+    // Later counter epochs cannot account for missing earlier scan receipts.
+    if (missingResponseTokens(session)) session.incompleteResponseEpoch = true;
+    session.confirmedLegacyPrefix = 0;
+    session.responseTokens = 0;
+    session.expectedResponseTokens = 0;
+    session.responseRanges = [];
+    session.responseBaseline = 0;
+    session.responseEpochUsageObserved = false;
+  }
+  if (event["type"] === "turn_context")
+    updateSessionTurn(session, payload["turn_id"], payload["model"]);
+  else if (payload["type"] === "task_started")
+    updateSessionTurn(session, payload["turn_id"]);
   const position = ++session.position;
+  const responseUsageObserved = session.responseTurns.size > 0;
   if (event["type"] === "token_usage_record") {
     const responseId = payload["response_id"];
+    const usage = tokenUsage(payload["usage"]);
     if (
-      payload["thread_id"] !== session.threadId ||
       typeof responseId !== "string" ||
+      usage === null ||
+      (typeof payload["thread_id"] === "string" &&
+        payload["thread_id"] !== session.threadId) ||
       session.responseIds.has(responseId)
-    ) {
+    )
+      return;
+    session.responseIds.add(responseId);
+    const cumulative = tokenUsage(payload["thread_token_usage"]);
+    // Keep native resumed totals above an observed legacy counter floor.
+    if (
+      attribution === null &&
+      session.previousUsage !== null &&
+      cumulative !== null &&
+      cumulative.total_tokens >= usage.total_tokens &&
+      cumulative.total_tokens > (session.counterUsage?.total_tokens ?? -1)
+    )
+      session.counterUsage = cumulative;
+    const at = sessionStartedAt(event["timestamp"]);
+    if (
+      attribution &&
+      (at === null ||
+        (attribution.completedAt && at > Date.parse(attribution.completedAt)))
+    )
+      return;
+    if (attribution && at !== null && at < Date.parse(attribution.startedAt)) {
+      if (cumulative) session.responseBaseline = cumulative.total_tokens;
       return;
     }
-    const usage = tokenUsage(payload["usage"]);
-    if (usage === null) return;
-    session.responseIds.add(responseId);
-    session.responseUsage = addTokenUsage(session.responseUsage, usage);
-    // Native thread totals include compaction and any earlier turns. They are
-    // scoped to thread_id, unlike inherited legacy token_count snapshots.
-    const total = tokenUsage(payload["thread_token_usage"]);
-    const recorded =
-      total !== null && total.total_tokens >= session.responseUsage.total_tokens
-        ? total
-        : session.responseUsage;
-    if (
-      session.usage === null ||
-      recorded.total_tokens >= session.usage.total_tokens
-    ) {
-      observeUsageEvent(session, event["timestamp"], recorded);
-      session.usage = recorded;
+    if (cumulative) {
+      session.responseRanges.push({
+        start: cumulative.total_tokens - usage.total_tokens,
+        end: cumulative.total_tokens,
+        at,
+      });
+      session.expectedResponseTokens = null;
     }
+    session.responseTokens += usage.total_tokens;
+    const turnId =
+      typeof payload["turn_id"] === "string"
+        ? payload["turn_id"]
+        : session.currentTurnId;
+    if (
+      attribution &&
+      !isAttributedScanEvent(
+        attribution,
+        session.threadId!,
+        turnId,
+        event["timestamp"],
+      )
+    )
+      return;
+    // A first native receipt can corroborate the preceding untagged turn.
+    // Shrink the covered prefix if delayed native receipts start inside it.
+    if (
+      turnId !== null &&
+      attribution === null &&
+      cumulative &&
+      payload["thread_id"] === session.threadId
+    ) {
+      const prior = subtractTokenUsage(cumulative, usage);
+      if (
+        !responseUsageObserved &&
+        prior &&
+        session.legacyTurnUsage.size === 0 &&
+        isDeepStrictEqual(prior, session.usage)
+      )
+        session.confirmedLegacyPrefix = prior.total_tokens;
+      else
+        session.confirmedLegacyPrefix = Math.min(
+          session.confirmedLegacyPrefix,
+          prior?.total_tokens ?? 0,
+        );
+    }
+    session.responseEpochUsageObserved = true;
+    session.responseTurns.add(turnId);
+    session.regressedTurns.delete(turnId);
+    if (!responseUsageObserved) {
+      // Only counters from a different identified turn are independent of this receipt.
+      session.usage = null;
+      session.modelUsage.clear();
+      if (turnId === null) session.legacyTurnUsage.clear();
+      else session.legacyTurnUsage.delete(turnId);
+      for (const models of session.legacyTurnUsage.values()) {
+        for (const [model, tokens] of models) {
+          session.usage = addTokenUsage(session.usage, tokens);
+          session.modelUsage.set(
+            model,
+            addTokenUsage(session.modelUsage.get(model) ?? null, tokens),
+          );
+        }
+      }
+    } else if (turnId !== null) {
+      // A delayed receipt replaces its own turn's provisional model subtotal.
+      for (const [model, tokens] of session.legacyTurnUsage.get(turnId) ?? []) {
+        session.usage = subtractTokenUsage(session.usage!, tokens);
+        const remaining = subtractTokenUsage(
+          session.modelUsage.get(model)!,
+          tokens,
+        );
+        if (remaining && remaining.total_tokens > 0)
+          session.modelUsage.set(model, remaining);
+        else session.modelUsage.delete(model);
+      }
+      session.legacyTurnUsage.delete(turnId);
+    }
+    const model = modelForTurn(session, turnId, payload["model"]);
+    const measured = addTokenUsage(session.usage, usage);
+    observeUsageEvent(session, event["timestamp"], measured);
+    session.usage = measured;
+    session.modelUsage.set(
+      model,
+      addTokenUsage(session.modelUsage.get(model) ?? null, usage),
+    );
+    session.events?.push(sessionObservation(session, event));
     return;
   }
+  const attributable =
+    attribution === null ||
+    isAttributedScanEvent(
+      attribution,
+      session.threadId!,
+      session.currentTurnId,
+      event["timestamp"],
+    );
+  if (attributable) session.events?.push(sessionObservation(session, event));
+  if (
+    !attributable &&
+    !(event["type"] === "event_msg" && payload["type"] === "token_count")
+  )
+    return;
   if (event["type"] === "response_item") {
     readResponseProgress(session, payload);
     if (repository === undefined) return;
@@ -3564,32 +4322,122 @@ function readSessionEvent(
     }
     return;
   }
-  if (payload["type"] !== "token_count") {
+  if (event["type"] !== "event_msg" || payload["type"] !== "token_count") {
     if (repository !== undefined) readSessionReasoning(session, payload);
     return;
   }
-  const usage = isRecord(payload["info"])
-    ? tokenUsage(payload["info"]["total_token_usage"])
-    : null;
+  if (attributable && payload["rate_limits"] != null)
+    observeUsageEvent(
+      session,
+      event["timestamp"],
+      null,
+      payload["rate_limits"],
+    );
+  if (!isRecord(payload["info"])) return;
+  const usage = tokenUsage(payload["info"]["total_token_usage"]);
+  if (usage === null) return;
+  const previousTotal =
+    (session.inheritedUsage?.total_tokens ?? 0) +
+    (session.previousUsage?.total_tokens ?? 0);
+  let priorLegacy = attribution
+    ? session.counterUsage
+    : session.previousUsage
+      ? addTokenUsage(session.priorCounterEpochs, session.previousUsage)
+      : session.priorCounterEpochs;
+  const turnId = session.currentTurnId;
+  if (usage.total_tokens < previousTotal) {
+    if (attributable && !session.responseTurns.has(turnId))
+      session.regressedTurns.add(turnId);
+    // A smaller snapshot in the same identified turn may be stale. Across
+    // reconnects and in legacy logs without turn IDs, keep the new epoch.
+    if (
+      attributable &&
+      session.usageAtCounterBoundary === undefined &&
+      (turnId !== null || responseUsageObserved)
+    )
+      return;
+    session.inheritedUsage = null;
+    session.previousUsage = null;
+    // Receipts before the boundary belong to the closed epoch. Receipts
+    // recorded since the boundary may already be included in the reset counter.
+    const boundary = session.usageAtCounterBoundary;
+    if (boundary && boundary.total_tokens > (priorLegacy?.total_tokens ?? 0)) {
+      priorLegacy = boundary;
+      if (attribution) session.counterUsage = boundary;
+    }
+    session.priorCounterEpochs = priorLegacy;
+  }
   const ownUsage =
-    session.inheritedUsage === null || usage === null
+    session.inheritedUsage === null
       ? usage
       : subtractTokenUsage(usage, session.inheritedUsage);
-  // Older runtimes only emit token_count. In newer rollouts these snapshots can
-  // lag compaction receipts, so do not replace a more complete native total.
-  const measured =
-    ownUsage !== null &&
-    (session.usage === null ||
-      ownUsage.total_tokens > session.usage.total_tokens ||
-      (session.responseUsage === null &&
-        ownUsage.total_tokens === session.usage.total_tokens));
-  observeUsageEvent(
-    session,
-    event["timestamp"],
-    measured ? ownUsage : null,
-    payload["rate_limits"],
-  );
-  if (measured) session.usage = ownUsage;
+  if (ownUsage !== null) {
+    session.usageAtCounterBoundary = undefined;
+    const hadPreviousUsage = session.previousUsage !== null;
+    const delta =
+      session.previousUsage === null
+        ? ownUsage
+        : subtractTokenUsage(ownUsage, session.previousUsage);
+    session.previousUsage = ownUsage;
+    const at = sessionStartedAt(event["timestamp"]);
+    if (attribution && at !== null && at < Date.parse(attribution.startedAt))
+      session.responseBaseline = usage.total_tokens;
+    if (!attributable) return;
+    if (delta !== null) {
+      const model =
+        !hadPreviousUsage && responseUsageObserved ? null : session.model;
+      session.counterModelUsage.set(
+        model,
+        addTokenUsage(session.counterModelUsage.get(model) ?? null, delta),
+      );
+      let provisional = delta;
+      const legacyTurn = turnId !== null && !session.responseTurns.has(turnId);
+      if (legacyTurn) {
+        if (responseUsageObserved && session.usage) {
+          // A cumulative delta can include preceding receipts that had no matching
+          // counter. Credit only its unmeasured portion to this legacy-only turn.
+          const overlap = priorLegacy
+            ? tokenUsageRemainder(session.usage, priorLegacy)
+            : session.usage;
+          provisional = tokenUsageRemainder(delta, overlap);
+          const measured = addTokenUsage(session.usage, provisional);
+          observeUsageEvent(session, event["timestamp"], measured);
+          session.usage = measured;
+        }
+        const models =
+          session.legacyTurnUsage.get(turnId) ??
+          new Map<string | null, ScanTokenUsage>();
+        models.set(
+          session.model,
+          addTokenUsage(models.get(session.model) ?? null, provisional),
+        );
+        session.legacyTurnUsage.set(turnId, models);
+      }
+      if (!responseUsageObserved || legacyTurn)
+        session.modelUsage.set(
+          session.model,
+          addTokenUsage(
+            session.modelUsage.get(session.model) ?? null,
+            provisional,
+          ),
+        );
+    }
+    const counterTotal = session.priorCounterEpochs
+      ? addTokenUsage(session.priorCounterEpochs, ownUsage)
+      : ownUsage;
+    session.counterUsage =
+      attribution && delta !== null
+        ? addTokenUsage(session.counterUsage, delta)
+        : responseUsageObserved &&
+            session.counterUsage !== null &&
+            session.counterUsage.total_tokens >= counterTotal.total_tokens
+          ? session.counterUsage
+          : counterTotal;
+    if (!responseUsageObserved) {
+      observeUsageEvent(session, event["timestamp"], session.counterUsage);
+      session.usage = session.counterUsage;
+    }
+  }
 }
 
 function observeUsageEvent(
@@ -3966,6 +4814,23 @@ export function addTokenUsage(
   };
 }
 
+function reconcileModelUsage(
+  usage: ScanTokenUsage,
+  models: ReadonlyMap<string | null, ScanTokenUsage> | undefined,
+): ReadonlyMap<string | null, ScanTokenUsage> | undefined {
+  if (models?.size !== 1) return models;
+  const [model, observed] = models.entries().next().value!;
+  if (
+    model === null ||
+    observed.input_tokens !== usage.input_tokens ||
+    observed.output_tokens !== usage.output_tokens
+  )
+    return models;
+  // A final receipt can classify existing input as cache reads or writes.
+  // When all tokens have one observed model, the classification belongs to it.
+  return new Map([[model, usage]]);
+}
+
 function subtractTokenUsage(
   usage: ScanTokenUsage,
   inherited: ScanTokenUsage,
@@ -3998,4 +4863,89 @@ function isBlockedLogRead(error: unknown): boolean {
 
 function isMissingFile(error: unknown): boolean {
   return isRecord(error) && error["code"] === "ENOENT";
+}
+
+function missingResponseTokens(session: SessionUsage): boolean {
+  if (!session.responseEpochUsageObserved) return false;
+  if (session.expectedResponseTokens === null) {
+    // Native timestamps place delayed receipts in the counter window that
+    // produced them. Older rollouts retain file order.
+    const ranges = [...session.responseRanges];
+    if (ranges.every((r) => r.at !== null))
+      ranges.sort((a, b) => a.at! - b.at!);
+    let prior = -session.responseBaseline;
+    let end = session.responseBaseline;
+    let window: typeof ranges = [];
+    for (const range of ranges) {
+      if (
+        (range.end < end &&
+          range.at !== null &&
+          range.at !== window.at(-1)?.at) ||
+        (range.end !== end &&
+          range.start < end &&
+          window.some(
+            (previous) =>
+              range.start < previous.end && range.end > previous.start,
+          ))
+      ) {
+        prior += end;
+        end = 0;
+        window = [];
+      }
+      window.push(range);
+      end = Math.max(end, range.end);
+    }
+    session.expectedResponseTokens = prior + end;
+  }
+  if (session.responseTokens >= session.expectedResponseTokens) return false;
+  let accounted = session.responseTokens + session.confirmedLegacyPrefix;
+  for (const models of session.legacyTurnUsage.values())
+    for (const usage of models.values()) accounted += usage.total_tokens;
+  return accounted < session.expectedResponseTokens;
+}
+
+function sessionUsageTotal(session: SessionUsage): number {
+  if (session.usage === null) return session.counterUsage?.total_tokens ?? -1;
+  if (session.counterUsage === null) return session.usage.total_tokens;
+  return (
+    session.usage.total_tokens +
+    tokenUsageRemainder(session.counterUsage, session.usage).total_tokens
+  );
+}
+
+function tokenUsageRemainder(
+  usage: ScanTokenUsage,
+  inherited: ScanTokenUsage,
+): ScanTokenUsage {
+  const input = Math.max(0, usage.input_tokens - inherited.input_tokens);
+  const cached = Math.min(
+    input,
+    Math.max(0, usage.cached_input_tokens - inherited.cached_input_tokens),
+  );
+  const writes = Math.min(
+    input - cached,
+    Math.max(
+      0,
+      usage.cache_write_input_tokens - inherited.cache_write_input_tokens,
+    ),
+  );
+  const output = Math.max(0, usage.output_tokens - inherited.output_tokens);
+  return {
+    input_tokens: input,
+    cached_input_tokens: cached,
+    cache_write_input_tokens: writes,
+    output_tokens: output,
+    reasoning_output_tokens: Math.min(
+      output,
+      Math.max(
+        0,
+        usage.reasoning_output_tokens - inherited.reasoning_output_tokens,
+      ),
+    ),
+    total_tokens: input + output,
+    ...(usage.cache_write_input_tokens_reported === false ||
+    inherited.cache_write_input_tokens_reported === false
+      ? { cache_write_input_tokens_reported: false }
+      : {}),
+  };
 }

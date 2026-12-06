@@ -1,3 +1,4 @@
+import type { WorkbenchOptions } from "../src/workbench-client.js";
 import { fixturePython as python } from "./support/python.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -228,7 +229,7 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   assert.deepEqual(
     persisted
       .persistedWorkers!.filter((worker) => worker.kind === "dedup")
-      .map((worker) => worker.resultManifestPath),
+      .map((worker) => worker.acceptedResultPath),
     [reducers[1], reducers[2], reducers[3], reducers[0]],
   );
   const publication = { coordinatorGeneration: 2, resultPath: reducers[2] };
@@ -376,10 +377,14 @@ for (const claimed of [false, true]) {
   test(`partial drafts retain a capped publication with claimed=${claimed}`, async (t) => {
     const fixture = await createFixture(t);
     const { run, store, runWorkbench, instant } = fixture;
+    if (!claimed)
+      await fixture.sql(
+        "UPDATE deep_scan_runs SET workflow_version = 'deep-security-scan/v1' WHERE scan_id = ?",
+      );
     const selectedRun = claimed
       ? (await store.claimCoordinator({ scanId: run.scanId, threadId: owner }))
           .run
-      : run;
+      : await store.get(run.scanId, owner);
     const writeDraft = await openDraftWriter(run.scanId, runWorkbench);
     const elapsedSeconds = ((run.config.maxTimeHours ?? 1) + 1) * 3_600;
     fixture.setTime(elapsedSeconds);
@@ -550,13 +555,22 @@ async function createFixture(t: TestContext, { cap = 1, streak = 1 } = {}) {
   );
   const instant = new Date().toISOString();
   let now = instant;
-  const runWorkbench: RunArtifactWorkbench = async (args, input) => {
+  const runWorkbench: RunArtifactWorkbench = async (
+    args,
+    input,
+    { operation }: WorkbenchOptions = {},
+  ) => {
     const child = execFileAsync(
       python,
       [path.join(testsRoot, "clock_workbench.py"), workbenchPath, ...args],
       {
         cwd: pluginRoot,
-        env: { ...environment, TEST_WORKBENCH_NOW: now },
+        env: {
+          ...environment,
+          TEST_WORKBENCH_NOW: now,
+          TEST_SELECT_FINALIZATION:
+            operation === "select_finalization" ? "1" : "0",
+        },
         timeout: 30_000,
         maxBuffer: 4 * 1024 * 1024,
       },
@@ -683,8 +697,9 @@ async function commitReducers(
       }),
     );
     f.setTime(offset);
-    await store.recordIteration({
-      id: `20000000-0000-4000-8000-00000000000${idSuffix}`,
+    const reducerId = `20000000-0000-4000-8000-00000000000${idSuffix}`;
+    const committed = await store.recordIteration({
+      id: reducerId,
       scanId: run.scanId,
       workerIds: [id],
       resultPath,
@@ -692,7 +707,11 @@ async function commitReducers(
       consecutiveErrors: 0,
     });
     f.setTime(0);
-    results.push(resultPath);
+    const accepted = committed.persistedWorkers?.find(
+      (w) => w.id === reducerId,
+    )?.acceptedResultPath;
+    assert.ok(accepted);
+    results.push(accepted);
   }
   return results;
 }
@@ -776,6 +795,10 @@ function assertToolError(result: ToolResult, pattern?: RegExp) {
 
 async function publicationFixture(t: TestContext) {
   const f = await createFixture(t);
+  // Legacy writers recover through transient draft acknowledgments.
+  await f.sql(
+    "UPDATE deep_scan_runs SET workflow_version = 'deep-security-scan/v1' WHERE scan_id = ?",
+  );
   const { run, store, runWorkbench } = f;
   await store.claimCoordinator({ scanId: run.scanId, threadId: owner });
   const draft: ScanDraftInput = {
@@ -930,7 +953,7 @@ test("an unacknowledged write is never replayed even if the desired bytes are al
 });
 
 for (const [index, name] of ["draft", "checkpoint"].entries()) {
-  test(`an acknowledgment for a changed ${name} cannot authorize replay`, async (t) => {
+  test(`a changed staged ${name} fails before admission`, async (t) => {
     const f = await publicationFixture(t);
     let calls = 0;
     await assert.rejects(
@@ -941,10 +964,9 @@ for (const [index, name] of ["draft", "checkpoint"].entries()) {
         const scan = index === 0 ? document.manifest.scan : document;
         scan.threatModel = { summary: "Different staged input" };
         await writeFile(file, JSON.stringify(document));
-        await f.runWorkbench(args, input);
-        throw lost;
+        return f.runWorkbench(args, input);
       }),
-      lost,
+      /staged Deep Scan publication changed before admission/,
     );
     assert.equal(calls, 1);
     await assertClean(f.run);

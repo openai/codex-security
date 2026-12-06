@@ -363,6 +363,23 @@ async function runInstalledSdk(pluginRoot, executable) {
       displayName,
       snapshotDigest,
     });
+    const { deepScan } = await runWorkbench(
+      { python: f.env.PYTHON, environment: f.env, pluginRoot },
+      ["get-deep-scan", "--scan-id", scanId, "--thread-id", owner],
+    );
+    assert.equal(deepScan.status, "succeeded");
+    if (deepScan.workflowVersion === "deep-security-scan/v2") {
+      const selected = deepScan.finalizationInput;
+      assert.equal(selected.version, 1);
+      assert.equal(selected.terminalReason, deepScan.terminalReason);
+      assert.ok(
+        deepScan.workers.some(
+          (worker) =>
+            worker.status === "succeeded" &&
+            worker.acceptedResultSha256 === selected.resultSha256,
+        ),
+      );
+    }
     assert.equal(result.threadId, owner);
     assert.equal(result.manifest.scan.status, "completed");
     assert.ok(result.manifest.scan.artifacts.length);

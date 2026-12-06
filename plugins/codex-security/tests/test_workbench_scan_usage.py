@@ -52,7 +52,7 @@ class ScanFixture:
     started_at: datetime
     environment: dict[str, str]
     mode: str
-    diff_target: dict[str, Any] | None
+    diff_target: dict[str, Any] | None = None
 
     @property
     def state_db(self) -> Path:
@@ -85,7 +85,7 @@ class ScanFixture:
     def saved(self):
         return self.command("get-scan")["scan"]
 
-    def complete(self, *arguments):
+    def write_completed_draft(self):
         options = {"relative_path": "app.py"}
         if self.diff_target:
             options.update(
@@ -98,6 +98,9 @@ class ScanFixture:
             options["coverage_mode"] = "deep_repository"
             mark_deep_coordinator_succeeded(self.state_dir, self.scan_id, self.scan_dir)
         write_completed_contract(self.scan_dir, self.scan_id, self.target, **options)
+
+    def complete(self, *arguments):
+        self.write_completed_draft()
         return self.command("complete-scan", *arguments)
 
     def finalize(self, *arguments):
@@ -188,7 +191,9 @@ def _start_scan(tmp_path: Path, *, mode="standard", registered=False) -> ScanFix
     if registered:
         scan_dir = tmp_path / "scan"
         scan_dir.mkdir(mode=0o700)
-        scan_id = register_scan(state, target, scan_dir, environment=env)["scanId"]
+        scan_id = register_scan(
+            state, target, scan_dir, recipe=repository_recipe(target, mode), environment=env
+        )["scanId"]
     else:
         call = partial(call_workbench, state, environment=env)
         call("create-workspace", *args, "--thread-id", "scan-parent")
@@ -215,7 +220,7 @@ def scan(tmp_path):
 
 @pytest.fixture
 def deep(tmp_path):
-    return _start_scan(tmp_path, mode="deep")
+    return _start_scan(tmp_path, mode="deep", registered=True)
 
 
 def _event(timestamp: datetime, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -280,10 +285,19 @@ def _rollout(
     source: Any = "cli"
     if parent_thread_id is not None:
         source = {"subagent": {"thread_spawn": {"parent_thread_id": parent_thread_id}}}
+    own_started_at = (
+        task_started_at.isoformat().replace("+00:00", "Z")
+        if task_started_at is not None
+        else next((item["timestamp"] for item in events if "timestamp" in item), None)
+    )
     records: list[dict[str, Any]] = [
         {
             "type": "session_meta",
-            "payload": {"id": recorded_thread_id or thread_id, "source": source},
+            "payload": {
+                "id": recorded_thread_id or thread_id,
+                "source": source,
+                "timestamp": own_started_at,
+            },
         },
         *(copied_events or []),
     ]
@@ -294,7 +308,15 @@ def _rollout(
     if parent_thread_id is not None and include_task_start:
         event: dict[str, Any] = {
             "type": "event_msg",
-            "payload": {"type": "task_started", "turn_id": f"turn-{thread_id}"},
+            "payload": {
+                "type": "task_started",
+                "turn_id": f"turn-{thread_id}",
+                "started_at": int(
+                    datetime.fromisoformat(own_started_at.replace("Z", "+00:00")).timestamp()
+                )
+                if own_started_at is not None
+                else None,
+            },
         }
         if include_task_start_timestamp:
             event["timestamp"] = (
@@ -1997,7 +2019,7 @@ def test_completed_scan_reconciles_late_unscoped_runtime_usage(tmp_path):
 
 @pytest.mark.parametrize("mode", ["standard", "deep"])
 def test_only_protected_receipts_for_this_scan_can_change_accounting(tmp_path, mode):
-    scan = _start_scan(tmp_path, mode=mode)
+    scan = _start_scan(tmp_path, mode=mode, registered=mode == "deep")
     scan.write_parent_rollout([_token_event(scan.started_at, 10, 2)])
     model = scan.scan_dir / "artifacts" / "deep_discovery" / "usage"
     scan.receipt("scan-parent", _tokens(1_000_000), directory=model)
@@ -2155,7 +2177,10 @@ def test_cancel_scan_retains_runtime_usage_on_repeated_cancellation(scan) -> Non
         ),
     ],
 )
-def test_completion_recovers_replaced_deep_worker_threads(deep, tmp_path, kind, archive):
+@pytest.mark.parametrize("legacy_owner", [False, True])
+def test_completion_recovers_replaced_deep_worker_threads(
+    deep, tmp_path, kind, archive, legacy_owner
+):
     at = (deep.started_at - timedelta(seconds=1)).replace(microsecond=500123)
     before = at.replace(microsecond=400000)
     artifacts = deep.scan_dir / "artifacts"
@@ -2180,6 +2205,12 @@ def test_completion_recovers_replaced_deep_worker_threads(deep, tmp_path, kind, 
     # Only the current attempt is bound in the workbench. Recover its predecessor by cwd.
     deep.set_worker(worker_id, artifact, 1, "current", kind)
     deep.set_worker(worker_id, artifact, 2, "current", kind)
+    if legacy_owner:
+        with sqlite3.connect(deep.state_dir / "workbench.sqlite3") as db:
+            db.execute(
+                "UPDATE deep_scan_runs SET usage_owner_json=NULL WHERE scan_id=?", (deep.scan_id,)
+            )
+            db.execute("DELETE FROM deep_scan_attempt_sessions WHERE scan_id=?", (deep.scan_id,))
     deep.write_parent_rollout([_token_event(at, 10)])
 
     def worker(thread, cost, path, started):
@@ -2558,3 +2589,74 @@ def test_empty_later_worker_turn_does_not_mask_an_earlier_receipt(scan):
     assert usage["warnings"] == ["token_record_missing"]
     assert usage["totalTokens"] == 40
     assert usage["byRole"]["workers"]["totalTokens"] == 25
+
+
+def _state_graph(environment, threads, edges):
+    database = Path(environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
+    for thread, path in threads.items():
+        _index_thread(database, thread, path)
+    for parent, thread in edges:
+        _index_thread(database, thread, None, parent)
+
+
+@pytest.mark.parametrize("second_receipt", [False, True])
+def test_delayed_receipt_replaces_only_its_own_turn_counters(scan_usage, tmp_path, second_receipt):
+    at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    events = []
+    for turn, model, tokens, cached in (
+        ("first", "model-a", 100, 0),
+        ("second", "model-b", 150, 70),
+    ):
+        events.append(_event(at, "turn_context", {"turn_id": turn, "model": model}))
+        events.append(_token_event(at, tokens, 0, cached_input_tokens=cached))
+    # The second counter refines the first turn's cache classification.
+    # Its late receipt is authoritative only for that first turn.
+    events.append(
+        _response_event(at, "scan-parent", "late", 100, 0, turn_id="first", cached_input_tokens=7)
+    )
+    if second_receipt:
+        events.append(_response_event(at, "scan-parent", "next", 50, 0, turn_id="second"))
+    models = {}
+    usage = _measure_rollout(
+        scan_usage, _rollout(tmp_path, "scan-parent", events), at, at, model_usage=models
+    )
+    second_cache = 0 if second_receipt else 50
+    assert usage.tokens == _counts(150, 7 + second_cache, 0)
+    assert models == {"model-a": _counts(100, 7, 0), "model-b": _counts(50, second_cache, 0)}
+    assert usage.warnings == set()
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload", "expected"),
+    [
+        ("turn_context", {"turn_id": "second"}, 160),
+        ("session_meta", {"id": "scan-parent"}, 160),
+        ("turn_context", {"turn_id": "first"}, 100),
+    ],
+)
+def test_lower_counter_after_new_turn_or_reconnect(scan_usage, tmp_path, kind, payload, expected):
+    at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    events = [
+        _event(at, "turn_context", {"turn_id": "first"}),
+        _token_event(at, 100, 10),
+        _event(at, kind, payload),
+        _token_event(at, 30, 3),
+        _token_event(at, 60, 6),
+    ]
+    usage = _measure_rollout(scan_usage, _rollout(tmp_path, "scan-parent", events), at, at)
+    assert usage.tokens == _counts(expected, 0, expected // 10)
+    assert usage.warnings == {"token_counter_regressed"}
+
+
+def test_receipt_does_not_resolve_another_turns_counter_regression(scan_usage, tmp_path):
+    at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    events = [
+        _event(at, "turn_context", {"turn_id": "first"}),
+        _token_event(at, 100, 0),
+        _response_event(at, "scan-parent", "first", 100, 0, turn_id="first"),
+        _event(at, "turn_context", {"turn_id": "second"}),
+        _token_event(at, 150, 0),
+        _token_event(at, 30, 0),
+    ]
+    usage = _measure_rollout(scan_usage, _rollout(tmp_path, "scan-parent", events), at, at)
+    assert usage.warnings == {"token_counter_regressed"}

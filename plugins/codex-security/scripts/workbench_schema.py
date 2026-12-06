@@ -99,6 +99,9 @@ def apply_migrations(
                     or version not in applied
                     or should_backfill_targets
                 )
+            elif 83 <= version <= 86:
+                # Earlier readers created these objects under other previews’ receipts.
+                repair_schema(connection, version)
             elif version in applied:
                 if version in (
                     2,
@@ -113,6 +116,7 @@ def apply_migrations(
                     50,
                     54,
                     55,
+                    57,
                     58,
                     59,
                     60,
@@ -123,6 +127,14 @@ def apply_migrations(
                     repair_schema(connection, version)
                 elif version == 11:
                     repair_deep_scan_migration(connection)
+                elif version in (51, 63, 88):
+                    # Recreated Deep tables need the recorded extensions too.
+                    # Do not replay data updates from an already applied migration.
+                    for statement in _STATEMENTS[version]:
+                        if statement.startswith(
+                            ("ALTER TABLE ", "CREATE TABLE ", "CREATE TRIGGER ")
+                        ):
+                            apply_repair_statement(connection, statement)
             else:
                 if version in (38, 39):
                     connection.create_function("migration_json_extract", 2, migration_json_extract)

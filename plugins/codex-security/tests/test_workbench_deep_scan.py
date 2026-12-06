@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -363,8 +364,8 @@ class DeepScan:
             check=check,
         )
 
-    def prepare_reducer(self) -> Worker:
-        reducer = new_worker(self.directory, "reducer")
+    def prepare_reducer(self, name="reducer") -> Worker:
+        reducer = new_worker(self.directory, name)
         reducer.result.write_text(json.dumps({"scanId": self.id, "findings": []}))
         write_canonical_artifacts(self.directory)
         return reducer
@@ -433,7 +434,8 @@ def test_archived_deep_scan_keeps_its_discovery_and_checkpoint_paths(
     tmp_path: Path, legacy_archive: bool
 ) -> None:
     deep = start_target_scan(tmp_path)
-    worker = deep.dispatch_discovery_worker("discovery-0001").id
+    discovery = deep.dispatch_discovery_worker("discovery-0001")
+    worker = discovery.id
     deep.record_iteration([worker], no_new_streak=0)
     manifest = deep.directory / "coordinator.json"
     manifest.write_text("{}")
@@ -441,6 +443,14 @@ def test_archived_deep_scan_keeps_its_discovery_and_checkpoint_paths(
         "fail-deep-scan", "--message", "Stopped", "--manifest-path", str(manifest)
     )["deepScan"]
 
+    original = write_draft_checkpoint(discovery.artifacts, deep.id)
+    contents = original.read_bytes()
+    digest = hashlib.sha256(contents).hexdigest()
+    with deep.db() as db:
+        db.execute(
+            "UPDATE deep_scan_attempts SET accepted_result_path = ?, accepted_result_sha256 = ? WHERE worker_id = ?",
+            (str(original), digest, worker),
+        )
     target = tmp_path / "target"
     registration = register_scan(
         deep.state_dir,
@@ -477,12 +487,18 @@ def test_archived_deep_scan_keeps_its_discovery_and_checkpoint_paths(
         "fail-deep-scan", "--message", "Stopped", "--manifest-path", after["manifestPath"]
     )
     assert replay["deepScan"]["manifestPath"] == after["manifestPath"]
-    worker_output = Path(
-        next(row["artifactDir"] for row in after["workers"] if row["id"] == worker)
-    )
-    checkpoint = write_draft_checkpoint(worker_output, deep.id)
+    checkpoint = archived / original.relative_to(deep.directory)
+    attempt = next(row for row in after["attempts"] if row["workerId"] == worker)
+    assert attempt["acceptedResultPath"] == str(checkpoint)
+    assert attempt["acceptedResultSha256"] == digest
+    original.parent.mkdir(parents=True)
+    original.write_bytes(contents)
+    checkpoint.write_bytes(contents + b"\n")
+    assert not deep.command("get-scan")["scan"]["resultsRecoveryNeeded"]
+    checkpoint.write_bytes(contents)
     assert deep.command("get-scan")["scan"]["resultsRecoveryNeeded"]
     deep.command("recover-scan-results")
+    assert original.read_bytes() == contents
     saved = json.loads((archived / "scan-manifest.json").read_text())
     assert checkpoint.relative_to(archived).as_posix() in saved["scan"]["preservedSources"]
 
@@ -1624,7 +1640,7 @@ def test_finish_cannot_discard_canceled_reducer_inputs(tmp_path):
     finish = partial(deep.finish, "capped", manifest, "--omitted-worker-id", worker.id)
     reject("while workers are active", finish)
     deep.upsert_worker(reducer, kind="dedup", status="canceled")
-    reject("while discovery output is merging", finish)
+    reject("cannot declare omitted buffered workers", finish)
     reject("while discovery output is merging", deep.finish, "saturated", manifest)
     run = deep.read()
     assert run["status"] == "running"

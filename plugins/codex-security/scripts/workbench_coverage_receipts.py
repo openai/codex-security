@@ -54,11 +54,20 @@ def receipt_checkpoints(
     return added
 
 
+def clear_scan_receipt_refs(draft: dict[str, Any]) -> None:
+    coverage = draft.get("reviewState", draft.get("coverage"))
+    surfaces = coverage.get("surfaces") if isinstance(coverage, dict) else None
+    for surface in surfaces if isinstance(surfaces, list) else []:
+        if isinstance(surface, dict) and isinstance(surface.get("provenance"), dict):
+            surface["provenance"].pop("scanReceiptRefs", None)
+
+
 def retain_recorded_receipt_ownership(
     sources: list[tuple[str, dict[str, Any], str | None]],
     digest: Callable[[Any], str],
     include_paths: Sequence[str],
     finding_scope: Sequence[tuple[str, bool]],
+    exclusions: Sequence[str] = (),
 ) -> None:
     # Checkpoints are written by the host tool; direct result files can be authored
     # without it. Compare the entire payload within the same worker attempt.
@@ -71,12 +80,13 @@ def retain_recorded_receipt_ownership(
         if worker_id is not None and directory.name == "checkpoints":
             payloads = recorded.setdefault(directory.parent, set())
             payloads.add(payload_digest(draft))
-            if "." not in include_paths:
+            if "." not in include_paths or exclusions:
                 # Legacy writers saved the checkpoint before filtering inherited findings.
                 scoped = [
                     finding
                     for finding in draft["findings"]
-                    if isinstance(finding, dict) and finding_within_scope(finding, finding_scope)
+                    if isinstance(finding, dict)
+                    and finding_within_scope(finding, finding_scope, exclusions)
                 ]
                 payloads.add(payload_digest({**draft, "findings": scoped}))
     for relative, draft, worker_id in sources:
@@ -85,10 +95,7 @@ def retain_recorded_receipt_ownership(
             continue
         if payload_digest(draft) in recorded.get(directory, set()):
             continue
-        surfaces = draft["reviewState"].get("surfaces", [])
-        for surface in surfaces if isinstance(surfaces, list) else []:
-            if isinstance(surface, dict) and isinstance(surface.get("provenance"), dict):
-                surface["provenance"].pop("scanReceiptRefs", None)
+        clear_scan_receipt_refs(draft)
 
 
 def resolve_coverage_receipts(

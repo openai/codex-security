@@ -36,6 +36,7 @@ import type {
 export interface AcceptedDiscovery {
   id: string;
   resultPath: string;
+  artifactDir?: string;
   result: ScanDraftInput;
   attempt?: number;
 }
@@ -65,6 +66,7 @@ type FinalAttemptStatus = "succeeded" | "failed" | "canceled";
 type WorkerAttemptOutcome =
   | {
       status: "validated";
+      validatedResultSha256?: string;
       result: ScanDraftInput;
       attempt: number;
       threadId?: string;
@@ -159,6 +161,7 @@ export class DeepScanWorkerRunner {
         attempt: outcome.attempt,
         threadId: outcome.threadId,
         resultManifestPath: resultPath,
+        validatedResultSha256: outcome.validatedResultSha256,
       });
       if (!persisted.completionSequence) {
         throw new Error(
@@ -193,7 +196,8 @@ export class DeepScanWorkerRunner {
       status: "succeeded",
       worker: {
         id: workerId,
-        resultPath,
+        artifactDir,
+        resultPath: persisted.acceptedResultPath ?? resultPath,
         result: outcome.result,
         attempt: persisted.attempt,
       },
@@ -389,11 +393,17 @@ export class DeepScanWorkerRunner {
         await persistUsage();
         validationStarted = true;
         // Keep the validation promise boundary so a pending abort can precede acceptance.
+        let validatedResultSha256: string | undefined;
         draft = await validateDiscoveryArtifacts(
           artifacts,
           resultPath,
           scanId,
-          run,
+          {
+            ...run,
+            onDigest: (digest) => {
+              validatedResultSha256 = digest;
+            },
+          },
         ).catch((validationError) => {
           throw withWorkerDiagnostics(validationError, result.diagnostics);
         });
@@ -402,6 +412,7 @@ export class DeepScanWorkerRunner {
         return {
           status: "validated",
           result: draft,
+          validatedResultSha256,
           finish: finishAttempt,
           attempt,
           threadId: activeThreadId,

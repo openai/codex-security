@@ -30,7 +30,9 @@ export async function scanRoot(): Promise<string> {
   return result.scanRoot;
 }
 
-interface WorkbenchOptions {
+export interface WorkbenchOptions {
+  operation?:
+    "with_execution_settings" | "release_coordinator" | "select_finalization";
   isolatedPython?: boolean;
   signal?: AbortSignal;
 }
@@ -114,6 +116,7 @@ async function executeWorkbench(
       "-c",
       WORKBENCH_PYTHON,
       workbenchScriptPath(),
+      ...(options.operation ? [options.operation] : []),
     ],
     {
       cwd: PLUGIN_ROOT,

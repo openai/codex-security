@@ -1,3 +1,7 @@
+import { testHome } from "./deep_scan_home_case.ts";
+import { testRestoredPrivateProfileHomes } from "./deep_scan_private_profile_cases.ts";
+import { testReconstructedWorkers } from "./deep_scan_reconstructed_cases.ts";
+import { testDurableWorkerRuntimeSnapshots } from "./deep_scan_runtime_snapshot_cases.ts";
 import {
   CodexSdkWorkerExecutor,
   resolveCodexPath,
@@ -99,6 +103,11 @@ try {
     await check(t, testWorkerSelectedProfileFiles, "selected profile files");
     await check(t, testUnsupportedProviderSnapshotFailsBeforeLaunch);
     await check(t, testWorkerCyberAccessSettings, "cyber access settings");
+    await check(t, testDurableWorkerRuntimeSnapshots);
+    await check(t, testReconstructedWorkers);
+    await check(t, testRestoredPrivateProfileHomes);
+    if (process.platform !== "win32")
+      await check(t, () => testHome(withWorkerFixture), "saved Codex home");
     await check(t, testReportOnlyComparison);
     await check(t, testRuntimeSnapshotReadRetry);
     if (process.platform !== "win32") {

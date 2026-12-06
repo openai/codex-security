@@ -244,6 +244,11 @@ async function interruptedScan({
     type: "session_meta",
     payload: { id: threadId, cwd: scanDir },
   });
+  await appendRecord(sessionPath, {
+    type: "turn_context",
+    timestamp: new Date().toISOString(),
+    payload: { turn_id: "synthetic-scan-turn", model: recipe.config["model"] },
+  });
   if (mode === "deep" && !beforeCheckpoint) {
     setupCommands.push([
       "begin-deep-scan",
@@ -398,6 +403,10 @@ const resumeTurn = (f: Scan, run: TestThread["runStreamed"]) =>
   resumeDependencies(f, () => resumingCodex(f.threadId, run));
 const noLaunch = (f: Scan) =>
   resumeDependencies(f, () => fail("Unexpected Codex launch"));
+
+function observedCounter(usage: Record<string, number>) {
+  return { ...legacyUsageRecord(usage), timestamp: new Date().toISOString() };
+}
 
 test.skipIf(process.platform !== "win32").each(["deep", "standard"] as const)(
   "CLI resumes the original Windows %s session before its first output checkpoint",
@@ -785,7 +794,7 @@ test("Standard resume preserves checkpoints through another disconnect and compl
           attempts++;
           await appendRecord(
             f.sessionPath,
-            legacyUsageRecord({
+            observedCounter({
               input_tokens: 10000 + attempts * 100,
               output_tokens: 2000 + attempts * 20,
             }),
@@ -1059,7 +1068,7 @@ test.each(["completed", "failed"] as const)(
             resumed++;
             await appendRecord(
               f.sessionPath,
-              legacyUsageRecord(basicUsage(10000, 2000)),
+              observedCounter(basicUsage(10000, 2000)),
             );
             if (outcome === "failed")
               throw new Error("Synthetic resumed failure");
@@ -1147,7 +1156,7 @@ test("an already finished coordinator resumes with terminal progress and cleared
   const f = await interruptedScan();
   await clearContext(f);
   await finishDiscovery(f);
-  await appendRecord(f.sessionPath, legacyUsageRecord(basicUsage(10000, 2000)));
+  await appendRecord(f.sessionPath, observedCounter(basicUsage(10000, 2000)));
   const cli = createCliTest(main, { stderr: true });
   const code = await cli.runCli(
     f.args,
@@ -1175,7 +1184,7 @@ test("an already finished coordinator resumes with terminal progress and cleared
 test("bulk resume restores a lost completion receipt for the original attempt and skips it thereafter", async () => {
   const f = await interruptedScan({ bulk: true });
   await clearContext(f);
-  await appendRecord(f.sessionPath, legacyUsageRecord(basicUsage(10000, 2000)));
+  await appendRecord(f.sessionPath, observedCounter(basicUsage(10000, 2000)));
   const { code, error, output } = await f.resume(
     resumeTurn(f, async (prompt) => {
       expect(prompt).not.toContain(context);
@@ -1660,3 +1669,110 @@ test("unsealed drafts use the current plugin after an upgrade", async () => {
   expect(sealed.scan.producer.version).toBe(plugin.version);
   expect(sealed.scan.artifacts.length).toBeGreaterThan(0);
 });
+
+test.each([
+  [false, "none", "deleted", true],
+  [true, "none", "deleted", true],
+  [false, "saved", "deleted", true],
+  [false, "saved", "moved", true],
+  [false, "saved", "available", true],
+  [false, "modified", "available", true],
+  [false, "missing", "available", true],
+  [false, "missing", "deleted", true],
+  [false, "missing", "available", false],
+  [false, "modified", "available", false],
+] as const)(
+  "CLI restores selected finalization without current inputs or session logs (bulk: %p, knowledge: %s, checkout: %s, follow-up: %p)",
+  async (bulk, knowledge, checkout, followUp = true) => {
+    const document = join(await temporaryDirectory(), "architecture.md");
+    await writeFile(document, "Original architecture.");
+    const f = await interruptedScan({
+      bulk,
+      settings: {
+        postScanPrompt: followUp
+          ? "Keep the saved follow-up behavior."
+          : undefined,
+        ...(knowledge === "none" ? {} : { knowledgeBasePaths: [document] }),
+      },
+    });
+    await writeFile(document, "Edited source context must not be loaded.");
+    if (knowledge === "modified") {
+      const snapshotPath = join(f.scanDir, ".scan-knowledge.json");
+      const snapshot = JSON.parse(await readFile(snapshotPath, "utf8"));
+      snapshot.documents["0-architecture.md.txt"] = "Modified saved context.";
+      await writeFile(snapshotPath, JSON.stringify(snapshot));
+    } else if (knowledge === "missing") {
+      await rm(join(f.scanDir, ".scan-knowledge.json"));
+    }
+    await rm(f.sessionPath);
+    if (checkout === "moved")
+      await rename(f.repository, `${f.repository}-moved`);
+    else if (checkout === "deleted")
+      await rm(f.repository, { recursive: true });
+    const { stdout, stderr, runCli } = createCliTest(main);
+    const calls: { repository: string; options: ScanOptions }[] = [];
+    const deps = dependencies({
+      environment: f.environment,
+      currentDirectory: f.root,
+      onTurn(repository, options) {
+        calls.push({ repository, options });
+      },
+    });
+    const code = await runCli(
+      bulk
+        ? ["bulk-scan", f.input, "--output-dir", f.root, "--recover", "--json"]
+        : ["scans", "resume", f.scanId, "--json"],
+      {
+        ...deps,
+        runWorkbench: async (args, input) =>
+          args[0] === "get-cli-scan-resume"
+            ? {
+                ...f.registration,
+                scanId: f.scanId,
+                scanDir: f.scanDir,
+                threadId: f.threadId,
+                selectedFinalization: true,
+                userContext: null,
+                recipe: { ...f.recipe, validationMode: "custom" },
+              }
+            : f.command(args, input),
+      },
+    );
+    if (followUp && (knowledge === "modified" || knowledge === "missing")) {
+      expect(code, stderr.text()).toBe(2);
+      expect(calls).toHaveLength(0);
+      expect(stderr.text()).toContain(
+        knowledge === "modified" ? "snapshot changed" : ".scan-knowledge.json",
+      );
+      return;
+    }
+    expect(code, stderr.text()).toBe(0);
+    expect(calls).toHaveLength(1);
+    if (knowledge === "saved" && checkout === "available") {
+      expect(calls[0]!.options.knowledgeBaseSnapshot?.documents).toEqual({
+        "0-architecture.md.txt": "Original architecture.",
+      });
+    } else {
+      expect(calls[0]!.options.knowledgeBaseSnapshot).toBeUndefined();
+    }
+    expect(calls[0]).toMatchObject({
+      repository: f.repository,
+      options: {
+        resumeScanId: f.scanId,
+        outputDir: f.scanDir,
+        postScanPrompt: followUp
+          ? "Keep the saved follow-up behavior."
+          : undefined,
+      },
+    });
+    expect(calls[0]!.options.scanPrompt).toBeUndefined();
+    expect(calls[0]!.options.validationPrompt).toBeUndefined();
+    if (bulk) {
+      const result = JSON.parse(stdout.text());
+      const receipts = await readJsonLines(result.resultsPath);
+      expect(receipts).toHaveLength(2);
+      expect(receipts[1]).toMatchObject({ attempt: 1, outputDir: f.scanDir });
+      expect(stderr.text()).not.toContain("starting a new one");
+    }
+  },
+);

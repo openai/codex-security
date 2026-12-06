@@ -1,6 +1,7 @@
 import type { TestContext } from "node:test";
 import {
   coordinatorFixture,
+  createCoordinator,
   startCoordinator,
   DeepScanCoordinatorRegistry,
   FakeExecutor,
@@ -24,6 +25,8 @@ export async function testDeepScanLifecycle(context: TestContext) {
     maxDiscoveryRuns: 1,
   };
   for (const check of [
+    resumedSelectedCancellationWaitsForCleanup,
+    resumedSelectedFailureWaitsForCleanup,
     unavailableParentReadPermitsRetry,
     cancellationWaitsForPublicationAndPersistence,
     externalFailureDuringPublicationWins,
@@ -43,6 +46,111 @@ export async function testDeepScanLifecycle(context: TestContext) {
     ancestorNamesDoNotChooseWorkerSequence,
   ]) {
     await context.test(check.name, check);
+  }
+
+  async function verifySelectedCleanup(failPublication: boolean) {
+    const fixture = await fixtureRun(config);
+    fixture.run.workflowVersion = "deep-security-scan/v2";
+    fixture.run.finalizationInput = {
+      version: 1,
+      resultPath: null,
+      resultSha256: null,
+      terminalReason: "capped",
+      omittedWorkerIds: [],
+      selectedAt: "2026-01-01T00:00:00Z",
+    };
+    const store = new FakeStore(fixture.run);
+    const publishing = Promise.withResolvers<void>();
+    const publishRelease = Promise.withResolvers<void>();
+    const admission = Promise.withResolvers<void>();
+    const admissionRelease = Promise.withResolvers<void>();
+    const publicationReturned = Promise.withResolvers<void>();
+    const preserving = Promise.withResolvers<void>();
+    const preserveRelease = Promise.withResolvers<void>();
+    store.finish = async () => {
+      store.run.status = "succeeded";
+      return structuredClone(store.run);
+    };
+    const coordinator = createCoordinator(fixture, store, new FakeExecutor(), {
+      threadId: "fixture-owner",
+      onComplete: async (_draft: unknown, signal: AbortSignal) => {
+        publishing.resolve();
+        await publishRelease.promise;
+        signal.throwIfAborted();
+        publicationReturned.resolve();
+        if (failPublication)
+          throw new Error("synthetic selected publication failure");
+      },
+      onStopped: async () => {
+        preserving.resolve();
+        await preserveRelease.promise;
+      },
+    });
+    let settledStatus: string | undefined;
+    let cancellationSettled = false;
+    const settled = coordinator.settled().then(
+      (result: DeepScanRunState) => {
+        settledStatus = result.status;
+        return result;
+      },
+      (error: unknown) => {
+        settledStatus = "rejected";
+        throw error;
+      },
+    );
+    void settled.catch(() => {});
+    coordinator.start();
+    await publishing.promise;
+    const cancellation = coordinator
+      .cancelAfterPersistence(
+        "cancel resumed selection",
+        async () => {
+          store.run.status = "canceled";
+        },
+        async () => {
+          admission.resolve();
+          await admissionRelease.promise;
+          return { status: "running" };
+        },
+      )
+      .then((result: DeepScanRunState) => {
+        cancellationSettled = true;
+        return result;
+      });
+    void cancellation.catch(() => {});
+    try {
+      await admission.promise;
+      publishRelease.resolve();
+      await publicationReturned.promise;
+      await new Promise(setImmediate);
+      admissionRelease.resolve();
+      await preserving.promise;
+      assert.equal(
+        settledStatus,
+        undefined,
+        "terminal waiters include stopped-result publication",
+      );
+      assert.equal(
+        cancellationSettled,
+        false,
+        "cancellation joins common cleanup",
+      );
+    } finally {
+      publishRelease.resolve();
+      admissionRelease.resolve();
+      preserveRelease.resolve();
+      await Promise.allSettled([settled, cancellation]);
+    }
+    assert.equal((await settled).status, "canceled");
+    assert.equal((await cancellation).status, "canceled");
+  }
+
+  async function resumedSelectedCancellationWaitsForCleanup() {
+    await verifySelectedCleanup(false);
+  }
+
+  async function resumedSelectedFailureWaitsForCleanup() {
+    await verifySelectedCleanup(true);
   }
 
   async function unavailableParentReadPermitsRetry(t: TestContext) {

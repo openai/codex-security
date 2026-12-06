@@ -1,3 +1,5 @@
+import type { WorkbenchOptions } from "../src/workbench-client.js";
+import { WORKBENCH_PYTHON } from "../src/server/workbench-process.ts";
 import { fixturePython } from "./support/python.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -13,7 +15,8 @@ import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import { bundledMcpServerUrl, importModule } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
-type FixtureRuntime = typeof import("../src/deep-scan/artifacts.js") &
+type FixtureRuntime = typeof import("../src/deep-scan/recovery-settings.js") &
+  typeof import("../src/deep-scan/artifacts.js") &
   typeof import("../src/deep-scan/coordinator.js") &
   typeof import("../src/deep-scan/store.js") &
   typeof import("../src/artifact-context.js") &
@@ -86,6 +89,7 @@ print(json.dumps(read_review_state(Path(sys.argv[2]),Path(sys.argv[3]))))`,
 const pluginRoot = fileURLToPath(new URL("../../", import.meta.url));
 const exec = promisify(execFile);
 const {
+  captureDeepScanExecutionSettings,
   archiveDirectory,
   getCodexSecurityCompletedScan,
   DeepScanCoordinator,
@@ -96,6 +100,7 @@ const {
 } = (await importModule({
   stdin: {
     contents: [
+      'export { captureDeepScanExecutionSettings } from "./src/deep-scan/recovery-settings.ts";',
       'export { archiveDirectory } from "./src/deep-scan/artifacts.ts";',
       'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
       'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
@@ -116,15 +121,42 @@ export async function writeReceipt(
   await writeFile(file, contents);
 }
 
+export async function fixtureExecutionSettings(
+  root: string,
+  executable = process.execPath,
+) {
+  const home = path.join(root, "codex-home");
+  await mkdir(home, { recursive: true });
+  return captureDeepScanExecutionSettings(
+    {},
+    { filesystemDenies: [] },
+    {
+      ...process.env,
+      CODEX_CLI_PATH: executable,
+      CODEX_HOME: home,
+    },
+  );
+}
+
 export function createWorkbenchRunner(
   root: string,
   interruptFinalization: boolean,
   signal?: AbortSignal,
 ) {
-  return async (args: string[], input?: string | Buffer) => {
+  return async (
+    args: string[],
+    input?: string | Buffer,
+    {
+      operation: option,
+      signal: commandSignal = signal,
+    }: WorkbenchOptions = {},
+  ) => {
     const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.py");
-    const command = [workbenchPath, ...args];
-    if (interruptFinalization && args[0] === "fail-scan") {
+    const interrupt = interruptFinalization && args[0] === "fail-scan";
+    const command = interrupt
+      ? [workbenchPath, ...args]
+      : ["-c", WORKBENCH_PYTHON, workbenchPath, ...(option ? [option] : [])];
+    if (interrupt) {
       command.unshift(
         "-c",
         `
@@ -142,13 +174,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
       );
     }
     const execution = exec(fixturePython, command, {
-      signal,
+      signal: commandSignal,
       env: {
         ...process.env,
         CODEX_HOME: path.join(root, "codex-home"),
         CODEX_SECURITY_STATE_DIR: path.join(root, "state"),
       },
     });
+    if (!interrupt) execution.child.stdin!.write(JSON.stringify(args) + "\n");
     execution.child.stdin!.end(input);
     return JSON.parse((await execution).stdout);
   };
@@ -183,8 +216,16 @@ export async function publishCoverageFixture(
     outcome === "frozen recovery",
     workbenchAbort.signal,
   );
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  // Exercise the installed v1 workflow's recovery contract across upgrades.
+  const store = new WorkbenchDeepScanStore((args, ...options) => {
+    if (args[0] === "begin-deep-scan")
+      args = args.map((value, index) =>
+        args[index - 1] === "--workflow-version" ? "deep-scan-mcp/v1" : value,
+      );
+    return runWorkbench(args, ...options);
+  });
   let run = await store.begin({
+    executionSettings: await fixtureExecutionSettings(root),
     targetPath,
     scope: ".",
     threadId,

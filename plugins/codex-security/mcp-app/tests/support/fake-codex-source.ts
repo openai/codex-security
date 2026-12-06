@@ -23,6 +23,9 @@ const env = process.env;
 const pick = (...names) => Object.fromEntries(names.map(name => [name, env[name]]));
 const launch = {
   executablePath: process.argv[1],
+  executable: process.execPath,
+  codexCliPath: env.CODEX_CLI_PATH,
+  scanValue: env.FAKE_CODEX_SCAN_VALUE,
   argv: process.argv.slice(2),
   cwd: process.cwd(),
   codexHome: env.CODEX_HOME,
@@ -86,6 +89,7 @@ const profileIndex = process.argv.indexOf('--profile');
 const profileContents = profileIndex === -1 ? undefined : readFileSync(join(process.env.CODEX_HOME, process.argv[profileIndex + 1] + '.config.toml'), 'utf8');
 const openaiAuthentication = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? pick('OPENAI_API_KEY', 'CODEX_API_KEY') : undefined;
 const configuration = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? readFileSync(process.env.CODEX_SECURITY_CONFIG_PATH ?? join(process.env.CODEX_HOME, 'config.toml'), 'utf8') : undefined;
+const providerAuthentication = stdin.includes('CAPTURE_SYNTHETIC_PROVIDER_AUTH') ? pick(...JSON.parse(env.FAKE_CODEX_PROVIDER_ENV_KEYS)) : undefined;
 const bedrockAuthentication = stdin.includes('CAPTURE_SYNTHETIC_BEDROCK_AUTH') ? pick(...JSON.parse(env.FAKE_CODEX_BEDROCK_ENV_KEYS)) : undefined;
 const codexConfig = stdin.includes('CAPTURE_SYNTHETIC_CODEX_CONFIG') ? readFileSync(join(process.env.CODEX_HOME, 'config.toml'), 'utf8') : undefined;
 const runtimeEnvironment = pick('PATH', 'HOME', 'PYTHON', 'PYTHONUTF8', 'PYTHONIOENCODING',
@@ -102,7 +106,7 @@ const knowledgeDocuments = knowledgePath === undefined ? undefined : Object.from
 const deepConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH ? readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8') : undefined;
 writeFileSync(env.FAKE_CODEX_MARKER, JSON.stringify({
   ...launch, stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
-  openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
+  providerAuthentication, openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
   deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, python: env.PYTHON,
   bundledTool: toolProbe?.stdout.trim(), pythonPrefix: pythonRuntime?.[0],
   pythonLibraryPath: pythonRuntime?.[1], scanExclusions: env.CODEX_SECURITY_EXCLUDE_PATHS,

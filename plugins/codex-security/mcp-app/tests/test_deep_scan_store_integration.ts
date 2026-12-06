@@ -3,6 +3,7 @@ import { fixturePython } from "./support/python.ts";
 import { readJson, writeJsonLine } from "./support/json.ts";
 import {
   createWorkbenchRunner,
+  fixtureExecutionSettings,
   publishCoverageFixture,
   readFixtureCoverage,
   writeReceipt,
@@ -102,7 +103,12 @@ async function testJoiningCallerAdmission(
   const joiner = new WorkbenchDeepScanStore(runWorkbench);
   const threadId = "admission-thread";
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
-  const created = await owner.begin({ targetPath, threadId, scanRoot });
+  const created = await owner.begin({
+    executionSettings: await fixtureExecutionSettings(path.dirname(targetPath)),
+    targetPath,
+    threadId,
+    scanRoot,
+  });
   const lease = { scanId: created.scanId, threadId };
   // Admission uses the later claim, even if the owner entered discovery before it expired.
   const discoveryProgress = {
@@ -178,50 +184,60 @@ async function testCoordinatorCommitResponseRecovery(
   const attempts = new Map<string, string[][]>();
   let failureWrites = 0;
   let committedManifest: string | undefined;
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    const result = await runWorkbench(args);
-    if (args[0] === "fail-deep-scan") failureWrites += 1;
-    if (args[0] === "finish-deep-scan") {
-      committedManifest ??= await readFile(
-        args[args.indexOf("--manifest-path") + 1],
-        "utf8",
-      );
-    }
-    if (
-      args[0] !== "record-deep-scan-iteration" &&
-      args[0] !== "finish-deep-scan" &&
-      !(
-        args[0] === "upsert-deep-scan-worker" &&
-        args[args.indexOf("--kind") + 1] === "discovery" &&
-        args[args.indexOf("--status") + 1] === "succeeded"
+  const store = new WorkbenchDeepScanStore(
+    async (...parameters: Parameters<typeof runWorkbench>) => {
+      const [args, , options] = parameters;
+      if (options?.operation === "select_finalization")
+        return runWorkbench(...parameters);
+      const result = await runWorkbench(...parameters);
+      if (args[0] === "fail-deep-scan") failureWrites += 1;
+      if (args[0] === "finish-deep-scan") {
+        committedManifest ??= await readFile(
+          args[args.indexOf("--manifest-path") + 1],
+          "utf8",
+        );
+      }
+      if (
+        args[0] !== "record-deep-scan-iteration" &&
+        args[0] !== "finish-deep-scan" &&
+        !(
+          args[0] === "upsert-deep-scan-worker" &&
+          args[args.indexOf("--kind") + 1] === "discovery" &&
+          args[args.indexOf("--status") + 1] === "succeeded"
+        )
       )
-    )
+        return result;
+      const calls = attempts.get(args[0]) ?? [];
+      calls.push([...args]);
+      attempts.set(args[0], calls);
+      if (
+        args[0] === "record-deep-scan-iteration" &&
+        (calls.length === 1 || exhaustCommitRetries)
+      ) {
+        throw Object.assign(
+          new Error("workbench response timed out after commit"),
+          {
+            code: "ETIMEDOUT",
+          },
+        );
+      }
+      // Reproduce truncated stdout after the actual SQLite mutation committed.
+      if (calls.length === 1 || args[0] === exhaustOperation)
+        return JSON.parse('{"deepScan":');
       return result;
-    const calls = attempts.get(args[0]) ?? [];
-    calls.push([...args]);
-    attempts.set(args[0], calls);
-    if (
-      args[0] === "record-deep-scan-iteration" &&
-      (calls.length === 1 || exhaustCommitRetries)
-    ) {
-      throw Object.assign(
-        new Error("workbench response timed out after commit"),
-        {
-          code: "ETIMEDOUT",
-        },
-      );
-    }
-    // Reproduce truncated stdout after the actual SQLite mutation committed.
-    if (calls.length === 1 || args[0] === exhaustOperation)
-      return JSON.parse('{"deepScan":');
-    return result;
-  });
+    },
+  );
 
   await writeConfig(
     "[deep_scan]\nworkers = 1\nstop_after_no_new = 1\nmax_discovery_runs = 1\n",
   );
   const threadId = "commit-response-owner";
-  const run = await store.begin({ targetPath, scanRoot, threadId });
+  const run = await store.begin({
+    executionSettings: await fixtureExecutionSettings(path.dirname(targetPath)),
+    targetPath,
+    scanRoot,
+    threadId,
+  });
   const coordinator = await startCoordinator(
     run,
     store,
@@ -302,7 +318,14 @@ async function createWorkbenchFixture(t: TestContext) {
       store: InstanceType<typeof WorkbenchDeepScanStore>,
       options: { threadId: string; scope?: string },
     ) {
-      const run = await store.begin({ targetPath, ...options, scanRoot });
+      const run = await store.begin({
+        executionSettings: await fixtureExecutionSettings(
+          path.dirname(targetPath),
+        ),
+        targetPath,
+        ...options,
+        scanRoot,
+      });
       const claim = await store.claimCoordinator({
         scanId: run.scanId,
         threadId: options.threadId,
@@ -317,16 +340,21 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
 ) {
   const { runWorkbench, beginAndClaim } = await createWorkbenchFixture(t);
   const registrations: string[][] = [];
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    if (args[args.indexOf("--sdk-thread-id") + 1] === "first-attempt") {
-      registrations.push([...args]);
-      if (registrations.length === 1)
-        throw Object.assign(new Error("database is locked"), {
-          code: "SQLITE_BUSY",
-        });
-    }
-    return runWorkbench(args);
-  });
+  const store = new WorkbenchDeepScanStore(
+    async (...parameters: Parameters<typeof runWorkbench>) => {
+      const [args, , options] = parameters;
+      if (options?.operation === "select_finalization")
+        return runWorkbench(...parameters);
+      if (args[args.indexOf("--sdk-thread-id") + 1] === "first-attempt") {
+        registrations.push([...args]);
+        if (registrations.length === 1)
+          throw Object.assign(new Error("database is locked"), {
+            code: "SQLITE_BUSY",
+          });
+      }
+      return runWorkbench(...parameters);
+    },
+  );
 
   const threadId = "retry-owner";
   const { run } = await beginAndClaim(store, { threadId });
@@ -389,12 +417,20 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
 async function testLatePublicationFailure(t: TestContext, savedDraft: boolean) {
   const { runWorkbench, beginAndClaim } = await createWorkbenchFixture(t);
   let attempted = 0;
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    const result = await runWorkbench(args);
-    if (args[0] === "record-deep-scan-publication-failure" && ++attempted === 1)
-      throw new SyntaxError("reply lost after commit");
-    return result;
-  });
+  const store = new WorkbenchDeepScanStore(
+    async (...parameters: Parameters<typeof runWorkbench>) => {
+      const [args, , options] = parameters;
+      if (options?.operation === "select_finalization")
+        return runWorkbench(...parameters);
+      const result = await runWorkbench(...parameters);
+      if (
+        args[0] === "record-deep-scan-publication-failure" &&
+        ++attempted === 1
+      )
+        throw new SyntaxError("reply lost after commit");
+      return result;
+    },
+  );
   const threadId = "owner";
   const { run, claim } = await beginAndClaim(store, { threadId });
   const { scanId } = run;
@@ -629,6 +665,7 @@ max_time_hours = 2.5
 
   const userContext = "Review cache\nsettings.";
   const run = await store.begin({
+    executionSettings: await fixtureExecutionSettings(path.dirname(targetPath)),
     userContext,
     model: "gpt-5.6-sol",
     reasoningEffort: "high",
@@ -650,7 +687,7 @@ max_time_hours = 2.5
     "--thread-id",
     threadId,
   ]);
-  assert.equal(protocol.deepScan.workflowVersion, "deep-scan-mcp/v1");
+  assert.equal(protocol.deepScan.workflowVersion, "deep-security-scan/v2");
   assert.equal(run.config.maxTimeHours, 2.5);
   const owned = await store.claimCoordinator({
     scanId: run.scanId,

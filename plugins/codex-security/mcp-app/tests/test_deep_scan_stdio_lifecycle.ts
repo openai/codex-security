@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
+  appendFile,
   chmod,
   cp,
   mkdir,
@@ -471,7 +472,7 @@ lifecycle(
       [turnMetadata]: before,
       "codex/turn-service-tier": "default",
     });
-    const launches = await fixture.workers(2);
+    await fixture.workers(2);
     const partial = await fixture.deep(scanId);
     assert.ok(
       partial.workers.some(
@@ -546,7 +547,7 @@ lifecycle(
         "SELECT model, reasoning_effort FROM scans WHERE id=?",
         scanId,
       ),
-      after,
+      before,
     );
     const { instructions } = replay.result.structuredContent;
     assert.match(
@@ -605,9 +606,8 @@ lifecycle(
       new Set(workers.map((worker) => worker.context.workerLabel)).size,
       3,
     );
-    for (const [index, worker] of workers.entries()) {
-      const { model, reasoning_effort } =
-        index < launches.length ? before : after;
+    for (const worker of workers) {
+      const { model, reasoning_effort } = before;
       checkWorker(fixture, worker, scanId, model, reasoning_effort);
       assert.deepEqual(worker.context.includePaths, ["."]);
       assertConfigOverrides(worker.argv, { service_tier: "default" });
@@ -637,6 +637,7 @@ lifecycle(
 lifecycle(
   "detached validation replays once and a later failed completion retries by ID",
   async (fixture) => {
+    await fixture.singleReview();
     const { targetPath, projectConfigPath } = fixture;
     // Empty reviews reach provider validation without contacting AWS.
     await writeFile(
@@ -680,6 +681,12 @@ lifecycle(
     const pending = await fixture.scan(retryId);
     assert.equal(pending.progress.status, "running");
     assert.equal(pending.reportAvailable, false);
+    const observed = await next.success(startTool, request, {
+      "openai/threadId": "another-thread",
+    });
+    assert.equal(observed.scanId, retryId);
+    assert.equal(observed.completion, undefined);
+    assert.equal((await fixture.scan(retryId)).progress.status, "running");
     const beforeRetry = (await fixture.starts()).length;
     await writeFile(
       path.join(targetPath, "fixture.py"),
@@ -691,6 +698,132 @@ lifecycle(
     assert.equal(retry.completion.scan.reportAvailable, true);
     assert.equal(retry.reportPath, path.join(retry.scanDir, "report.md"));
     assert.equal((await fixture.starts()).length, beforeRetry);
+  },
+);
+
+lifecycle(
+  "a late observer leaves publication to the owner and verifies the seal after a lost reply",
+  async (fixture) => {
+    await fixture.singleReview();
+    const owner = await fixture.connect();
+    const observer = await fixture.connect();
+    const gate = fixture.env.FAKE_PUBLICATION_GATE;
+    await writeFile(gate, "");
+    await fixture.failNext("complete-scan:after-commit");
+    const { id, scanId } = await owner.start({
+      targetPath: fixture.targetPath,
+    });
+    await waitFor("publication", fixture.finalizers);
+    const { scanDir, finalizationInput } = await fixture.deep(scanId);
+    const selected = path.join(scanDir, finalizationInput.resultPath);
+    const original = await readFile(selected);
+    const workerCount = (await fixture.starts()).length;
+    const pending = await observer.success(startTool, { scanId });
+    assert.equal(pending.scanId, scanId);
+    assert.equal(pending.completion, undefined);
+    assert.equal(await fixture.finalizers(), 1);
+    assert.equal((await fixture.scan(scanId)).progress.status, "running");
+
+    await rm(gate);
+    assert.match(
+      toolError(await owner.rpc.waitForResponse(id)),
+      /lost complete-scan reply/,
+    );
+    const saved = await fixture.scan(scanId);
+    assert.equal(saved.progress.status, "complete");
+    const manifestPath = path.join(scanDir, "scan-manifest.json");
+    const manifest = await readFile(manifestPath);
+    const recovered = await observer.success(startTool, { scanId });
+    assert.equal(recovered.completion.scan.progress.status, "complete");
+
+    const findings = path.join(scanDir, "findings.json");
+    await appendFile(findings, " ");
+    assert.match(
+      toolError(await observer.call(startTool, { scanId })),
+      /sealed artifact changed/,
+    );
+    await rm(findings);
+    assert.match(
+      toolError(await observer.call(startTool, { scanId })),
+      /sealed artifact changed or is missing|findings\.json: expected a file/,
+    );
+    assert.deepEqual(await readFile(manifestPath), manifest);
+    assert.deepEqual(await readFile(selected), original);
+    assert.equal((await fixture.starts()).length, workerCount);
+    assert.equal(
+      (await fixture.scan(scanId)).executionAttribution.completedAt,
+      saved.executionAttribution.completedAt,
+    );
+  },
+);
+
+lifecycle(
+  "detached publication counts the owning turn through the seal and excludes its successor",
+  async (fixture) => {
+    await fixture.singleReview();
+    const rollout = path.join(fixture.codexHome, "owner.jsonl");
+    const event = (type: string, payload: object) =>
+      appendFile(
+        rollout,
+        jsonLines([{ timestamp: new Date().toISOString(), type, payload }]),
+      );
+    const turn = (turn_id: string) =>
+      event("turn_context", { turn_id, model: "gpt-5.6-sol" });
+    const tokens = (input: number) =>
+      event("event_msg", {
+        type: "token_count",
+        info: {
+          total_token_usage: {
+            input_tokens: input,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+            output_tokens: 1,
+            reasoning_output_tokens: 0,
+            total_tokens: input + 1,
+          },
+        },
+      });
+    const db = new DatabaseSync(path.join(fixture.codexHome, "state_5.sqlite"));
+    try {
+      db.exec(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT, created_at INTEGER)",
+      );
+      db.exec(
+        "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL)",
+      );
+      db.prepare("INSERT INTO threads (id, rollout_path) VALUES (?, ?)").run(
+        threadId,
+        rollout,
+      );
+    } finally {
+      db.close();
+    }
+    Object.assign(fixture.env, {
+      CODEX_SQLITE_HOME: fixture.codexHome,
+      CODEX_STATE_DB: "",
+    });
+    await event("session_meta", { id: threadId, source: "cli" });
+    await turn("owner");
+    const gate = fixture.env.FAKE_PUBLICATION_GATE;
+    await writeFile(gate, "");
+    const owner = await fixture.connect();
+    const { id, scanId } = await owner.start({
+      targetPath: fixture.targetPath,
+    });
+    owner.detach(id);
+    await tokens(10);
+    await waitFor("publication", fixture.finalizers);
+    await tokens(100);
+    await rm(gate);
+    await waitFor(
+      "detached seal",
+      async () => (await fixture.scan(scanId)).progress.status === "complete",
+    );
+    await turn("successor");
+    await tokens(1000);
+    const { usage, executionAttribution } = await fixture.scan(scanId);
+    assert.equal(executionAttribution.owner.turnId, "owner");
+    assert.equal(usage.inputTokens, 100 + 7); // One discovery worker contributed seven input tokens.
   },
 );
 
@@ -859,6 +992,7 @@ async function createFixture(t: TestContext) {
     FAKE_CODEX_EXIT_LOG: at("exits.jsonl"),
     FAKE_WORKBENCH_LAUNCH_LOG: at("helpers.jsonl"),
     FAKE_WORKBENCH_FAILURE: at("failure"),
+    FAKE_PUBLICATION_GATE: at("publication-gate"),
   };
   const workerMode = (mode: WorkerMode) =>
     writeFile(env.FAKE_CODEX_CONTROL, mode);
@@ -946,6 +1080,14 @@ async function createFixture(t: TestContext) {
     workerMode,
     starts,
     helpers,
+    finalizers: async () =>
+      (await helpers()).filter((call) => call.command === "complete-scan")
+        .length,
+    singleReview: () =>
+      writeFile(
+        path.join(codexHome, "codex-security/config.toml"),
+        "[deep_scan]\nworkers = 1\nsubagents = 0\nmax_discovery_runs = 1\n",
+      ),
     workers,
     exited,
     workbench,
@@ -1285,14 +1427,20 @@ import { appendFileSync, existsSync, readFileSync, unlinkSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 const args = process.argv.slice(2);
 const input = Buffer.concat(await process.stdin.toArray());
-const workbenchArgs = args.at(-1).endsWith('workbench_db.py')
+const script = args.findIndex(arg => arg.endsWith('workbench_db.py'));
+const workbenchArgs = script >= 0
   ? JSON.parse(input.subarray(0, input.indexOf(10)).toString('utf8'))
   : [];
+const control = process.env.FAKE_WORKBENCH_FAILURE;
+let loseReply = false;
 if (workbenchArgs.length) {
   const command = workbenchArgs[0];
-  const launch = { command, flags: args.slice(0, -2), script: args.at(-1), cwd: process.cwd() };
+  const launch = { command, flags: args.slice(0, script - 1), script: args[script], cwd: process.cwd() };
   appendFileSync(process.env.FAKE_WORKBENCH_LAUNCH_LOG, JSON.stringify(launch) + '\\n');
-  const control = process.env.FAKE_WORKBENCH_FAILURE;
+  if (command === 'complete-scan') {
+    while (existsSync(process.env.FAKE_PUBLICATION_GATE)) await new Promise(resolve => setTimeout(resolve, 25));
+    loseReply = existsSync(control) && readFileSync(control, 'utf8') === 'complete-scan:after-commit';
+  }
   if (existsSync(control) && readFileSync(control, 'utf8') === command) {
     unlinkSync(control);
     console.error('injected ' + command + ' failure');
@@ -1301,6 +1449,11 @@ if (workbenchArgs.length) {
 }
 const result = spawnSync(process.env.REAL_PYTHON || 'python3', args, { input, stdio: ['pipe', 'inherit', 'inherit'] });
 if (result.error) throw result.error;
+if (loseReply && result.status === 0) {
+  unlinkSync(control);
+  console.error('lost complete-scan reply');
+  process.exit(1);
+}
 process.exit(result.status ?? 1);
 `,
   );
