@@ -34,7 +34,7 @@ test("Markdown attaches the missing check and scoped exclusion to their respecti
 
 test("Markdown keeps underscores in saved report text literal", () => {
   const links =
-    '参照https://example.org/__init__.py URL=https://example.org/_next/ "ftp://example.org/_a_" www.example.org/a_b';
+    "参照https://example.org/__init__.py URL=https://example.org/_next/ www.example.org/a_b";
   const reason =
     "__proto__ _only_ merge_deep `__len__` src/www.app.__init__.py www.module.__proto__() " +
     links;
@@ -48,12 +48,12 @@ test("Markdown keeps underscores in saved report text literal", () => {
 });
 
 test("a trailing URL underscore belongs to the link inside prose wrappers", () => {
-  const reason = `(https://example.org/~sample/_next_), "www.example.org/a_b_". https://example.org/wiki/(_a_)`;
+  const reason = `(https://example.org/~sample/?q=x&k=_next_), "www.example.org/a_b_". ftp://example.org/_a_ https://example.org/wiki/(_a_)`;
   const markdown = renderDependencyReportMarkdown(
     repositoryReport(report([], [unresolved(1, { reason })])),
   );
   expect(markdown).toContain(
-    String.raw`(<https://example.org/~sample/_next_>), "[www.example.org/a\_b\_](<http://www.example.org/a_b_>)". https://example.org/wiki/(_a_)`,
+    String.raw`(<https://example.org/~sample/?q=x&k=_next_>), "[www\.example.org/a\_b\_](<http://www.example.org/a_b_>)". <ftp://example.org/_a_> https://example.org/wiki/(_a_)`,
   );
 });
 
