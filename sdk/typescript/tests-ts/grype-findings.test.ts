@@ -168,6 +168,61 @@ test("directory access paths resolve from the scan root and retain occurrence id
   }
 });
 
+test("archive members keep separate identities and point to the outer checkout file", () => {
+  const native = match();
+  const row = (location: Record<string, string>) => ({
+    ...native,
+    artifact: { ...native.artifact, locations: [location] },
+  });
+  const first = row({
+    path: "/checkout/app.war",
+    fullPath: "/checkout/app.war!/a.jar!/pom.xml",
+    accessPath: "/app.war!/a.jar!/pom.xml",
+  });
+  const second = row({ path: "app.war", fullPath: "app.war!/b.jar!/pom.xml" });
+  const { findings, excluded } = normalizeGrypeFindings(report(first, second));
+  expect(excluded).toEqual([]);
+  for (const { evidence } of findings) {
+    expect(evidence.locations).toEqual([{ path: "app.war", line: null }]);
+    expect(evidence.packages![0]!.manifest_path).toBeNull();
+  }
+  const legacy = row({
+    path: "/app.war",
+    accessPath: "/app.war!/a.jar!/pom.xml",
+  });
+  expect(findingFor(legacy).source_finding_id).toBe(
+    findings[0]!.source_finding_id,
+  );
+  const literal = row({ path: "a!/pom.xml", accessPath: "/a!/pom.xml" });
+  expect(findingFor(literal).evidence.packages![0]!.manifest_path).toBe(
+    "a!/pom.xml",
+  );
+  const sameOuter = row({
+    path: "app.war",
+    fullPath: "app.war!/a.jar!/pom.xml",
+  });
+  expect(normalizeGrypeFindings(report(sameOuter, second)).excluded).toEqual(
+    [],
+  );
+});
+
+test("keeps distinct Maven groups for the same short artifact name and advisory", () => {
+  const native = match();
+  const rows = ["org.first", "org.second"].map((group) => ({
+    ...native,
+    artifact: {
+      ...native.artifact,
+      name: "parser",
+      purl: `pkg:maven/${group}/parser@1.0`,
+    },
+  }));
+  const { findings } = normalizeGrypeFindings(report(...rows));
+  expect(findings.map((f) => f.evidence.packages![0]!.name)).toEqual([
+    "org.first:parser",
+    "org.second:parser",
+  ]);
+});
+
 test("keeps relative and absolute image paths out of repository locations", () => {
   const image = match();
   const path = "/app/package-lock.json";

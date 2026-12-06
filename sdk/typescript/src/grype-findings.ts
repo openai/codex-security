@@ -6,6 +6,7 @@ import {
   array,
   manifestPath,
   normalizeRecords,
+  parsePackageUrl,
   record,
   repositoryFilePath,
   requiredText,
@@ -25,8 +26,10 @@ function matchFields(value: unknown) {
   const vulnerability = record(match["vulnerability"], "Grype vulnerability");
   const artifact = record(match["artifact"], "Grype artifact");
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
-  const name = requiredText(artifact["name"], "Grype artifact name");
+  const artifactName = requiredText(artifact["name"], "Grype artifact name");
   const purl = text(artifact["purl"]);
+  const pkg = parsePackageUrl(purl);
+  const name = pkg?.name ?? artifactName;
   const ecosystem =
     purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
     text(artifact["language"]) ??
@@ -34,23 +37,32 @@ function matchFields(value: unknown) {
   return { match, vulnerability, artifact, advisory, name, ecosystem };
 }
 
-function artifactPaths(artifact: NativeRecord, directory: boolean): string[] {
+function artifactLocations(artifact: NativeRecord, directory: boolean) {
   const paths = new Set<string>();
+  const coordinates = new Set<string>();
   for (const value of array(
     artifact["locations"] ?? [],
     "Grype artifact locations",
   )) {
     const location = record(value, "Grype location");
     const raw = text(location["path"]);
-    // Syft roots directory access paths at the scanned directory.
+    let access = text(location["accessPath"]);
+    // Syft's path names the outer file. fullPath and accessPath can extend
+    // it with !/member segments. Preserve literal !/ in the outer name.
+    const full = text(location["fullPath"]) ?? access;
+    const member =
+      raw && full?.startsWith(raw + "!/") ? full.slice(raw.length) : "";
+    if (member && access?.endsWith(member))
+      access = access.slice(0, -member.length);
     const path = directory
       ? (repositoryFilePath(raw) ??
-        repositoryFilePath(text(location["accessPath"])?.replace(/^\//u, "")) ??
-        raw)
-      : raw;
+        repositoryFilePath(access?.replace(/^\//u, "")))
+      : null;
     if (path) paths.add(path);
+    const outer = path ?? raw;
+    if (outer) coordinates.add(member ? outer + "\0" + member : outer);
   }
-  return [...paths].sort();
+  return { paths: [...paths].sort(), coordinates: [...coordinates].sort() };
 }
 
 function advisoryIds(match: NativeRecord, primary: string): string[] {
@@ -94,9 +106,7 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
     (value) => {
       const { match, vulnerability, artifact, advisory, name, ecosystem } =
         matchFields(value);
-      const paths = directory
-        ? artifactPaths(artifact, directory).filter(repositoryFilePath)
-        : [];
+      const { paths } = artifactLocations(artifact, directory);
       const manifests = paths.filter(manifestPath);
       const severity = text(vulnerability["severity"])?.toLowerCase();
       return validateExternalEvidence(
@@ -139,7 +149,7 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
         ecosystem,
         advisory,
         name,
-        artifactPaths(artifact, directory),
+        artifactLocations(artifact, directory).coordinates,
         ...(architecture ? [architecture] : []),
       ]);
     },

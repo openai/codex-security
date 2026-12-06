@@ -274,6 +274,46 @@ export function repositoryFilePath(value: unknown): string | null {
     : path;
 }
 
+function packageUrlName(ecosystem: string, parts: string[]) {
+  if (parts.some((part) => !part || part.includes("/"))) return;
+  if (ecosystem === "github" && parts.length === 2)
+    return parts.join("/").toLowerCase();
+  if (ecosystem === "maven" || ecosystem === "composer")
+    return parts.length === 2
+      ? parts.join(ecosystem === "maven" ? ":" : "/")
+      : undefined;
+  if (
+    parts.length === 1 ||
+    ecosystem === "golang" ||
+    ecosystem === "generic" ||
+    (parts.length === 2 && ecosystem === "npm" && parts[0]!.startsWith("@"))
+  )
+    return parts.join("/");
+}
+
+export function parsePackageUrl(value: unknown) {
+  const purl =
+    /^pkg:([a-z][a-z0-9.+-]*)\/((?:@[^/@?#]+\/)?[^@?#]+)(?:@([^@?#]+))?(?:[?#].*)?$/iu.exec(
+      text(value) ?? "",
+    );
+  if (!purl) return;
+  try {
+    const ecosystem = purl[1]!.toLowerCase();
+    const name = packageUrlName(
+      ecosystem,
+      purl[2]!.split("/").map(decodeURIComponent),
+    );
+    if (name)
+      return {
+        ecosystem,
+        name,
+        version: purl[3] && decodeURIComponent(purl[3]),
+      };
+  } catch {
+    // A malformed escape leaves the native coordinate available to the reader.
+  }
+}
+
 const manifests = new Set([
   "package.json",
   "package-lock.json",
