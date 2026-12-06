@@ -33,7 +33,8 @@ import servicenow_avit
 import threat_model_projection
 from legacy_findings import (
     _legacy_sealed_findings_for_validation,
-    _normalize_legacy_string_list_fields,
+    evidence_reference_fields,
+    legacy_strings,
 )
 from posix_scan_local_files import (
     descriptor_relative_writes_available as _descriptor_relative_writes_available,
@@ -183,7 +184,7 @@ def threat_model_provenance(manifest: dict[str, Any]) -> dict[str, Any]:
     scan = _require_dict(manifest, "scan", "manifest")
     target = _require_dict(scan, "target", "manifest.scan") if "target" in scan else {}
     status = scan.get("status")
-    if status == "completed" and not scan.get("sealedAt"):
+    if status == "completed" and not manifest_is_sealed(scan):
         status = "draft"
     return {
         "source": "scan",
@@ -193,7 +194,7 @@ def threat_model_provenance(manifest: dict[str, Any]) -> dict[str, Any]:
         "snapshotDigest": target.get("snapshotDigest"),
         "scanScope": scan.get("scope"),
         "status": status,
-        "provisional": scan.get("status") != "completed" or not scan.get("sealedAt"),
+        "provisional": status != "completed",
     }
 
 
@@ -1230,10 +1231,10 @@ def _recover_unsealed_findings(
     if findings.get("scanId") != scan_id:
         raise ContractError("findings.scanId: must match manifest scan id")
 
-    recovered: list[dict[str, Any]] = []
+    # Replacing a weaker finding must preserve the ID's original position.
+    recovered: dict[str, dict[str, Any]] = {}
     discarded: list[str] = []
-    finding_positions: dict[str, int] = {}
-    writeup_paths: set[str] = set()
+    writeup_owners: dict[str, str] = {}
     evidence_schema = None
     for index, finding in enumerate(_require_list(findings, "findings", "findings")):
         context = f"findings.findings[{index}]"
@@ -1251,12 +1252,9 @@ def _recover_unsealed_findings(
                 finding = _recover_code_evidence(
                     finding, evidence_schema, context, evidence_warnings
                 )
-            compatible_findings = _legacy_sealed_findings_for_validation({"findings": [finding]})[
-                "findings"
-            ]
-            compatible_finding = compatible_findings[0]
-            normalized_legacy_details = compatible_finding != finding
-            finding = compatible_finding
+            original = finding
+            finding = _legacy_sealed_findings_for_validation({"findings": [finding]})["findings"][0]
+            normalized_fields = ["legacy finding details"] if finding != original else []
             identity = _require_dict(finding, "identity", context)
             fields: list[tuple[dict[str, Any], str, str, str]] = [
                 (finding, "ruleId", context, "rule identifier"),
@@ -1264,7 +1262,6 @@ def _recover_unsealed_findings(
             ]
             if "instance" in identity:
                 fields.append((identity, "instance", f"{context}.identity", "instance"))
-            normalized_fields = ["legacy finding details"] if normalized_legacy_details else []
             taxonomy = finding.get("taxonomy")
             if isinstance(taxonomy, dict) and "cwe" not in taxonomy:
                 taxonomy["cwe"] = []
@@ -1307,20 +1304,12 @@ def _recover_unsealed_findings(
                 {"scanId": scan_id, "findings": [finding]},
             )
             finding_id = finding["findingId"]
-            previous_position = finding_positions.get(finding_id)
             _validate_finding(finding, context)
             if "writeup" in finding:
                 try:
                     _validate_schema_node(finding["writeup"], writeup_schema, f"{context}.writeup")
                     report_path = finding["writeup"]["reportPath"]
-                    previous_writeup = (
-                        recovered[previous_position].get("writeup")
-                        if previous_position is not None
-                        else None
-                    )
-                    if report_path in writeup_paths and (
-                        previous_writeup is None or previous_writeup["reportPath"] != report_path
-                    ):
+                    if writeup_owners.get(report_path, finding_id) != finding_id:
                         raise ContractError(f"{context}.writeup.reportPath: duplicate report path")
                     _require_scan_local_file(scan_dir, report_path, f"{context}.writeup.reportPath")
                 except ContractError as exc:
@@ -1348,47 +1337,40 @@ def _recover_unsealed_findings(
             discarded.append(warning)
             continue
 
-        if previous_position is not None:
-            previous = recovered[previous_position]
-            strongest, earlier = (
-                (previous, finding)
-                if _finding_strength(finding) <= _finding_strength(previous)
-                else (finding, previous)
-            )
-            if strongest != earlier:
-                original = copy.deepcopy(earlier)
-                older = original["provenance"].pop("previousFindings", [])
-                if not isinstance(strongest["provenance"].get("previousFindings"), list):
-                    strongest["provenance"]["previousFindings"] = []
-                history = strongest["provenance"]["previousFindings"]
-                for record in [*(older if isinstance(older, list) else []), original]:
+        previous = recovered.get(finding_id)
+        if previous is not None:
+            stronger = _finding_strength(finding) > _finding_strength(previous)
+            winner, loser = (finding, previous) if stronger else (previous, finding)
+            if winner != loser:
+                # Each contender is a private copy from the legacy adapter. Move
+                # the losing record and its prior observations into the winner.
+                older = loser["provenance"].pop("previousFindings", [])
+                if not isinstance(winner["provenance"].get("previousFindings"), list):
+                    winner["provenance"]["previousFindings"] = []
+                history = winner["provenance"]["previousFindings"]
+                for record in chain(older if isinstance(older, list) else (), (loser,)):
                     if record not in history:
                         history.append(record)
-            if _finding_strength(finding) <= _finding_strength(previous):
+            if not stronger:
                 warnings.append(
                     f"Skipped malformed finding {index + 1}: duplicate logical finding."
                 )
                 continue
-            previous_writeup = previous.get("writeup")
-            if previous_writeup is not None:
-                writeup_paths.discard(previous_writeup["reportPath"])
-            recovered[previous_position] = finding
+            if "writeup" in previous:
+                del writeup_owners[previous["writeup"]["reportPath"]]
             warnings.append(
                 f"Recovered finding {index + 1}: retained stronger duplicate logical finding."
             )
-        else:
-            finding_positions[finding_id] = len(recovered)
-            recovered.append(finding)
-
+        recovered[finding_id] = finding
         if "writeup" in finding:
-            writeup_paths.add(finding["writeup"]["reportPath"])
+            writeup_owners[finding["writeup"]["reportPath"]] = finding_id
         warnings.extend(evidence_warnings)
         if normalized_fields:
             warnings.append(
                 f"Recovered finding {index + 1}: normalized {', '.join(normalized_fields)}."
             )
 
-    findings["findings"] = recovered
+    findings["findings"] = list(recovered.values())
     return discarded
 
 
@@ -1873,33 +1855,15 @@ def _validate_finding(finding: dict[str, Any], context: str) -> None:
                     f"{evidence_context}.path",
                 )
 
-    referenced_sections = [
-        (section_name, finding.get(section_name))
-        for section_name in ("rootCause", "root_cause", "validation", "attackPath")
-    ]
-    attack_path = finding.get("attackPath")
-    if isinstance(attack_path, dict):
-        referenced_sections.extend(
-            (f"attackPath.{section_name}", attack_path.get(section_name))
-            for section_name in ("dataFlow", "dataflow", "data_flow", "reachability")
-        )
-    for section_name, section in referenced_sections:
-        if not isinstance(section, dict):
-            continue
-        for refs_key in ("evidenceRefs", "evidence_refs"):
-            if refs_key not in section:
-                continue
-            refs = section[refs_key]
-            if not isinstance(refs, list) or any(
-                not isinstance(ref, str) or not ref for ref in refs
-            ):
-                raise ContractError(f"{context}.{section_name}.{refs_key}: expected strings")
-            unknown_refs = sorted(set(refs) - evidence_ids)
-            if unknown_refs:
-                raise ContractError(
-                    f"{context}.{section_name}.{refs_key}: unknown code-evidence ids: "
-                    + ", ".join(unknown_refs)
-                )
+    for path, section, key in evidence_reference_fields(finding):
+        refs = section[key]
+        if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref for ref in refs):
+            raise ContractError(f"{context}.{path}: expected strings")
+        unknown_refs = sorted(set(refs) - evidence_ids)
+        if unknown_refs:
+            raise ContractError(
+                f"{context}.{path}: unknown code-evidence ids: " + ", ".join(unknown_refs)
+            )
 
     provenance = _require_dict(finding, "provenance", context)
     _require_str(provenance, "source", f"{context}.provenance")
@@ -2011,10 +1975,12 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ContractError(f"manifest.schemaVersion: expected {SCHEMA_VERSION}")
     scan = _require_dict(manifest, "scan", "manifest")
-    for key in ("id", "startedAt", "completedAt", "sealedAt"):
+    for key in ("id", "startedAt", "completedAt"):
         _require_str(scan, key, "manifest.scan")
     if scan.get("status") not in {"completed", "failed", "canceled", "interrupted"}:
         raise ContractError("manifest.scan.status: expected a terminal scan outcome")
+    if scan["status"] == "completed" and scan.get("complete") is False:
+        raise ContractError("manifest.scan: cannot validate an incomplete scan as completed")
     producer = _require_dict(scan, "producer", "manifest.scan")
     _require_str(producer, "name", "manifest.scan.producer")
     _require_str(producer, "version", "manifest.scan.producer")
@@ -2722,12 +2688,9 @@ def _validate_existing_seal(
     *,
     artifact_contents: dict[str, bytes] | None = None,
 ) -> None:
-    sealed_at = scan.get("sealedAt")
     artifacts = scan.get("artifacts")
-    if sealed_at is None and artifacts is None:
+    if artifacts is None:
         return
-    if sealed_at != scan.get("completedAt"):
-        raise ContractError("manifest.scan.sealedAt: must match completedAt")
     if not isinstance(artifacts, list) or not artifacts:
         raise ContractError("manifest.scan.artifacts: sealed manifest requires artifact records")
     artifact_collision_keys: set[str] = set()
@@ -2782,7 +2745,7 @@ def _read_sealed_scan(
     manifest = _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
     scan = _require_dict(manifest, "scan", "manifest")
     _validate_contract_refs(scan)
-    if scan.get("sealedAt") is None or scan.get("artifacts") is None:
+    if not manifest_is_sealed(scan):
         raise ContractError(f"manifest.scan: {required_for} requires a sealed scan")
     findings, coverage, findings_bytes = _read_sealed_artifacts(scan_dir, scan)
     _validate_manifest(manifest)
@@ -2935,8 +2898,7 @@ def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> 
 
 def _avit_fields(finding: dict[str, Any]) -> dict[str, str]:
     attack_path = dict(finding.get("attackPath") or {})
-    _normalize_legacy_string_list_fields(attack_path, ("steps",))
-    steps = "\n".join(attack_path.get("steps", []))
+    steps = "\n".join(legacy_strings(attack_path.get("steps")))
     return servicenow_avit.finding_fields(
         finding, report_projection.primary_finding_location(finding), csv_cell(steps)
     )
@@ -3105,8 +3067,8 @@ class PreparedScanFinalization(NamedTuple):
 
 
 def manifest_is_sealed(scan: dict[str, Any]) -> bool:
-    """Return whether the manifest records a seal time or sealed artifacts."""
-    return scan.get("sealedAt") is not None or scan.get("artifacts") not in (None, [])
+    """Return whether the manifest claims an artifact index that must be verified."""
+    return scan.get("artifacts") not in (None, [])
 
 
 def _prepare_scan_finalization(
@@ -3131,7 +3093,7 @@ def _prepare_scan_finalization(
         else _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
     )
     scan = _require_dict(manifest, "scan", "manifest")
-    if scan.get("sealedAt") is None and scan.get("artifacts") == []:
+    if scan.get("artifacts") == []:
         del scan["artifacts"]
     was_sealed = manifest_is_sealed(scan)
     if (
@@ -3143,6 +3105,8 @@ def _prepare_scan_finalization(
     ):
         scan["coverageRef"] = "coverage.json"
     if not was_sealed:
+        # Fresh publication drops obsolete metadata copied from an older input.
+        scan.pop("sealedAt", None)
         _populate_unsealed_manifest_envelope(manifest, scan, completion_binding)
     _validate_contract_refs(scan)
     if draft_documents is None:
@@ -3178,7 +3142,6 @@ def _prepare_scan_finalization(
             f"coverage.mode: must match selected scan mode {expected_coverage_mode}"
         )
     _validate_existing_seal(scan_dir, scan, artifact_contents=contents)
-    scan["sealedAt"] = _require_str(scan, "completedAt", "manifest.scan")
     _validate_target(_require_dict(scan, "target", "manifest.scan"))
     _validate_completion_binding(manifest, findings, coverage, completion_binding)
     findings_for_validation = (

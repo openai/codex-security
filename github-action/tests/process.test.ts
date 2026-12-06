@@ -1,25 +1,31 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { runProcess, safeLogLines } from '../src/process.ts';
+import { testDirectory, preserveEnvironment } from './fixtures.ts';
 
-test('child receives only supplied environment and literal arguments', async () => {
+test('child receives only supplied environment and literal arguments', async t => {
+  preserveEnvironment(t);
   process.env.ACTION_TEST_SECRET = 'must-not-inherit';
-  const value = '$(touch /tmp/not-a-shell); --anything';
+  const value = '$(printf expanded); --anything';
   const result = await runProcess(process.execPath, ['-e', 'console.log(JSON.stringify({value: process.argv[1], secret: process.env.ACTION_TEST_SECRET}))', value], { cwd: tmpdir(), env: {} });
   assert.equal(result.exitCode, 0);
   assert.deepEqual(JSON.parse(result.stdout), { value });
-  delete process.env.ACTION_TEST_SECRET;
 });
 
 test('every untrusted physical log line is prefixed and diagnostic text is preserved', () => {
-  const lines = safeLogLines('\x1b[31m::error::secret\r::add-mask::other\n::set-output name=x::bad\u2028::warning::text');
-  assert.equal(lines.length, 4);
-  for (const line of lines) assert.match(line, /^\[codex-security\] /);
-  assert.ok(lines.join('').includes('secret'));
-  assert.ok(!lines.join('').includes('\x1b'));
+  const value = 'sk-test/secret+value';
+  const encoded = Buffer.from(value).toString('base64');
+  const escaped = encodeURIComponent(value);
+  const lines = safeLogLines(`::error::sk-test/\x1b[31msecret+value\r::add-mask::${encoded}\n::set-output name=x::${escaped}\u2028::warning::${value}`);
+  assert.deepEqual(lines, [
+    `[codex-security] ::error::${value}`,
+    `[codex-security] ::add-mask::${encoded}`,
+    `[codex-security] ::set-output name=x::${escaped}`,
+    `[codex-security] ::warning::${value}`,
+  ]);
 });
 
 test('legacy runner command markers are escaped anywhere in a diagnostic', () => {
@@ -29,31 +35,10 @@ test('legacy runner command markers are escaped anywhere in a diagnostic', () =>
     '[codex-security] Synthetic diagnostic: ##\\[stop-commands]token',
     '[codex-security] ##\\[add-mask]value',
   ]);
-  for (const line of lines) assert.ok(!line.includes('##['));
-});
-
-test('credential-shaped diagnostics and encodings survive control normalization', () => {
-  const key = 'sk-test/secret+value';
-  const forms = [key, Buffer.from(key).toString('base64'), encodeURIComponent(key)];
-  const splitByColor = 'sk-test/\x1b[31msecret+value';
-  const output = safeLogLines([...forms, splitByColor].join('\n')).join('\n');
-  for (const form of forms) assert.ok(output.includes(form));
-  assert.ok(!output.includes('[REDACTED]'));
-});
-
-test('process output and long diagnostics are preserved while workflow commands stay inert', async () => {
-  const logs: string[] = [];
-  const diagnostic = `::error::${'detail'.repeat(2000)}`;
-  const result = await runProcess(process.execPath, ['-e', 'process.stdout.write("a".repeat(20000));process.stderr.write(process.argv[1] + "\\n")', diagnostic], { cwd: tmpdir(), env: {}, log: (line) => logs.push(line) });
-  assert.equal(Buffer.byteLength(result.stdout), 20000);
-  assert.equal(result.stderr, `${diagnostic}\n`);
-  assert.ok(logs.every((line) => line.startsWith('[codex-security] ')));
-  assert.deepEqual(logs, [`[codex-security] ${diagnostic}`]);
 });
 
 test('stderr streams before exit with split diagnostic text and UTF-8 safely reassembled', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'codex-log-test-'));
-  t.after(() => rm(root, {recursive: true, force: true}));
+  const root = await testDirectory(t);
   const ack = join(root, 'ack');
   const logs: string[] = [];
   let acknowledged: Promise<void> | undefined;
@@ -144,13 +129,16 @@ test('AbortSignal stops a running child and paths must be absolute', async () =>
   await assert.rejects(runProcess('node', [], { cwd: tmpdir(), env: {} }), /absolute/);
 });
 
-test('full structured output and diagnostic capture remain readable beyond the former limit', async () => {
+test('long diagnostics stay intact and inert in both live logs and captured output', async () => {
   const length = 4 * 1024 * 1024 + 1;
+  const logs: string[] = [];
   const result = await runProcess(process.execPath, ['-e', `
     process.stdout.write(JSON.stringify({detail:'x'.repeat(${length})}));
-    process.stderr.write('diagnostic'.repeat(500000));
-  `], {cwd: tmpdir(), env: {}});
+    process.stderr.write('::error::' + 'd'.repeat(${length}));
+  `], {cwd: tmpdir(), env: {}, log: line => logs.push(line)});
   assert.equal(result.exitCode, 0);
   assert.equal(JSON.parse(result.stdout).detail.length, length);
-  assert.equal(result.stderr, 'diagnostic'.repeat(500000));
+  const diagnostic = '::error::' + 'd'.repeat(length);
+  assert.equal(result.stderr, diagnostic);
+  assert.deepEqual(logs, [`[codex-security] ${diagnostic}`]);
 });
