@@ -30,6 +30,7 @@ DISPOSITION_LABELS = {
 }
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
+BARE_BLOCK_MARKER = re.compile(r"#{1,6}|\+|-(?: ?-)*|[0-9]{1,9}[.)]")
 ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
 WWW_LINK_RE = r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
 
@@ -79,7 +80,7 @@ def _text(value: Any, fallback: str) -> str:
 
 def _protect_marker(text: str) -> str:
     # _text already escapes * and >. Only prefix markers that can still start a block.
-    if re.fullmatch(r"#{1,6}|\+|-(?: ?-)*|[0-9]{1,9}[.)]", text):
+    if BARE_BLOCK_MARKER.fullmatch(text):
         return f"Text: {text}"
     return text
 
