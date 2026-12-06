@@ -93,21 +93,18 @@ export class OperationTelemetry {
   readonly #startedAt = new Date().toISOString();
   readonly #options: OperationTelemetryOptions;
   readonly #directory: string;
-  #persisted = 0;
-  #writeFailures = 0;
+  readonly #collection = { persisted: 0, writeFailures: 0 };
   #ready = false;
   #runtime: Pick<OperationTelemetryEvent, "pluginVersion" | "providerFamily"> =
     {};
   #finished = false;
   #usageScopeId: string = this.attemptId;
-  #deferred: boolean;
-  #startedEvent: OperationTelemetryEvent | undefined;
+  #pendingStart: OperationTelemetryEvent | undefined;
 
   constructor(options: OperationTelemetryOptions) {
     this.#options = options;
     this.operationId = options.context?.operationId ?? randomUUID();
     this.#directory = join(options.directory, "telemetry");
-    this.#deferred = options.deferPersistence === true;
   }
 
   get context() {
@@ -121,7 +118,7 @@ export class OperationTelemetry {
   }
 
   async start(): Promise<void> {
-    if (!this.#deferred) await this.#preparePersistence();
+    if (!this.#options.deferPersistence) await this.#preparePersistence();
     await this.#emit("attempt_started");
   }
 
@@ -130,23 +127,18 @@ export class OperationTelemetry {
     protectedRoots: readonly string[],
     savedOutput?: string,
   ): Promise<void> {
-    if (!this.#deferred || this.#finished) return;
-    this.#deferred = false;
+    const pending = this.#pendingStart;
+    if (pending === undefined || this.#finished) return;
+    this.#pendingStart = undefined;
     await this.#preparePersistence(protectedRoots, savedOutput);
-    if (this.#startedEvent !== undefined) {
-      const event = {
-        ...this.#startedEvent,
-        ...this.context,
-        usageScopeId: this.#usageScopeId,
-        collection: {
-          persisted: this.#persisted + (this.#ready ? 1 : 0),
-          writeFailures: this.#writeFailures,
-        },
-      };
-      if (this.#ready) await this.#persist(event);
-      if (this.#options.resumeScanId !== undefined) this.#notify(event);
-    }
-    this.#startedEvent = undefined;
+    const event = {
+      ...pending,
+      ...this.context,
+      usageScopeId: this.#usageScopeId,
+      collection: { ...this.#collection },
+    };
+    if (this.#ready) await this.#persist(event);
+    if (this.#options.resumeScanId !== undefined) this.#notify(event);
   }
 
   async #preparePersistence(
@@ -236,13 +228,10 @@ export class OperationTelemetry {
   ): Promise<void> {
     if (this.#finished) return;
     this.#finished = true;
-    if (
-      this.#startedEvent !== undefined &&
-      this.#options.resumeScanId !== undefined
-    ) {
-      this.#notify(this.#startedEvent);
-      this.#startedEvent = undefined;
+    if (this.#pendingStart && this.#options.resumeScanId !== undefined) {
+      this.#notify(this.#pendingStart);
     }
+    this.#pendingStart = undefined;
     await this.#emit("attempt_finished", {
       outcome,
       reusedResult: this.reusedResult,
@@ -263,26 +252,25 @@ export class OperationTelemetry {
   }
 
   #error(error: unknown): void {
-    this.#writeFailures++;
+    this.#collection.writeFailures++;
     try {
       this.#options.onError?.(error);
     } catch {}
   }
 
   async #persist(event: OperationTelemetryEvent): Promise<void> {
+    // Include this append in the durable receipt, then commit the count on success.
+    event.collection.persisted++;
     try {
       await appendFile(
         join(this.#directory, `${this.attemptId}.jsonl`),
         `${JSON.stringify(event)}\n`,
         { mode: 0o600 },
       );
-      this.#persisted++;
+      this.#collection.persisted++;
     } catch (error) {
       this.#error(error);
-      event.collection = {
-        persisted: this.#persisted,
-        writeFailures: this.#writeFailures,
-      };
+      event.collection = { ...this.#collection };
     }
   }
 
@@ -305,14 +293,11 @@ export class OperationTelemetry {
       ...(this.#options.mode === undefined ? {} : { mode: this.#options.mode }),
       resumed: this.#options.resumeScanId !== undefined,
       ...details,
-      collection: {
-        persisted: this.#persisted + (this.#ready ? 1 : 0),
-        writeFailures: this.#writeFailures,
-      },
+      collection: { ...this.#collection },
     };
     if (this.#ready) await this.#persist(event);
-    else if (this.#deferred && type === "attempt_started") {
-      this.#startedEvent = event;
+    else if (this.#options.deferPersistence && type === "attempt_started") {
+      this.#pendingStart = event;
       // Resume identity is restored only after the caller protects output paths.
       if (this.#options.resumeScanId !== undefined) return;
     }

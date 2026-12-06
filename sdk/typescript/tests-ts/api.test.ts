@@ -9001,21 +9001,29 @@ if __name__ == "__main__":
     expect(createCodex).not.toHaveBeenCalled();
   });
 
-  test("leaves a settled scan signal intact after close", async () => {
-    const f = await scanDirectories();
-    const turn = captureCodexTurn(() =>
-      failedEvents("upstream authentication failed"),
-    );
-    const client = TestClient.withDependencies({
-      ...scanRuntimeDependencies(f.codexHome, f.scanDir),
-      createCodex: turn.createCodex,
-    });
-    await expect(client.run(f.repository)).rejects.toThrow(
-      "upstream authentication failed",
-    );
-    await client.close();
-    expect(turn.captured.turn?.signal?.aborted).toBe(false);
-  });
+  test.each(["idle", "active"])(
+    "leaves a settled scan signal intact after closing an %s client",
+    async (state) => {
+      const f = await scanDirectories();
+      const turn = captureCodexTurn(() =>
+        failedEvents("upstream authentication failed"),
+      );
+      const client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(f.codexHome, f.scanDir),
+        createCodex: turn.createCodex,
+      });
+      await expect(client.run(f.repository)).rejects.toThrow(
+        "upstream authentication failed",
+      );
+      const settled = turn.captured.turn?.signal;
+      const pending = state === "active" ? client.run(f.repository) : undefined;
+      const closing = client.close();
+      if (pending)
+        await expect(pending).rejects.toThrow("CodexSecurity is closed");
+      await closing;
+      expect(settled?.aborted).toBe(false);
+    },
+  );
 
   test("isolates concurrent scans and their resumed threads at the Codex child boundary", async () => {
     async function run(mode: "standard" | "deep") {
