@@ -351,7 +351,13 @@ test.each([
             contract: { target: { allowedKinds: ["git_revision"] } },
           };
         if (args[0] === "get-scan")
-          return { scan: { scanId, progress: { status: "running" } } };
+          return {
+            scan: {
+              scanId,
+              progress: { status: "running" },
+              ...(mode === "deep" && { lifecycle: { finishedAt: "" } }),
+            },
+          };
         return mockWorkbench(args, input);
       },
     });

@@ -3727,20 +3727,18 @@ export class CodexSecurity {
               : {};
           const lifecycle = saved["lifecycle"];
           const progress = saved["progress"];
-          const recordedEnd =
-            (isRecord(lifecycle) ? lifecycle["finishedAt"] : undefined) ??
-            saved["canceledAt"] ??
-            (isTerminalScanProgress(progress)
+          // A resumed scan can carry an older seal or an empty terminal timestamp.
+          const duringInvocation = (time: unknown): time is string =>
+            typeof time === "string" && compareTimestamps(time, startedAt) >= 0;
+          const recordedEnd = [
+            isRecord(lifecycle) ? lifecycle["finishedAt"] : undefined,
+            saved["canceledAt"],
+            isTerminalScanProgress(progress)
               ? progress["updatedAt"]
-              : undefined);
-          // A resumed run can still have its earlier sealed completion time.
-          // Bound the export by the first applicable terminal receipt or native turn end.
+              : undefined,
+          ].find(duringInvocation);
           const completedAt = [recordedEnd, turnEndedAt]
-            .filter(
-              (time): time is string =>
-                typeof time === "string" &&
-                compareTimestamps(time, startedAt) >= 0,
-            )
+            .filter(duringInvocation)
             .sort(compareTimestamps)[0];
           if (completedAt === undefined) return;
           const recorded = saved["executionThreadIds"];
@@ -3769,9 +3767,7 @@ export class CodexSecurity {
               completedAt,
               // A disconnected attachment can keep writing the same turn after we stop observing it.
               cutoffUnfinishedTurns:
-                scanTurnStatus !== "completed" &&
-                (typeof recordedEnd !== "string" ||
-                  compareTimestamps(recordedEnd, startedAt) < 0),
+                scanTurnStatus !== "completed" && recordedEnd === undefined,
             });
             if (sessions.length > 0) {
               rolloutSessionIndexPath = await writeRolloutSessionIndex({
