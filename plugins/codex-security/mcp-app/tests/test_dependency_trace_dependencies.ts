@@ -92,10 +92,10 @@ test("a build declares one package per explicit installing stage and consuming f
   const recipe = [
     "# syntax = docker/dockerfile:1.7",
     "FROM debian:stable AS build",
-    "RUN apt-get install -y xz-utils ffmpeg",
+    "RUN apt-get install -y xz-utils g++ libstdc++6 ffmpeg",
     "RUN apt-get install ffmpeg",
     "FROM alpine",
-    "RUN apk add --no-cache ffmpeg",
+    "RUN apk add --no-cache libstdc++ ffmpeg",
     "FROM scratch AS final",
     "COPY --from=build /work/output /app",
     "COPY <<EOF /example",
@@ -123,25 +123,12 @@ test("a build declares one package per explicit installing stage and consuming f
       })),
     ),
   );
-});
-
-test("package names with plus signs are part of a literal install list", () => {
-  for (const [command, name] of [
-    ["apt-get install -y g++ ffmpeg", "ffmpeg"],
-    ["apt-get install -y g++ ffmpeg", "g++"],
-    ["apt-get install libstdc++6 ffmpeg", "libstdc++6"],
-    ["apk add --no-cache libstdc++ ffmpeg", "ffmpeg"],
-  ]) {
-    assert.deepEqual(
-      dependencyEvidence(
-        `FROM debian\nRUN ${command}`,
-        "Dockerfile",
-        name!,
-      ).map(({ line }) => line),
-      [2],
-      command,
-    );
-  }
+  const installLines = (name: string) =>
+    dependencyEvidence(recipe, "Dockerfile", name).map((fact) => fact.line);
+  assert.deepEqual(installLines("g++"), [3]);
+  assert.deepEqual(installLines("libstdc++6"), [3]);
+  assert.deepEqual(installLines("libstdc++"), [6]);
+  assert.deepEqual(installLines("g+"), []);
 });
 
 test("only complete literal RUN instructions in a known stage yield build facts", () => {
