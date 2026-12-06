@@ -650,7 +650,7 @@ max_time_hours = 2.5
     "--thread-id",
     threadId,
   ]);
-  assert.equal(protocol.deepScan.workflowVersion, "deep-scan-mcp/v1");
+  assert.equal(protocol.deepScan.workflowVersion, "deep-security-scan/v1");
   assert.equal(run.config.maxTimeHours, 2.5);
   const owned = await store.claimCoordinator({
     scanId: run.scanId,

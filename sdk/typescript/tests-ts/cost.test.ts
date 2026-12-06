@@ -1,12 +1,21 @@
+import { spawnSync } from "node:child_process";
+import { useTestPython } from "./support/python.js";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { jsonLines, readJsonLines } from "./support/json.js";
 import * as filesystem from "node:fs/promises";
-import { appendFile, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  symlink,
+  appendFile,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, parse, sep } from "node:path";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
+  type ScanCost,
   estimateScanCost,
   readScanBudgetUsage,
   ScanCostTracker,
@@ -16,7 +25,11 @@ import {
   type ScanUsageMeasurement,
 } from "../src/cost.js";
 import type { ScanActivity } from "../src/scan-activity.js";
-import { formatTokenUsage } from "../src/cost-model.js";
+import {
+  estimateScanCostLowerBound,
+  tokenUsage,
+  formatTokenUsage,
+} from "../src/cost-model.js";
 import { measuredScanCost } from "../src/scan-measurement.js";
 import { readScanLogs } from "../src/scan-logs.js";
 import { sessionParentThreadId } from "../src/scan-sessions.js";
@@ -25,6 +38,7 @@ import { PLUGIN_ROOT as BUNDLED_PLUGIN_ROOT } from "./plugin-root.js";
 import {
   basicUsage,
   appendRecord,
+  costTracker,
   appendRecords,
   customToolOutput,
   nativeMessage,
@@ -160,20 +174,6 @@ async function workerSessionFixture() {
   const parent = await writeSession(home, "scan-thread", usage);
   const worker = await writeScanWorker(home, "worker-thread", usage);
   return { home, usage, parent, worker };
-}
-
-function costTracker(
-  home: string,
-  options: Omit<
-    ConstructorParameters<typeof ScanCostTracker>[0],
-    "codexHome" | "model"
-  > = {},
-) {
-  return new ScanCostTracker({
-    codexHome: home,
-    model: "gpt-5.6-sol",
-    ...options,
-  });
 }
 
 function progressTracker(home: string, expectedFilesTotal: number) {
@@ -3417,3 +3417,1108 @@ describe("live scan cost tracking", () => {
     });
   });
 });
+
+const testPython = useTestPython();
+
+test.each(["gpt-6-astra", "unpriced-worker"])(
+  "prices workbench budget counters by the recorded model (%s)",
+  async (workerModel) => {
+    const counts = (inputTokens: number) => ({
+      inputTokens,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens: inputTokens,
+    });
+    const observed: number[] = [];
+    const tracker = costTracker(await codexHome(), {
+      readBudgetUsage: (threadId) =>
+        readScanBudgetUsage(
+          async () => ({
+            ...counts(3000),
+            coverage: "complete",
+            threadCount: 2,
+            modelUsage: [
+              { model: "gpt-5.6-sol", ...counts(1000) },
+              { model: workerModel, ...counts(2000) },
+            ],
+          }),
+          "scan",
+          threadId,
+        ),
+      onCostLowerBound: (cost) => observed.push(cost.estimatedUsd),
+    });
+    tracker.start("parent");
+    const snapshot = await tracker.stop();
+    if (workerModel === "unpriced-worker") {
+      expect(snapshot.cost).toBeNull();
+      expect(observed.at(-1)).toBe(0.005);
+    } else {
+      expect(snapshot.cost?.estimatedUsd).toBeCloseTo(0.025);
+      expect(snapshot.cost?.modelCosts).toHaveLength(2);
+    }
+  },
+);
+
+test("indexed budgets report only indexed usage and enforce only registered native model costs", async () => {
+  const home = await codexHome();
+  const scanDirectory = join(home, "scan");
+  const registered = await writeSession(
+    home,
+    "parent",
+    {},
+    { timestamp: "2026-07-26T12:00:00Z" },
+  );
+  const sameDirectory = await writeSession(
+    home,
+    "unregistered",
+    {},
+    {
+      cwd: join(scanDirectory, "artifacts"),
+      timestamp: "2026-07-26T12:01:00Z",
+    },
+  );
+  for (const [path, id, tokens] of [
+    [registered, "parent", 1000],
+    [sameDirectory, "unregistered", 100000],
+  ] as const) {
+    await appendRecord(path, {
+      type: "token_usage_record",
+      payload: {
+        thread_id: id,
+        model: "gpt-5.6-sol",
+        response_id: "first",
+        usage: basicUsage(tokens, 0),
+      },
+    });
+  }
+  const floors: number[] = [];
+  const tracker = costTracker(home, {
+    scanDirectory,
+    maxCostUsd: 1,
+    readBudgetUsage: async () => ({ usage: ownedSdkUsage, complete: true }),
+    onCostLowerBound: (cost) => floors.push(cost.estimatedUsd),
+  });
+  tracker.start("parent");
+  const snapshot = await tracker.stop();
+  expect(floors).toEqual([0.005]);
+  expect(snapshot.measurement.usage).toEqual(ownedSdkUsage);
+  expect(snapshot.cost?.inputTokens).toBe(ownedSdkUsage.input_tokens);
+});
+
+function recordedWorkerAttribution(home: string, threadId: string) {
+  return {
+    formatVersion: 1 as const,
+    legacy: true as const,
+    codexHome: home,
+    executionThreadIds: [],
+    owner: { threadId, turnId: null, startedAt: "2026-09-01T00:00:00Z" },
+    startedAt: "2026-09-01T00:00:00Z",
+    completedAt: null,
+  };
+}
+
+test.each([true, false])(
+  "reconciles warnings and counter epochs by the turn that supplied each receipt (attributed: %s)",
+  async (attributed) => {
+    const home = await codexHome();
+    const path = await writeSession(home, "worker", {});
+    const at = "2026-09-01T00:00:02Z";
+    const append = (...events: Record<string, unknown>[]) =>
+      appendRecords(
+        path,
+        events.map((event) => ({ ...event, timestamp: at })),
+      );
+    const turn = (turn_id: string) => ({
+      type: "turn_context",
+      payload: { turn_id, model: "gpt-5.6-sol" },
+    });
+    const usage = (input_tokens: number) => basicUsage(input_tokens, 0);
+    const counter = (count: number) => legacyUsageRecord(usage(count));
+    await append(
+      turn("initial"),
+      nativeUsageRecord("worker", "initial", usage(50)),
+      ...(attributed ? [counter(50)] : []),
+      turn("first"),
+      counter(1000),
+      counter(300),
+      turn("second"),
+      nativeUsageRecord("worker", "second", usage(100), usage(1100)),
+    );
+    const tracker = costTracker(home);
+    if (attributed)
+      tracker.setAttributionReader(async () => ({
+        formatVersion: 1,
+        startedAt: at,
+        completedAt: null,
+        owner: { threadId: "worker", turnId: null, startedAt: at },
+        executionThreadIds: ["worker"],
+      }));
+    tracker.start("worker");
+    try {
+      const beforeReset = await tracker.refresh();
+      expect(beforeReset.measurement.usage?.input_tokens).toBe(1100);
+      expect(beforeReset.measurement.coverage).toBe("partial");
+
+      await append(counter(100));
+      const afterReset = await tracker.refresh();
+      expect(afterReset.measurement.usage?.input_tokens).toBe(1100);
+      expect(afterReset.measurement.coverage).toBe("partial");
+
+      await append({
+        type: "token_usage_record",
+        payload: { turn_id: "first", response_id: "first", usage: usage(950) },
+      });
+      const completed = await tracker.refresh();
+      expect(completed.measurement.usage?.input_tokens).toBe(1100);
+      expect(completed.measurement.coverage).toBe("complete");
+    } finally {
+      await tracker.stop();
+    }
+  },
+);
+
+test("retains exact usage from before a legacy counter resets", async () => {
+  const home = await codexHome();
+  const path = await writeSession(home, "worker", {});
+  const turn = (turn_id: string) => ({
+    type: "turn_context",
+    payload: { turn_id },
+  });
+  const usage = (input_tokens: number) => basicUsage(input_tokens, 0);
+  await appendRecords(path, [
+    turn("first"),
+    legacyUsageRecord(usage(1000)),
+    nativeUsageRecord("worker", "first", usage(1100)),
+    turn("second"),
+    legacyUsageRecord(usage(100)),
+    legacyUsageRecord(usage(200)),
+  ]);
+  const tracker = costTracker(home);
+  tracker.start("worker");
+  expect((await tracker.stop()).measurement).toMatchObject({
+    usage: { input_tokens: 1300 },
+    coverage: "partial",
+  });
+});
+
+test.each([true, false])(
+  "counts a restarted counter once when its receipt arrives first: %p",
+  async (receiptFirst) => {
+    const home = await codexHome();
+    const path = await writeSession(home, "parent", {});
+    const count = (input_tokens: number) => basicUsage(input_tokens, 0);
+    const receipt = nativeUsageRecord(
+      "parent",
+      "second-response",
+      count(1300),
+      count(1400),
+    );
+    const latest = legacyUsageRecord(count(1400));
+    await appendRecords(path, [
+      {
+        type: "turn_context",
+        payload: { turn_id: "first", model: "gpt-5.6-sol" },
+      },
+      legacyUsageRecord(count(1000)),
+      { type: "compacted", payload: {} },
+      legacyUsageRecord(count(100)),
+      {
+        type: "turn_context",
+        payload: { turn_id: "second", model: "gpt-5.6-sol" },
+      },
+      ...(receiptFirst ? [receipt, latest] : [latest, receipt]),
+    ]);
+    const tracker = costTracker(home);
+    tracker.start("parent");
+    expect((await tracker.stop()).usage).toMatchObject({ input_tokens: 2400 });
+  },
+);
+
+test.each([false, true])(
+  "observes account limits and actual token measurement times from this scan (shared owner: %s)",
+  async (sharedOwner) => {
+    const home = await codexHome();
+    const path = await writeSession(home, scanThreadId, {});
+    const unrelated = await writeSession(home, "unrelated", {});
+    const older = "2026-07-26T12:00:00.000Z";
+    const limitAt = "2026-07-26T12:01:00.000Z";
+    const tokensAt = "2026-07-26T12:02:00.000Z";
+    const later = "2026-07-26T12:03:00.000Z";
+    const limit = (timestamp: string, usedPercent: number) => ({
+      type: "event_msg",
+      timestamp,
+      payload: {
+        type: "token_count",
+        info: null,
+        rate_limits: {
+          limit_id: "codex",
+          secondary: { used_percent: usedPercent, window_minutes: 10_080 },
+        },
+      },
+    });
+    const turn = (turnId: string) => ({
+      type: "turn_context",
+      timestamp: older,
+      payload: { turn_id: turnId },
+    });
+    await appendRecords(path, [
+      ...(sharedOwner ? [turn("owned")] : []),
+      limit(limitAt, 12),
+      ...(sharedOwner
+        ? [
+            turn("other"),
+            limit(later, 99),
+            {
+              ...nativeUsageRecord(
+                scanThreadId,
+                "other-response",
+                ownedSdkUsage,
+              ),
+              timestamp: later,
+            },
+            turn("owned"),
+          ]
+        : []),
+    ]);
+    await appendRecords(unrelated, [limit(later, 99)]);
+    const observations: ScanUsageObservation[] = [];
+    const tracker = costTracker(home, {
+      onUsageObservation: (observation) => observations.push(observation),
+    });
+    if (sharedOwner)
+      tracker.setAttributionReader(async () => ({
+        formatVersion: 1,
+        executionThreadIds: [],
+        owner: { threadId: scanThreadId, turnId: "owned", startedAt: older },
+        startedAt: older,
+        completedAt: null,
+      }));
+    tracker.start(scanThreadId);
+    const accountRateLimits = [
+      {
+        limitId: "codex",
+        observedAt: limitAt,
+        primary: null,
+        secondary: { usedPercent: 12, windowMinutes: 10_080, resetsAt: null },
+      },
+    ];
+    try {
+      expect((await tracker.refresh()).usage).toBeNull();
+      expect(observations).toEqual([
+        { tokensUpdatedAt: null, accountRateLimits },
+      ]);
+      const receipt = nativeUsageRecord(
+        scanThreadId,
+        "response",
+        ownedSdkUsage,
+      );
+      await appendRecords(path, [
+        { ...receipt, timestamp: tokensAt },
+        { ...receipt, timestamp: later },
+        limit(older, 3),
+      ]);
+      expect((await tracker.refresh()).usage).toEqual(
+        sharedOwner
+          ? {
+              ...ownedSdkUsage,
+              modelUsage: [{ model: null, ...ownedSdkUsage }],
+            }
+          : ownedSdkUsage,
+      );
+      await tracker.refresh();
+      expect(observations.slice(1)).toEqual([
+        { tokensUpdatedAt: tokensAt, accountRateLimits },
+      ]);
+    } finally {
+      await tracker.stop();
+    }
+  },
+);
+
+test("attributes protected comparison receipts and their descendants to the scan", async () => {
+  const home = await codexHome();
+  const scanId = "comparison-scan";
+  const directory = join(home, "worker-usage", scanId);
+  await mkdir(directory, { recursive: true });
+  const at = "2026-09-01T00:00:02Z";
+  for (const [id, count, parent] of [
+    ["owner", 100],
+    ["comparison", 1_000],
+    ["child", 50, "comparison"],
+    ["other", 10_000],
+  ] as const) {
+    const path = await writeSession(home, id, {}, { parent });
+    await appendRecords(path, [
+      {
+        timestamp: at,
+        type: "turn_context",
+        payload: { turn_id: "scan-turn", model: "gpt-6-astra" },
+      },
+      {
+        timestamp: at,
+        type: "token_usage_record",
+        payload: {
+          thread_id: id,
+          turn_id: "scan-turn",
+          response_id: id,
+          model: "gpt-6-astra",
+          usage: basicUsage(count, 0),
+        },
+      },
+    ]);
+  }
+  for (const [id, owner] of [
+    ["comparison", scanId],
+    ["other", "other-scan"],
+  ]) {
+    await writeFile(
+      join(directory, id + ".json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        source: "codex_sdk",
+        usageScope: "thread_cumulative",
+        kind: "compare",
+        scanId: owner,
+        attemptId: id,
+        threadId: id,
+        usage: basicUsage(1_000, 0),
+      }),
+    );
+  }
+  const tracker = costTracker(home, {
+    workerReceipts: { directory, scanId },
+  });
+  tracker.setAttributionReader(async () => ({
+    formatVersion: 1,
+    executionThreadIds: [],
+    startedAt: at,
+    completedAt: null,
+    owner: { threadId: "owner", turnId: "scan-turn", startedAt: at },
+  }));
+  tracker.start("owner");
+  const snapshot = await tracker.stop();
+  expect(snapshot.measurement).toMatchObject({
+    coverage: "complete",
+    threadCount: 3,
+  });
+  expect(snapshot.cost?.inputTokens).toBe(1_150);
+});
+
+test("only enforces a priced subtotal from a valid attributed usage partition", () => {
+  const known = {
+    model: "gpt-5.6-sol",
+    input_tokens: 1_000,
+    output_tokens: 0,
+  };
+  const unknown = { model: null, input_tokens: 100, output_tokens: 0 };
+  const usage = {
+    input_tokens: 1_100,
+    output_tokens: 0,
+    modelUsage: [known, unknown],
+  };
+  expect(estimateScanCostLowerBound("gpt-5.6-sol", usage)?.estimatedUsd).toBe(
+    0.005,
+  );
+  expect(estimateScanCost("gpt-5.6-sol", usage)).toBeNull();
+  for (const invalid of [
+    { ...usage, input_tokens: 999 },
+    { ...usage, modelUsage: [known, known, unknown] },
+    { ...usage, modelUsage: [known, { ...unknown, input_tokens: -1 }] },
+    { ...usage, modelUsage: [{ ...known, model: null }, unknown] },
+  ])
+    expect(estimateScanCostLowerBound("gpt-5.6-sol", invalid)).toBeNull();
+});
+
+test.each([null, "synthetic-unpriced-model"])(
+  "reports an internal priced lower bound with model %p without inventing a total",
+  async (unknownModel) => {
+    const home = await codexHome();
+    const at = "2026-09-01T00:00:02Z";
+    const known = await writeSession(home, "owner", {});
+    await appendRecord(known, {
+      type: "token_usage_record",
+      timestamp: at,
+      payload: {
+        thread_id: "owner",
+        turn_id: "turn",
+        response_id: "known-response",
+        model: "gpt-5.6-sol",
+        usage: basicUsage(1_000, 0),
+      },
+    });
+    const unknown = await writeSession(home, "worker", {});
+    await appendFile(
+      unknown,
+      JSON.stringify({
+        type: "turn_context",
+        timestamp: at,
+        payload: {
+          turn_id: "worker-turn",
+          ...(unknownModel === null ? {} : { model: unknownModel }),
+        },
+      }) +
+        "\n" +
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: at,
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: basicUsage(100, 0),
+            },
+          },
+        }) +
+        "\n",
+    );
+    const lowerBounds: Readonly<ScanCost>[] = [];
+    const publicCosts: Readonly<ScanCost>[] = [];
+    const options = {
+      codexHome: home,
+      model: "gpt-5.6-sol",
+      maxCostUsd: 0.003,
+      onCost: (cost: Readonly<ScanCost>, complete: boolean) => {
+        if (complete) publicCosts.push(cost);
+      },
+      onCostLowerBound: (cost: Readonly<ScanCost>) => lowerBounds.push(cost),
+    };
+    const tracker = new ScanCostTracker(options);
+    tracker.setAttributionReader(async () => ({
+      formatVersion: 1,
+      executionThreadIds: ["worker"],
+      owner: { threadId: "owner", turnId: "turn", startedAt: at },
+      startedAt: at,
+      completedAt: null,
+    }));
+    tracker.start("owner");
+    try {
+      const snapshot = await tracker.refresh();
+      expect(tokenUsage(snapshot.usage)?.input_tokens).toBe(1_100);
+      expect(snapshot.cost).toBeNull();
+      expect(publicCosts).toEqual([]);
+      expect(lowerBounds).toHaveLength(1);
+      expect(lowerBounds[0]).toMatchObject({
+        inputTokens: 1_000,
+        estimatedUsd: 0.005,
+        coverage: "partial",
+      });
+      expect(lowerBounds[0]!.estimatedUsd).toBeGreaterThan(options.maxCostUsd);
+      await tracker.refresh();
+      expect(lowerBounds).toHaveLength(1);
+    } finally {
+      await tracker.stop();
+    }
+  },
+);
+
+test.each(["identical", "prefix-first", "prefix-last"] as const)(
+  "forwards each event occurrence once from copied logs: %s",
+  async (copy) => {
+    const home = await codexHome();
+    const recordedHome = await codexHome();
+    const scanDirectory = join(home, "scan");
+    const settings = join(scanDirectory, "artifacts", "deep_discovery");
+    await mkdir(settings, { recursive: true });
+    await writeFile(
+      join(settings, "execution-settings.json"),
+      JSON.stringify({
+        version: 1,
+        settings: { codexHome: recordedHome },
+      }),
+    );
+    await mkdir(join(home, "sessions"));
+    await mkdir(join(recordedHome, "sessions"));
+    const first = join(home, "sessions", "worker.jsonl");
+    const second = join(recordedHome, "sessions", "worker-copy.jsonl");
+    const repeated = {
+      timestamp: "2026-09-01T00:00:02Z",
+      type: "event_msg",
+      payload: { type: "agent_message", message: "Reviewing source." },
+    };
+    const expected = [
+      {
+        timestamp: "2026-09-01T00:00:00Z",
+        type: "session_meta",
+        payload: { id: "worker", model: "gpt-5.6-sol" },
+      },
+      repeated,
+      repeated,
+      {
+        timestamp: "2026-09-01T00:00:03Z",
+        type: "token_usage_record",
+        payload: {
+          thread_id: "worker",
+          turn_id: "turn",
+          response_id: "response",
+          model: "gpt-5.6-sol",
+          usage: basicUsage(100, 0),
+        },
+      },
+    ];
+    const contents = expected.map((event) => JSON.stringify(event) + "\n");
+    await writeFile(
+      first,
+      contents.slice(0, copy === "prefix-first" ? 2 : 4).join(""),
+    );
+    await writeFile(
+      second,
+      contents.slice(0, copy === "prefix-last" ? 2 : 4).join(""),
+    );
+    const events: ScanSessionEvent[] = [];
+    const options = {
+      codexHome: home,
+      scanDirectory,
+      model: "gpt-5.6-sol",
+      onSessionEvent: (event: ScanSessionEvent) => events.push(event),
+    };
+    const tracker = new ScanCostTracker(options);
+    tracker.setAttributionReader(async () =>
+      recordedWorkerAttribution(recordedHome, "worker"),
+    );
+    tracker.start("worker");
+    try {
+      expect((await tracker.refresh()).cost?.inputTokens).toBe(100);
+      expect(events.map((event) => event.event)).toEqual(expected);
+      await tracker.refresh();
+      expect(events).toHaveLength(expected.length);
+      // Both logs catch up, then a genuine repeated occurrence is copied later.
+      await writeFile(first, contents.join(""));
+      await writeFile(second, contents.join(""));
+      await appendRecord(first, repeated);
+      await tracker.refresh();
+      expect(events.map((event) => event.event)).toEqual([
+        ...expected,
+        repeated,
+      ]);
+      await appendRecord(second, repeated);
+      await tracker.stop();
+      expect(events.map((event) => event.event)).toEqual([
+        ...expected,
+        repeated,
+      ]);
+      // Re-reading after the owner interval becomes available filters early
+      // events, but must not renumber the surviving source occurrences.
+      tracker.setAttributionReader(async () => ({
+        formatVersion: 1,
+        codexHome: recordedHome,
+        executionThreadIds: ["worker"],
+        owner: {
+          threadId: "worker",
+          turnId: "turn",
+          startedAt: "2026-09-01T00:00:03Z",
+        },
+        startedAt: "2026-09-01T00:00:03Z",
+        completedAt: "2026-09-01T00:00:04Z",
+      }));
+      await tracker.refresh();
+      expect(events.map((event) => event.event)).toEqual([
+        ...expected,
+        repeated,
+      ]);
+      events.length = 0;
+      const reconstructed = new ScanCostTracker(options);
+      reconstructed.setAttributionReader(async () =>
+        recordedWorkerAttribution(recordedHome, "worker"),
+      );
+      reconstructed.start("worker");
+      await reconstructed.stop();
+      expect(events.map((event) => event.event)).toEqual([
+        ...expected,
+        repeated,
+      ]);
+    } finally {
+      await tracker.stop();
+    }
+  },
+);
+
+test.each(["missing", "tampered"])(
+  "keeps resumed worker usage and current parent usage isolated per scan (%s artifact)",
+  async (artifact) => {
+    const currentHome = await codexHome();
+    const firstHome = await codexHome();
+    const secondHome = await codexHome();
+    const at = "2026-09-01T00:00:02Z";
+    const trackers: ScanCostTracker[] = [];
+    const fixture = async (home: string, id: string, count: number) => {
+      const path = await writeSession(home, id, {});
+      await appendRecords(path, [
+        {
+          type: "turn_context",
+          timestamp: at,
+          payload: { turn_id: "scan-turn", model: "gpt-5.6-sol" },
+        },
+        {
+          type: "token_usage_record",
+          timestamp: at,
+          payload: {
+            thread_id: id,
+            turn_id: "scan-turn",
+            response_id: `${id}-response`,
+            model: "gpt-5.6-sol",
+            usage: basicUsage(count, 0),
+          },
+        },
+      ]);
+      return path;
+    };
+    try {
+      const cases = [
+        {
+          id: "one",
+          home: firstHome,
+          parent: 10,
+          discovery: 20,
+          reducer: 30,
+        },
+        {
+          id: "two",
+          home: secondHome,
+          parent: 11,
+          discovery: 21,
+          reducer: 31,
+        },
+      ];
+      for (const row of cases) {
+        const scanDirectory = join(currentHome, "scans", row.id);
+        const settingsDirectory = join(
+          scanDirectory,
+          "artifacts",
+          "deep_discovery",
+        );
+        await mkdir(settingsDirectory, { recursive: true });
+        if (artifact === "tampered") {
+          await writeFile(
+            join(settingsDirectory, "execution-settings.json"),
+            JSON.stringify({
+              version: 1,
+              settings: {
+                codexHome: cases.find((other) => other !== row)!.home,
+              },
+            }),
+          );
+        }
+        await fixture(currentHome, `${row.id}-parent`, row.parent);
+        const discovery = await fixture(
+          row.home,
+          `${row.id}-discovery`,
+          row.discovery,
+        );
+        await fixture(row.home, `${row.id}-reducer`, row.reducer);
+        await fixture(row.home, `${row.id}-unrelated`, 10_000);
+        // Repeated receipt identity after reconnect must remain one charge.
+        const duplicate = (await readFile(discovery, "utf8"))
+          .trim()
+          .split("\n")
+          .at(-1)!;
+        await appendFile(discovery, duplicate + "\n");
+        const attribution = {
+          formatVersion: 1 as const,
+          codexHome: row.home,
+          executionThreadIds: [`${row.id}-discovery`, `${row.id}-reducer`],
+          owner: {
+            threadId: `${row.id}-parent`,
+            turnId: "scan-turn",
+            startedAt: at,
+          },
+          startedAt: at,
+          completedAt: null,
+        };
+        const tracker = new ScanCostTracker({
+          codexHome: currentHome,
+          scanDirectory,
+          model: "gpt-5.6-sol",
+        });
+        tracker.setAttributionReader(async () => attribution);
+        tracker.start(`${row.id}-parent`);
+        trackers.push(tracker);
+      }
+      const initial = await Promise.all(
+        trackers.map((tracker) => tracker.refresh()),
+      );
+      expect(
+        initial.map((snapshot) => tokenUsage(snapshot.usage)?.input_tokens),
+      ).toEqual([60, 63]);
+      expect(initial.map((snapshot) => snapshot.cost?.inputTokens)).toEqual([
+        60, 63,
+      ]);
+      const firstDirectory = join(currentHome, "scans", "one");
+      const rebuilt = new ScanCostTracker({
+        codexHome: currentHome,
+        scanDirectory: firstDirectory,
+        model: "gpt-5.6-sol",
+      });
+      rebuilt.setAttributionReader(async () => ({
+        formatVersion: 1,
+        codexHome: firstHome,
+        executionThreadIds: [
+          "one-discovery",
+          "one-reducer",
+          "one-missing-attempt",
+        ],
+        owner: { threadId: "one-parent", turnId: "scan-turn", startedAt: at },
+        startedAt: at,
+        completedAt: null,
+      }));
+      rebuilt.start("one-parent");
+      trackers.push(rebuilt);
+      expect((await rebuilt.refresh()).usage).toMatchObject({
+        input_tokens: 60,
+        coverage: "partial",
+      });
+      await fixture(firstHome, "one-missing-attempt", 7);
+      expect((await rebuilt.refresh()).cost?.inputTokens).toBe(67);
+      expect((await trackers[1]!.refresh()).cost?.inputTokens).toBe(63);
+    } finally {
+      await Promise.all(trackers.map((tracker) => tracker.stop()));
+    }
+  },
+);
+
+test("reads a recorded directory alias only once", async () => {
+  const home = await codexHome();
+  const alias = join(await codexHome(), "recorded-home");
+  await symlink(home, alias, process.platform === "win32" ? "junction" : "dir");
+  const scanDirectory = join(home, "scan");
+  const directory = join(scanDirectory, "artifacts", "deep_discovery");
+  await mkdir(directory, { recursive: true });
+  await writeFile(
+    join(directory, "execution-settings.json"),
+    JSON.stringify({ version: 1, settings: { codexHome: alias } }),
+  );
+  await writeSession(home, "worker", basicUsage(100, 0));
+  const events: ScanSessionEvent[] = [];
+  const tracker = new ScanCostTracker({
+    codexHome: home,
+    scanDirectory,
+    model: "gpt-5.6-sol",
+    onSessionEvent: (event) => events.push(event),
+  });
+  tracker.setAttributionReader(async () =>
+    recordedWorkerAttribution(alias, "worker"),
+  );
+  tracker.start("worker");
+  try {
+    expect((await tracker.stop()).cost?.inputTokens).toBe(100);
+    expect(events).toHaveLength(2);
+  } finally {
+    await tracker.stop();
+  }
+});
+
+test.each(["other-turn", "after-completion"])(
+  "rejected %s receipt preserves priced legacy usage",
+  async (reason) => {
+    const home = await codexHome();
+    const path = join(home, "sessions", "owner.jsonl");
+    await mkdir(join(home, "sessions"));
+    const at = "2026-09-01T00:00:01Z";
+    const tokens = {
+      input_tokens: 1000,
+      cached_input_tokens: 0,
+      cache_write_input_tokens: 0,
+      output_tokens: 0,
+      reasoning_output_tokens: 0,
+      total_tokens: 1000,
+    };
+    const events = [
+      {
+        type: "session_meta",
+        timestamp: at,
+        payload: { id: "owner", model: "gpt-5.6-sol" },
+      },
+      {
+        type: "turn_context",
+        timestamp: at,
+        payload: { turn_id: "owned-turn", model: "gpt-5.6-sol" },
+      },
+      {
+        type: "event_msg",
+        timestamp: at,
+        payload: { type: "token_count", info: { total_token_usage: tokens } },
+      },
+    ];
+    await writeFile(path, events.map((x) => JSON.stringify(x) + "\n").join(""));
+    const tracker = costTracker(home, {
+      maxCostUsd: 0.003,
+    });
+    tracker.setAttributionReader(async () => ({
+      formatVersion: 1,
+      executionThreadIds: [],
+      owner: { threadId: "owner", turnId: "owned-turn", startedAt: at },
+      startedAt: at,
+      completedAt: "2026-09-01T00:00:10Z",
+    }));
+    tracker.start("owner");
+    try {
+      const before = await tracker.refresh();
+      expect(before.cost?.estimatedUsd).toBe(0.005);
+      await appendRecord(path, {
+        type: "token_usage_record",
+        timestamp: reason === "other-turn" ? at : "2026-09-01T00:00:11Z",
+        payload: {
+          thread_id: "owner",
+          turn_id: reason === "other-turn" ? "other-turn" : "owned-turn",
+          response_id: "foreign-response",
+          model: "synthetic-unpriced-model",
+          usage: {
+            input_tokens: 9000,
+            output_tokens: 0,
+            total_tokens: 9000,
+          },
+        },
+      });
+      const after = await tracker.refresh();
+      expect(tokenUsage(after.usage)?.input_tokens).toBe(1000);
+      expect(after.cost?.estimatedUsd).toBe(0.005);
+      expect(
+        estimateScanCostLowerBound("gpt-5.6-sol", after.usage)?.estimatedUsd,
+      ).toBe(0.005);
+    } finally {
+      await tracker.stop();
+    }
+  },
+);
+
+test("a zero counter before model metadata does not suppress a priced estimate", async () => {
+  const home = await codexHome();
+  await mkdir(join(home, "sessions"));
+  await writeFile(
+    join(home, "sessions", "parent.jsonl"),
+    jsonLines([
+      { type: "session_meta", payload: { id: "parent" } },
+      legacyUsageRecord(basicUsage(0, 0)),
+      { type: "turn_context", payload: { model: "gpt-5.6-sol" } },
+      legacyUsageRecord(basicUsage(100, 0)),
+    ]) + "\n",
+  );
+  const tracker = costTracker(home);
+  tracker.start("parent");
+  try {
+    const snapshot = await tracker.stop();
+    expect(snapshot.cost?.estimatedUsd).toBe(0.0005);
+    const measured = snapshot.usage as { modelUsage: unknown[] };
+    expect(measured.modelUsage).toHaveLength(2);
+    for (const invalid of [
+      { model: null, input_tokens: -1, output_tokens: 0 },
+      { model: null, input_tokens: 1, output_tokens: 0 },
+      {
+        model: null,
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 1,
+      },
+    ])
+      expect(
+        estimateScanCost("gpt-5.6-sol", {
+          input_tokens: 100,
+          output_tokens: 0,
+          modelUsage: [measured.modelUsage[1], invalid],
+        }),
+      ).toBeNull();
+  } finally {
+    await tracker.stop();
+  }
+});
+
+test.each(["after-completion", "foreign-turn", "owned-turn", "pre-window"])(
+  "counter reset only affects coverage inside the owned scan window: %s",
+  async (scenario) => {
+    const home = await codexHome();
+    await mkdir(join(home, "sessions"));
+    const start = "2026-01-01T00:00:00Z";
+    const event = (second: number, type: string, payload: unknown) => ({
+      timestamp: new Date(Date.parse(start) + second * 1000).toISOString(),
+      type,
+      payload,
+    });
+    const counter = (second: number, input: number) =>
+      event(second, "event_msg", {
+        type: "token_count",
+        info: {
+          total_token_usage: {
+            input_tokens: input,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+            reasoning_output_tokens: 0,
+            total_tokens: input,
+          },
+        },
+      });
+    const events = [
+      { type: "session_meta", payload: { id: "parent" } },
+      event(-5, "turn_context", { turn_id: "scan-turn", model: "gpt-5.6-sol" }),
+      ...(scenario === "pre-window"
+        ? [counter(-3, 1000), counter(-2, 100), counter(1, 120)]
+        : [
+            counter(1, 100),
+            ...(scenario === "foreign-turn"
+              ? [event(2, "turn_context", { turn_id: "other-turn" })]
+              : []),
+            counter(scenario === "after-completion" ? 20 : 3, 60),
+          ]),
+    ];
+    const path = join(home, "sessions", "parent.jsonl");
+    await writeFile(path, jsonLines(events) + "\n");
+    const tracker = costTracker(home);
+    tracker.setAttributionReader(async () => ({
+      formatVersion: 1,
+      executionThreadIds: [],
+      owner: { threadId: "parent", turnId: "scan-turn", startedAt: start },
+      startedAt: start,
+      completedAt: "2026-01-01T00:00:10Z",
+    }));
+    tracker.start("parent");
+    try {
+      const snapshot = await tracker.stop();
+      expect(snapshot.usage).toMatchObject({
+        input_tokens: scenario === "pre-window" ? 20 : 100,
+      });
+      expect((snapshot.usage as { coverage?: string }).coverage).toBe(
+        scenario === "owned-turn" ? "partial" : undefined,
+      );
+      const python = spawnSync(
+        testPython()!,
+        [
+          "-I",
+          "-B",
+          "-c",
+          [
+            "import json, sys, runpy",
+            "from pathlib import Path",
+            "from datetime import datetime",
+            "runpy.run_path(sys.argv[1], run_name='scan_usage_reset_control')",
+            "reader = sys.modules['workbench_scan_usage']",
+            "measurement = reader._read_rollout_usage(reader.RolloutSession('parent', None, Path(sys.argv[2])), started_at=datetime.fromisoformat('2026-01-01T00:00:00+00:00'), completed_at=datetime.fromisoformat('2026-01-01T00:00:10+00:00'), owner_turn_id='scan-turn')",
+            "usage, warnings = measurement.tokens, measurement.warnings",
+            "print(json.dumps({'usage': usage, 'warnings': sorted(warnings)}))",
+          ].join("\n"),
+          join(BUNDLED_PLUGIN_ROOT, "scripts", "workbench_db.py"),
+          path,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(python.status, python.stderr).toBe(0);
+      expect(JSON.parse(python.stdout)).toMatchObject({
+        usage: { inputTokens: scenario === "pre-window" ? 20 : 100 },
+        warnings: scenario === "owned-turn" ? ["token_counter_regressed"] : [],
+      });
+    } finally {
+      await tracker.stop();
+    }
+  },
+);
+
+test.each(["prefix-first", "prefix-last", "continuation-only", "legacy-only"])(
+  "retains priced native receipt evidence across copied rollouts (%s)",
+  async (scenario) => {
+    const home = await codexHome();
+    const recorded = await codexHome();
+    const scanDirectory = join(home, "scan");
+    await mkdir(join(scanDirectory, "artifacts", "deep_discovery"), {
+      recursive: true,
+    });
+    await writeFile(
+      join(
+        scanDirectory,
+        "artifacts",
+        "deep_discovery",
+        "execution-settings.json",
+      ),
+      JSON.stringify({ version: 1, settings: { codexHome: recorded } }),
+    );
+    await Promise.all([
+      mkdir(join(home, "sessions")),
+      mkdir(join(recorded, "sessions")),
+    ]);
+    const prefix =
+      jsonLines([
+        {
+          type: "session_meta",
+          payload: {
+            id: "worker",
+            timestamp: "2026-09-01T00:00:00Z",
+            source: "exec",
+          },
+        },
+        {
+          type: "turn_context",
+          payload: { model: "gpt-5.6-sol", turn_id: "turn" },
+        },
+        {
+          type: "event_msg",
+          timestamp: "2026-09-01T00:00:01Z",
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: {
+                input_tokens: 200,
+                output_tokens: 0,
+                total_tokens: 200,
+              },
+            },
+          },
+        },
+      ]) + "\n";
+    const continuation =
+      prefix +
+      "\n" +
+      jsonLines([
+        {
+          type: "token_usage_record",
+          timestamp: "2026-09-01T00:00:02Z",
+          payload: {
+            thread_id: "worker",
+            turn_id: "turn",
+            response_id: "response",
+            model: "gpt-6-astra",
+            usage: { input_tokens: 150, output_tokens: 0, total_tokens: 150 },
+          },
+        },
+      ]) +
+      "\n";
+    await writeFile(
+      join(home, "sessions", "worker.jsonl"),
+      scenario === "prefix-first" || scenario === "legacy-only"
+        ? prefix
+        : continuation,
+    );
+    if (scenario.startsWith("prefix-")) {
+      await writeFile(
+        join(recorded, "sessions", "worker.jsonl"),
+        scenario === "prefix-first" ? continuation : prefix,
+      );
+    }
+    const tracker = new ScanCostTracker({
+      codexHome: home,
+      scanDirectory,
+      model: "gpt-5.6-sol",
+    });
+    tracker.setAttributionReader(async () =>
+      recordedWorkerAttribution(recorded, "worker"),
+    );
+    tracker.start("worker");
+    try {
+      const snapshot = await tracker.stop();
+      expect(tokenUsage(snapshot.usage)?.total_tokens).toBe(200);
+      expect(
+        estimateScanCostLowerBound("gpt-5.6-sol", snapshot.usage)?.estimatedUsd,
+      ).toBeGreaterThanOrEqual(scenario === "legacy-only" ? 0.0008 : 0.0015);
+      if (scenario !== "legacy-only") {
+        expect(
+          (snapshot.usage as { modelUsage: unknown[] }).modelUsage,
+        ).toContainEqual(
+          expect.objectContaining({ model: "gpt-6-astra", input_tokens: 150 }),
+        );
+        expect(snapshot.cost).toBeNull();
+        expect((snapshot.usage as { coverage?: string }).coverage).toBe(
+          "partial",
+        );
+      }
+    } finally {
+      await tracker.stop();
+    }
+  },
+);

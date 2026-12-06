@@ -42,7 +42,7 @@ import {
   OperationTelemetry,
   readOperationTelemetry,
 } from "../src/operation-telemetry.js";
-import { dependencies } from "./cli-fixtures.js";
+import { capture, dependencies } from "./cli-fixtures.js";
 import { useTestPython } from "./support/python.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
@@ -1659,4 +1659,81 @@ test("unsealed drafts use the current plugin after an upgrade", async () => {
   );
   expect(sealed.scan.producer.version).toBe(plugin.version);
   expect(sealed.scan.artifacts.length).toBeGreaterThan(0);
+});
+
+test("reader resumes a saved budget selection without model work", async () => {
+  const f = await interruptedScan();
+  await finishDiscovery(f);
+  const selection = JSON.stringify({
+    version: 1,
+    resultPath: null,
+    resultSha256: null,
+    terminalReason: "capped",
+    omittedWorkerIds: [],
+    selectedAt: "2000-01-01T00:00:00Z",
+  });
+  // These committed facts came from the later writer before process loss.
+  const prepared = Bun.spawnSync(
+    [
+      f.python,
+      "-I",
+      "-B",
+      "-c",
+      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE deep_scan_runs SET workflow_version='deep-security-scan/v2', cancel_requested=1, finalization_input_json=? WHERE scan_id=?\", (sys.argv[3],sys.argv[2])); c.commit()",
+      join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+      f.scanId,
+      selection,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  expect(prepared.exitCode, new TextDecoder().decode(prepared.stderr)).toBe(0);
+  const stdout = capture();
+  const stderr = capture();
+  const code = await main(
+    ["scans", "resume", f.scanId, "--json"],
+    stdout.stream,
+    stderr.stream,
+    {
+      ...dependencies({ environment: f.environment, currentDirectory: f.root }),
+      ...resumeDependencies(f, () => ({
+        startThread() {
+          throw new Error("Saved publication must not start a new session");
+        },
+        resumeThread(threadId) {
+          expect(threadId).toBe(f.threadId);
+          return {
+            id: threadId,
+            async runStreamed() {
+              throw new Error(
+                "Saved publication must not run another model turn",
+              );
+            },
+          };
+        },
+      })),
+    },
+  );
+  expect(code, stderr.text()).toBe(0);
+  expect(stdout.text(), stderr.text()).not.toBe("");
+  const result = JSON.parse(stdout.text());
+  expect(result.manifest.scan.id).toBe(f.scanId);
+  expect(result.manifest.scan.status).toBe("completed");
+  expect(result.manifest.scan.artifacts).toBeDefined();
+  expect(result.coverage).not.toHaveProperty("completeness");
+  const conserved = Bun.spawnSync(
+    [
+      f.python,
+      "-I",
+      "-B",
+      "-c",
+      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('SELECT finalization_input_json FROM deep_scan_runs WHERE scan_id=?',(sys.argv[2],)).fetchone()==(sys.argv[3],); assert c.execute('SELECT COUNT(*) FROM deep_scan_attempts').fetchone()==(0,); assert c.execute('SELECT COUNT(*) FROM deep_scan_attempt_sessions').fetchone()==(0,)",
+      join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+      f.scanId,
+      selection,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  expect(conserved.exitCode, new TextDecoder().decode(conserved.stderr)).toBe(
+    0,
+  );
 });

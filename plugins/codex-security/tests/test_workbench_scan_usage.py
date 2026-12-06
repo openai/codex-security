@@ -52,7 +52,7 @@ class ScanFixture:
     started_at: datetime
     environment: dict[str, str]
     mode: str
-    diff_target: dict[str, Any] | None
+    diff_target: dict[str, Any] | None = None
 
     @property
     def state_db(self) -> Path:
@@ -85,7 +85,7 @@ class ScanFixture:
     def saved(self):
         return self.command("get-scan")["scan"]
 
-    def complete(self, *arguments):
+    def write_completed_draft(self):
         options = {"relative_path": "app.py"}
         if self.diff_target:
             options.update(
@@ -98,6 +98,9 @@ class ScanFixture:
             options["coverage_mode"] = "deep_repository"
             mark_deep_coordinator_succeeded(self.state_dir, self.scan_id, self.scan_dir)
         write_completed_contract(self.scan_dir, self.scan_id, self.target, **options)
+
+    def complete(self, *arguments):
+        self.write_completed_draft()
         return self.command("complete-scan", *arguments)
 
     def finalize(self, *arguments):
@@ -2558,3 +2561,74 @@ def test_empty_later_worker_turn_does_not_mask_an_earlier_receipt(scan):
     assert usage["warnings"] == ["token_record_missing"]
     assert usage["totalTokens"] == 40
     assert usage["byRole"]["workers"]["totalTokens"] == 25
+
+
+def _state_graph(environment, threads, edges):
+    database = Path(environment["CODEX_SQLITE_HOME"]) / "state_5.sqlite"
+    for thread, path in threads.items():
+        _index_thread(database, thread, path)
+    for parent, thread in edges:
+        _index_thread(database, thread, None, parent)
+
+
+@pytest.mark.parametrize("second_receipt", [False, True])
+def test_delayed_receipt_replaces_only_its_own_turn_counters(scan_usage, tmp_path, second_receipt):
+    at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    events = []
+    for turn, model, tokens, cached in (
+        ("first", "model-a", 100, 0),
+        ("second", "model-b", 150, 70),
+    ):
+        events.append(_event(at, "turn_context", {"turn_id": turn, "model": model}))
+        events.append(_token_event(at, tokens, 0, cached_input_tokens=cached))
+    # The second counter refines the first turn's cache classification.
+    # Its late receipt is authoritative only for that first turn.
+    events.append(
+        _response_event(at, "scan-parent", "late", 100, 0, turn_id="first", cached_input_tokens=7)
+    )
+    if second_receipt:
+        events.append(_response_event(at, "scan-parent", "next", 50, 0, turn_id="second"))
+    models = {}
+    usage = _measure_rollout(
+        scan_usage, _rollout(tmp_path, "scan-parent", events), at, at, model_usage=models
+    )
+    second_cache = 0 if second_receipt else 50
+    assert usage.tokens == _counts(150, 7 + second_cache, 0)
+    assert models == {"model-a": _counts(100, 7, 0), "model-b": _counts(50, second_cache, 0)}
+    assert usage.warnings == set()
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload", "expected"),
+    [
+        ("turn_context", {"turn_id": "second"}, 160),
+        ("session_meta", {"id": "scan-parent"}, 160),
+        ("turn_context", {"turn_id": "first"}, 100),
+    ],
+)
+def test_lower_counter_after_new_turn_or_reconnect(scan_usage, tmp_path, kind, payload, expected):
+    at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    events = [
+        _event(at, "turn_context", {"turn_id": "first"}),
+        _token_event(at, 100, 10),
+        _event(at, kind, payload),
+        _token_event(at, 30, 3),
+        _token_event(at, 60, 6),
+    ]
+    usage = _measure_rollout(scan_usage, _rollout(tmp_path, "scan-parent", events), at, at)
+    assert usage.tokens == _counts(expected, 0, expected // 10)
+    assert usage.warnings == {"token_counter_regressed"}
+
+
+def test_receipt_does_not_resolve_another_turns_counter_regression(scan_usage, tmp_path):
+    at = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    events = [
+        _event(at, "turn_context", {"turn_id": "first"}),
+        _token_event(at, 100, 0),
+        _response_event(at, "scan-parent", "first", 100, 0, turn_id="first"),
+        _event(at, "turn_context", {"turn_id": "second"}),
+        _token_event(at, 150, 0),
+        _token_event(at, 30, 0),
+    ]
+    usage = _measure_rollout(scan_usage, _rollout(tmp_path, "scan-parent", events), at, at)
+    assert usage.warnings == {"token_counter_regressed"}

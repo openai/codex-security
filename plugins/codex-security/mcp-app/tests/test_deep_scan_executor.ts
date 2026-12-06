@@ -66,6 +66,7 @@ import type {
 import { testExecutorExecutablePinning } from "./deep_scan_executable_cases.ts";
 import { testWorkerSelectedProfileFiles } from "./deep_scan_profile_file_cases.ts";
 import { testDeepScanContextSnapshots } from "./deep_scan_context_snapshot_cases.ts";
+import { testIsolatedReconstructedWorkers } from "./deep_scan_reconstructed_worker_cases.ts";
 import { testWorkerCyberAccessSettings } from "./deep_scan_worker_settings_cases.ts";
 
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
@@ -98,6 +99,7 @@ try {
     await check(t, testOpenAiCredentialsReachWorker);
     await check(t, testWorkerSelectedProfileFiles, "selected profile files");
     await check(t, testUnsupportedProviderSnapshotFailsBeforeLaunch);
+    await check(t, testIsolatedReconstructedWorkers);
     await check(t, testWorkerCyberAccessSettings, "cyber access settings");
     await check(t, testReportOnlyComparison);
     await check(t, testRuntimeSnapshotReadRetry);

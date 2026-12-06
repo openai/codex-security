@@ -102,6 +102,8 @@ const knowledgeDocuments = knowledgePath === undefined ? undefined : Object.from
 const deepConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH ? readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8') : undefined;
 writeFileSync(env.FAKE_CODEX_MARKER, JSON.stringify({
   ...launch, stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
+  executable: process.execPath, codexCliPath: env.CODEX_CLI_PATH, scanValue: env.FAKE_CODEX_SCAN_VALUE,
+  providerAuthentication: stdin.includes('CAPTURE_SYNTHETIC_PROVIDER_AUTH') ? pick(...JSON.parse(env.FAKE_CODEX_PROVIDER_ENV_KEYS)) : undefined,
   openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
   deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, python: env.PYTHON,
   bundledTool: toolProbe?.stdout.trim(), pythonPrefix: pythonRuntime?.[0],

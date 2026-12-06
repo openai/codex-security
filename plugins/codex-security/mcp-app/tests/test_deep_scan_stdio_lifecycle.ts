@@ -233,8 +233,9 @@ lifecycle(
     const { targetPath, projectConfigPath } = fixture;
     await fixture.workerMode("checkpoint-on-exit");
     await writeFile(projectConfigPath, "scan: {max_time_minutes: 30}\n");
+    await mkdir(path.join(fixture.codexHome, "sessions"), { recursive: true });
     await writeFile(
-      path.join(fixture.codexHome, threadId + ".jsonl"),
+      path.join(fixture.codexHome, "sessions", threadId + ".jsonl"),
       jsonLines([
         { type: "session_meta", payload: { id: threadId } },
         {
@@ -546,7 +547,7 @@ lifecycle(
         "SELECT model, reasoning_effort FROM scans WHERE id=?",
         scanId,
       ),
-      after,
+      before,
     );
     const { instructions } = replay.result.structuredContent;
     assert.match(
@@ -605,9 +606,8 @@ lifecycle(
       new Set(workers.map((worker) => worker.context.workerLabel)).size,
       3,
     );
-    for (const [index, worker] of workers.entries()) {
-      const { model, reasoning_effort } =
-        index < launches.length ? before : after;
+    for (const worker of workers) {
+      const { model, reasoning_effort } = before;
       checkWorker(fixture, worker, scanId, model, reasoning_effort);
       assert.deepEqual(worker.context.includePaths, ["."]);
       assertConfigOverrides(worker.argv, { service_tier: "default" });

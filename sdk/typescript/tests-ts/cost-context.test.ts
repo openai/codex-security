@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { estimateScanCost } from "../src/cost-model.js";
+import { formatScanCost, estimateScanCost } from "../src/cost-model.js";
 
 // USD per million tokens in the AWS Standard short-context tables.
 test.each([
@@ -66,3 +66,42 @@ test("keeps unverified Bedrock IDs, regions, and long-context rates unpriced", (
     )?.estimatedUsdRange,
   ).toEqual({ min: 0.27, max: 0.54, context: "unknown" });
 });
+
+test.each([false, true])(
+  "attributed model totals retain context bounds and partial coverage (%p)",
+  (unknownUpper) => {
+    const first = {
+      model: "gpt-5.6-sol",
+      input_tokens: 1_000_000,
+      cached_input_tokens: 0,
+      cache_write_input_tokens: 0,
+      output_tokens: 0,
+    };
+    const second = {
+      ...first,
+      model: unknownUpper ? "openai.gpt-5.6-cyber" : "gpt-5.6-terra",
+    };
+    const cost = estimateScanCost("gpt-6-astra", {
+      input_tokens: 2_000_000,
+      cached_input_tokens: 0,
+      cache_write_input_tokens: 0,
+      output_tokens: 0,
+      modelUsage: [first, second],
+      coverage: "partial",
+    })!;
+    expect(cost.coverage).toBe("partial");
+    expect(cost.modelCosts?.map((part) => part.model)).toEqual([
+      first.model,
+      second.model,
+    ]);
+    expect(cost.estimatedUsd).toBe(unknownUpper ? 18.75 : 7);
+    expect(cost.estimatedUsdRange).toEqual({
+      min: cost.estimatedUsd,
+      max: unknownUpper ? null : 14,
+      context: "unknown",
+    });
+    expect(formatScanCost(cost)).toContain(
+      unknownUpper ? "upper estimate unavailable" : "context unknown",
+    );
+  },
+);

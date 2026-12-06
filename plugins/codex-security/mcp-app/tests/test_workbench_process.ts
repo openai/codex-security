@@ -285,3 +285,24 @@ await test("large saved context retains cancellation results and diagnostics", a
     },
   );
 });
+
+await test("Deep Scan execution settings reach the workbench child", async (t) => {
+  const root = await fixture(t);
+  const execute = await fixtureWorkbench(
+    root,
+    `import json, sys
+def main(*, with_execution_settings=False):
+    print(json.dumps({"settings": with_execution_settings,
+                      "args": sys.argv[1:], "input": sys.stdin.read()}))
+`,
+  );
+  for (const withExecutionSettings of [false, true]) {
+    const args = ["claim-deep-scan-coordinator", "--scan-id=fixture"];
+    const input = '{"worker":"fixture"}';
+    assert.deepEqual(await execute(args, input, { withExecutionSettings }), {
+      settings: withExecutionSettings,
+      args,
+      input,
+    });
+  }
+});
