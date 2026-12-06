@@ -93,11 +93,12 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
     mail = bool(_FORMAT_PATCH_FROM.fullmatch(first))
     additions = deletions = files = remaining = 0
     added = removed = 0
-    git_header = pending_file = False
+    git_header = None
+    pending_file = False
     for raw, following in pairwise(chain([first], lines, [b""])):
         line = raw.rstrip(b"\r\n")
         if line.startswith(b"diff --git "):
-            git_header = True
+            git_header = "bare"
             remaining = 0
             pending_file = mail
             files += not mail
@@ -126,6 +127,7 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
                 pending_file = mail
                 files += not mail
         elif git_header and re.match(_GIT_FILE_METADATA, line):
+            git_header = "extended"
             if line.startswith(
                 (
                     b"new mode ",
@@ -139,12 +141,12 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
                 files += pending_file
                 pending_file = False
             continue
-        elif git_header and not mail and line.startswith((b"+", b"-")):
+        elif git_header == "bare" and not mail and line.startswith((b"+", b"-")):
             # Legacy previews can contain changes immediately after a bare Git header.
             additions += line.startswith(b"+")
             deletions += line.startswith(b"-")
             continue
-        git_header = False
+        git_header = None
     return {"additions": additions, "deletions": deletions, "fileCount": files}
 
 

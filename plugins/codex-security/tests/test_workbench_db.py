@@ -1992,7 +1992,7 @@ def test_patch_preview_counts_each_commit_in_a_format_patch_series(tmp_path, wor
         b"diff --git a/first b/first\n--- a/first\n+++ b/first\n@@ -1 +1 @@\n-old\n+new\n"
         b"---\n second | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n\n"
         b"diff --git a/second b/second\n",
-        b"diff --git a/first b/first\nold mode 100644\nnew mode 100755\n\n",
+        b"diff --git a/first b/first\nold mode 100644\nnew mode 100755\n-- \n",
     ],
     ids=["mail-with-diff-in-message", "mode-change-before-unified-patch"],
 )
