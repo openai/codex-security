@@ -3132,14 +3132,9 @@ def patch_artifact_preview(
 
 def available_artifact_path(scan_dir: Path, candidate: Path) -> Path | None:
     try:
-        resolved_scan_dir = require_canonical_scan_directory(scan_dir)
-        resolved = candidate.resolve(strict=True)
-        resolved.relative_to(resolved_scan_dir)
-    except (FileNotFoundError, RuntimeError, SystemExit, ValueError):
+        return artifact_path(scan_dir, str(candidate.relative_to(scan_dir)), required=False)
+    except (OSError, RuntimeError, SystemExit, ValueError):
         return None
-    if os.path.normcase(resolved) != os.path.normcase(candidate) or not candidate.is_file():
-        return None
-    return resolved
 
 
 def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | None:
@@ -3147,7 +3142,7 @@ def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | N
     candidate = scan_dir / file_name
     try:
         resolved = candidate.resolve(strict=True)
-        resolved.relative_to(scan_dir.resolve())
+        resolved.relative_to(scan_dir)
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         if not required and isinstance(exc, FileNotFoundError):
             return None
