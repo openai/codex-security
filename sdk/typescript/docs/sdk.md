@@ -277,7 +277,7 @@ const result = await security.run("/path/to/repository", {
 
 `DiffTarget.refs()` compares the base with `HEAD` unless you supply `head`.
 The checkout must be clean, complete, and at that head revision.
-Use `DiffTarget.workingTree()` for staged and unstaged changes relative to `HEAD`.
+Use `DiffTarget.workingTree()` for staged, unstaged, and untracked changes relative to the base (default: `HEAD`).
 Diff targets require standard mode.
 
 ### Configure the client

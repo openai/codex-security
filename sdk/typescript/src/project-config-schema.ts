@@ -41,7 +41,7 @@ export const dependencyAnalyzersSchema = z
           .regex(/\S/u)
           .optional()
           .describe(
-            "Capture file, directory or glob, relative to this config file.",
+            "Stack capture file, directory, or glob relative to the project file.",
           ),
       })
       .optional()
@@ -57,10 +57,10 @@ export const ProjectConfigInputSchema = z.strictObject({
   $schema: nonempty
     .optional()
     .describe(
-      "Editor schema URI or relative path. The CLI does not fetch or select a validator from this value.",
+      "Schema URI or path for your editor. The CLI does not fetch it or use it to choose a validator.",
     ),
   auth: ScanSettingsSchema.shape.auth.describe(
-    "Credential-source choice only; never a credential value.",
+    "Choose where to read credentials. Do not put a credential value here.",
   ),
   scan: z
     .strictObject({
@@ -69,19 +69,19 @@ export const ProjectConfigInputSchema = z.strictObject({
       cyber_access_program: ScanSettingsSchema.shape.cyberAccessProgram,
       owner_suggestions: ScanSettingsSchema.shape.ownerSuggestions,
       scope: ProjectScopeSchema.optional().describe(
-        "One scope variant. Omit for the whole repository. Mode compatibility is checked after overrides.",
+        "Choose paths, a committed diff, or working-tree changes. Omit to scan the whole repository. The selected mode must support the scope after overrides.",
       ),
       exclude_paths: ScanSettingsSchema.shape.excludePaths.describe(
         "Literal files or directories relative to the selected repository. Exclusions take precedence over inclusions.",
       ),
       knowledge_base: ScanSettingsSchema.shape.knowledgeBasePaths.describe(
-        "Context files or directories, relative to this file. An empty list selects no additional context.",
+        "Context files or directories relative to the project file. An empty list adds no context.",
       ),
       instructions_file: ScanSettingsSchema.shape.scanPromptFile.describe(
-        "Additional scan instructions, relative to this file.",
+        "File containing additional scan instructions, relative to the project file.",
       ),
       validation_file: ScanSettingsSchema.shape.validationPromptFile.describe(
-        "Custom validation instructions, relative to this file; not supported in active deep scans.",
+        "File containing custom validation instructions, relative to the project file. Not supported in Deep mode.",
       ),
       validation: ValidationProviderSettingsSchema.optional().describe(
         "Optional host-side follow-up validation provider. Omit to use Codex static validation.",
@@ -98,7 +98,7 @@ export const ProjectConfigInputSchema = z.strictObject({
         })
         .optional()
         .describe(
-          "Deep defaults; a valid block may be retained while standard mode is selected.",
+          "Settings for Deep mode. You can keep this block in the file when using standard mode.",
         ),
     })
     .optional(),
@@ -137,26 +137,26 @@ export const ProjectConfigInputSchema = z.strictObject({
     .catchall(z.json())
     .optional()
     .describe(
-      "Native Codex overrides. Common key types are checked here; existing native and wrapper restrictions still apply.",
+      "Codex configuration overrides. Common keys are type-checked here; Codex and scan restrictions also apply.",
     ),
   limits: z
     .strictObject({
       max_cost_usd_per_scan: ScanSettingsSchema.shape.maxCostUsd.describe(
-        "Estimated USD limit per launched scan attempt, not a total batch budget. Omit for no limit.",
+        "Estimated cost limit in USD for each scan attempt. This is not a total batch budget. Omit for no limit.",
       ),
     })
     .optional(),
   policy: z
     .strictObject({
       fail_on_severity: FailureSeveritySchema.optional().describe(
-        "Exit threshold; does not filter retained findings. Omit for report-only behavior.",
+        "Fail when a reported finding reaches this severity. All findings are retained. Omit to report without failing on findings.",
       ),
     })
     .optional(),
   output: z
     .strictObject({
       directory: ScanSettingsSchema.shape.outputDir.describe(
-        "Artifact directory relative to this file; existing outside-worktree checks still apply.",
+        "Artifact directory relative to the project file. It must be outside the scan target and enclosing Git worktrees.",
       ),
     })
     .optional(),
@@ -174,7 +174,7 @@ export function projectConfigJsonSchema() {
     }),
     title: "Codex Security project configuration",
     description:
-      "Input schema for explicitly selected YAML or JSON project files. Filesystem, active scan combinations, native configuration, and runtime availability are checked separately.",
+      "Schema for YAML or JSON project files selected by the user. Paths, scan settings, Codex configuration, and runtime availability are checked separately.",
     $comment:
       "Generated from ProjectConfigInputSchema. Defaults are annotations; apply defaults only after merging input layers.",
   };

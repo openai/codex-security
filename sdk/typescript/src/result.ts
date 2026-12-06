@@ -57,14 +57,17 @@ export interface ScanResultOptions {
   ownerSuggestionsError?: string;
 }
 
+/** Saved scan artifacts and any available usage estimates or follow-up results. */
 export class ScanResult {
   public readonly mode: NonNullable<ScanManifest["scan"]["mode"]>;
   public readonly manifest: ScanManifest;
   public readonly findings: FindingsDocument;
+  /** Additional path exclusions recorded during review. */
   public readonly review: NonNullable<ScanManifest["scan"]["review"]>;
   public readonly scanDir: string;
   public readonly threadId: string;
   public readonly turnResult: Readonly<TurnResultMetadata>;
+  /** Estimated model cost, or `null` when usage or pricing is unavailable. */
   public readonly cost: Readonly<ScanCost> | null;
   public readonly sarifPath: string | null;
   public readonly threatModelPath: string | null;
@@ -117,10 +120,12 @@ export class ScanResult {
     }
   }
 
+  /** The retained threat model, or `null` when the scan did not save one. */
   public get threatModel(): ThreatModel | null {
     return this.manifest.scan.threatModel ?? null;
   }
 
+  /** Path to the generated Markdown report. */
   public get reportPath(): string {
     return join(this.scanDir, "report.md");
   }

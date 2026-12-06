@@ -36,7 +36,8 @@ read access may be able to read stored tokens and findings. Anyone with
 write access may be able to replace plugin code or modify saved results.
 
 Deep Scan workers use read-only execution to prevent concurrent workspace writes.
-They must stay within the parent session's permissions, which may allow network
+Read-only execution does not isolate workers from each other or the host. They
+must stay within the parent session's permissions, which may allow network
 access and the use of inherited MCP servers. To report a bypass involving an
 inherited tool, show which enforced restriction on the tool or operation failed.
 

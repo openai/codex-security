@@ -138,7 +138,7 @@ def main():
         "--finding-id",
         action="append",
         required=True,
-        help="Finding UUID; repeat for each selection",
+        help="Finding UUID; repeat this option to select more findings",
     )
     args = parser.parse_args()
     try:

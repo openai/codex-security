@@ -651,22 +651,22 @@ Inputs are strings. Quote booleans and use newline-separated literal paths for l
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `repository` | `${{ github.workspace }}` | Checkout root. Use paths to select folders within the checkout. |
-| `scope` | `repository` | repository or diff. Select diff for PR changes only; repository scans the full checkout. |
-| `paths` | Unset | Newline-delimited literal repository-relative files or folders. Only for repository scope; no glob expansion. |
+| `scope` | `repository` | repository scans the checkout or selected paths; diff scans changes from a base revision. |
+| `paths` | Unset | Files or folders relative to the checkout, one literal path per line. Requires scope: repository; glob patterns are not expanded. |
 | `diff-base` | Unset | Diff base revision. Defaults to the PR merge base; required outside PRs when scope is diff. |
 | `mode` | `standard` | standard or deep. Deep supports repository scans, including selected paths; not diff scans. |
-| `provider` | `openai` | Providers supported by the Action: openai, openrouter, fireworks, or amazon-bedrock. Pass the selected provider's credentials to the scan step. |
-| `model` | Unset | Model to scan with, passed to scan --model. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model. |
-| `cyber-access-program` | Unset | Optional Cyber access program: standard, daybreak_blue, or daybreak_red. Unset preserves CLI defaults. Daybreak selections require approved organization and enabled API project access; model access is checked separately. |
+| `provider` | `openai` | Inference provider: openai, openrouter, fireworks, or amazon-bedrock. Pass its credentials to the scan step. |
+| `model` | Unset | Model used for the scan. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model. |
+| `cyber-access-program` | Unset | Cyber access program: standard, daybreak_blue, or daybreak_red. Unset preserves CLI defaults. Daybreak requires organization approval and access enabled for the API project; model access is checked separately. |
 | `effort` | `xhigh` | Reasoning effort passed to Codex; supported values depend on the model and provider. |
-| `max-cost` | Unset | Positive estimated USD stop threshold per invocation. In-flight requests can exceed it; unset means no cost limit. |
-| `max-time-hours` | Unset | Positive Deep discovery duration in hours, up to 96. Unset uses the CLI default. Finalization and job timeout are separate. |
+| `max-cost` | Unset | Estimated cost limit in USD for the scan. Must be positive; in-flight requests can exceed it. Unset means no cost limit. |
+| `max-time-hours` | Unset | Deep discovery budget in hours, greater than 0 and at most 96. Unset uses the CLI default. Finalization can take longer; the job timeout still applies. |
 | `fail-on-severity` | `none` | none, low, medium, high, or critical. Fails on reported findings at or above the selected severity. Scanner and required reporting errors also fail. |
 | `verbose` | `true` | Stream CLI diagnostics to the job log. Set false for lifecycle and elapsed-time messages only. |
 | `dry-run` | `false` | Validate local configuration without a scan or API key. Does not verify authentication or model access. Requires fail-on-severity: none; use a separate non-required job. |
 | `summary` | `true` | Write a human-readable job summary. |
-| `annotations` | `true` | Emit up to 50 source finding annotations; complete findings remain in reports. |
-| `upload-artifacts` | `false` | Upload an allowlist of validated reports and link the artifact in the job summary. Reports may contain source and vulnerability details. |
+| `annotations` | `true` | Emit up to 50 finding annotations. Full findings remain in reports. |
+| `upload-artifacts` | `false` | Upload only validated reports and link the artifact from the job summary. Reports may contain source code and vulnerability details. |
 | `artifact-name` | `codex-security` | Report artifact name; choose distinct names for matrix jobs and multiple invocations. |
 | `retention-days` | `7` | Artifact retention, 1–90 days (subject to repository limits). |
 
@@ -688,12 +688,12 @@ All outputs are strings. An empty cost or count means unavailable, not zero.
 | `exit-code` | CLI exit code, or empty if the CLI was not started. 0 means success, 1 means findings policy failed, and 2 means execution failed. |
 | `scanned-sha` | Verified checkout commit SHA. |
 | `analysis-ref` | GitHub ref matching the scanned revision. |
-| `sarif-upload-ready` | true only for validated SARIF from a completed scan with a publishable immutable revision. Remains true after severity-policy failure. |
-| `critical-count` | Available critical findings, or empty before results are available. |
-| `high-count` | Available high findings, or empty before results are available. |
-| `medium-count` | Available medium findings, or empty before results are available. |
-| `low-count` | Available low findings, or empty before results are available. |
-| `informational-count` | Available informational findings, or empty before results are available. |
+| `sarif-upload-ready` | true when a completed scan has validated SARIF tied to a publishable immutable revision. Remains true when the severity policy fails. |
+| `critical-count` | Number of critical findings, or empty if unavailable. |
+| `high-count` | Number of high findings, or empty if unavailable. |
+| `medium-count` | Number of medium findings, or empty if unavailable. |
+| `low-count` | Number of low findings, or empty if unavailable. |
+| `informational-count` | Number of informational findings, or empty if unavailable. |
 | `estimated-cost` | Estimated USD cost reported by the CLI. Empty means unavailable, not zero. |
 
 <!-- action-reference:end -->

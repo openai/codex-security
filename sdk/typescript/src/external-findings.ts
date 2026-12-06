@@ -55,7 +55,10 @@ export function externalImportDisposition(
   return input.read === input.excluded.length ? "excluded" : "failed";
 }
 
-/** No findings can be imported. The selection retains every reader exclusion and diagnostic. */
+/**
+ * A publication has no usable findings, or a local reader selection failed.
+ * Inspect `selection` for exclusions and scanner diagnostics.
+ */
 export class NoPublishableFindingsError extends CodexSecurityError {
   readonly summary: string;
 

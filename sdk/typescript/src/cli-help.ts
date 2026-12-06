@@ -6,7 +6,7 @@ type Group = readonly [title: string, names: readonly string[]];
 
 const COMMAND_GROUPS: readonly Group[] = [
   [
-    "Scan and remediate",
+    "Scan and fix",
     ["scan", "policy", "validate", "patch", "verify-fix", "exploitability"],
   ],
   [
@@ -201,7 +201,8 @@ function optionRow(row: Row, command: string): Row {
     return `<${VALUE_LABELS[name] ?? (type === "number" ? "count" : name)}>`;
   });
   if (name === "token-limit")
-    description = "Maximum tokens in the text view (nonnegative integer).";
+    description =
+      "Maximum tokens to show in the text view (nonnegative integer).";
   if (name === "token-offset")
     description = "Start the text view at this token (nonnegative integer).";
   label = label.replace(/^--([\w-]+), (-\w)/u, "$2, --$1");
@@ -321,27 +322,27 @@ export function formatCliHelp(
             [
               {
                 label: "Live provider",
-                description: "Choose a collector below.",
+                description: "Run one of the collectors listed below.",
               },
               {
                 label: "CLI, API, or MCP source",
                 description:
-                  "Ask Codex to import it using the publish-findings skill.",
+                  "Ask Codex to import findings with the publish-findings skill.",
               },
               {
                 label: "Workbench findings",
                 description:
-                  "Ask Codex to publish a stored import or selected finding versions.",
+                  "Ask Codex to publish a stored import or selected versions of its findings.",
               },
               {
                 label: "Saved vendor report",
                 description:
-                  "See codex-security publish findings --help for local storage and publication.",
+                  "Run codex-security publish findings --help for local import and publication options.",
               },
               {
                 label: "Codex Security CSV or JSON",
                 description:
-                  "See codex-security scan import --help to add the export to local scan history.",
+                  "Run codex-security scan import --help to add the export to local scan history.",
               },
             ],
             width,

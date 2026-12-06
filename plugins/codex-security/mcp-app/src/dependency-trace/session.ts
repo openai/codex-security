@@ -34,7 +34,7 @@ const dependencyGraphTools = {
   },
   "resolve-services": {
     description:
-      "Request service lookup for checkout-relative files through the configured service catalogs. A project by itself searches local configuration for source references.",
+      "Look up checkout-relative files in the configured service catalogs. Supply only a project to search local configuration for source references.",
     schema: serviceInputSchema,
     search: () => ({ source: "Service catalog resolution" }),
   },
