@@ -64,7 +64,9 @@ jobs:
           node-version: "24.15.0"
           package-manager-cache: false
       - name: Test Wolfi dependency inventories
-        run: python3 -m unittest discover -s docker/wolfi/tests
+        run: |
+          python3 -m unittest discover -s docker/wolfi/tests
+          node --test docker/wolfi/snapshot-builder.test.mts
       - name: Exercise release staging on a known published scanner
         id: known
         shell: bash
