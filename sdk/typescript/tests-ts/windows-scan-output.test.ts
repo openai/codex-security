@@ -234,7 +234,7 @@ async function archiveWorkbenchOutput(
 }
 
 windowsTest(
-  "Windows credentials and runtime workspaces inherit the configured directory permissions",
+  "Windows homes inherit permissions and credentials remain accessible with an unreadable plugin cache",
   async () => {
     const state = await sharedRoot();
     const environment = { CODEX_SECURITY_STATE_DIR: state };
@@ -247,22 +247,6 @@ windowsTest(
     }
 
     const initial = await descriptor(auth);
-    await runtime.prepareCodexSecurityCredentialHome(environment);
-    expect(await runtime.codexSecurityHasStoredFileCredentials(home)).toBe(
-      true,
-    );
-    expect(await descriptor(auth)).toBe(initial);
-  },
-);
-
-windowsTest(
-  "stored credentials stay accessible when the plugin cache cannot be listed",
-  async () => {
-    const environment = {
-      CODEX_SECURITY_STATE_DIR: await temporaryDirectory(),
-    };
-    const home = await runtime.prepareCodexSecurityCredentialHome(environment);
-    await writeFile(join(home, "auth.json"), '{"token":"synthetic"}\n');
     const cache = join(home, "plugins", "cache");
     await mkdir(cache, { recursive: true });
     await writeFile(join(cache, "entry"), "cached\n");
@@ -275,6 +259,7 @@ windowsTest(
       expect(await runtime.codexSecurityHasStoredFileCredentials(home)).toBe(
         true,
       );
+      expect(await descriptor(auth)).toBe(initial);
     } finally {
       await icacls(cache, "/remove:d", "*S-1-1-0");
     }
