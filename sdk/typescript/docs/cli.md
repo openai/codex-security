@@ -2581,8 +2581,9 @@ to update campaign receipts. Individual resume does not update `results.jsonl`.
 ### Diffing saved scans
 
 Use `scans diff BEFORE AFTER` to compare two already-saved scans without calling
-the model. Each argument is a scan ID, a scan directory that contains
-`findings.json`, or a `findings.json` path.
+the model. Each argument is a completed scan ID, a sealed scan directory, or
+an explicit `findings.json` path. For directories, the CLI verifies the seal
+and completed status. An explicit file compares only the records provided.
 
 Findings match when they share `findingId`. That ID is derived from the scan
 target, `ruleId`, `identity.anchor`, and optional `identity.instance`. Title and
@@ -2590,13 +2591,15 @@ summary are not part of the identity, so rewriting a description does not count
 as a new finding. `occurrenceId` is unique per scan and is reported only to
 point at the saved rows.
 
-The report has three buckets:
+Each status describes the presence of a finding identity in the supplied records.
 
-- **new** — present in AFTER and not in BEFORE
-- **resolved** — present in BEFORE and not in AFTER. Absence in AFTER is not
-  verified remediation; `scans compare` records `not_observed` until a finding
-  is closed as already fixed.
-- **unchanged** — present in both, including when the title or summary changed
+- **new** appears only in AFTER.
+- **not observed** (`not_observed` in JSON) appears only in BEFORE. A narrower
+  scope or incomplete coverage can explain an absence.
+- **unchanged** appears in both, including when the description changed.
+
+Use comparable targets and scopes, and use `scans compare` for lifecycle
+decisions backed by review and closure evidence.
 
 Human-readable output is the default in a terminal. `--json` (or
 `--format json`) prints the same buckets plus `identity.rule`.

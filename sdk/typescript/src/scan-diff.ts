@@ -1,4 +1,6 @@
-import { lstat } from "node:fs/promises";
+import { bundledPluginRoot } from "./bundled-plugin.js";
+import { loadContract } from "./contract.js";
+import { lstat, realpath } from "node:fs/promises";
 import { readRegularInputFile } from "./prompt-files.js";
 import { resolveInputPath, type ProcessEnvironment } from "./runtime.js";
 import { CodexSecurityError } from "./errors.js";
@@ -16,7 +18,7 @@ export const SCAN_DIFF_IDENTITY_FIELD = "findingId" as const;
 export const SCAN_DIFF_IDENTITY_RULE =
   "Findings are the same issue when they share findingId. That ID is derived from the scan target, ruleId, identity.anchor, and optional identity.instance. Title and summary are not part of the identity.";
 
-export type ScanDiffStatus = "new" | "resolved" | "unchanged";
+export type ScanDiffStatus = "new" | "not_observed" | "unchanged";
 
 export type ScanDiffFinding = {
   findingId?: unknown;
@@ -25,7 +27,7 @@ export type ScanDiffFinding = {
   severity?: unknown;
   path?: unknown;
   locations?: unknown;
-} & Record<string, unknown>;
+};
 
 export interface ScanDiffInput {
   scanId: string;
@@ -57,7 +59,7 @@ export interface ScanDiffResult {
 
 const STATUS_ORDER: readonly ScanDiffStatus[] = [
   "new",
-  "resolved",
+  "not_observed",
   "unchanged",
 ];
 
@@ -81,7 +83,7 @@ export function diffScanFindings(
   const findings: ScanDiffEntry[] = [];
   const summary: Record<ScanDiffStatus, number> = {
     new: 0,
-    resolved: 0,
+    not_observed: 0,
     unchanged: 0,
   };
   for (const identity of identities) {
@@ -92,7 +94,7 @@ export function diffScanFindings(
         ? "unchanged"
         : current.length > 0
           ? "new"
-          : "resolved";
+          : "not_observed";
     const selected = (current[0] ?? previous[0])!;
     const entry: ScanDiffEntry = {
       status,
@@ -147,29 +149,22 @@ export async function tryLoadScanDiffFromPath(
     },
   );
   if (!stats) return undefined;
-  const directory = stats.isDirectory();
-  if (!directory && (!stats.isFile() || !isFindingsFileName(path))) {
+  if (stats.isDirectory()) {
+    const { manifest, findings } = await loadContract(await realpath(path), {
+      pluginRoot: await bundledPluginRoot(),
+    });
+    if (manifest.scan.status !== "completed")
+      throw new CodexSecurityError(`Scan ${reference} is not complete.`);
+    return { scanId: findings.scanId, findings: findings.findings };
+  }
+  if (!stats.isFile() || !isFindingsFileName(path))
     throw new CodexSecurityError(
       `Saved scan ${reference} is not a findings.json file or scan directory.`,
     );
-  }
-  const findingsPath = directory
-    ? resolveInputPath("findings.json", path)
-    : path;
-  const text = await readRegularInputFile(
-    findingsPath,
-    cwd,
-    directory ? undefined : stats,
-  ).catch((error: NodeJS.ErrnoException) => {
-    if (directory && error.code === "ENOENT") {
-      throw new CodexSecurityError(
-        `Scan directory ${path} does not contain findings.json.`,
-        { cause: error },
-      );
-    }
-    throw error;
-  });
-  return parseSavedScanFindings(text, findingsPath);
+  return parseSavedScanFindings(
+    await readRegularInputFile(path, cwd, stats),
+    path,
+  );
 }
 
 function parseSavedScanFindings(text: string, source: string): ScanDiffInput {

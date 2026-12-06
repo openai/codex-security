@@ -1,3 +1,4 @@
+import { copyCompletedScanFixture } from "./plugin-root.js";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,6 @@ import {
 import { CodexSecurityError } from "../src/errors.js";
 
 const fixtureRoot = join(import.meta.dir, "fixtures", "scan-diff");
-const scanAPath = join(fixtureRoot, "scan-a");
 const scanBPath = join(fixtureRoot, "scan-b");
 
 describe("scan finding identity", () => {
@@ -52,7 +52,7 @@ describe("diffScanFindings", () => {
         ],
       },
     );
-    expect(diff.summary).toEqual({ new: 0, resolved: 0, unchanged: 1 });
+    expect(diff.summary).toEqual({ new: 0, not_observed: 0, unchanged: 1 });
     expect(diff.findings).toEqual([
       {
         status: "unchanged",
@@ -110,7 +110,7 @@ describe("diffScanFindings", () => {
         findings: [{ occurrenceId: "occ_only_after", title: "Orphan" }],
       },
     );
-    expect(diff.summary).toEqual({ new: 1, resolved: 1, unchanged: 0 });
+    expect(diff.summary).toEqual({ new: 1, not_observed: 1, unchanged: 0 });
   });
 });
 
@@ -123,13 +123,16 @@ describe("saved scan fixtures", () => {
   });
 
   test("loads findings.json from a scan directory or file", async () => {
-    const fromDirectory = await tryLoadScanDiffFromPath(scanAPath, fixtureRoot);
+    const directory = await mkdtemp(join(tmpdir(), "scan-diff-"));
+    tempDirs.push(directory);
+    await copyCompletedScanFixture(directory);
+    const fromDirectory = await tryLoadScanDiffFromPath(directory, fixtureRoot);
     const fromFile = await tryLoadScanDiffFromPath(
       join(scanBPath, "findings.json"),
       fixtureRoot,
     );
-    expect(fromDirectory?.scanId).toBe("scan_diff_fixture_a");
-    expect(fromDirectory?.findings).toHaveLength(2);
+    expect(fromDirectory?.scanId).toBe("scan_example_001");
+    expect(fromDirectory?.findings).toHaveLength(1);
     expect(fromFile?.scanId).toBe("scan_diff_fixture_b");
     expect(fromFile?.findings.map(findingIdentityKey)).toEqual([
       "csf_852f90d6e1177502ff113d4a",
@@ -160,7 +163,10 @@ describe("saved scan fixtures", () => {
         JSON.stringify({ scanId, findings: [] }),
       );
     }
-    const scan = await tryLoadScanDiffFromPath(`${link}/..`, directory);
+    const scan = await tryLoadScanDiffFromPath(
+      `${link}/../findings.json`,
+      directory,
+    );
     expect(scan?.scanId).toBe(
       process.platform === "win32" ? "lexical" : "physical",
     );
@@ -176,17 +182,6 @@ describe("saved scan fixtures", () => {
     await expect(
       tryLoadScanDiffFromPath("./missing-scan", fixtureRoot),
     ).rejects.toThrow(/was not found/);
-  });
-
-  test("rejects a directory without findings.json", async () => {
-    const directory = await mkdtemp(
-      join(tmpdir(), "codex-security-scan-diff-"),
-    );
-    tempDirs.push(directory);
-    await mkdir(join(directory, "empty"), { recursive: true });
-    await expect(
-      tryLoadScanDiffFromPath(join(directory, "empty"), directory),
-    ).rejects.toThrow(/does not contain findings.json/);
   });
 
   test("rejects invalid findings JSON", async () => {

@@ -11,11 +11,22 @@ import { captureCli } from "./support/cli-run.js";
 import { rejecting, throwing } from "./support/errors.js";
 
 const fixtureRoot = join(import.meta.dir, "fixtures", "scan-diff");
-const scanA = join(fixtureRoot, "scan-a");
-const scanB = join(fixtureRoot, "scan-b");
+const scanA = join(fixtureRoot, "scan-a", "findings.json");
+const scanB = join(fixtureRoot, "scan-b", "findings.json");
 
 describe("CLI scans diff", () => {
-  test("diffs fixture scan directories without the workbench or model", async () => {
+  test("rejects a provisional directory even if it contains findings", async () => {
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(
+        ["scans", "diff", scanA, join(fixtureRoot, "scan-b"), "--json"],
+        dependencies({ currentDirectory: fixtureRoot }),
+      ),
+    ).toBe(2);
+    expect(stderr.text()).toContain("scan-manifest.json");
+  });
+
+  test("diffs fixture findings files without the workbench or model", async () => {
     const calls: Array<readonly string[]> = [];
     const stdout = captureCli(main, "stdout");
     const deps = dependencies({
@@ -38,7 +49,7 @@ describe("CLI scans diff", () => {
         field: SCAN_DIFF_IDENTITY_FIELD,
         rule: SCAN_DIFF_IDENTITY_RULE,
       },
-      summary: { new: 1, resolved: 1, unchanged: 1 },
+      summary: { new: 1, not_observed: 1, unchanged: 1 },
       findings: [
         {
           status: "new",
@@ -49,7 +60,7 @@ describe("CLI scans diff", () => {
           afterOccurrenceId: "occ_dddddddddddddddddddddddd",
         },
         {
-          status: "resolved",
+          status: "not_observed",
           findingId: "csf_111111111111111111111111",
           title: "User filters are concatenated into SQL",
           severity: "critical",
@@ -102,7 +113,7 @@ describe("CLI scans diff", () => {
                 scanId,
                 progress: { status: "complete" },
                 // A reused output directory now belongs to a different saved scan.
-                scanDir: scanA,
+                scanDir: join(fixtureRoot, "scan-a"),
                 findings:
                   scanId === "scan-before" ? beforeFindings : afterFindings,
               },
@@ -119,7 +130,7 @@ describe("CLI scans diff", () => {
     expect(JSON.parse(stdout.text())).toMatchObject({
       beforeScanId: "scan-before",
       afterScanId: "scan-after",
-      summary: { new: 0, resolved: 0, unchanged: 1 },
+      summary: { new: 0, not_observed: 0, unchanged: 1 },
       findings: [
         {
           status: "unchanged",
@@ -144,7 +155,7 @@ describe("CLI scans diff", () => {
     ).toBe(0);
     expect(stdout.text()).toContain("SCAN DIFF");
     expect(stdout.text()).toContain("findingId");
-    for (const status of ["new", "resolved", "unchanged"]) {
+    for (const status of ["new", "not observed", "unchanged"]) {
       expect(stdout.text()).toContain(`1 ${status}`);
     }
     expect(stdout.text()).toContain(
@@ -254,7 +265,7 @@ describe("CLI scans diff", () => {
     ]);
     expect(JSON.parse(stdout.text()).summary).toEqual({
       new: 0,
-      resolved: 0,
+      not_observed: 0,
       unchanged: 1,
     });
   });

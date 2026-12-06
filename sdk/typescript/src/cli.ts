@@ -3627,7 +3627,7 @@ export async function main(
         {
           args: { beforeId: "BEFORE", afterId: "AFTER" },
           description:
-            "Report findings that are new in AFTER, resolved since BEFORE, or unchanged.",
+            "Compare finding identities in two scans without running a model.",
         },
         {
           args: {
