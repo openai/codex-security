@@ -15,7 +15,7 @@ Honor explicit `callerScope` boundaries and label supplied assumptions. A scope 
 
 When a conclusion depends on a Git copy, cite evidence linking it to `gitRepository`. A matching package or directory name alone cannot establish that link.
 
-Keep the selected version when the input to a known sink is uncertain. If the path ends at another service whose copy is unknown, cite the handoff, end the trace with a gap, omit the sink and report version null.
+Keep the selected version when the input to a known sink is uncertain. For npm, cite the consuming request and lock entry together. A literal `*` or empty request accepts a locked `2.0.0-beta.3`. The range `2.x` excludes it. If the path ends at another service whose copy is unknown, cite the handoff, end the trace with a gap, omit the sink and report version null.
 
 ## Investigation evidence
 
