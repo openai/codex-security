@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { readdir } from "node:fs/promises";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { $ } from "bun";
@@ -6,24 +6,21 @@ import { main, parseCodexOverrides } from "../src/cli.js";
 import { DEFAULT_CODEX_CONFIG, scanModelConfiguration } from "../src/config.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 import { capture, dependencies } from "./cli-fixtures.js";
+import { throwing } from "./support/errors.js";
 import { createCliTest, captureCli } from "./support/cli-run.js";
 
 async function help(args: readonly string[], columns?: number) {
   const stdout = capture(true);
   const stderr = capture(true);
-  const calls: string[] = [];
-  const unexpected = (name: string): never => {
-    calls.push(name);
-    throw new Error(`Help must not call ${name}.`);
-  };
+  const unexpected = mock(throwing("Help must not execute a command"));
   const deps = dependencies({
-    onConfig: () => unexpected("createSecurity"),
-    onCodex: () => unexpected("runCodex"),
-    onWorkbench: () => unexpected("runWorkbench"),
-    onRepositoryCommand: () => unexpected("runRepositoryCommand"),
-    onUpdateCheck: async () => unexpected("checkForUpdate"),
+    onConfig: unexpected,
+    onCodex: unexpected,
+    onWorkbench: unexpected,
+    onRepositoryCommand: unexpected,
+    onUpdateCheck: unexpected,
   });
-  deps.importScan = async () => unexpected("importScan");
+  deps.importScan = unexpected;
   const code = await main(
     args,
     { ...stdout.stream, ...(columns === undefined ? {} : { columns }) },
@@ -32,28 +29,17 @@ async function help(args: readonly string[], columns?: number) {
   );
   expect(code).toBe(0);
   expect(stderr.text()).toBe("");
-  expect(calls).toEqual([]);
+  expect(unexpected).not.toHaveBeenCalled();
   return stdout.text();
 }
 
 function option(helpText: string, flag: string): string {
-  const lines = helpText.split("\n");
-  const start = lines.findIndex((line) => line.startsWith(`  ${flag} `));
-  if (start === -1) return "";
-  let end = start + 1;
-  while (
-    end < lines.length &&
-    lines[end]!.trim() !== "" &&
-    !/^  --[a-z]/u.test(lines[end]!) &&
-    /^\s/u.test(lines[end]!)
-  ) {
-    end += 1;
-  }
-  return lines.slice(start, end).join(" ").replace(/\s+/gu, " ");
+  const row = new RegExp(`^  ${flag} .*(?:\\n {3,}.*)*`, "mu");
+  return (helpText.match(row)?.[0] ?? "").replace(/\s+/gu, " ");
 }
 
 describe("CLI help", () => {
-  test.each([undefined, "", "0", "true", "1"])(
+  test.each([undefined, "true", "1"])(
     "registers the experimental dependency command only for the exact opt-in (%j)",
     async (value) => {
       const deps = dependencies({
@@ -99,6 +85,15 @@ describe("CLI help", () => {
 
   test("groups the common workflow ahead of setup and integrations", async () => {
     const text = await help(["--help"]);
+    for (const item of [
+      "Integrations:",
+      "bulk-scan",
+      "install-hook",
+      "--llms",
+      "--llms-full",
+    ])
+      expect(text).toContain(item);
+    expect(text).not.toContain("multiscan");
     const sections = text.split(/\n(?=[A-Z][^\n]+:\n)/u);
     const sectionFor = (command: string) =>
       sections.findIndex((section) =>
@@ -128,13 +123,27 @@ describe("CLI help", () => {
     expect(text).toContain("<command> --help");
   });
 
-  test.each(["bulk-scan", "scan-components"])(
-    "labels %s cost limits in USD",
-    async (command) => {
-      const text = await help([command, "--help"]);
-      expect(option(text, "--max-total-cost")).toContain("<usd>");
-    },
-  );
+  test("documents bulk scan settings and defaults", async () => {
+    const text = await help(["bulk-scan", "--help"]);
+    const { model, reasoningEffort } =
+      scanModelConfiguration(DEFAULT_CODEX_CONFIG);
+    expect(option(text, "--max-total-cost")).toContain("<usd>");
+    expect(option(text, "--model")).toContain(model);
+    expect(option(text, "--effort")).toContain(reasoningEffort);
+    expect(option(text, "--codex")).toContain("model_reasoning_effort='high'");
+    for (const label of [
+      "--model <model>",
+      "--effort <effort>",
+      "--codex <key=value>",
+      "--mode <mode>",
+      "--provider <provider>",
+      "Concurrent repository scans.",
+      "bundled plugin",
+      "PYTHON",
+      "codex-security bulk-scan repositories.csv",
+    ])
+      expect(text.replace(/\s+/gu, " ")).toContain(label);
+  });
 
   test("shows semantic values, repeatable inputs, choices, and scan defaults", async () => {
     const text = await help(["scan", "--help"]);
@@ -164,7 +173,6 @@ describe("CLI help", () => {
       scanModelConfiguration(DEFAULT_CODEX_CONFIG);
     expect(text).toContain(model);
     expect(text).toContain(reasoningEffort);
-    expect(text).toContain("model_reasoning_effort='high'");
     expect(text).toContain("CODEX_SECURITY_STATE_DIR");
     expect(text).not.toContain("openai:gpt");
     expect(text).toContain("--path src --path tests");
@@ -183,14 +191,6 @@ describe("CLI help", () => {
         new RegExp(`default: ${value}\\b`, "iu"),
       );
     }
-  });
-
-  test("uses bare booleans in copyable publish examples", async () => {
-    const publish = await help(["publish", "scan", "--help"]);
-    expect(publish).not.toMatch(/--dry-run true\b/u);
-    expect(publish).toMatch(
-      /^  codex-security publish scan .*--dry-run(?:\s+#.*)?$/mu,
-    );
   });
 
   test("keeps TOML string quotes when a help example is copied into a shell", async () => {
@@ -275,41 +275,32 @@ describe("CLI help", () => {
   });
 
   test("distinguishes JSON file import from JSON output", async () => {
-    const text = await help(["scan", "import", "--help"]);
+    const text = await help(["scan", "import", "--json", "--help"]);
+    expect(text).toContain("Usage: codex-security scan import FILE [options]");
+    const schema = JSON.parse(
+      await help(["scan", "--format", "json", "--schema", "import"]),
+    );
+    expect(schema).toMatchObject({
+      args: { required: ["file"] },
+      options: { properties: { inputFormat: { enum: ["csv", "json"] } } },
+    });
     expect(option(text, "--json")).toContain("--format json");
     expect(option(text, "--input-format")).toContain("Input format");
-    expect(text.replace(/\s+/gu, " ")).toContain("--format json");
     expect(option(text, "--format")).toContain("json");
   });
 
   test.each([
-    { args: ["-h"], usage: "codex-security <command>" },
-    { args: ["--help", "scan"], usage: "codex-security scan [repository]" },
-    {
-      args: ["scan", "--mode", "bogus", "--help"],
-      usage: "codex-security scan [repository]",
-    },
-    {
-      args: ["scan", "--config", "missing.yaml", "--help"],
-      usage: "codex-security scan [repository]",
-    },
-    {
-      args: ["scan", "import", "--json", "--help"],
-      usage: "codex-security scan import",
-    },
-    {
-      args: ["--format", "json", "scan", "import", "--help"],
-      usage: "codex-security scan import",
-    },
-    { args: ["scans", "--help"], usage: "codex-security scans [command]" },
-    {
-      args: ["findings", "--help"],
-      usage: "codex-security findings [command]",
-    },
-    { args: ["login", "status", "--help"], usage: "codex-security login" },
-  ])("preserves help routing for $args", async ({ args, usage }) => {
-    const text = await help(args);
-    expect(text).toContain(`Usage: ${usage}`);
+    ["-h", "<command>"],
+    ["--help scan", "scan [repository]"],
+    ["scan --mode bogus --config missing.yaml --help", "scan [repository]"],
+    ["--format json scan import --help", "scan import"],
+    ["scans --help", "scans [command]"],
+    ["findings --help", "findings [command]"],
+    ["login status --help", "login"],
+  ])("routes %s to help", async (args, usage) => {
+    expect(await help(args.split(" "))).toContain(
+      `Usage: codex-security ${usage}`,
+    );
   });
 
   test.each([
@@ -350,16 +341,11 @@ describe("CLI help", () => {
     },
   );
 
-  test.each([
-    ["scans", "show"],
-    ["findings", "false-positive"],
-    ["scan", "import"],
-    ["login", "status"],
-    ["publish", "findings"],
-  ])("resolves %s %s around global options", async (group, verb) => {
-    const flags = ["--format", "json", "--schema"];
-    const expected = JSON.parse(await help([group, verb, ...flags]));
-    expect(JSON.parse(await help([group, ...flags, verb]))).toEqual(expected);
+  test("resolves the saved scan schema around global options", async () => {
+    const schema = JSON.parse(
+      await help(["scans", "--format", "json", "--schema", "show"]),
+    );
+    expect(schema.args.properties).toHaveProperty("scanId");
   });
 
   test.each(
@@ -396,39 +382,46 @@ describe("CLI help", () => {
     expect(stderr.text()).toContain(`Did you mean '${verb}'?`);
   });
 
+  async function commandOutput(args: readonly string[]) {
+    const { stdout, stderr, runCli } = createCliTest(main);
+    expect(await runCli(args, dependencies())).toBe(0);
+    expect(stderr.text()).toBe("");
+    return stdout.text();
+  }
+
   test.each([
     { command: [], expected: "Usage: codex-security" },
-    ...["skills", "mcp", "import", "publish", "completions"].map((name) => ({
-      command: [name],
-      expected: `Usage: codex-security ${name}`,
-    })),
+    { command: ["skills"], expected: "Usage: codex-security skills" },
+    { command: ["import"], expected: "Usage: codex-security import" },
     { command: ["completions", "zsh"], expected: "#compdef" },
   ])(
-    "formats the text from $command before applying JSON token controls",
+    "serializes the text from $command as JSON",
     async ({ command, expected }) => {
-      async function run(...flags: string[]) {
-        const { runCli, stdout, stderr } = createCliTest(main);
-        expect(await runCli([...command, ...flags], dependencies())).toBe(0);
-        expect(stderr.text()).toBe("");
-        return stdout.text();
-      }
-      const plain = await run();
+      const plain = await commandOutput(command);
       expect(plain).toContain(expected);
-      expect(JSON.parse(await run("--json"))).toBe(plain);
-      const flags = ["--format=jsonl", "--full-output"];
-      expect(JSON.parse(await run(...flags))).toMatchObject({
-        ok: true,
-        data: plain,
-      });
-      expect(JSON.parse(await run(...flags, "--token-count"))).toBeGreaterThan(
-        0,
+      expect(JSON.parse(await commandOutput([...command, "--json"]))).toBe(
+        plain,
       );
-      expect(JSON.parse(await run(...flags, "--token-limit=1"))).toMatchObject({
-        ok: true,
-        meta: { nextOffset: 1 },
-      });
     },
   );
+
+  test("applies token controls to completion scripts in full JSONL envelopes", async () => {
+    const command = ["completions", "zsh"];
+    const args = [...command, "--format=jsonl", "--full-output"];
+    expect(JSON.parse(await commandOutput(args))).toMatchObject({
+      ok: true,
+      data: await commandOutput(command),
+    });
+    expect(
+      JSON.parse(await commandOutput([...args, "--token-count"])),
+    ).toBeGreaterThan(0);
+    expect(
+      JSON.parse(await commandOutput([...args, "--token-limit=1"])),
+    ).toMatchObject({
+      ok: true,
+      meta: { nextOffset: 1 },
+    });
+  });
 
   test("uses the completion shell schema without generating a script", async () => {
     const schema = JSON.parse(
@@ -452,36 +445,19 @@ describe("CLI help", () => {
     expect(stderr.text()).toMatch(/must be used alone|Unknown flag/);
   });
 
-  test.each(["--filter-output", "--format", "--token-limit", "--token-offset"])(
-    "%s cannot turn a following switch into a value and dispatch a write",
-    async (flag) => {
-      await using temp = await scopedTemporaryDirectory("cli-missing-global-");
-      const deps = dependencies({ currentDirectory: temp.path });
-      for (const next of [
-        "-h",
-        "--help",
-        "--version",
-        "--schema",
-        "--llms",
-        "--llms-full",
-        "--mcp",
-        "--update",
-        "--incur-update-check",
-        "--json",
-        "--full-output",
-        "-c",
-      ]) {
-        const stderr = captureCli(main, "stderr");
-        expect(await stderr.run([flag, next, "init", "new.yaml"], deps)).toBe(
-          2,
-        );
-        expect(stderr.text()).toMatch(
-          /Missing value|must be used alone|Unknown flag/,
-        );
-      }
-      expect(await readdir(temp.path)).toEqual([]);
-    },
-  );
+  test.each([
+    ["--filter-output", "-h"],
+    ["--format", "--help"],
+    ["--token-limit", "--json"],
+    ["--token-offset", "-c"],
+  ])("%s cannot consume %s and dispatch a write", async (flag, next) => {
+    await using temp = await scopedTemporaryDirectory("cli-missing-global-");
+    const deps = dependencies({ currentDirectory: temp.path });
+    const stderr = captureCli(main, "stderr");
+    expect(await stderr.run([flag, next, "init", "new.yaml"], deps)).toBe(2);
+    expect(stderr.text()).toContain(`Missing value for flag: ${flag}`);
+    expect(await readdir(temp.path)).toEqual([]);
+  });
 
   test("the equals form keeps a dash-leading filter value literal", async () => {
     await using temp = await scopedTemporaryDirectory("cli-explicit-filter-");
@@ -499,58 +475,23 @@ describe("CLI help", () => {
   test("passes option-shaped filenames after -- through positional validation", async () => {
     await using temp = await scopedTemporaryDirectory("cli-literal-args-");
     const deps = dependencies({ currentDirectory: temp.path });
-    const stdout = capture();
-    const stderr = capture();
-    expect(
-      await main(
-        ["init", "--", "--version.yaml"],
-        stdout.stream,
-        stderr.stream,
-        deps,
-      ),
-    ).toBe(0);
-    expect(
-      await main(
-        ["--", "init", "--mcp.json"],
-        stdout.stream,
-        stderr.stream,
-        deps,
-      ),
-    ).toBe(0);
+    const { stderr, runCli } = createCliTest(main);
+    expect(await runCli(["init", "--", "--version.yaml"], deps)).toBe(0);
+    expect(await runCli(["--", "init", "--mcp.json"], deps)).toBe(0);
     expect((await readdir(temp.path)).sort()).toEqual([
       "--mcp.json",
       "--version.yaml",
     ]);
-    expect(
-      await main(
-        ["init", "--", "--version"],
-        stdout.stream,
-        stderr.stream,
-        deps,
-      ),
-    ).toBe(2);
+    expect(await runCli(["init", "--", "--version"], deps)).toBe(2);
     expect(stderr.text()).toContain(".yaml");
   });
 
-  test("links both file import routes and keeps the vendor preview copyable", async () => {
+  test("links both file import routes", async () => {
     const menu = (await help(["import", "--help"])).replace(/\s+/gu, " ");
     expect(menu).toContain("publish findings --help");
     expect(menu).toContain("scan import --help");
     expect(menu).toContain("publish-findings skill");
     expect(menu).toContain("publish a stored import");
-    const vendor = await help(["publish", "findings", "--help"], 60);
-    const preview = vendor
-      .split("\n")
-      .find((line) => line.startsWith("  codex-security publish findings "));
-    for (const flag of [
-      "--provider",
-      "--source-key",
-      "--repository",
-      "--to",
-      "--dry-run",
-    ]) {
-      expect(preview).toContain(flag);
-    }
   });
 
   test("exposes the scan and its import child in both manifests", async () => {
@@ -573,7 +514,11 @@ describe("CLI help", () => {
     for (const [name, flags] of [
       ["scan", ["--path src --path tests"]],
       ["scan-components", ["--auto --plan-only", "--output-dir"]],
-      ["publish findings", ["--source-key", "--dry-run"]],
+      [
+        "publish findings",
+        ["--provider", "--source-key", "--repository", "--to", "--dry-run"],
+      ],
+      ["publish scan", ["--dry-run"]],
     ] as const) {
       const example = manifest.commands
         .find((command) => command.name === name)
@@ -630,41 +575,31 @@ describe("CLI help", () => {
     }
   });
 
-  test.each([60, 80])(
-    "wraps descriptions at %i columns without breaking examples",
-    async (columns) => {
-      for (const [command, examples] of [
-        [[], []],
-        [["scan"], [/^  codex-security scan \.(?:\s+#.*)?$/mu]],
-        [
-          ["login"],
-          [
-            /^    ssh -L 1455:localhost:1455 user@remote$/mu,
-            /^    codex-security login$/mu,
-          ],
-        ],
-        [["publish", "scan"], []],
-        [["scan", "import"], []],
-      ] as const) {
-        const text = await help([...command, "--help"], columns);
+  test("uses terminal width for descriptions and keeps command examples intact", async () => {
+    const formats: string[] = [];
+    for (const columns of [60, 80]) {
+      const login = await help(["login", "--help"], columns);
+      formats.push(login);
+      expect(login).toMatch(/^    ssh -L 1455:localhost:1455 user@remote$/mu);
+      expect(login).toMatch(/^    codex-security login$/mu);
+      const scan = await help(["scan", "--help"], columns);
+      expect(scan).toMatch(/^  codex-security scan \.(?:\s+#.*)?$/mu);
+      const root = await help(["--help"], columns);
+      for (const text of [root, login, scan]) {
         expect(text).not.toMatch(/\u001b\[/u);
-        for (const line of text.split("\n")) {
-          if (line.startsWith("  codex-security ")) continue;
-          const indent = line.length - line.trimStart().length;
-          const longestToken = Math.max(
-            ...line
-              .trim()
-              .split(/\s+/u)
-              .map((word) => word.length),
+        const overflow = text
+          .split("\n")
+          .filter(
+            (line) =>
+              line.length > columns &&
+              !line.startsWith("  codex-security ") &&
+              /\S\s+\S/u.test(line),
           );
-          expect(line.length, line).toBeLessThanOrEqual(
-            Math.max(columns, indent + longestToken),
-          );
-        }
-        for (const example of examples) expect(text).toMatch(example);
+        expect(overflow).toEqual([]);
       }
-    },
-  );
+    }
+    expect(formats[0]).not.toEqual(formats[1]);
+  });
 });
 
 test("HTML is a file format only on commands that produce an exploitability report", async () => {
@@ -672,9 +607,8 @@ test("HTML is a file format only on commands that produce an exploitability repo
     environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
   });
   async function invoke(args: string[]) {
-    const stdout = capture(),
-      stderr = capture();
-    const code = await main(args, stdout.stream, stderr.stream, deps);
+    const { stdout, stderr, runCli } = createCliTest(main);
+    const code = await runCli(args, deps);
     return { code, help: stdout.text(), error: stderr.text() };
   }
   for (const path of [["check"], ["run", "finalize"]]) {

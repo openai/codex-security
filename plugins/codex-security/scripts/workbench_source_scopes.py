@@ -155,7 +155,7 @@ def filesystem_alias(selected: Path, candidate: Path) -> bool:
         return False
 
 
-def existing_tree_path(
+def resolve_tree_path(
     repository: Path, tree: str, value: str, filesystem_root: Path | None = None
 ) -> tuple[str, str, str] | None:
     """Resolve an exact, unambiguous Git name or use a filesystem witness for every component."""
@@ -208,7 +208,7 @@ def target_tree(target: Path, revision: str) -> tuple[Path, str] | None:
     tree = raw_tree.decode("ascii").strip() if raw_tree is not None else ""
     if not OBJECT_ID.fullmatch(tree):
         return None
-    selected = existing_tree_path(repository, tree, prefix, repository)
+    selected = resolve_tree_path(repository, tree, prefix, repository)
     if selected is None or selected[1] != "directory":
         return None
     return repository, selected[2]
@@ -217,13 +217,14 @@ def target_tree(target: Path, revision: str) -> tuple[Path, str] | None:
 def source_scope_records(
     repository: Path, tree: str, paths: Iterable[str], filesystem_root: Path | None = None
 ) -> Iterator[dict[str, str]]:
+    """Build records from verified launch paths or exact paths in a historical tree."""
     for requested in paths:
         selected = None
         if filesystem_root is not None:
             selected = safe_source_path(filesystem_root, requested)
             if selected is None:
                 continue
-        entry = existing_tree_path(repository, tree, requested, filesystem_root)
+        entry = resolve_tree_path(repository, tree, requested, filesystem_root)
         if entry is None or entry[1] not in {"file", "directory"}:
             continue
         canonical, kind, object_id = entry
@@ -360,7 +361,7 @@ def source_object_for_path(
         for length in {len(prefix) for prefix in prefixes}:
             if length > len(path.parts) or scope["kind"] == "file" and length != len(path.parts):
                 continue
-            selected = existing_tree_path(
+            selected = resolve_tree_path(
                 repository, tree, PurePosixPath(*path.parts[:length]).as_posix(), target
             )
             if selected == (scope["canonicalPath"], scope["kind"], scope["objectId"]):
@@ -371,11 +372,11 @@ def source_object_for_path(
     if scope["kind"] == "file":
         return scope["objectId"] if not suffix else None
     relative = PurePosixPath(*suffix).as_posix()
-    entry = existing_tree_path(repository, scope["objectId"], relative)
+    entry = resolve_tree_path(repository, scope["objectId"], relative)
     if entry is None:
         selected = safe_source_path(target, scope["canonicalPath"])
         if selected is not None:
-            entry = existing_tree_path(repository, scope["objectId"], relative, selected)
+            entry = resolve_tree_path(repository, scope["objectId"], relative, selected)
     return entry[2] if entry is not None and entry[1] == "file" else None
 
 
