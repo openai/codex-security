@@ -7,5 +7,7 @@ export function usesLoadedWorkbench(): boolean {
   if (!selected) return true;
   if (typeof __dirname !== "string") return false;
   const loaded = resolve(__dirname, "..");
-  return selected === loaded || sameFile(selected, loaded);
+  if (selected === loaded) return true;
+  // Joining the script path can collapse ".." before a symlink is followed.
+  return resolve(selected) === selected && sameFile(selected, loaded);
 }

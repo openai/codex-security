@@ -9,11 +9,20 @@ import { importSource } from "./import-module.ts";
 import { fixturePython } from "./support/python.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
+function importStorage(pluginRoot = "") {
+  return importSource("src/artifact-storage.ts", {
+    define: {
+      __dirname: JSON.stringify(applicationRoot),
+      "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(pluginRoot),
+    },
+  });
+}
+
 const {
   readCodexSecurityArtifact: read,
   saveCodexSecurityArtifact: save,
   standaloneArtifactContext,
-} = await importSource("src/artifact-storage.ts");
+} = await importStorage();
 
 const noWorkbench = () => assert.fail("unexpected workbench invocation");
 
@@ -51,20 +60,19 @@ test("scan writes reject unsafe names and host-owned documents before dispatch",
     await assert.rejects(write(name), /canonical artifacts/, name);
 });
 
-test("a separately selected workbench resolves canonical standalone targets", async () => {
+test("a separately selected workbench resolves canonical standalone targets", async (t) => {
   const root = await fs.realpath(applicationRoot);
-  const { standaloneArtifactContext: selected } = await importSource(
-    "src/artifact-storage.ts",
-    {
-      define: {
-        __dirname: JSON.stringify(root),
-        "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root),
-      },
-    },
-  );
-  const resolveTarget = async () => ({ targetPath: path.dirname(root) });
-  const context = await selected(root, resolveTarget, false, root, "temporary");
-  assert.equal(context.repoRoot, path.dirname(root));
+  const dirs = createTemporaryDirectories(true);
+  t.after(() => dirs.cleanup());
+  const alternate = await dirs.create("alternate-workbench-");
+  const child = path.join(alternate, "child");
+  await fs.symlink(root, child, "junction");
+  const redirect = async () => ({ targetPath: alternate });
+  for (const plugin of [alternate, child + path.sep + ".."]) {
+    const { standaloneArtifactContext: selected } = await importStorage(plugin);
+    const context = await selected(root, redirect, false, root, "temporary");
+    assert.equal(context.repoRoot, alternate);
+  }
 });
 
 test("a repository can store persistent artifacts in a sibling, including one sharing its name prefix", async (t) => {
