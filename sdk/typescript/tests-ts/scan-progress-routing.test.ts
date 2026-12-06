@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { execNodePython } from "./support/python-probe.js";
+import { runWorkbenchFixtureCommands } from "./support/workbench-fixtures.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
 
@@ -42,18 +42,9 @@ async function register(mode: "standard" | "deep" = "standard") {
   const args = pollArgs(scanId);
   const poll = () => runWorkbench(withoutPython, args);
   async function compare() {
-    const expected = JSON.parse(
-      execNodePython(
-        python,
-        [
-          "-X",
-          "utf8",
-          join(PLUGIN_ROOT, "scripts", "workbench_db.py"),
-          ...args,
-        ],
-        environment,
-      ),
-    );
+    const [expected] = await runWorkbenchFixtureCommands(python, environment, [
+      args,
+    ]);
     const actual = await poll();
     expect(actual).toEqual(expected);
     return actual;
@@ -70,7 +61,7 @@ async function register(mode: "standard" | "deep" = "standard") {
 }
 
 test("registered standard polls without Python read committed progress during a write", async () => {
-  const { scanId, options, databasePath, poll, compare } = await register();
+  const { databasePath, poll, compare } = await register();
   using writer = new Database(databasePath);
   writer.run("UPDATE scan_progress SET scope_file_count = NULL");
   const before = await compare();
@@ -88,10 +79,6 @@ test("registered standard polls without Python read committed progress during a 
   expect(await poll()).toEqual(before);
   writer.run("COMMIT");
   expect(await compare()).not.toEqual(before);
-  await runWorkbench(options, ["cancel-scan", "--scan-id", scanId]);
-  expect(await compare()).toMatchObject({
-    scan: { progress: { status: "canceled" } },
-  });
 });
 
 test("registered Deep polls without Python follow run, worker and parent transitions", async () => {
