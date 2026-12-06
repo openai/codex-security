@@ -377,6 +377,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
     signal: AbortSignal,
     now: () => Date,
   ) {
+    const approvedRetries = new Set(context.restartFailedOccurrences);
     const repository = await realpath(context.repositoryPath);
     const { applicationId, environment, stateDirectory } = this.#options;
     const state = await canonicalConfigPath(
@@ -422,8 +423,7 @@ export class TenzaiValidationProvider implements ValidationProvider {
         const previous = await read();
         if (
           previous &&
-          (!previous.restartRequired ||
-            !context.restartFailedOccurrences?.has(occurrenceId))
+          (!previous.restartRequired || !approvedRetries.has(occurrenceId))
         )
           return previous;
         const submittedAt = now().toISOString();

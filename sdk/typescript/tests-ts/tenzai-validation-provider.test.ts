@@ -591,13 +591,12 @@ test("only an explicit retry can replace a paid blocked test, even with concurre
       plugin.retry!,
     );
     expect(rejoin.records.items[0]).toMatchObject({ restartRequired: true });
-    await validate({
-      restartFailedOccurrences: new Set([finding(2).occurrenceId]),
-    });
+    const restartFailedOccurrences = new Set([finding(2).occurrenceId]);
+    const poll = validate({ restartFailedOccurrences });
+    restartFailedOccurrences.add(finding().occurrenceId);
+    await poll;
     expect(started(service)).toHaveLength(1);
-    const explicit = await validate({
-      restartFailedOccurrences: new Set([finding().occurrenceId]),
-    });
+    const explicit = await validate({ restartFailedOccurrences });
     expect(explicit.disposition).toBe("reportable");
   } finally {
     release.resolve();
