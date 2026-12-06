@@ -12,32 +12,39 @@ export async function createLegacyWorkbench(
   version: number,
   copyScansFrom?: string,
 ) {
-  const { applyMigrations, migrations } = await import(
-    new URL(
-      "../../../../plugins/codex-security/mcp-app/src/workbench/migrations.ts",
-      import.meta.url,
-    ).href
-  );
+  const migrations = await readJson<
+    { version: number; name: string; statements: string[] }[]
+  >(join(PLUGIN_ROOT, "shared/workbench-migrations.json"));
+  const appliedAt =
+    copyScansFrom === undefined
+      ? "2026-08-01T00:00:00Z"
+      : "2026-01-01T00:00:00Z";
   await mkdir(state, { mode: 0o700 });
   using db = new DatabaseSync(join(state, "workbench.sqlite3"));
-  const selected = migrations.filter(
-    (item: { version: number }) => item.version <= version,
-  );
-  applyMigrations(db, selected);
-  if (copyScansFrom === undefined) return;
-
-  db.prepare("ATTACH DATABASE ? AS source").run(copyScansFrom);
-  const columns = db.prepare(
-    "SELECT group_concat(name) AS names FROM pragma_table_info(?, 'main')",
-  );
   db.exec("BEGIN; PRAGMA defer_foreign_keys = ON");
-  const tables = ["security_targets", "workspaces", "scans", "scan_progress"];
-  for (const table of tables) {
-    const names = columns.get(table)!["names"];
-    if (names)
-      db.exec(
-        `INSERT INTO main.${table} (${names}) SELECT ${names} FROM source.${table}`,
-      );
+  db.exec(
+    "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)",
+  );
+  const record = db.prepare("INSERT INTO schema_migrations VALUES (?, ?, ?)");
+  for (const migration of migrations) {
+    if (migration.version > version) break;
+    for (const sql of migration.statements) db.exec(sql);
+    record.run(migration.version, migration.name, appliedAt);
+  }
+
+  if (copyScansFrom !== undefined) {
+    db.prepare("ATTACH DATABASE ? AS source").run(copyScansFrom);
+    const columns = db.prepare(
+      "SELECT group_concat(name) AS names FROM pragma_table_info(?, 'main')",
+    );
+    const tables = ["security_targets", "workspaces", "scans", "scan_progress"];
+    for (const table of tables) {
+      const names = columns.get(table)!["names"];
+      if (names)
+        db.exec(
+          `INSERT INTO main.${table} (${names}) SELECT ${names} FROM source.${table}`,
+        );
+    }
   }
   db.exec("COMMIT");
 }
