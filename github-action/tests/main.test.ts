@@ -192,6 +192,14 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   assert.match(annotations[1], /title=LOW%3A Low finding 1/);
 });
 
+test('a failed runtime setup leaves the installed CLI version empty', async (t) => {
+  const app = await harness(t);
+  app.configure({prepare: () => { throw new Error('Synthetic setup failure'); }});
+  const result = await app.run();
+  assert.match(result.logs, /Synthetic setup failure/);
+  assert.equal(result.outputs['cli-version'], '');
+});
+
 test('scheduled complete report-only scan succeeds', async (t) => {
   const app = await harness(t);
   process.env.INPUT_FOO = 'unrelated workflow value';
