@@ -5,44 +5,12 @@ import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import vm from 'node:vm';
-import {buildExplorer, readExplorerScripts} from './build-explorer.mjs';
-
-function example() {
-  const nodes = ['a','b','c'].map((id,i) => ({id, title:id, x:i*200, y:20, w:100, h:60}));
-  const edge = {id:'ab', from:'a', to:'b', points:[[100,50],[200,50]], label:'flow', labelX:150, labelY:40};
-  const origin = {basis:'scenario-assumption', description:'Initial actor', evidence:['ev']};
-  const sources = [
-    {...origin, id:'one', node:'a', kind:'adversary', label:'A', authority:'caller'},
-    {...origin, id:'two', node:'c', kind:'compromised-component', label:'C', authority:'helper'},
-  ];
-  const control = {
-    id:'scoped', title:'Scoped barrier', kind:'existing', sourceIds:['one'], routeIds:['r'], evidence:['ev'],
-    effect:{outcome:'blocks', basis:'declared', step:1, edge:'ab', label:'Denied', reason:'Role denied',
-      conditions:'Identity established', residual:'Other callers', marker:{at:.5, x:20, y:120, w:180}},
-  };
-  const routed = {
-    id:'routed', title:'Routed', status:'Hypothesis', sourceMode:'alternatives', sources, focusNodes:[],
-    steps:[{edge:'ab', from:'a', to:'b', title:'Call'}], controls:[control],
-    routes:[
-      {id:'r', label:'Response flow', edges:['ab'], evidence:['ev']},
-      {id:'other', label:'Other flow', edges:['ab'], evidence:['ev']},
-    ],
-  };
-  const unordered = {
-    id:'unordered', title:'Related', status:'Hypothesis', sourceMode:'alternatives', steps:[],
-    affectedNodes:['a','b'], affectedEdges:['ab'],
-    sources:sources.map(source => ({...source, relatedNodes:[source.node], relatedEdges:[]})),
-  };
-  const assessment = 'Source evidence';
-  const model = {title:'Test', brand:'Test', canvas:{width:700, height:400}, nodes, edges:[edge],
-    evidence:[{id:'ev', label:'Source', quote:assessment}], scenarios:[routed,unordered]};
-  return {model, assessment};
-}
+import {addSecondStep, buildExplorer, readExplorerScripts, scopeFixture} from './build-explorer.mjs';
 
 function embeddedScripts() {
   const work = mkdtempSync(join(tmpdir(), 'explorer-vm-'));
   try {
-    return readExplorerScripts(buildExplorer(work, example()));
+    return readExplorerScripts(buildExplorer(work, scopeFixture()));
   } finally {
     rmSync(work, {recursive:true, force:true});
   }
@@ -88,9 +56,7 @@ function renderer() {
 }
 function twoStepRenderer() {
  const r=renderer();
- r.model.edges.push({id:'bc',from:'b',to:'c',points:[[300,50],[400,50]],label:'Later',labelX:350,labelY:40});
- r.scenario.steps.push({edge:'bc',from:'b',to:'c',title:'Later'});
- r.scenario.routes.forEach(route=>route.edges.push('bc'));
+ addSecondStep(r.model, r.scenario);
  return r;
 }
 test('source and route changes clear stale controls from the view, hash and export',()=>{

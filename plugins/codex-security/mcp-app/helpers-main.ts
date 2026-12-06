@@ -1,5 +1,6 @@
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 export {
   parseCanonicalScanDraft,
@@ -128,6 +129,15 @@ function runHelper(): void {
         process.exitCode = validatePatchRiskAssessmentCommand(args);
       },
     );
+  } else if (command === "build-explorer") {
+    void import("./src/helpers/build-explorer").then(
+      ({ buildExplorerCommand }) => {
+        process.exitCode = buildExplorerCommand(
+          args,
+          dirname(dirname(entryPath)),
+        );
+      },
+    );
   } else if (command === "validate-tracking-source") {
     void validateTrackingSourceCommand(args, posixHome).then((status) => {
       process.exitCode = status;
@@ -184,7 +194,7 @@ function runHelper(): void {
     });
   } else {
     console.error(
-      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
+      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | build-explorer | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
   }
