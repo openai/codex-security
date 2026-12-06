@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
+import { POLICY_REFUSAL_MESSAGES } from "../native-policy-refusals.js";
 import {
   writeWorkerUsageReceipt,
   type WorkerUsageReceipt,
@@ -37,7 +38,6 @@ import {
   confirmedOwnershipChange,
   errorNameWithCode,
   abortError,
-  isNativePolicyRefusal,
   errorMessage,
   deepScanErrorMessage,
   DeepScanNonRetryableError,
@@ -177,7 +177,7 @@ export class DeepScanCoordinator {
     this.started = true;
     const onAbort = () => {
       const reason = initialRequest?.reason;
-      if (this.terminal || !isNativePolicyRefusal(reason)) return;
+      if (this.terminal || !POLICY_REFUSAL_MESSAGES.has(reason)) return;
       this.abortController.abort(new DeepScanNonRetryableError(reason));
       this.publicationAbortController.abort(reason);
     };

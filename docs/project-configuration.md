@@ -170,7 +170,7 @@ A custom host controlling the owning turn and its pending
 policy refusal. With the TypeScript MCP SDK, pass `{ signal: controller.signal }`
 to `client.callTool` as its third argument. If the owning turn fails during
 that call, use `controller.abort(event.error.message)` to send the exact
-[recognized message](../plugins/codex-security/mcp-app/src/deep-scan/errors.ts)
+[recognized message](../plugins/codex-security/mcp-app/src/native-policy-refusals.ts)
 as the cancellation reason. This stops a scan created locally by that request,
 including during setup. Rejoining callers detach on cancellation. Once a host
 has the scan ID, the owner can record a confirmed terminal refusal with
