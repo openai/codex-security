@@ -168,11 +168,7 @@ def _saved_results_need_publication(db: Any, connection: Any, scan: Any) -> bool
             except (ContractError, OSError, ValueError):
                 pass
             return has_saved_source()
-        manifest = _read_scan_local_json(
-            scan_dir,
-            manifest_path.relative_to(scan_dir).as_posix(),
-            "Saved scan manifest",
-        )
+        manifest = _read_scan_local_json(scan_dir, db.ARTIFACTS["manifest"], "Saved scan manifest")
         manifest_scan = manifest.get("scan")
         if not isinstance(manifest_scan, dict):
             return True
@@ -271,14 +267,8 @@ def _recovery_source_digests(
         return frozen_sources, False, checkpoint_heads
 
     manifest = verified_manifest
-    if manifest is None:
-        manifest_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
-        if manifest_path is not None:
-            manifest = _read_scan_local_json(
-                scan_dir,
-                manifest_path.relative_to(scan_dir).as_posix(),
-                "Saved scan manifest",
-            )
+    if manifest is None and db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False):
+        manifest = _read_scan_local_json(scan_dir, db.ARTIFACTS["manifest"], "Saved scan manifest")
     if manifest is not None:
         manifest_scan = manifest.get("scan")
         if not isinstance(manifest_scan, dict):
