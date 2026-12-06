@@ -74,26 +74,6 @@ export function captureWorkerLaunches(
   return launches;
 }
 
-export function workerLaunchForModel(
-  launches: WorkerLaunch[],
-  model: string | undefined,
-) {
-  const launch = launches.find(({ args }) =>
-    model === undefined
-      ? !args.includes("--model")
-      : args[args.indexOf("--model") + 1] === model,
-  );
-  assert.ok(launch, `missing worker launch for ${model}`);
-  assert.equal(
-    launch.command,
-    process.platform === "win32"
-      ? path.toNamespacedPath(process.execPath)
-      : process.execPath,
-  );
-  assert.equal(launch.environment.CODEX_CLI_PATH, process.execPath);
-  return launch;
-}
-
 export function assertWorkerPermissionProfile(
   args: readonly string[],
   expected: object,

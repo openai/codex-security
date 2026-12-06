@@ -1314,23 +1314,6 @@ def directory_content_digest(
     return f"codex-security-snapshot/v1:sha256:{digest.hexdigest()}"
 
 
-def directory_snapshot_regular_files(target: Path) -> Iterator[Path]:
-    paths = git_directory_snapshot_paths(target)
-    if paths is None:
-        paths = source_directory_snapshot_paths(target)
-    for path in paths:
-        try:
-            metadata = path.lstat()
-        except OSError as exc:
-            raise SystemExit(f"Could not inspect local file: {path.relative_to(target)}") from exc
-        if stat.S_ISREG(metadata.st_mode):
-            yield path
-
-
-def directory_snapshot_regular_file_count(target: Path) -> int:
-    return sum(1 for _ in directory_snapshot_regular_files(target))
-
-
 def copy_directory_excluding(
     source: Path, destination: Path, excluded: tuple[Path, ...]
 ) -> list[Path]:
