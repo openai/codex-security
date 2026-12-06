@@ -56,7 +56,10 @@ export function selectedProviderTable(
   selected = scanModelProvider(config),
 ): JsonObject | undefined {
   if (typeof selected !== "string") return undefined;
-  const providers = resolveCodexProfile(config)["model_providers"];
+  const resolved = resolveCodexProfile(config);
+  if (selected === "standardcompute")
+    validateNestedProviderSettings(resolved, selected);
+  const providers = resolved["model_providers"];
   const table = isObject(providers) ? providers[selected] : undefined;
   return isObject(table) ? table : undefined;
 }
@@ -171,6 +174,34 @@ export function scanModel(config: Readonly<JsonObject>): unknown {
 export function scanModelProvider(config: Readonly<JsonObject>): unknown {
   const selectedProfile = selectedScanProfile(config);
   return selectedProfile?.["model_provider"] ?? config["model_provider"];
+}
+
+/** The SDK flattens literal keys into CLI overrides that outrank a private
+ * file profile. Keep the selected endpoint and credentials in one table. */
+export function validateNestedProviderSettings(
+  resolved: Readonly<JsonObject>,
+  id: string,
+): void {
+  // Rust trims Unicode White_Space, including U+0085.
+  const trim = (segment: string) =>
+    segment.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  for (const name of Object.keys(resolved)) {
+    if (name === "model_providers" || !name.includes("model_providers"))
+      continue;
+    const [table, provider] = name
+      .split("=", 1)[0]!
+      .split(".")
+      .map(trim)
+      .filter(Boolean);
+    if (
+      table === "model_providers" &&
+      (provider === undefined || provider === trim(id))
+    ) {
+      throw new ConfigurationError(
+        "Use a nested model_providers table so the provider endpoint and credentials resolve together.",
+      );
+    }
+  }
 }
 
 function bedrockPricingRegion(

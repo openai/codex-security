@@ -2277,6 +2277,15 @@ CodexSecurity.prototype.run = async (repository, options) => {
     });
   });
 
+  test("rejects a literal endpoint override that redirects the Standard Compute preset", () => {
+    expect(() =>
+      parseCodexOverrides([], "standardcompute", undefined, "standardcompute", {
+        "model_providers.standardcompute.base_url":
+          "https://gateway.example.test/v1",
+      }),
+    ).toThrow("nested model_providers table");
+  });
+
   test("preserves native Standard Compute credentials from a profile or CLI table", async () => {
     await using fixture = await scopedTemporaryDirectory(
       "codex-security-standardcompute-profile-",
