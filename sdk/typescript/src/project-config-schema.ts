@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { dependencyBoundarySchema } from "./exploitability/caller-scope.js";
+import { dependencyScopeSchema } from "./exploitability/caller-scope.js";
 import {
   DeepScanSettingsSchema,
   FailureSeveritySchema,
@@ -104,7 +104,7 @@ export const ProjectConfigInputSchema = z.strictObject({
     .optional(),
   exploitability: z
     .strictObject({
-      scope: dependencyBoundarySchema.shape.scope,
+      scope: dependencyScopeSchema,
       analyzers: dependencyAnalyzersSchema
         .optional()
         .describe(
